@@ -64,7 +64,7 @@ pub(in crate::supervise) fn fixture_with_staleness(
     )
 }
 
-fn plan() -> SupervisorPlan {
+pub(in crate::supervise) fn plan() -> SupervisorPlan {
     SupervisorPlan {
         version: SUPERVISOR_SCHEMA_VERSION,
         task: "shared account admission fixture".into(),
@@ -84,7 +84,7 @@ fn plan() -> SupervisorPlan {
     }
 }
 
-fn budget() -> SupervisorBudgetConfig {
+pub(in crate::supervise) fn budget() -> SupervisorBudgetConfig {
     SupervisorBudgetConfig {
         limits: RunBudgetLimits::default(),
         worker_live_token_limits: BTreeMap::new(),
@@ -913,4 +913,230 @@ fn weekly_continuation_status_names_the_verified_checkpoint_and_action() {
     assert!(selected
         .message
         .contains("verified continuation after attempt 3"));
+}
+
+#[cfg(unix)]
+fn requester_at(
+    store: &crate::peer_quota::authority::PeerQuotaStore,
+    host: u64,
+) -> SharedAccountDispatch {
+    let admission = CoordinatorAccountAdmission::new(
+        crate::peer_quota::authority::PeerQuotaClient::CoordinatorLocal(store.clone()),
+        1,
+        host,
+        10,
+    )
+    .unwrap();
+    let _guard = bind_shared_account_routes(vec![SharedAccountRoute {
+        runtime: "fake".into(),
+        admission,
+    }])
+    .unwrap();
+    capture().unwrap().unwrap()
+}
+
+#[cfg(unix)]
+fn observe_attempt(
+    store: &crate::peer_quota::authority::PeerQuotaStore,
+    host: u64,
+    attempt: QuotaAttempt,
+    actual_units: u64,
+) {
+    let claim = store.claimed_attempt(1, host, attempt).unwrap().unwrap();
+    store
+        .record_observed_usage(
+            crate::peer_quota::PeerUsageSettlement {
+                account_id: claim.account_id,
+                host_id: claim.host_id,
+                reservation_id: claim.reservation_id,
+                actual_units,
+            },
+            crate::budget_ledger::unix_now().unwrap(),
+        )
+        .unwrap();
+}
+
+#[cfg(unix)]
+fn quota_error(error: &anyhow::Error) -> Option<PeerQuotaError> {
+    error.downcast_ref::<PeerQuotaError>().copied()
+}
+
+#[cfg(unix)]
+#[test]
+fn two_requesters_share_limits_and_recover_exact_settlement_by_attempt_after_restart() {
+    let (directory, store, _route) = fixture(25);
+    let state = directory.path().join("peer-quota-authority.json");
+    let (key_a, key_b) = ([1; 32], [2; 32]);
+    let (a, b) = (requester_at(&store, 11), requester_at(&store, 12));
+    a.reserve_and_claim_for_ssh(1, "fake", key_a, true).unwrap();
+    b.reserve_and_claim_for_ssh(1, "fake", key_b, true).unwrap();
+    let third = requester_at(&store, 13);
+    assert_eq!(
+        quota_error(&third.reserve(1, "fake").unwrap_err()),
+        Some(PeerQuotaError::QuotaExhausted),
+        "combined limit: two identities cannot hold two per-host ceilings"
+    );
+
+    // Coordinator restart: neither requester retains a reservation ID.
+    drop((a, b));
+    let (a, b) = (requester_at(&store, 11), requester_at(&store, 12));
+    let published = std::fs::read(&state).unwrap();
+    assert_eq!(
+        a.settle_attempt(key_a),
+        Ok(SshSettlement::AwaitingObservation)
+    );
+    assert_eq!(
+        b.settle_attempt(key_b),
+        Ok(SshSettlement::AwaitingObservation)
+    );
+    assert_eq!(a.settle_attempt(key_b), Ok(SshSettlement::NoClaim));
+    assert_eq!(b.settle_attempt(key_a), Ok(SshSettlement::NoClaim));
+    assert_eq!(a.settle_attempt([9; 32]), Ok(SshSettlement::NoClaim));
+    assert_eq!(
+        std::fs::read(&state).unwrap(),
+        published,
+        "recovery never reserves, claims or cancels"
+    );
+    assert_eq!(
+        quota_error(&third.reserve(2, "fake").unwrap_err()),
+        Some(PeerQuotaError::QuotaExhausted),
+        "a delayed observation keeps both holds"
+    );
+
+    observe_attempt(&store, 11, key_a, 3);
+    let Ok(SshSettlement::Settled(receipt)) = a.settle_attempt(key_a) else {
+        panic!("trusted observation must settle the bound attempt");
+    };
+    assert_eq!(receipt.settlement.actual_units, 3);
+    assert_eq!(receipt.combined_used_units, 3);
+    assert_eq!(receipt.remaining_reserved_units, 10, "B's hold remains");
+    let settled = std::fs::read(&state).unwrap();
+    assert_eq!(a.settle_attempt(key_a), Ok(SshSettlement::Settled(receipt)));
+    assert_eq!(std::fs::read(&state).unwrap(), settled, "exact replay");
+    assert_eq!(
+        b.settle_attempt(key_b),
+        Ok(SshSettlement::AwaitingObservation)
+    );
+
+    third.reserve(3, "fake").unwrap();
+    assert_eq!(
+        quota_error(&third.reserve(4, "fake").unwrap_err()),
+        Some(PeerQuotaError::QuotaExhausted),
+        "3 used + 10 held by B + 10 reserved leaves no further margin"
+    );
+
+    // An observed overrun is recorded in full and stops following admission.
+    observe_attempt(&store, 12, key_b, 30);
+    let Ok(SshSettlement::Settled(overrun)) = b.settle_attempt(key_b) else {
+        panic!("overrun observation must settle");
+    };
+    assert_eq!(overrun.settlement.actual_units, 30);
+    assert_eq!(overrun.combined_used_units, 33);
+    assert_eq!(
+        quota_error(&requester_at(&store, 14).reserve(5, "fake").unwrap_err()),
+        Some(PeerQuotaError::QuotaExhausted)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn settling_by_attempt_retires_the_in_process_claim_and_never_double_settles() {
+    let (_directory, store, _route) = fixture(25);
+    let key = [4; 32];
+    let held = requester_at(&store, 11);
+    held.reserve_and_claim_for_ssh(7, "fake", key, true)
+        .unwrap();
+    assert_eq!(held.finish(7), Ok(None), "no observation yet");
+    assert!(held.lock().unwrap().contains_key(&7));
+    observe_attempt(&store, 11, key, 2);
+    let Ok(SshSettlement::Settled(receipt)) = held.settle_attempt(key) else {
+        panic!("observed attempt must settle");
+    };
+    assert!(held.lock().unwrap().is_empty());
+    assert_eq!(held.finish(7), Ok(None));
+    assert_eq!(
+        held.settle_attempt(key),
+        Ok(SshSettlement::Settled(receipt))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn settlement_recovery_refuses_unreachable_authority_and_keeps_the_hold() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (directory, store, _route) = fixture(25);
+    let key = [5; 32];
+    let first = requester_at(&store, 11);
+    first
+        .reserve_and_claim_for_ssh(1, "fake", key, true)
+        .unwrap();
+    drop(first);
+    let recovered = requester_at(&store, 11);
+
+    // An unusable authority is neither "settled" nor "no claim".
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        recovered.settle_attempt(key),
+        Err(PeerQuotaError::LedgerUnavailable)
+    );
+    assert_eq!(
+        quota_error(&recovered.reserve(2, "fake").unwrap_err()),
+        Some(PeerQuotaError::LedgerUnavailable)
+    );
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        recovered.settle_attempt(key),
+        Ok(SshSettlement::AwaitingObservation),
+        "the hold survived the outage"
+    );
+    assert_eq!(
+        store
+            .claimed_attempt(1, 11, key)
+            .unwrap()
+            .map(|request| request.reserved_units),
+        Some(10)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_authority_refuses_every_requester_without_minting_claims() {
+    use crate::peer_quota::{authority::*, AccountQuotaState, SharedQuotaLedger};
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PeerQuotaStore::new(
+        directory.path(),
+        AuthorityIdentity {
+            authority_id: 7,
+            generation: 1,
+        },
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let stale = crate::budget_ledger::unix_now().unwrap() - 1_000;
+    store
+        .provision(
+            SharedQuotaLedger::new(
+                60,
+                2,
+                BTreeMap::from([(1, AccountQuotaState::new(25, 0, stale))]),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let state = directory.path().join("peer-quota-authority.json");
+    let before = std::fs::read(&state).unwrap();
+    for host in [11_u64, 12] {
+        let requester = requester_at(&store, host);
+        let key = [host as u8; 32];
+        let error = requester
+            .reserve_and_claim_for_ssh(1, "fake", key, true)
+            .unwrap_err();
+        assert_eq!(quota_error(&error), Some(PeerQuotaError::LedgerStale));
+        assert_eq!(requester.settle_attempt(key), Ok(SshSettlement::NoClaim));
+    }
+    assert_eq!(std::fs::read(&state).unwrap(), before);
 }

@@ -26996,6 +26996,155 @@
         "cost_complete": {
           "type": "boolean"
         },
+        "depth_budget": {
+          "additionalProperties": false,
+          "properties": {
+            "reservations": {
+              "additionalProperties": false,
+              "patternProperties": {
+                "^[1-9][0-9]*$": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "scopes": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "level": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "parent_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "role": {
+                    "enum": [
+                      "supervisor",
+                      "child_orchestrator",
+                      "worker",
+                      "researcher",
+                      "gate_classifier",
+                      "auditor"
+                    ],
+                    "type": "string"
+                  },
+                  "task_ids": {
+                    "items": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "tokens": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "level",
+                  "role",
+                  "task_ids",
+                  "parent_id",
+                  "tokens"
+                ],
+                "type": "object"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "split": {
+              "additionalProperties": false,
+              "properties": {
+                "depth": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "levels": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "auditors": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "level": {
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "level_tokens": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "nodes": {
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "role": {
+                        "enum": [
+                          "coordinator",
+                          "worker"
+                        ]
+                      },
+                      "tokens_per_auditor": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "tokens_per_node": {
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "level",
+                      "role",
+                      "nodes",
+                      "auditors",
+                      "tokens_per_node",
+                      "tokens_per_auditor",
+                      "level_tokens"
+                    ],
+                    "type": "object"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "parent_budget_tokens": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "required_tokens": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "reserve_tokens": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "depth",
+                "parent_budget_tokens",
+                "required_tokens",
+                "levels",
+                "reserve_tokens"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "split",
+            "scopes",
+            "reservations"
+          ],
+          "type": "object"
+        },
         "dispatch_bindings": {
           "items": {
             "additionalProperties": false,

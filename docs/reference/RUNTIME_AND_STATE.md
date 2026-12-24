@@ -169,7 +169,9 @@ The current implementation covers a local-first command-line slice:
   `final_report_available: false` and use
   `<unavailable-until-finalized>` instead of an empty or invented plan path.
 - `mars resume <run-id>` resumes safe finalization from an authenticated
-  scheduler checkpoint.
+  scheduler checkpoint. When `--continue-approved` launches approved work from
+  a paused shared-account run, supply the reviewed `--shared-account-trust FILE`
+  again so that new dispatches use the same allowance authority.
 - `mars re-audit <source-run-id> <assignment-id>` reruns evidence reporting
   and parent audit for a preserved assignment diff.
 - `mars artifacts list/latest/prune` inspects or prunes durable
@@ -258,6 +260,11 @@ event` appends one disclosure-safe external orchestration event. Neither
 - `mars agents list` inspects live MARS-launched agent process records.
   `mars agents stop` stops one unambiguous process or every process in one
   explicitly selected run.
+- `mars session start|list|attach|logs|send|pause|resume|stop|reattach` operates
+  persistent interactive agent terminals through the tmux `ExecutionBackend`.
+  These sessions are uncontained; unmanaged ones are operator tools outside the
+  `mars agents` process registry, managed ones (`--role`) register there. See
+  [Interactive sessions](../INTERACTIVE_SESSIONS.md).
 
 ## Live assignment steering
 

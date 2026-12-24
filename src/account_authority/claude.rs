@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
 
 use super::selected_launch::{LaunchAdmission, SelectedLaunch};
 use anyhow::{anyhow, bail, Context, Result};
@@ -15,17 +15,22 @@ use coding_agent_manager_lib::model::{AuthKind, StoredAccountMaterial};
 use coding_agent_manager_lib::paths::{project_dirs, stored_accounts_path};
 use coding_agent_manager_lib::providers::launch_lifecycle::CredentialEnvironmentInput;
 use coding_agent_manager_lib::storage::Secret;
-use serde::de::{Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
-use serde::Deserialize;
-use serde_json::{Map, Value};
 
 use crate::artifacts::state_auth::sha256_hex;
+use crate::macos_vm_cam::GuestRelay;
+use crate::runtime_adapter::claude::ClaudeRelayUpstream;
+
+#[cfg(test)]
+use serde_json::Value;
 
 use super::{
     require_carried_claude_launch_binding, FrozenClaudeSelectedBinding, CLAUDE_CODE_PROVIDER_ID,
 };
 
-const MAX_CLAUDE_CREDENTIAL_BYTES: usize = 1024 * 1024;
+use super::claude_credential::{
+    now_unix_millis, open_credential_file, read_oauth_grant, require_private_managed_home,
+    safe_account_component, verify_credential_source, CredentialIdentity,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ManagedClaudeAccountSelectionEvidence {
@@ -36,35 +41,33 @@ pub(crate) struct ManagedClaudeAccountSelectionEvidence {
     pub authority_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CredentialIdentity {
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-    length: u64,
-    modified: Option<SystemTime>,
-    digest: String,
-}
-
 /// Frozen selection, use lease, managed vendor home, and one in-memory OAuth grant.
 pub(crate) struct ClaudeLaunchAuthority {
-    registry: StoredAccountRegistry,
     binding: SelectedAccountBinding,
     authority_id: Option<String>,
-    socket_path: Option<PathBuf>,
-    _selected_use_lease: SelectedUseLease,
     pub(crate) launch: SelectedLaunch,
     #[cfg(test)]
     managed_home: PathBuf,
     managed_data_root: PathBuf,
     child_config_home: tempfile::TempDir,
+    source: ClaudeCredentialSource,
+    child_oauth_grant: Option<Secret>,
+}
+
+enum ClaudeCredentialSource {
+    Local(Box<LocalClaudeCredential>),
+    Lima(Arc<GuestRelay>),
+}
+
+struct LocalClaudeCredential {
+    registry: StoredAccountRegistry,
+    socket_path: Option<PathBuf>,
+    _selected_use_lease: SelectedUseLease,
     credential_path: PathBuf,
     credential_file: File,
     credential_identity: CredentialIdentity,
     oauth_expires_at_unix_millis: u64,
     oauth_grant: Option<Secret>,
-    child_oauth_grant: Option<Secret>,
 }
 
 impl ClaudeLaunchAuthority {
@@ -102,10 +105,15 @@ impl ClaudeLaunchAuthority {
         )
     }
 
-    pub(crate) fn take_oauth_grant(&mut self) -> Result<Secret> {
-        self.oauth_grant
-            .take()
-            .context("Claude OAuth grant was already consumed for this launch")
+    pub(crate) fn relay_upstream(&mut self) -> Result<ClaudeRelayUpstream> {
+        match &mut self.source {
+            ClaudeCredentialSource::Local(local) => local
+                .oauth_grant
+                .take()
+                .map(ClaudeRelayUpstream::Local)
+                .context("Claude OAuth grant was already consumed for this launch"),
+            ClaudeCredentialSource::Lima(relay) => Ok(ClaudeRelayUpstream::Lima(Arc::clone(relay))),
+        }
     }
 
     pub(crate) fn take_child_oauth_grant(&mut self) -> Result<Secret> {
@@ -115,10 +123,14 @@ impl ClaudeLaunchAuthority {
     }
 
     pub(crate) fn oauth_grant_bytes(&self) -> Result<&[u8]> {
-        self.oauth_grant
-            .as_ref()
-            .map(Secret::expose)
-            .context("Claude OAuth grant was already consumed for this launch")
+        match &self.source {
+            ClaudeCredentialSource::Local(local) => local
+                .oauth_grant
+                .as_ref()
+                .map(Secret::expose)
+                .context("Claude OAuth grant was already consumed for this launch"),
+            ClaudeCredentialSource::Lima(relay) => Ok(relay.token.expose()),
+        }
     }
 
     pub(crate) fn apply_launch_environment(&self, environment: &mut BTreeMap<String, String>) {
@@ -137,20 +149,25 @@ impl ClaudeLaunchAuthority {
     }
 
     pub(crate) fn verify_binding_unchanged(&self) -> Result<()> {
-        if super::cam_socket_for_frozen_selection(self.socket_path.as_deref())? != self.socket_path
+        let local = match &self.source {
+            ClaudeCredentialSource::Lima(relay) => return relay.verify_ready(),
+            ClaudeCredentialSource::Local(local) => local,
+        };
+        if super::cam_socket_for_frozen_selection(local.socket_path.as_deref())?
+            != local.socket_path
         {
             return Err(anyhow!(
                 "selected Claude authority socket configuration changed"
             ));
         }
-        if let Some(socket_path) = &self.socket_path {
+        if let Some(socket_path) = &local.socket_path {
             let authority_id = super::socket_client::authority_id_via_authority_socket(socket_path)
                 .context("failed to revalidate Coding Agent Manager Claude authority socket")?;
             if self.authority_id.as_deref() != Some(authority_id.as_str()) {
                 bail!("Coding Agent Manager Claude authority changed after reservation");
             }
         }
-        let account = self
+        let account = local
             .registry
             .complete(CLAUDE_CODE_PROVIDER_ID, &self.binding.account_id)
             .context("leased Coding Agent Manager Claude account is no longer complete")?;
@@ -158,16 +175,16 @@ impl ClaudeLaunchAuthority {
             bail!("leased Coding Agent Manager Claude account was replaced");
         }
         if let Some(expected) = &self.authority_id {
-            if authority_id_for(self.registry.metadata_path()) != *expected {
+            if authority_id_for(local.registry.metadata_path()) != *expected {
                 bail!("Coding Agent Manager Claude authority identity changed after reservation");
             }
         }
         verify_credential_source(
-            &self.credential_file,
-            &self.credential_path,
-            &self.credential_identity,
+            &local.credential_file,
+            &local.credential_path,
+            &local.credential_identity,
         )?;
-        if self.oauth_expires_at_unix_millis <= now_unix_millis()? {
+        if local.oauth_expires_at_unix_millis <= now_unix_millis()? {
             bail!("managed Claude OAuth access token expired while the launch was held");
         }
         Ok(())
@@ -179,6 +196,9 @@ pub(crate) fn acquire_claude_launch_authority(
     deadline_unix_millis: u64,
     admission: Option<LaunchAdmission<'_>>,
 ) -> Result<ClaudeLaunchAuthority> {
+    if let Some(relay) = crate::macos_vm_cam::active_relay() {
+        return acquire_from_lima(relay, carried, deadline_unix_millis, admission);
+    }
     let socket_path = super::cam_socket_for_frozen_selection(
         carried.and_then(|frozen| frozen.authority_socket.as_deref()),
     )?;
@@ -209,6 +229,70 @@ pub(crate) fn acquire_claude_launch_authority(
         deadline_unix_millis,
         admission,
     )
+}
+
+fn acquire_from_lima(
+    relay: Arc<GuestRelay>,
+    carried: Option<&FrozenClaudeSelectedBinding>,
+    deadline_unix_millis: u64,
+    admission: Option<LaunchAdmission<'_>>,
+) -> Result<ClaudeLaunchAuthority> {
+    let catalog = &relay.catalog;
+    let binding = &catalog.binding;
+    let frozen = carried.context("Lima Claude launch lost its selected account binding")?;
+    if frozen.authority_socket.is_some()
+        || frozen.authority_id.as_deref() != Some(catalog.authority_id.as_str())
+        || !frozen.matches_selected_binding(binding)
+    {
+        bail!("Lima Claude launch authority disagrees with the host catalog binding");
+    }
+    if deadline_unix_millis >= relay.deadline_unix_millis {
+        bail!("Lima host Claude relay cannot cover the assignment deadline (at most one hour from bridge startup, bounded by OAuth expiry)");
+    }
+    let managed_data_root = project_dirs()
+        .context("Coding Agent Manager data directory is unavailable")?
+        .data_dir()
+        .to_path_buf();
+    let (launch, (child_config_home, child_oauth_grant)) =
+        SelectedLaunch::prepare_vm_claude(catalog, admission, || {
+            relay.verify_ready()?;
+            let root = guest_volatile_runtime_root()?;
+            Ok((
+                create_child_oauth_home(deadline_unix_millis, &root)?,
+                removed_environment(),
+            ))
+        })?;
+    Ok(ClaudeLaunchAuthority {
+        binding: binding.clone(),
+        authority_id: Some(catalog.authority_id.clone()),
+        launch,
+        #[cfg(test)]
+        managed_home: managed_data_root.clone(),
+        managed_data_root,
+        child_config_home,
+        source: ClaudeCredentialSource::Lima(relay),
+        child_oauth_grant: Some(child_oauth_grant),
+    })
+}
+
+fn guest_volatile_runtime_root() -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = crate::process_runner::trusted_linux_runtime_root()?;
+    if fs::canonicalize(&root)? != root {
+        bail!("Lima Claude synthetic grant needs a canonical runtime directory");
+    }
+    let path = std::ffi::CString::new(root.as_os_str().as_bytes())?;
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: path is NUL-terminated and statfs initializes info on success.
+    if unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("inspect Lima runtime filesystem");
+    }
+    // SAFETY: statfs succeeded above.
+    if unsafe { info.assume_init() }.f_type != libc::TMPFS_MAGIC {
+        bail!("Lima Claude synthetic grant requires a tmpfs runtime directory");
+    }
+    Ok(root)
 }
 
 fn acquire_from_registry(
@@ -269,7 +353,8 @@ fn acquire_from_registry(
         let mut credential_file = open_credential_file(&credential_path)?;
         let (oauth_grant, credential_identity, oauth_expires_at_unix_millis) =
             read_oauth_grant(&mut credential_file, deadline_unix_millis)?;
-        let (child_config_home, child_oauth_grant) = create_child_oauth_home(deadline_unix_millis)?;
+        let (child_config_home, child_oauth_grant) =
+            create_child_oauth_home(deadline_unix_millis, &std::env::temp_dir())?;
         Ok((
             (
                 managed_home,
@@ -281,41 +366,50 @@ fn acquire_from_registry(
                 child_config_home,
                 child_oauth_grant,
             ),
-            [
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_AUTH_TOKEN",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-                "CLAUDE_SECURESTORAGE_CONFIG_DIR",
-            ]
-            .into_iter()
-            .map(|name| CredentialEnvironmentInput::Removed(name.into()))
-            .collect(),
+            removed_environment(),
         ))
     })?;
     Ok(ClaudeLaunchAuthority {
-        registry: StoredAccountRegistry::new(registry.metadata_path()),
         binding,
         authority_id,
-        socket_path,
-        _selected_use_lease: selected_use_lease,
         launch,
         #[cfg(test)]
         managed_home: _managed_home,
         managed_data_root: data_dir.to_path_buf(),
         child_config_home,
-        credential_path,
-        credential_file,
-        credential_identity,
-        oauth_expires_at_unix_millis,
-        oauth_grant: Some(oauth_grant),
+        source: ClaudeCredentialSource::Local(Box::new(LocalClaudeCredential {
+            registry: StoredAccountRegistry::new(registry.metadata_path()),
+            socket_path,
+            _selected_use_lease: selected_use_lease,
+            credential_path,
+            credential_file,
+            credential_identity,
+            oauth_expires_at_unix_millis,
+            oauth_grant: Some(oauth_grant),
+        })),
         child_oauth_grant: Some(child_oauth_grant),
     })
 }
 
-fn create_child_oauth_home(deadline_unix_millis: u64) -> Result<(tempfile::TempDir, Secret)> {
+fn removed_environment() -> Vec<CredentialEnvironmentInput> {
+    [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    ]
+    .into_iter()
+    .map(|name| CredentialEnvironmentInput::Removed(name.into()))
+    .collect()
+}
+
+fn create_child_oauth_home(
+    deadline_unix_millis: u64,
+    parent: &Path,
+) -> Result<(tempfile::TempDir, Secret)> {
     let home = tempfile::Builder::new()
         .prefix("mars-claude-child-config-")
-        .tempdir()
+        .tempdir_in(parent)
         .context("failed to create the private Claude child config home")?;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700))?;
@@ -363,312 +457,6 @@ pub(crate) fn acquire_claude_launch_authority_from(
     deadline_unix_millis: u64,
 ) -> Result<ClaudeLaunchAuthority> {
     acquire_from_registry(registry, data_dir, frozen, None, deadline_unix_millis, None)
-}
-
-fn safe_account_component(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && !value.contains("..")
-        && value
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
-}
-
-fn require_private_managed_home(data_dir: &Path, path: &Path) -> Result<()> {
-    let relative = path
-        .strip_prefix(data_dir)
-        .context("managed Claude home is outside the Coding Agent Manager data directory")?;
-    let canonical_data_dir = fs::canonicalize(data_dir)
-        .context("failed to canonicalize the Coding Agent Manager data directory")?;
-    let canonical_home = fs::canonicalize(path).with_context(|| {
-        format!(
-            "failed to canonicalize managed Claude home {}",
-            path.display()
-        )
-    })?;
-    if canonical_home != canonical_data_dir.join(relative) {
-        bail!("managed Claude home traverses a symbolic-link alias");
-    }
-    let metadata = fs::symlink_metadata(path)
-        .with_context(|| format!("failed to inspect managed Claude home {}", path.display()))?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        bail!("managed Claude home is not a non-symlink directory");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.permissions().mode() & 0o077 != 0
-        {
-            bail!("managed Claude home is not private to the launch owner");
-        }
-    }
-    Ok(())
-}
-
-fn open_credential_file(path: &Path) -> Result<File> {
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-    };
-    #[cfg(not(unix))]
-    let file = OpenOptions::new().read(true).open(path);
-    let file = file.context("failed to open managed Claude credential source")?;
-    let metadata = file
-        .metadata()
-        .context("failed to inspect managed Claude credential source")?;
-    if !metadata.is_file() || metadata.len() > MAX_CLAUDE_CREDENTIAL_BYTES as u64 {
-        bail!("managed Claude credential source is not a bounded regular file");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.permissions().mode() & 0o077 != 0
-        {
-            bail!("managed Claude credential source is not private to the launch owner");
-        }
-    }
-    Ok(file)
-}
-
-fn read_oauth_grant(
-    file: &mut File,
-    deadline_unix_millis: u64,
-) -> Result<(Secret, CredentialIdentity, u64)> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut bytes = SensitiveBytes::default();
-    file.take((MAX_CLAUDE_CREDENTIAL_BYTES + 1) as u64)
-        .read_to_end(&mut bytes.0)?;
-    if bytes.len() > MAX_CLAUDE_CREDENTIAL_BYTES {
-        bail!("managed Claude credential source exceeds the bounded size");
-    }
-    let digest = sha256_hex(&bytes);
-    let value = serde_json::from_slice::<UniqueJson>(&bytes)
-        .context("managed Claude credential source is not unique-key JSON")?;
-    let extracted = (|| -> Result<(Vec<u8>, u64)> {
-        let oauth = value
-            .0
-            .as_object()
-            .and_then(|root| root.get("claudeAiOauth"))
-            .and_then(Value::as_object)
-            .context("managed Claude credential source has no OAuth object")?;
-        let expires_at = oauth
-            .get("expiresAt")
-            .and_then(Value::as_u64)
-            .context("managed Claude OAuth access expiry is unavailable")?;
-        let token = oauth
-            .get("accessToken")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty() && !value.contains(['\r', '\n', '\0']))
-            .context("managed Claude OAuth access token is unavailable")?
-            .as_bytes()
-            .to_vec();
-        Ok((token, expires_at))
-    })();
-    let (mut token, expires_at) = extracted?;
-    let now = match now_unix_millis() {
-        Ok(now) => now,
-        Err(error) => {
-            token.fill(0);
-            return Err(error);
-        }
-    };
-    if expires_at <= deadline_unix_millis || deadline_unix_millis <= now {
-        token.fill(0);
-        bail!("managed Claude OAuth access token does not cover the launch deadline");
-    }
-    let metadata = match file.metadata() {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            token.fill(0);
-            return Err(error.into());
-        }
-    };
-    let identity = credential_identity(&metadata, digest);
-    Ok((Secret::new(token), identity, expires_at))
-}
-
-#[derive(Default)]
-struct SensitiveBytes(Vec<u8>);
-
-impl std::ops::Deref for SensitiveBytes {
-    type Target = [u8];
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl Drop for SensitiveBytes {
-    fn drop(&mut self) {
-        self.0.fill(0);
-    }
-}
-
-#[derive(Deserialize)]
-struct SensitiveString(String);
-
-impl Drop for SensitiveString {
-    fn drop(&mut self) {
-        let mut bytes = std::mem::take(&mut self.0).into_bytes();
-        bytes.fill(0);
-    }
-}
-
-fn zero_json_string_values(value: &mut Value) {
-    match value {
-        Value::String(string) => {
-            let mut bytes = std::mem::take(string).into_bytes();
-            bytes.fill(0);
-        }
-        Value::Array(values) => values.iter_mut().for_each(zero_json_string_values),
-        Value::Object(values) => {
-            for (key, mut value) in std::mem::take(values) {
-                let mut key = key.into_bytes();
-                key.fill(0);
-                zero_json_string_values(&mut value);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
-fn verify_credential_source(
-    mut held: &File,
-    path: &Path,
-    expected: &CredentialIdentity,
-) -> Result<()> {
-    let observed = open_credential_file(path)?;
-    if credential_identity(&observed.metadata()?, String::new())
-        != credential_identity_without_digest(expected)
-    {
-        bail!("managed Claude credential source identity changed");
-    }
-    held.seek(SeekFrom::Start(0))?;
-    let mut bytes = SensitiveBytes::default();
-    held.take((MAX_CLAUDE_CREDENTIAL_BYTES + 1) as u64)
-        .read_to_end(&mut bytes.0)?;
-    let unchanged =
-        bytes.len() <= MAX_CLAUDE_CREDENTIAL_BYTES && sha256_hex(&bytes) == expected.digest;
-    if !unchanged {
-        bail!("managed Claude credential source changed");
-    }
-    Ok(())
-}
-
-fn credential_identity(metadata: &fs::Metadata, digest: String) -> CredentialIdentity {
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-    CredentialIdentity {
-        #[cfg(unix)]
-        device: metadata.dev(),
-        #[cfg(unix)]
-        inode: metadata.ino(),
-        length: metadata.len(),
-        modified: metadata.modified().ok(),
-        digest,
-    }
-}
-
-fn credential_identity_without_digest(identity: &CredentialIdentity) -> CredentialIdentity {
-    CredentialIdentity {
-        #[cfg(unix)]
-        device: identity.device,
-        #[cfg(unix)]
-        inode: identity.inode,
-        length: identity.length,
-        modified: identity.modified,
-        digest: String::new(),
-    }
-}
-
-fn now_unix_millis() -> Result<u64> {
-    u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())
-        .context("current time does not fit Claude deadline representation")
-}
-
-struct UniqueJson(Value);
-
-impl Drop for UniqueJson {
-    fn drop(&mut self) {
-        zero_json_string_values(&mut self.0);
-    }
-}
-
-impl<'de> Deserialize<'de> for UniqueJson {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct UniqueVisitor;
-        impl<'de> Visitor<'de> for UniqueVisitor {
-            type Value = Value;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("JSON without duplicate object keys")
-            }
-            fn visit_map<A>(self, mut access: A) -> std::result::Result<Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut guarded = UniqueJson(Value::Object(Map::new()));
-                while let Some(mut key) = access.next_key::<SensitiveString>()? {
-                    let mut value = access.next_value::<UniqueJson>()?;
-                    let map = guarded.0.as_object_mut().expect("map guard");
-                    if map.contains_key(key.0.as_str()) {
-                        return Err(A::Error::custom("duplicate JSON object key"));
-                    }
-                    let key = std::mem::take(&mut key.0);
-                    let value = std::mem::replace(&mut value.0, Value::Null);
-                    map.insert(key, value);
-                }
-                Ok(std::mem::replace(&mut guarded.0, Value::Null))
-            }
-            fn visit_seq<A>(self, mut access: A) -> std::result::Result<Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let mut guarded = UniqueJson(Value::Array(Vec::new()));
-                while let Some(mut value) = access.next_element::<UniqueJson>()? {
-                    let value = std::mem::replace(&mut value.0, Value::Null);
-                    guarded.0.as_array_mut().expect("array guard").push(value);
-                }
-                Ok(std::mem::replace(&mut guarded.0, Value::Null))
-            }
-            fn visit_bool<E>(self, value: bool) -> std::result::Result<Value, E> {
-                Ok(Value::Bool(value))
-            }
-            fn visit_i64<E>(self, value: i64) -> std::result::Result<Value, E> {
-                Ok(Value::from(value))
-            }
-            fn visit_u64<E>(self, value: u64) -> std::result::Result<Value, E> {
-                Ok(Value::from(value))
-            }
-            fn visit_f64<E>(self, value: f64) -> std::result::Result<Value, E> {
-                Ok(Value::from(value))
-            }
-            fn visit_str<E>(self, value: &str) -> std::result::Result<Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(Value::String(value.to_owned()))
-            }
-            fn visit_string<E>(self, value: String) -> std::result::Result<Value, E> {
-                Ok(Value::String(value))
-            }
-            fn visit_none<E>(self) -> std::result::Result<Value, E> {
-                Ok(Value::Null)
-            }
-            fn visit_unit<E>(self) -> std::result::Result<Value, E> {
-                Ok(Value::Null)
-            }
-        }
-        deserializer.deserialize_any(UniqueVisitor).map(UniqueJson)
-    }
 }
 
 #[cfg(test)]
@@ -862,9 +650,15 @@ mod tests {
         }
         fs::write(registry.metadata_path(), original)?;
         authority.verify_binding_unchanged()?;
-        authority.oauth_expires_at_unix_millis = now_unix_millis()?.saturating_sub(1);
+        let ClaudeCredentialSource::Local(local) = &mut authority.source else {
+            bail!("expected local Claude credential source");
+        };
+        local.oauth_expires_at_unix_millis = now_unix_millis()?.saturating_sub(1);
         assert!(authority.verify_binding_unchanged().is_err());
-        authority.oauth_expires_at_unix_millis = deadline.saturating_add(60_000);
+        let ClaudeCredentialSource::Local(local) = &mut authority.source else {
+            bail!("expected local Claude credential source");
+        };
+        local.oauth_expires_at_unix_millis = deadline.saturating_add(60_000);
         fs::write(
             authority.managed_home().join(".credentials.json"),
             fixture_credentials(

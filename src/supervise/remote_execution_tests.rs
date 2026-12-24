@@ -2329,12 +2329,17 @@ fn peer_capacity_with_activity(
 fn ssh_dispatch_recovers_authenticated_custody_with_exhausted_shared_quota() -> Result<()> {
     use crate::{
         peer_quota::PeerQuotaError,
-        supervise::account_quota::tests::{fixture as quota_fixture, prepare_ssh_budget},
+        supervise::account_quota::tests::{budget, fixture as quota_fixture, plan, prepare_ssh_budget},
     };
 
+    let plan = plan();
+    let budget = budget();
+    let record_recapture = |_: &DispatchBudgetReservation<'_>, _: &ExternalAgentCommand, _| {
+        panic!("lost-launch recovery must not admit local recapture")
+    };
     for placed in [false, true] {
         for worker_id in [None, Some("worker")] {
-            let (_quota_directory, store, mut route) = quota_fixture(10);
+            let (quota_directory, store, mut route) = quota_fixture(10);
             route.runtime = "codex".into();
             let _routes = account_quota::bind_shared_account_routes(vec![route])?;
             let fixture = Fixture::new();
@@ -2397,10 +2402,15 @@ fn ssh_dispatch_recovers_authenticated_custody_with_exhausted_shared_quota() -> 
             fixture.transport.0.lock().unwrap().lost_launch = true;
             let original = RunBudgetLedger::new(RunBudgetLimits::default())?;
             let mut first = prepare_ssh_budget(&original, &fixture.command, &metadata, worker_id);
-            let lost = dispatch(&fixture, &metadata, &|attempt| {
-                first.claim_before_ssh_launch(attempt, placed_runtime)
-            })
-            .unwrap_err();
+            let lost = first
+                .with_ssh_launch_admission(
+                    placed_runtime,
+                    &plan,
+                    &budget,
+                    &record_recapture,
+                    |admit, _| dispatch(&fixture, &metadata, admit),
+                )
+                .unwrap_err();
             assert!(launch_may_have_started(&lost), "{lost:#}");
             assert_eq!(
                 inspect_journal_launch_custody(&fixture.repo, &journal_id)?,
@@ -2428,17 +2438,91 @@ fn ssh_dispatch_recovers_authenticated_custody_with_exhausted_shared_quota() -> 
                     panic!("submitted recovery must not query fresh capacity")
                 });
             }
+            let placed_runtime = metadata.placed_ssh_runtime(&identity.assignment_id, worker_id);
             let mut recovery =
                 prepare_ssh_budget(&restarted, &fixture.command, &metadata, worker_id);
-            let run = dispatch(&fixture, &metadata, &|_| {
-                panic!("submitted recovery must not readmit the original claim")
-            })?;
-            assert!(!run.publishable);
-            recovery.settle_invoked_without_usage()?;
-            assert_eq!(
-                inspect_journal_launch_custody(&fixture.repo, &journal_id)?,
-                LaunchCustody::Cleaned
-            );
+            {
+                // Final settlement uses the journal's authenticated attempt
+                // binding. It reserves nothing, and only the trusted observer's
+                // allowance units (never remote counters) can settle the hold.
+                use crate::supervise::account_quota::SshSettlement;
+                let before = store.reserve(1, 12, 1, crate::budget_ledger::unix_now()?);
+                assert_eq!(before, Err(PeerQuotaError::QuotaExhausted));
+                assert_eq!(
+                    settle_recorded_quota_attempt(
+                        &fixture.repo,
+                        &identity,
+                        &restarted.shared_account
+                    )?,
+                    SshSettlement::AwaitingObservation
+                );
+                store.record_observed_usage(
+                    crate::peer_quota::PeerUsageSettlement {
+                        account_id: claim.account_id,
+                        host_id: claim.host_id,
+                        reservation_id: claim.reservation_id,
+                        actual_units: 10,
+                    },
+                    crate::budget_ledger::unix_now()?,
+                )?;
+                let run = recovery.with_ssh_launch_admission(
+                    placed_runtime,
+                    &plan,
+                    &budget,
+                    &record_recapture,
+                    |_, _| {
+                        dispatch(&fixture, &metadata, &|_| {
+                            panic!("submitted recovery must not readmit the original claim")
+                        })
+                    },
+                )?;
+                assert!(!run.publishable);
+                recovery.settle_invoked_without_usage()?;
+                assert_eq!(
+                    inspect_journal_launch_custody(&fixture.repo, &journal_id)?,
+                    LaunchCustody::Cleaned
+                );
+                let authority: Value = serde_json::from_slice(&std::fs::read(
+                    quota_directory.path().join("peer-quota-authority.json"),
+                )?)?;
+                assert_eq!(
+                    authority["ledger"]["accounts"]["1"]["settlements"]
+                        [claim.reservation_id.to_string()]["settlement"]["actual_units"],
+                    10,
+                    "dispatch recovery applied the observation before any explicit retry"
+                );
+                let SshSettlement::Settled(receipt) = settle_recorded_quota_attempt(
+                    &fixture.repo,
+                    &identity,
+                    &restarted.shared_account,
+                )?
+                else {
+                    panic!("trusted observation must settle the recovered attempt");
+                };
+                assert_eq!(receipt.settlement.actual_units, 10);
+                assert_eq!(
+                    settle_recorded_quota_attempt(
+                        &fixture.repo,
+                        &identity,
+                        &restarted.shared_account
+                    )?,
+                    SshSettlement::Settled(receipt),
+                    "exact replay"
+                );
+                // An identity without a journal has no claim to settle.
+                let other = SshDispatchIdentity {
+                    run_id: "never-dispatched".into(),
+                    ..identity.clone()
+                };
+                assert_eq!(
+                    settle_recorded_quota_attempt(
+                        &fixture.repo,
+                        &other,
+                        &restarted.shared_account
+                    )?,
+                    SshSettlement::NoClaim
+                );
+            }
             {
                 let observed = fixture.transport.0.lock().unwrap();
                 assert_eq!(observed.stages.len(), 1);

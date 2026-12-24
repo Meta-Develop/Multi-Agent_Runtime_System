@@ -590,6 +590,12 @@ impl SupervisedSshHost {
         recapture_admission: Option<&LocalRecaptureAdmission<'_>>,
     ) -> Result<ExternalAgentRun> {
         let custody = std::cell::Cell::new(LaunchCustody::NotStarted);
+        let settle_identity = identity.clone();
+        let claim_attempted = std::cell::Cell::new(false);
+        let before_launch = |attempt: QuotaAttempt| {
+            claim_attempted.set(true);
+            before_launch(attempt)
+        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if self.peer_assignment.as_ref().is_some_and(|request| {
                 !self.matches_assignment(&identity.assignment_id, identity.worker_id.as_deref())
@@ -619,12 +625,17 @@ impl SupervisedSshHost {
                         .as_ref()
                         .map_or(Ok(()), |request| self.admit_new_peer_launch(request))
                 },
-                before_launch,
+                &before_launch,
                 &custody,
                 recapture_admission,
             )
         }))
         .unwrap_or_else(|_| Err(anyhow!("SSH coordinator panicked")));
+        // A claim may exist whenever this dispatch attempted one, or when
+        // recovery re-entered a journal that may already have launched.
+        if claim_attempted.get() || custody.get() != LaunchCustody::NotStarted {
+            confirm_recorded_settlement(repo, &settle_identity);
+        }
         result.map_err(|error| match custody.get() {
             LaunchCustody::NotStarted => error,
             launched => error.context(launched),
@@ -1848,6 +1859,85 @@ fn inspect_journal_launch_custody(repo: &Path, journal_id: &str) -> Result<Launc
 
     let journal = RemoteJournal::inspect_published_instance(auth, journal_id)?;
     journal_launch_custody(&journal)
+}
+
+/// Authenticated quota-attempt digest recorded by this identity's durable
+/// journal, or `None` when no intent was ever published. The digest comes only
+/// from the signed intent (never from remote bytes); intents written before the
+/// digest was recorded used the identity-only digest.
+fn recorded_quota_attempt(
+    repo: &Path,
+    identity: &SshDispatchIdentity,
+) -> Result<Option<QuotaAttempt>> {
+    let journal_id = identity.journal_id()?;
+    let auth = repository_authenticator_key_only(repo)?;
+    if RemoteJournal::instance_is_absent(&auth, &journal_id)? {
+        return Ok(None);
+    }
+    let journal = RemoteJournal::inspect_published_instance(auth, &journal_id)?;
+    let (intent, _) = replay_journal(&journal)?;
+    if intent.identity != *identity {
+        bail!("SSH history identity differs from the requested settlement identity");
+    }
+    Ok(Some(match intent.quota_attempt {
+        Some(digest) => digest,
+        None => crate::artifacts::state_auth::sha256_bytes(&serde_json::to_vec(identity)?),
+    }))
+}
+
+/// Recover the coordinator's final allowance settlement for one SSH identity
+/// through its existing attempt binding. Reserves nothing, so replaying it on
+/// recovery, after a restart or after a lost reply cannot mint new allowance.
+pub(super) fn settle_recorded_quota_attempt(
+    repo: &Path,
+    identity: &SshDispatchIdentity,
+    shared: &super::account_quota::SharedAccountDispatch,
+) -> Result<super::account_quota::SshSettlement> {
+    let Some(attempt) = recorded_quota_attempt(repo, identity)? else {
+        return Ok(super::account_quota::SshSettlement::NoClaim);
+    };
+    Ok(shared.settle_attempt(attempt)?)
+}
+
+thread_local! {
+    static SETTLEMENT_SINK: std::cell::RefCell<Option<super::account_quota::SharedAccountDispatch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Scoped, thread-local route to the run's shared-account custody, installed by
+/// code around an SSH dispatch. It is never plan or environment input.
+#[derive(Debug)]
+pub(super) struct SettlementSinkGuard {
+    previous: Option<super::account_quota::SharedAccountDispatch>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for SettlementSinkGuard {
+    fn drop(&mut self) {
+        SETTLEMENT_SINK.with(|slot| *slot.borrow_mut() = self.previous.take());
+    }
+}
+
+pub(super) fn install_settlement_sink(
+    shared: super::account_quota::SharedAccountDispatch,
+) -> SettlementSinkGuard {
+    SettlementSinkGuard {
+        previous: SETTLEMENT_SINK.with(|slot| slot.replace(Some(shared))),
+        _thread: std::marker::PhantomData,
+    }
+}
+
+/// Best-effort confirmation after a dispatch. It cannot change the dispatch
+/// result and is not evidence of usage: an absent observation, unreachable
+/// authority or stale snapshot only leaves the authority hold in place for the
+/// next recovery or trusted observation.
+fn confirm_recorded_settlement(repo: &Path, identity: &SshDispatchIdentity) {
+    let Some(shared) = SETTLEMENT_SINK.with(|slot| slot.borrow().clone()) else {
+        return;
+    };
+    if let Err(error) = settle_recorded_quota_attempt(repo, identity, &shared) {
+        eprintln!("shared account SSH settlement could not be confirmed: {error:#}");
+    }
 }
 
 fn pre_trust_launch_custody(repo: &Path, journal_id: &str) -> LaunchCustody {

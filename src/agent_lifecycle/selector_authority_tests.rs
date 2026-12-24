@@ -328,7 +328,37 @@ fn historical_record(repo: &Path) -> AgentProcessRecord {
         argv: argv(),
         launch_timestamp_ms: 1,
         mechanical_executor: None,
+        interactive: None,
     }
+}
+
+#[test]
+fn interactive_registration_carries_no_supervisor_assignment_authority() -> Result<()> {
+    let temp = TempDir::new()?;
+    let mut record = historical_record(temp.path());
+    record.role = "supervise".into();
+    record.argv = vec!["mars".into(), "supervise".into()];
+    assert!(record.launch_authority()?.may_delegate);
+    record.interactive = Some(crate::execution_backend::InteractiveProcess {
+        socket_path: temp.path().join("test.sock"),
+        instance: "tmux-test".into(),
+        agent_id: "test-agent".into(),
+        generation: "g-test".into(),
+        target: "%1".into(),
+    });
+    assert!(record.launch_authority().is_err());
+    let encoded = serde_json::to_value(&record)?;
+    assert_eq!(encoded["launch_authority"]["may_delegate"], false);
+    assert_eq!(encoded["launch_authority"]["may_write"], false);
+    assert_eq!(
+        encoded["launch_authority"]["source"],
+        "operator_managed_interactive"
+    );
+    assert_eq!(
+        serde_json::from_value::<AgentProcessRecord>(encoded)?,
+        record
+    );
+    Ok(())
 }
 
 #[test]

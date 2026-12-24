@@ -1,0 +1,21 @@
+//! Host-owned, account-bound VM CAM metadata capability.
+//!
+//! The VM bridge must forward a private session capability rather than the
+//! unrestricted host authority socket. Provider refresh/login state stays in CAM.
+//! A metadata bridge alone never establishes provider execution readiness.
+
+pub use coding_agent_manager_lib::account_authority::vm_bridge::{
+    execution_support, prepare_session, VmCamCatalog, VmCamError, VmCamExecutionSupport,
+    VmCamReadiness, VmCamSession,
+};
+
+#[cfg(target_os = "macos")]
+mod host_relay;
+mod route;
+#[cfg(target_os = "macos")]
+pub(crate) use route::prepare_bridge_observation;
+#[cfg(target_os = "linux")]
+pub(crate) use route::{
+    active_catalog, active_relay, bind_run_from_stdin, read_doctor_observation, DoctorObservation,
+    GuestRelay,
+};

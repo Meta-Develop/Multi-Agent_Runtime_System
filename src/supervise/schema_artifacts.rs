@@ -2282,6 +2282,7 @@ fn run_budget_report_schema_value() -> serde_json::Value {
             "new_dispatch_allowed"
         ],
         "properties": {
+            "depth_budget": depth_runtime_budget_schema_value(),
             "pricing_contract": {"oneOf": [{"type": "null"}, pricing_provenance::contract_schema_value()]},
             "charges": {"type": "array", "items": pricing_provenance::charge_schema_value(agent_role_schema_value())},
             "dispatch_bindings": dispatch_budget_bindings_schema_value(),
@@ -2410,6 +2411,60 @@ fn run_budget_report_schema_value() -> serde_json::Value {
                         "missing_actual_cost"
                     ]
                 }
+            }
+        }
+    })
+}
+
+fn depth_runtime_budget_schema_value() -> serde_json::Value {
+    let number = json!({"type": "integer", "minimum": 0});
+    let positive = json!({"type": "integer", "minimum": 1});
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["split", "scopes", "reservations"],
+        "properties": {
+            "split": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["depth", "parent_budget_tokens", "required_tokens", "levels", "reserve_tokens"],
+                "properties": {
+                    "depth": positive,
+                    "parent_budget_tokens": positive,
+                    "required_tokens": positive,
+                    "levels": {"type": "array", "minItems": 1, "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["level", "role", "nodes", "auditors", "tokens_per_node", "tokens_per_auditor", "level_tokens"],
+                        "properties": {
+                            "level": positive,
+                            "role": {"enum": ["coordinator", "worker"]},
+                            "nodes": positive,
+                            "auditors": number,
+                            "tokens_per_node": number,
+                            "tokens_per_auditor": number,
+                            "level_tokens": number
+                        }
+                    }},
+                    "reserve_tokens": number
+                }
+            },
+            "scopes": {"type": "array", "minItems": 1, "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["level", "role", "task_ids", "parent_id", "tokens"],
+                "properties": {
+                    "level": positive,
+                    "role": agent_role_schema_value(),
+                    "task_ids": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+                    "parent_id": {"type": ["string", "null"]},
+                    "tokens": positive
+                }
+            }},
+            "reservations": {
+                "type": "object",
+                "additionalProperties": false,
+                "patternProperties": {"^[1-9][0-9]*$": number}
             }
         }
     })

@@ -178,6 +178,9 @@ struct DispatchBudgetReservation<'a> {
     state: DispatchBudgetReservationState,
 }
 
+#[path = "depth_budget.rs"]
+mod depth_budget;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DispatchUsageReliability {
     Reliable,
@@ -321,6 +324,15 @@ impl DispatchBudgetReservation<'_> {
         // The SSH transport records a textual no-start receipt. Retain the typed
         // fence refusal for checkpoint handling once custody confirms no launch.
         let weekly_refusal = std::cell::Cell::new(None);
+        // Settlement recovery reuses each attempt's durable binding, so recovery
+        // never reserves again. Only configured routes can hold shared allowance.
+        let _settlement = self
+            .ledger
+            .shared_account
+            .is_configured()
+            .then(|| {
+                remote_execution::install_settlement_sink(self.ledger.shared_account.clone())
+            });
         let owner = RefCell::new(self);
         dispatch(
             &|attempt| match owner
@@ -475,6 +487,11 @@ impl DispatchBudgetReservation<'_> {
         }
         if self.ledger.dispatch_stopped() {
             bail!("run budget stopped before provider invocation");
+        }
+        if launch_runtime != SupervisorRuntime::Fake {
+            self.ledger
+                .require_depth_grant(self.reservation.id)
+                .context("runtime has no enforced live token grant for this depth allocation")?;
         }
         if launch_runtime != SupervisorRuntime::Fake && self.pricing.is_some() {
             let current = self.pricing_model.as_deref().and_then(|model| {

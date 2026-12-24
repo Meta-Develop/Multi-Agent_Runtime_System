@@ -24,6 +24,16 @@ pub(crate) mod tests;
 pub(crate) struct SelectedLaunch(RefCell<ExternalLaunchCustody>);
 
 impl SelectedLaunch {
+    pub(crate) fn prepare_vm_claude<T>(
+        catalog: &crate::macos_vm_cam::VmCamCatalog,
+        admission: Option<LaunchAdmission<'_>>,
+        construct: impl FnOnce() -> Result<(T, Vec<CredentialEnvironmentInput>)>,
+    ) -> Result<(Self, T)> {
+        let (custody, material) =
+            Self::operation(&catalog.binding, admission)?.prepare_vm_claude(catalog, construct)?;
+        Ok((Self(RefCell::new(custody)), material))
+    }
+
     fn operation(
         binding: &SelectedAccountBinding,
         admission: Option<LaunchAdmission<'_>>,

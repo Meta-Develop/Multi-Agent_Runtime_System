@@ -15,7 +15,7 @@ use std::{
 };
 
 fn fixture() -> (tempfile::TempDir, PeerQuotaStore) {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let store = PeerQuotaStore::new(
         directory.path(),
@@ -316,4 +316,108 @@ fn forced_command_settles_trusted_usage_against_one_account_and_replays_original
     // The account still has margin, but an observed dispatch overrun latches
     // admission for this quota window.
     assert_eq!(call(13, reserve(1))["Err"], "QuotaExhausted");
+}
+
+#[test]
+fn forced_command_settles_by_attempt_for_two_requesters_without_amounts_or_new_reserves() {
+    let (directory, store) = fixture();
+    let call = |host, operation: Value| {
+        reply(spawn(
+            directory.path(),
+            host,
+            &json!({"authority": {"authority_id": 7, "generation": 1}, "operation": operation}),
+        ))["result"]
+            .clone()
+    };
+    let state = directory.path().join("peer-quota-authority.json");
+    let reserve = |host| {
+        let reserved = call(host, json!({"Reserve": {"account_id": 1, "units": 10}}));
+        serde_json::from_value::<PeerAdmissionRequest>(reserved["Ok"]["Reserved"].clone()).unwrap()
+    };
+    let (attempt_a, attempt_b) = ([41_u8; 32], [42_u8; 32]);
+    let (a, b) = (reserve(11), reserve(12));
+    assert_eq!(
+        call(13, reserve_units(6))["Err"],
+        "QuotaExhausted",
+        "two requesters share one account limit"
+    );
+    assert_eq!(
+        call(11, json!({"ClaimAttempt": [a, attempt_a]}))["Ok"],
+        "Done"
+    );
+    assert_eq!(
+        call(12, json!({"ClaimAttempt": [b, attempt_b]}))["Ok"],
+        "Done"
+    );
+
+    let settle =
+        |attempt: [u8; 32]| json!({"SettleAttempt": {"account_id": 1, "attempt": attempt}});
+    let before = std::fs::read(&state).unwrap();
+    // Lost reply or coordinator restart: recovery needs only the attempt digest.
+    assert_eq!(
+        call(11, settle(attempt_a)),
+        json!({"Ok": {"Settlement": null}})
+    );
+    assert_eq!(
+        call(12, settle(attempt_b)),
+        json!({"Ok": {"Settlement": null}})
+    );
+    assert_eq!(call(12, settle(attempt_a))["Err"], "ReservationUnknown");
+    assert_eq!(call(11, settle([0; 32]))["Err"], "InvalidRequest");
+    assert_eq!(
+        call(
+            11,
+            json!({"SettleAttempt": {"account_id": 2, "attempt": attempt_a}})
+        )["Err"],
+        "AuthorityMismatch"
+    );
+    assert_eq!(call(13, reserve_units(6))["Err"], "QuotaExhausted");
+    assert_eq!(std::fs::read(&state).unwrap(), before);
+
+    // A usage amount is not part of the closed wire schema.
+    let forged = spawn(
+        directory.path(),
+        11,
+        &json!({
+            "authority": {"authority_id": 7, "generation": 1},
+            "operation": {"SettleAttempt": {"account_id": 1, "attempt": attempt_a, "actual_units": 0}}
+        }),
+    )
+    .wait_with_output()
+    .unwrap();
+    assert!(!forged.status.success());
+    assert_eq!(std::fs::read(&state).unwrap(), before);
+
+    let observe = |request: PeerAdmissionRequest, actual_units| {
+        store
+            .record_observed_usage(
+                PeerUsageSettlement {
+                    account_id: request.account_id,
+                    host_id: request.host_id,
+                    reservation_id: request.reservation_id,
+                    actual_units,
+                },
+                now(),
+            )
+            .unwrap();
+    };
+    observe(a, 3);
+    let original = call(11, settle(attempt_a));
+    let receipt: PeerUsageReceipt =
+        serde_json::from_value(original["Ok"]["Settlement"].clone()).unwrap();
+    assert_eq!(receipt.settlement.actual_units, 3);
+    assert_eq!(receipt.combined_used_units, 3);
+    assert_eq!(receipt.remaining_reserved_units, 10, "B remains held");
+    let after = std::fs::read(&state).unwrap();
+    assert_eq!(call(11, settle(attempt_a)), original, "exact replay");
+    assert_eq!(std::fs::read(&state).unwrap(), after);
+    assert_eq!(
+        call(12, settle(attempt_b)),
+        json!({"Ok": {"Settlement": null}}),
+        "A's observation cannot settle B"
+    );
+}
+
+fn reserve_units(units: u64) -> Value {
+    json!({"Reserve": {"account_id": 1, "units": units}})
 }

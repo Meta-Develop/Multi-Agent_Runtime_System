@@ -265,6 +265,10 @@ fn bind_test_below_floor_review_auditor() -> Result<(
 /// `grok models` observations and retain a private evidence gap when the
 /// optional Cursor catalog cannot be observed.
 pub(super) fn advertised_catalogs_for_launch(repo: &Path) -> Result<AdvertisedCatalogSet> {
+    #[cfg(target_os = "linux")]
+    if super::scheduler::vm_cam_catalog_for_selection()?.is_some() {
+        return Ok(AdvertisedCatalogSet::empty());
+    }
     #[cfg(test)]
     {
         let _ = repo;
@@ -1557,6 +1561,7 @@ fn initialize_supervisor_selection_with_task_binding(
                         .collect();
                 }
             }
+            constrain_depth_budget_runtimes(&mut input, role, quota_ledger)?;
             ensure_configured_secondary_quota_parity(&mut input, role, quota_context)?;
             role_base_forbidden = Some(input.constraints.forbidden_runtimes.clone());
             role_base_pools = Some(input.pools.clone());
@@ -2042,7 +2047,10 @@ impl SupervisorAutomaticSelectionState {
             if event_id == root_assignment_id && event.parent_assignment_id.is_none() {
                 root_events.push(event);
             } else if event.role == AgentRole::Worker
-                && event.primary_cause == SupervisorSelectionEventCause::Retry
+                && matches!(
+                    event.primary_cause,
+                    SupervisorSelectionEventCause::Initial | SupervisorSelectionEventCause::Retry
+                )
                 && event.parent_assignment_id.as_deref() == Some(root_assignment_id)
                 && self
                     .assignment_shapes
@@ -2153,11 +2161,21 @@ impl SupervisorAutomaticSelectionState {
             .and_then(|decision| decision.choice.as_ref())
             .map(|choice| &choice.candidate);
         for (child_assignment_id, mut child_events) in child_chains {
-            child_events.sort_by_key(|event| (event.attempt, event.role));
+            child_events.sort_by_key(|event| {
+                (
+                    event.attempt,
+                    event.role,
+                    event.primary_cause == SupervisorSelectionEventCause::Retry,
+                )
+            });
             let mut child_previous: Option<CandidateKey> = None;
             let mut child_previous_key = None;
             for event in child_events {
-                let key = (event.attempt, event.role);
+                let key = (
+                    event.attempt,
+                    event.role,
+                    event.primary_cause == SupervisorSelectionEventCause::Retry,
+                );
                 if child_previous_key == Some(key) {
                     bail!(
                         "completed automatic-selection events duplicate attempt {} for child worker '{}'",
@@ -2237,6 +2255,13 @@ impl SupervisorAutomaticSelectionState {
                         supplied_previous.effort,
                     );
                 }
+                // A recorded fail-closed decision is useful evidence and has
+                // no binding to commit to the manager or to a sibling.
+                if event.provenance.status == DecisionStatus::FailClosed
+                    && event.provenance.choice.is_none()
+                {
+                    continue;
+                }
                 let choice = match executable_choice(&event.provenance, runtime, event.role)? {
                     ExecutableChoiceResolution::Executable(choice) => choice,
                     ExecutableChoiceResolution::PreflightFailure(failure) => {
@@ -2258,7 +2283,9 @@ impl SupervisorAutomaticSelectionState {
                         .is_none_or(|root_attempt| event.attempt >= root_attempt)
                     && latest_applied_child_worker_attempt
                         .is_none_or(|applied_attempt| event.attempt >= applied_attempt);
-                if applies_to_current_cycle {
+                if applies_to_current_cycle
+                    && event.primary_cause == SupervisorSelectionEventCause::Retry
+                {
                     latest_applied_child_worker_attempt = Some(event.attempt);
                     bindings
                         .model_overrides
@@ -2599,6 +2626,7 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
             }
         }
         merge_this_run_outcomes_into_input(&mut input, &state.this_run_outcomes);
+        constrain_depth_budget_runtimes(&mut input, role, state.quota_ledger.as_ref())?;
 
         let routing_policy = previous.routing_policy.as_ref();
         let mut decision = select_with_live_switch_cost_for_policy(&input, routing_policy)
@@ -2614,10 +2642,11 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
         let choice = match executable_choice(&decision, runtime, role)? {
             ExecutableChoiceResolution::Executable(choice) => choice,
             ExecutableChoiceResolution::PreflightFailure(failure) => {
-                bail!(
-                    "automatic selector replay failed preflight: {}",
-                    failure.message
-                )
+                return Err(SelectorReplayRefusal {
+                    provenance: Box::new(decision),
+                    message: failure.message,
+                }
+                .into());
             }
         };
         crate::selection::routing_policy::seal_selected_candidate(role.as_str(), &decision)?;
@@ -2640,6 +2669,98 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
         overrides,
         runtime_overrides,
         decisions,
+    })
+}
+
+fn constrain_depth_budget_runtimes(
+    input: &mut SelectionInput,
+    role: AgentRole,
+    ledger: Option<&RunBudgetLedger>,
+) -> Result<()> {
+    let Some(ledger) = ledger else { return Ok(()) };
+    if ledger.has_depth_budget()? {
+        input.constraints.forbidden_runtimes.extend(
+            input
+                .catalogs
+                .iter()
+                .filter(|catalog| {
+                    let runtime = runtime_from_name(&catalog.runtime).ok();
+                    !depth_budget_runtime_supported(role, runtime)
+                })
+                .map(|catalog| catalog.runtime.clone()),
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn depth_budget_runtime_supported(
+    role: AgentRole,
+    runtime: Option<SupervisorRuntime>,
+) -> bool {
+    match role {
+        AgentRole::ChildOrchestrator => runtime == Some(SupervisorRuntime::Codex),
+        // Claude Code can bind a managed Worker reservation, but its relay
+        // does not enforce that reservation's token grant during dispatch.
+        AgentRole::Auditor | AgentRole::Worker => matches!(
+            runtime,
+            Some(SupervisorRuntime::Codex | SupervisorRuntime::GeminiCli)
+        ),
+        _ => true,
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("automatic selector replay failed preflight: {message}")]
+pub(super) struct SelectorReplayRefusal {
+    provenance: Box<SelectionProvenance>,
+    message: String,
+}
+
+pub(super) fn nested_worker_selection_refusal(
+    error: &anyhow::Error,
+    parent_id: &str,
+    worker_id: &str,
+    attempt: usize,
+    primary_cause: SupervisorSelectionEventCause,
+) -> Option<SupervisorSelectionEvent> {
+    let refusal = error.downcast_ref::<SelectorReplayRefusal>()?;
+    (refusal.provenance.status == DecisionStatus::FailClosed && refusal.provenance.choice.is_none())
+        .then(|| SupervisorSelectionEvent {
+            assignment_id: Some(worker_id.to_string()),
+            parent_assignment_id: Some(parent_id.to_string()),
+            attempt,
+            role: AgentRole::Worker,
+            primary_cause,
+            provenance: refusal.provenance.as_ref().clone(),
+        })
+}
+
+pub(super) fn write_launch_selection_receipt(
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    relative: &Path,
+    selection: std::result::Result<&[SupervisorSelectionEvent], &anyhow::Error>,
+) -> Result<()> {
+    let receipt = match selection {
+        Ok([]) => return Ok(()),
+        Ok(events) => json!({
+            "schema": "mars.launch_selection_receipt.v1",
+            "decisions": events
+        }),
+        Err(error) => json!({
+            "schema": "mars.launch_selection_receipt.v1",
+            "error": error.to_string(),
+            "provenance": error.downcast_ref::<SelectorReplayRefusal>()
+                .map(|refusal| refusal.provenance.as_ref()),
+        }),
+    };
+    with_supervisor_artifacts(artifacts, |writer, _| {
+        write_artifact_json(
+            writer,
+            relative,
+            &receipt,
+            MAX_SUPERVISOR_REPORT_BYTES,
+            ArtifactFileDisposition::PrivateEvidence,
+        )
     })
 }
 
@@ -3102,10 +3223,7 @@ pub(super) fn select_authored_review_lens(
             .unwrap_or((0, None));
         pool.pool_pressure_basis_points = pressure_bp;
         pool.reset_remaining_basis_points = reset_bp;
-        pool.observation_revision = format!(
-            "account-observe-sha256:{}",
-            crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(observation)?)
-        );
+        pool.observation_revision = account_observation_revision(observation)?;
     }
     input.operational_observations = Some(live_operational_observations(&input));
     let mut decision = select_with_live_switch_cost_for_policy(&input, Some(receipt))?;
@@ -3135,15 +3253,15 @@ pub(super) fn select_authored_review_lens(
             )
         })?;
     let authority = match account {
-        ReviewLensAccount::Selected { observation, .. } => ReviewLensAuthority::Selected(Box::new(
-            crate::selection::routing_policy::SelectedLaunchRequest::from_observation(
+        ReviewLensAccount::Selected { observation, .. } => {
+            ReviewLensAuthority::Selected(Box::new(selected_launch_from_account_observation(
                 choice.candidate.clone(),
                 observation,
                 &receipt.frozen,
                 receipt.features.clone(),
                 None,
-            )?,
-        )),
+            )?))
+        }
         ReviewLensAccount::LocalAuth { run_id } => ReviewLensAuthority::LocalAuth {
             run_id: run_id.to_string(),
         },
@@ -4264,7 +4382,7 @@ fn select_account_intake_for_role_with_assessment_and_forbidden(
     Option<crate::selection::routing_policy::SelectedLaunchRequest>,
     SelectionProvenance,
 )> {
-    use crate::selection::routing_policy::{RoutingPolicyReceipt, SelectedLaunchRequest};
+    use crate::selection::routing_policy::RoutingPolicyReceipt;
     let receipt = RoutingPolicyReceipt {
         frozen: frozen.clone(),
         role: role.as_str().to_string(),
@@ -4310,7 +4428,7 @@ fn select_account_intake_for_role_with_assessment_and_forbidden(
         .iter()
         .find(|(runtime, _)| runtime_name(*runtime) == candidate.runtime)
         .context("selected runtime has no account observation")?;
-    let selected = SelectedLaunchRequest::from_observation(
+    let selected = selected_launch_from_account_observation(
         candidate,
         observation,
         frozen,
@@ -5884,6 +6002,7 @@ fn catalogs_from_account_observation(
     task: &TaskProfile,
     priors: &selection::PriorDataset,
 ) -> Result<Vec<RuntimeCatalog>> {
+    let vm_metadata = vm_cam_revision_metadata(observation)?;
     let mapped = runtime_from_account_provider(&observation.binding.provider_id)?;
     if mapped != runtime_name(selected_runtime) {
         bail!(
@@ -5908,14 +6027,16 @@ fn catalogs_from_account_observation(
                 &observation.binding,
             )
             .map_err(|error| anyhow!("account observation models failed validation: {error}"))?;
-            Ok(vec![runtime_catalog_from_observed_models(
+            let mut catalog = runtime_catalog_from_observed_models(
                 mapped,
                 &observation.binding,
                 content,
                 observation.observed_at.clone(),
                 task,
                 priors,
-            )?])
+            )?;
+            catalog.revision.push_str(&vm_metadata);
+            Ok(vec![catalog])
         }
         _ => Ok(vec![RuntimeCatalog {
             runtime: mapped.to_string(),
@@ -5927,6 +6048,50 @@ fn catalogs_from_account_observation(
             models: Vec::new(),
         }]),
     }
+}
+
+/// Keep the ordinary account observation digest and source provenance intact.
+/// The separate envelope digest also binds the authenticated host authority.
+#[cfg(target_os = "linux")]
+fn vm_cam_revision_metadata(observation: &AccountObserveResult) -> Result<String> {
+    let Some(catalog) = super::scheduler::vm_cam_catalog_for_selection()? else {
+        return Ok(String::new());
+    };
+    let (_, expected) = super::scheduler::vm_cam_observation_from_catalog(&catalog)?;
+    if observation != &expected {
+        bail!("selection observation differs from the frozen VM CAM catalog");
+    }
+    Ok(format!(";vm-cam-catalog-sha256={}", catalog.sha256))
+}
+
+#[cfg(target_os = "linux")]
+fn account_observation_revision(observation: &AccountObserveResult) -> Result<String> {
+    Ok(format!(
+        "account-observe-sha256:{}{}",
+        crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(observation)?),
+        vm_cam_revision_metadata(observation)?,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn selected_launch_from_account_observation(
+    candidate: CandidateKey,
+    observation: &AccountObserveResult,
+    policy: &crate::selection::routing_policy::FrozenRoutingPolicy,
+    features: crate::selection::routing_policy::TaskRoutingFeatures,
+    control_transport: Option<crate::selection::routing_policy::ControlTransport>,
+) -> Result<crate::selection::routing_policy::SelectedLaunchRequest> {
+    let mut selected = crate::selection::routing_policy::SelectedLaunchRequest::from_observation(
+        candidate,
+        observation,
+        policy,
+        features,
+        control_transport,
+    )?;
+    selected
+        .catalog_revision
+        .push_str(&vm_cam_revision_metadata(observation)?);
+    Ok(selected)
 }
 
 #[cfg(target_os = "linux")]
@@ -6176,8 +6341,6 @@ fn account_observation_primary_pool(
     admission: &SupervisorAdmissionPolicyInput,
     observation: &AccountObserveResult,
 ) -> Result<RuntimePoolState> {
-    let observation_bytes = serde_json::to_vec(observation)
-        .context("failed to normalize account observation for selection")?;
     let (pressure, reset_remaining, provenance) = match observation.quota.as_ref() {
         Some(category) if matches!(category.outcome, ObservationOutcome::Observed) => {
             match category
@@ -6218,10 +6381,7 @@ fn account_observation_primary_pool(
         exhausted: false,
         exhaustion_behavior: None,
         authorized_alternatives: Vec::new(),
-        observation_revision: format!(
-            "account-observe-sha256:{}",
-            crate::artifacts::state_auth::sha256_hex(&observation_bytes)
-        ),
+        observation_revision: account_observation_revision(observation)?,
         observation_source: None,
         admission_provenance: provenance.to_string(),
         failover_provenance: None,
@@ -7061,7 +7221,7 @@ pub(super) fn build_assignment_selection_ledger(
         for role in assignment_ledger_roles(assignment) {
             if role == AgentRole::Worker && !assignment.worker_assignments.is_empty() {
                 if let Some(sibling_entries) =
-                    mixed_nested_worker_ledger_entries(assignment, decisions, runtime, plan)
+                    nested_worker_ledger_entries(assignment, decisions, runtime, plan)
                 {
                     entries.extend(sibling_entries);
                     continue;
@@ -7834,7 +7994,7 @@ fn current_cycle_nested_worker_event<'a>(
     })
 }
 
-fn mixed_nested_worker_ledger_entries(
+fn nested_worker_ledger_entries(
     assignment: &OrchestratorAssignment,
     decisions: &[SupervisorSelectionEvent],
     runtime: SupervisorRuntime,
@@ -7848,12 +8008,17 @@ fn mixed_nested_worker_ledger_entries(
         .iter()
         .filter(|worker| worker.role == AgentRole::Worker)
         .collect();
-    if authored_workers.len() < 2 {
-        return None;
-    }
     let latest_parent_cycle_start =
         latest_parent_cycle_start_for_worker(decisions, assignment.id.as_str());
-    let baseline = baseline_worker_event_for_parent(decisions, assignment.id.as_str());
+    let per_worker_selection = decisions.iter().any(|event| {
+        event.primary_cause == SupervisorSelectionEventCause::Initial
+            && event.role == AgentRole::Worker
+            && event.parent_assignment_id.as_deref() == Some(assignment.id.as_str())
+            && latest_parent_cycle_start.is_none_or(|cycle_start| event.attempt >= cycle_start)
+    });
+    let baseline = (!per_worker_selection)
+        .then(|| baseline_worker_event_for_parent(decisions, assignment.id.as_str()))
+        .flatten();
     let resolved: Vec<(&WorkerAssignment, Option<&SupervisorSelectionEvent>)> = authored_workers
         .into_iter()
         .map(|worker| {
@@ -7878,7 +8043,7 @@ fn mixed_nested_worker_ledger_entries(
             ))
         })
         .collect();
-    if distinct_bindings.len() < 2 {
+    if !per_worker_selection && distinct_bindings.len() < 2 {
         return None;
     }
     Some(
@@ -7935,7 +8100,7 @@ fn category_override_from_plan(
         .assignments
         .iter()
         .find(|assignment| assignment.id == assignment_id)?;
-    if role == AgentRole::Worker {
+    if role == AgentRole::Worker && assignment.role != AgentRole::Worker {
         return assignment
             .worker_assignments
             .iter()
@@ -14633,6 +14798,7 @@ pub(super) mod tests {
             ],
             launch_timestamp_ms: 1,
             mechanical_executor: None,
+            interactive: None,
         };
         let registry_record = serde_json::to_vec(&worker_record)?;
         let select = |lens: &ReviewLensConfig, catalog: &RuntimeModelCatalog, run_id: &str| {
@@ -15706,6 +15872,157 @@ pub(super) mod tests {
             .unwrap()
             .push("high".into());
         assert_eq!(build(&cache)?, cached_source);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vm_cam_intake_decision_and_preflight_retain_exact_efforts_and_host_digest() -> Result<()> {
+        use crate::selection::routing_policy::{load_routing_policy, RoutingPolicyReceipt};
+        use coding_agent_manager_lib::account_authority::{
+            ModelAccessOutcome, ModelCatalogSourceKind,
+        };
+
+        let mut observation = qualified_account_fixture("claude-code", "claude-sonnet-4-6", "high");
+        let content = observation
+            .models
+            .as_mut()
+            .unwrap()
+            .content
+            .as_mut()
+            .unwrap();
+        content.models[0].access = ModelAccessOutcome::UnknownAccess;
+        content.models[0].default_effort = Some("high".into());
+        let source = content.provenance.as_mut().unwrap();
+        source.source_kind = ModelCatalogSourceKind::ManagedHomeCache;
+        source.principal_binding = None;
+        source.access_basis = None;
+        let catalog = crate::macos_vm_cam::VmCamCatalog::from_observation(
+            "host-authority",
+            &observation.binding,
+            &observation,
+        )?;
+        let _attachment =
+            super::super::scheduler::TestVmCamAttachmentGuard::bind(Some(catalog.clone()));
+        assert_eq!(
+            super::super::scheduler::vm_cam_observation_from_catalog(&catalog)?.1,
+            observation
+        );
+        let accounts = [(SupervisorRuntime::ClaudeCode, observation.clone())];
+        let mut plan = test_plan();
+        plan.task = "Create marker.txt with one line: ready".into();
+        plan.assignments = vec![serde_json::from_value(json!({
+            "id":"marker", "phase":"execution", "role":"worker",
+            "task": &plan.task, "assigned_paths":["marker.txt"]
+        }))?];
+        plan.review_lenses.clear();
+        let root = tempfile::tempdir()?;
+        let frozen = load_routing_policy(root.path())?;
+        let _policy = crate::selection::routing_policy::bind_routing_policy(Some(frozen.clone()))?;
+        let (assessment, features) = fixture_task_assessment_for_policy(&plan, &frozen)?;
+        let admission = test_admission();
+        let objective = default_resolved_profile();
+        let (selected, decision) = select_normal_account_intake_with_assessment(
+            &plan,
+            &frozen,
+            &accounts,
+            &admission,
+            &objective,
+            None,
+            Some(&assessment),
+        )?;
+        let selected = selected.context("attached Claude intake selection")?;
+        assert_eq!(selected.candidate().runtime, "claude-code");
+        assert_eq!(selected.candidate().effort, SelectorEffort::High);
+        assert!(!selected.access_uncertainty.is_empty());
+        let marker = format!(";vm-cam-catalog-sha256={}", catalog.sha256);
+        assert!(selected.catalog_revision.ends_with(&marker));
+        assert_eq!(
+            selected.catalog_digest,
+            crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&observation)?)
+        );
+        assert_eq!(decision.normalized_input.catalogs.len(), 1);
+        let observed_catalog = &decision.normalized_input.catalogs[0];
+        assert!(observed_catalog.revision.ends_with(&marker));
+        assert_eq!(
+            observed_catalog.models[0].supported_efforts,
+            vec![SelectorEffort::High]
+        );
+        assert_eq!(
+            observed_catalog.models[0].access,
+            Some(ModelAccessOutcome::UnknownAccess)
+        );
+        assert!(decision.normalized_input.pools[0]
+            .observation_revision
+            .ends_with(&marker));
+
+        let mut roles = BTreeMap::new();
+        for role in required_selector_roles(&plan) {
+            let receipt = RoutingPolicyReceipt {
+                frozen: frozen.clone(),
+                role: role.as_str().into(),
+                features: features.clone(),
+            };
+            let input = build_account_intake_selection_input(
+                &accounts,
+                &admission,
+                &objective,
+                None,
+                role,
+                Some(&assessment),
+                &receipt,
+                &frozen,
+            )?;
+            roles.insert(
+                role,
+                selection_preflight::freeze_role_input(input, Some(receipt)),
+            );
+        }
+        let snapshot = selection_preflight::FrozenSupervisorSelectionInputs {
+            schema_version: 1,
+            plan_sha256: selection_preflight::plan_digest(&plan)?,
+            roles,
+            unavailable: BTreeMap::new(),
+        };
+        let report = selection_preflight::evaluate_supervisor_selection_preflight(
+            &plan,
+            SupervisorRuntime::ClaudeCode,
+            serde_json::from_slice(&serde_json::to_vec(&snapshot)?)?,
+        )?;
+        for entry in report.frozen_inputs.roles.values() {
+            assert_eq!(
+                entry.input.catalogs[0].models[0].supported_efforts,
+                vec![SelectorEffort::High]
+            );
+            assert!(entry.input.catalogs[0].revision.ends_with(&marker));
+        }
+        let worker = report
+            .diagnostics
+            .iter()
+            .find(|entry| entry.role == AgentRole::Worker)
+            .context("worker preflight diagnostic")?;
+        assert!(worker
+            .decision
+            .as_ref()
+            .context("worker preflight decision")?
+            .normalized_input
+            .catalogs[0]
+            .revision
+            .ends_with(&marker));
+
+        // A later selector must reuse the complete observation, including the
+        // default effort and source qualification, rather than refresh locally.
+        let mut changed = observation;
+        changed
+            .models
+            .as_mut()
+            .unwrap()
+            .content
+            .as_mut()
+            .unwrap()
+            .models[0]
+            .default_effort = None;
+        assert!(vm_cam_revision_metadata(&changed).is_err());
         Ok(())
     }
 
