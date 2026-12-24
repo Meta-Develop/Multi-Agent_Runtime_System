@@ -9,7 +9,7 @@ mod journal_observation;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use journal_observation::run_worker_execution_journal_command;
 pub(crate) use journal_observation::run_worker_execution_journal_command_with_clock;
-pub(super) use journal_observation::validate_worker_journal_observations;
+pub(super) use journal_observation::{observed_path_digest, validate_worker_journal_observations};
 
 pub(super) const MAX_ENVIRONMENT_FAILURE_DIAGNOSTIC_CHARS: usize = 1024;
 pub(super) const ENVIRONMENT_FAILURE_DIAGNOSTIC_TRUNCATION_MARKER: &str = "…<truncated>";

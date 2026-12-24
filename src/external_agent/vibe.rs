@@ -29,13 +29,27 @@ fn capacity_failure(text: &str) -> Option<ProviderCapacityFailure> {
 
 fn sdk_capacity_failure(text: &str) -> Option<ProviderCapacityFailure> {
     let envelope = text.trim().strip_prefix("API error occurred: Status ")?;
-    let (status, body) = envelope.split_once(". Body: ")?;
+    let (status_line, body) = envelope.split_once(". Body: ")?;
+    let status = status_line
+        .split_once(" Content-Type ")
+        .map_or(status_line, |(status, _)| status);
     let status = status.parse::<u16>().ok()?;
-    let mut body: serde_json::Value = serde_json::from_str(body).ok()?;
-    body.as_object_mut()?
-        .entry("status")
-        .or_insert(serde_json::json!(status));
-    structured_capacity_failure(&body)
+    let structured = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|mut body| {
+            body.as_object_mut()?
+                .entry("status")
+                .or_insert(serde_json::json!(status));
+            structured_capacity_failure(&body)
+        });
+    // The SDK reports the transport status even when a gateway returns a
+    // non-JSON body or a body too long for the SDK to print intact.
+    structured.or_else(|| {
+        (status == 429).then_some(ProviderCapacityFailure {
+            raw_http_status: Some(status),
+            provider_error_code: None,
+        })
+    })
 }
 
 fn provider_identifier(value: &serde_json::Value) -> Option<String> {

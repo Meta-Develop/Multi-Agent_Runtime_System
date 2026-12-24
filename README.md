@@ -36,7 +36,7 @@ reviewable and recoverable:
 
 ### Quickstart: one supervised Codex task on Linux
 
-`mars init`, `mars repo`, `mars llm`, and `mars plan` stay local, including on Windows. `mars run` needs Linux. The process must already sit in a delegated systemd user manager (`user@<uid>.service` on the unified cgroup v2 hierarchy). Windows refuses writable-runtime admission before spawn.
+`mars run` needs a Linux execution environment with a delegated systemd user manager (`user@<uid>.service` on the unified cgroup v2 hierarchy). macOS operators can launch it through [an isolated Lima guest](docs/qualification/macos.md#scripted-lima-helpers). `mars init`, `mars repo`, and `mars llm` stay local, including on Windows. Native macOS and Windows refuse writable-runtime admission before spawn.
 
 Operator command sequence for that host, including Codex and Grok: [operator quickstart](docs/OPERATOR_QUICKSTART.md).
 
@@ -140,7 +140,7 @@ nix develop . -c cargo clippy --locked --all-targets -- -D warnings
 nix develop . -c cargo test --locked --all-targets
 ```
 
-Local read/plan commands (`mars repo map`, `mars llm`, `mars plan`) run portably across Linux, macOS, and Windows. Live supervised execution (`mars run`, `mars <instruction>`) requires Linux with a delegated systemd user manager on unified cgroup v2; see [Platform boundary](docs/reference/DEVELOPMENT_AND_EVALUATION.md#platform-boundary), [macOS interim Linux route](docs/qualification/macos.md#interim-supported-route), and [Windows + WSL2 route](docs/qualification/windows-wsl2.md).
+Local read and planning commands run portably across Linux, macOS, and Windows. A configured macOS Lima route also handles `mars plan` so an operator can preview the same committed source used for execution. Live supervised execution (`mars run`, `mars <instruction>`) requires Linux with a delegated systemd user manager on unified cgroup v2. See [Platform boundary](docs/reference/DEVELOPMENT_AND_EVALUATION.md#platform-boundary), [macOS Lima route](docs/qualification/macos.md#scripted-lima-helpers), and [Windows + WSL2 route](docs/qualification/windows-wsl2.md).
 
 ## Documentation Index
 
@@ -149,7 +149,7 @@ Local read/plan commands (`mars repo map`, `mars llm`, `mars plan`) run portably
   - [Development, Benchmarks, Budgets, and Evaluation Reference](docs/reference/DEVELOPMENT_AND_EVALUATION.md) — install notes, Vibe runtime, Nix/offline builds, benchmarks, evaluation harness, objective profiles, budgets, quotas, priors, and platform boundaries.
   - [CLI Examples and Operational Contracts](docs/reference/CLI_EXAMPLES.md) — end-to-end CLI examples, reviewed merge apply workflow, gate-denial contract, primary-worktree targets, duplex review, and autopilot safety ledger.
 - **Guides and Runbooks:**
-  - [Operator Quickstart](docs/OPERATOR_QUICKSTART.md) · [First-Run Setup](docs/FIRST_RUN_SETUP.md) · [Packaging](docs/PACKAGING.md) · [Versioning](docs/VERSIONING.md) · [Testing](docs/TESTING.md) · [State Recovery](docs/STATE_RECOVERY.md)
+  - [Operator Quickstart](docs/OPERATOR_QUICKSTART.md) · [Interactive Sessions](docs/INTERACTIVE_SESSIONS.md) · [First-Run Setup](docs/FIRST_RUN_SETUP.md) · [Packaging](docs/PACKAGING.md) · [Versioning](docs/VERSIONING.md) · [Testing](docs/TESTING.md) · [State Recovery](docs/STATE_RECOVERY.md)
   - [Qualification Plans](docs/qualification/README.md) · [Run-Scoped Orchestration](docs/RUN_SCOPED_ORCHESTRATION.md) · [Remote Executor Plan](docs/REMOTE_EXECUTOR_PLAN.md) · [Mutation Reversibility](docs/MUTATION_REVERSIBILITY.md)
   - [Workbench Sessions](docs/WORKBENCH_SESSIONS.md) · [Workbench Operator V1](docs/WORKBENCH_OPERATOR_V1.md) · [Workbench Comparison](docs/WORKBENCH_COMPARISON.md) · [Mobile Scope Operator](docs/mobile-scope-operator.md)
   - [Contributing](CONTRIBUTING.md) · [Release Notes](RELEASE_NOTES.md) · [Security](SECURITY.md)

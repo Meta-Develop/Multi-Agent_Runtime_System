@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { observeAccount, selectedAccountBinding } from '@/lib/tauri'
+import { vmExecutionRequirement } from '@/lib/vmCamReadiness'
 import type {
   AccountObserveResult,
   ModelsObservation,
@@ -167,6 +168,18 @@ export default function SelectedAccountObservation({
             : result === null
               ? 'Selected account access has not been checked.'
               : `Observed ${accountId} at ${result.observedAt}. Auth: ${outcomeLabel(result.auth?.outcome)}. Models: ${outcomeLabel(result.models?.outcome)}. Quota: ${outcomeLabel(result.quota?.outcome)}.`}
+      </p>
+      <p
+        className="mt-2 text-sm text-ink-muted"
+        data-testid="vm-execution-readiness"
+      >
+        {catalog?.provenance === undefined
+          ? 'Catalog unobserved. '
+          : catalog.provenance.stale
+            ? 'Catalog stale. '
+            : 'Catalog observed. '}
+        {vmExecutionRequirement(providerId)} Host authentication and catalog
+        observations do not confirm VM execution readiness.
       </p>
       {result !== null && catalog !== undefined && (
         <>

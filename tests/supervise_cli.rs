@@ -1137,6 +1137,36 @@ fn supervise_plan_from_goal_emits_parent_gated_traceable_disjoint_workers() -> R
     Ok(())
 }
 
+/// macOS forwards `run` to its Linux guest, so only Linux handles the flag here.
+#[cfg(target_os = "linux")]
+#[test]
+fn supervise_run_refuses_the_live_planner_on_another_runtime_before_a_run_exists() -> Result<()> {
+    let temp = TempDir::new().context("tempdir")?;
+    let repo_path = create_committed_repo(temp.path())?;
+    let goal_path = temp.path().join("goal.md");
+    fs::write(&goal_path, "Explain the unmatched frobnicator.\n")?;
+    let error = run_failure_stderr(&[
+        "run",
+        "--from-goal",
+        path_str(&goal_path)?,
+        "--live-planner",
+        "--runtime",
+        "grok",
+        "--repo",
+        path_str(&repo_path)?,
+        "--run-id",
+        "refused-live-planner",
+    ])?;
+    assert!(
+        error.contains("the live planner runs on Codex"),
+        "unexpected refusal: {error}"
+    );
+    assert!(!repo_path
+        .join(".mars/o2/runs/refused-live-planner")
+        .exists());
+    Ok(())
+}
+
 #[test]
 fn supervise_plan_from_goal_emits_scoped_coverage_gaps_and_run_refuses_unassessed_intake(
 ) -> Result<()> {
@@ -1241,7 +1271,8 @@ fn supervise_plan_from_goal_emits_scoped_coverage_gaps_and_run_refuses_unassesse
         "--json",
     ])?;
     assert!(
-        error.contains("automatic task assessment is unassessed"),
+        error.contains("automatic task assessment is unassessed")
+            && error.contains("spec fragment(s) fragment-001, fragment-005 are not covered"),
         "normal from-goal intake must fail closed on unassessed gap documents: {error}"
     );
     assert!(!repo_path.join(".mars/o2").exists());
@@ -1323,8 +1354,33 @@ fn bare_and_explicit_literal_run_persist_the_same_plan() -> Result<()> {
     support::require_containment!("bare_and_explicit_literal_run_persist_the_same_plan");
     let temp = TempDir::new()?;
     let repo = create_committed_repo(temp.path())?;
+    for index in 0..20 {
+        fs::write(
+            repo.join(format!("src/unrelated_{index}.rs")),
+            "pub fn unrelated() {}\n",
+        )?;
+    }
+    commit_all(&Repository::open(&repo)?, "add unrelated files")?;
+    let goal = "Update `README.md`: append one final line that reads exactly `Scoped edit`. Do not change any other file.";
+    let goal_path = temp.path().join("scoped-goal.md");
+    fs::write(&goal_path, goal)?;
+    let goal_plan = run_success_json(&[
+        "plan",
+        "--from-goal",
+        path_str(&goal_path)?,
+        "--repo",
+        path_str(&repo)?,
+        "--json",
+    ])?;
+    assert!(goal_plan.get("task_routing_assessment").is_some());
+    let assignments = goal_plan["assignments"].as_array().context("assignments")?;
+    assert_eq!(assignments.len(), 1);
+    assert_eq!(assignments[0]["role"], "worker");
+    assert_eq!(
+        assignments[0]["assigned_paths"],
+        serde_json::json!(["README.md"])
+    );
     let config = write_test_machine_global_config(&repo)?;
-    let goal = "Update README.md without touching Rust code.";
     let mut bare = Command::new(BIN);
     bare.current_dir(&repo)
         .env("MARS_MACHINE_GLOBAL_CONFIG", &config)
@@ -1368,7 +1424,8 @@ fn bare_and_explicit_literal_run_persist_the_same_plan() -> Result<()> {
             .join("assignments/supervisor-plan.json");
         Ok(serde_json::from_slice(&fs::read(plan)?)?)
     };
-    assert_eq!(read_plan(bare_run_id)?, read_plan("explicit-literal")?);
+    assert_eq!(read_plan(bare_run_id)?, goal_plan);
+    assert_eq!(read_plan("explicit-literal")?, goal_plan);
     Ok(())
 }
 

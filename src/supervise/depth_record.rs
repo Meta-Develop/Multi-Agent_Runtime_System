@@ -1,13 +1,26 @@
-//! Third slice of #830: every emitted supervisor plan carries a coordination
-//! depth decision computed from the plan shape.
+//! Every emitted supervisor plan carries a coordination-depth decision.
 //!
 //! Two modes are recorded. `shadow` means the decision is recorded for
 //! calibration only and does not change the plan shape, the schedule or
-//! execution. `applied` means the decision was computed under the operator's
-//! per-coordinator Worker bound, which goal/spec coordinated lowering applies
-//! to the emitted plan. Other plan shapes record the same decision for
-//! calibration. The work-token estimate is a per-work-unit prior, recorded in
-//! the output.
+//! execution. `applied` identifies a decision used by goal/spec lowering.
+//! The work-token estimate is a per-work-unit prior recorded in the output.
+//!
+//! Generated direct and coordinated goal/spec plans record `applied` even
+//! without an explicit per-coordinator Worker bound. Their input source is
+//! `goal_spec_workstream_capacity_prior`, and `record.fixed_workstreams` is
+//! true. Consumers must allow this persisted evidence where earlier plans
+//! recorded `shadow`; the mode alone does not establish live qualification.
+//!
+//! For fixed workstreams, depth 2 and depth 3 are mutually exclusive structural
+//! rules: depth 2 requires all Workers to fit one Execution coordinator; depth
+//! 3 requires multiple Execution coordinators with at least two Workers each.
+//! The quality floor can still refuse the structurally eligible candidate.
+//! Recorded costs and quality are uncalibrated priors, not measured evidence
+//! of a predicted net benefit from adding coordination (#830).
+//!
+//! Runtime budget admission applies the trusted lowering record separately
+//! from this report projection. Serialized planning evidence grants no budget
+//! authority.
 
 use super::*;
 use crate::optimizer::depth_decision::{
@@ -30,11 +43,31 @@ pub(super) struct PlanFanOutDecision {
     policy_sha256: String,
     task_features: TaskRoutingFeatures,
     workload_prior: &'static str,
+    role_routing: GoalSpecRoleRouting,
     width_admission: &'static str,
     model_admission: &'static str,
     graph_application: &'static str,
     groups_by_worker: BTreeMap<String, Vec<String>>,
     record: PlanFanOutEvaluation,
+}
+
+/// Authority and scheduling shape selected from the frozen task assessment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum GoalSpecRoleRouting {
+    DirectWorker,
+    PlanningGates,
+    CoordinatedWorkers,
+}
+
+impl GoalSpecRoleRouting {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::DirectWorker => "one assessed bounded workstream below all coordination thresholds and without declared dependencies",
+            Self::PlanningGates => "work requires planning gates and does not qualify for a shared Execution coordinator",
+            Self::CoordinatedWorkers => "assessed disjoint, independently writable workstreams meet the frozen coordination thresholds",
+        }
+    }
 }
 
 impl PlanFanOutDecision {
@@ -50,12 +83,14 @@ impl PlanFanOutDecision {
             phase: AssignmentPhase,
             role_category: RoleCategory,
             nested_worker_proposals: Vec<&'a str>,
+            role: AgentRole,
         }
 
         #[derive(Serialize)]
         struct Report<'a> {
             #[serde(flatten)]
             decision: &'a PlanFanOutDecision,
+            role_routing_reason: &'static str,
             emitted_topology: Vec<ScheduledAssignment<'a>>,
         }
 
@@ -70,6 +105,7 @@ impl PlanFanOutDecision {
                 Ok(ScheduledAssignment {
                     schedule_entry: entry,
                     phase: assignment.phase,
+                    role: assignment.role,
                     role_category: assignment.effective_role_category(),
                     nested_worker_proposals: assignment
                         .worker_assignments
@@ -81,6 +117,7 @@ impl PlanFanOutDecision {
             .collect::<Result<Vec<_>>>()?;
         serde_json::to_value(Report {
             decision: self,
+            role_routing_reason: self.role_routing.reason(),
             emitted_topology,
         })
         .context("failed to serialize fan-out decision")
@@ -93,8 +130,7 @@ pub(super) fn apply_goal_spec_fanout(
     proposal: &mut planning::TaskDecompositionProposal,
     frozen: &FrozenRoutingPolicy,
     task_features: TaskRoutingFeatures,
-    assessed: bool,
-    planning_gate: bool,
+    role_routing: GoalSpecRoleRouting,
 ) -> Result<PlanFanOutDecision> {
     let tree = &frozen.policy.tree;
     let work_units = u32::try_from(proposal.assignments.len())
@@ -103,42 +139,47 @@ pub(super) fn apply_goal_spec_fanout(
         bail!("validated workstreams exceed the frozen routing tree limits");
     }
     let capacity = FanOutCostModel::uncalibrated_prior().worker_capacity_tokens;
-    let (minimum_workers, tokens_per_work_unit, workload_prior) = if !assessed {
-        (work_units, capacity, "unassessed_workstream_capacity")
-    } else if work_units > 1 && tree.max_workers_per_coordinator.is_some() {
-        // The applied depth evaluator consumes one whole unit per Worker.
-        (
-            work_units,
-            capacity,
-            "one_worker_per_workstream_for_applied_depth",
-        )
-    } else {
-        let minimum_workers = if work_units == 1 {
-            1
-        } else {
-            u32::try_from(tree.min_independent_groups.max(2))
-                .context("frozen tree minimum exceeds the fan-out input range")?
-        };
-        let demanding = task_features.complexity >= tree.coordinated_complexity_min
-            || task_features.risk >= tree.coordinated_risk_min
-            || task_features.horizon >= tree.coordinated_horizon_min
-            || task_features.context_tokens >= tree.coordinated_context_tokens_min;
-        if demanding {
-            (minimum_workers, capacity, "demanding_workstream_capacity")
-        } else {
+    let (minimum_workers, tokens_per_work_unit, workload_prior) =
+        if role_routing == GoalSpecRoleRouting::PlanningGates {
             (
-                minimum_workers,
-                PLAN_DEPTH_TOKENS_PER_WORK_UNIT,
-                "bounded_workstream_prior",
+                work_units,
+                capacity,
+                "preserve_individually_gated_workstreams",
             )
-        }
-    };
+        } else if work_units > 1 && tree.max_workers_per_coordinator.is_some() {
+            // The applied depth evaluator consumes one whole unit per Worker.
+            (
+                work_units,
+                capacity,
+                "one_worker_per_workstream_for_applied_depth",
+            )
+        } else {
+            let minimum_workers = if work_units == 1 {
+                1
+            } else {
+                u32::try_from(tree.min_independent_groups.max(2))
+                    .context("frozen tree minimum exceeds the fan-out input range")?
+            };
+            let demanding = task_features.complexity >= tree.coordinated_complexity_min
+                || task_features.risk >= tree.coordinated_risk_min
+                || task_features.horizon >= tree.coordinated_horizon_min
+                || task_features.context_tokens >= tree.coordinated_context_tokens_min;
+            if demanding {
+                (minimum_workers, capacity, "demanding_workstream_capacity")
+            } else {
+                (
+                    minimum_workers,
+                    PLAN_DEPTH_TOKENS_PER_WORK_UNIT,
+                    "bounded_workstream_prior",
+                )
+            }
+        };
     let record = evaluate_plan_fanout(PlanFanOutInput {
         work_units,
         tokens_per_work_unit,
         minimum_workers,
         plan_worker_ceiling: u32::try_from(tree.max_workers).unwrap_or(u32::MAX),
-        planning_gate,
+        planning_gate: role_routing != GoalSpecRoleRouting::DirectWorker,
     })?;
     let selected_worker_count = record.selected_worker_count().with_context(|| {
         format!(
@@ -152,6 +193,7 @@ pub(super) fn apply_goal_spec_fanout(
         policy_sha256: frozen.sha256.clone(),
         task_features,
         workload_prior,
+        role_routing,
         width_admission: "deferred to supervisor host, budget and live quota admission",
         model_admission: "deferred to authority-specific launch selection and qualification",
         graph_application: concat!(
@@ -203,13 +245,14 @@ fn pack_workstreams(
 /// Coordination-depth decision recorded in every emitted supervisor plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanDepthDecision {
-    /// `shadow` when the decision is calibration-only, or `applied` when it
-    /// was computed under the operator's per-coordinator Worker bound and
-    /// goal/spec coordinated lowering applies it.
+    /// `shadow` for calibration-only evidence, or `applied` for goal/spec
+    /// lowering (including the default Worker bound). Legacy plan-shape
+    /// records also use `applied` when an explicit Worker bound is supplied.
     pub mode: String,
     /// `plan_shape_prior` for the shadow prior, or
     /// `plan_shape_worker_capacity_prior` when one work unit fills one
-    /// Worker's capacity under the operator's bound.
+    /// Worker's capacity under the operator's bound. Generated direct and
+    /// coordinated plans use `goal_spec_workstream_capacity_prior`.
     pub input_source: String,
     /// The per-work-unit token prior used for the estimate.
     pub tokens_per_work_unit: u64,

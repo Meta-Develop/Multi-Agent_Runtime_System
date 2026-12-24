@@ -12,6 +12,8 @@ mod nested_worker;
 #[allow(dead_code)]
 #[path = "nested_worker_executor.rs"]
 mod nested_worker_executor;
+#[cfg(test)]
+pub(super) use nested_worker_executor::reselect_nested_worker_for_initial_launch;
 // Staged typed yield validation only; no scheduler or IPC consumer.
 #[allow(dead_code)]
 #[path = "parent_turn_yield.rs"]
@@ -85,7 +87,7 @@ fn refused_by_weekly_allowance(error: &anyhow::Error) -> bool {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("weekly allowance exhaustion stopped the verified parent continuation")]
+#[error("weekly allowance fence stopped the verified parent continuation")]
 struct WeeklyContinuationBlocked;
 
 fn record_returned_weekly_exhaustion(
@@ -620,10 +622,11 @@ fn admit_assignment_role_category(
     if launch_runtime != SupervisorRuntime::Fake
         && crate::selection::routing_policy::current_routing_policy().is_some()
     {
-        return validate_known_judgment_role_model(
-            assignment.role,
-            resolution.selection.model.as_deref(),
-        );
+        validate_known_judgment_role_model(assignment.role, resolution.selection.model.as_deref())?;
+        if category != assignment.role.authority_category() {
+            admit_role_category(category, resolution.selection.model.as_deref())?;
+        }
+        return Ok(());
     }
     match launch_runtime {
         // The fake runtime never executes a provider model. Catalog observation
@@ -1192,6 +1195,9 @@ pub(super) fn execute_supervisor_assignment(
     }));
     match result {
         Ok(Ok(())) => {}
+        Ok(Err(error)) if error.is::<ScopedDepthBudgetStop>() => {
+            outcome.assignment_failed = true;
+        }
         Ok(Err(error)) => {
             outcome.fatal_error = Some(format!(
                 "supervisor assignment '{}' aborted: {error:#}",
@@ -1475,8 +1481,9 @@ fn dispatch_isolated_parent_workers_inner(
     }
     let frozen = routing_policy::current_routing_policy()
         .context("isolated dispatch requires the frozen loaded routing policy")?;
-    if grants.len() > frozen.policy.tree.max_workers {
-        bail!("isolated authored worker set exceeds the loaded tree limit");
+    let worker_bound = frozen.policy.tree.authored_workers_per_coordinator();
+    if grants.len() > worker_bound {
+        bail!("isolated authored Worker set exceeds the frozen per-coordinator limit of {worker_bound}");
     }
     let mut subjects = Vec::new();
     let mut schedule = context.assignment_schedule.to_vec();
@@ -1525,6 +1532,7 @@ fn dispatch_isolated_parent_workers_inner(
     let group_cancellation = context.cancellation.child_scope();
     let width = policy.worker_dispatch_limit.max(1);
     let owner = parent_preflight.assignment.id.as_str();
+    let depth_scoped = context.budget_ledger.has_depth_budget()?;
     let mut results = std::thread::scope(|scope| -> Result<_> {
         let mut pending = grants.into_iter().zip(subjects.iter()).enumerate();
         let mut results = Vec::new();
@@ -1710,7 +1718,13 @@ fn dispatch_isolated_parent_workers_inner(
                     .budget_ledger
                     .set_concurrent_worker_batch(owner, std::iter::empty())?;
             }
-            if results.iter().any(|(result, _)| result.is_err()) {
+            let continue_after_depth_stop =
+                depth_scoped && !context.budget_ledger.dispatch_stopped();
+            if results.iter().any(|(result, _)| {
+                result.as_ref().is_err_and(|error| {
+                    !continue_after_depth_stop || !worker_completion::is_clean_budget_stop(error)
+                })
+            }) {
                 break;
             }
         }
@@ -1773,7 +1787,7 @@ fn finish_isolated_worker_batch<T>(
         let clean_partitioned_budget_stop = !ledger.dispatch_stopped()
             && errors.iter().all(worker_completion::is_clean_budget_stop);
         if clean_partitioned_budget_stop {
-            outcome.budget_dispatch_stopped = true;
+            outcome.budget_dispatch_stopped |= !ledger.has_depth_budget()?;
         } else {
             cancellation.cancel();
         }
@@ -2077,6 +2091,17 @@ fn execute_isolated_worker_capture(
     release_state: &std::sync::atomic::AtomicU8,
 ) -> Result<bound_parent_turn::IsolatedWorkerAttemptEvidence> {
     grant.revalidate(parent, parent_preflight)?;
+    let _worker_auth_scope =
+        crate::selection::routing_policy::scope_selected_authorization(AgentRole::Worker.as_str());
+    let mut active_policy = policy.clone();
+    nested_worker_executor::select_nested_worker_for_launch(
+        child,
+        outcome,
+        &mut active_policy,
+        &parent_preflight.assignment.id,
+        &child.assignment.id,
+        parent_attempt,
+    )?;
     #[cfg(test)]
     observe_budget_admission_for_test(
         child.options.run_id.as_str(),
@@ -2106,10 +2131,7 @@ fn execute_isolated_worker_capture(
     if candidate_before.inspection_problem().is_some() {
         bail!("isolated candidate snapshot is incomplete");
     }
-    let _worker_auth_scope =
-        crate::selection::routing_policy::scope_selected_authorization(AgentRole::Worker.as_str());
     let mut capacity_retry_used = false;
-    let mut active_policy = policy.clone();
     let (capture, journals, candidate_after) = loop {
         grant.revalidate(parent, parent_preflight)?;
         let prepared = match prepare_child_attempt_with_purpose(
@@ -3326,6 +3348,28 @@ fn select_cross_runtime_weekly_continuation_policy(
     (None, target, Vec::new())
 }
 
+fn unconfirmed_weekly_continuation_refusal(
+    shared: &account_quota::SharedAccountDispatch,
+    outcome: &mut AssignmentExecutionOutcome,
+    source: SupervisorRuntime,
+    role: AgentRole,
+    checkpoint_attempt: usize,
+    now: u64,
+) -> Option<WeeklyContinuationBlocked> {
+    shared.weekly_admission_error(runtime_name(source), now)?;
+    outcome.assignment_failed = true;
+    outcome.findings.push(Finding {
+        severity: FindingSeverity::Warning,
+        message: format!(
+            "Weekly allowance capacity is unknown or stale for runtime {}, role {}. Withheld the continuation after attempt {checkpoint_attempt} and retained its verified checkpoint. Resume requires fresh authorized account-wide capacity evidence and the original review and approval gates.",
+            runtime_name(source),
+            role.as_str(),
+        ),
+        paths: Vec::new(),
+    });
+    Some(WeeklyContinuationBlocked)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_weekly_continuation_policy(
     context: &AssignmentExecutionContext<'_, '_>,
@@ -3340,6 +3384,24 @@ fn resolve_weekly_continuation_policy(
     let source = checkpoint.source_runtime;
     let now = crate::budget_ledger::unix_now()?;
     let Some(observed) = shared.weekly_exhaustion(runtime_name(source), now) else {
+        // A stale notice still fences this allowance. Preserve the continuation
+        // stop marker so the controller cannot turn it into corrective rework.
+        if let Some(refusal) = unconfirmed_weekly_continuation_refusal(
+            shared,
+            outcome,
+            source,
+            preflight.assignment.role,
+            checkpoint.binding().2,
+            now,
+        ) {
+            if matches!(purpose, ChildAttemptPurpose::ManagedParentContinuation(_)) {
+                outcome.candidate_inspection = Some(
+                    inspect_assignment_candidate(context, preflight)
+                        .context(WeeklyContinuationBlocked)?,
+                );
+            }
+            return Err(refusal.into());
+        }
         return Ok(None);
     };
     let (continuation_policy, target, events) = select_cross_runtime_weekly_continuation_policy(
@@ -3902,6 +3964,13 @@ fn prepare_child_attempt_with_purpose<'a>(
         assignment.role,
         managed_parent,
     );
+    if launch_runtime == SupervisorRuntime::Codex
+        && assignment.role == AgentRole::ChildOrchestrator
+        && assignment_phase == AssignmentPhase::Planning
+        && budget_ledger.has_depth_budget()?
+    {
+        command = command.with_codex_native_delegation_disabled();
+    }
     if managed_parent && launch_runtime == SupervisorRuntime::Codex {
         command = if matches!(purpose, ChildAttemptPurpose::ManagedParentInitial) {
             command.with_codex_managed_worker_requests()
@@ -4065,6 +4134,9 @@ fn prepare_child_attempt_with_purpose<'a>(
                 artifacts,
                 journal_parent_id,
             )?;
+            if matches!(refusal, BudgetAdmissionRefusal::DepthTokenCeiling { .. }) {
+                return Err(ScopedDepthBudgetStop.into());
+            }
             if weekly_continuation_fallback {
                 return Err(WeeklyContinuationBlocked.into());
             }
@@ -5127,6 +5199,33 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
     let launch_runtime = prepared.launch_runtime;
     let mut budget_reservation = prepared.budget_reservation;
     let pre_action_review_context = prepared.pre_action_review_context;
+    let depth_scoped_nested_worker = release_state.is_some()
+        && assignment.role == AgentRole::Worker
+        && budget_reservation.ledger.has_depth_budget()?;
+    let checkpoint_dispatch = |reservation: &DispatchBudgetReservation<'_>, completed| {
+        if depth_scoped_nested_worker {
+            // Nested Workers are not schedule assignments. Their depth record
+            // binds them to the active coordinator through their allocated scope.
+            record_depth_budget_checkpoint(
+                artifacts,
+                reservation,
+                &assignment.id,
+                attempt,
+                launch_runtime,
+                completed,
+            )
+        } else {
+            record_dispatch_checkpoint(
+                artifacts,
+                false,
+                completed,
+                &assignment.id,
+                attempt,
+                reservation,
+                launch_runtime,
+            )
+        }
+    };
     if let Some(admission) = prepared.command_admission {
         let result = AssignmentAttemptAuthority::from_preflight(context, preflight, attempt)
             .and_then(|authority| admission.revalidate(&authority, &assignment.id, &command));
@@ -5242,7 +5341,6 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                 &mut command,
             )?
         };
-        record_dispatch_checkpoint(artifacts, false, false, &assignment.id, attempt)?;
         if assignment_metadata.executor(&assignment.id, None) == ExecutorSelection::Local {
             bind_final_dispatch_live_budget(&mut command, &budget_reservation)?;
         }
@@ -5255,16 +5353,25 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
             budget_reservation.bind_ssh_dispatch_context(&mut command, context.budget_config)?;
         }
         super::runtime_executables::validate_launch(&command)?;
+        checkpoint_dispatch(&budget_reservation, false)?;
         record_live_budget_admission(artifacts, &budget_reservation, &command)?;
         Ok(messaging_server)
     })() {
         Ok(server) => server,
         Err(error) => {
+            let settlement = settle_unstarted_dispatch(
+                artifacts,
+                &mut budget_reservation,
+                &assignment.id,
+                attempt,
+                launch_runtime,
+            );
             drop(incoming_output_root);
             drop(capture_output_root);
             with_supervisor_artifacts(artifacts, |writer, _| {
                 discard_invocation_scratches(writer, &incoming_scratch, &capture_scratch)
             })?;
+            settlement?;
             return Err(error);
         }
     };
@@ -5281,12 +5388,20 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                 launch_runtime,
             ));
         }
+        let settlement = settle_unstarted_dispatch(
+            artifacts,
+            &mut budget_reservation,
+            &assignment.id,
+            attempt,
+            launch_runtime,
+        );
         drop(messaging_server);
         drop(incoming_output_root);
         drop(capture_output_root);
         with_supervisor_artifacts(artifacts, |writer, _| {
             discard_invocation_scratches(writer, &incoming_scratch, &capture_scratch)
         })?;
+        settlement?;
         return Err(error);
     }
     #[cfg(test)]
@@ -5654,8 +5769,7 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
     };
     // A completion checkpoint failure must not replace observed usage with the
     // reservation's Missing-on-drop fallback. Retain it until settlement is attempted.
-    let completion_checkpoint =
-        record_dispatch_checkpoint(artifacts, false, true, &assignment.id, attempt);
+    let completion_checkpoint = checkpoint_dispatch(&budget_reservation, true);
     // Keep the owned capture on the heap across checkpoint/error result moves.
     // Deep supervisor cascades must fit the ordinary production thread stack.
     let captured_result = (|| {
@@ -5663,7 +5777,13 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
             Ok(run) => run,
             Err(error) => {
                 if !remote_execution::terminal_cleanup_confirmed(&error) {
-                    budget_reservation.settle_not_started()?;
+                    settle_unstarted_dispatch(
+                        artifacts,
+                        &mut budget_reservation,
+                        &assignment.id,
+                        attempt,
+                        launch_runtime,
+                    )?;
                 }
                 drop(incoming_output_root);
                 drop(capture_output_root);
@@ -5961,7 +6081,9 @@ fn abandon_unstarted_attached_parent<'a>(
     let incoming_output_root = prepared.incoming_output_root;
     let capture_output_root = prepared.capture_output_root;
     let mut budget_reservation = prepared.budget_reservation;
-    budget_reservation.settle_not_started()?;
+    if budget_reservation.state != DispatchBudgetReservationState::Settled {
+        budget_reservation.settle_not_started()?;
+    }
     drop(incoming_output_root);
     drop(capture_output_root);
     with_supervisor_artifacts(artifacts, |writer, _| {
@@ -6085,14 +6207,6 @@ fn observe_returned_attached_parent_run<'a>(
         assignment.role,
         external_run,
     );
-    if let Err(error) =
-        record_dispatch_checkpoint(context.artifacts, false, true, &assignment.id, attempt)
-    {
-        push_attached_parent_diagnostic(
-            diagnostics,
-            format!("attached parent post-return dispatch checkpoint failed: {error:#}"),
-        );
-    }
     match prepared
         .budget_reservation
         .settle_bound_runtime(external_run, &prepared.command)
@@ -6136,6 +6250,20 @@ fn observe_returned_attached_parent_run<'a>(
                 format!("attached parent usage settlement failed: {error:#}"),
             );
         }
+    }
+    if let Err(error) = record_dispatch_checkpoint(
+        context.artifacts,
+        false,
+        true,
+        &assignment.id,
+        attempt,
+        &prepared.budget_reservation,
+        prepared.launch_runtime,
+    ) {
+        push_attached_parent_diagnostic(
+            diagnostics,
+            format!("attached parent post-return dispatch checkpoint failed: {error:#}"),
+        );
     }
     let child_thread_id = codex_thread_id_from_stdout(external_run.stdout_bytes());
     if let Err(error) = record_shared_orchestration_event(
@@ -6340,18 +6468,34 @@ fn dispatch_and_capture_attached_parent_attempt<'budget, 'turn>(
         abandon_unstarted_attached_parent(context.artifacts, prepared)?;
         return Err(error);
     }
-    prepared.command.live_budget_stop = prepared
-        .budget_reservation
-        .ledger
-        .live_cost_stop_handle(prepared.budget_reservation.reservation.id);
+    if let Err(error) =
+        bind_final_dispatch_live_budget(&mut prepared.command, &prepared.budget_reservation)
+    {
+        abandon_unstarted_attached_parent(context.artifacts, prepared)?;
+        return Err(error);
+    }
     if let Err(error) = super::runtime_executables::validate_launch(&prepared.command) {
         abandon_unstarted_attached_parent(context.artifacts, prepared)?;
         return Err(error);
     }
-    if let Err(error) =
-        record_dispatch_checkpoint(context.artifacts, false, false, &assignment.id, attempt)
-    {
+    if let Err(error) = record_dispatch_checkpoint(
+        context.artifacts,
+        false,
+        false,
+        &assignment.id,
+        attempt,
+        &prepared.budget_reservation,
+        prepared.launch_runtime,
+    ) {
+        let settlement = settle_unstarted_dispatch(
+            context.artifacts,
+            &mut prepared.budget_reservation,
+            &assignment.id,
+            attempt,
+            prepared.launch_runtime,
+        );
         abandon_unstarted_attached_parent(context.artifacts, prepared)?;
+        settlement?;
         return Err(error);
     }
     if let Err(error) = prepared
@@ -6367,7 +6511,15 @@ fn dispatch_and_capture_attached_parent_attempt<'budget, 'turn>(
                 outcome.findings.push(finding);
             }
         }
+        let settlement = settle_unstarted_dispatch(
+            context.artifacts,
+            &mut prepared.budget_reservation,
+            &assignment.id,
+            attempt,
+            prepared.launch_runtime,
+        );
         abandon_unstarted_attached_parent(context.artifacts, prepared)?;
+        settlement?;
         return Err(error);
     }
 
@@ -8871,32 +9023,41 @@ pub(super) fn bind_final_dispatch_live_budget(
     command: &mut ExternalAgentCommand,
     reservation: &DispatchBudgetReservation<'_>,
 ) -> Result<()> {
-    if (reservation.state == DispatchBudgetReservationState::Reserved(SupervisorRuntime::Codex)
-        && command.uses_live_app_server_budget())
+    let depth_budget = reservation.ledger.has_depth_budget()?;
+    let native_control = (reservation.state
+        == DispatchBudgetReservationState::Reserved(SupervisorRuntime::Codex)
+        && (command.uses_live_app_server_budget()
+            || (depth_budget
+                && (command.codex_managed_worker_requests_enabled()
+                    || command.codex_managed_readonly_continuation_enabled()))))
         || (reservation.state
             == DispatchBudgetReservationState::Reserved(SupervisorRuntime::GeminiCli)
-            && command.uses_gemini_bridge())
-    {
-        let grant = reservation
-            .ledger
-            .live_token_grant(reservation.reservation.id)?;
-        if grant.as_ref().is_some_and(|grant| grant.stopped()) {
-            bail!("final dispatch live token grant was stopped or released");
-        }
-        command.bind_live_token_grant(grant);
+            && command.uses_gemini_bridge());
+    let claude_control = reservation.state
+        == DispatchBudgetReservationState::Reserved(SupervisorRuntime::ClaudeCode)
+        && command.uses_live_claude_managed_worker_budget();
+    let requires_grant = depth_budget
+        && reservation.state != DispatchBudgetReservationState::Reserved(SupervisorRuntime::Fake);
+    if requires_grant && !native_control && !claude_control {
+        bail!("depth allocation requires an enforced live token grant on the final launch command");
     }
-    if reservation.state == DispatchBudgetReservationState::Reserved(SupervisorRuntime::ClaudeCode)
-        && command.uses_live_claude_managed_worker_budget()
-    {
+    if native_control || claude_control {
         let grant = reservation
             .ledger
             .live_token_grant(reservation.reservation.id)?;
         if grant.as_ref().is_some_and(|grant| grant.stopped()) {
             bail!("final dispatch live token grant was stopped or released");
         }
-        command
-            .bind_claude_managed_reservation(reservation.reservation.id.get(), grant)
-            .map_err(anyhow::Error::msg)?;
+        if requires_grant && grant.is_none() {
+            bail!("final dispatch has no live token grant for its depth allocation");
+        }
+        if claude_control {
+            command
+                .bind_claude_managed_reservation(reservation.reservation.id.get(), grant)
+                .map_err(anyhow::Error::msg)?;
+        } else {
+            command.bind_live_token_grant(grant);
+        }
     }
     command.live_budget_stop = reservation
         .ledger
@@ -9011,24 +9172,41 @@ fn dispatch_and_collect_parent_auditor(
         })?;
         return Err(error);
     }
+    if launch_runtime == SupervisorRuntime::DeepSeek {
+        bail!("DeepSeek headless is admitted only as a read-only Researcher");
+    }
+    let invocation = record_dispatch_checkpoint(
+        artifacts,
+        true,
+        false,
+        &auditor_id,
+        auditor_attempt,
+        &auditor_budget_reservation,
+        launch_runtime,
+    )
+    .and_then(|()| auditor_budget_reservation.mark_invoked_for_runtime(launch_runtime));
+    if let Err(error) = invocation {
+        let settlement = settle_unstarted_dispatch(
+            artifacts,
+            &mut auditor_budget_reservation,
+            &auditor_id,
+            auditor_attempt,
+            launch_runtime,
+        );
+        drop(auditor_incoming_root);
+        drop(auditor_capture_root);
+        with_supervisor_artifacts(artifacts, |writer, _| {
+            discard_invocation_scratches(
+                writer,
+                &auditor_incoming_scratch,
+                &auditor_capture_scratch,
+            )
+        })?;
+        settlement?;
+        return Err(error);
+    }
     let auditor_run_result = match launch_runtime {
         SupervisorRuntime::Codex => {
-            // All fallible pre-dispatch preparation is complete. Mark
-            // invocation only at the external-runner call boundary.
-            if let Err(error) = auditor_budget_reservation.mark_invoked_for_runtime(launch_runtime)
-            {
-                drop(auditor_incoming_root);
-                drop(auditor_capture_root);
-                with_supervisor_artifacts(artifacts, |writer, _| {
-                    discard_invocation_scratches(
-                        writer,
-                        &auditor_incoming_scratch,
-                        &auditor_capture_scratch,
-                    )
-                })?;
-                return Err(error);
-            }
-            record_dispatch_checkpoint(artifacts, true, false, &auditor_id, auditor_attempt)?;
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 external_runner(&auditor_command, cancellation, None)
             })) {
@@ -9052,49 +9230,27 @@ fn dispatch_and_collect_parent_auditor(
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::Antigravity
-        | SupervisorRuntime::Vibe => {
-            if let Err(error) = auditor_budget_reservation.mark_invoked_for_runtime(launch_runtime)
-            {
-                drop(auditor_incoming_root);
-                drop(auditor_capture_root);
-                with_supervisor_artifacts(artifacts, |writer, _| {
-                    discard_invocation_scratches(
-                        writer,
-                        &auditor_incoming_scratch,
-                        &auditor_capture_scratch,
-                    )
-                })?;
-                return Err(error);
-            }
-            record_dispatch_checkpoint(artifacts, true, false, &auditor_id, auditor_attempt)?;
-            Ok(external_runner(&auditor_command, cancellation, None))
-        }
+        | SupervisorRuntime::Vibe => Ok(external_runner(&auditor_command, cancellation, None)),
         SupervisorRuntime::DeepSeek => {
             bail!("DeepSeek headless is admitted only as a read-only Researcher");
         }
         SupervisorRuntime::Fake => {
-            if let Err(error) = auditor_budget_reservation.mark_invoked_for_runtime(launch_runtime)
-            {
-                drop(auditor_incoming_root);
-                drop(auditor_capture_root);
-                with_supervisor_artifacts(artifacts, |writer, _| {
-                    discard_invocation_scratches(
-                        writer,
-                        &auditor_incoming_scratch,
-                        &auditor_capture_scratch,
-                    )
-                })?;
-                return Err(error);
-            }
-            record_dispatch_checkpoint(artifacts, true, false, &auditor_id, auditor_attempt)?;
             deterministic_fake_auditor_run(&auditor_command, &auditor_id, assignment, child_report)
         }
     };
-    record_dispatch_checkpoint(artifacts, true, true, &auditor_id, auditor_attempt)?;
     let auditor_run = match auditor_run_result {
         Ok(run) => run,
         Err(error) => {
             auditor_budget_reservation.settle_not_started()?;
+            record_dispatch_checkpoint(
+                artifacts,
+                true,
+                true,
+                &auditor_id,
+                auditor_attempt,
+                &auditor_budget_reservation,
+                launch_runtime,
+            )?;
             drop(auditor_incoming_root);
             drop(auditor_capture_root);
             with_supervisor_artifacts(artifacts, |writer, _| {
@@ -9120,6 +9276,15 @@ fn dispatch_and_collect_parent_auditor(
         .extend(auditor_run.gate_denials().iter().cloned());
     let usage_settlement =
         auditor_budget_reservation.settle_bound_runtime(&auditor_run, &auditor_command);
+    let completion_checkpoint = record_dispatch_checkpoint(
+        artifacts,
+        true,
+        true,
+        &auditor_id,
+        auditor_attempt,
+        &auditor_budget_reservation,
+        launch_runtime,
+    );
     // Retain actual review dispatch even when settlement or its projection fails.
     let pricing_charge = review_cost_binding.observe_settled_parent_auditor(
         auditor_budget_reservation.ledger,
@@ -9127,6 +9292,7 @@ fn dispatch_and_collect_parent_auditor(
         native_outcome_cost_microunits(&auditor_run),
     );
     let usage_settlement = usage_settlement?;
+    completion_checkpoint?;
     pricing_charge?;
     match usage_settlement.role_sample(AgentRole::Auditor, Some(lens.id.clone())) {
         Some(sample) => {
@@ -10833,6 +10999,13 @@ fn execute_supervisor_assignment_inner(
                     pre_auditor_candidate.as_ref(),
                     &mut child_report,
                 )?;
+                child_gate_terminal |= !post_work_verification::check_candidate(
+                    context,
+                    &preflight,
+                    pre_auditor_candidate.as_ref(),
+                    &review_worker_journals,
+                    &mut child_report,
+                );
             }
             let parent_held_out =
                 if let Some(authority) = &context.assignment_metadata.parent_validation {
@@ -24258,6 +24431,10 @@ done
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "assignment_execution/weekly_admission_tests.rs"]
+mod weekly_admission_tests;
 
 #[cfg(test)]
 #[path = "assignment_execution/messaging_ipc_tests.rs"]

@@ -245,6 +245,24 @@ settlement. Native local usage cannot settle a peer's provider reservation; the
 shared-account authority still requires its own trusted observation and retains
 the remote charge when it lacks one.
 
+## Authority-local allowance observer
+
+An authority operator can use the local observer executable to stage
+independently verified final allowance units for a claimed SSH attempt.
+
+```sh
+cargo install --locked --path . --bin peer-quota-observer
+peer-quota-observer "$authority_directory" "$authority_id" "$generation" \
+  "$account_id" "$requesting_host_id" "$attempt_sha256" \
+  --verified-final-actual-units "$actual_units"
+```
+
+Run the observer as the local authority owner. The attempt is the 64-digit
+hexadecimal digest recorded for the claim. Use the authority ledger's unit
+for the final amount, including zero only with verified zero use. The observer
+stages evidence for the coordinator's next reconciliation. The SSH forced-command
+wrapper continues to invoke `peer-quota-authority`.
+
 ## Operator trust
 
 An assignment may explicitly select `{"kind":"ssh","target":{...}}`. Omission

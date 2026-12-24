@@ -516,7 +516,7 @@ class MarsMacosRunTests(unittest.TestCase):
                        'roots': [{'id': 'runtime', 'path': rt_root,
                                   'protected_paths': [], 'quarantine_grace_seconds': 300}]}, stream)
         with open(id_path, 'w', encoding='utf-8') as stream:
-            json.dump({'version': 1, 'boot_id': 'boot-uuid-1', 'canonical_path': rt_root,
+            json.dump({'schema': 1, 'boot_id': 'boot-uuid-1', 'canonical_path': rt_root,
                        'device': rt_stat.st_dev, 'inode': rt_stat.st_ino}, stream)
 
         script = MOD.GUEST_RUNTIME_IDENTITY_VERIFY.replace("'/proc/sys/kernel/random/boot_id'", repr(fake_boot))
@@ -542,6 +542,20 @@ class MarsMacosRunTests(unittest.TestCase):
                              capture_output=True, text=True, check=False)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('identity changed', res.stderr)
+
+        # Sidecar permissions and schema remain fail-closed before dispatch.
+        os.chmod(id_path, 0o620)
+        res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, 'runtime'],
+                             capture_output=True, text=True, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('metadata/ownership', res.stderr)
+        os.chmod(id_path, 0o600)
+        with open(id_path, 'w', encoding='utf-8') as stream:
+            json.dump({'schema': True}, stream)
+        res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, 'runtime'],
+                             capture_output=True, text=True, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('invalid schema', res.stderr)
 
         # Missing sidecar fails closed
         os.unlink(id_path)

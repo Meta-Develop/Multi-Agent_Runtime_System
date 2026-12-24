@@ -14,8 +14,8 @@ Native Windows and macOS builds are compile-portability targets; full native
 command runtime qualification remains unverified. On Windows, use a configured
 WSL2 Linux environment for contained execution; the native `mars scope serve`
 command can serve the local monitoring UI at `http://127.0.0.1:7878`.
-On macOS, see the [interim Linux
-route](../qualification/macos.md#interim-supported-route).
+On macOS, submit from the host using the
+[scripted Lima route](../qualification/macos.md#scripted-lima-helpers).
 
 Install `mars` once as a machine-global binary. Do not invoke it through a
 per-repository `cargo run` wrapper around a pinned checkout. See
@@ -887,6 +887,62 @@ per-run limits to its source and generated follow-up supervise dispatches.
 Completed run-budget results also update MARS's authenticated rolling workspace
 ledger; in-flight reservations remain local to the run.
 
+### Shared-account admission and accepted-result evidence (#881)
+
+Account-wide allowance admission is an explicit operator binding, independent of
+the per-run ceilings, workspace rolling ceilings, and repository quota pools.
+Use `mars run PLAN --shared-account-trust /absolute/operator/trust.json` with the
+normal run options, or the same flag with explicit `--from-goal FILE`. Check the
+selected binary's `mars --help` first. The owner-private trust file and the
+already provisioned authority must remain outside child-writable workspaces.
+The operator examples cover two runtime aliases sharing one allowance and
+deployment through paired SSH. See [shared allowance configuration](../qualification/shared-peer-quota.md)
+and [authority lifecycle](../peer-account-quota.md).
+
+The authority allocates the numeric account and host references. All workspaces,
+hosts, coordinators, children, review, retries and corrections drawing on that
+entitlement must use the same authority and account reference. Separate
+authentication or billing paths require verified entitlement mappings.
+Set `dispatch_units` to a conservative operator-authorized bound in the
+authority's allowance unit. Authorized observations and the authority's
+allowance policy must cover external consumption and all applicable session
+and weekly limits. Missing coverage stays unknown.
+
+| Binding | When active | Evidence when absent or incomplete |
+| --- | --- | --- |
+| Per-run budget | Authored limits or explicit CLI ceilings | Absent ceilings stay unset in `run_budget.limits`. Usage and cost have separate completeness fields. |
+| Workspace rolling quota | At least one rolling token or USD ceiling | A window alone leaves rolling quota inactive. Usage coverage is workspace-scoped. |
+| Repository quota pools | `--quota-config` | Omission leaves pool admission unconfigured. |
+| Shared account | `--shared-account-trust`, for each listed runtime | Omission and unlisted local runtimes use local admission. Explicitly placed model-bearing work requires its selected runtime route. |
+
+Retain the binding's presence, mapped runtime references, observation coverage and
+freshness in the acceptance evidence using non-secret references. Reapply the
+trust flag when executing a continued run. A claim survives process loss.
+Settlement requires a trusted authority-side allowance observation.
+
+A fresh authorized zero-weekly observation fences every configured alias of the
+same account. Prelaunch fallback requires an exact authorized pool alternative,
+separate verified entitlement and ordinary admission. Mid-execution fallback also
+requires the original verified checkpoint and its predetermined safe next step.
+Fallback requires fresh evidence. A stale notice retains the admission fence
+until a known reset and preserves the continuation checkpoint. After reset,
+admission requires fresh authority evidence. A blocked final acceptance remains
+pending with its original owner and review gates.
+
+For bounded qualification, use the model-mix pilot methodology and retain a
+compact package identifying the fixed task contract and revision,
+selected route/effort/fan-out and checkpoint reasons, tests, independent review,
+and open final-acceptance gates. Record requested and reported runtime, model,
+effort, service tier and usage separately for strategist, operational Manager,
+workers and reviewers, with explicit unknowns. Include failed attempts, retries,
+corrections and final acceptance in the full-cycle cost. Managed role charges are
+available under `run_budget.roles` and `run_budget.charges`. External interactive
+strategist or Manager sessions require separate authorized usage evidence.
+Preserve allowance observations alongside token totals and USD completeness.
+Use deterministic collection for unchanged status and send the compact evidence
+package to the coordinator on meaningful decision events. Qualification requires
+a bounded substantive live run and independent acceptance. See [the model-mix pilot](../qualification/model-mix-pilot.md).
+
 ### Repository-local quota pools
 
 `mars run` accepts an optional
@@ -1060,10 +1116,11 @@ override, or command-line override surface.
 
 ### Platform boundary
 
-Linux is the fully supported security-sensitive runtime path. macOS and Windows
-adapters cover portable Git, process, and state operations, but commands that
-depend on Linux-only primitives such as `renameat2`, descriptor-confined review
-views, or systemd containment return an explicit unsupported-platform error.
-They do not silently fall back to weaker path or process checks. The Nix flake
+Linux supplies the security-sensitive runtime primitives, including
+`renameat2`, descriptor-confined review views, and systemd containment.
+The macOS Lima bridge runs supervised commands with those Linux checks.
+Portable macOS and Windows commands use their platform-specific Git, process,
+and state adapters and explicitly refuse operations that require unavailable
+native guarantees. The Nix flake
 evaluates Linux and Darwin development shells; Windows builds require a separate
 Rust target/toolchain and are not provided by this flake.
