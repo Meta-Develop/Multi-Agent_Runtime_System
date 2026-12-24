@@ -1064,21 +1064,6 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
         lowered.plan_metadata.applied_fanout_decision = applied_fanout_decision;
         return Ok(lowered);
     }
-    let applied_depth_decision = if direct_worker {
-        let frozen = resolved_routing_policy
-            .as_ref()
-            .context("direct lowering lost its frozen policy")?;
-        let record = goal_spec_depth_decision(proposal.assignments.len(), &frozen.policy.tree)?;
-        if !matches!(record.decision, DepthDecision::Selected { depth: 1, .. }) {
-            bail!(
-                "direct Worker proposal refused by the coordination-depth decision: {:?}",
-                record.reasons
-            );
-        }
-        Some(record)
-    } else {
-        None
-    };
     let explicit_new_file_workstream = authoritative_new_file_workstream_id(&proposal);
     let explicit_existing_file_edit_workstream =
         authoritative_existing_file_edit_workstream_id(&proposal);
@@ -1117,6 +1102,16 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
             bail!("validated workstreams exceed the frozen routing tree limits");
         }
     }
+    let applied_depth_decision = if direct_worker {
+        let frozen = resolved_routing_policy
+            .as_ref()
+            .context("direct lowering lost its frozen policy")?;
+        let record = goal_spec_depth_decision(workstream_count, &frozen.policy.tree)?;
+        validate_direct_worker_depth(&record)?;
+        Some(record)
+    } else {
+        None
+    };
     let mut assignments = Vec::with_capacity(assignment_capacity);
     let mut assignment_schedule = Vec::with_capacity(assignment_capacity);
     for assignment in proposal.assignments {
@@ -1402,6 +1397,16 @@ fn lower_coordinated_execution_proposal(
         assignment_metadata: AssignmentMetadata::new(),
         plan_metadata,
     })
+}
+
+fn validate_direct_worker_depth(record: &DepthDecisionRecord) -> Result<()> {
+    if !matches!(record.decision, DepthDecision::Selected { depth: 1, .. }) {
+        bail!(
+            "direct Worker proposal refused by the coordination-depth decision: {}",
+            record.reasons.join(", ")
+        );
+    }
+    Ok(())
 }
 
 fn goal_spec_depth_decision(
@@ -2336,6 +2341,57 @@ mod task_routing_lowering_tests {
             serde_json::to_vec(&policy).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn direct_worker_depth_rejects_refused_and_coordinated_decisions() {
+        let repo = tempfile::tempdir().unwrap();
+        let mut tree = crate::selection::routing_policy::load_routing_policy(repo.path())
+            .unwrap()
+            .policy
+            .tree;
+        tree.max_workers_per_coordinator = Some(2);
+        tree.max_depth = 4;
+        let direct = goal_spec_depth_decision(1, &tree).unwrap();
+        validate_direct_worker_depth(&direct).unwrap();
+        for workstreams in [2, 3] {
+            let record = goal_spec_depth_decision(workstreams, &tree).unwrap();
+            if workstreams == 3 {
+                assert!(matches!(record.decision, DepthDecision::Refused { .. }));
+            } else {
+                assert!(matches!(
+                    record.decision,
+                    DepthDecision::Selected { depth: 2, .. }
+                ));
+            }
+            let error = validate_direct_worker_depth(&record).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "direct Worker proposal refused by the coordination-depth decision: {}",
+                    record.reasons.join(", ")
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn direct_worker_checks_frozen_tree_limits_before_deciding_depth() {
+        let repo = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo.path()).unwrap();
+        write_tree_policy(repo.path(), 2, 1);
+        let error = supervisor_plan_and_consultant_from_goal_spec_proposal(
+            "Complete the assigned work",
+            "Complete and verify the fragment",
+            None,
+            proposal(),
+            Some(repo.path()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "validated workstreams exceed the frozen routing tree limits"
+        );
     }
 
     #[test]

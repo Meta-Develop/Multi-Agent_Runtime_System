@@ -4,6 +4,23 @@
 //! calibration only and does not change the plan shape, the schedule or
 //! execution. `applied` identifies a decision used by goal/spec lowering.
 //! The work-token estimate is a per-work-unit prior recorded in the output.
+//!
+//! Generated direct and coordinated goal/spec plans record `applied` even
+//! without an explicit per-coordinator Worker bound. Their input source is
+//! `goal_spec_workstream_capacity_prior`, and `record.fixed_workstreams` is
+//! true. Consumers must allow this persisted evidence where earlier plans
+//! recorded `shadow`; the mode alone does not establish live qualification.
+//!
+//! For fixed workstreams, depth 2 and depth 3 are mutually exclusive structural
+//! rules: depth 2 requires all Workers to fit one Execution coordinator; depth
+//! 3 requires multiple Execution coordinators with at least two Workers each.
+//! The quality floor can still refuse the structurally eligible candidate.
+//! Recorded costs and quality are uncalibrated priors, not measured evidence
+//! of a predicted net benefit from adding coordination (#830).
+//!
+//! The optimizer's `split_budget` utility is currently called only by tests.
+//! Its per-level token shares are not applied by runtime budget admission;
+//! live hierarchical budget splitting and Linux qualification remain open.
 
 use super::*;
 use crate::optimizer::depth_decision::{
@@ -199,13 +216,14 @@ fn pack_workstreams(
 /// Coordination-depth decision recorded in every emitted supervisor plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanDepthDecision {
-    /// `shadow` when the decision is calibration-only, or `applied` when it
-    /// was computed under the operator's per-coordinator Worker bound and
-    /// goal/spec coordinated lowering applies it.
+    /// `shadow` for calibration-only evidence, or `applied` for goal/spec
+    /// lowering (including the default Worker bound). Legacy plan-shape
+    /// records also use `applied` when an explicit Worker bound is supplied.
     pub mode: String,
     /// `plan_shape_prior` for the shadow prior, or
     /// `plan_shape_worker_capacity_prior` when one work unit fills one
-    /// Worker's capacity under the operator's bound.
+    /// Worker's capacity under the operator's bound. Generated direct and
+    /// coordinated plans use `goal_spec_workstream_capacity_prior`.
     pub input_source: String,
     /// The per-work-unit token prior used for the estimate.
     pub tokens_per_work_unit: u64,

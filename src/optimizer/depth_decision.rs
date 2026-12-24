@@ -599,6 +599,150 @@ mod tests {
         }
     }
 
+    fn goal_spec_record(work_units: u32, fan_out: u32) -> DepthDecisionRecord {
+        let model = DepthCostModel::uncalibrated_prior();
+        decide_goal_spec_depth(
+            &input(
+                work_units,
+                u64::from(work_units) * model.worker_capacity_tokens,
+                fan_out,
+                3,
+            ),
+            &model,
+            &EvaluationFunction::shipped_default(),
+        )
+        .expect("valid goal/spec inputs")
+    }
+
+    #[test]
+    fn goal_spec_topology_enforces_worker_and_coordinator_bounds() {
+        for (depth, workers, fan_out, refusal) in [
+            (1, 1, 2, None),
+            (
+                1,
+                2,
+                2,
+                Some("one Worker cannot own all the packed workstreams"),
+            ),
+            (
+                2,
+                1,
+                2,
+                Some("the Execution coordinator needs two or more Workers within its Worker bound"),
+            ),
+            (2, 2, 2, None),
+            (
+                2,
+                3,
+                2,
+                Some("the Execution coordinator needs two or more Workers within its Worker bound"),
+            ),
+            (
+                3,
+                2,
+                2,
+                Some("one Execution coordinator can hold all Workers"),
+            ),
+            (
+                3,
+                3,
+                2,
+                Some("a nested Execution coordinator needs at least two Workers"),
+            ),
+            (3, 4, 2, None),
+            (
+                4,
+                4,
+                2,
+                Some("no generated goal/spec topology at this depth"),
+            ),
+        ] {
+            assert_eq!(
+                goal_spec_topology_refusal(depth, workers, fan_out),
+                refusal,
+                "depth {depth}, Workers {workers}, bound {fan_out}"
+            );
+        }
+    }
+
+    #[test]
+    fn goal_spec_depth_one_rejects_multiple_workstreams() {
+        let record = goal_spec_record(2, 2);
+        assert!(matches!(
+            record.decision,
+            DepthDecision::Selected {
+                depth: 2,
+                workers: 2,
+                ..
+            }
+        ));
+        assert_eq!(
+            record.reasons[0],
+            "depth 1: rejected (one Worker cannot own all the packed workstreams)"
+        );
+    }
+
+    #[test]
+    fn goal_spec_depth_two_rejects_workstreams_above_the_bound() {
+        let record = goal_spec_record(4, 2);
+        assert!(matches!(
+            record.decision,
+            DepthDecision::Selected {
+                depth: 3,
+                workers: 4,
+                coordinators: 3,
+                ..
+            }
+        ));
+        assert_eq!(record.reasons[1], "depth 2: rejected (the Execution coordinator needs two or more Workers within its Worker bound)");
+    }
+
+    #[test]
+    fn goal_spec_depth_three_rejects_workers_that_fit_one_coordinator() {
+        let record = goal_spec_record(2, 2);
+        assert!(matches!(
+            record.decision,
+            DepthDecision::Selected { depth: 2, .. }
+        ));
+        assert_eq!(
+            record.reasons[2],
+            "depth 3: rejected (one Execution coordinator can hold all Workers)"
+        );
+    }
+
+    #[test]
+    fn goal_spec_refuses_a_nested_coordinator_with_only_one_worker() {
+        let record = goal_spec_record(3, 2);
+        assert!(matches!(record.decision, DepthDecision::Refused { .. }));
+        assert!(matches!(
+            record.evaluation,
+            EvaluationOutcome::Infeasible { .. }
+        ));
+        assert_eq!(
+            record.reasons[2],
+            "depth 3: rejected (a nested Execution coordinator needs at least two Workers)"
+        );
+    }
+
+    #[test]
+    fn goal_spec_record_marks_fixed_workstreams_including_refusals() {
+        for work_units in [1, 2, 3, 4] {
+            let record = goal_spec_record(work_units, 2);
+            assert!(record.fixed_workstreams);
+            assert_eq!(
+                serde_json::to_value(record).expect("serialize record")["fixed_workstreams"],
+                true
+            );
+        }
+        let record = decide_depth(
+            &input(1, 100_000, 2, 3),
+            &DepthCostModel::uncalibrated_prior(),
+            &EvaluationFunction::shipped_default(),
+        )
+        .expect("generic decision");
+        assert!(!record.fixed_workstreams);
+    }
+
     #[test]
     fn small_task_selects_depth_one() {
         let record = decide_depth(
