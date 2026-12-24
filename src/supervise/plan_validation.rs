@@ -394,6 +394,21 @@ pub(super) fn validate_supervisor_plan_in_repo(
     if metadata.assignment_schedule.len() != plan.assignments.len() {
         bail!("assignment schedule does not cover every flattened assignment");
     }
+    if let Some(worker_bound) = metadata
+        .resolved_routing_policy
+        .as_ref()
+        .and_then(|frozen| frozen.policy.tree.max_workers_per_coordinator)
+    {
+        for assignment in &plan.assignments {
+            if assignment.worker_assignments.len() > worker_bound {
+                bail!(
+                    "assignment '{}' has {} authored Workers above its frozen per-coordinator limit of {worker_bound}",
+                    assignment.id,
+                    assignment.worker_assignments.len()
+                );
+            }
+        }
+    }
     let mut seen = BTreeSet::new();
     for (index, assignment) in plan.assignments.iter_mut().enumerate() {
         assignment.id = normalize_agent_id(&assignment.id)?;
