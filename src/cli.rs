@@ -421,9 +421,13 @@ impl Cli {
             Command::Doctor(args) => {
                 #[cfg(target_os = "linux")]
                 if args.lima_cam_observation_stdin {
-                    return crate::doctor::run_with_lima_cam_observation(&args.repo, args.json);
+                    return crate::doctor::run_with_lima_cam_observation(
+                        &args.repo,
+                        args.json,
+                        args.expect_checkout.as_deref(),
+                    );
                 }
-                crate::doctor::run(&args.repo, args.json)
+                crate::doctor::run(&args.repo, args.json, args.expect_checkout.as_deref())
             }
             Command::RefreshCodexModels(args) => run_codex_model_refresh(args),
             Command::Init(args) => {
@@ -463,6 +467,8 @@ impl Cli {
             Command::EvalHarness(command) => command.run(),
             Command::Optimizer(command) => command.run(),
             Command::Steer(command) => command.run(),
+            Command::Setup(command) => command.run(),
+            Command::Wsl(command) => command.run(state_dir),
             Command::Session(command) => command.run(),
         }
     }
@@ -496,6 +502,8 @@ fn gate_repository_state_selection(
             | ["evaluation", "run" | "rescore"]
             | ["supervise", "selection-preflight"]
             | ["autopilot", "plan" | "run"]
+            | ["setup", ..]
+            | ["wsl", ..]
     ) {
         return Ok(None);
     }
@@ -1910,6 +1918,10 @@ enum Command {
     Optimizer(OptimizerCommand),
     /// Submit authenticated in-flight steering against registered assignments.
     Steer(SteerCommand),
+    /// Resume first-run setup from its owner-private checkpoint.
+    Setup(SetupCommand),
+    /// Launch Linux-only commands from Windows through an explicit WSL2 distribution.
+    Wsl(WslCommand),
     /// Run and operate interactive agent sessions through an execution backend (default: tmux).
     Session(SessionCommand),
 }
@@ -1922,6 +1934,9 @@ struct DoctorArgs {
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
+    /// Internal guard used by routed first-run setup.
+    #[arg(long, hide = true)]
+    expect_checkout: Option<String>,
     #[cfg(target_os = "linux")]
     #[arg(long, hide = true)]
     lima_cam_observation_stdin: bool,
@@ -8478,8 +8493,10 @@ mod peer_capacity_cli_tests {
 include!("cli/part2.rs");
 
 mod session_commands;
+mod setup_commands;
 mod steering_commands;
 use session_commands::SessionCommand;
+use setup_commands::{SetupCommand, WslCommand};
 use steering_commands::SteerCommand;
 
 #[cfg(test)]

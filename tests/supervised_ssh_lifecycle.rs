@@ -97,8 +97,9 @@ if [ -e '{dir}/hold-import-record' ] && grep -aq '"operation":"collect"' "$reque
   done
   sequence=${{last##*/}}
   sequence=${{sequence%.json}}
-  # This small collection writes started, one chunk, committed, then before_import.
-  blocked=$(printf '%s/%020d.json' "${{last%/*}}" "$((10#$sequence + 5))")
+  # After collect starts, its single chunk, commit, inspection intent and
+  # before_import record must all persist. Block the candidate_imported record.
+  blocked=$(printf '%s/%020d.json' "${{last%/*}}" "$((10#$sequence + 6))")
   touch -- "$blocked"
   printf '%s' "$blocked" > '{dir}/blocked-import-record'
 fi
