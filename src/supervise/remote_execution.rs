@@ -22,6 +22,10 @@ use crate::{
 };
 use std::{borrow::Cow, num::NonZeroU32, time::Instant};
 
+#[path = "remote_assignment_deadline.rs"]
+mod assignment_deadline;
+use assignment_deadline::{clock_epoch, clock_nanos, AssignmentDeadline};
+
 /// A deterministic violation of the frozen candidate's content requirements.
 /// Import failures without this marker require reconciliation.
 #[derive(Debug, thiserror::Error)]
@@ -679,8 +683,12 @@ pub(super) const CANDIDATE_DIRECTORY: &str = "ssh-candidates";
 const RECAPTURE_CUSTODY_DIRECTORY: &str = "ssh-recapture-custody";
 
 fn verify_recapture_custody(root: &SafeRoot, command: &ExternalAgentCommand) -> Result<()> {
-    root.verify()?;
     let worktree = SafeRoot::open_existing(&command.cwd)?;
+    verify_recapture_custody_against(root, &worktree)
+}
+
+fn verify_recapture_custody_against(root: &SafeRoot, worktree: &SafeRoot) -> Result<()> {
+    root.verify()?;
     worktree.verify()?;
     let custody = fs::canonicalize(root.path())?;
     let cwd = fs::canonicalize(worktree.path())?;
@@ -1022,6 +1030,7 @@ struct SshJournalReplay {
     rejected: bool,
     terminal_outcome: Option<crate::external_agent::executor::ExecutionStatus>,
     recapture_started: bool,
+    collection_pending: bool,
     inspection_pending: bool,
     recaptured: bool,
     cleanup_ready: bool,
@@ -1036,7 +1045,7 @@ struct SshJournalReplay {
 
 impl SshJournalReplay {
     fn launch_custody(&self, intent: &Intent) -> LaunchCustody {
-        if self.recapture_started || self.inspection_pending {
+        if self.recapture_started || self.inspection_pending || self.collection_pending {
             // Remote removal cannot resolve interrupted inspection/cancellation
             // or native invocation custody. Preserve reports, budget and worktree.
             return LaunchCustody::Submitted;
@@ -1075,6 +1084,9 @@ fn replay_ssh_history<'a>(
         bail!("SSH history has an invalid initial intent");
     }
     let intent = Intent::deserialize(payload).context("invalid SSH intent")?;
+    if let Some(proof) = &intent.original_admission {
+        proof.deadline.validate()?;
+    }
     if instance != intent.identity.journal_id()? {
         bail!("SSH history identity differs from its authenticated instance");
     }
@@ -1135,6 +1147,42 @@ fn replay_ssh_history<'a>(
         }
         let mut progress_is_prelaunch_cancellation = false;
         let checkpoint = match phase {
+            "before_collection" | "collection_interrupted" | "collection_retryable" => {
+                if !payload.as_object().is_some_and(serde_json::Map::is_empty)
+                    || !replay
+                        .checkpoint
+                        .as_ref()
+                        .unwrap_or(&intent.checkpoint)
+                        .may_start_collection()
+                    || replay.cleaned
+                {
+                    bail!("invalid SSH collection custody barrier");
+                }
+                match phase {
+                    "before_collection" => {
+                        if replay.collection_pending
+                            || replay.collection_digest.is_some()
+                            || collecting
+                        {
+                            bail!("SSH collection custody already exists");
+                        }
+                        replay.collection_pending = true;
+                    }
+                    _ if !replay.collection_pending => {
+                        bail!("SSH collection outcome lacks an intent")
+                    }
+                    "collection_interrupted" => replay.cancelled = true,
+                    _ => {
+                        if replay.cancelled || replay.collection_digest.is_some() || collecting {
+                            bail!(
+                                "SSH collection retry conflicts with cancellation or persistence"
+                            );
+                        }
+                        replay.collection_pending = false;
+                    }
+                }
+                None
+            }
             "terminal_outcome" => {
                 let observation = TerminalObservation::deserialize(payload)?;
                 observation
@@ -1301,6 +1349,7 @@ fn replay_ssh_history<'a>(
                 collection_cleanup_key_stage_verified = true;
                 replay.collection_digest = Some(receipt.manifest_digest().as_str().to_owned());
                 replay.terminal_rejection = Some(receipt);
+                replay.collection_pending = false;
                 replay.rejected = true;
                 replay.cleanup_ready = true;
                 None
@@ -1358,6 +1407,7 @@ fn replay_ssh_history<'a>(
                         if replay.inspection_pending {
                             bail!("SSH candidate inspection has an unresolved prior intent");
                         }
+                        replay.collection_pending = false;
                         replay.inspection_pending = true;
                     }
                     "candidate_inspection_completed" => {
@@ -1531,6 +1581,7 @@ pub(crate) fn seed_migration_test_history(repo: &Path) -> Result<PathBuf> {
                 term_grace_ms: 100,
                 kill_wait_ms: 100,
             },
+            original_admission: None,
         },
     )?;
     let mut checkpoint = serde_json::to_value(checkpoint)?;
@@ -1636,6 +1687,15 @@ struct Intent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quota_attempt: Option<QuotaAttempt>,
     termination: DurableTermination,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_admission: Option<OriginalDispatchAdmission>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OriginalDispatchAdmission {
+    local_digest: Option<Digest>,
+    deadline: AssignmentDeadline,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1817,7 +1877,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
         let now: fn() -> Instant = tests::assignment_deadline_now;
         #[cfg(not(test))]
         let now = Instant::now;
-        let Some(deadline) = now().checked_add(command.timeout) else {
+        if now().checked_add(command.timeout).is_none() {
             // Refusal precedes trust validation; report the authenticated custody.
             if let Ok(inspected) = inspect_journal_launch_custody(repo, &journal_id) {
                 custody.set(inspected);
@@ -1825,8 +1885,8 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             return Err(anyhow!(
                 "SSH assignment deadline exceeds the monotonic clock range"
             ));
-        };
-        let deadline_expired = || now() >= deadline;
+        }
+        let clock = clock_epoch().and_then(|epoch| Ok((epoch, clock_nanos()?)));
         if let Err(refusal) = self.validate_trust() {
             // Custody stays Submitted across the trust check; a concurrent peer
             // may submit meanwhile. Inspect only after refusal, fail-closed.
@@ -1849,6 +1909,58 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                 custody.set(replay.launch_custody(&intent));
             }
             (Some(intent), replay)
+        };
+        let one_shot_recapture = self.coordinator.recapture_starts_native_invocation();
+        let new_admission = if existing.is_none() {
+            let (epoch, started_ns) = clock.as_ref().map_err(|error| {
+                anyhow!("SSH cannot start without a durable assignment clock: {error:#}")
+            })?;
+            let local_digest = if one_shot_recapture {
+                match command.ssh_local_admission_digest() {
+                    Ok(digest) => Some(Digest::new(digest.to_owned())?),
+                    Err(error) if recapture_admission.is_some() => return Err(anyhow!(error)),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            Some(OriginalDispatchAdmission {
+                local_digest,
+                deadline: AssignmentDeadline::new(epoch.clone(), *started_ns, command.timeout)?,
+            })
+        } else {
+            None
+        };
+        let original = new_admission.as_ref().or(existing
+            .as_ref()
+            .and_then(|intent| intent.original_admission.as_ref()));
+        let original_local_digest = original.and_then(|proof| proof.local_digest.clone());
+        let original_deadline = original.map(|proof| proof.deadline.clone());
+        let last_tick = std::cell::Cell::new(clock.as_ref().ok().map(|(_, tick)| *tick));
+        let remaining = || {
+            let (Some(deadline), Ok((epoch, _)), Some(previous)) =
+                (&original_deadline, &clock, last_tick.get())
+            else {
+                return Duration::ZERO;
+            };
+            let now = clock_nanos().ok().filter(|now| *now >= previous);
+            last_tick.set(now);
+            now.map_or(Duration::ZERO, |now| {
+                deadline.remaining_at(epoch, now, command.timeout)
+            })
+        };
+        let deadline_expired = || remaining().is_zero();
+        let verify_local_admission = |command: &ExternalAgentCommand| -> Result<()> {
+            let expected = original_local_digest.as_ref().context(
+                "SSH attempt lacks a durable original local admission proof; native acceptance refused",
+            )?;
+            let actual = command
+                .ssh_local_admission_digest()
+                .map_err(anyhow::Error::msg)?;
+            if expected.as_str() != actual {
+                bail!("SSH original local admission differs from the authenticated intent; native acceptance refused");
+            }
+            Ok(())
         };
         let expected_scopes = candidate_assignment_scopes(scopes)?;
         let command_digest =
@@ -1998,6 +2110,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                     checkpoint: attempt.checkpoint(),
                     quota_attempt: Some(quota_attempt),
                     termination,
+                    original_admission: new_admission,
                 },
             )?;
         }
@@ -2020,6 +2133,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             rejected,
             mut terminal_outcome,
             recapture_started,
+            collection_pending,
             inspection_pending: _,
             recaptured,
             cleanup_ready,
@@ -2042,23 +2156,25 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                 .map(|bytes| (bytes, collection_binding.as_ref())),
             used_legacy_recovery,
         )?;
-        let finish_terminal_rejection =
-            |journal: &mut RemoteJournal,
-             receipt: &CollectionReceipt,
-             attempt: &SupervisedSshAttempt<'_, T>| {
-                if cleaned {
-                    custody.set(LaunchCustody::Cleaned);
-                } else if self.coordinator.cleanup_after_candidate_import() {
-                    let barrier = json!({"collection_digest": receipt.manifest_digest()});
-                    cleanup_terminal_workspace(journal, &barrier, || {
-                        attempt.cleanup_rejected_collection(receipt)
-                    })?;
-                    custody.set(LaunchCustody::Cleaned);
-                }
-                bail!("SSH terminal collection rejected a change outside assignment scope");
-            };
+        let finish_terminal_rejection = |journal: &mut RemoteJournal,
+                                         receipt: &CollectionReceipt,
+                                         attempt: &SupervisedSshAttempt<'_, T>|
+         -> Result<anyhow::Error> {
+            if cleaned {
+                custody.set(LaunchCustody::Cleaned);
+            } else if self.coordinator.cleanup_after_candidate_import() {
+                let barrier = json!({"collection_digest": receipt.manifest_digest()});
+                cleanup_terminal_workspace(journal, &barrier, || {
+                    attempt.cleanup_rejected_collection(receipt)
+                })?;
+                custody.set(LaunchCustody::Cleaned);
+            }
+            Ok(anyhow!(
+                "SSH terminal collection rejected a change outside assignment scope"
+            ))
+        };
         if let Some(receipt) = &terminal_rejection {
-            return finish_terminal_rejection(&mut journal, receipt, &attempt);
+            return Err(finish_terminal_rejection(&mut journal, receipt, &attempt)?);
         }
         if cleaned {
             let identity = attempt
@@ -2086,296 +2202,367 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                 }
             }
         };
-        let result = loop {
-            observe_deadline(!checkpoint.may_have_launched(), &mut prelaunch_refusal);
-            if !checkpoint.may_have_launched() && !cancellation.is_cancelled() {
-                if let Err(refusal) = admit_new_launch() {
+        let mut collection_open = collection_pending;
+        if collection_pending {
+            // A fresh token cannot attest what happened inside the previous
+            // Collect or journal write. Preserve that decision before remote
+            // reconciliation, including reuse of an already committed reply.
+            custody.set(LaunchCustody::Submitted);
+            cancellation.cancel();
+            if !cancelled {
+                append_remote(&mut journal, "collection_interrupted", None, &json!({}))?;
+                cancelled = true;
+            }
+        }
+        let collection_result = (|| -> Result<CollectedResult> {
+            loop {
+                observe_deadline(!checkpoint.may_have_launched(), &mut prelaunch_refusal);
+                if !checkpoint.may_have_launched() && !cancellation.is_cancelled() {
+                    if let Err(refusal) = admit_new_launch() {
+                        cancellation.cancel();
+                        prelaunch_refusal = Some(refusal);
+                    }
+                    observe_deadline(true, &mut prelaunch_refusal);
+                }
+                if !checkpoint.may_have_launched()
+                    && !used_legacy_recovery
+                    && !cancellation.is_cancelled()
+                {
+                    // Recovery fallbacks never authorize a fresh launch: the strict
+                    // canonical store must verify before dispatch.
+                    if let Err(refusal) = verify_canonical_candidate_store(journal.authenticator())
+                    {
+                        cancellation.cancel();
+                        prelaunch_refusal = Some(refusal);
+                    }
+                }
+                if let Err(error) = attempt.preflight() {
+                    if checkpoint.may_have_launched() {
+                        return Err(error.into());
+                    }
                     cancellation.cancel();
-                    prelaunch_refusal = Some(refusal);
+                    prelaunch_refusal = Some(error.into());
                 }
-                observe_deadline(true, &mut prelaunch_refusal);
-            }
-            if !checkpoint.may_have_launched()
-                && !used_legacy_recovery
-                && !cancellation.is_cancelled()
-            {
-                // Recovery fallbacks never authorize a fresh launch: the strict
-                // canonical store must verify before dispatch.
-                if let Err(refusal) = verify_canonical_candidate_store(journal.authenticator()) {
-                    cancellation.cancel();
-                    prelaunch_refusal = Some(refusal);
+                observe_deadline(!checkpoint.may_have_launched(), &mut prelaunch_refusal);
+                if !checkpoint.may_have_launched()
+                    && !used_legacy_recovery
+                    && !cancellation.is_cancelled()
+                {
+                    // Blocking preflight can outlive the earlier store verification.
+                    if let Err(refusal) = verify_canonical_candidate_store(journal.authenticator())
+                    {
+                        cancellation.cancel();
+                        prelaunch_refusal = Some(refusal);
+                    }
                 }
-            }
-            if let Err(error) = attempt.preflight() {
-                if checkpoint.may_have_launched() {
-                    return Err(error.into());
-                }
-                cancellation.cancel();
-                prelaunch_refusal = Some(error.into());
-            }
-            observe_deadline(!checkpoint.may_have_launched(), &mut prelaunch_refusal);
-            if !checkpoint.may_have_launched()
-                && !used_legacy_recovery
-                && !cancellation.is_cancelled()
-            {
-                // Blocking preflight can outlive the earlier store verification.
-                if let Err(refusal) = verify_canonical_candidate_store(journal.authenticator()) {
-                    cancellation.cancel();
-                    prelaunch_refusal = Some(refusal);
-                }
-            }
-            attempt.observe_prelaunch_cancellation();
-            let unlaunched = !checkpoint.may_have_launched();
-            let before = if collection.is_some() {
-                // Legacy commits may omit a cleanup key that restoration derives.
-                // Any later progress must preserve the journaled checkpoint exactly.
-                checkpoint.clone()
-            } else {
-                attempt.write_ahead_checkpoint()
-            };
-            if before != checkpoint || cancellation.is_cancelled() != last_cancelled {
-                let publication = append_remote(
-                    &mut journal,
-                    "before_effect",
-                    None,
-                    &Progress {
-                        checkpoint: before.clone(),
-                        receipt: prelaunch_refusal.as_ref().map_or_else(
-                            || "intent".into(),
-                            |refusal| format!("prelaunch refusal: {refusal:#}"),
-                        ),
-                        cancelled: cancellation.is_cancelled(),
-                    },
-                );
-                if let Err(error) = publication {
-                    return Err(match prelaunch_refusal.take() {
+                attempt.observe_prelaunch_cancellation();
+                let unlaunched = !checkpoint.may_have_launched();
+                let before = if collection.is_some() {
+                    // Legacy commits may omit a cleanup key that restoration derives.
+                    // Any later progress must preserve the journaled checkpoint exactly.
+                    checkpoint.clone()
+                } else {
+                    attempt.write_ahead_checkpoint()
+                };
+                if before != checkpoint || cancellation.is_cancelled() != last_cancelled {
+                    let publication = append_remote(
+                        &mut journal,
+                        "before_effect",
+                        None,
+                        &Progress {
+                            checkpoint: before.clone(),
+                            receipt: prelaunch_refusal.as_ref().map_or_else(
+                                || "intent".into(),
+                                |refusal| format!("prelaunch refusal: {refusal:#}"),
+                            ),
+                            cancelled: cancellation.is_cancelled(),
+                        },
+                    );
+                    if let Err(error) = publication {
+                        return Err(match prelaunch_refusal.take() {
                         Some(refusal) => refusal.context(format!(
                             "prelaunch cancellation publication failed; preserve identical attempt: {error:#}"
                         )),
                         None => error,
                     });
-                }
-                checkpoint = before;
-                last_cancelled = cancellation.is_cancelled();
-            }
-            if !cleaned {
-                custody.set(LaunchCustody::from_checkpoint(
-                    checkpoint.may_have_launched(),
-                ));
-            }
-            let mut final_admission_refused = false;
-            let event = match attempt.advance_with_deadline(
-                || {
-                    // The write-ahead checkpoint can be Submitted while the
-                    // in-memory attempt is still waiting to launch.
-                    if unlaunched && !used_legacy_recovery && !cancellation.is_cancelled() {
-                        if let Err(refusal) =
-                            verify_canonical_candidate_store(journal.authenticator())
-                        {
-                            cancellation.cancel();
-                            prelaunch_refusal = Some(refusal);
-                        }
                     }
-                    deadline_expired()
-                },
-                || {
-                    before_launch(quota_attempt).inspect_err(|_| {
-                        final_admission_refused = true;
-                    })
-                },
-            ) {
-                Err(ExecutorError::TerminalCollectionRejected(receipt)) => {
-                    if collection.is_some() || pending_collection.is_some() {
-                        bail!(
+                    checkpoint = before;
+                    last_cancelled = cancellation.is_cancelled();
+                }
+                if !cleaned {
+                    custody.set(LaunchCustody::from_checkpoint(
+                        checkpoint.may_have_launched(),
+                    ));
+                }
+                if one_shot_recapture
+                    && checkpoint.may_start_collection()
+                    && collection.is_none()
+                    && !collection_open
+                {
+                    custody.set(LaunchCustody::Submitted);
+                    append_remote(&mut journal, "before_collection", None, &json!({}))?;
+                    collection_open = true;
+                }
+                let mut final_admission_refused = false;
+                let event = match attempt.advance_with_deadline(
+                    || {
+                        // The write-ahead checkpoint can be Submitted while the
+                        // in-memory attempt is still waiting to launch.
+                        if unlaunched && !used_legacy_recovery && !cancellation.is_cancelled() {
+                            if let Err(refusal) =
+                                verify_canonical_candidate_store(journal.authenticator())
+                            {
+                                cancellation.cancel();
+                                prelaunch_refusal = Some(refusal);
+                            }
+                            if original_local_digest.is_some() {
+                                if let Err(refusal) = verify_local_admission(command) {
+                                    cancellation.cancel();
+                                    prelaunch_refusal = Some(refusal);
+                                }
+                            }
+                        }
+                        deadline_expired()
+                    },
+                    || {
+                        before_launch(quota_attempt).inspect_err(|_| {
+                            final_admission_refused = true;
+                        })
+                    },
+                ) {
+                    Err(ExecutorError::TerminalCollectionRejected(receipt)) => {
+                        if collection.is_some() || pending_collection.is_some() {
+                            bail!(
                             "SSH terminal rejection conflicts with a retained candidate collection"
                         );
+                        }
+                        let target = self.selection.ssh_target().context("SSH target missing")?;
+                        checkpoint
+                            .validate_terminal_collection_rejection(&target.host_id, &receipt)?;
+                        // This terminal receipt may publish even when its append
+                        // returns an error. Its history only permits exact cleanup.
+                        collection_open = false;
+                        append_remote(
+                            &mut journal,
+                            "terminal_collection_rejected",
+                            None,
+                            &*receipt,
+                        )?;
+                        return Err(finish_terminal_rejection(&mut journal, &receipt, &attempt)?);
                     }
-                    let target = self.selection.ssh_target().context("SSH target missing")?;
-                    checkpoint.validate_terminal_collection_rejection(&target.host_id, &receipt)?;
-                    append_remote(
-                        &mut journal,
-                        "terminal_collection_rejected",
-                        None,
-                        &*receipt,
-                    )?;
-                    return finish_terminal_rejection(&mut journal, &receipt, &attempt);
-                }
-                Err(error @ ExecutorError::NotStarted(_)) => {
-                    // A trusted local refusal can undo the write-ahead state.
-                    let retry = attempt.checkpoint();
-                    let may_have_launched = retry.may_have_launched();
-                    let cancelled_at_record = cancellation.is_cancelled();
-                    let mut progress = Progress {
-                        checkpoint: retry,
-                        receipt: if let Some(refusal) = &prelaunch_refusal {
-                            format!("prelaunch refusal: {refusal:#}")
-                        } else if final_admission_refused {
-                            format!("prelaunch refusal: {error}")
-                        } else {
-                            error.to_string()
-                        },
-                        cancelled: cancelled_at_record,
-                    };
-                    append_remote(&mut journal, "not_started", None, &progress)?;
-                    custody.set(LaunchCustody::from_checkpoint(may_have_launched));
-                    if !cancelled_at_record && cancellation.is_cancelled() {
-                        // Keep the discard obligation even if its intent cannot be published.
-                        progress.cancelled = true;
+                    Err(error @ ExecutorError::NotStarted(_)) => {
+                        // A trusted local refusal can undo the write-ahead state.
+                        let retry = attempt.checkpoint();
+                        let may_have_launched = retry.may_have_launched();
+                        let cancelled_at_record = cancellation.is_cancelled();
+                        let mut progress = Progress {
+                            checkpoint: retry,
+                            receipt: if let Some(refusal) = &prelaunch_refusal {
+                                format!("prelaunch refusal: {refusal:#}")
+                            } else if final_admission_refused {
+                                format!("prelaunch refusal: {error}")
+                            } else {
+                                error.to_string()
+                            },
+                            cancelled: cancelled_at_record,
+                        };
                         append_remote(&mut journal, "not_started", None, &progress)?;
-                    }
-                    if !may_have_launched
-                        && progress.cancelled
-                        && !stage_discarded
-                        && attempt.execution_query().is_some()
-                    {
-                        attempt.observe_prelaunch_cancellation();
-                        if let Err(cleanup_error) = discard_cancelled_stage(&attempt, &mut journal)
+                        custody.set(LaunchCustody::from_checkpoint(may_have_launched));
+                        if !cancelled_at_record && cancellation.is_cancelled() {
+                            // Keep the discard obligation even if its intent cannot be published.
+                            progress.cancelled = true;
+                            append_remote(&mut journal, "not_started", None, &progress)?;
+                        }
+                        if !may_have_launched
+                            && progress.cancelled
+                            && !stage_discarded
+                            && attempt.execution_query().is_some()
                         {
-                            return Err(anyhow::Error::new(error).context(format!(
+                            attempt.observe_prelaunch_cancellation();
+                            if let Err(cleanup_error) =
+                                discard_cancelled_stage(&attempt, &mut journal)
+                            {
+                                return Err(anyhow::Error::new(error).context(format!(
                                 "cancelled stage cleanup requires identical-attempt reconciliation: {cleanup_error:#}"
                             )));
+                            }
                         }
+                        return Err(error.into());
                     }
-                    return Err(error.into());
+                    outcome => outcome?,
+                };
+                if matches!(event, SupervisedEvent::CancelledBeforeLaunch) {
+                    custody.set(LaunchCustody::NotStarted);
+                    // After write-ahead submission, a pre-record failure leaves
+                    // durable custody Submitted. If only head publication fails,
+                    // recovery authenticates the cancellation tail and advances
+                    // durable custody to NotStarted.
+                    // The internal preflight can cross the deadline after submission.
+                    observe_deadline(true, &mut prelaunch_refusal);
                 }
-                outcome => outcome?,
-            };
-            if matches!(event, SupervisedEvent::CancelledBeforeLaunch) {
-                custody.set(LaunchCustody::NotStarted);
-                // After write-ahead submission, a pre-record failure leaves
-                // durable custody Submitted. If only head publication fails,
-                // recovery authenticates the cancellation tail and advances
-                // durable custody to NotStarted.
-                // The internal preflight can cross the deadline after submission.
-                observe_deadline(true, &mut prelaunch_refusal);
-            }
-            if let SupervisedEvent::Collected(Effect::Confirmed(result)) = event {
-                if collection.is_none() {
-                    // Large collections use bounded journal records; only the final
-                    // authenticated commit makes any of these bytes importable.
-                    let bytes = serde_json::to_vec(&DurableCollection::capture(&result))?;
-                    let (remaining, mut chunks) = if let Some((prefix, count)) = &pending_collection
-                    {
-                        // Recovery can continue only the exact bytes already held by
-                        // the coordinator, even if the peer changes its reply.
-                        let remaining = bytes.strip_prefix(prefix.as_slice()).context(
+                if let SupervisedEvent::Collected(Effect::Confirmed(result)) = event {
+                    if collection.is_none() {
+                        // Large collections use bounded journal records; only the final
+                        // authenticated commit makes any of these bytes importable.
+                        let bytes = serde_json::to_vec(&DurableCollection::capture(&result))?;
+                        let (remaining, mut chunks) = if let Some((prefix, count)) =
+                            &pending_collection
+                        {
+                            // Recovery can continue only the exact bytes already held by
+                            // the coordinator, even if the peer changes its reply.
+                            let remaining = bytes.strip_prefix(prefix.as_slice()).context(
                             "SSH collection reply differs from the authenticated partial collection",
                         )?;
-                        (remaining, *count)
-                    } else {
-                        append_remote(&mut journal, "collection_started", None, &json!({}))?;
-                        (bytes.as_slice(), 0)
-                    };
-                    for chunk in remaining.chunks(COLLECTION_CHUNK_BYTES) {
-                        // The durable collection contains ASCII paths, media types,
-                        // digests and numeric byte arrays. Store that JSON as text.
-                        let chunk = std::str::from_utf8(chunk)?;
-                        append_remote(&mut journal, "collection_chunk", None, &chunk)?;
-                        chunks += 1;
+                            (remaining, *count)
+                        } else {
+                            append_remote(&mut journal, "collection_started", None, &json!({}))?;
+                            (bytes.as_slice(), 0)
+                        };
+                        for chunk in remaining.chunks(COLLECTION_CHUNK_BYTES) {
+                            // The durable collection contains ASCII paths, media types,
+                            // digests and numeric byte arrays. Store that JSON as text.
+                            let chunk = std::str::from_utf8(chunk)?;
+                            append_remote(&mut journal, "collection_chunk", None, &chunk)?;
+                            chunks += 1;
+                        }
+                        let digest = crate::artifacts::state_auth::sha256_hex(&bytes);
+                        if deadline_expired() {
+                            cancellation.cancel();
+                        }
+                        append_remote(
+                            &mut journal,
+                            "collection_committed",
+                            None,
+                            &CollectionCommit {
+                                digest: digest.clone(),
+                                chunks,
+                                checkpoint: if used_legacy_recovery {
+                                    attempt.checkpoint().without_collected_cleanup_key()
+                                } else {
+                                    attempt.checkpoint()
+                                },
+                                collection_binding: (!used_legacy_recovery)
+                                    .then(|| result.identity().collection_authority().clone()),
+                                staged_manifest_digest: (!used_legacy_recovery)
+                                    .then(|| result.identity().staged_digest().clone()),
+                                cancelled: cancellation.is_cancelled(),
+                            },
+                        )?;
+                        collection_digest = Some(digest);
                     }
-                    let digest = crate::artifacts::state_auth::sha256_hex(&bytes);
-                    if deadline_expired() {
-                        cancellation.cancel();
+                    break Ok(result);
+                }
+                let after = attempt.checkpoint();
+                if let Some(status) = terminal_event_status(&event, attempt.execution_query())
+                    .filter(|_| self.coordinator.recapture_starts_native_invocation())
+                {
+                    if terminal_outcome.as_ref().is_some_and(|old| old != &status) {
+                        bail!("SSH terminal outcome changed during reconciliation");
                     }
+                    if terminal_outcome.is_none() {
+                        append_remote(
+                            &mut journal,
+                            "terminal_outcome",
+                            None,
+                            &TerminalObservation {
+                                checkpoint: after.clone(),
+                                status: status.clone(),
+                            },
+                        )?;
+                        terminal_outcome = Some(status);
+                    }
+                }
+                let receipt = if matches!(event, SupervisedEvent::CancelledBeforeLaunch) {
+                    prelaunch_refusal.as_ref().map_or_else(
+                        || format!("{event:?}"),
+                        |refusal| format!("prelaunch refusal: {refusal:#}"),
+                    )
+                } else {
+                    format!("{event:?}")
+                };
+                if after != checkpoint || receipt != last_receipt {
                     append_remote(
                         &mut journal,
-                        "collection_committed",
+                        "receipt",
                         None,
-                        &CollectionCommit {
-                            digest: digest.clone(),
-                            chunks,
-                            checkpoint: if used_legacy_recovery {
-                                attempt.checkpoint().without_collected_cleanup_key()
-                            } else {
-                                attempt.checkpoint()
-                            },
-                            collection_binding: (!used_legacy_recovery)
-                                .then(|| result.identity().collection_authority().clone()),
-                            staged_manifest_digest: (!used_legacy_recovery)
-                                .then(|| result.identity().staged_digest().clone()),
+                        &Progress {
+                            checkpoint: after.clone(),
+                            receipt: receipt.clone(),
                             cancelled: cancellation.is_cancelled(),
                         },
                     )?;
-                    collection_digest = Some(digest);
+                    checkpoint = after;
+                    last_receipt = receipt;
                 }
-                break result;
-            }
-            let after = attempt.checkpoint();
-            if let Some(status) = terminal_event_status(&event, attempt.execution_query())
-                .filter(|_| self.coordinator.recapture_starts_native_invocation())
-            {
-                if terminal_outcome.as_ref().is_some_and(|old| old != &status) {
-                    bail!("SSH terminal outcome changed during reconciliation");
-                }
-                if terminal_outcome.is_none() {
-                    append_remote(
-                        &mut journal,
-                        "terminal_outcome",
-                        None,
-                        &TerminalObservation {
-                            checkpoint: after.clone(),
-                            status: status.clone(),
-                        },
-                    )?;
-                    terminal_outcome = Some(status);
-                }
-            }
-            let receipt = if matches!(event, SupervisedEvent::CancelledBeforeLaunch) {
-                prelaunch_refusal.as_ref().map_or_else(
-                    || format!("{event:?}"),
-                    |refusal| format!("prelaunch refusal: {refusal:#}"),
-                )
-            } else {
-                format!("{event:?}")
-            };
-            if after != checkpoint || receipt != last_receipt {
-                append_remote(
-                    &mut journal,
-                    "receipt",
-                    None,
-                    &Progress {
-                        checkpoint: after.clone(),
-                        receipt: receipt.clone(),
-                        cancelled: cancellation.is_cancelled(),
-                    },
-                )?;
-                checkpoint = after;
-                last_receipt = receipt;
-            }
-            match event {
-                SupervisedEvent::CancelledBeforeLaunch => {
-                    if !stage_discarded
-                        && (discard_required
-                            || prelaunch_refusal.is_some()
-                            || self.coordinator.cleanup_after_candidate_import())
-                    {
-                        if let Err(error) = discard_cancelled_stage(&attempt, &mut journal) {
-                            return Err(prelaunch_refusal.unwrap_or_else(|| {
+                match event {
+                    SupervisedEvent::CancelledBeforeLaunch => {
+                        if !stage_discarded
+                            && (discard_required
+                                || prelaunch_refusal.is_some()
+                                || self.coordinator.cleanup_after_candidate_import())
+                        {
+                            if let Err(error) = discard_cancelled_stage(&attempt, &mut journal) {
+                                return Err(prelaunch_refusal.unwrap_or_else(|| {
                                 anyhow!("SSH assignment cancelled before launch")
                             }).context(format!(
                                 "cancelled stage cleanup requires identical-attempt reconciliation: {error:#}"
                             )));
+                            }
                         }
+                        return Err(prelaunch_refusal
+                            .unwrap_or_else(|| anyhow!("SSH assignment cancelled before launch")));
                     }
-                    return Err(prelaunch_refusal
-                        .unwrap_or_else(|| anyhow!("SSH assignment cancelled before launch")));
-                }
-                SupervisedEvent::Staged(Effect::Uncertain(_))
-                | SupervisedEvent::Launched(Effect::Uncertain(_))
-                | SupervisedEvent::Collected(Effect::Uncertain(_))
-                | SupervisedEvent::Terminated(Effect::Uncertain(_))
-                | SupervisedEvent::Reconciled(
-                    crate::external_agent::executor::ExecutionStatus::NotFound,
-                ) => {
-                    bail!(
+                    SupervisedEvent::Collected(Effect::Uncertain(_)) => {
+                        // A living coordinator observed the lost reply and
+                        // can attest cancellation had not happened. No bytes
+                        // entered persistence. Preserve exact-key retry.
+                        if collection_open
+                            && pending_collection.is_none()
+                            && !cancelled
+                            && !deadline_expired()
+                            && !cancellation.is_cancelled()
+                        {
+                            append_remote(&mut journal, "collection_retryable", None, &json!({}))?;
+                            collection_open = false;
+                        }
+                        bail!("SSH effect is uncertain; resume the identical checkpoint without relaunch");
+                    }
+                    SupervisedEvent::Staged(Effect::Uncertain(_))
+                    | SupervisedEvent::Launched(Effect::Uncertain(_))
+                    | SupervisedEvent::Terminated(Effect::Uncertain(_))
+                    | SupervisedEvent::Reconciled(
+                        crate::external_agent::executor::ExecutionStatus::NotFound,
+                    ) => {
+                        bail!(
                         "SSH effect is uncertain; resume the identical checkpoint without relaunch"
                     );
+                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+        })();
+        let result = match collection_result {
+            Ok(result) => result,
+            Err(error) => {
+                if collection_open && !cancelled {
+                    if deadline_expired() {
+                        cancellation.cancel();
+                    }
+                    if cancellation.is_cancelled() {
+                        custody.set(LaunchCustody::Submitted);
+                        // The write-ahead fence still denies native release
+                        // if the cancellation latch cannot be published.
+                        append_remote(&mut journal, "collection_interrupted", None, &json!({}))
+                            .with_context(|| {
+                                format!("SSH collection was interrupted: {error:#}")
+                            })?;
+                    }
+                }
+                return Err(error);
             }
         };
         let barrier = json!({"collection_digest": collection_digest.context("SSH collection has no persistence receipt")?});
-        let fenced_inspection = self.coordinator.recapture_starts_native_invocation();
+        let fenced_inspection = one_shot_recapture;
         if fenced_inspection {
             custody.set(LaunchCustody::Submitted);
             append_remote(&mut journal, "before_candidate_inspection", None, &barrier)?;
@@ -2600,7 +2787,6 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
         // Native invocation evidence cannot be restored from serialized flags.
         // Reentry may finish remote cleanup, but must never spend another local
         // invocation or overwrite its reports after a lost recapture reply.
-        let one_shot_recapture = self.coordinator.recapture_starts_native_invocation();
         if one_shot_recapture && deadline_expired() {
             cancellation.cancel();
         }
@@ -2633,6 +2819,9 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                     &frozen_manifest,
                 )?;
                 let custody_root = if one_shot_recapture {
+                    if recapture_admission.is_some() {
+                        verify_local_admission(command)?;
+                    }
                     Some(recapture_custody_root(&journal, command)?)
                 } else {
                     None
@@ -2646,10 +2835,14 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                             bail!("SSH local recapture cancelled before native intent");
                         }
                         if one_shot_recapture {
+                            verify_local_admission(local_command)?;
                             let root = custody_root
                                 .as_ref()
                                 .context("SSH recapture custody root missing")?;
-                            verify_recapture_custody(root, local_command)?;
+                            let worktree = local_command
+                                .admitted_ssh_worktree_root()
+                                .map_err(anyhow::Error::msg)?;
+                            verify_recapture_custody_against(root, &worktree)?;
                             // An append failure can follow publication. Leave
                             // either inspection or native intent unresolved;
                             // never clear that custody with a completion write.
@@ -2664,14 +2857,14 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                                 &result,
                                 &frozen_manifest,
                                 local_cancellation,
-                                deadline.saturating_duration_since(now()),
+                                remaining(),
                             ),
                             None => self.coordinator.recapture_cancellable(
                                 local_command,
                                 &result,
                                 &frozen_manifest,
                                 local_cancellation,
-                                deadline.saturating_duration_since(now()),
+                                remaining(),
                             ),
                         }
                     };
@@ -2679,7 +2872,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                     (true, Some(admit)) => admit(
                         command,
                         cancellation,
-                        deadline.saturating_duration_since(now()),
+                        remaining(),
                         &mut recapture,
                     ),
                     (true, None) => Err(anyhow!(
@@ -2868,6 +3061,12 @@ fn append_remote<T: Serialize>(
 ) -> Result<()> {
     #[cfg(test)]
     FAIL_PHASE.with(|slot| -> Result<()> {
+        if phase == "collection_chunk"
+            && slot.borrow().as_deref() == Some("collection_chunk_and_latch")
+        {
+            slot.replace(Some("collection_interrupted".into()));
+            bail!("injected SSH checkpoint publication failure: {phase}");
+        }
         let cancelled_receipt = phase == "receipt"
             && serde_json::to_value(payload)?["receipt"] == "CancelledBeforeLaunch";
         let discard_intent = slot.borrow().as_deref() == Some("stage_discard_intent")

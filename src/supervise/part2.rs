@@ -247,7 +247,7 @@ impl DispatchBudgetReservation<'_> {
         }
         command.live_budget_stop = self.ledger.live_cost_stop_handle(self.reservation.id);
         command
-            .freeze_ssh_recapture_inputs()
+            .freeze_ssh_local_admission()
             .map_err(anyhow::Error::msg)
     }
 

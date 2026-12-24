@@ -1,6 +1,16 @@
 //! Focused final-window custody and closed frozen-schema checks. No provider.
 use super::*;
 
+fn materialize_leaf(
+    custody: &SafeRoot,
+    root: &SafeRoot,
+    name: &OsStr,
+    original: Option<&RegularFileBindingGuard>,
+    desired: Option<(&[u8], i32)>,
+) -> Result<()> {
+    super::materialize_leaf(custody, root, name, original, desired, &|| root.verify())
+}
+
 fn root() -> Result<(tempfile::TempDir, SafeRoot, SafeRoot)> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().canonicalize()?;

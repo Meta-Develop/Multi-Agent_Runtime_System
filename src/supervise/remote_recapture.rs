@@ -11,6 +11,8 @@ use std::{
     time::Instant,
 };
 
+const MAX_RECAPTURE_INDEX_BYTES: u64 = 16 * 1024 * 1024;
+
 pub(super) fn validate(command: &ExternalAgentCommand, result: &CollectedResult) -> Result<()> {
     validate_capabilities(command, result)?;
     command
@@ -253,7 +255,40 @@ fn run_with_runner(
     if cancellation.is_cancelled() {
         bail!("SSH native recapture cancelled or assignment deadline exhausted");
     }
-    materialize_candidate(custody_root, command, result, manifest, &cancellation)?;
+    let admitted_root = command
+        .admitted_ssh_worktree_root()
+        .map_err(anyhow::Error::msg)
+        .context("SSH recapture cannot verify the original admitted worktree")?;
+    let verify_worktree = || -> Result<()> {
+        let verified = command
+            .admitted_ssh_worktree_root()
+            .map_err(anyhow::Error::msg)
+            .context("SSH recapture cannot verify the original admitted worktree")?;
+        if verified.identity() != admitted_root.identity()
+            || verified.path() != admitted_root.path()
+        {
+            bail!("SSH recapture worktree authority changed");
+        }
+        // The held Git markers bind the admin and common directories. Git can
+        // still redirect its effective workdir through repository config.
+        let repo = crate::git_repository::open(admitted_root.path())
+            .context("SSH recapture cannot reopen the original admitted worktree")?;
+        let workdir = repo
+            .workdir()
+            .context("SSH recapture Git workdir is missing")?;
+        if fs::canonicalize(workdir)? != fs::canonicalize(admitted_root.path())? {
+            bail!("SSH effective Git workdir differs from the original admitted worktree");
+        }
+        admitted_root.verify()
+    };
+    materialize_candidate(
+        custody_root,
+        &admitted_root,
+        &verify_worktree,
+        result,
+        manifest,
+        &cancellation,
+    )?;
     custody_root.verify()?;
     if cancellation.is_cancelled() {
         bail!("SSH native recapture cancelled before local launch; tentative candidate retained");
@@ -261,6 +296,7 @@ fn run_with_runner(
     command
         .bound_live_token_grant()
         .map_err(anyhow::Error::msg)?;
+    verify_worktree()?;
     // The original task prompt, reports, journal capabilities, account/model,
     // managed cwd, process grant and budget seal all remain exact. This is a
     // normal native continuation from a tentative candidate, like the isolated
@@ -270,7 +306,8 @@ fn run_with_runner(
 
 fn materialize_candidate(
     custody_root: &SafeRoot,
-    command: &ExternalAgentCommand,
+    root: &SafeRoot,
+    verify_worktree: &dyn Fn() -> Result<()>,
     result: &CollectedResult,
     manifest: &InputManifest,
     cancellation: &ProcessCancellation,
@@ -284,8 +321,20 @@ fn materialize_candidate(
         .find(|entry| entry.path().as_str() == repository::BUNDLE_PATH)
         .and_then(ManifestEntry::input_bytes)
         .context("SSH recapture lacks the frozen source bundle")?;
-    // A mutable checkout can never replace the held source, even on reentry.
-    if repository::committed_snapshot_bundle(&command.cwd)? != bundle {
+    verify_worktree()?;
+    let observed = repository::committed_snapshot_bundle(root.path());
+    #[cfg(test)]
+    if let Some(hook) = AFTER_BUNDLE.with(|slot| {
+        if matches!(&observed, Ok(bytes) if bytes.as_slice() == bundle) {
+            slot.take()
+        } else {
+            None
+        }
+    }) {
+        hook();
+    }
+    verify_worktree()?;
+    if observed? != bundle {
         bail!("SSH recapture local HEAD differs from the frozen source");
     }
     let temporary = tempfile::tempdir()?;
@@ -295,7 +344,6 @@ fn materialize_candidate(
     let candidate_id =
         candidate::apply_candidate(&snapshot, &base, result.patch(), result.changed_paths())?;
     let candidate = snapshot.find_tree(candidate_id)?;
-    let root = SafeRoot::open_existing(&command.cwd)?;
     // Custody must survive the writable candidate and its cleanup. Neither
     // directory may contain the other; held-root verification rejects rebinds.
     let custody_root = custody_root.clone().require_owner_private()?;
@@ -306,9 +354,28 @@ fn materialize_candidate(
     }
     // Check every path before any change, including additions, deletions, modes,
     // symlink ancestors and hard links. Never overwrite preexisting local work.
-    verify_paths(&root, &snapshot, &base, result.changed_paths())?;
-    let local = crate::git_repository::open(&command.cwd)?;
-    let index_tree = local.index()?.write_tree()?;
+    verify_worktree()?;
+    verify_paths(root, &snapshot, &base, result.changed_paths())?;
+    let read_index = || -> Result<Option<Vec<u8>>> {
+        verify_worktree()?;
+        let read = (|| {
+            let local = crate::git_repository::open(root.path())?;
+            // Use the worktree's own Git directory, including linked worktrees.
+            // Reading the index bytes also avoids write_tree's object writes.
+            let bytes = BoundedRegularReader::read_relative_if_present(
+                local.path(),
+                "index",
+                MAX_RECAPTURE_INDEX_BYTES,
+            )?;
+            if local.index()?.has_conflicts() {
+                bail!("SSH recapture requires a conflict-free local index");
+            }
+            Ok(bytes)
+        })();
+        verify_worktree()?;
+        read
+    };
+    let index_before = read_index()?;
     for logical in result.changed_paths() {
         if cancellation.is_cancelled() {
             bail!("SSH candidate materialization cancelled; tentative state retained");
@@ -335,7 +402,12 @@ fn materialize_candidate(
                         .downcast_ref::<std::io::Error>()
                         .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) =>
                 {
-                    parent.create_direct_child_directory_pinned(name)?
+                    verify_worktree()?;
+                    parent.verify()?;
+                    let created = parent.create_direct_child_directory_pinned(name);
+                    verify_worktree()?;
+                    parent.verify()?;
+                    created?
                 }
                 Err(error) => return Err(error),
             };
@@ -356,24 +428,25 @@ fn materialize_candidate(
             Err(error) if error.code() == git2::ErrorCode::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        verify_paths(&root, &snapshot, &base, std::slice::from_ref(logical))?;
+        verify_worktree()?;
+        verify_paths(root, &snapshot, &base, std::slice::from_ref(logical))?;
         #[cfg(test)]
         if let Some(hook) = BEFORE_WRITE.with(|slot| slot.take()) {
             hook();
         }
-        parent.verify()?;
         materialize_leaf(
             &custody_root,
             &parent,
             name,
             original.as_ref(),
             desired.as_ref().map(|(blob, mode)| (blob.content(), *mode)),
+            verify_worktree,
         )?;
         parent.sync_directory_pinned()?;
-        root.verify()?;
+        verify_worktree()?;
     }
-    verify_paths(&root, &snapshot, &candidate, result.changed_paths())?;
-    if local.index()?.write_tree()? != index_tree {
+    verify_paths(root, &snapshot, &candidate, result.changed_paths())?;
+    if read_index()? != index_before {
         bail!("SSH tentative candidate changed the local index");
     }
     Ok(())
@@ -391,7 +464,10 @@ fn materialize_leaf(
     name: &OsStr,
     original: Option<&RegularFileBindingGuard>,
     desired: Option<(&[u8], i32)>,
+    verify_worktree: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
+    verify_worktree()?;
+    parent.verify()?;
     let custody_root = custody_root.clone().require_owner_private()?;
     let reserved = custody_root.reserve_random_direct_child_directory("ssh-recapture-")?;
     let slot = reserved.bind_owner_private_pinned(&custody_root)?;
@@ -466,6 +542,7 @@ fn materialize_leaf(
                 &slot.direct_child("original")?,
                 &parent.direct_child(name)?,
             );
+            verify_worktree()?;
             let moved =
                 parent.rename_direct_child_noreplace_to(name, &slot, OsStr::new("original"));
             materialize_window(
@@ -473,6 +550,7 @@ fn materialize_leaf(
                 &slot.direct_child("original")?,
                 &parent.direct_child(name)?,
             );
+            verify_worktree()?;
             let verified = (|| -> Result<()> {
                 moved?;
                 slot.bind_owned_direct_child(
@@ -510,9 +588,17 @@ fn materialize_leaf(
                 // Never delete what it captured; restore if the source is empty,
                 // otherwise retain both entries and their exact inodes.
                 if slot.direct_child_exists("original")? {
-                    if let Err(restore) =
-                        slot.rename_direct_child_noreplace_to(OsStr::new("original"), parent, name)
-                    {
+                    let restored = (|| {
+                        verify_worktree()?;
+                        let restored = slot.rename_direct_child_noreplace_to(
+                            OsStr::new("original"),
+                            parent,
+                            name,
+                        );
+                        verify_worktree()?;
+                        restored
+                    })();
+                    if let Err(restore) = restored {
                         return Err(error.context(format!(
                             "SSH quarantine retained; no-replace restoration refused: {restore:#}"
                         )));
@@ -534,12 +620,17 @@ fn materialize_leaf(
                 &slot.direct_child("candidate")?,
                 &parent.direct_child(name)?,
             );
-            slot.rename_direct_child_noreplace_to(OsStr::new("candidate"), parent, name)?;
+            verify_worktree()?;
+            let published =
+                slot.rename_direct_child_noreplace_to(OsStr::new("candidate"), parent, name);
+            verify_worktree()?;
+            published?;
             materialize_window(
                 MaterializeWindow::AfterPublish,
                 &slot.direct_child("candidate")?,
                 &parent.direct_child(name)?,
             );
+            verify_worktree()?;
             // Never reopen this pathname to chmod, overwrite or roll it back.
             // If somebody replaced it, preserve their file and all held state.
             parent
@@ -560,6 +651,7 @@ fn materialize_leaf(
             &slot.direct_child("original")?,
             &parent.direct_child(name)?,
         );
+        verify_worktree()?;
         slot.verify()?;
         custody_root.verify()?;
         parent.sync_directory_pinned()
@@ -647,6 +739,19 @@ type TestRunner = dyn Fn(&ExternalAgentCommand, &ProcessCancellation) -> Externa
 thread_local! {
     static TEST_RUNNER: RefCell<Option<Box<TestRunner>>> = const { RefCell::new(None) };
     static BEFORE_WRITE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AFTER_BUNDLE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_after_bundle<T>(hook: impl FnOnce() + 'static, test: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Box<dyn FnOnce()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AFTER_BUNDLE.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(AFTER_BUNDLE.with(|slot| slot.replace(Some(Box::new(hook)))));
+    test()
 }
 
 #[cfg(test)]

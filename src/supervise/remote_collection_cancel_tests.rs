@@ -69,10 +69,22 @@ fn revision_one_shot_host(fixture: &Fixture) -> Result<SupervisedSshHost> {
 }
 
 #[cfg(target_os = "linux")]
+fn admitted_revision_fixture() -> Result<Fixture> {
+    let mut fixture = Fixture::new();
+    Repository::init(&fixture.command.cwd)?;
+    fs::write(&fixture.command.prompt, b"original local prompt")?;
+    fixture
+        .command
+        .freeze_ssh_local_admission()
+        .map_err(anyhow::Error::msg)?;
+    Ok(fixture)
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn collection_cancel_is_durable_before_failed_import_and_fresh_token_reentry() -> Result<()> {
     for checkpoint_failure in [false, true] {
-        let fixture = Fixture::new();
+        let fixture = admitted_revision_fixture()?;
         let host = revision_one_shot_host(&fixture)?;
         let cancellation = ProcessCancellation::new();
         fixture.transport.0.lock().unwrap().cancel_on_collect = Some(cancellation.clone());
@@ -167,7 +179,7 @@ fn one_shot_embedding_without_separate_supervisor_admission_never_runs_locally()
 #[cfg(target_os = "linux")]
 #[test]
 fn frozen_context_preflight_precedes_local_admission_and_native_intent() -> Result<()> {
-    let fixture = Fixture::new();
+    let fixture = admitted_revision_fixture()?;
     let host = SupervisedSshHost::configure(
         ExecutorSelection::ssh(target()),
         Some(trust(&fixture._temp)),
@@ -209,7 +221,7 @@ fn frozen_context_preflight_precedes_local_admission_and_native_intent() -> Resu
 #[test]
 fn deadline_during_local_admission_is_persisted_before_fresh_token_retry() -> Result<()> {
     let _clock = AssignmentTestClock::start();
-    let fixture = Fixture::new();
+    let fixture = admitted_revision_fixture()?;
     let host = revision_one_shot_host(&fixture)?;
     let calls = Cell::new(0);
     let expires = |_: &ExternalAgentCommand,
@@ -477,7 +489,7 @@ fn failed_cancellation_persistence_leaves_durable_inspection_fence_and_submitted
 #[test]
 fn failed_native_intent_publication_preserves_unresolved_custody_on_replay() -> Result<()> {
     for phase in ["before_native_recapture", "published_native_intent"] {
-        let fixture = Fixture::new();
+        let fixture = admitted_revision_fixture()?;
         let host = revision_one_shot_host(&fixture)?;
         let admissions = Cell::new(0);
         let admission = |command: &ExternalAgentCommand,
@@ -528,15 +540,370 @@ fn failed_native_intent_publication_preserves_unresolved_custody_on_replay() -> 
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Clone)]
-struct BudgetStoppingTransport {
-    inner: FakeTransport,
-    ledger: RunBudgetLedger,
-    sibling: Arc<Mutex<Option<crate::supervise_budget::BudgetReservationId>>>,
+#[test]
+fn cancelled_collect_with_chunk_commit_or_latch_failure_only_reconciles_on_reentry() -> Result<()> {
+    for (failure, expected_latch) in [
+        ("collection_chunk", true),
+        ("collection_committed", true),
+        ("collection_chunk_and_latch", false),
+        ("lost_reply", true),
+    ] {
+        let fixture = admitted_revision_fixture()?;
+        let token = ProcessCancellation::new();
+        {
+            let mut transport = fixture.transport.0.lock().unwrap();
+            transport.cancel_on_collect = Some(token.clone());
+            transport.lost_collect = failure == "lost_reply";
+        }
+        if failure != "lost_reply" {
+            FAIL_PHASE.with(|slot| slot.replace(Some(failure.into())));
+        }
+        let forbidden = |_: &ExternalAgentCommand,
+                         _: &ProcessCancellation,
+                         _: Duration,
+                         _: &mut dyn FnMut(
+            &ExternalAgentCommand,
+            &ProcessCancellation,
+        ) -> Result<ExternalAgentRun>|
+         -> Result<ExternalAgentRun> {
+            panic!("interrupted collection reached local admission")
+        };
+        let dispatch = |token: &ProcessCancellation| {
+            revision_one_shot_host(&fixture)?.dispatch_with_recapture_admission(
+                &fixture.repo,
+                fixture.identity(),
+                &[PathBuf::from("src")],
+                &fixture.command,
+                token,
+                &|_| Ok(()),
+                Some(&forbidden),
+            )
+        };
+        let first = dispatch(&token).unwrap_err();
+        assert!(token.is_cancelled());
+        assert_eq!(
+            first.downcast_ref::<LaunchCustody>(),
+            Some(&LaunchCustody::Submitted)
+        );
+        {
+            let journal = fixture.journal();
+            let (intent, replay) = replay_journal(&journal)?;
+            assert!(intent.original_admission.is_some());
+            assert!(replay.collection_pending && replay.collection.is_none());
+            assert!(!replay.inspection_pending && !replay.recapture_started);
+            assert_eq!(replay.cancelled, expected_latch);
+            assert_eq!(replay.launch_custody(&intent), LaunchCustody::Submitted);
+            if failure == "lost_reply" {
+                assert!(replay.pending_collection.is_none());
+                assert!(!journal
+                    .records()
+                    .iter()
+                    .any(|record| record.phase == "collection_retryable"));
+            } else {
+                let (prefix, chunks) = replay
+                    .pending_collection
+                    .as_ref()
+                    .context("partial collection")?;
+                assert_eq!(!prefix.is_empty(), failure == "collection_committed");
+                assert_eq!(*chunks != 0, failure == "collection_committed");
+            }
+        }
+        let retry = dispatch(&ProcessCancellation::new()).unwrap_err();
+        assert!(format!("{retry:#}").contains("cancelled"), "{retry:#}");
+        let (_, replay) = replay_journal(&fixture.journal())?;
+        assert!(replay.cancelled && replay.imported && replay.cleaned);
+        assert!(!replay.collection_pending && !replay.recapture_started);
+        let transport = fixture.transport.0.lock().unwrap();
+        assert_eq!(transport.launches.len(), 1);
+        assert_eq!(transport.collections.len(), 2);
+        assert_eq!(transport.collections[0].key, transport.collections[1].key);
+        assert_eq!(transport.cleanups, 1);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
-impl SshTransport for BudgetStoppingTransport {
+#[test]
+fn original_elapsed_deadline_survives_fresh_host_and_token_after_lost_launch() -> Result<()> {
+    let _clock = AssignmentTestClock::start();
+    let fixture = admitted_revision_fixture()?;
+    fixture.transport.0.lock().unwrap().lost_launch = true;
+    let forbidden = |_: &ExternalAgentCommand,
+                     _: &ProcessCancellation,
+                     _: Duration,
+                     _: &mut dyn FnMut(
+        &ExternalAgentCommand,
+        &ProcessCancellation,
+    ) -> Result<ExternalAgentRun>|
+     -> Result<ExternalAgentRun> {
+        panic!("reentry renewed an expired assignment deadline")
+    };
+    let dispatch = || {
+        revision_one_shot_host(&fixture)?.dispatch_with_recapture_admission(
+            &fixture.repo,
+            fixture.identity(),
+            &[PathBuf::from("src")],
+            &fixture.command,
+            &ProcessCancellation::new(),
+            &|_| Ok(()),
+            Some(&forbidden),
+        )
+    };
+    assert!(launch_may_have_started(&dispatch().unwrap_err()));
+    let original_intent = fixture.journal().records()[0].payload.clone();
+    assert!(original_intent["original_admission"]["deadline"].is_object());
+    advance_assignment_clock(fixture.command.timeout + Duration::from_secs(1));
+    let retry = dispatch().unwrap_err();
+    assert!(format!("{retry:#}").contains("cancelled"), "{retry:#}");
+    let journal = fixture.journal();
+    let (_, replay) = replay_journal(&journal)?;
+    assert_eq!(journal.records()[0].payload, original_intent);
+    assert!(replay.cancelled && replay.cleaned && !replay.recapture_started);
+    let transport = fixture.transport.0.lock().unwrap();
+    assert_eq!(transport.launches.len(), 1);
+    assert!(transport
+        .controls
+        .iter()
+        .any(|request| request.signal == ControlSignal::Term));
+    assert_eq!(transport.collections.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn deadline_rejects_another_epoch_backward_ticks_or_a_different_timeout() -> Result<()> {
+    let timeout = Duration::from_nanos(20);
+    let original = AssignmentDeadline::new("a".repeat(64), 100, timeout)?;
+    original.validate()?;
+    assert_eq!(
+        original.remaining_at(&"a".repeat(64), 107, timeout),
+        Duration::from_nanos(13)
+    );
+    assert!(original
+        .remaining_at(&"a".repeat(64), 120, timeout)
+        .is_zero());
+    assert!(original
+        .remaining_at(&"a".repeat(64), 99, timeout)
+        .is_zero());
+    assert!(original
+        .remaining_at(&"b".repeat(64), 107, timeout)
+        .is_zero());
+    assert!(original
+        .remaining_at(&"a".repeat(64), 107, Duration::from_nanos(21))
+        .is_zero());
+    assert!(AssignmentDeadline::new("a".repeat(64), u64::MAX, timeout).is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn collect_crosses_original_deadline_then_commit_fails() -> Result<()> {
+    let _clock = AssignmentTestClock::start();
+    let fixture = admitted_revision_fixture()?;
+    let transport = RevisionTransport {
+        inner: fixture.transport.clone(),
+        budget_stop: None,
+        advance_during_collect: Some(fixture.command.timeout + Duration::from_secs(1)),
+    };
+    let dispatch = |transport: RevisionTransport| {
+        SupervisedSshHost::configure(
+            ExecutorSelection::ssh(target()),
+            Some(trust(&fixture._temp)),
+            |_| Ok(transport),
+            Arc::new(RevisionOneShotCoordinator(
+                fixture.coordinator.clone(),
+                false,
+            )),
+        )?
+        .dispatch_with_recapture_admission(
+            &fixture.repo,
+            fixture.identity(),
+            &[PathBuf::from("src")],
+            &fixture.command,
+            &ProcessCancellation::new(),
+            &|_| Ok(()),
+            Some(&|_, _, _, _| panic!("elapsed collection deadline reached local admission")),
+        )
+    };
+    FAIL_PHASE.with(|slot| slot.replace(Some("collection_committed".into())));
+    let error = dispatch(transport).unwrap_err();
+    assert!(format!("{error:#}").contains("publication failure: collection_committed"));
+    let (_, replay) = replay_journal(&fixture.journal())?;
+    assert!(replay.collection_pending && replay.cancelled && !replay.recapture_started);
+    assert_eq!(fixture.transport.0.lock().unwrap().collections.len(), 1);
+    let retry = dispatch(RevisionTransport {
+        inner: fixture.transport.clone(),
+        budget_stop: None,
+        advance_during_collect: None,
+    })
+    .unwrap_err();
+    assert!(format!("{retry:#}").contains("cancelled"));
+    let (_, replay) = replay_journal(&fixture.journal())?;
+    assert!(replay.cleaned && replay.cancelled && !replay.recapture_started);
+    let transport = fixture.transport.0.lock().unwrap();
+    assert_eq!(transport.launches.len(), 1);
+    assert_eq!(transport.collections.len(), 2);
+    assert_eq!(transport.collections[0].key, transport.collections[1].key);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn restart_rejects_same_translated_prompt_or_changed_cam_account() -> Result<()> {
+    use crate::account_authority::install_pricing_account_fixture;
+    use crate::mutation_taxonomy::{
+        admit_assignment_child_process_intent, AssignmentProcessLaunchKind,
+        ASSIGNMENT_CHILD_PROCESS_DUTY,
+    };
+    use crate::supervise::remote_cli::CandidateCoordinator;
+
+    for change in [
+        "unchanged",
+        "prompt",
+        "account",
+        "missing_seal",
+        "missing_proof",
+    ] {
+        let (fixture, _) = candidate_fixture()?;
+        let run_id = format!("ssh-r4-restart-{}", random_identifier()?);
+        let mut identity = fixture.identity();
+        identity.run_id.clone_from(&run_id);
+        let make_command = |freeze: bool| -> Result<ExternalAgentCommand> {
+            let grant = admit_assignment_child_process_intent(
+                &run_id,
+                "assignment-4",
+                3,
+                Path::new("codex"),
+                None,
+                ASSIGNMENT_CHILD_PROCESS_DUTY,
+            )?;
+            let mut command = fixture
+                .command
+                .clone()
+                .with_agent_lifecycle(&fixture.repo, "worker", &run_id, "assignment-4")
+                .with_assignment_process_launch(
+                    AssignmentProcessLaunchKind::AssignmentChild,
+                    grant,
+                );
+            if freeze {
+                command
+                    .freeze_ssh_local_admission()
+                    .map_err(anyhow::Error::msg)?;
+            }
+            Ok(command)
+        };
+        install_pricing_account_fixture(&run_id, "original-cam-account");
+        fs::write(
+            &fixture.command.prompt,
+            b"edit the source\n- Run artifact root: /original\n",
+        )?;
+        let original = make_command(change != "missing_proof")?;
+        let scopes = [PathBuf::from("src")];
+        let manifest = CandidateCoordinator
+            .prepare_for_scopes(&original, &scopes)?
+            .manifest;
+        let admissions = Cell::new(0);
+        let admission = |_: &ExternalAgentCommand,
+                         _: &ProcessCancellation,
+                         _: Duration,
+                         _: &mut dyn FnMut(
+            &ExternalAgentCommand,
+            &ProcessCancellation,
+        ) -> Result<ExternalAgentRun>|
+         -> Result<ExternalAgentRun> {
+            admissions.set(admissions.get() + 1);
+            bail!("matching original local proof reached the admission probe")
+        };
+        let dispatch = |command: &ExternalAgentCommand, admit: bool| {
+            configure_candidate_fixture(&fixture, Arc::new(CandidateCoordinator))?
+                .dispatch_with_recapture_admission(
+                    &fixture.repo,
+                    identity.clone(),
+                    &scopes,
+                    command,
+                    &ProcessCancellation::new(),
+                    &|_| Ok(()),
+                    admit.then_some(&admission as &LocalRecaptureAdmission<'_>),
+                )
+        };
+        fixture.transport.0.lock().unwrap().lost_launch = true;
+        assert!(launch_may_have_started(
+            &dispatch(&original, change != "missing_proof").unwrap_err()
+        ));
+        assert_eq!(admissions.get(), 0);
+        let mut journal = RemoteJournal::open_or_initialize(
+            repository_auth_writer(&fixture.repo)?.into_authenticator()?,
+            &identity.journal_id()?,
+        )?;
+        let (intent, replay) = replay_journal(&journal)?;
+        let recorded = intent.original_admission.context("durable local proof")?;
+        assert_eq!(
+            recorded.local_digest.as_ref().map(Digest::as_str),
+            original.ssh_local_admission_digest().ok()
+        );
+        let wire = serde_json::to_string(&journal.records()[0].payload)?;
+        assert!(!wire.contains("original-cam-account") && !wire.contains("/original"));
+        assert!(!replay.collection_pending && !replay.recapture_started);
+        drop(journal);
+        drop(original);
+
+        if change == "prompt" {
+            fs::write(
+                &fixture.command.prompt,
+                b"edit the source\n- Run artifact root: /different\n",
+            )?;
+        }
+        if change == "account" {
+            install_pricing_account_fixture(&run_id, "different-cam-account");
+        }
+        let restarted = make_command(change != "missing_seal")?;
+        assert_eq!(
+            CandidateCoordinator
+                .prepare_for_scopes(&restarted, &scopes)?
+                .manifest
+                .digest(),
+            manifest.digest()
+        );
+        let retry = dispatch(&restarted, true).unwrap_err();
+        let expected = match change {
+            "unchanged" => "matching original local proof reached the admission probe",
+            "missing_seal" => "lacks original pre-dispatch input receipts",
+            "missing_proof" => "lacks a durable original local admission proof",
+            _ => "original local admission differs",
+        };
+        assert!(
+            format!("{retry:#}").contains(expected),
+            "{change}: {retry:#}"
+        );
+        assert_eq!(admissions.get(), usize::from(change == "unchanged"));
+        journal = RemoteJournal::open_or_initialize(
+            repository_auth_writer(&fixture.repo)?.into_authenticator()?,
+            &identity.journal_id()?,
+        )?;
+        let (_, replay) = replay_journal(&journal)?;
+        assert!(replay.imported && replay.cleaned && !replay.recapture_started);
+        let transport = fixture.transport.0.lock().unwrap();
+        assert_eq!(transport.launches.len(), 1);
+        assert_eq!(transport.cleanups, 1);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct RevisionTransport {
+    inner: FakeTransport,
+    budget_stop: Option<Arc<SiblingBudgetStop>>,
+    advance_during_collect: Option<Duration>,
+}
+
+#[cfg(target_os = "linux")]
+struct SiblingBudgetStop {
+    ledger: RunBudgetLedger,
+    sibling: Mutex<Option<crate::supervise_budget::BudgetReservationId>>,
+}
+
+#[cfg(target_os = "linux")]
+impl SshTransport for RevisionTransport {
     fn validate_trust_without_spawn(&self) -> ExecutorResult<()> {
         self.inner.validate_trust_without_spawn()
     }
@@ -553,9 +920,12 @@ impl SshTransport for BudgetStoppingTransport {
         self.inner.status(request)
     }
     fn wait(&self, request: WaitTransportRequest) -> TransportCall<WaitReceipt> {
-        if let Some(sibling) = self.sibling.lock().unwrap().take() {
+        if let Some(stop) = &self.budget_stop {
+            let Some(sibling) = stop.sibling.lock().unwrap().take() else {
+                return self.inner.wait(request);
+            };
             assert_eq!(self.inner.0.lock().unwrap().launches.len(), 1);
-            self.ledger
+            stop.ledger
                 .reconcile_for_runtime_if_configured(
                     sibling,
                     UsageMeasurement::Missing,
@@ -575,7 +945,11 @@ impl SshTransport for BudgetStoppingTransport {
         self.inner.control(request)
     }
     fn collect(&self, request: CollectionTransportRequest) -> TransportCall<CollectionReceipt> {
-        self.inner.collect(request)
+        let receipt = self.inner.collect(request);
+        if let Some(delay) = self.advance_during_collect {
+            advance_assignment_clock(delay);
+        }
+        receipt
     }
     fn cleanup(&self, request: CleanupTransportRequest) -> TransportCall<CleanupReceipt> {
         self.inner.cleanup(request)
@@ -595,8 +969,7 @@ impl SshTransport for BudgetStoppingTransport {
 #[test]
 fn running_direct_and_nested_peer_observe_original_budget_stop_without_local_grant() -> Result<()> {
     for nested in [false, true] {
-        let mut fixture = Fixture::new();
-        fs::write(&fixture.command.prompt, b"original peer prompt")?;
+        let mut fixture = admitted_revision_fixture()?;
         let ledger = RunBudgetLedger::new(RunBudgetLimits {
             hard_tokens: Some(1_000),
             ..Default::default()
@@ -645,10 +1018,13 @@ fn running_direct_and_nested_peer_observe_original_budget_stop_without_local_gra
             .bound_live_token_grant()
             .map_err(anyhow::Error::msg)?
             .is_none());
-        let transport = BudgetStoppingTransport {
+        let transport = RevisionTransport {
             inner: fixture.transport.clone(),
-            ledger: ledger.clone(),
-            sibling: Arc::new(Mutex::new(Some(sibling))),
+            budget_stop: Some(Arc::new(SiblingBudgetStop {
+                ledger: ledger.clone(),
+                sibling: Mutex::new(Some(sibling)),
+            })),
+            advance_during_collect: None,
         };
         let host = SupervisedSshHost::configure(
             ExecutorSelection::ssh(target()),

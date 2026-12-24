@@ -3778,6 +3778,7 @@ fn collection_replay_preserves_candidate_outcomes_and_launch_checkpoint() -> Res
         scopes: vec![PathBuf::from("src")],
         checkpoint: SupervisedCheckpoint::deserialize(&checkpoint)?,
         quota_attempt: None,
+        original_admission: None,
         termination: DurableTermination {
             term_grace_ms: 100,
             kill_wait_ms: 100,
@@ -4340,6 +4341,7 @@ fn legacy_not_started_rollbacks_before_collection() -> Result<()> {
         scopes: vec![PathBuf::from("src")],
         checkpoint: SupervisedCheckpoint::deserialize(&checkpoint)?,
         quota_attempt: None,
+        original_admission: None,
         termination: DurableTermination {
             term_grace_ms: 100,
             kill_wait_ms: 100,
@@ -4460,6 +4462,7 @@ fn collection_start_test_intent() -> Result<(String, Value)> {
         scopes: vec![PathBuf::from("src")],
         checkpoint: SupervisedCheckpoint::deserialize(&checkpoint)?,
         quota_attempt: None,
+        original_admission: None,
         termination: DurableTermination {
             term_grace_ms: 100,
             kill_wait_ms: 100,
@@ -7542,7 +7545,7 @@ mod native_recapture {
         configure(&mut fixture)?;
         fixture
             .command
-            .freeze_ssh_recapture_inputs()
+            .freeze_ssh_local_admission()
             .map_err(anyhow::Error::msg)?;
         Ok((fixture, host, ledger))
     }
@@ -7678,6 +7681,332 @@ mod native_recapture {
         let mut expected = before.clone();
         expected.insert("src/lib.rs".into());
         assert_eq!(candidate_status_paths(command), expected);
+    }
+
+    fn use_linked_worktree(f: &mut Fixture) -> Result<()> {
+        let primary = f._temp.path().join("source-primary");
+        fs::rename(&f.command.cwd, &primary)?;
+        Repository::open(&primary)?.worktree("admitted", &f.command.cwd, None)?;
+        fs::write(&f.command.prompt, fs::read(primary.join("prompt"))?)?;
+        Ok(())
+    }
+
+    fn matching_foreign_worktree(f: &Fixture) -> Result<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let foreign = f._temp.path().join("foreign");
+        let repo = Repository::init(&foreign)?;
+        fs::create_dir(foreign.join("src"))?;
+        let leaf = foreign.join("src/lib.rs");
+        fs::write(&leaf, b"old\n")?;
+        fs::set_permissions(&leaf, fs::Permissions::from_mode(0o640))?;
+        fs::write(foreign.join("prompt"), fs::read(&f.command.prompt)?)?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("src/lib.rs"))?;
+        index.write()?;
+        commit_candidate_fixture_index(&repo, &mut index)?;
+        Ok(foreign)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct HeldFileSnapshot {
+        identity: crate::safe_state::FileIdentity,
+        mode: u32,
+        bytes: Vec<u8>,
+    }
+
+    fn snapshot_file(path: &Path) -> Result<HeldFileSnapshot> {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(HeldFileSnapshot {
+            identity: BoundedRegularReader::identity(path)?,
+            mode: fs::metadata(path)?.permissions().mode(),
+            bytes: fs::read(path)?,
+        })
+    }
+
+    // Compare Git metadata bytes, inode and permissions through their original
+    // locations, even when the worktree marker itself now points elsewhere.
+    fn snapshot_git(git: &Path, common: &Path) -> Result<Vec<HeldFileSnapshot>> {
+        let mut snapshot = vec![
+            snapshot_file(&git.join("index"))?,
+            snapshot_file(&git.join("HEAD"))?,
+        ];
+        let head = std::str::from_utf8(&snapshot[1].bytes)?;
+        if let Some(reference) = head.trim_end().strip_prefix("ref: ") {
+            snapshot.push(snapshot_file(&common.join(reference))?);
+        }
+        Ok(snapshot)
+    }
+
+    fn assert_no_replayed_recapture(f: &Fixture, host: &SupervisedSshHost) -> Result<()> {
+        let (ledger, _) = f
+            .recapture_budget
+            .as_ref()
+            .context("peer budget fixture missing")?;
+        let count = ledger.report()?.dispatch_bindings.len();
+        assert_eq!(
+            count, 1,
+            "the first materialization held a separate local admission"
+        );
+        let error = with_test_runner(
+            Box::new(|_, _| panic!("rebound worktree was released on replay")),
+            || dispatch(f, host, &ProcessCancellation::new()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<LaunchCustody>(),
+            Some(&LaunchCustody::Submitted),
+            "{error:#}"
+        );
+        let peer = f.transport.0.lock().unwrap();
+        assert_eq!(peer.launches.len(), 1);
+        assert_eq!(peer.cleanups, 1);
+        assert_eq!(ledger.report()?.dispatch_bindings.len(), count);
+        Ok(())
+    }
+
+    #[test]
+    fn original_worktree_rebind_after_bundle_or_quarantine_preserves_both_generations() -> Result<()>
+    {
+        use crate::external_agent::executor::lifecycle::repository::committed_snapshot_bundle;
+        use crate::supervise::remote_cli::recapture::{
+            with_after_bundle, with_materialize_window, MaterializeWindow,
+        };
+        for after_quarantine in [false, true] {
+            let (f, host, _) = fixture()?;
+            let cwd = &f.command.cwd;
+            let admitted = f
+                .command
+                .admitted_ssh_worktree_root()
+                .map_err(anyhow::Error::msg)?;
+            let foreign = matching_foreign_worktree(&f)?;
+            let foreign_git = foreign.join(".git");
+            let original_git = cwd.join(".git");
+            let foreign_root = SafeRoot::open_existing(&foreign)?.identity().clone();
+            assert_ne!(admitted.identity(), &foreign_root);
+            let foreign_before = snapshot_file(&foreign.join("src/lib.rs"))?;
+            let original_before = snapshot_file(&cwd.join("src/lib.rs"))?;
+            assert_eq!(foreign_before.bytes, original_before.bytes);
+            assert_eq!(
+                committed_snapshot_bundle(cwd)?,
+                committed_snapshot_bundle(&foreign)?
+            );
+            let foreign_metadata = snapshot_git(&foreign_git, &foreign_git)?;
+            let original_metadata = snapshot_git(&original_git, &original_git)?;
+            let saved = f._temp.path().join("saved-admitted");
+            let (from, to) = (cwd.clone(), saved.clone());
+            let swap = move || {
+                fs::rename(&from, to).unwrap();
+                fs::rename(foreign, from).unwrap();
+            };
+            let retained = Arc::new(Mutex::new(None));
+            let observed = retained.clone();
+            let run = || {
+                with_test_runner(
+                    Box::new(|_, _| panic!("rebound worktree was released to the native runner")),
+                    || dispatch(&f, &host, &ProcessCancellation::new()),
+                )
+            };
+            let error = if after_quarantine {
+                with_materialize_window(
+                    MaterializeWindow::BeforePublish,
+                    Box::new(move |staged, _| {
+                        *observed.lock().unwrap() = Some(staged.with_file_name("original"));
+                        swap();
+                    }),
+                    run,
+                )
+            } else {
+                with_after_bundle(swap, run)
+            }
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<LaunchCustody>(),
+                Some(&LaunchCustody::Submitted),
+                "{error:#}"
+            );
+            assert!(format!("{error:#}").contains("original admitted worktree"));
+            assert!(phases(&f.repo).contains(&"before_native_recapture".into()));
+            assert_no_replayed_recapture(&f, &host)?;
+            assert_eq!(SafeRoot::open_existing(cwd)?.identity(), &foreign_root);
+            assert_eq!(
+                SafeRoot::open_existing(&saved)?.identity(),
+                admitted.identity()
+            );
+            assert_eq!(snapshot_file(&cwd.join("src/lib.rs"))?, foreign_before);
+            assert_eq!(
+                snapshot_git(&original_git, &original_git)?,
+                foreign_metadata
+            );
+            let saved_git = saved.join(".git");
+            assert_eq!(snapshot_git(&saved_git, &saved_git)?, original_metadata);
+            if after_quarantine {
+                let original = retained
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .context("publication hook missing")?;
+                assert!(!original.starts_with(cwd));
+                assert_eq!(snapshot_file(&original)?, original_before);
+                assert!(!saved.join("src/lib.rs").exists());
+            } else {
+                assert_eq!(snapshot_file(&saved.join("src/lib.rs"))?, original_before);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rebound_git_association_after_bundle_refuses_normal_and_linked_worktrees() -> Result<()> {
+        use crate::supervise::remote_cli::recapture::with_after_bundle;
+        for linked in [false, true] {
+            let (f, host, _) = fixture_with(|f| {
+                if linked {
+                    use_linked_worktree(f)
+                } else {
+                    Ok(())
+                }
+            })?;
+            let cwd = &f.command.cwd;
+            let root = f
+                .command
+                .admitted_ssh_worktree_root()
+                .map_err(anyhow::Error::msg)?;
+            let original_repo = Repository::open(cwd)?;
+            let foreign = matching_foreign_worktree(&f)?;
+            let foreign_repo = Repository::open(&foreign)?;
+            let foreign_marker = if linked {
+                let path = f._temp.path().join("other-linked");
+                foreign_repo.worktree("foreign", &path, None)?;
+                path.join(".git")
+            } else {
+                foreign.join(".git")
+            };
+            let foreign_git = Repository::open(foreign_marker.parent().unwrap())?
+                .path()
+                .to_path_buf();
+            let original_metadata = snapshot_git(original_repo.path(), original_repo.commondir())?;
+            let foreign_metadata = snapshot_git(&foreign_git, foreign_repo.commondir())?;
+            let original_leaf = snapshot_file(&cwd.join("src/lib.rs"))?;
+            let foreign_leaf = snapshot_file(&foreign.join("src/lib.rs"))?;
+            let original_marker = cwd.join(".git");
+            let saved_marker = f._temp.path().join("saved-git");
+            let (destination, saved) = (original_marker.clone(), saved_marker.clone());
+            let error = with_after_bundle(
+                move || {
+                    fs::rename(&destination, saved).unwrap();
+                    fs::rename(foreign_marker, destination).unwrap();
+                },
+                || {
+                    with_test_runner(
+                        Box::new(|_, _| {
+                            panic!("changed Git association was released to the native runner")
+                        }),
+                        || dispatch(&f, &host, &ProcessCancellation::new()),
+                    )
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<LaunchCustody>(),
+                Some(&LaunchCustody::Submitted),
+                "{error:#}"
+            );
+            assert!(format!("{error:#}").contains("original admitted worktree"));
+            assert!(phases(&f.repo).contains(&"before_native_recapture".into()));
+            assert_no_replayed_recapture(&f, &host)?;
+            assert_eq!(SafeRoot::open_existing(cwd)?.identity(), root.identity());
+            assert_eq!(snapshot_file(&cwd.join("src/lib.rs"))?, original_leaf);
+            assert_eq!(snapshot_file(&foreign.join("src/lib.rs"))?, foreign_leaf);
+            if linked {
+                assert_eq!(
+                    snapshot_git(original_repo.path(), original_repo.commondir())?,
+                    original_metadata
+                );
+                assert_eq!(
+                    snapshot_git(&foreign_git, foreign_repo.commondir())?,
+                    foreign_metadata
+                );
+            } else {
+                assert_eq!(
+                    snapshot_git(&saved_marker, &saved_marker)?,
+                    original_metadata
+                );
+                assert_eq!(
+                    snapshot_git(&original_marker, &original_marker)?,
+                    foreign_metadata
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_effective_git_workdir_refuses_with_same_directory_bindings() -> Result<()> {
+        use crate::supervise::remote_cli::recapture::with_after_bundle;
+        let (f, host, _) = fixture()?;
+        let cwd = &f.command.cwd;
+        let original_repo = Repository::open(cwd)?;
+        let foreign = matching_foreign_worktree(&f)?;
+        let foreign_git = foreign.join(".git");
+        let original_metadata = snapshot_git(original_repo.path(), original_repo.commondir())?;
+        let foreign_metadata = snapshot_git(&foreign_git, &foreign_git)?;
+        let original_leaf = snapshot_file(&cwd.join("src/lib.rs"))?;
+        let foreign_leaf = snapshot_file(&foreign.join("src/lib.rs"))?;
+        let redirect = foreign.clone();
+        let marker = cwd.join(".git");
+        let held_marker = SafeRoot::open_existing(&marker)?;
+        let error = with_after_bundle(
+            move || {
+                original_repo
+                    .config()
+                    .unwrap()
+                    .set_str("core.worktree", redirect.to_str().unwrap())
+                    .unwrap();
+            },
+            || {
+                with_test_runner(
+                    Box::new(|_, _| {
+                        panic!("changed Git workdir was released to the native runner")
+                    }),
+                    || dispatch(&f, &host, &ProcessCancellation::new()),
+                )
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<LaunchCustody>(),
+            Some(&LaunchCustody::Submitted),
+            "{error:#}"
+        );
+        assert!(format!("{error:#}").contains("original admitted worktree"));
+        held_marker.verify()?;
+        assert_no_replayed_recapture(&f, &host)?;
+        assert_eq!(snapshot_file(&cwd.join("src/lib.rs"))?, original_leaf);
+        assert_eq!(snapshot_file(&foreign.join("src/lib.rs"))?, foreign_leaf);
+        assert_eq!(snapshot_git(&marker, &marker)?, original_metadata);
+        assert_eq!(snapshot_git(&foreign_git, &foreign_git)?, foreign_metadata);
+        Ok(())
+    }
+
+    #[test]
+    fn admitted_linked_worktree_reaches_the_production_command_seal() -> Result<()> {
+        let (f, host, _) = fixture_with(use_linked_worktree)?;
+        let repo = Repository::open(&f.command.cwd)?;
+        let index = repo.path().join("index");
+        let original_index = snapshot_file(&index)?;
+        let before = candidate_status_paths(&f.command);
+        let run = with_test_runner(
+            Box::new(move |command, _| {
+                assert_only_candidate_path_changed(command, &before);
+                assert_eq!(fs::read(command.cwd.join("src/lib.rs")).unwrap(), b"new\n");
+                production_binding_probe(command)
+            }),
+            || dispatch(&f, &host, &ProcessCancellation::new()),
+        )?;
+        assert!(!run.publishable);
+        assert!(run.ssh_local_recapture().is_some());
+        assert_eq!(snapshot_file(&index)?, original_index);
+        Ok(())
     }
 
     #[test]
