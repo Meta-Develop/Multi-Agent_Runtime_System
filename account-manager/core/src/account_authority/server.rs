@@ -434,13 +434,13 @@ impl Drop for AuthorityListener {
 }
 
 #[cfg(unix)]
-enum ReadOutcome {
+pub(super) enum ReadOutcome {
     IdleOrIo,
     Refused(AuthorityResponse),
 }
 
 #[cfg(unix)]
-fn read_request(
+pub(super) fn read_request(
     stream: &mut std::os::unix::net::UnixStream,
     max_request_bytes: usize,
     deadline: std::time::Instant,
@@ -461,7 +461,7 @@ fn read_request(
 }
 
 #[cfg(unix)]
-fn write_response(
+pub(super) fn write_response(
     stream: &mut std::os::unix::net::UnixStream,
     response: &AuthorityResponse,
     max_response_bytes: usize,

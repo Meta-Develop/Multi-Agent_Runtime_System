@@ -16,6 +16,7 @@ mod registry;
 mod server;
 mod socket_path;
 mod use_lease;
+pub mod vm_bridge;
 
 #[cfg(unix)]
 mod peer;

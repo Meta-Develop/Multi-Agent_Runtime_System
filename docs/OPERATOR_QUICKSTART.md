@@ -186,16 +186,22 @@ policy.
 Doctor also reports whether `limactl`, `orb` and `ssh` exist at fixed paths;
 presence is not qualification.
 
-Run the whole workflow on Linux, following the
-[interim supported route](qualification/macos.md#interim-supported-route):
-Option A uses a new local Linux VM, and Option B signs in to a Linux host over
-SSH. The route has not been run on a physical Mac. Separately, supervised remote
+To submit from a Mac, provision an isolated guest with the
+[scripted Lima setup](qualification/macos.md#scripted-lima-helpers) and run
+`mars doctor` from the host. The Linux coordinator applies the same containment,
+review, and candidate gates as a direct Linux launch. The
+[manual Linux route](qualification/macos.md#interim-supported-route) is also
+available in a dedicated VM or over SSH. Separately, supervised remote
 SSH orchestration using `--ssh-trust TRUST.json` currently binds only on Linux
 coordinator hosts: `src/cli.rs` rejects the option on non-Linux hosts with
 `supervised SSH requires Linux`. It is subject to the existing [supervised SSH
 limitations and qualification gates](qualification/supervised-ssh.md): it is
 candidate-only and not qualified. Neither route grants local macOS writable
 admission or establishes native macOS `--ssh-trust` binding.
+
+For host-backed Claude runs, the Lima relay expires one hour after it starts,
+or when the host OAuth access token expires, whichever comes first. Each
+assignment's deadline must fit within the relay's remaining lifetime.
 
 ## Stateless WSL2 Storage Policy (< 5 GiB)
 

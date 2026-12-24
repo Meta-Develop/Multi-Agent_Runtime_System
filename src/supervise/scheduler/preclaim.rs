@@ -534,6 +534,11 @@ impl PreclaimAssessmentProvider for DeterministicPreclaimProvider<'_> {
             finding_name(clear_verification_path),
             finding_name(autonomously_completable),
         );
+        if limited_scope == ViabilityFinding::No {
+            reason.push_str(&format!(
+                ". Name up to {MAX_DETERMINISTIC_SCOPE_PATHS} specific repository-relative files for this assignment and regenerate the plan"
+            ));
+        }
         if clear_verification_path == ViabilityFinding::Unknown
             && assignment.role == AgentRole::Worker
             && requested_verification_contract(assignment.notes.as_deref()).is_none()

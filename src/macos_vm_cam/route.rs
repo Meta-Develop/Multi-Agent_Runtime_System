@@ -1,0 +1,386 @@
+use super::{VmCamCatalog, VmCamReadiness};
+#[cfg(target_os = "macos")]
+use anyhow::Context;
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+
+const MAX_PACKET_BYTES: usize = coding_agent_manager_lib::account_authority::MAX_RESPONSE_BYTES;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RunPacket {
+    pub(super) catalog: VmCamCatalog,
+    pub(super) relay_port: u16,
+    pub(super) relay_token: String,
+    pub(super) relay_deadline_unix_millis: u64,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) struct BridgeAttachment {
+    pub(crate) flag: &'static str,
+    pub(crate) packet: Vec<u8>,
+    _relay: Option<super::host_relay::HostRelay>,
+    _session: std::sync::Arc<super::VmCamSession>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for BridgeAttachment {
+    fn drop(&mut self) {
+        self.packet.fill(0);
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DoctorPacket {
+    readiness: VmCamReadiness,
+    catalog: Option<VmCamCatalog>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct DoctorObservation {
+    pub(crate) provider_id: String,
+    pub(crate) selection_revision: u64,
+    pub(crate) binding_sha256: String,
+    pub(crate) catalog_sha256: Option<String>,
+    pub(crate) metadata_bridge_ready: bool,
+    pub(crate) execution_support: super::VmCamExecutionSupport,
+    pub(crate) vm_execution_ready: bool,
+}
+
+impl DoctorPacket {
+    fn observation(&self) -> Result<DoctorObservation> {
+        use super::VmCamExecutionSupport;
+        let ready = &self.readiness;
+        let support = super::execution_support(&ready.binding.provider_id);
+        ensure!(
+            !ready.authority_id.is_empty()
+                && ready.metadata_bridge_ready
+                && ready.execution_support == support
+                && support != VmCamExecutionSupport::UnsupportedProvider
+                && !ready.vm_execution_ready
+                && ready.catalog_observed == self.catalog.is_some(),
+            "invalid Lima CAM diagnostic readiness"
+        );
+        if let Some(catalog) = &self.catalog {
+            catalog.validate(&ready.authority_id, &ready.binding)?;
+        }
+        Ok(DoctorObservation {
+            provider_id: ready.binding.provider_id.clone(),
+            selection_revision: ready.binding.selection_revision,
+            binding_sha256: crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&(
+                "mars-lima-cam-doctor-binding-v1",
+                &ready.authority_id,
+                &ready.binding,
+            ))?),
+            catalog_sha256: self.catalog.as_ref().map(|catalog| catalog.sha256.clone()),
+            metadata_bridge_ready: true,
+            execution_support: support,
+            vm_execution_ready: false,
+        })
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn read_doctor_observation(input: impl std::io::Read) -> Result<DoctorObservation> {
+    read_packet::<DoctorPacket>(input)?.observation()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_packet<T: serde::de::DeserializeOwned>(input: impl std::io::Read) -> Result<T> {
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    input
+        .take(MAX_PACKET_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= MAX_PACKET_BYTES,
+        "Lima CAM packet exceeded its bounded input size"
+    );
+    let decoded = serde_json::from_slice(&bytes);
+    bytes.fill(0);
+    decoded.map_err(|_| anyhow::anyhow!("invalid Lima CAM envelope"))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn prepare_bridge_observation(subcommand: &str) -> Result<Option<BridgeAttachment>> {
+    use super::VmCamExecutionSupport;
+
+    let provider = match std::env::var("MARS_LIMA_CAM_PROVIDER") {
+        Ok(provider) => provider,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(error) => return Err(error).context("invalid MARS_LIMA_CAM_PROVIDER"),
+    };
+    let support = super::execution_support(&provider);
+    ensure!(
+        support != VmCamExecutionSupport::UnsupportedProvider,
+        "MARS_LIMA_CAM_PROVIDER must select a supported Desktop provider"
+    );
+    match subcommand {
+        "doctor" => prepare_doctor_packet(&provider).map(Some),
+        "run" if support == VmCamExecutionSupport::HostBrokerRequired => {
+            prepare_run_packet(&provider).map(Some)
+        }
+        // These commands read state or queue input for an already owned run.
+        "plan" | "status" | "steer" | "feedback" | "collect" => Ok(None),
+        // A fresh broker session is currently scoped to one `run` invocation.
+        _ => anyhow::bail!(
+            "Lima CAM has no host execution attachment for this provider and command. For guest-local authentication, unset MARS_LIMA_CAM_PROVIDER"
+        ),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_host_session(
+    provider_id: &str,
+) -> Result<(
+    std::sync::Arc<super::VmCamSession>,
+    coding_agent_manager_lib::account_authority::StoredAccountRegistry,
+)> {
+    use coding_agent_manager_lib::{
+        account_authority::{AuthorityContext, StoredAccountRegistry},
+        paths,
+    };
+    use std::sync::Arc;
+
+    let network_profile = std::env::var("MARS_LIMA_CAM_NETWORK_PROFILE")
+        .context("set MARS_LIMA_CAM_NETWORK_PROFILE=egress to attach host CAM")?;
+    ensure!(
+        network_profile == "egress",
+        "Lima CAM needs an egress profile. Offline and unknown profiles refuse host CAM attachments"
+    );
+    ensure!(
+        std::env::var_os("CAM_ACCOUNT_AUTHORITY_SOCKET").is_none()
+            && std::env::var_os("MARS_CAM_AUTHORITY_SOCKET").is_none(),
+        "Lima CAM cannot attach an external host authority. Use the Desktop-managed local store"
+    );
+    let dirs = paths::project_dirs().context("cannot resolve the Desktop CAM data directory")?;
+    let metadata = paths::stored_accounts_path(dirs.data_dir());
+    ensure!(
+        std::fs::symlink_metadata(&metadata).is_ok_and(|entry| entry.is_file()),
+        "host Desktop CAM has no local account metadata"
+    );
+    let registry = StoredAccountRegistry::new(metadata);
+    let binding = registry
+        .selected_binding(provider_id)
+        .map_err(|_| anyhow::anyhow!("host Desktop CAM could not verify its selected account"))?
+        .context("select an account for this provider in host MARS Desktop")?;
+    let session = super::prepare_session(
+        &network_profile,
+        Arc::new(AuthorityContext::new(StoredAccountRegistry::new(
+            registry.metadata_path(),
+        ))),
+        binding,
+    )?;
+    Ok((Arc::new(session), registry))
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_doctor_packet(provider_id: &str) -> Result<BridgeAttachment> {
+    let (session, _) = open_host_session(provider_id)?;
+    let (readiness, catalog) = session.observe_readiness()?;
+    let packet = DoctorPacket { readiness, catalog };
+    packet.observation()?;
+    Ok(BridgeAttachment {
+        flag: "--lima-cam-observation-stdin",
+        packet: encode_packet(&packet)?,
+        _relay: None,
+        _session: session,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_run_packet(provider_id: &str) -> Result<BridgeAttachment> {
+    let (session, registry) = open_host_session(provider_id)?;
+    let catalog = session.catalog()?;
+    let (relay, packet) = super::host_relay::HostRelay::start(&session, &registry, catalog)?;
+    Ok(BridgeAttachment {
+        flag: "--lima-cam-run-stdin",
+        packet: encode_packet(&packet)?,
+        _relay: Some(relay),
+        _session: session,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn encode_packet(packet: &impl Serialize) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(packet).context("encode Lima CAM packet")?;
+    ensure!(
+        bytes.len() <= MAX_PACKET_BYTES,
+        "Lima CAM packet exceeds its size limit"
+    );
+    Ok(bytes)
+}
+
+#[cfg(target_os = "linux")]
+mod guest {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use anyhow::{ensure, Context, Result};
+    use coding_agent_manager_lib::storage::Secret;
+
+    use super::{read_packet, RunPacket, VmCamCatalog};
+
+    pub(crate) struct GuestRelay {
+        pub(crate) catalog: VmCamCatalog,
+        pub(crate) address: SocketAddr,
+        pub(crate) token: Secret,
+        pub(crate) deadline_unix_millis: u64,
+    }
+
+    impl GuestRelay {
+        pub(crate) fn verify_ready(&self) -> Result<()> {
+            ensure!(
+                crate::account_authority::claude_credential::now_unix_millis()?
+                    < self.deadline_unix_millis,
+                "Lima host Claude relay has expired (at most one hour from bridge startup, bounded by OAuth expiry)"
+            );
+            let timeout = Duration::from_secs(2);
+            let mut stream = TcpStream::connect_timeout(&self.address, timeout)
+                .context("Lima host CAM broker is unreachable")?;
+            stream.set_read_timeout(Some(timeout))?;
+            stream.set_write_timeout(Some(timeout))?;
+            let token = std::str::from_utf8(self.token.expose())?;
+            write!(stream, "GET /mars-vm/ready HTTP/1.1\r\nHost: host.lima.internal\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n")?;
+            let mut line = Vec::new();
+            BufReader::new(stream.take(128)).read_until(b'\n', &mut line)?;
+            ensure!(
+                line == b"HTTP/1.1 204 No Content\r\n",
+                "Lima host CAM broker refused admission"
+            );
+            Ok(())
+        }
+    }
+
+    static RUN_BINDING: Mutex<Option<Arc<GuestRelay>>> = Mutex::new(None);
+
+    pub(crate) struct RunBindingGuard;
+
+    impl Drop for RunBindingGuard {
+        fn drop(&mut self) {
+            if let Ok(mut binding) = RUN_BINDING.lock() {
+                binding.take();
+            }
+        }
+    }
+
+    pub(crate) fn bind_run_from_stdin() -> Result<RunBindingGuard> {
+        use std::os::fd::AsRawFd;
+
+        let packet: RunPacket = read_packet(std::io::stdin().lock())?;
+        let null = std::fs::File::open("/dev/null")?;
+        // SAFETY: both file descriptors are valid for dup2. This internal
+        // entry consumes stdin so no later process can inherit the packet.
+        if unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("close private Lima packet input");
+        }
+        ensure!(
+            packet.catalog.binding.provider_id == crate::account_authority::CLAUDE_CODE_PROVIDER_ID,
+            "Lima host CAM run has no supported broker binding"
+        );
+        packet
+            .catalog
+            .validate(&packet.catalog.authority_id, &packet.catalog.binding)?;
+        ensure!(
+            packet.relay_port != 0
+                && packet.relay_token.len() == 64
+                && packet
+                    .relay_token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit()),
+            "Lima host CAM run has an invalid relay capability"
+        );
+        let mut addresses = ("host.lima.internal", packet.relay_port)
+            .to_socket_addrs()?
+            .filter(|address| matches!(address, SocketAddr::V4(v4) if v4.ip().is_private()));
+        let address = addresses
+            .next()
+            .context("Lima host CAM broker requires a private IPv4 host route")?;
+        ensure!(
+            addresses.all(|candidate| candidate == address),
+            "Lima host route is ambiguous"
+        );
+        let relay = GuestRelay {
+            catalog: packet.catalog,
+            address,
+            token: Secret::new(packet.relay_token.into_bytes()),
+            deadline_unix_millis: packet.relay_deadline_unix_millis,
+        };
+        relay.verify_ready()?;
+        let mut binding = RUN_BINDING
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Lima CAM run binding is unavailable"))?;
+        ensure!(binding.is_none(), "Lima CAM run binding is already active");
+        *binding = Some(Arc::new(relay));
+        Ok(RunBindingGuard)
+    }
+
+    pub(crate) fn active_relay() -> Option<Arc<GuestRelay>> {
+        RUN_BINDING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn active_catalog() -> Option<VmCamCatalog> {
+        active_relay().map(|relay| relay.catalog.clone())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use guest::{active_catalog, active_relay, bind_run_from_stdin, GuestRelay};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+    fn diagnostic_packet() -> DoctorPacket {
+        DoctorPacket {
+            readiness: VmCamReadiness {
+                authority_id: "fixture-authority".into(),
+                binding: SelectedAccountBinding {
+                    provider_id: "claude-code".into(),
+                    account_id: "fixture-private-account".into(),
+                    account_incarnation: "fixture-incarnation".into(),
+                    selection_revision: 1,
+                },
+                metadata_bridge_ready: true,
+                catalog_observed: false,
+                execution_support: super::super::VmCamExecutionSupport::HostBrokerRequired,
+                vm_execution_ready: false,
+            },
+            catalog: None,
+        }
+    }
+
+    #[test]
+    fn lima_cam_doctor_reports_binding_without_account_identifiers() -> Result<()> {
+        let packet = diagnostic_packet();
+        let serialized = serde_json::to_vec(&packet)?;
+        let observation = read_doctor_observation(serialized.as_slice())?;
+        let report = serde_json::to_string(&observation)?;
+        assert_eq!(observation.provider_id, "claude-code");
+        assert!(observation.metadata_bridge_ready);
+        assert!(!observation.vm_execution_ready);
+        assert!(observation.catalog_sha256.is_none());
+        assert!(!report.contains("fixture-private-account"));
+        assert!(!report.contains("fixture-incarnation"));
+        Ok(())
+    }
+
+    #[test]
+    fn lima_cam_doctor_refuses_unsubstantiated_catalog_or_execution() -> Result<()> {
+        let mut packet = diagnostic_packet();
+        packet.readiness.catalog_observed = true;
+        assert!(read_doctor_observation(serde_json::to_vec(&packet)?.as_slice()).is_err());
+        packet.readiness.catalog_observed = false;
+        packet.readiness.vm_execution_ready = true;
+        assert!(read_doctor_observation(serde_json::to_vec(&packet)?.as_slice()).is_err());
+        Ok(())
+    }
+}

@@ -4,8 +4,9 @@ Native macOS supports building MARS and running read-only host diagnostics.
 Required containment refuses before spawning the target. Isolated Git commands
 and Git/`gh` publication contexts also refuse. The publication contexts check
 admission before provisioning their private runtimes or loading credentials.
-The [interim supported route](#interim-supported-route) is documented and not
-yet qualified on a physical Mac.
+The [scripted Lima route](#scripted-lima-helpers) runs the Linux coordinator
+behind the macOS CLI. Live Worker execution, review, and integration on this
+route require the qualification evidence below.
 
 ## Check a Mac
 
@@ -44,9 +45,9 @@ It does not execute or trust-check them, and presence is not readiness.
 
 ## Interim supported route
 
-Run the whole workflow on Linux. macOS is only the terminal you connect from.
-The route is prepared from the Linux requirements; it has not been run on a
-physical Mac.
+The Linux environment owns live execution. Use the
+[scripted Lima route](#scripted-lima-helpers) to submit from the Mac. The manual
+VM and SSH procedures below qualify a Linux coordinator directly.
 
 ### Guest or host prerequisites
 
@@ -963,7 +964,7 @@ second Linux host with `--ssh-trust`. That executor is candidate-only and not
 qualified. See [Supervised SSH qualification](supervised-ssh.md). A native macOS
 coordinator rejects the option.
 
-### Scripted Lima helpers (`scripts/macos/mars-macos-setup.py` and `scripts/macos/mars-macos-run.py`)
+### Scripted Lima helpers
 
 For standalone macOS users who want a repeatable Lima Linux setup without running
 every shell step by hand, this repository provides two stdlib-only Python 3.9+
@@ -977,12 +978,267 @@ helpers mirroring the Windows WSL2 scripts (`scripts/wsl/mars-wsl-bootstrap.py` 
   guest-local persistent filesystems (`ext4`/`xfs`/`btrfs`), builds a
   source-revision-bound `mars` binary using the committed `rust-toolchain.toml`
   channel, and records a `(boot_id, device, inode)` runtime-root identity sidecar.
+  The guest release build uses one Cargo job and optimization level 1 to bound
+  compilation memory on the default VM.
 - `python3 scripts/macos/mars-macos-run.py --plan|--execute --vm mars-linux --repo <guest-repo> -- <mars-args...>`
   validates guest isolation, resolved mount boundaries and path separation,
   symmetric two-manager unit clearance, and guest `mars` build identity before
   launching `mars` inside a delegated `systemd-run --user --scope` unit. Child
   `mars-process-*.service` containment remains owned by MARS's Linux
   `process_runner`.
+
+Run setup from a clean, committed MARS source checkout. Build or install the
+macOS binary from the same revision.
+
+```sh
+python3 scripts/macos/mars-macos-setup.py --plan --vm mars-linux
+python3 scripts/macos/mars-macos-setup.py --apply --vm mars-linux --mars-source .
+mars doctor --repo /path/to/project --json
+```
+
+Use a Linux-authenticated Codex account for the scripted route. Automatic
+intake requires a complete guest CAM selection with observed model and effort
+metadata. An explicit Codex runtime uses the guest's normal Codex
+authentication policy. From a committed project checkout, use a narrow goal
+with a verifiable edit.
+
+```sh
+cd /path/to/project
+mars plan --from-goal /path/to/operator/goal.md --json
+mars run --from-goal /path/to/operator/goal.md --run-id scoped-goal --json
+mars -- 'Update `README.md`: append one final line that reads exactly `Hello from MARS`. Do not change any other file.'
+```
+
+For automatic routing, the goal should give each work item a repository path
+or a resolvable symbol. The plan output identifies uncovered fragments and
+degraded planning. For a literal append, the wording above supplies a
+deterministic single-file verification contract.
+
+The bridge materializes the host's committed `HEAD` as a shallow checkout on
+guest ext4. Dirty files, the host index, ignored files, and ancestor history
+stay on the Mac. Gitlinks and Git LFS pointers remain as committed. Explicit
+input files, including the positional file for `mars plan`, may use absolute
+host paths. Inputs must be regular files up to 16 MiB with no symlinks or hard
+links. The committed object set has a 512 MiB uncompressed limit. The
+bridge carries only the repository-local Git author name and email into
+the candidate. Configure both locally before submitting writable changes.
+
+Record the session ID the bridge prints. Use it from the same host checkout
+to inspect the retained Linux run and its review evidence.
+
+```sh
+MARS_LIMA_SESSION=<session-id> mars status scoped-goal --json
+MARS_LIMA_SESSION=<session-id> mars collect scoped-goal --json
+```
+
+Treat guest worktrees as candidates for review. The host checkout receives
+changes only through a separate reviewed integration. Keep the guest session
+while any candidate, claim, or retention operation still depends on it.
+The delegated guest supervisor watches the host channel. On disconnect or
+heartbeat loss it terminates the command, and systemd releases the unit's
+process group. Runs that can retain runtime state keep the guest running for
+review and release.
+
+For a Desktop-managed local account, request an account-bound metadata check
+over the Lima channel. Select the provider's account in MARS Desktop first.
+
+```sh
+MARS_LIMA_CAM_PROVIDER=claude-code MARS_LIMA_CAM_NETWORK_PROFILE=egress \
+  mars doctor --repo /path/to/project --json
+```
+
+The `lima_cam` observation reports the provider, a binding digest, selection
+revision and the catalog digest when available. `doctor` observes the catalog
+once and checks the metadata channel. Execution separately checks the relay
+at admission and again before releasing a child.
+
+To run from the host Claude account, select a complete managed Claude OAuth
+vendor home with a current CAM model and effort observation. Install the
+reviewed managed Claude executable in the guest. Lima must provide a private
+IPv4 route to the Mac's loopback listener through `host.lima.internal`.
+
+```sh
+MARS_LIMA_CAM_PROVIDER=claude-code MARS_LIMA_CAM_NETWORK_PROFILE=egress \
+  mars run --from-goal /path/to/operator/goal.md --run-id scoped-goal --json
+```
+
+The guest uses the selected host catalog in normal intake. The run's selection
+evidence carries an account-observation digest and the verified host catalog
+digest. The host holds the selected-use lease and forwards only admitted Claude
+inference through a loopback listener. The provider access and refresh tokens
+stay on the host. The relay holds the existing access token for at most one
+hour and refuses expired or replaced material. An assignment must fit inside
+that deadline. The relay leaves refresh to the host CAM lifecycle and carries
+Claude Code's version header, capability header and native Messages query
+through both hops. The relay also allows `claude-haiku-4-5-20251001` even when
+it is absent from the host catalog, so the pinned native client can make its
+tool-free auxiliary request. The guest broker checks the auxiliary request's
+shape (including refusing tools); the host relay's model allowlist relies on
+that guest check and does not independently enforce the auxiliary shape.
+Primary model selection uses the observed catalog. [Claude Code gateway compatibility](https://code.claude.com/docs/en/llm-gateway-protocol#request-headers)
+
+The guest supervisor receives a session capability in memory
+over the same Lima channel that owns its lifetime. The guest child receives a
+different synthetic grant in its private tmpfs config home.
+
+Offline profiles, lost host selection, unavailable catalogs and unreachable
+relays fail closed. `status`, `steer`, `feedback` and `collect` use the retained
+session without opening a relay. Host-backed execution is scoped to a fresh
+Claude run. For guest-local authentication with Codex and the other supported
+providers, leave `MARS_LIMA_CAM_PROVIDER` unset.
+
+#### Retire retained guest sessions and boot state conservatively
+
+Fresh diagnostics and planning use temporary sessions and retire them after a
+successful exit. Planning reads committed source from its guest checkout.
+For a failed or interrupted preview, use the printed guest checkout path to
+inspect it with `limactl shell` and a read-only command such as
+`git --no-optional-locks -C <guest-checkout> status --short`. There is no
+automatic age-based session or boot-state deletion. Keep retained
+`~/mars-bridge-sessions/<session-id>/session.json`, its `repo` (including
+candidate worktrees, staged inputs and `.mars` evidence), and any related state
+until the owner has finished review, integration, collection and follow-up.
+An exited command, a clean candidate, or an old timestamp alone does not prove
+that a session can be retired.
+
+Before retiring one exact session, verify the script-created VM's ownership
+record and live machine ID, the session manifest's host-checkout binding, and
+the directory's canonical guest-native path and ownership. Satisfy all four
+[runtime release conditions](#release-the-runtime), verify that no bridge
+invocation holds the VM lock, and check both user and system systemd managers
+for outstanding MARS units. Preserve running, unresolved, retained, or
+session-follow-up evidence. Obtain explicit owner approval for the enumerated
+paths after checking protected-state policy. Archive any required candidate
+and review evidence and verify it can be read back before removing only the
+approved session directory. Do not prune the sessions root or other sessions
+with a wildcard.
+
+Reboot recovery retains previous `~/mars-state` or
+`~/mars-state-boot-<boot-id>` directories and snapshots their config and runtime
+identity under `~/mars-config/runtime-reprovision-*`. Match each prospective
+retirement to those snapshots, retained sessions, claims, and retention
+records; resolve dependencies through the supported review/release flow.
+Compare against the live `~/mars-config/machine-global.json` and identity
+sidecar. Never retire the currently configured state root, the live runtime,
+or evidence still referenced by another session or recovery operation. A boot
+ID change does not release old claims. If a binding, dependency, ownership, or
+release proof is uncertain, keep the directory and its config/identity evidence
+for operator recovery. Apply the same explicit-path approval and verified
+archive procedure to obsolete boot-state directories and their evidence.
+
+The focused argument-transport check runs a read-only Python probe through
+`limactl shell` against an already-running guest; it does not start a VM:
+
+```sh
+MARS_TEST_LIMA_VM=mars-linux python3 -B -m unittest discover \
+  -s scripts/tests -p test_mars_macos_setup.py -k limactl_shell
+```
+
+#### Tracked source transport measurements
+
+Three fresh materializations on an Apple Silicon Mac running Lima 2.3.1 with
+an arm64 Ubuntu ext4 guest used 256 tracked text files, a Rust test fixture,
+and a 32 MiB ignored file. The comparison adds an rsync working-tree transfer
+to the same Git snapshot, approximating the previous mirror's cold path.
+Timings are medians. Repository sizes are apparent guest bytes before the
+build. The tracked transport sent a 617,975-byte Git pack.
+
+| Measurement | Tracked snapshot | Snapshot plus rsync |
+| --- | ---: | ---: |
+| Cold materialization | 0.299 s | 0.551 s |
+| Guest repository size | 1,707,355 bytes | 35,261,787 bytes |
+| `git status --porcelain` | 13 ms | 6 ms |
+| `rg` over tracked fixture files | 10 ms | 6 ms |
+| `rustc --test` fixture build | 167 ms | 177 ms |
+| Fixture test binary | 3 ms | 3 ms |
+
+Both checkouts used guest ext4. The scan and build timings are small and
+sensitive to cache and concurrent activity. This experiment covers the tracked
+fallback. A VirtioFS lowerdir with an ext4 overlay requires separate
+qualification for APFS case aliases, mount and inode identities, symlink
+resolution, and build performance.
+
+Scratch qualification on the same Mac verified an absolute staged goal,
+Codex Worker spawn for a scoped goal file and a scoped bare instruction, and
+process exit after closing the host channel. The probes used a guest scratch
+binary and stopped before candidate acceptance.
+
+#### 2026-12-24 physical Mac follow-up
+
+- The arm64 macOS 27.3 host restarted `mars-linux` with Lima 2.3.1 after the
+  setup script verified ownership and clearance in both systemd managers.
+  The guest kernel reported a new boot ID. Setup rebound the runtime device
+  and inode for that boot and retained the previous state root and its config
+  and identity snapshot.
+- An initial compile failure and a later kernel-confirmed out-of-memory kill
+  left the previous executable installed. Both applies released their own
+  provisioning markers after guest unit clearance. The setup build now uses
+  one Cargo job and optimization level 1 for the 8 GiB guest.
+- The next `mars-macos-setup.py --apply --mars-source <worktree>` completed
+  with `built_and_installed`. The guest `/usr/local/bin/mars` and the macOS
+  build printed identical clean `0.4.0` identities for `19bfb5887737`, and the
+  setup check reported no active marker. The automatic bridge exposed a
+  separate version-parser bug. It compared the CLI's `mars ` header with an
+  internal identity string that omits the executable name. The regression
+  test now uses the CLI-rendered version envelope.
+- The live `limactl shell` argument regression passed after restart. It covers
+  a Git author name and guest paths with spaces and shell metacharacters. A
+  guest also reached a loopback-only host listener through the private Lima
+  route. Synthetic Rust relay tests verified authentication, path and model
+  restrictions, and revocation without calling the provider.
+- On the installed pair, `mars-macos-run.py --execute` verified parity and
+  supervised `lima-doc-qualification` in a guest scratch repository. Codex
+  produced candidate `7b5c84cf3f6e`. Its sole change added `Hello from MARS`
+  to `README.md`, and the diff validation passed. The run reached the
+  candidate-review gate. The account exhausted its weekly allowance and the
+  auditor launches were withheld, so the three review lenses recorded
+  procedural failures. `collect` recovered the finalized report and the
+  candidate remained available without changing the scratch checkout's
+  branch tip. Successful candidate review remains to be verified with
+  available reviewer capacity.
+- This Mac had no Desktop CAM registry. Live host-backed Claude inference
+  still needs a selected managed Claude OAuth account with observed model and
+  effort metadata, followed by a fresh goal run through the relay on a
+  matching host and guest build.
+
+#### 2026-12-24 native CLI dispatch check for #1221
+
+On the arm64 Mac (macOS 27.3, Lima 2.3.1), the native `mars` and the Linux
+guest `mars` initially reported identical clean `0.4.0` build identities at
+source commit `2ff97faebda9caa44055bc9321c7aaec8b7f66c6`. The final replay
+reported `dd1cf6fc5f26e18445221015929b7dcdd200e013` on both binaries;
+`dd1cf6fc` changes only documentation relative to `2ff97fae`. The saved
+replay checked equality of host and guest `--version` output, including the
+clean source identity, before dispatching either command.
+
+The Linux binary was cross-compiled on the Mac with Rust 1.94.1 after guest
+compilation ran out of memory. This is a known limitation of the 8 GiB guest:
+one build job and release opt-level 1 did not prevent OOM, and a subsequent
+opt-level 0 attempt was also killed with SIGKILL. The qualification fallback
+used an `aarch64-unknown-linux-gnu` cross build with the guest-compatible
+sysroot and native libraries, checked its ELF architecture and SHA-256 after
+staging, and verified its clean source identity. This fallback is qualification
+evidence, not an automatic setup fallback; normal guest builds may still need
+more memory. The host binary and the fixture repository were in scratch
+directories. The fixture had a repository-local Git identity and one tracked
+file, `README.md`.
+
+The bridge selected the guest wrapper through `MARS_LIMA_GUEST_BIN`, rather
+than using the provisioned `/usr/local/bin/mars`. That wrapper executed the
+matching scratch Linux binary with
+a private, process-scoped home and the existing guest CAM data directory.
+This kept Codex's managed account available while excluding other ambient CLI
+logins from automatic selection. Default guest selection in exploratory runs
+also selected Vibe and Antigravity.
+
+| Host command | Observed guest dispatch |
+| --- | --- |
+| `mars run --from-goal "$absolute_goal_path"` | `assignment-001` launched Codex CLI 0.179.0 `app-server` in a delegated systemd user service. The absolute goal filename contained a space. |
+| `mars -- "$scoped_instruction"` | `assignment-001` launched Codex CLI 0.179.0 `app-server` in a separate delegated systemd user service. |
+
+Both instructions scoped writes to `README.md`. Each probe stopped after
+observing the scoped Worker spawn record and live Codex process. Candidate
+review and integration remain open.
 
 Limitations and release rules for script-created VMs:
 
@@ -998,21 +1254,31 @@ Limitations and release rules for script-created VMs:
   a script-created VM, satisfy all four conditions in
   [Release the runtime](#release-the-runtime) and verify ownership against
   `$HOME/<vm>.vm-record` with `created_by=mars-macos-setup`, `provider=lima`,
-  `name=<vm>`, and live `/etc/machine-id`. After verified release or guest reboot
-  (runtime-root identity loss), create a fresh `(state_root, config, runtime_root)`
-  set rather than reusing an existing config whose declared runtime root changed.
+  `name=<vm>`, and live `/etc/machine-id`. After a guest reboot, re-run setup
+  against the matching source. It checks both systemd managers and uses a fresh
+  state binding for the recreated transient runtime. Previous state and its
+  config and identity evidence are needed to resolve any retained claims.
+  A stale active marker from an older setup requires operator recovery. Verify
+  the recorded VM and the marker's process identity, then check both systemd
+  managers for outstanding MARS units before moving the marker aside.
+  Setup also retains its provisioning marker on failure when either manager
+  has leftover units or clearance cannot be verified (including a query
+  failure or timeout). A failed provisioning step releases its own marker only
+  after fresh checks prove both managers clear; a retry never clears a
+  pre-existing marker automatically.
 
 ## What is prepared and what is qualified
 
-State as of 2026-12-22:
+State as of 2026-12-24:
 
 | Item | State |
 | --- | --- |
 | Darwin build, doctor, pre-spawn refusal | Configured in `macos-latest` CI; counts only when it passes on the submitted revision |
 | Trusted tool and state primitives | Unit tests configured for `macos-latest` (same condition); no physical-Mac account evidence |
 | Embedded Darwin VM Phase 5v-a through 5v-d host contracts, image firewall wiring, and Swift helper (`0.4.0`) | Host-side Rust contracts implemented (reproducible `mkfs.ext4` + `debugfs` image derivation with `nftables` + `/etc/mars/firewall.nft` + `/etc/mars/firewall-policy.json` + hardened `mars-guest-firewall.service`/`mars-guest-preflight.service`, isolated Ed25519 manifest signer, separated trust roots, monotonic revocation floor, `(dev, ino)` layout-bound launch plan, host-side `AF_VSOCK` frame codec/session tracker, 4 KiB sector-aligned ephemeral seed disk builder & destruction proof, six-class teardown + bounded freeze/thaw state machine, `Helper.swift` `seed_disk` + `max_freeze_secs` + transitional-state-safe stop + `SIGUSR1`/`SIGUSR2` pause/resume + `SIGPIPE`-safe scoped shredding). Still open: live guest `AF_VSOCK` agent daemon, guest seed-disk reader & dynamic `apple_nat` nftables loader, guest-side `GuestCgroupLimits` enforcement, host-side `AF_VSOCK` socket bridge in `Helper.swift`, and Phase 5v-e production Developer ID signing/notarization and signed physical Mac live VM qualification |
-| VM and SSH runbooks | Documented, not executed |
-| Linux guest containment on a Mac (arm64 or x86_64) | Open (guest `AF_VSOCK` agent + seed reader + cgroup/firewall runtime enforcement, host vsock bridge, and Phase 5v-e live signed guest VM qualification + offline production release policy activation required) |
+| Scripted Lima route (arm64 Mac) | Live guest setup, tracked source transport and native CLI dispatch for both scoped entry points observed. Candidate review and integration remain open. |
+| Manual VM and SSH runbooks | Documented. Live evidence above covers scripted Lima. |
+| Embedded Linux guest containment on a Mac (arm64 or x86_64) | Open (guest `AF_VSOCK` agent + seed reader + cgroup/firewall runtime enforcement, host vsock bridge, and Phase 5v-e live signed guest VM qualification + offline production release policy activation required) |
 | Supervised SSH executor | Candidate-only, not qualified |
 | Native Darwin writable containment | Refused (`MacOsHasNoReviewedProfile`; XNU lacks unprivileged aggregate ceilings and a race-free hold barrier) |
 
@@ -1060,8 +1326,8 @@ State as of 2026-12-22:
   reader/cgroup executor, host vsock socket bridge, live signed guest VM boot,
   and production release activation remain open for Phase 5v-e.
 
-On Apple Silicon the guest is `aarch64-linux`. The flake lists that system, but
-no live MARS containment run on it is recorded here. Distribution restrictions
+On Apple Silicon the guest is `aarch64-linux`. The flake lists that system.
+Live containment for the embedded VM remains open. Distribution restrictions
 on unprivileged user namespaces may block `bubblewrap` in some guests; record
 the refusal and do not weaken guest security settings to pass.
 

@@ -95,6 +95,51 @@ describe('selected account observation', () => {
     ).toBeInTheDocument()
   })
 
+  it('keeps VM execution unavailable after valid host authentication and catalog observations', async () => {
+    const result = observation()
+    result.auth = {
+      outcome: { kind: 'observed' },
+      content: { authKind: 'oauth' },
+    }
+    stub(result)
+    mount()
+    expect(screen.getByTestId('vm-execution-readiness')).toHaveTextContent(
+      'Catalog unobserved',
+    )
+    check()
+    await screen.findByText('fixture-model: Available')
+    expect(screen.getByTestId('vm-execution-readiness')).toHaveTextContent(
+      'Catalog observed',
+    )
+    expect(screen.getByTestId('vm-execution-readiness')).toHaveTextContent(
+      'a separately authenticated, CAM-managed guest account is required',
+    )
+    expect(screen.getByTestId('vm-execution-readiness')).toHaveTextContent(
+      'Host authentication and catalog observations do not confirm VM execution readiness',
+    )
+  })
+
+  it.each([
+    ['claude-code', 'host broker integration required'],
+    ['github-copilot', 'unsupported for this provider'],
+    ['future-runtime', 'unsupported for this provider'],
+  ])(
+    'shows the actual VM execution requirement for %s without probing',
+    (providerId, detail) => {
+      render(
+        <SelectedAccountObservation
+          providerId={providerId}
+          accountId="work"
+          disabled={false}
+        />,
+      )
+      expect(screen.getByTestId('vm-execution-readiness')).toHaveTextContent(
+        detail,
+      )
+      expect(invoke).not.toHaveBeenCalled()
+    },
+  )
+
   it.each(['missing', 'cache', 'stale', 'unknown'] as const)(
     'never promotes %s catalog evidence into known model access',
     async (kind) => {
