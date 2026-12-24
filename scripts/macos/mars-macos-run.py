@@ -520,6 +520,19 @@ import sys
 
 config_path, root_id = sys.argv[1:3]
 identity_path = os.path.join(os.path.dirname(config_path), 'machine-global-runtime-identity.json')
+for path in (config_path, identity_path):
+    if not path.startswith('/'):
+        raise RuntimeError('machine-global identity paths must be absolute')
+    current = path
+    while current != '/':
+        if os.path.islink(current):
+            raise RuntimeError('machine-global identity path contains a symlink')
+        current = os.path.dirname(current)
+    if os.path.lexists(path):
+        info = os.lstat(path)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                info.st_nlink != 1 or info.st_size > 1024 * 1024 or info.st_mode & 0o022):
+            raise RuntimeError('machine-global identity file failed metadata/ownership check')
 if not os.path.lexists(config_path) or not stat.S_ISREG(os.lstat(config_path).st_mode):
     sys.stderr.write('machine-global config is missing or not a regular file\n')
     sys.exit(2)
@@ -541,17 +554,21 @@ if len(matches) != 1 or not isinstance(matches[0].get('path'), str):
 declared = matches[0]['path']
 with open(identity_path, 'r', encoding='utf-8') as stream:
     recorded = json.load(stream)
+if (not isinstance(recorded, dict) or type(recorded.get('schema')) is not int or
+        recorded.get('schema') != 1):
+    raise RuntimeError('runtime identity sidecar has invalid schema')
 if not os.path.isdir(declared) or os.path.islink(declared):
-    sys.stderr.write('declared runtime root is missing or a symlink\n')
+    sys.stderr.write('declared runtime root is missing or a symlink; re-apply mars-macos-setup.py after reboot\n')
     sys.exit(3)
 rt_real = os.path.realpath(declared)
 rt_stat = os.lstat(rt_real)
 if (declared != rt_real or
+        rt_stat.st_uid != os.geteuid() or rt_stat.st_mode & 0o022 or
         recorded.get('canonical_path') != rt_real or
         recorded.get('boot_id') != boot_id or
         recorded.get('device') != rt_stat.st_dev or
         recorded.get('inode') != rt_stat.st_ino):
-    sys.stderr.write('declared runtime root identity changed (reboot or replacement)\n')
+    sys.stderr.write('declared runtime root identity changed (reboot or replacement); re-apply mars-macos-setup.py for verified reboot recovery\n')
     sys.exit(4)
 print('ok')
 '''

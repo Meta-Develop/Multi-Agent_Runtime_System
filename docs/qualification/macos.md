@@ -4,8 +4,9 @@ Native macOS supports building MARS and running read-only host diagnostics.
 Required containment refuses before spawning the target. Isolated Git commands
 and Git/`gh` publication contexts also refuse. The publication contexts check
 admission before provisioning their private runtimes or loading credentials.
-The [interim supported route](#interim-supported-route) is documented and not
-yet qualified on a physical Mac.
+The [scripted Lima route](#scripted-lima-helpers) runs the Linux coordinator
+behind the macOS CLI. Live Worker execution, review, and integration on this
+route require the qualification evidence below.
 
 ## Check a Mac
 
@@ -44,9 +45,9 @@ It does not execute or trust-check them, and presence is not readiness.
 
 ## Interim supported route
 
-Run the whole workflow on Linux. macOS is only the terminal you connect from.
-The route is prepared from the Linux requirements; it has not been run on a
-physical Mac.
+The Linux environment owns live execution. Use the
+[scripted Lima route](#scripted-lima-helpers) to submit from the Mac. The manual
+VM and SSH procedures below qualify a Linux coordinator directly.
 
 ### Guest or host prerequisites
 
@@ -963,7 +964,7 @@ second Linux host with `--ssh-trust`. That executor is candidate-only and not
 qualified. See [Supervised SSH qualification](supervised-ssh.md). A native macOS
 coordinator rejects the option.
 
-### Scripted Lima helpers (`scripts/macos/mars-macos-setup.py` and `scripts/macos/mars-macos-run.py`)
+### Scripted Lima helpers
 
 For standalone macOS users who want a repeatable Lima Linux setup without running
 every shell step by hand, this repository provides two stdlib-only Python 3.9+
@@ -984,6 +985,99 @@ helpers mirroring the Windows WSL2 scripts (`scripts/wsl/mars-wsl-bootstrap.py` 
   `mars-process-*.service` containment remains owned by MARS's Linux
   `process_runner`.
 
+Run setup from a clean, committed MARS source checkout. Build or install the
+macOS binary from the same revision.
+
+```sh
+python3 scripts/macos/mars-macos-setup.py --plan --vm mars-linux
+python3 scripts/macos/mars-macos-setup.py --apply --vm mars-linux --mars-source .
+mars doctor --repo /path/to/project --json
+```
+
+Use a Linux-authenticated Codex account for the scripted route. Automatic
+intake requires a complete guest CAM selection with observed model and effort
+metadata. An explicit Codex runtime uses the guest's normal Codex
+authentication policy. From a committed project checkout, use a narrow goal
+with a verifiable edit.
+
+```sh
+cd /path/to/project
+mars plan --from-goal /path/to/operator/goal.md --json
+mars run --from-goal /path/to/operator/goal.md --run-id scoped-goal --json
+mars -- 'Update `README.md`: append one final line that reads exactly `Hello from MARS`. Do not change any other file.'
+```
+
+For automatic routing, the goal should give each work item a repository path
+or a resolvable symbol. The plan output identifies uncovered fragments and
+degraded planning. For a literal append, the wording above supplies a
+deterministic single-file verification contract.
+
+The bridge materializes the host's committed `HEAD` as a shallow checkout on
+guest ext4. Dirty files, the host index, ignored files, and ancestor history
+stay on the Mac. Gitlinks and Git LFS pointers remain as committed. Explicit
+input files, including the positional file for `mars plan`, may use absolute
+host paths. Inputs must be regular files up to 16 MiB with no symlinks or hard
+links. The committed object set has a 512 MiB uncompressed limit. The
+bridge carries only the repository-local Git author name and email into
+the candidate. Configure both locally before submitting writable changes.
+
+Record the session ID the bridge prints. Use it from the same host checkout
+to inspect the retained Linux run and its review evidence.
+
+```sh
+MARS_LIMA_SESSION=<session-id> mars status scoped-goal --json
+MARS_LIMA_SESSION=<session-id> mars collect scoped-goal --json
+```
+
+Treat guest worktrees as candidates for review. The host checkout receives
+changes only through a separate reviewed integration. Keep the guest session
+while any candidate, claim, or retention operation still depends on it.
+The delegated guest supervisor watches the host channel. On disconnect or
+heartbeat loss it terminates the command, and systemd releases the unit's
+process group. Runs that can retain runtime state keep the guest running for
+review and release.
+
+For a Desktop-managed local account, request an account-bound metadata check
+over the Lima channel. Select the provider's account in MARS Desktop first.
+
+```sh
+MARS_LIMA_CAM_PROVIDER=claude-code MARS_LIMA_CAM_NETWORK_PROFILE=egress \
+  mars doctor --repo /path/to/project --json
+```
+
+The `lima_cam` observation reports the provider, a binding digest, selection
+revision, catalog digest when observed, and VM execution readiness. The
+diagnostic passes only the selected account's catalog and binding through
+standard input. An offline profile refuses the attachment. OAuth execution
+still requires a reviewed VM broker for Claude or separate guest-local
+authentication for Codex and the other supported CLI providers. When a host
+provider is explicitly selected, execution refuses at that boundary. For
+separate guest authentication, leave `MARS_LIMA_CAM_PROVIDER` unset.
+
+#### Tracked source transport measurements
+
+Three fresh materializations on an Apple Silicon Mac running Lima 2.3.1 with
+an arm64 Ubuntu ext4 guest used 256 tracked text files, a Rust test fixture,
+and a 32 MiB ignored file. The comparison adds an rsync working-tree transfer
+to the same Git snapshot, approximating the previous mirror's cold path.
+Timings are medians. Repository sizes are apparent guest bytes before the
+build. The tracked transport sent a 617,975-byte Git pack.
+
+| Measurement | Tracked snapshot | Snapshot plus rsync |
+| --- | ---: | ---: |
+| Cold materialization | 0.299 s | 0.551 s |
+| Guest repository size | 1,707,355 bytes | 35,261,787 bytes |
+| `git status --porcelain` | 13 ms | 6 ms |
+| `rg` over tracked fixture files | 10 ms | 6 ms |
+| `rustc --test` fixture build | 167 ms | 177 ms |
+| Fixture test binary | 3 ms | 3 ms |
+
+Both checkouts used guest ext4. The scan and build timings are small and
+sensitive to cache and concurrent activity. This experiment covers the tracked
+fallback. A VirtioFS lowerdir with an ext4 overlay requires separate
+qualification for APFS case aliases, mount and inode identities, symlink
+resolution, and build performance.
+
 Limitations and release rules for script-created VMs:
 
 - Scripted setup and offline unit tests do **not** constitute live physical-Mac
@@ -998,9 +1092,13 @@ Limitations and release rules for script-created VMs:
   a script-created VM, satisfy all four conditions in
   [Release the runtime](#release-the-runtime) and verify ownership against
   `$HOME/<vm>.vm-record` with `created_by=mars-macos-setup`, `provider=lima`,
-  `name=<vm>`, and live `/etc/machine-id`. After verified release or guest reboot
-  (runtime-root identity loss), create a fresh `(state_root, config, runtime_root)`
-  set rather than reusing an existing config whose declared runtime root changed.
+  `name=<vm>`, and live `/etc/machine-id`. After a guest reboot, re-run setup
+  against the matching source. It checks both systemd managers and uses a fresh
+  state binding for the recreated transient runtime. Previous state and its
+  config and identity evidence are needed to resolve any retained claims.
+  A stale active marker from an older setup requires operator recovery. Verify
+  the recorded VM and the marker's process identity, then check both systemd
+  managers for outstanding MARS units before moving the marker aside.
 
 ## What is prepared and what is qualified
 

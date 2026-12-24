@@ -36,7 +36,7 @@ reviewable and recoverable:
 
 ### Quickstart: one supervised Codex task on Linux
 
-`mars init`, `mars repo`, `mars llm`, and `mars plan` stay local, including on Windows. `mars run` needs Linux. The process must already sit in a delegated systemd user manager (`user@<uid>.service` on the unified cgroup v2 hierarchy). Windows refuses writable-runtime admission before spawn.
+`mars run` needs a Linux execution environment with a delegated systemd user manager (`user@<uid>.service` on the unified cgroup v2 hierarchy). macOS operators can launch it through [an isolated Lima guest](docs/qualification/macos.md#scripted-lima-helpers). `mars init`, `mars repo`, and `mars llm` stay local, including on Windows. Native macOS and Windows refuse writable-runtime admission before spawn.
 
 Operator command sequence for that host, including Codex and Grok: [operator quickstart](docs/OPERATOR_QUICKSTART.md).
 
@@ -140,7 +140,7 @@ nix develop . -c cargo clippy --locked --all-targets -- -D warnings
 nix develop . -c cargo test --locked --all-targets
 ```
 
-Local read/plan commands (`mars repo map`, `mars llm`, `mars plan`) run portably across Linux, macOS, and Windows. Live supervised execution (`mars run`, `mars <instruction>`) requires Linux with a delegated systemd user manager on unified cgroup v2; see [Platform boundary](docs/reference/DEVELOPMENT_AND_EVALUATION.md#platform-boundary), [macOS interim Linux route](docs/qualification/macos.md#interim-supported-route), and [Windows + WSL2 route](docs/qualification/windows-wsl2.md).
+Local read and planning commands run portably across Linux, macOS, and Windows. A configured macOS Lima route also handles `mars plan` so an operator can preview the same committed source used for execution. Live supervised execution (`mars run`, `mars <instruction>`) requires Linux with a delegated systemd user manager on unified cgroup v2. See [Platform boundary](docs/reference/DEVELOPMENT_AND_EVALUATION.md#platform-boundary), [macOS Lima route](docs/qualification/macos.md#scripted-lima-helpers), and [Windows + WSL2 route](docs/qualification/windows-wsl2.md).
 
 ## Documentation Index
 
