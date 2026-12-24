@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Added the `ExecutionBackend` abstraction and a tmux-backed `mars session`
+  command group (`start`, `list`, `attach`, `logs`, `send`, `pause`, `resume`,
+  `stop`) for persistent interactive agent terminals. It is opt-in, requires
+  tmux 3.2+, leaves `mars run` and its cgroup containment unchanged, and runs
+  sessions explicitly uncontained. `mars doctor` adds an `execution_backend_tmux`
+  row only when `MARS_EXECUTION_BACKEND=tmux`. See
+  [docs/INTERACTIVE_SESSIONS.md](docs/INTERACTIVE_SESSIONS.md).
 - Standardized application display names as **MARS Desktop** (GUI) and
   **MARS CLI** (command line). The command remains `mars`; package and bundle
   identifiers, state paths, and tooling artifact names remain unchanged.

@@ -29,6 +29,8 @@ struct Snapshot {
     storage: crate::host_storage::StorageReport,
     windows_wsl: Option<crate::host_storage::WslRoute>,
     macos_route: Option<crate::host_storage::MacOsRoute>,
+    /// Present only when the tmux execution backend is explicitly enabled.
+    execution_backend: Option<Check>,
 }
 
 fn collect(repo: &Path) -> Snapshot {
@@ -71,6 +73,7 @@ fn collect(repo: &Path) -> Snapshot {
                 None
             }
         },
+        execution_backend: collect_execution_backend(),
         macos_route: {
             #[cfg(target_os = "macos")]
             {
@@ -82,6 +85,24 @@ fn collect(repo: &Path) -> Snapshot {
             }
         },
     }
+}
+
+/// Readiness of the opt-in tmux execution backend. The row exists only when
+/// `MARS_EXECUTION_BACKEND=tmux` selects it, so the default doctor schema and
+/// exit status do not depend on tmux being installed.
+fn collect_execution_backend() -> Option<Check> {
+    if std::env::var("MARS_EXECUTION_BACKEND").ok()?.as_str() != "tmux" {
+        return None;
+    }
+    Some(match crate::execution_backend::tmux_readiness() {
+        Ok(reason) => check("execution_backend_tmux", Status::Pass, &reason, ""),
+        Err(error) => check(
+            "execution_backend_tmux",
+            Status::Fail,
+            &first_line_reason(error),
+            "install tmux 3.2 or newer (apt install tmux, brew install tmux) or set MARS_TMUX_BIN to its absolute path; unset MARS_EXECUTION_BACKEND to skip this check",
+        ),
+    })
 }
 
 pub(crate) fn collect_catalog(repo: &Path) -> Option<Check> {
@@ -471,6 +492,7 @@ fn evaluate(snapshot: &Snapshot) -> Report {
         );
         storage.observations.macos_route = Some(route.clone());
     }
+    checks.extend(snapshot.execution_backend.clone());
     Report {
         schema_version: 2,
         scope: "default_codex_host_prerequisites",
@@ -597,6 +619,7 @@ pub(crate) mod tests {
             storage: crate::host_storage::not_checked(),
             windows_wsl: None,
             macos_route: None,
+            execution_backend: None,
         }
     }
 
@@ -681,6 +704,40 @@ pub(crate) mod tests {
         let mut snapshot = healthy_doctor_snapshot();
         snapshot.storage = storage;
         evaluate(&snapshot)
+    }
+
+    #[test]
+    fn doctor_tmux_backend_row_is_opt_in_and_failing_when_enabled_but_unusable() {
+        let mut snapshot = healthy_doctor_snapshot();
+        assert!(evaluate(&snapshot)
+            .checks
+            .iter()
+            .all(|row| row.id != "execution_backend_tmux"));
+
+        snapshot.execution_backend = Some(check(
+            "execution_backend_tmux",
+            Status::Pass,
+            "tmux 3.6 at /usr/bin/tmux",
+            "",
+        ));
+        let report = evaluate(&snapshot);
+        let row = report.checks.last().unwrap();
+        assert_eq!(row.id, "execution_backend_tmux");
+        assert!(!report.has_failures);
+
+        snapshot.execution_backend = Some(check(
+            "execution_backend_tmux",
+            Status::Fail,
+            "tmux was not found",
+            "install tmux",
+        ));
+        let report = evaluate(&snapshot);
+        assert!(report.has_failures);
+        let mut text = Vec::new();
+        render(&report, false, &mut text).unwrap();
+        assert!(String::from_utf8(text)
+            .unwrap()
+            .contains("FAIL execution_backend_tmux: tmux was not found; remedy: install tmux"));
     }
 
     #[test]
