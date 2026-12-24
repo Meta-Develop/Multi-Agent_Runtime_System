@@ -1369,7 +1369,20 @@ mod bound_tests {
             nested.push("d");
         }
         fs::create_dir_all(&nested)?;
-        fs::write(nested.join("leaf"), b"clean me")?;
+        let leaf = nested.join("leaf");
+        let leaf_bytes = b"clean me";
+        fs::write(&leaf, leaf_bytes)?;
+        let relative_leaf = leaf.strip_prefix(&files)?;
+        let leaf_identity = BoundedRegularReader::identity(&leaf)?;
+        let session = SafeRoot::open_existing(&dir)?.require_owner_private()?;
+        let files_identity = session
+            .open_direct_child_directory("files")?
+            .identity()
+            .clone();
+        let quarantine =
+            crate::safe_state::quarantined_direct_child_cleanup_name("files", &files_identity)?;
+        let freeze_path = dir.join("native-launch.json");
+        let frozen = BoundedRegularReader::read_tree_no_follow(&freeze_path, MAX_FRAME)?;
         {
             let _hook = crate::safe_state::set_scavenge_deadline_hook(|phase| {
                 phase == "before opening quarantined tree"
@@ -1381,7 +1394,32 @@ mod bound_tests {
         }
         assert!(!entry_exists(&files)?);
         assert!(!entry_exists(&dir.join("cleanup.json"))?);
-        assert_eq!(fs::read_dir(&dir)?.count(), 6, "quarantine must remain");
+        {
+            let payload = crate::safe_state::quarantined_payload_root(
+                &session,
+                &quarantine,
+                &files_identity,
+            )?
+            .context("interrupted cleanup must retain the original files payload")?;
+            assert_eq!(payload.identity(), &files_identity);
+            assert_eq!(
+                BoundedRegularReader::read_relative(
+                    payload.path(),
+                    relative_leaf,
+                    leaf_bytes.len() as u64
+                )?
+                .as_slice(),
+                leaf_bytes
+            );
+            assert_eq!(
+                BoundedRegularReader::identity(payload.path().join(relative_leaf))?,
+                leaf_identity
+            );
+        }
+        assert_eq!(
+            BoundedRegularReader::read_tree_no_follow(&freeze_path, MAX_FRAME)?,
+            frozen
+        );
 
         for _ in 0..2 {
             let Reply::Cleanup(receipt) = dispatch(&root, Request::Cleanup(cleanup.clone()))?
@@ -1389,14 +1427,37 @@ mod bound_tests {
                 bail!("expected terminal cleanup receipt");
             };
             assert!(receipt.workspace_removed());
-        }
-        assert!(entry_exists(&dir.join("cleanup.json"))?);
-        for entry in fs::read_dir(&dir)? {
-            assert!(
-                entry?.file_type()?.is_file(),
-                "only lifecycle records may remain"
+            assert!(!entry_exists(&files)?);
+            assert!(!session.direct_child_exists(&quarantine)?);
+            assert_eq!(
+                BoundedRegularReader::read_tree_no_follow(&freeze_path, MAX_FRAME)?,
+                frozen
             );
         }
+        assert!(entry_exists(&dir.join("cleanup.json"))?);
+        let mut records = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            assert!(
+                entry.file_type()?.is_file(),
+                "only lifecycle records may remain"
+            );
+            records.push(entry.file_name());
+        }
+        records.sort_unstable();
+        assert_eq!(
+            records,
+            [
+                "cleanup-intent.json",
+                "cleanup.json",
+                "collection.json",
+                "launch.json",
+                "native-launch.json",
+                "stage.json",
+                "terminal.json",
+            ]
+            .map(std::ffi::OsString::from)
+        );
         Ok(())
     }
 
