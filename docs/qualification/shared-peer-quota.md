@@ -9,9 +9,10 @@ explicit `--literal-goal TEXT`. Bare instruction rewriting treats this flag as
 literal goal text; use the explicit run command to install trust.
 The binding is installed before budget-ledger creation and held through the
 entire supervised cascade, including `mars run --run-id` continuation.
-The separate `mars resume` command only updates checkpoint state; supply
-the flag again when executing the continued run. Omission keeps existing local
-admission. Neither a plan nor an environment variable can install this trust.
+Supply the flag again on `mars resume --continue-approved` when executing
+approved work from a paused shared-account run. Plain `mars resume` updates
+checkpoint state. Omission keeps existing local admission. Only a reviewed
+operator binding installs this trust.
 
 The file is versioned JSON, at most 64 KiB, owned by the current Unix user with
 mode `0600`, regular and single-linked. Symlinks in the file or any ancestor are
@@ -102,3 +103,17 @@ release their hold. Claimed, timed-out or uncertain work retains its durable hol
 until a trusted authority observer reconciles actual allowance usage. Local token
 counters and process success cannot settle allowance usage. Provisioning and
 observer reconciliation remain separate administrative operations.
+
+## Providerless qualification and open gate
+
+Providerless tests exercise two requesting host identities on one authority and
+account. Coverage includes combined limits, stale and unreachable refusal,
+restart, lost reply, delayed observation, recovery without a fresh reservation,
+and exact settlement replay. The test observer supplies fixture allowance units.
+See [authority test filters](../peer-account-quota.md).
+
+Live qualification requires independently obtaining authoritative final
+allowance units for the exact attempt, staging them on the authority host,
+and observing settlement with both hosts drawing from the same account.
+The operator also verifies that `dispatch_units` covers the account's limiting
+windows. Holds persist until final usage is reconciled. See [the local observer command](supervised-ssh.md#authority-local-allowance-observer).

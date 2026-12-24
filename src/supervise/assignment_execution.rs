@@ -85,7 +85,7 @@ fn refused_by_weekly_allowance(error: &anyhow::Error) -> bool {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("weekly allowance exhaustion stopped the verified parent continuation")]
+#[error("weekly allowance fence stopped the verified parent continuation")]
 struct WeeklyContinuationBlocked;
 
 fn record_returned_weekly_exhaustion(
@@ -3326,6 +3326,28 @@ fn select_cross_runtime_weekly_continuation_policy(
     (None, target, Vec::new())
 }
 
+fn unconfirmed_weekly_continuation_refusal(
+    shared: &account_quota::SharedAccountDispatch,
+    outcome: &mut AssignmentExecutionOutcome,
+    source: SupervisorRuntime,
+    role: AgentRole,
+    checkpoint_attempt: usize,
+    now: u64,
+) -> Option<WeeklyContinuationBlocked> {
+    shared.weekly_admission_error(runtime_name(source), now)?;
+    outcome.assignment_failed = true;
+    outcome.findings.push(Finding {
+        severity: FindingSeverity::Warning,
+        message: format!(
+            "Weekly allowance capacity is unknown or stale for runtime {}, role {}. Withheld the continuation after attempt {checkpoint_attempt} and retained its verified checkpoint. Resume requires fresh authorized account-wide capacity evidence and the original review and approval gates.",
+            runtime_name(source),
+            role.as_str(),
+        ),
+        paths: Vec::new(),
+    });
+    Some(WeeklyContinuationBlocked)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_weekly_continuation_policy(
     context: &AssignmentExecutionContext<'_, '_>,
@@ -3340,6 +3362,24 @@ fn resolve_weekly_continuation_policy(
     let source = checkpoint.source_runtime;
     let now = crate::budget_ledger::unix_now()?;
     let Some(observed) = shared.weekly_exhaustion(runtime_name(source), now) else {
+        // A stale notice still fences this allowance. Preserve the continuation
+        // stop marker so the controller cannot turn it into corrective rework.
+        if let Some(refusal) = unconfirmed_weekly_continuation_refusal(
+            shared,
+            outcome,
+            source,
+            preflight.assignment.role,
+            checkpoint.binding().2,
+            now,
+        ) {
+            if matches!(purpose, ChildAttemptPurpose::ManagedParentContinuation(_)) {
+                outcome.candidate_inspection = Some(
+                    inspect_assignment_candidate(context, preflight)
+                        .context(WeeklyContinuationBlocked)?,
+                );
+            }
+            return Err(refusal.into());
+        }
         return Ok(None);
     };
     let (continuation_policy, target, events) = select_cross_runtime_weekly_continuation_policy(
@@ -24232,6 +24272,10 @@ done
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "assignment_execution/weekly_admission_tests.rs"]
+mod weekly_admission_tests;
 
 #[cfg(test)]
 #[path = "assignment_execution/messaging_ipc_tests.rs"]

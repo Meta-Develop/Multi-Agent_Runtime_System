@@ -104,6 +104,17 @@ enum DispatchClaim {
     Attempted(PeerAdmissionRequest),
 }
 
+/// Result of recovering one SSH attempt's final allowance settlement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SshSettlement {
+    /// No authority claim carries this attempt, so no hold is bound to it.
+    NoClaim,
+    /// The claim is bound, but no trusted final observation exists. The hold stays.
+    AwaitingObservation,
+    /// Exact authority receipt from a trusted observation, safe to replay.
+    Settled(PeerUsageReceipt),
+}
+
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum WeeklyAllowance {
     SharedAccount(u64),
@@ -247,6 +258,10 @@ impl SharedAccountDispatch {
                 .weekly_exhaustions
                 .lock()
                 .is_ok_and(|observations| observations.is_empty())
+    }
+
+    pub(super) fn is_configured(&self) -> bool {
+        !self.routes.is_empty()
     }
 
     fn weekly_allowance(&self, runtime: &str) -> WeeklyAllowance {
@@ -542,6 +557,52 @@ impl SharedAccountDispatch {
             }
         };
         reservation.claim_inner(attempt)
+    }
+
+    /// Recover final settlement for an SSH attempt from its durable digest, for
+    /// example after a coordinator restart or a lost settlement reply.
+    ///
+    /// This never reserves, claims or cancels and carries no usage amount: the
+    /// authority can only apply a final observation that its trusted local
+    /// observer already recorded for the exact claim, and replays an existing
+    /// receipt unchanged. Remote token counters or a successful process exit are
+    /// never evidence. Any refusal other than "no claim carries this attempt"
+    /// (unreachable, stale, revoked, mismatched authority) is returned so the
+    /// caller keeps the hold; a missing route never invents a settlement.
+    pub(crate) fn settle_attempt(
+        &self,
+        attempt: QuotaAttempt,
+    ) -> Result<SshSettlement, PeerQuotaError> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut outcome = SshSettlement::NoClaim;
+        let mut refusal = None;
+        for route in self.routes.values() {
+            // Runtime aliases of one entitlement name the same authority binding.
+            if !seen.insert((route.account_id(), route.host_id())) {
+                continue;
+            }
+            match route.settle_attempt(attempt) {
+                Ok(Some(receipt)) => {
+                    self.forget_settled(receipt);
+                    return Ok(SshSettlement::Settled(receipt));
+                }
+                Ok(None) => outcome = SshSettlement::AwaitingObservation,
+                Err(PeerQuotaError::ReservationUnknown) => {}
+                Err(error) => refusal = refusal.or(Some(error)),
+            }
+        }
+        refusal.map_or(Ok(outcome), Err)
+    }
+
+    fn forget_settled(&self, receipt: PeerUsageReceipt) {
+        if let Ok(mut held) = self.lock() {
+            held.retain(|_, (_, claim)| {
+                !matches!(claim, DispatchClaim::Attempted(request)
+                    if request.account_id == receipt.settlement.account_id
+                        && request.host_id == receipt.settlement.host_id
+                        && request.reservation_id == receipt.settlement.reservation_id)
+            });
+        }
     }
 
     /// Retain the binding through a delayed observation or a lost settlement reply.

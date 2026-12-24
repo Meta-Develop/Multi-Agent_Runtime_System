@@ -506,6 +506,156 @@ fn bounded_closed_wire_rejects_secrets_unknown_ops_trailing_and_truncated_data()
     }
 }
 
+#[cfg(unix)]
+fn store_identity() -> AuthorityIdentity {
+    AuthorityIdentity {
+        authority_id: 9,
+        generation: 2,
+    }
+}
+
+#[cfg(unix)]
+fn usage(request: PeerAdmissionRequest, actual_units: u64) -> PeerUsageSettlement {
+    PeerUsageSettlement {
+        account_id: request.account_id,
+        host_id: request.host_id,
+        reservation_id: request.reservation_id,
+        actual_units,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn settle_attempt_recovers_after_restart_without_reserving_or_accepting_amounts() {
+    let (directory, store) = fixture(30, 0, 1000);
+    let attempt = [7; 32];
+    let first = store.reserve(1, 11, 10, 1000).unwrap();
+    store.claim_inner(first, Some(attempt), 1000).unwrap();
+    let second = store.reserve(1, 12, 10, 1000).unwrap();
+    let state = store.directory.join(STATE_NAME);
+    let published = std::fs::read(&state).unwrap();
+    drop(store);
+
+    // A restarted coordinator keeps no reservation ID, only the durable digest.
+    let recovered =
+        PeerQuotaStore::new(directory.path(), store_identity(), Duration::from_secs(1)).unwrap();
+    assert_eq!(recovered.settle_attempt(1, 11, attempt, 1001), Ok(None));
+    assert_eq!(
+        std::fs::read(&state).unwrap(),
+        published,
+        "recovery publishes nothing and never reserves"
+    );
+    // Another requester, account or attempt cannot reach this claim.
+    for (account, host, key) in [(1, 12, attempt), (2, 11, attempt), (1, 11, [8; 32])] {
+        assert_eq!(
+            recovered.settle_attempt(account, host, key, 1001),
+            Err(PeerQuotaError::ReservationUnknown)
+        );
+    }
+    assert_eq!(
+        recovered.settle_attempt(1, 11, [0; 32], 1001),
+        Err(PeerQuotaError::InvalidRequest)
+    );
+    assert_eq!(
+        recovered.reserve(1, 13, 11, 1001),
+        Err(PeerQuotaError::QuotaExhausted),
+        "the claimed hold and the sibling's reservation still count"
+    );
+
+    // Only the trusted observer's final observation can release the hold.
+    recovered
+        .record_observed_usage(usage(first, 4), 1001)
+        .unwrap();
+    let receipt = recovered
+        .settle_attempt(1, 11, attempt, 1002)
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.settlement, usage(first, 4));
+    assert_eq!(receipt.combined_used_units, 4);
+    assert_eq!(receipt.remaining_reserved_units, second.reserved_units);
+    let settled = std::fs::read(&state).unwrap();
+    assert_eq!(
+        recovered.settle_attempt(1, 11, attempt, 1003),
+        Ok(Some(receipt)),
+        "replay returns the original receipt"
+    );
+    assert_eq!(std::fs::read(&state).unwrap(), settled);
+    assert_eq!(snapshot(&recovered).next_reservation_id, 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn settle_attempt_replays_a_receipt_applied_by_a_later_reserve_and_refuses_unreachable_authority() {
+    let (directory, store) = fixture(20, 0, 1000);
+    let attempt = [9; 32];
+    let request = store.reserve(1, 11, 20, 1000).unwrap();
+    store.claim_inner(request, Some(attempt), 1000).unwrap();
+    store
+        .record_observed_usage(usage(request, 5), 1001)
+        .unwrap();
+    // A sibling's reserve applies the final observation before the original
+    // coordinator learns that its settlement reply was lost.
+    store.reserve(1, 12, 15, 1001).unwrap();
+    let receipt = store.settle_attempt(1, 11, attempt, 1002).unwrap().unwrap();
+    assert_eq!(receipt.settlement, usage(request, 5));
+    assert_eq!(receipt.combined_used_units, 5);
+    assert_eq!(snapshot(&store).next_reservation_id, 2);
+
+    // Unreachable, mismatched and corrupt authorities never invent a receipt.
+    let missing = PeerQuotaStore::new(
+        directory.path().join("absent"),
+        store.identity(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert_eq!(
+        missing.settle_attempt(1, 11, attempt, 1002),
+        Err(PeerQuotaError::LedgerUnavailable)
+    );
+    let wrong = PeerQuotaStore::new(
+        directory.path(),
+        AuthorityIdentity {
+            authority_id: 9,
+            generation: 3,
+        },
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert_eq!(
+        wrong.settle_attempt(1, 11, attempt, 1002),
+        Err(PeerQuotaError::AuthorityMismatch)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn settle_attempt_wire_operation_is_bound_to_the_trusted_host_and_carries_no_amount() {
+    let (_directory, store) = fixture(20, 0, 1000);
+    let attempt = [3; 32];
+    let request = store.reserve(1, 11, 10, 1000).unwrap();
+    store.claim_inner(request, Some(attempt), 1000).unwrap();
+    let operation = Operation::SettleAttempt {
+        account_id: 1,
+        attempt,
+    };
+    assert!(matches!(
+        execute(&store, 11, operation, 1001),
+        Ok(Receipt::Settlement(None))
+    ));
+    assert_eq!(
+        execute(&store, 12, operation, 1001).map(|_| ()),
+        Err(PeerQuotaError::ReservationUnknown)
+    );
+    assert_eq!(
+        execute(&store, 0, operation, 1001).map(|_| ()),
+        Err(PeerQuotaError::InvalidRequest)
+    );
+    let encoded = serde_json::to_value(operation).unwrap();
+    assert!(encoded["SettleAttempt"].get("actual_units").is_none());
+    let unknown = br#"{"SettleAttempt":{"account_id":1,"attempt":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"actual_units":0}}"#;
+    assert!(serde_json::from_slice::<Operation>(unknown).is_err());
+}
+
 #[cfg(not(unix))]
 #[test]
 fn unsupported_private_storage_never_claims_platform_safety() {
