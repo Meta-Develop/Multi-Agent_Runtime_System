@@ -280,7 +280,10 @@ impl<'de> Deserialize<'de> for UniqueJson {
                 let mut guarded = UniqueJson(Value::Object(Map::new()));
                 while let Some(mut key) = access.next_key::<SensitiveString>()? {
                     let mut value = access.next_value::<UniqueJson>()?;
-                    let map = guarded.0.as_object_mut().expect("map guard");
+                    let map = guarded
+                        .0
+                        .as_object_mut()
+                        .ok_or_else(|| A::Error::custom("internal JSON guard type mismatch"))?;
                     if map.contains_key(key.0.as_str()) {
                         return Err(A::Error::custom("duplicate JSON object key"));
                     }
@@ -296,8 +299,11 @@ impl<'de> Deserialize<'de> for UniqueJson {
             {
                 let mut guarded = UniqueJson(Value::Array(Vec::new()));
                 while let Some(mut value) = access.next_element::<UniqueJson>()? {
-                    let value = std::mem::replace(&mut value.0, Value::Null);
-                    guarded.0.as_array_mut().expect("array guard").push(value);
+                    let array = guarded
+                        .0
+                        .as_array_mut()
+                        .ok_or_else(|| A::Error::custom("internal JSON guard type mismatch"))?;
+                    array.push(std::mem::replace(&mut value.0, Value::Null));
                 }
                 Ok(std::mem::replace(&mut guarded.0, Value::Null))
             }
