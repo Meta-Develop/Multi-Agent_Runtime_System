@@ -371,7 +371,7 @@ fn importer_cancellation_or_deadline_with_storage_failure_survives_fresh_token()
         let error = dispatch(&cancellation).unwrap_err();
         assert!(format!("{error:#}").contains("storage failure inside candidate inspection"));
         let (_, replay) = replay_journal(&fixture.journal())?;
-        assert!(replay.cancelled && !replay.inspection_pending && !replay.imported);
+        assert!(replay.cancelled && replay.inspection_pending && !replay.imported);
         assert!(!replay.recapture_started);
         assert!(dispatch(&ProcessCancellation::new()).is_err());
         let (_, replay) = replay_journal(&fixture.journal())?;
@@ -427,7 +427,7 @@ fn revalidation_cancellation_and_deadline_are_latched_on_failure_and_success() -
                 "cancelled"
             }));
             let (_, replay) = replay_journal(&fixture.journal())?;
-            assert!(replay.cancelled && !replay.inspection_pending && !replay.recapture_started);
+            assert!(replay.cancelled && replay.inspection_pending && !replay.recapture_started);
             assert!(dispatch(&ProcessCancellation::new()).is_err());
             let (_, replay) = replay_journal(&fixture.journal())?;
             assert!(replay.cancelled && !replay.recapture_started);
@@ -441,7 +441,7 @@ fn revalidation_cancellation_and_deadline_are_latched_on_failure_and_success() -
 #[test]
 fn failed_cancellation_persistence_leaves_durable_inspection_fence_and_submitted_replay(
 ) -> Result<()> {
-    let fixture = Fixture::new();
+    let fixture = admitted_revision_fixture()?;
     let token = ProcessCancellation::new();
     let host = inspection_host(
         &fixture,
@@ -453,13 +453,25 @@ fn failed_cancellation_persistence_leaves_durable_inspection_fence_and_submitted
         }),
         None,
     )?;
+    let forbidden = |_: &ExternalAgentCommand,
+                     _: &ProcessCancellation,
+                     _: Duration,
+                     _: &mut dyn FnMut(
+        &ExternalAgentCommand,
+        &ProcessCancellation,
+    ) -> Result<ExternalAgentRun>|
+     -> Result<ExternalAgentRun> {
+        panic!("failed inspection latch reached local admission")
+    };
     let dispatch = |cancellation: &ProcessCancellation| {
-        host.dispatch(
+        host.dispatch_with_recapture_admission(
             &fixture.repo,
             fixture.identity(),
             &[PathBuf::from("src")],
             &fixture.command,
             cancellation,
+            &|_| Ok(()),
+            Some(&forbidden),
         )
     };
     let error = dispatch(&token).unwrap_err();
@@ -471,17 +483,19 @@ fn failed_cancellation_persistence_leaves_durable_inspection_fence_and_submitted
     let (_, replay) = replay_journal(&fixture.journal())?;
     assert!(replay.inspection_pending && !replay.cancelled && !replay.recapture_started);
     let error = dispatch(&ProcessCancellation::new()).unwrap_err();
-    assert!(format!("{error:#}").contains("inspection was interrupted"));
+    assert!(format!("{error:#}").contains("native admission is held for cleanup-only replay"));
     assert_eq!(
         error.downcast_ref::<LaunchCustody>(),
         Some(&LaunchCustody::Submitted)
     );
-    assert!(replay_journal(&fixture.journal())?.1.inspection_pending);
-    assert_eq!(fixture.coordinator.state.lock().unwrap().imports, 1);
+    let (_, replay) = replay_journal(&fixture.journal())?;
+    assert!(replay.inspection_pending && replay.imported && replay.cleaned);
+    assert!(!replay.recapture_started && !replay.cancelled);
+    assert_eq!(fixture.coordinator.state.lock().unwrap().imports, 2);
     let transport = fixture.transport.0.lock().unwrap();
     assert_eq!(transport.launches.len(), 1);
     assert_eq!(transport.collections.len(), 1);
-    assert_eq!(transport.cleanups, 0);
+    assert_eq!(transport.cleanups, 1);
     Ok(())
 }
 
@@ -609,9 +623,15 @@ fn cancelled_collect_with_chunk_commit_or_latch_failure_only_reconciles_on_reent
             }
         }
         let retry = dispatch(&ProcessCancellation::new()).unwrap_err();
-        assert!(format!("{retry:#}").contains("cancelled"), "{retry:#}");
+        let reason = if expected_latch {
+            "cancelled"
+        } else {
+            "cleanup-only replay"
+        };
+        assert!(format!("{retry:#}").contains(reason), "{retry:#}");
         let (_, replay) = replay_journal(&fixture.journal())?;
-        assert!(replay.cancelled && replay.imported && replay.cleaned);
+        assert_eq!(replay.cancelled, expected_latch);
+        assert!(replay.imported && replay.cleaned);
         assert!(!replay.collection_pending && !replay.recapture_started);
         let transport = fixture.transport.0.lock().unwrap();
         assert_eq!(transport.launches.len(), 1);
@@ -743,6 +763,451 @@ fn collect_crosses_original_deadline_then_commit_fails() -> Result<()> {
     assert_eq!(transport.launches.len(), 1);
     assert_eq!(transport.collections.len(), 2);
     assert_eq!(transport.collections[0].key, transport.collections[1].key);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_partial_collection_reuses_exact_bytes_and_cleanup_key() -> Result<()> {
+    let (fixture, command, current, predecessor) = legacy_read_only_fixture()?;
+    let dispatch = |host: &SupervisedSshHost| {
+        host.dispatch(
+            &fixture.repo,
+            fixture.identity(),
+            &[PathBuf::from("src")],
+            &command,
+            &ProcessCancellation::new(),
+        )
+    };
+
+    // A predecessor can leave verified chunks without a collection fence.
+    FAIL_PHASE.with(|slot| slot.replace(Some("collection_committed".into())));
+    let error = dispatch(&predecessor).unwrap_err();
+    assert!(format!("{error:#}").contains("publication failure: collection_committed"));
+    let original = {
+        let (_, replay) = replay_journal(&fixture.journal())?;
+        assert!(replay.native_held && !replay.collection_pending && replay.collection.is_none());
+        let partial = replay
+            .pending_collection
+            .context("legacy collection prefix")?;
+        assert!(!partial.0.is_empty());
+        partial
+    };
+
+    // The current coordinator keeps the authenticated legacy prefix and
+    // refuses a different reply under the same collection key.
+    fixture.transport.0.lock().unwrap().collection_result =
+        Some(br#"{"status":"changed reply"}"#.to_vec());
+    let error = dispatch(&current).unwrap_err();
+    assert!(format!("{error:#}").contains("differs from the authenticated partial collection"));
+    let (_, replay) = replay_journal(&fixture.journal())?;
+    assert!(!replay.collection_pending && replay.native_held);
+    assert_eq!(replay.pending_collection, Some(original));
+    assert!(!replay.imported && !replay.cleaned && !replay.recapture_started);
+    assert_eq!(fixture.transport.0.lock().unwrap().cleanups, 0);
+
+    fixture.transport.0.lock().unwrap().collection_result = None;
+    let error = dispatch(&current).unwrap_err();
+    assert!(terminal_cleanup_confirmed(&error), "{error:#}");
+    let (_, replay) = replay_journal(&fixture.journal())?;
+    assert!(replay.native_held && replay.imported && replay.cleaned);
+    assert!(replay.collection_binding.is_none());
+    assert!(!replay.collection_pending && replay.pending_collection.is_none());
+    assert!(!replay.recapture_started && !replay.recaptured);
+
+    let again = dispatch(&current).unwrap_err();
+    assert!(terminal_cleanup_confirmed(&again), "{again:#}");
+    let phases = phases(&fixture.repo);
+    assert_eq!(
+        phases
+            .iter()
+            .filter(|phase| *phase == "collection_started")
+            .count(),
+        1
+    );
+    assert!(!phases.iter().any(|phase| phase == "before_collection"));
+    let transport = fixture.transport.0.lock().unwrap();
+    assert_eq!(transport.launches.len(), 1);
+    assert_eq!(transport.collections.len(), 3);
+    assert!(transport
+        .collections
+        .windows(2)
+        .all(|pair| pair[0].key == pair[1].key));
+    assert_eq!(transport.cleanups, 1);
+    let expected = CleanupRequest::key_for(&transport.collections[0].identity);
+    assert_eq!(transport.cleanup_keys, [expected]);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stop_during_journal_publication_keeps_collection_and_inspection_cleanup_only() -> Result<()> {
+    for phase in ["collection_interrupted", "candidate_held"] {
+        for published in [false, true] {
+            let fixture = admitted_revision_fixture()?;
+            let fail_preflight = phase == "candidate_held";
+            fixture.transport.0.lock().unwrap().lost_collect = !fail_preflight;
+            let host = SupervisedSshHost::configure(
+                ExecutorSelection::ssh(target()),
+                Some(trust(&fixture._temp)),
+                |_| Ok(fixture.transport.clone()),
+                Arc::new(RevisionOneShotCoordinator(
+                    fixture.coordinator.clone(),
+                    fail_preflight,
+                )),
+            )?;
+            let cancelled = ProcessCancellation::new();
+            STOP_DURING_JOURNAL_APPEND.with(|slot| {
+                slot.replace(Some(StopDuringJournalAppend {
+                    phase,
+                    published,
+                    cancellation: cancelled.clone(),
+                }))
+            });
+            let forbidden = |_: &ExternalAgentCommand,
+                             _: &ProcessCancellation,
+                             _: Duration,
+                             _: &mut dyn FnMut(
+                &ExternalAgentCommand,
+                &ProcessCancellation,
+            ) -> Result<ExternalAgentRun>|
+             -> Result<ExternalAgentRun> {
+                panic!("journal failure opened local admission")
+            };
+            let dispatch = |host: &SupervisedSshHost, token: &ProcessCancellation| {
+                host.dispatch_with_recapture_admission(
+                    &fixture.repo,
+                    fixture.identity(),
+                    &[PathBuf::from("src")],
+                    &fixture.command,
+                    token,
+                    &|_| Ok(()),
+                    Some(&forbidden),
+                )
+            };
+            let error = dispatch(&host, &cancelled).unwrap_err();
+            assert!(cancelled.is_cancelled());
+            assert!(format!("{error:#}").contains("injected stop during SSH journal append"));
+            {
+                let journal = fixture.journal();
+                let (_, replay) = replay_journal(&journal)?;
+                assert!(replay.collection_pending || replay.inspection_pending);
+                assert!(!replay.recapture_started && !replay.cancelled);
+                assert_eq!(
+                    journal.records().iter().any(|record| record.phase == phase),
+                    published
+                );
+            }
+            let retry = dispatch(
+                &revision_one_shot_host(&fixture)?,
+                &ProcessCancellation::new(),
+            )
+            .unwrap_err();
+            assert!(
+                format!("{retry:#}").contains("cleanup-only replay"),
+                "{retry:#}"
+            );
+            let (_, replay) = replay_journal(&fixture.journal())?;
+            assert!(replay.imported && replay.cleaned && !replay.recapture_started);
+            let transport = fixture.transport.0.lock().unwrap();
+            assert_eq!(transport.launches.len(), 1);
+            assert_eq!(transport.cleanups, 1);
+            if !fail_preflight {
+                assert_eq!(transport.collections.len(), 2);
+                assert_eq!(transport.collections[0].key, transport.collections[1].key);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn historical_fence_clear_records_cannot_authorize_local_admission() -> Result<()> {
+    for collection_retry in [false, true] {
+        let fixture = admitted_revision_fixture()?;
+        let host = revision_one_shot_host(&fixture)?;
+        if collection_retry {
+            fixture.transport.0.lock().unwrap().lost_collect = true;
+            FAIL_PHASE.with(|slot| slot.replace(Some("collection_interrupted".into())));
+        } else {
+            FAIL_PHASE.with(|slot| slot.replace(Some("before_import".into())));
+        }
+        let forbidden = |_: &ExternalAgentCommand,
+                         _: &ProcessCancellation,
+                         _: Duration,
+                         _: &mut dyn FnMut(
+            &ExternalAgentCommand,
+            &ProcessCancellation,
+        ) -> Result<ExternalAgentRun>|
+         -> Result<ExternalAgentRun> {
+            panic!("legacy fence-clear history authorized local admission")
+        };
+        let dispatch = || {
+            host.dispatch_with_recapture_admission(
+                &fixture.repo,
+                fixture.identity(),
+                &[PathBuf::from("src")],
+                &fixture.command,
+                &ProcessCancellation::new(),
+                &|_| Ok(()),
+                Some(&forbidden),
+            )
+        };
+        assert!(dispatch().is_err());
+        {
+            let mut journal = fixture.journal();
+            let (_, prior) = replay_journal(&journal)?;
+            assert!(!prior.native_held && !prior.cancelled);
+            if collection_retry {
+                append_remote(&mut journal, "collection_retryable", None, &json!({}))?;
+            } else {
+                append_remote(
+                    &mut journal,
+                    "candidate_inspection_completed",
+                    None,
+                    &json!({"collection_digest": prior.collection_digest.context("collection digest")?}),
+                )?;
+            }
+            let (_, replay) = replay_journal(&journal)?;
+            assert!(replay.native_held && !replay.cancelled);
+        }
+        let error = dispatch().unwrap_err();
+        assert!(format!("{error:#}").contains("cleanup-only replay"));
+        let (_, replay) = replay_journal(&fixture.journal())?;
+        assert!(replay.cleaned && !replay.recapture_started);
+        assert_eq!(fixture.transport.0.lock().unwrap().launches.len(), 1);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stage_uses_original_prompt_schema_and_sibling_during_transient_path_changes() -> Result<()> {
+    use crate::supervise::remote_cli::CandidateCoordinator;
+    let (mut fixture, _) = candidate_fixture()?;
+    let assets = fixture.command.cwd.join("inputs");
+    fs::create_dir(&assets)?;
+    let schema = assets.join("main.schema.json");
+    let sibling = assets.join("sibling.schema.json");
+    fixture.command.output_schema = Some(schema.clone());
+    fixture.command.read_only_input_files = vec![sibling.clone()];
+    let paths = [fixture.command.prompt.clone(), schema, sibling];
+    let original: [&[u8]; 3] = [
+        b"original assignment\n",
+        br#"{"type":"object"}"#,
+        br#"{"type":"string"}"#,
+    ];
+    for (path, bytes) in paths.iter().zip(original) {
+        fs::write(path, bytes)?;
+    }
+    fixture
+        .command
+        .freeze_ssh_local_admission()
+        .map_err(anyhow::Error::msg)?;
+    let scopes = [PathBuf::from("src")];
+    let valid = CandidateCoordinator.prepare_for_scopes(&fixture.command, &scopes)?;
+    for path in &paths {
+        fs::write(path, b"transient wrong payload")?;
+    }
+    let raced = CandidateCoordinator.prepare_for_scopes(&fixture.command, &scopes)?;
+    for (path, bytes) in paths.iter().zip(original) {
+        fs::write(path, bytes)?;
+    }
+    fixture
+        .command
+        .verify_ssh_recapture_inputs()
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(raced.manifest.digest(), valid.manifest.digest());
+    for (index, logical) in [
+        "input/prompt",
+        "input/schema",
+        "input/schemas/sibling.schema.json",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let entry = raced
+            .manifest
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str() == logical)
+            .context("staged entry")?;
+        let bytes = entry.input_bytes().context("staged input bytes")?;
+        if index == 0 {
+            assert!(bytes.starts_with(original[index]));
+        } else {
+            assert_eq!(bytes, original[index]);
+        }
+    }
+    assert_eq!(fixture.transport.0.lock().unwrap().launches.len(), 0);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn boot_deadline_stops_local_budget_admission_and_preserves_late_native_capture() -> Result<()> {
+    use crate::external_agent::{codex_usage_from_jsonl, CapturedOutput};
+    use crate::mutation_taxonomy::{
+        admit_assignment_child_process_intent, AssignmentProcessLaunchKind,
+        ASSIGNMENT_CHILD_PROCESS_DUTY,
+    };
+    use crate::process_runner::CapturedBytes;
+    use crate::supervise::remote_cli::recapture::with_test_runner;
+
+    const USAGE: &[u8] =
+        b"{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":11,\"output_tokens\":3}}\n";
+    for before_admission in [true, false] {
+        with_ssh_deadline_test_clock(|| -> Result<()> {
+            let _instant = AssignmentTestClock::start();
+            let (mut fixture, host) = candidate_fixture()?;
+            let mut identity = fixture.identity();
+            identity.run_id = format!("ssh-r5-boot-{}", random_identifier()?);
+            let grant = admit_assignment_child_process_intent(
+                &identity.run_id,
+                "assignment-4",
+                3,
+                Path::new("codex"),
+                Some("model"),
+                ASSIGNMENT_CHILD_PROCESS_DUTY,
+            )?;
+            fixture.command = fixture
+                .command
+                .with_model_selection(Some("model".into()), Some("high".into()))
+                .with_agent_lifecycle(&fixture.repo, "worker", &identity.run_id, "assignment-4")
+                .with_assignment_process_launch(
+                    AssignmentProcessLaunchKind::AssignmentChild,
+                    grant,
+                );
+            fixture
+                .command
+                .freeze_ssh_local_admission()
+                .map_err(anyhow::Error::msg)?;
+
+            let ledger = RunBudgetLedger::new(RunBudgetLimits {
+                hard_tokens: Some(1000),
+                ..Default::default()
+            })?;
+            let reservation = ledger
+                .reserve(BudgetReservationRequest {
+                    role: AgentRole::Worker,
+                    tokens: 40,
+                    cost_usd: None,
+                })?
+                .reservation()
+                .context("peer hold")?
+                .clone();
+            let peer_id = reservation.id.get();
+            let owner = std::cell::RefCell::new(DispatchBudgetReservation {
+                ledger: &ledger,
+                reservation,
+                pricing: None,
+                pricing_model: None,
+                state: DispatchBudgetReservationState::Invoked(SupervisorRuntime::Codex),
+            });
+            let plan: SupervisorPlan = serde_json::from_value(json!({}))?;
+            let budget = SupervisorBudgetConfig {
+                role_token_reservations: BTreeMap::from([(AgentRole::Worker, 40)]),
+                ..Default::default()
+            };
+            let admissions = Cell::new(0);
+            let admit = |command: &ExternalAgentCommand,
+                         token: &ProcessCancellation,
+                         remaining: Duration,
+                         invoke: &mut dyn FnMut(
+                &ExternalAgentCommand,
+                &ProcessCancellation,
+            ) -> Result<ExternalAgentRun>| {
+                admissions.set(admissions.get() + 1);
+                assert!(!token.is_cancelled());
+                if before_admission {
+                    let instant = assignment_deadline_now();
+                    advance_ssh_deadline_test_clock(command.timeout + Duration::from_secs(1));
+                    assert_eq!(assignment_deadline_now(), instant);
+                    assert!(token.is_cancelled());
+                }
+                owner.borrow_mut().admit_ssh_local_recapture(
+                    &plan,
+                    &budget,
+                    command,
+                    token,
+                    remaining,
+                    &|_, _, _| Ok(()),
+                    invoke,
+                )
+            };
+            let dispatch = || {
+                host.dispatch_with_recapture_admission(
+                    &fixture.repo,
+                    identity.clone(),
+                    &[PathBuf::from("src")],
+                    &fixture.command,
+                    &ProcessCancellation::new(),
+                    &|_| Ok(()),
+                    Some(&admit),
+                )
+            };
+            let result = with_test_runner(
+                Box::new(move |command, token| {
+                    assert!(!before_admission, "provider reached after boot deadline");
+                    assert!(!token.is_cancelled());
+                    let instant = assignment_deadline_now();
+                    advance_ssh_deadline_test_clock(command.timeout + Duration::from_secs(1));
+                    assert_eq!(assignment_deadline_now(), instant);
+                    assert!(
+                        token.is_cancelled(),
+                        "provider child scope lost the boot deadline"
+                    );
+                    let mut run = deterministic_fake_run(command, b"captured late report".to_vec());
+                    run.stdout = CapturedOutput::from_captured_bytes_for_test(
+                        &CapturedBytes::from_bytes_for_test(USAGE.to_vec()),
+                    );
+                    run.stdout.target_launch_attempted = true;
+                    run.publishable = true;
+                    run
+                }),
+                dispatch,
+            );
+            if before_admission {
+                let error = result.unwrap_err();
+                assert!(format!("{error:#}").contains("cancelled before admission"));
+                assert_eq!(ledger.report()?.active_reservations, 1);
+                assert_eq!(owner.borrow().reservation.id.get(), peer_id);
+            } else {
+                let run = result?;
+                assert!(!run.publishable && !run.timed_out);
+                assert_eq!(run.exit_code, Some(0));
+                assert!(run.stdout.target_launch_attempted);
+                assert!(run
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("original assignment deadline")));
+                assert_eq!(
+                    run.output_last_message.as_deref(),
+                    Some(b"captured late report".as_slice())
+                );
+                assert_eq!(
+                    codex_usage_from_jsonl(run.stdout.text.as_bytes())?,
+                    codex_usage_from_jsonl(USAGE)?
+                );
+                let (_, local_id) = run
+                    .ssh_local_recapture()
+                    .context("late local capture receipt")?;
+                assert_ne!(local_id, peer_id);
+                assert_eq!(owner.borrow().reservation.id.get(), local_id);
+            }
+            assert_eq!(admissions.get(), 1);
+            let journal = RemoteJournal::open_or_initialize(
+                repository_auth_writer(&fixture.repo)?.into_authenticator()?,
+                &identity.journal_id()?,
+            )?;
+            let (_, replay) = replay_journal(&journal)?;
+            assert!(replay.cleaned && !replay.recaptured);
+            assert_eq!(replay.recapture_started, !before_admission);
+            assert_eq!(fixture.transport.0.lock().unwrap().launches.len(), 1);
+            Ok(())
+        })?;
+    }
     Ok(())
 }
 

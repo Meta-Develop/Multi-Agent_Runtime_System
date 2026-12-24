@@ -24,7 +24,11 @@ use std::{borrow::Cow, num::NonZeroU32, time::Instant};
 
 #[path = "remote_assignment_deadline.rs"]
 mod assignment_deadline;
-use assignment_deadline::{clock_epoch, clock_nanos, AssignmentDeadline};
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use assignment_deadline::{
+    advance_ssh_deadline_test_clock, with_ssh_deadline_test_clock,
+};
+use assignment_deadline::{clock_epoch, clock_nanos, ActiveAssignmentDeadline, AssignmentDeadline};
 
 /// A deterministic violation of the frozen candidate's content requirements.
 /// Import failures without this marker require reconciliation.
@@ -1032,6 +1036,7 @@ struct SshJournalReplay {
     recapture_started: bool,
     collection_pending: bool,
     inspection_pending: bool,
+    native_held: bool,
     recaptured: bool,
     cleanup_ready: bool,
     before_cleanup: bool,
@@ -1148,7 +1153,9 @@ fn replay_ssh_history<'a>(
         let mut progress_is_prelaunch_cancellation = false;
         let checkpoint = match phase {
             "before_collection" | "collection_interrupted" | "collection_retryable" => {
-                if !payload.as_object().is_some_and(serde_json::Map::is_empty)
+                if !payload
+                    .as_object()
+                    .is_some_and(|body| phase == "collection_interrupted" || body.is_empty())
                     || !replay
                         .checkpoint
                         .as_ref()
@@ -1171,7 +1178,11 @@ fn replay_ssh_history<'a>(
                     _ if !replay.collection_pending => {
                         bail!("SSH collection outcome lacks an intent")
                     }
-                    "collection_interrupted" => replay.cancelled = true,
+                    "collection_interrupted" => {
+                        let interrupted = CollectionInterruption::deserialize(payload)?;
+                        replay.cancelled |= interrupted.cancelled;
+                        replay.native_held = true;
+                    }
                     _ => {
                         if replay.cancelled || replay.collection_digest.is_some() || collecting {
                             bail!(
@@ -1179,6 +1190,9 @@ fn replay_ssh_history<'a>(
                             );
                         }
                         replay.collection_pending = false;
+                        // R4's clear did not carry the cancellation state
+                        // through publication. Its history is cleanup-only.
+                        replay.native_held = true;
                     }
                 }
                 None
@@ -1256,6 +1270,10 @@ fn replay_ssh_history<'a>(
                 {
                     bail!("SSH collection starts before a terminal or collected checkpoint");
                 }
+                // A predecessor might have started collection without a native
+                // fence. Its authenticated prefix is enough for exact-key
+                // recovery, but it does not establish cancellation continuity.
+                replay.native_held |= !replay.collection_pending;
                 chunks.clear();
                 chunk_count = 0;
                 collecting = true;
@@ -1415,6 +1433,7 @@ fn replay_ssh_history<'a>(
                             bail!("SSH candidate inspection completion lacks an intent");
                         }
                         replay.inspection_pending = false;
+                        replay.native_held = true;
                     }
                     "collection_cancelled" => replay.cancelled = true,
                     "candidate_imported" => {
@@ -1698,6 +1717,17 @@ struct OriginalDispatchAdmission {
     deadline: AssignmentDeadline,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CollectionInterruption {
+    #[serde(default = "legacy_collection_interruption_cancelled")]
+    cancelled: bool,
+}
+
+fn legacy_collection_interruption_cancelled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DurableTermination {
@@ -1902,9 +1932,6 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
         } else {
             custody.set(LaunchCustody::Submitted);
             let (intent, replay) = replay_journal(&journal)?;
-            if replay.inspection_pending {
-                bail!("SSH candidate inspection was interrupted; cancellation custody requires reconciliation before native recapture");
-            }
             if !replay.cleaned {
                 custody.set(replay.launch_custody(&intent));
             }
@@ -1935,21 +1962,16 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             .as_ref()
             .and_then(|intent| intent.original_admission.as_ref()));
         let original_local_digest = original.and_then(|proof| proof.local_digest.clone());
-        let original_deadline = original.map(|proof| proof.deadline.clone());
-        let last_tick = std::cell::Cell::new(clock.as_ref().ok().map(|(_, tick)| *tick));
-        let remaining = || {
-            let (Some(deadline), Ok((epoch, _)), Some(previous)) =
-                (&original_deadline, &clock, last_tick.get())
-            else {
-                return Duration::ZERO;
-            };
-            let now = clock_nanos().ok().filter(|now| *now >= previous);
-            last_tick.set(now);
-            now.map_or(Duration::ZERO, |now| {
-                deadline.remaining_at(epoch, now, command.timeout)
-            })
-        };
-        let deadline_expired = || remaining().is_zero();
+        let deadline = Arc::new(ActiveAssignmentDeadline::new(
+            original.map(|proof| proof.deadline.clone()),
+            command.timeout,
+            clock.as_ref().ok().map(|(_, tick)| *tick),
+        ));
+        let remaining = || deadline.remaining();
+        let deadline_expired = || deadline.expired();
+        let local_deadline = Arc::clone(&deadline);
+        let local_scope =
+            cancellation.child_scope_with_stop_check(move || local_deadline.expired());
         let verify_local_admission = |command: &ExternalAgentCommand| -> Result<()> {
             let expected = original_local_digest.as_ref().context(
                 "SSH attempt lacks a durable original local admission proof; native acceptance refused",
@@ -2134,7 +2156,8 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             mut terminal_outcome,
             recapture_started,
             collection_pending,
-            inspection_pending: _,
+            inspection_pending,
+            native_held,
             recaptured,
             cleanup_ready,
             before_cleanup: _,
@@ -2183,7 +2206,11 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             if cleanup_receipt_key != Some(CleanupRequest::key_for(identity)) {
                 bail!("SSH cleanup receipt key differs from the restored execution");
             }
-            if !recapture_started {
+            if !recapture_started
+                && ((!inspection_pending && !collection_pending)
+                    || cancelled
+                    || original_local_digest.is_none())
+            {
                 custody.set(LaunchCustody::Cleaned);
             }
         }
@@ -2203,15 +2230,28 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             }
         };
         let mut collection_open = collection_pending;
+        // A predecessor stage is sufficient to reconcile its peer effects.
+        // Reconstructing it cannot authorize a new native invocation.
+        let native_replay_held = used_legacy_recovery
+            || native_held
+            || collection_pending
+            || inspection_pending
+            || pending_collection.is_some()
+            || collection.is_some();
         if collection_pending {
             // A fresh token cannot attest what happened inside the previous
             // Collect or journal write. Preserve that decision before remote
             // reconciliation, including reuse of an already committed reply.
             custody.set(LaunchCustody::Submitted);
-            cancellation.cancel();
-            if !cancelled {
-                append_remote(&mut journal, "collection_interrupted", None, &json!({}))?;
-                cancelled = true;
+            if !native_held {
+                append_remote(
+                    &mut journal,
+                    "collection_interrupted",
+                    None,
+                    &CollectionInterruption {
+                        cancelled: cancellation.is_cancelled(),
+                    },
+                )?;
             }
         }
         let collection_result = (|| -> Result<CollectedResult> {
@@ -2297,6 +2337,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                 if one_shot_recapture
                     && checkpoint.may_start_collection()
                     && collection.is_none()
+                    && pending_collection.is_none()
                     && !collection_open
                 {
                     custody.set(LaunchCustody::Submitted);
@@ -2512,23 +2553,9 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                         return Err(prelaunch_refusal
                             .unwrap_or_else(|| anyhow!("SSH assignment cancelled before launch")));
                     }
-                    SupervisedEvent::Collected(Effect::Uncertain(_)) => {
-                        // A living coordinator observed the lost reply and
-                        // can attest cancellation had not happened. No bytes
-                        // entered persistence. Preserve exact-key retry.
-                        if collection_open
-                            && pending_collection.is_none()
-                            && !cancelled
-                            && !deadline_expired()
-                            && !cancellation.is_cancelled()
-                        {
-                            append_remote(&mut journal, "collection_retryable", None, &json!({}))?;
-                            collection_open = false;
-                        }
-                        bail!("SSH effect is uncertain; resume the identical checkpoint without relaunch");
-                    }
                     SupervisedEvent::Staged(Effect::Uncertain(_))
                     | SupervisedEvent::Launched(Effect::Uncertain(_))
+                    | SupervisedEvent::Collected(Effect::Uncertain(_))
                     | SupervisedEvent::Terminated(Effect::Uncertain(_))
                     | SupervisedEvent::Reconciled(
                         crate::external_agent::executor::ExecutionStatus::NotFound,
@@ -2544,30 +2571,32 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
         let result = match collection_result {
             Ok(result) => result,
             Err(error) => {
-                if collection_open && !cancelled {
+                if collection_open {
                     if deadline_expired() {
                         cancellation.cancel();
                     }
-                    if cancellation.is_cancelled() {
+                    let stopped = cancellation.is_cancelled();
+                    if !native_replay_held || (stopped && !cancelled) {
                         custody.set(LaunchCustody::Submitted);
-                        // The write-ahead fence still denies native release
-                        // if the cancellation latch cannot be published.
-                        append_remote(&mut journal, "collection_interrupted", None, &json!({}))
-                            .with_context(|| {
-                                format!("SSH collection was interrupted: {error:#}")
-                            })?;
+                        // Neither a successful append nor a partial publication
+                        // clears this fence. Recollection on replay is cleanup-only.
+                        append_remote(
+                            &mut journal,
+                            "collection_interrupted",
+                            None,
+                            &CollectionInterruption { cancelled: stopped },
+                        )
+                        .with_context(|| format!("SSH collection was interrupted: {error:#}"))?;
                     }
                 }
                 return Err(error);
             }
         };
         let barrier = json!({"collection_digest": collection_digest.context("SSH collection has no persistence receipt")?});
-        let fenced_inspection = one_shot_recapture;
-        if fenced_inspection {
+        if one_shot_recapture && !inspection_pending && (!native_replay_held || collection_open) {
             custody.set(LaunchCustody::Submitted);
             append_remote(&mut journal, "before_candidate_inspection", None, &barrier)?;
         }
-        let inspection_open = std::cell::Cell::new(fenced_inspection);
         if deadline_expired() {
             cancellation.cancel();
         }
@@ -2770,18 +2799,8 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             append_remote(&mut journal, "collection_cancelled", None, &barrier)?;
             cancelled = true;
         }
-        if fenced_inspection && inspection.is_err() {
-            // A failed cancellation/completion write leaves the durable intent
-            // unresolved. A new token cannot silently clear that uncertainty.
-            custody.set(LaunchCustody::Submitted);
-            append_remote(
-                &mut journal,
-                "candidate_inspection_completed",
-                None,
-                &barrier,
-            )?;
-            inspection_open.set(false);
-        }
+        // An inspection error leaves its original intent unresolved. A later
+        // call may finish candidate/remote cleanup, with native admission held.
         custody.set(inspected_custody);
         inspection?;
         // Native invocation evidence cannot be restored from serialized flags.
@@ -2804,6 +2823,13 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             Err(anyhow!("SSH native recapture was already submitted; reconcile local invocation and usage with the supervisor; native acceptance refused"))
         } else if one_shot_recapture && (cancellation.is_cancelled() || deadline_expired()) {
             Err(anyhow!("SSH candidate recapture cancelled or assignment deadline exhausted; native acceptance refused"))
+        } else if one_shot_recapture && native_replay_held {
+            let held = anyhow!("SSH candidate collection or inspection was interrupted; native admission is held for cleanup-only replay");
+            Err(if original_local_digest.is_none() {
+                held.context("remote candidate bytes cannot create native runtime evidence")
+            } else {
+                held
+            })
         } else if one_shot_recapture
             && !matches!(
                 &terminal_outcome,
@@ -2843,11 +2869,13 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                                 .admitted_ssh_worktree_root()
                                 .map_err(anyhow::Error::msg)?;
                             verify_recapture_custody_against(root, &worktree)?;
+                            if local_cancellation.is_cancelled() || deadline_expired() {
+                                bail!("SSH local recapture stopped before recording native intent");
+                            }
                             // An append failure can follow publication. Leave
                             // either inspection or native intent unresolved;
                             // never clear that custody with a completion write.
                             native_intent_attempted.set(true);
-                            inspection_open.set(false);
                             append_remote(&mut journal, "before_native_recapture", None, &barrier)?;
                         }
                         match &custody_root {
@@ -2871,7 +2899,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                 match (one_shot_recapture, recapture_admission) {
                     (true, Some(admit)) => admit(
                         command,
-                        cancellation,
+                        &local_scope,
                         remaining(),
                         &mut recapture,
                     ),
@@ -2884,23 +2912,12 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
         };
         if recapture.is_err() && one_shot_recapture {
             let refusal_custody = custody.get();
-            if inspection_open.get() {
-                custody.set(LaunchCustody::Submitted);
-            }
+            custody.set(LaunchCustody::Submitted);
             if deadline_expired() {
                 cancellation.cancel();
             }
             if cancellation.is_cancelled() && !cancelled {
                 append_remote(&mut journal, "collection_cancelled", None, &barrier)?;
-            }
-            if inspection_open.get() {
-                append_remote(
-                    &mut journal,
-                    "candidate_inspection_completed",
-                    None,
-                    &barrier,
-                )?;
-                inspection_open.set(false);
             }
             custody.set(refusal_custody);
         }
@@ -2918,7 +2935,9 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                     })?;
                 }
                 if !one_shot_recapture
-                    || (!replayed_native_recapture && !native_intent_attempted.get())
+                    || (!replayed_native_recapture
+                        && !native_intent_attempted.get()
+                        && (!inspection_pending || cancelled || original_local_digest.is_none()))
                 {
                     custody.set(LaunchCustody::Cleaned);
                 }
@@ -2930,6 +2949,14 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             // Keep actual local evidence, including prelaunch refusals, without
             // treating it as complete accounting for the preceding peer launch.
             run.retain_ssh_candidate_remote_usage_unknown();
+            if deadline_expired() {
+                run.publishable = false;
+                let reason = "SSH local recapture returned after its original assignment deadline";
+                run.error = Some(match run.error.take() {
+                    Some(error) => format!("{error}; {reason}"),
+                    None => reason.into(),
+                });
+            }
         }
         let completion = (|| -> Result<()> {
             if run.cwd != command.cwd {
@@ -3053,6 +3080,31 @@ thread_local! {
     static FAIL_PHASE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+#[cfg(all(test, target_os = "linux"))]
+struct StopDuringJournalAppend {
+    phase: &'static str,
+    published: bool,
+    cancellation: ProcessCancellation,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static STOP_DURING_JOURNAL_APPEND: RefCell<Option<StopDuringJournalAppend>> = const { RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn stop_during_journal_append(phase: &str, published: bool) -> Result<()> {
+    STOP_DURING_JOURNAL_APPEND.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(stop) = slot.take_if(|stop| stop.phase == phase && stop.published == published)
+        {
+            stop.cancellation.cancel();
+            bail!("injected stop during SSH journal append: {phase}");
+        }
+        Ok(())
+    })
+}
+
 fn append_remote<T: Serialize>(
     journal: &mut RemoteJournal,
     phase: &str,
@@ -3085,7 +3137,11 @@ fn append_remote<T: Serialize>(
     if phase == "not_started" {
         tests::before_not_started_append();
     }
+    #[cfg(all(test, target_os = "linux"))]
+    stop_during_journal_append(phase, false)?;
     journal.append(phase, subject, payload)?;
+    #[cfg(all(test, target_os = "linux"))]
+    stop_during_journal_append(phase, true)?;
     #[cfg(test)]
     FAIL_PHASE.with(|slot| -> Result<()> {
         if phase == "before_native_recapture"

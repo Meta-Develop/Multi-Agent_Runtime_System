@@ -343,7 +343,7 @@ fn quarantine_flush_error_restores_the_original_and_retains_owned_staging() -> R
     assert!(custody
         .direct_child_names_bounded(2)?
         .iter()
-        .any(|name| name.to_string_lossy().starts_with("ssh-recapture-")));
+        .any(|name| name.to_string_lossy().starts_with(".ssh-recapture-")));
     Ok(())
 }
 

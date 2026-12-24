@@ -733,16 +733,38 @@ struct BoundLiveTokenGrant {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SshRecaptureInputs {
     input_receipts: Vec<(PathBuf, Option<String>)>,
+    payloads: SshHeldInputPayloads,
     command: WorktreeConfinementSnapshot,
     native_delegation_disabled: bool,
     managed_readonly_route: CodexManagedReadonlyRoute,
     local_admission: Option<std::sync::Arc<SshLocalAdmission>>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct SshHeldInputPayloads(BTreeMap<PathBuf, std::sync::Arc<[u8]>>);
+
+impl std::fmt::Debug for SshHeldInputPayloads {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SshHeldInputPayloads")
+            .field("count", &self.0.len())
+            .finish_non_exhaustive()
+    }
+}
+
 fn live_budget_input_receipts(
     command: &ExternalAgentCommand,
 ) -> Result<Vec<(PathBuf, Option<String>)>, String> {
-    let paths = std::iter::once(command.prompt.clone())
+    live_budget_input_paths(command)
+        .map(|path| {
+            let digest = capture_live_budget_input(&path)?.map(|(digest, _)| digest);
+            Ok((path, digest))
+        })
+        .collect()
+}
+
+fn live_budget_input_paths(command: &ExternalAgentCommand) -> impl Iterator<Item = PathBuf> + '_ {
+    std::iter::once(command.prompt.clone())
         .chain(command.output_schema.iter().cloned())
         .chain(command.read_only_input_files.iter().cloned())
         .chain(
@@ -750,50 +772,46 @@ fn live_budget_input_receipts(
                 .researcher_source_inputs
                 .iter()
                 .map(|input| command.cwd.join(&input.path)),
-        );
-    paths
-        .map(|path| {
-            let before = match fs::symlink_metadata(&path) {
-                Ok(metadata) => metadata,
-                // Synthetic commands and a command under construction may refer
-                // to an absent file. Native launch still requires its own preflight.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok((path, None))
-                }
-                Err(error) => return Err(error.to_string()),
-            };
-            if !before.is_file() || before.file_type().is_symlink() {
-                return Err("live budget input is not a regular non-symlink file".into());
-            }
-            let bytes = read_bounded_regular_file_nofollow(&path, MAX_PROMPT_BYTES)
-                .map_err(|error| error.to_string())?;
-            let after = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-            #[cfg(unix)]
-            let identity = {
-                use std::os::unix::fs::MetadataExt;
-                if before.dev() != after.dev() || before.ino() != after.ino() {
-                    return Err("live budget input identity changed".into());
-                }
-                format!(
-                    "{}:{}:{}:{}",
-                    before.dev(),
-                    before.ino(),
-                    before.mode(),
-                    before.uid()
-                )
-            };
-            #[cfg(not(unix))]
-            let identity = format!("{:?}", before.created());
-            if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
-                return Err("live budget input changed while binding".into());
-            }
-            let digest = sha256_hex(
-                &serde_json::to_vec(&(identity, sha256_hex(&bytes)))
-                    .map_err(|error| error.to_string())?,
-            );
-            Ok((path, Some(digest)))
-        })
-        .collect()
+        )
+}
+
+fn capture_live_budget_input(path: &Path) -> Result<Option<(String, Vec<u8>)>, String> {
+    let before = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        // Synthetic commands and a command under construction may refer
+        // to an absent file. Native launch still requires its own preflight.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !before.is_file() || before.file_type().is_symlink() {
+        return Err("live budget input is not a regular non-symlink file".into());
+    }
+    let bytes = read_bounded_regular_file_nofollow(path, MAX_PROMPT_BYTES)
+        .map_err(|error| error.to_string())?;
+    let after = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != after.dev() || before.ino() != after.ino() {
+            return Err("live budget input identity changed".into());
+        }
+        format!(
+            "{}:{}:{}:{}",
+            before.dev(),
+            before.ino(),
+            before.mode(),
+            before.uid()
+        )
+    };
+    #[cfg(not(unix))]
+    let identity = format!("{:?}", before.created());
+    if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
+        return Err("live budget input changed while binding".into());
+    }
+    let digest = sha256_hex(
+        &serde_json::to_vec(&(identity, sha256_hex(&bytes))).map_err(|error| error.to_string())?,
+    );
+    Ok(Some((digest, bytes)))
 }
 
 #[cfg(target_os = "linux")]
@@ -1917,18 +1935,89 @@ impl ExternalAgentCommand {
         if self.ssh_recapture_inputs.is_some() {
             return self.verify_ssh_recapture_inputs();
         }
-        let input_receipts = live_budget_input_receipts(self)?;
-        if input_receipts.iter().any(|(_, receipt)| receipt.is_none()) {
-            return Err("SSH original local input is missing before dispatch".into());
+        // Match the exact read-only file and Researcher source limits already
+        // enforced by native confinement. Each capture is bounded to 1 MiB.
+        if self.read_only_input_files.len() > 16 {
+            return Err("SSH original read-only input count exceeds its bound".into());
+        }
+        researcher_inputs::validate_declarations(&self.researcher_source_inputs)
+            .map_err(|error| error.to_string())?;
+        let mut captured = BTreeMap::<_, (String, std::sync::Arc<[u8]>)>::new();
+        let mut input_receipts = Vec::new();
+        for path in live_budget_input_paths(self) {
+            let (digest, _) = match captured.entry(path.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let (digest, bytes) = capture_live_budget_input(&path)?
+                        .ok_or("SSH original local input is missing before dispatch")?;
+                    entry.insert((digest, bytes.into()))
+                }
+            };
+            input_receipts.push((path, Some(digest.clone())));
+        }
+        for input in &self.researcher_source_inputs {
+            let (_, bytes) = captured
+                .get(&self.cwd.join(&input.path))
+                .ok_or("SSH original Researcher source input is missing")?;
+            if bytes.is_empty() || sha256_hex(bytes) != input.sha256 {
+                return Err("SSH original Researcher source differs from its declaration".into());
+            }
         }
         self.ssh_recapture_inputs = Some(Box::new(SshRecaptureInputs {
             input_receipts,
+            payloads: SshHeldInputPayloads(
+                captured
+                    .into_iter()
+                    .map(|(path, (_, bytes))| (path, bytes))
+                    .collect(),
+            ),
             command: WorktreeConfinementSnapshot::from_command(self, true),
             native_delegation_disabled: self.codex_native_delegation_disabled,
             managed_readonly_route: self.codex_managed_readonly_route,
             local_admission: None,
         }));
         Ok(())
+    }
+
+    pub(crate) fn ssh_held_input_bytes(&self, path: &Path) -> Result<Option<&[u8]>, String> {
+        if self.ssh_recapture_inputs.is_none() {
+            return Ok(None);
+        }
+        let original = self.ssh_recapture_command_binding()?;
+        original
+            .payloads
+            .0
+            .get(path)
+            .map(|bytes| Some(bytes.as_ref()))
+            .ok_or_else(|| "SSH requested an input outside its original payload seal".into())
+    }
+
+    fn capture_native_input(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        match self
+            .ssh_held_input_bytes(path)
+            .map_err(std::io::Error::other)?
+        {
+            Some(bytes) => Ok(bytes.to_vec()),
+            None => read_bounded_regular_file_nofollow(path, MAX_PROMPT_BYTES),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ssh_native_read_only_snapshots(
+        &self,
+    ) -> std::io::Result<Vec<crate::process_runner::ReadOnlyInputSnapshot>> {
+        if self.ssh_recapture_inputs.is_none() {
+            return Ok(Vec::new());
+        }
+        // The prompt uses its captured bytes over stdin or app-server RPC.
+        // Files read by the child are mounted at their original coordinates.
+        self.output_schema
+            .iter()
+            .chain(&self.read_only_input_files)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|path| crate::process_runner::ReadOnlyInputSnapshot::from_ssh_held(self, path))
+            .collect()
     }
 
     pub(crate) fn freeze_ssh_local_admission(&mut self) -> Result<(), String> {
@@ -5812,7 +5901,7 @@ impl ExternalAgentCommand {
     }
 
     fn read_manifested_launch_prompt(&self) -> Result<Vec<u8>> {
-        read_bounded_regular_file_nofollow(&self.prompt, MAX_PROMPT_BYTES).with_context(|| {
+        self.capture_native_input(&self.prompt).with_context(|| {
             format!(
                 "failed to read manifested launch prompt for assignment messaging verification: {}",
                 self.prompt.display()
@@ -9817,7 +9906,7 @@ fn run_external_agent_runtime_inner(
         }
     };
 
-    let prompt = match read_bounded_regular_file_nofollow(&spec.prompt, MAX_PROMPT_BYTES) {
+    let prompt = match spec.capture_native_input(&spec.prompt) {
         Ok(prompt) => prompt,
         Err(error) => {
             report.duration_ms = duration_millis(started.elapsed());
@@ -11386,6 +11475,18 @@ fn run_external_agent_runtime_inner(
     }
     process_spec.read_only_input_snapshots =
         report.stdout.run_metadata.read_only_input_snapshots.clone();
+    #[cfg(target_os = "linux")]
+    match spec.ssh_native_read_only_snapshots() {
+        Ok(snapshots) => process_spec.read_only_input_snapshots.extend(snapshots),
+        Err(error) => {
+            report.duration_ms = duration_millis(started.elapsed());
+            record_external_error(
+                &mut report,
+                format!("SSH original read-only payload could not be bound: {error}"),
+            );
+            return report;
+        }
+    }
     if let Some(patch) = &report.stdout.run_metadata.deepseek_launch_patch {
         process_spec
             .read_only_input_snapshots
@@ -13546,19 +13647,61 @@ fn run_managed_worker_app_server_process_with_auth(
     })
 }
 
+#[cfg(test)]
+#[test]
+fn ssh_native_prompt_and_app_server_schema_use_held_payloads_during_path_aba() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let prompt = root.path().join("prompt");
+    let schema = root.path().join("schema");
+    let original_prompt = b"original provider instructions";
+    let original_schema = br#"{"type":"object","title":"original"}"#;
+    fs::write(&prompt, original_prompt)?;
+    fs::write(&schema, original_schema)?;
+    let mut command = ExternalAgentCommand::codex(
+        "codex",
+        root.path(),
+        &prompt,
+        root.path().join("log"),
+        root.path().join("result"),
+        Duration::from_secs(1),
+    );
+    command.output_schema = Some(schema.clone());
+    command
+        .freeze_ssh_recapture_inputs()
+        .map_err(anyhow::Error::msg)?;
+    fs::write(&prompt, b"transient wrong prompt")?;
+    fs::write(
+        &schema,
+        br#"{"type":"object","title":"transient wrong schema"}"#,
+    )?;
+    let captured_prompt = command.capture_native_input(&command.prompt)?;
+    let captured_schema = load_codex_app_server_output_schema(&command)?;
+    fs::write(&prompt, original_prompt)?;
+    fs::write(&schema, original_schema)?;
+    command
+        .verify_ssh_recapture_inputs()
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(captured_prompt, original_prompt);
+    assert_eq!(
+        captured_schema,
+        Some(serde_json::from_slice(original_schema)?)
+    );
+    Ok(())
+}
+
 fn load_codex_app_server_output_schema(
     spec: &ExternalAgentCommand,
 ) -> Result<Option<serde_json::Value>, ProcessRunError> {
     let Some(path) = spec.output_schema.as_ref() else {
         return Ok(None);
     };
-    let bytes = read_bounded_regular_file_nofollow(path, 1024 * 1024).map_err(|source| {
-        ProcessRunError::IoSetup {
+    let bytes = spec
+        .capture_native_input(path)
+        .map_err(|source| ProcessRunError::IoSetup {
             label: "Codex app-server output schema".to_string(),
             command: spec.program.display().to_string(),
             source,
-        }
-    })?;
+        })?;
     let schema = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|error| {
         ProcessRunError::IoSetup {
             label: "Codex app-server output schema".to_string(),

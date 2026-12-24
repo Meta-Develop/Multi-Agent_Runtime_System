@@ -46,6 +46,80 @@ impl AssignmentDeadline {
     }
 }
 
+/// The stop predicate and the final acceptance check use the same clock and
+/// latch invalid observations across every child scope.
+pub(super) struct ActiveAssignmentDeadline {
+    original: Option<AssignmentDeadline>,
+    timeout: Duration,
+    last_tick: std::sync::Mutex<Option<u64>>,
+}
+
+impl ActiveAssignmentDeadline {
+    pub(super) fn new(
+        original: Option<AssignmentDeadline>,
+        timeout: Duration,
+        initial_tick: Option<u64>,
+    ) -> Self {
+        Self {
+            original,
+            timeout,
+            last_tick: std::sync::Mutex::new(initial_tick),
+        }
+    }
+
+    pub(super) fn remaining(&self) -> Duration {
+        let (Some(original), Ok(mut previous)) = (&self.original, self.last_tick.lock()) else {
+            return Duration::ZERO;
+        };
+        let Some(last) = *previous else {
+            return Duration::ZERO;
+        };
+        let observation = clock_epoch().and_then(|epoch| Ok((epoch, clock_nanos()?)));
+        let Some((epoch, now)) = observation.ok().filter(|(_, now)| *now >= last) else {
+            *previous = None;
+            return Duration::ZERO;
+        };
+        let remaining = original.remaining_at(&epoch, now, self.timeout);
+        *previous = (!remaining.is_zero()).then_some(now);
+        remaining
+    }
+
+    pub(super) fn expired(&self) -> bool {
+        self.remaining().is_zero()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BOOT_TEST_TICK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::supervise) fn with_ssh_deadline_test_clock<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BOOT_TEST_TICK.with(|tick| tick.set(self.0));
+        }
+    }
+    let tick = clock_nanos().expect("test boot clock origin");
+    let _restore = Restore(BOOT_TEST_TICK.with(|slot| slot.replace(Some(tick))));
+    run()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::supervise) fn advance_ssh_deadline_test_clock(elapsed: Duration) {
+    BOOT_TEST_TICK.with(|slot| {
+        let current = slot.get().expect("scoped SSH boot clock");
+        let elapsed = u64::try_from(elapsed.as_nanos()).expect("test elapsed nanoseconds");
+        slot.set(Some(
+            current
+                .checked_add(elapsed)
+                .expect("test boot clock overflow"),
+        ));
+    });
+}
+
 pub(super) fn clock_epoch() -> Result<String> {
     #[cfg(test)]
     {
@@ -113,6 +187,9 @@ pub(super) fn clock_epoch() -> Result<String> {
 pub(super) fn clock_nanos() -> Result<u64> {
     #[cfg(test)]
     {
+        if let Some(tick) = BOOT_TEST_TICK.with(std::cell::Cell::get) {
+            return Ok(tick);
+        }
         // Feed the existing transport fake clock into the durable deadline.
         // Keep the origin across fresh tokens and coordinator objects.
         thread_local! {

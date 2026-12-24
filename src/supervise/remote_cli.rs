@@ -159,12 +159,15 @@ enum CandidateStage {
     Predecessor,
 }
 
-fn candidate_input(path: &Path, logical: &str, purpose: ManifestPurpose) -> Result<ManifestEntry> {
-    Ok(ManifestEntry::input_file(
-        LogicalPath::new(logical)?,
-        purpose,
-        BoundedRegularReader::read_tree_no_follow(path, MAX_INPUT)?,
-    )?)
+fn candidate_input_bytes(command: &ExternalAgentCommand, path: &Path) -> Result<Vec<u8>> {
+    match command
+        .ssh_held_input_bytes(path)
+        .map_err(anyhow::Error::msg)?
+    {
+        Some(bytes) if bytes.len() as u64 <= MAX_INPUT => Ok(bytes.to_vec()),
+        Some(_) => bail!("SSH original payload exceeds the staging limit"),
+        None => BoundedRegularReader::read_tree_no_follow(path, MAX_INPUT),
+    }
 }
 
 fn candidate_report_schemas(
@@ -197,10 +200,10 @@ fn candidate_report_schemas(
         } else {
             ManifestPurpose::Schema
         };
-        entries.push(candidate_input(
-            path,
-            &format!("input/schemas/{name}"),
+        entries.push(ManifestEntry::input_file(
+            LogicalPath::new(format!("input/schemas/{name}"))?,
             purpose,
+            candidate_input_bytes(command, path)?,
         )?);
     }
     Ok(entries)
@@ -634,7 +637,7 @@ impl CandidateCoordinator {
         } else {
             Vec::new()
         };
-        let mut prompt = BoundedRegularReader::read_tree_no_follow(&command.prompt, MAX_INPUT)?;
+        let mut prompt = candidate_input_bytes(command, &command.prompt)?;
         if stage == CandidateStage::Committed {
             prompt = translate_candidate_prompt(command, prompt, &journals)?;
         } else if !command.worker_journal_artifacts.is_empty()
@@ -674,10 +677,10 @@ impl CandidateCoordinator {
             if stage == CandidateStage::Committed {
                 validate_candidate_input_path(schema)?;
             }
-            entries.push(candidate_input(
-                schema,
-                "input/schema",
+            entries.push(ManifestEntry::input_file(
+                LogicalPath::new("input/schema")?,
                 ManifestPurpose::Schema,
+                candidate_input_bytes(command, schema)?,
             )?);
             args.extend([
                 TypedArg::Literal(BoundedLiteral::new("--output-schema")?),
