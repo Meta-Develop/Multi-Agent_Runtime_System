@@ -53,7 +53,8 @@ to a current-user-owned, mode-0600 regular dotenv file containing
 `MISTRAL_API_KEY=...`. The adapter never consumes an ambient `MISTRAL_API_KEY`
 and injects the value into the child environment only. Alternatively a staged
 OIDC session from the operator's `~/.vibe/` (`oidc_tokens.json`, owner-only
-0600) is supported; absent both, the launch is unauthenticated.
+0600) is supported; absent both, the adapter refuses the launch fail-closed
+before the Vibe process starts.
 
 Offline coverage proves argv, refusals, usage settlement and privacy. It does
 not prove installed-CLI behavior or live provider behavior. The live read-only
