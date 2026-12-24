@@ -76,7 +76,7 @@ fn linux_vm_check(limactl: &RouteTool, orb: &RouteTool) -> Check {
         .iter()
         .any(|tool| matches!(tool, RouteTool::Present(_)));
     let remedy = if vm_tool_present {
-        "follow \"Interim supported route\", Option A, in docs/qualification/macos.md: create a guest, then run mars doctor inside a delegated systemd user scope in the guest and qualify it there"
+        "follow \"Interim supported route\", Option A, in docs/qualification/macos.md: provision an isolated Lima guest with the scripted setup, then run mars doctor from macOS. The manual Linux-only guest workflow is also documented"
     } else {
         "install Lima or OrbStack yourself, or use Option B; see \"Interim supported route\" in docs/qualification/macos.md. Other VM tools are not detected"
     };

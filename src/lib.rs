@@ -46,6 +46,8 @@ pub mod llm;
 pub mod loop_guard;
 pub mod machine_global;
 pub mod macos_vm_bridge;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod macos_vm_cam;
 pub mod megafile;
 pub mod merge;
 pub mod messaging;

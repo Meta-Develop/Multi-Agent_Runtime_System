@@ -201,6 +201,28 @@ def write_exclusive_file(path, text, mode=0o600):
         stream.write(text)
 
 
+@contextmanager
+def provisioning_marker(path, payload):
+    """Release only this apply's marker, including on provisioning failure."""
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(path, flags, 0o600)
+    owned = None
+    try:
+        owned = os.fstat(fd)
+        with os.fdopen(fd, 'w', encoding='utf-8', closefd=False) as stream:
+            stream.write(json.dumps(payload, sort_keys=True) + '\n')
+        yield
+    finally:
+        try:
+            current = os.lstat(path)
+            if owned is not None and (current.st_dev, current.st_ino) == (owned.st_dev, owned.st_ino):
+                os.unlink(path)
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(fd)
+
+
 def default_vm_memory_gib(sysconf_fn=None):
     """Derive default VM memory ceiling (25% of host RAM clamped to 8..16 GiB) without subprocesses."""
     lookup = getattr(os, 'sysconf', None) if sysconf_fn is None else sysconf_fn
@@ -587,6 +609,7 @@ import os
 import re
 import stat
 import sys
+import tempfile
 import unicodedata
 
 config_path, identity_path, state_root, runtime_root = sys.argv[1:5]
@@ -647,6 +670,37 @@ def check_safe_canonical_dir(path, label):
     return real, st
 
 
+def read_private_json(path, label):
+    reject_symlink_ancestors(path)
+    st = os.lstat(path)
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1 or
+            st.st_size > CONFIG_MAX_BYTES or (st.st_mode & 0o022) != 0):
+        raise RuntimeError(f'{label} failed metadata/size/ownership check')
+    with open(path, 'r', encoding='utf-8') as stream:
+        text = stream.read()
+    return json.loads(text, object_pairs_hook=no_duplicate_keys), text
+
+
+def make_runtime_private(path, expected):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        live = os.fstat(fd)
+        if (live.st_dev, live.st_ino, live.st_uid) != (expected.st_dev, expected.st_ino, uid):
+            raise RuntimeError('runtime root identity changed before private-mode repair')
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def write_new_json(path, payload):
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        json.dump(payload, stream, indent=2)
+        stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def validate_protected_path(entry, enclosing_root_id):
     if not isinstance(entry, dict) or set(entry.keys()) != {'coordinate', 'retryability'}:
         sys.stderr.write('protected path entry has invalid schema\n')
@@ -674,31 +728,36 @@ def validate_protected_path(entry, enclosing_root_id):
 
 
 reject_symlink_ancestors(runtime_root)
-state_real = os.path.realpath(state_root)
-state_stat = os.lstat(state_real)
+state_real, state_stat = check_safe_canonical_dir(state_root, 'state_root')
 
 config_exists = os.path.lexists(config_path)
 state_exists = os.path.lexists(state_file)
 identity_exists = os.path.lexists(identity_path)
 
-if config_exists or state_exists:
+if config_exists or state_exists or identity_exists:
     if not config_exists:
         sys.stderr.write('existing machine-global state without regular config file\n')
-        sys.exit(2)
-    reject_symlink_ancestors(config_path)
-    cfg_st = os.lstat(config_path)
-    if (not stat.S_ISREG(cfg_st.st_mode) or
-            cfg_st.st_size > CONFIG_MAX_BYTES or
-            cfg_st.st_uid != uid or
-            cfg_st.st_nlink != 1 or
-            (cfg_st.st_mode & 0o022) != 0):
-        sys.stderr.write('existing machine-global config failed metadata/size/ownership check\n')
         sys.exit(2)
     if not identity_exists or not stat.S_ISREG(os.lstat(identity_path).st_mode):
         sys.stderr.write('existing machine-global config/state without regular runtime identity sidecar; use a fresh state/config/runtime set\n')
         sys.exit(2)
-    with open(config_path, 'r', encoding='utf-8') as stream:
-        cfg = json.load(stream, object_pairs_hook=no_duplicate_keys)
+    cfg, cfg_text = read_private_json(config_path, 'machine-global config')
+    recorded, identity_text = read_private_json(identity_path, 'runtime identity sidecar')
+    if (not isinstance(recorded, dict) or type(recorded.get('schema')) is not int or
+            recorded.get('schema') != 1 or
+            not isinstance(recorded.get('boot_id'), str) or
+            not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', recorded['boot_id']) or
+            recorded.get('canonical_path') != runtime_root or
+            type(recorded.get('device')) is not int or
+            type(recorded.get('inode')) is not int):
+        raise RuntimeError('runtime identity sidecar has invalid schema or runtime path drift')
+    if not isinstance(cfg, dict):
+        raise RuntimeError('existing machine-global.json must be an object')
+    previous_state = cfg.get('state_root')
+    if previous_state not in (state_root, state_root + '-boot-' + recorded['boot_id']):
+        raise RuntimeError('existing machine-global.json state_root drift refused')
+    state_real, state_stat = check_safe_canonical_dir(previous_state, 'state_root')
+    recovering = recorded['boot_id'] != boot_id
     if (not isinstance(cfg, dict) or
             not REQUIRED_TOP_KEYS.issubset(cfg.keys()) or
             not set(cfg.keys()).issubset(ALLOWED_TOP_KEYS) or
@@ -708,6 +767,10 @@ if config_exists or state_exists:
             not (1 <= len(cfg['roots']) <= 128)):
         sys.stderr.write('existing machine-global.json failed schema or state_root validation\n')
         sys.exit(2)
+    if recovering and (len(cfg['roots']) != 1 or
+                       cfg.get('repository_state_root') is not None or
+                       cfg.get('supervisor_worktree_root') is not None):
+        raise RuntimeError('reboot recovery requires a setup-managed runtime-only config; preserve custom state for manual recovery')
     physical_bindings = [(state_real, (state_stat.st_dev, state_stat.st_ino), 'state_root')]
     for opt_key in ('repository_state_root', 'supervisor_worktree_root'):
         opt_val = cfg.get(opt_key)
@@ -738,6 +801,13 @@ if config_exists or state_exists:
             sys.exit(2)
         for p_entry in protected:
             validate_protected_path(p_entry, rid)
+        if rid == 'runtime' and rpath != runtime_root:
+            raise RuntimeError('declared runtime path drift refused')
+        if recovering and rid == 'runtime' and not os.path.lexists(rpath):
+            # Only the transient directory may be absent after a verified reboot.
+            seen_ids.add(rid)
+            runtime_entries.append((rpath, None))
+            continue
         r_real, r_stat = check_safe_canonical_dir(rpath, f'declared root {rid}')
         r_id = (r_stat.st_dev, r_stat.st_ino)
         for prior_path, prior_id, prior_label in physical_bindings:
@@ -752,20 +822,58 @@ if config_exists or state_exists:
         sys.stderr.write('existing machine-global.json missing unique runtime root declaration\n')
         sys.exit(2)
     rt_real, rt_stat = runtime_entries[0]
-    with open(identity_path, 'r', encoding='utf-8') as stream:
-        recorded = json.load(stream, object_pairs_hook=no_duplicate_keys)
+    if recovering:
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', boot_id):
+            raise RuntimeError('invalid live boot identity')
+        if rt_stat is not None and os.listdir(rt_real):
+            raise RuntimeError('reboot recovery refuses nonempty runtime root; retained evidence must be preserved')
+        fresh_state = state_root + '-boot-' + boot_id
+        if os.path.lexists(fresh_state):
+            raise RuntimeError('reboot recovery refuses existing fresh state root')
+        # Keep the old state in place, including claims and retention evidence.
+        # Snapshot its config/identity before publishing a fresh binding set.
+        evidence = tempfile.mkdtemp(prefix='runtime-reprovision-', dir=os.path.dirname(config_path))
+        for name, text in (('machine-global.json', cfg_text),
+                           ('machine-global-runtime-identity.json', identity_text)):
+            fd = os.open(os.path.join(evidence, name), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                stream.write(text)
+                stream.flush()
+                os.fsync(stream.fileno())
+        os.mkdir(fresh_state, mode=0o700)
+        if rt_stat is None:
+            os.mkdir(runtime_root, mode=0o700)
+        rt_real, rt_stat = check_safe_canonical_dir(runtime_root, 'runtime_root')
+        make_runtime_private(rt_real, rt_stat)
+        cfg['state_root'] = fresh_state
+        fresh_identity = {'schema': 1, 'canonical_path': rt_real, 'boot_id': boot_id,
+                          'device': rt_stat.st_dev, 'inode': rt_stat.st_ino}
+        # A partial publication remains fail-closed in both setup and run.
+        cfg_stage = os.path.join(evidence, 'new-config.json')
+        id_stage = os.path.join(evidence, 'new-identity.json')
+        write_new_json(cfg_stage, cfg)
+        write_new_json(id_stage, fresh_identity)
+        os.replace(cfg_stage, config_path)
+        os.replace(id_stage, identity_path)
+        print(json.dumps({'status': 'reprovisioned_after_reboot', 'boot_id': boot_id,
+                          'canonical_path': rt_real, 'state_root': fresh_state,
+                          'previous_state_root': state_real, 'retained_evidence': evidence}))
+        sys.exit(0)
     if (recorded.get('canonical_path') != rt_real or
             recorded.get('boot_id') != boot_id or
             recorded.get('device') != rt_stat.st_dev or
             recorded.get('inode') != rt_stat.st_ino):
         sys.stderr.write('declared runtime root identity changed (reboot, config drift, or replacement); satisfy Release the runtime and use a fresh config/state/runtime set\n')
         sys.exit(4)
+    make_runtime_private(rt_real, rt_stat)
     print(json.dumps({'status': 'verified_existing', 'boot_id': boot_id, 'canonical_path': rt_real}))
     sys.exit(0)
 
-os.makedirs(runtime_root, mode=0o700, exist_ok=True)
+if not os.path.lexists(runtime_root):
+    os.mkdir(runtime_root, mode=0o700)
+rt_real, rt_stat = check_safe_canonical_dir(runtime_root, 'runtime_root')
 reject_symlink_ancestors(runtime_root)
-os.chmod(runtime_root, 0o700)
+make_runtime_private(rt_real, rt_stat)
 rt_real = os.path.realpath(runtime_root)
 if rt_real != runtime_root or not disjoint(rt_real, state_real):
     sys.stderr.write('resolved runtime root is aliased or overlaps state_root\n')
@@ -873,6 +981,12 @@ def install_guest_apt_packages(vm, run):
 
 
 def verify_and_create_persistent_dirs(vm, state_root, config_dir, mars_src, runtime_root, run):
+    # Reboot recovery creates a sibling of state_root. Verify its parent is
+    # guest-local persistent storage too, even if state_root is a mount point.
+    probe_output(
+        run, lima_shell_prefix(vm, '/') +
+        ['/usr/bin/python3', '-I', '-c', GUEST_PERSISTENT_DIRS_SCRIPT,
+         '--check', os.path.dirname(state_root)], timeout=30)
     output = probe_output(
         run,
         lima_shell_prefix(vm, '/') +
@@ -1268,52 +1382,51 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
             ensure_nonroot_linger_and_user_session(vm, guest_user, guest_uid, run)
             check_two_manager_clearance(vm, run)
 
-            # Retain .active across ALL heavy provisioning steps until final two-manager clearance
-            write_exclusive_file(active_marker, json.dumps({
+            # Hold our marker across provisioning; failures release it under the VM lock.
+            with provisioning_marker(active_marker, {
                 'schema': 1,
                 'vm': vm,
                 'phase': 'provisioning',
                 'host_pid': os.getpid(),
-            }, sort_keys=True) + '\n')
+            }):
 
-            apt_unit = install_guest_apt_packages(vm, run)
+                apt_unit = install_guest_apt_packages(vm, run)
 
-            state_root = linux_private_path(f'{guest_home}/mars-state', 'state_root', persistent=True)
-            config_dir = linux_private_path(f'{guest_home}/mars-config', 'config_dir', persistent=True)
-            mars_src = linux_private_path(f'{guest_home}/mars-src', 'mars_src', persistent=True)
-            runtime_root = f'/run/user/{guest_uid}/mars-runtime'
-            config_path = f'{config_dir}/machine-global.json'
-            identity_path = f'{config_dir}/machine-global-runtime-identity.json'
+                state_root = linux_private_path(f'{guest_home}/mars-state', 'state_root', persistent=True)
+                config_dir = linux_private_path(f'{guest_home}/mars-config', 'config_dir', persistent=True)
+                mars_src = linux_private_path(f'{guest_home}/mars-src', 'mars_src', persistent=True)
+                runtime_root = f'/run/user/{guest_uid}/mars-runtime'
+                config_path = f'{config_dir}/machine-global.json'
+                identity_path = f'{config_dir}/machine-global-runtime-identity.json'
 
-            dir_entries = verify_and_create_persistent_dirs(
-                vm, state_root, config_dir, mars_src, runtime_root, run)
-            rt_status = verify_or_create_machine_global(
-                vm, config_path, identity_path, state_root, runtime_root, run)
-            rt_canonical = rt_status.get('canonical_path')
-            if rt_canonical:
-                for entry in dir_entries:
-                    check_separation(entry['resolved'], rt_canonical,
-                                     f'Resolved {entry["input"]} overlaps resolved runtime root')
+                dir_entries = verify_and_create_persistent_dirs(
+                    vm, state_root, config_dir, mars_src, runtime_root, run)
+                check_two_manager_clearance(vm, run)
+                rt_status = verify_or_create_machine_global(
+                    vm, config_path, identity_path, state_root, runtime_root, run)
+                rt_canonical = rt_status.get('canonical_path')
+                if rt_canonical:
+                    for entry in dir_entries:
+                        check_separation(entry['resolved'], rt_canonical,
+                                         f'Resolved {entry["input"]} overlaps resolved runtime root')
 
-            if existing_guest_mars_matches(vm, expected_revision, run):
-                mars_install_result = {
-                    'status': 'up_to_date',
-                    'installed_revision': expected_revision,
-                }
-            else:
-                if args.no_build:
-                    check_two_manager_clearance(vm, run)
-                    os.unlink(active_marker)
-                    raise Refusal(
-                        'Guest /usr/local/bin/mars is missing or stale and --no-build was set')
-                mars_install_result = build_and_install_guest_mars(
-                    vm, args.mars_source, expected_revision, toolchain_channel,
-                    guest_home, guest_uid, mars_src, run)
-                mars_install_result['status'] = 'built_and_installed'
+                if existing_guest_mars_matches(vm, expected_revision, run):
+                    mars_install_result = {
+                        'status': 'up_to_date',
+                        'installed_revision': expected_revision,
+                    }
+                else:
+                    if args.no_build:
+                        check_two_manager_clearance(vm, run)
+                        raise Refusal(
+                            'Guest /usr/local/bin/mars is missing or stale and --no-build was set')
+                    mars_install_result = build_and_install_guest_mars(
+                        vm, args.mars_source, expected_revision, toolchain_channel,
+                        guest_home, guest_uid, mars_src, run)
+                    mars_install_result['status'] = 'built_and_installed'
 
-            # Final symmetric two-manager clearance BEFORE removing .active
-            check_two_manager_clearance(vm, run)
-            os.unlink(active_marker)
+                # Final symmetric two-manager clearance BEFORE removing .active
+                check_two_manager_clearance(vm, run)
 
             print(json.dumps({
                 'schema': 1,

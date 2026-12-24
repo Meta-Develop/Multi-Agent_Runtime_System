@@ -418,7 +418,13 @@ impl Cli {
             |command| run_supervise_command(command, state_dir, plan_selection.as_ref());
 
         match self.command {
-            Command::Doctor(args) => crate::doctor::run(&args.repo, args.json),
+            Command::Doctor(args) => {
+                #[cfg(target_os = "linux")]
+                if args.lima_cam_observation_stdin {
+                    return crate::doctor::run_with_lima_cam_observation(&args.repo, args.json);
+                }
+                crate::doctor::run(&args.repo, args.json)
+            }
             Command::RefreshCodexModels(args) => run_codex_model_refresh(args),
             Command::Init(args) => {
                 let info = WorktreeManager::init_repository(args.repo, &args.initial_branch)?;
@@ -1913,6 +1919,9 @@ struct DoctorArgs {
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true)]
+    lima_cam_observation_stdin: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2986,6 +2995,7 @@ fn run_supervise_command(
                         &plan,
                         &frozen,
                         task_routing_assessment.as_ref(),
+                        &document,
                         supervise::NormalIntakeConfig {
                             admission_overrides,
                             max_concurrent_children: args
@@ -3303,6 +3313,13 @@ fn run_supervise_command(
                 };
                 print_query_report(&report, json)?;
                 if !report.follow_up_cascade_success {
+                    if let Some(finding) =
+                        report.source_report.findings.iter().find(|finding| {
+                            finding.message.starts_with("pre-claim viability parked '")
+                        })
+                    {
+                        bail!("supervise run failed: {}", finding.message);
+                    }
                     bail!("supervise run failed");
                 }
                 Ok(())

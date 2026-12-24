@@ -1,4 +1,4 @@
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import importlib.util
 import io
 import json
@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / 'macos' / 'mars-macos-setup.py'
@@ -87,6 +88,69 @@ class MarsMacosSetupTests(unittest.TestCase):
             )
         return path
 
+    def test_apply_failures_release_only_the_owned_marker_and_allow_retry(self):
+        marker = MOD.vm_active_path(self.home_dir, 'mars-linux')
+        defaults = {
+            'resolve_source_revision_and_toolchain': (EXPECTED_REV, '1.94.1'),
+            'list_lima_vms': ['mars-linux'],
+            'verify_vm_ownership': {},
+            'run_posix_prebootstrap': ('alice', 501, '/home/alice'),
+            'ensure_nonroot_linger_and_user_session': None,
+            'check_two_manager_clearance': None,
+            'install_guest_apt_packages': 'apt.scope',
+            'verify_and_create_persistent_dirs': [],
+            'verify_or_create_machine_global': {'status': 'reprovisioned_after_reboot'},
+            'existing_guest_mars_matches': False,
+            'build_and_install_guest_mars': {'installed_revision': EXPECTED_REV},
+        }
+        for failing in ('install_guest_apt_packages', 'verify_and_create_persistent_dirs',
+                        'verify_or_create_machine_global', 'existing_guest_mars_matches',
+                        'build_and_install_guest_mars', 'check_two_manager_clearance'):
+            with self.subTest(failing=failing), ExitStack() as stack:
+                patches = {name: stack.enter_context(mock.patch.object(MOD, name, return_value=value))
+                           for name, value in defaults.items()}
+                failure = MOD.Refusal('injected failure')
+                if failing == 'check_two_manager_clearance':
+                    patches[failing].side_effect = [None, None, failure]
+                else:
+                    patches[failing].side_effect = failure
+                rc, _out, err = self._run_cli(['--apply'])
+                self.assertEqual(rc, 1, err)
+                self.assertIn('injected failure', err)
+                self.assertFalse(os.path.lexists(marker))
+                patches[failing].side_effect = None
+                rc, out, err = self._run_cli(['--apply'])
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(json.loads(out)['mars_install']['status'], 'built_and_installed')
+                self.assertFalse(os.path.lexists(marker))
+
+        # A foreign pre-existing marker must never be removed.
+        MOD.write_exclusive_file(marker, 'foreign marker')
+        with ExitStack() as stack:
+            patches = {name: stack.enter_context(mock.patch.object(MOD, name, return_value=value))
+                       for name, value in defaults.items()}
+            rc, _out, err = self._run_cli(['--apply'])
+            self.assertEqual(rc, 1)
+            self.assertIn('unresolved active', err)
+            patches['install_guest_apt_packages'].assert_not_called()
+            self.assertEqual(Path(marker).read_text(), 'foreign marker')
+        with self.assertRaises(FileExistsError):
+            with MOD.provisioning_marker(marker, {}):
+                self.fail('foreign marker admitted')
+        self.assertEqual(Path(marker).read_text(), 'foreign marker')
+        os.rename(marker, marker + '.foreign')
+        with self.assertRaises(MOD.Refusal):
+            with MOD.provisioning_marker(marker, {}):
+                os.rename(marker, marker + '.owned')
+                MOD.write_exclusive_file(marker, 'replacement marker')
+                raise MOD.Refusal('failed after marker replacement')
+        self.assertEqual(Path(marker).read_text(), 'replacement marker')
+        os.rename(marker, marker + '.replacement')
+        with self.assertRaises(TypeError):
+            with MOD.provisioning_marker(marker, {'invalid': object()}):
+                self.fail('invalid marker admitted')
+        self.assertFalse(os.path.lexists(marker))
+
     def test_plan_is_offline_and_enforces_isolated_lima_yaml(self):
         rc, out, err = self._run_cli(
             ['--vm', 'mars-linux', '--home-dir', self.home_dir, '--plan'],
@@ -101,6 +165,29 @@ class MarsMacosSetupTests(unittest.TestCase):
         prereqs = '\n'.join(doc['remaining_prerequisites'])
         self.assertIn('--vm mars-linux', prereqs)
         self.assertNotIn('<guest-repo', prereqs)
+
+    def test_setup_and_run_share_the_rust_clean_version_contract(self):
+        run_spec = importlib.util.spec_from_file_location(
+            'macos_run_version_test', SCRIPT_PATH.with_name('mars-macos-run.py'))
+        run_mod = importlib.util.module_from_spec(run_spec)
+        run_spec.loader.exec_module(run_mod)
+        for module in (MOD, run_mod):
+            for valid in (CLEAN_VERSION_EXPECTED, CLEAN_VERSION_EXPECTED.rstrip('\n'),
+                          CLEAN_VERSION_EXPECTED.replace('\n', '\r\n')):
+                self.assertEqual(module.version_identity(valid),
+                                 ('0.3.0', '0.3.0', EXPECTED_REV, 'clean'))
+            for invalid in (
+                'mars 0.3.0\n',
+                CLEAN_VERSION_EXPECTED.replace('package_version=0.3.0', 'package_version=0.3.1'),
+                CLEAN_VERSION_EXPECTED.replace('source_state=clean', 'source_state=dirty'),
+                CLEAN_VERSION_EXPECTED.replace('source_state=clean', 'source_state=unknown'),
+                CLEAN_VERSION_EXPECTED.replace(EXPECTED_REV, 'a' * 39),
+                CLEAN_VERSION_EXPECTED.replace(EXPECTED_REV, 'A' * 40),
+                CLEAN_VERSION_EXPECTED + '\n',
+            ):
+                with self.subTest(parser=module.__name__, invalid=invalid):
+                    with self.assertRaises(module.Refusal):
+                        module.version_identity(invalid)
 
     def test_default_vm_memory_sizing_clamps_fallbacks_and_explicit_override(self):
         page_size = 4096
@@ -316,6 +403,9 @@ class MarsMacosSetupTests(unittest.TestCase):
                 return FakeResult(0, json.dumps([
                     {'input': p, 'resolved': p, 'fstype': 'ext4', 'target': '/'} for p in paths
                 ]))
+            if '/usr/bin/python3' in argv and '--check' in argv:
+                self.assertEqual(argv[-1], '/home/alice')
+                return FakeResult(0, '[]')
             if '/usr/bin/python3' in argv and 'boot_id' in argv[argv.index('-c') + 1]:
                 return FakeResult(0, json.dumps({'status': 'created', 'boot_id': 'b1'}))
             if argv[-2:] == ['/usr/local/bin/mars', '--version']:
@@ -524,13 +614,17 @@ class MarsMacosSetupTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(res.stdout)['status'], 'verified_existing')
 
-        # Simulated guest reboot (boot_id changed, even with identical inode!) fails closed
+        # Reboot recovery must not erase runtime contents or retained evidence.
+        runtime_evidence = Path(rt_root, 'retained')
+        runtime_evidence.write_text('keep runtime evidence')
         with open(fake_boot, 'w', encoding='utf-8') as stream:
             stream.write('boot-uuid-2\n')
         res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, id_path, state_root, rt_root],
                              capture_output=True, text=True, check=False)
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn('identity changed', res.stderr)
+        self.assertIn('nonempty runtime root', res.stderr)
+        self.assertEqual(runtime_evidence.read_text(), 'keep runtime evidence')
+        runtime_evidence.unlink()
 
         # Restore boot_id, replace runtime root directory (keep old inode allocated via rename) -> fails closed
         with open(fake_boot, 'w', encoding='utf-8') as stream:
@@ -609,6 +703,108 @@ class MarsMacosSetupTests(unittest.TestCase):
                              capture_output=True, text=True, check=False)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('metadata/size/ownership', res.stderr)
+
+    def test_reboot_reprovisions_fresh_state_and_preserves_previous_bindings(self):
+        real_home = Path(os.path.realpath(self.home_dir))
+        state = real_home / 'state'
+        cfg_dir = real_home / 'cfg'
+        runtime = real_home / 'runtime'
+        state.mkdir(mode=0o700)
+        cfg_dir.mkdir(mode=0o700)
+        config = cfg_dir / 'machine-global.json'
+        identity = cfg_dir / 'machine-global-runtime-identity.json'
+        boot = real_home / 'boot_id'
+        script = MOD.GUEST_RUNTIME_IDENTITY_SCRIPT.replace(
+            "'/proc/sys/kernel/random/boot_id'", repr(str(boot)))
+        run_spec = importlib.util.spec_from_file_location(
+            'macos_run_recovery_test', SCRIPT_PATH.with_name('mars-macos-run.py'))
+        run_mod = importlib.util.module_from_spec(run_spec)
+        run_spec.loader.exec_module(run_mod)
+        verify = run_mod.GUEST_RUNTIME_IDENTITY_VERIFY.replace(
+            "'/proc/sys/kernel/random/boot_id'", repr(str(boot)))
+
+        def setup():
+            return subprocess.run([sys.executable, '-I', '-c', script, str(config),
+                                   str(identity), str(state), str(runtime)],
+                                  capture_output=True, text=True, check=False)
+
+        def verify_run():
+            return subprocess.run([sys.executable, '-I', '-c', verify, str(config), 'runtime'],
+                                  capture_output=True, text=True, check=False)
+
+        boot.write_text('boot-1\n')
+        self.assertEqual(setup().returncode, 0)
+        # Durable leases, operations, and retained evidence are deliberately opaque
+        # to setup. It must preserve them, never rewrite their identity bindings.
+        old_state = state / 'machine-global-state-v1.json'
+        old_state.write_text('{"old_identity_bound_state": true}\n')
+        retained = state / 'retention' / 'evidence'
+        retained.parent.mkdir(mode=0o700)
+        retained.write_bytes(b'preserved retained bytes')
+        payload = json.loads(config.read_text())
+        payload['roots'][0]['protected_paths'] = [{
+            'coordinate': {'root_id': 'runtime', 'relative': 'keep'},
+            'retryability': 'not_retryable',
+        }]
+        config.write_text(json.dumps(payload))
+        old_config, old_identity = config.read_bytes(), identity.read_bytes()
+
+        # Same-boot disappearance remains a refusal without recreating the root.
+        runtime.rmdir()
+        res = setup()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(runtime.exists())
+        boot.write_text('boot-2\n')
+        self.assertNotEqual(verify_run().returncode, 0)
+        res = setup()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        result = json.loads(res.stdout)
+        self.assertEqual(result['status'], 'reprovisioned_after_reboot')
+        self.assertEqual(result['previous_state_root'], str(state))
+        fresh_state = Path(result['state_root'])
+        self.assertEqual(list(fresh_state.iterdir()), [])
+        self.assertEqual(fresh_state.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(old_state.read_text(), '{"old_identity_bound_state": true}\n')
+        self.assertEqual(retained.read_bytes(), b'preserved retained bytes')
+        evidence = Path(result['retained_evidence'])
+        self.assertEqual((evidence / config.name).read_bytes(), old_config)
+        self.assertEqual((evidence / identity.name).read_bytes(), old_identity)
+        current_config = json.loads(config.read_text())
+        self.assertEqual(current_config['roots'], payload['roots'])
+        self.assertEqual(current_config['state_root'], str(fresh_state))
+        self.assertEqual(verify_run().returncode, 0)
+        self.assertEqual(json.loads(setup().stdout)['status'], 'verified_existing')
+
+        # Another reboot with an already recreated, empty root also starts fresh.
+        (fresh_state / 'old-lease').write_text('keep lease')
+        boot.write_text('boot-3\n')
+        runtime.chmod(0o755)
+        res = setup()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(runtime.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(json.loads(res.stdout)['previous_state_root'], str(fresh_state))
+        self.assertEqual((fresh_state / 'old-lease').read_text(), 'keep lease')
+        self.assertEqual(verify_run().returncode, 0)
+
+        # Never adopt an existing candidate state directory or bypass custom
+        # persistent bindings, even when the guest boot identity has changed.
+        saved_config, saved_identity = config.read_bytes(), identity.read_bytes()
+        boot.write_text('boot-4\n')
+        current = json.loads(saved_config)
+        config.write_text(json.dumps({**current, 'repository_state_root': str(state)}))
+        res = setup()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('runtime-only config', res.stderr)
+        config.write_bytes(saved_config)
+        candidate = real_home / 'state-boot-boot-4'
+        candidate.mkdir(mode=0o700)
+        (candidate / 'retained').write_text('keep existing candidate')
+        res = setup()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('existing fresh state root', res.stderr)
+        self.assertEqual(config.read_bytes(), saved_config)
+        self.assertEqual(identity.read_bytes(), saved_identity)
+        self.assertEqual((candidate / 'retained').read_text(), 'keep existing candidate')
 
     @unittest.skipIf(os.name != 'posix', 'POSIX symlinks and permissions required')
     def test_persistent_dirs_script_refuses_symlink_alias_before_mutating_mode(self):
