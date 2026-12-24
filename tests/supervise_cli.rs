@@ -1241,7 +1241,8 @@ fn supervise_plan_from_goal_emits_scoped_coverage_gaps_and_run_refuses_unassesse
         "--json",
     ])?;
     assert!(
-        error.contains("automatic task assessment is unassessed"),
+        error.contains("automatic task assessment is unassessed")
+            && error.contains("spec fragment(s) fragment-001, fragment-005 are not covered"),
         "normal from-goal intake must fail closed on unassessed gap documents: {error}"
     );
     assert!(!repo_path.join(".mars/o2").exists());

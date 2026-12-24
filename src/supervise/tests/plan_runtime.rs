@@ -2602,6 +2602,7 @@ fn goal_spec_planning_emits_nested_workstream_hierarchies_with_workers_and_gaps(
             .as_ref()
             .expect("frozen routing policy present"),
         None,
+        &document,
         super::super::scheduler::NormalIntakeConfig {
             admission_overrides: SupervisorAdmissionConfig::default(),
             max_concurrent_children: 1,
@@ -2612,7 +2613,8 @@ fn goal_spec_planning_emits_nested_workstream_hierarchies_with_workers_and_gaps(
     ) {
         Ok(_) => panic!("unassessed gap document must refuse normal intake"),
         Err(error) => assert!(
-            format!("{error:#}").contains("automatic task assessment is unassessed"),
+            format!("{error:#}")
+                .contains("spec fragment(s) fragment-001, fragment-004 are not covered"),
             "unexpected intake error: {error:#}"
         ),
     }

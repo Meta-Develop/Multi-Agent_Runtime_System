@@ -8303,6 +8303,7 @@ pub(crate) fn select_normal_intake(
     plan: &SupervisorPlan,
     frozen: &crate::selection::routing_policy::FrozenRoutingPolicy,
     assessment: Option<&TaskRoutingAssessment>,
+    document: &serde_json::Value,
     config: NormalIntakeConfig<'_>,
 ) -> Result<(
     SupervisorRuntime,
@@ -8311,15 +8312,18 @@ pub(crate) fn select_normal_intake(
 )> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (repo, run_id, plan, frozen, assessment, config);
+        let _ = (repo, run_id, plan, frozen, assessment, document, config);
         bail!("automatic account-bound normal intake requires the managed Linux runtime");
     }
     #[cfg(target_os = "linux")]
     {
         let _policy = crate::selection::routing_policy::bind_routing_policy(Some(frozen.clone()))?;
-        let assessment = assessment.context(
-            "automatic task assessment is unassessed: adopt task_estimation in the loaded routing policy before normal intake",
-        )?;
+        let Some(assessment) = assessment else {
+            bail!(
+                "{}",
+                super::plan_api::unassessed_task_routing_reason(plan, frozen, document)?
+            );
+        };
         assessment.validate_for_task(frozen, &plan.task)?;
         let quota_context = live_quota_context_for_run(repo)?;
         let quota_consumption = quota_context
