@@ -380,3 +380,62 @@ fn windows_checkpoints_outside_local_app_data_are_refused_before_creation() {
     assert!(stderr.contains("must be inside"), "{stderr}");
     assert!(!root.path().join("shared").exists());
 }
+
+/// Native Windows/WSL2 qualification of a successful selection and routed
+/// doctor. It needs a real WSL2 distribution with systemd, Git and a guest
+/// MARS of the same build, so it runs only when both variables are set:
+/// `MARS_QUALIFICATION_WSL_DISTRO` names the distribution and
+/// `MARS_QUALIFICATION_WSL_REPO` is a Windows drive path of a fixture
+/// checkout. With `MARS_QUALIFICATION_DOCTOR_PASS=1` the guest doctor must
+/// also pass. See docs/qualification/windows-wsl2.md.
+#[test]
+fn windows_wsl2_selection_and_doctor_qualification() {
+    let (Some(distro), Some(repository)) = (
+        std::env::var("MARS_QUALIFICATION_WSL_DISTRO").ok(),
+        std::env::var("MARS_QUALIFICATION_WSL_REPO").ok(),
+    ) else {
+        return;
+    };
+    if !cfg!(target_os = "windows") {
+        panic!("WSL2 qualification runs on Windows");
+    }
+    let root = tempfile::tempdir().expect("tempdir");
+    let checkpoint = root.path().join("state").join("first-run.json");
+    assert!(setup(&checkpoint, &["start"]).0);
+    for step in [
+        "detect-prerequisites",
+        "prepare-execution-backend",
+        "connect-provider",
+    ] {
+        assert!(setup(&checkpoint, &["record", step, "--completed", "observed"]).0);
+    }
+    let (success, selected, stderr) = setup(
+        &checkpoint,
+        &["select-repository", "--distro", &distro, &repository],
+    );
+    assert!(success, "{stderr}");
+    let binding = &selected["checkpoint"]["wsl_selection"];
+    assert_eq!(binding["distro"], distro.as_str());
+    let guest = binding["guest_path"].as_str().expect("verified guest path");
+    assert!(guest.starts_with('/'), "{guest}");
+
+    // A different distribution is refused without recording anything.
+    let (success, _, stderr) = setup(&checkpoint, &["doctor", "--distro", "NotTheSelection"]);
+    assert!(!success);
+    assert!(stderr.contains("--replace"), "{stderr}");
+    let (_, status, _) = setup(&checkpoint, &["status"]);
+    assert_eq!(status["next_step"]["outcome"]["status"], "Pending");
+
+    let (success, doctor, stderr) = setup(&checkpoint, &["doctor"]);
+    assert!(success, "{stderr}");
+    let outcome = &doctor["checkpoint"]["steps"][4]["outcome"];
+    eprintln!("guest doctor outcome: {outcome}");
+    if std::env::var("MARS_QUALIFICATION_DOCTOR_PASS").as_deref() == Ok("1") {
+        assert_eq!(outcome["status"], "Completed", "{outcome}");
+    } else {
+        assert!(
+            matches!(outcome["status"].as_str(), Some("Completed" | "Blocked")),
+            "{outcome}"
+        );
+    }
+}

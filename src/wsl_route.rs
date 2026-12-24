@@ -62,73 +62,156 @@ pub(crate) const EXPLICIT_COMMANDS: &[&str] = &[
     "--version",
 ];
 
+/// Shared guest functions that stop the owned scope and confirm it stopped.
+///
+/// `stop_scope [PID]` signals the optional direct child (systemd-run before it
+/// registers the scope, or the workload it became), asks the user manager to
+/// stop the scope, escalates to `SIGKILL`, and succeeds only once systemd
+/// reports the scope `inactive` or `failed`. Unreachable managers, unknown
+/// states and a scope still active after the bounded wait all fail.
+macro_rules! guest_stop_functions {
+    () => {
+        "nap() {
+    sleep 0.2 2>/dev/null || sleep 1
+}
+scope_stopped() {
+    state=$(\"$systemctl\" --user show -p ActiveState --value -- \"$unit.scope\" 2>/dev/null) || return 1
+    case $state in
+        inactive | failed) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+stop_scope() {
+    owned=${1-}
+    if [ -n \"$owned\" ]; then
+        kill -TERM \"$owned\" 2>/dev/null || :
+    fi
+    \"$systemctl\" --user stop --no-block -- \"$unit.scope\" >/dev/null 2>&1 || :
+    tries=0
+    while [ \"$tries\" -lt 20 ] && ! scope_stopped; do
+        tries=$((tries + 1))
+        nap
+    done
+    if [ -n \"$owned\" ]; then
+        kill -KILL \"$owned\" 2>/dev/null || :
+        wait \"$owned\" 2>/dev/null || :
+    fi
+    tries=0
+    while ! scope_stopped; do
+        if [ \"$tries\" -ge 15 ]; then
+            return 1
+        fi
+        \"$systemctl\" --user kill --signal=SIGKILL -- \"$unit.scope\" >/dev/null 2>&1 || :
+        \"$systemctl\" --user stop --no-block -- \"$unit.scope\" >/dev/null 2>&1 || :
+        tries=$((tries + 1))
+        nap
+    done
+}
+"
+    };
+}
+
 /// Fixed guest wrapper for every launch. Every value stays positional.
 ///
-/// `$1` selects `scope` (a delegated transient systemd user scope, used for
-/// supervised runs and doctor so containment checks observe the delegated
-/// context) or `direct`. Standard input is a pipe held only by the Windows
-/// launcher's Job Object: end of input means the launcher, its timeout or its
-/// cancellation released the route, so the watcher stops the owned workload.
-/// The workload itself reads `/dev/null`. Exit codes 121 and 122 are reserved
-/// for route preconditions, see [`route_exit_reason`].
-pub const ROUTE_SCRIPT: &str = "set -eu
+/// Every routed command runs in a uniquely named, delegated transient systemd
+/// user scope, so supervised runs and doctor observe the delegated context
+/// and cancellation reaches every descendant. Standard input is a pipe held
+/// only by the Windows launcher's Job Object: end of input means the launcher,
+/// its timeout or its cancellation released the route. A watcher started
+/// before the workload signals the wrapper until it acknowledges, so a
+/// release that arrives before the scope exists prevents a late start, and
+/// one that races the start stops the scope that start created. The wrapper
+/// then confirms through systemd that the scope stopped. The workload reads
+/// `/dev/null`, and `--expand-environment=no` keeps systemd 254 and later
+/// from expanding `$` in the validated executable and arguments. Exit codes
+/// 121 to 123 are reserved, see [`route_exit_reason`].
+pub const ROUTE_SCRIPT: &str = concat!(
+    "set -eu
 umask 077
-mode=$1
-repo=$2
-unit=$3
-shift 3
-exec 3<&0
-child=
-stop() {
-    if [ \"$mode\" = scope ]; then
-        /usr/bin/systemctl --user stop -- \"$unit.scope\" >/dev/null 2>&1 || :
-    elif [ -n \"$child\" ]; then
-        kill -TERM \"$child\" 2>/dev/null || :
-    fi
-}
-if [ \"$mode\" = scope ]; then
-    uid=$(/usr/bin/id -u)
-    if [ \"$uid\" -eq 0 ]; then
-        printf '%s\\n' 'mars-wsl-route: requires an ordinary non-root WSL user' >&2
-        exit 121
-    fi
-    export XDG_RUNTIME_DIR=\"/run/user/$uid\"
-    export DBUS_SESSION_BUS_ADDRESS=\"unix:path=$XDG_RUNTIME_DIR/bus\"
-    if ! /usr/bin/systemctl --user show-environment >/dev/null 2>&1; then
-        printf '%s\\n' 'mars-wsl-route: the guest systemd user manager is unreachable' >&2
-        exit 122
-    fi
-    /usr/bin/systemd-run --user --scope --quiet --collect -p Delegate=yes --unit=\"$unit\" --working-directory=\"$repo\" -- \"$@\" </dev/null 3<&- &
-else
-    \"$@\" </dev/null 3<&- &
+systemctl=/usr/bin/systemctl
+systemd_run=/usr/bin/systemd-run
+repo=$1
+unit=$2
+shift 2
+uid=$(/usr/bin/id -u)
+if [ \"$uid\" -eq 0 ]; then
+    printf '%s\\n' 'mars-wsl-route: requires an ordinary non-root WSL user' >&2
+    exit 121
 fi
-child=$!
-trap 'stop; exit 143' HUP INT TERM
+export XDG_RUNTIME_DIR=\"/run/user/$uid\"
+export DBUS_SESSION_BUS_ADDRESS=\"unix:path=$XDG_RUNTIME_DIR/bus\"
+if ! \"$systemctl\" --user show-environment >/dev/null 2>&1; then
+    printf '%s\\n' 'mars-wsl-route: the guest systemd user manager is unreachable' >&2
+    exit 122
+fi
+",
+    guest_stop_functions!(),
+    "expand=--expand-environment=no
+version=$(\"$systemd_run\" --version 2>/dev/null) || version=
+version=${version#systemd }
+version=${version%%[!0-9]*}
+if [ -n \"$version\" ] && [ \"$version\" -lt 254 ]; then
+    expand=
+fi
+cancelled=0
+trap 'cancelled=1' USR1 HUP INT TERM
+parent=$$
+exec 3<&0
 (
     while IFS= read -r _line; do :; done
-    stop
-) <&3 &
+    while kill -USR1 \"$parent\" 2>/dev/null; do nap; done
+) <&3 >/dev/null 2>&1 &
 watcher=$!
 exec 3<&-
+child=
+if [ \"$cancelled\" -eq 0 ]; then
+    \"$systemd_run\" --user --scope --quiet --collect -p Delegate=yes ${expand:+\"$expand\"} --unit=\"$unit\" --working-directory=\"$repo\" -- \"$@\" </dev/null &
+    child=$!
+fi
 status=0
-wait \"$child\" || status=$?
-trap - HUP INT TERM
+if [ \"$cancelled\" -eq 0 ]; then
+    if wait \"$child\"; then status=0; else status=$?; fi
+    # A reaped child exited by itself; only an interrupted wait leaves it ours.
+    if ! kill -0 \"$child\" 2>/dev/null; then
+        kill \"$watcher\" 2>/dev/null || :
+        exit \"$status\"
+    fi
+fi
 kill \"$watcher\" 2>/dev/null || :
-exit \"$status\"
-";
+if stop_scope \"$child\"; then
+    exit 143
+fi
+printf '%s\\n' \"mars-wsl-route: cannot confirm that $unit.scope stopped\" >&2
+exit 123
+"
+);
 
-/// Explicit guest-side fallback that stops one owned scope by unit name.
-pub const STOP_SCRIPT: &str = "set -eu
+/// Explicit guest-side fallback that stops one owned scope by unit name and
+/// exits 0 only once systemd confirms that it stopped.
+pub const STOP_SCRIPT: &str = concat!(
+    "set -eu
+systemctl=/usr/bin/systemctl
+unit=$1
 uid=$(/usr/bin/id -u)
 export XDG_RUNTIME_DIR=\"/run/user/$uid\"
 export DBUS_SESSION_BUS_ADDRESS=\"unix:path=$XDG_RUNTIME_DIR/bus\"
-exec /usr/bin/systemctl --user stop -- \"$1.scope\"
-";
+",
+    guest_stop_functions!(),
+    "if stop_scope; then
+    exit 0
+fi
+printf '%s\\n' \"mars-wsl-stop: cannot confirm that $unit.scope stopped\" >&2
+exit 1
+"
+);
 
 /// Reserved [`ROUTE_SCRIPT`] exit: the guest user is root.
 pub const EXIT_ROOT_USER: i32 = 121;
 /// Reserved [`ROUTE_SCRIPT`] exit: no reachable guest systemd user manager.
 pub const EXIT_NO_USER_MANAGER: i32 = 122;
+/// Reserved [`ROUTE_SCRIPT`] exit: a released launch whose scope could not be
+/// confirmed stopped.
+pub const EXIT_CLEANUP_UNCONFIRMED: i32 = 123;
 
 /// Actionable text for a reserved route precondition exit code.
 pub fn route_exit_reason(code: i32) -> Option<&'static str> {
@@ -138,6 +221,9 @@ pub fn route_exit_reason(code: i32) -> Option<&'static str> {
         ),
         EXIT_NO_USER_MANAGER => Some(
             "the guest systemd user manager is unreachable; enable systemd in /etc/wsl.conf, run loginctl enable-linger for the user, restart the distribution and rerun",
+        ),
+        EXIT_CLEANUP_UNCONFIRMED => Some(
+            "the guest could not confirm that the route's systemd scope stopped; inspect systemctl --user list-units 'mars-wsl-route-*' in the guest and stop any remaining unit",
         ),
         _ => None,
     }
@@ -246,9 +332,9 @@ pub struct LaunchSpec {
     pub argv: Vec<String>,
     pub output: LaunchOutput,
     pub timeout: Option<Duration>,
-    /// Explicit guest stop for the owned scope, used when closing the
-    /// lifetime pipe does not end the launch within the grace period.
-    pub stop_argv: Option<Vec<String>>,
+    /// Explicit guest stop for the owned scope. After any release it runs
+    /// and must confirm that the scope stopped.
+    pub stop_argv: Vec<String>,
 }
 
 /// How a supervised launch ended.
@@ -270,6 +356,11 @@ pub trait WslHost {
     /// Launches the final command without a new visible window, contained
     /// so that launcher exit, timeout and cancellation stop it.
     fn launch(&self, spec: &LaunchSpec) -> std::result::Result<LaunchOutcome, String>;
+    /// Runs [`LaunchSpec::stop_argv`]; succeeds only when the guest confirms
+    /// that the owned scope stopped.
+    fn stop(&self, argv: &[String]) -> std::result::Result<(), String> {
+        self.probe(argv).map(drop)
+    }
 }
 
 /// A started, contained launch as seen by [`supervise`].
@@ -283,18 +374,39 @@ pub(crate) trait RunningLaunch {
     fn terminate(&mut self) -> std::result::Result<(), String>;
 }
 
+/// Win32 `CREATE_NO_WINDOW`: a console child gets a console without a window.
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Creation flags for the final `wsl.exe`. With an attached console window
+/// the child shares it and opens none. Without one (a detached or scheduled
+/// process, or an MSYS/Cygwin pseudoterminal whose descriptors look like
+/// terminals while no Windows console is attached) a console child would
+/// otherwise get a new visible window, so it gets a hidden console instead.
+/// Redirected standard handles do not change the decision.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn console_creation_flags(console_window_attached: bool) -> u32 {
+    if console_window_attached {
+        0
+    } else {
+        CREATE_NO_WINDOW
+    }
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 const POLL: Duration = Duration::from_millis(25);
 
-/// Waits for `child`; on timeout or cancellation releases the guest, waits
-/// `grace`, then runs the explicit guest stop and terminates the containment.
+/// Waits for `child`. On timeout or cancellation it releases the guest,
+/// waits up to `grace` for the wrapper's own confirmed cleanup, then always
+/// runs the explicit, confirming guest stop and terminates the Windows side if
+/// it is still running. The outcome is returned only when the guest workload
+/// is confirmed stopped; otherwise the failure is reported.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn supervise(
     child: &mut dyn RunningLaunch,
     timeout: Option<Duration>,
     grace: Duration,
     cancelled: &dyn Fn() -> bool,
-    stop_guest: &mut dyn FnMut(),
+    stop_guest: &mut dyn FnMut() -> std::result::Result<(), String>,
 ) -> std::result::Result<LaunchOutcome, String> {
     let started = Instant::now();
     let outcome = loop {
@@ -311,14 +423,39 @@ pub(crate) fn supervise(
     };
     child.release();
     let released = Instant::now();
+    let mut wrapper = Ok(None);
     while released.elapsed() < grace {
-        if child.try_wait()?.is_some() {
-            return Ok(outcome);
+        match child.try_wait() {
+            Ok(None) => std::thread::sleep(POLL),
+            other => {
+                wrapper = other;
+                break;
+            }
         }
-        std::thread::sleep(POLL);
     }
-    stop_guest();
-    child.terminate()?;
+    // Confirm independently of the wrapper, which may have died or reported
+    // an unconfirmed cleanup.
+    let confirmed = stop_guest();
+    let terminated = match wrapper {
+        Ok(Some(_)) => Ok(()),
+        _ => child.terminate(),
+    };
+    let label = match outcome {
+        LaunchOutcome::TimedOut => "timeout",
+        _ => "cancellation",
+    };
+    if let Err(error) = confirmed {
+        let reported = match wrapper {
+            Ok(Some(EXIT_CLEANUP_UNCONFIRMED)) => {
+                "; the guest wrapper also could not confirm that its scope stopped"
+            }
+            _ => "",
+        };
+        return Err(format!(
+            "after {label}, the guest workload could not be confirmed stopped: {error}{reported}"
+        ));
+    }
+    terminated.map_err(|error| format!("after {label}, {error}"))?;
     Ok(outcome)
 }
 
@@ -495,16 +632,8 @@ fn is_run_command(arguments: &[String]) -> bool {
         || (matches!(words.as_slice(), ["run", ..]) && !is_plan_command(arguments))
 }
 
-fn is_doctor_command(arguments: &[String]) -> bool {
-    arguments.first().is_some_and(|first| first == "doctor")
-}
-
-/// Supervised runs and doctor execute in the delegated scope they require.
-fn uses_scope(arguments: &[String]) -> bool {
-    is_run_command(arguments) || is_doctor_command(arguments)
-}
-
-/// Builds the fixed, shell-free `wsl.exe` command line.
+/// Builds the fixed, shell-free `wsl.exe` command line. Every command runs
+/// in the named delegated scope so cancellation reaches all descendants.
 fn launch_command(
     distro: &str,
     repo: &str,
@@ -513,11 +642,6 @@ fn launch_command(
     state_dir: Option<&str>,
     unit: &str,
 ) -> Vec<String> {
-    let mode = if uses_scope(arguments) {
-        "scope"
-    } else {
-        "direct"
-    };
     let mut argv = strings(&[
         WSL,
         "--distribution",
@@ -529,7 +653,6 @@ fn launch_command(
         "-c",
         ROUTE_SCRIPT,
         "mars-wsl-route",
-        mode,
         repo,
         unit,
         mars,
@@ -1104,7 +1227,7 @@ pub fn execute(
         ),
         output: request.output,
         timeout: request.timeout,
-        stop_argv: uses_scope(&request.arguments).then(|| stop_command(distro, &unit)),
+        stop_argv: stop_command(distro, &unit),
     })
     .map_err(Refusal)
 }

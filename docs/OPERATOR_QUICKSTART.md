@@ -128,21 +128,31 @@ The native route adds the following:
   refuses a missing, ambiguous or WSL1 distribution.
 - It resolves `wsl.exe` from the OS system directory (`GetSystemDirectoryW`),
   never from `PATH` or `SystemRoot`.
-- `run` and `doctor` run in a uniquely named delegated systemd user scope, so
-  doctor observes the containment context that supervised runs use.
-- Every `wsl.exe` process starts suspended inside a private kill-on-close
-  Windows Job Object. If containment fails, the route refuses the launch.
+- Every routed command runs in a uniquely named delegated systemd user
+  scope, so doctor observes the containment context that supervised runs use
+  and cancellation reaches every descendant. The guest therefore needs an
+  ordinary default user and a reachable systemd user manager for every
+  routed command. `--expand-environment=no` (systemd 254 and later) keeps the
+  validated executable and arguments literal, including `$` characters.
+- Every `wsl.exe` process is created directly inside a private kill-on-close
+  Windows Job Object (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) and inherits only its
+  three standard handles. If containment fails, the route refuses the launch.
 - The guest wrapper watches a lifetime pipe held only by the launcher. When
   the launcher exits, `--timeout SECONDS` expires or Ctrl+C or console close
-  cancels it, the wrapper stops the owned scope (or the direct child). If the
-  guest does not exit within the grace period, the launcher runs an explicit
-  `systemctl --user stop` for that unit and then terminates the job. Unrelated
-  WSL sessions and scopes are left alone.
+  cancels it, the wrapper stops the owned scope and confirms through systemd
+  that it stopped, escalating to `SIGKILL`. A release that arrives before the
+  scope exists prevents the start. The launcher then always runs an explicit,
+  confirming `systemctl --user stop` for that unit and terminates the job if
+  `wsl.exe` is still running. If the guest workload cannot be confirmed
+  stopped, `mars wsl exec` fails and names the unit. Unrelated WSL sessions
+  and scopes are left alone.
 
 Timeouts exit with status 124 and cancellations with 130. Exits 121 (root
-guest user) and 122 (unreachable guest systemd user manager) are reserved for
-route preconditions and print their remedy. Children start without a new
-console window (`CREATE_NO_WINDOW` when no console is attached). The native
+guest user), 122 (unreachable guest systemd user manager) and 123 (a
+released scope that the guest could not confirm stopped) are reserved and
+print their remedy. Children never open a new console window: they share an
+attached console window, and otherwise start with `CREATE_NO_WINDOW`, also
+under MSYS/Cygwin pseudoterminals and with redirected output. The native
 identity is this executable's own build identity, so `--windows-mars` does not
 apply. On non-Windows hosts `mars wsl plan` still validates a route and
 `mars wsl exec` refuses. The Python launcher remains supported but has no

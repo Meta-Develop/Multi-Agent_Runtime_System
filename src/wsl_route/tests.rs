@@ -87,9 +87,9 @@ impl WslHost for FakeHost {
     }
 }
 
-/// Splits a launch into (mode, repo, unit, guest command) after checking the
-/// fixed `wsl.exe` prefix and the bound guest wrapper.
-fn guest(argv: &[String]) -> (&str, &str, &str, &[String]) {
+/// Splits a launch into (repo, unit, guest command) after checking the fixed
+/// `wsl.exe` prefix and the bound guest wrapper.
+fn guest(argv: &[String]) -> (&str, &str, &[String]) {
     assert_eq!(argv[0], "wsl.exe");
     assert_eq!(argv[1..3], ["--distribution", "ExampleLinux"]);
     assert_eq!(argv[3], "--cd");
@@ -97,10 +97,10 @@ fn guest(argv: &[String]) -> (&str, &str, &str, &[String]) {
     assert_eq!(argv[8], ROUTE_SCRIPT);
     assert_eq!(argv[9], "mars-wsl-route");
     assert_eq!(
-        argv[11], argv[4],
+        argv[10], argv[4],
         "scope working directory is the --cd path"
     );
-    (&argv[10], &argv[11], &argv[12], &argv[13..])
+    (&argv[10], &argv[11], &argv[12..])
 }
 
 fn request(repo: &str, arguments: &[&str]) -> RouteRequest {
@@ -137,12 +137,9 @@ fn windows_plan_maps_drive_and_warns_without_probes() {
     .expect("plan");
     assert_eq!(plan.repo, "/mnt/c/projects/example");
     assert_eq!(plan.translation, "unverified_standard_drive_mapping");
-    let (mode, repo, unit, command) = guest(&plan.argv);
+    let (repo, unit, command) = guest(&plan.argv);
     // Doctor runs in the delegated scope it checks, as supervised runs do.
-    assert_eq!(
-        (mode, repo, unit),
-        ("scope", "/mnt/c/projects/example", PLANNED_UNIT)
-    );
+    assert_eq!((repo, unit), ("/mnt/c/projects/example", PLANNED_UNIT));
     assert_eq!(command, [GUEST, "doctor", "--repo", ".", "--json"]);
     assert_eq!(plan.warnings.len(), 1);
     assert_eq!(plan.warnings[0].code, "drvfs_9p_repository");
@@ -182,32 +179,28 @@ fn run_plan_uses_fixed_scope_script_and_global_state_selector() {
     let plan = plan(&routed).expect("plan");
     assert!(plan.warnings.is_empty());
     assert_eq!(plan.translation, "declared_linux_path");
-    let (mode, repo, _, command) = guest(&plan.argv);
-    assert_eq!((mode, repo), ("scope", "/srv/projects/example"));
-    assert!(ROUTE_SCRIPT
-        .contains("systemd-run --user --scope --quiet --collect -p Delegate=yes --unit=\"$unit\""));
+    let (repo, _, command) = guest(&plan.argv);
+    assert_eq!(repo, "/srv/projects/example");
+    assert!(ROUTE_SCRIPT.contains(
+        "\"$systemd_run\" --user --scope --quiet --collect -p Delegate=yes ${expand:+\"$expand\"} --unit=\"$unit\""
+    ));
     assert_eq!(command[..3], [GUEST, "--state-dir", "/var/lib/mars/state"]);
     assert_eq!(plan.argv.last().map(String::as_str), Some("$(id)"));
 }
 
 #[test]
-fn dry_runs_skip_the_runtime_scope() {
+fn every_command_runs_in_the_owned_scope_with_a_confirming_stop() {
     for arguments in [
         &["plan", "goal.json"][..],
         &["run", "--dry-run", "plan.json"],
-        &["run", "plan.json", "--dry-run"],
         &["supervise", "plan", "goal.json"],
+        &["status", "--run", "r1"],
+        &["--version"],
     ] {
         let plan = plan(&request("/srv/example", arguments)).expect("plan");
-        let (mode, _, _, command) = guest(&plan.argv);
-        assert_eq!(
-            (mode, command[0].as_str()),
-            ("direct", GUEST),
-            "{arguments:?}"
-        );
+        let (_, unit, command) = guest(&plan.argv);
+        assert_eq!((unit, command[0].as_str()), (PLANNED_UNIT, GUEST));
     }
-    let live = plan(&request("/srv/example", &["run", "-x", "--dry-run"])).expect("plan");
-    assert_eq!(guest(&live.argv).0, "scope");
 }
 
 #[test]
@@ -364,20 +357,22 @@ fn execute_translates_resolves_checks_parity_and_preserves_exit_code() {
     assert_eq!(probes[3][4], "/usr/local/bin/mars");
     assert_eq!(probes[4].last().map(String::as_str), Some("--help"));
     let specs = host.specs.borrow();
-    let (mode, repo, unit, command) = guest(&specs[0].argv);
-    assert_eq!((mode, repo), ("direct", "/mnt/c/projects/example"));
+    let (repo, unit, command) = guest(&specs[0].argv);
+    assert_eq!(repo, "/mnt/c/projects/example");
     assert!(unit.starts_with("mars-wsl-route-") && unit != PLANNED_UNIT);
     assert_eq!(command, ["/usr/local/bin/mars", "status", "--run", "r1"]);
     assert_eq!(specs[0].timeout, Some(Duration::from_secs(30)));
-    assert_eq!(specs[0].stop_argv, None, "direct launches own no scope");
+    let stop = &specs[0].stop_argv;
+    assert_eq!(stop[stop.len() - 3..], [STOP_SCRIPT, "mars-wsl-stop", unit]);
 }
 
 #[test]
-fn doctor_and_runs_launch_in_a_named_scope_with_an_explicit_stop() {
+fn launches_use_fresh_named_scopes_with_an_explicit_stop() {
     let host = FakeHost::default();
     for arguments in [
         &["doctor", "--repo", ".", "--json"][..],
         &["run", "plan.json"],
+        &["status"],
     ] {
         assert_eq!(
             run(&request("/srv/example", arguments), &host).0,
@@ -387,17 +382,18 @@ fn doctor_and_runs_launch_in_a_named_scope_with_an_explicit_stop() {
     let specs = host.specs.borrow();
     let mut units = Vec::new();
     for spec in specs.iter() {
-        let (mode, _, unit, _) = guest(&spec.argv);
-        assert_eq!(mode, "scope");
+        let (_, unit, _) = guest(&spec.argv);
         let suffix = unit.strip_prefix("mars-wsl-route-").expect("unit prefix");
         assert_eq!(suffix.len(), 24);
         assert!(suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        let stop = spec.stop_argv.as_ref().expect("scope stop");
+        let stop = &spec.stop_argv;
         assert_eq!(stop[..3], ["wsl.exe", "--distribution", "ExampleLinux"]);
         assert_eq!(stop[stop.len() - 3..], [STOP_SCRIPT, "mars-wsl-stop", unit]);
         units.push(unit.to_string());
     }
-    assert_ne!(units[0], units[1], "every launch owns a fresh scope");
+    units.sort();
+    units.dedup();
+    assert_eq!(units.len(), 3, "every launch owns a fresh scope");
 }
 
 #[test]
@@ -458,6 +454,9 @@ fn reserved_route_exits_name_their_remedy() {
     assert!(route_exit_reason(EXIT_ROOT_USER).is_some_and(|text| text.contains("non-root")));
     assert!(route_exit_reason(EXIT_NO_USER_MANAGER)
         .is_some_and(|text| text.contains("systemd user manager")));
+    assert!(
+        route_exit_reason(EXIT_CLEANUP_UNCONFIRMED).is_some_and(|text| text.contains("list-units"))
+    );
     assert_eq!(route_exit_reason(0), None);
     assert_eq!(route_exit_reason(1), None);
 }
@@ -466,15 +465,16 @@ fn reserved_route_exits_name_their_remedy() {
 struct FakeLaunch {
     /// Polls until the child exits by itself; None never exits.
     exits_after: Option<usize>,
-    /// Polls after release until the guest watcher ends the launch.
-    exits_after_release: Option<usize>,
+    /// Polls after release until the guest wrapper ends the launch, and the
+    /// status it reports.
+    exits_after_release: Option<(usize, i32)>,
     polls: usize,
     released_at: Option<usize>,
     terminated: bool,
 }
 
 impl FakeLaunch {
-    fn new(exits_after: Option<usize>, exits_after_release: Option<usize>) -> Self {
+    fn new(exits_after: Option<usize>, exits_after_release: Option<(usize, i32)>) -> Self {
         Self {
             exits_after,
             exits_after_release,
@@ -488,12 +488,13 @@ impl FakeLaunch {
 impl RunningLaunch for FakeLaunch {
     fn try_wait(&mut self) -> std::result::Result<Option<i32>, String> {
         self.polls += 1;
-        let natural = self.exits_after.is_some_and(|after| self.polls > after);
-        let released = matches!(
-            (self.released_at, self.exits_after_release),
-            (Some(at), Some(after)) if self.polls > at + after
-        );
-        Ok((natural || released).then_some(if natural { 3 } else { 143 }))
+        if self.exits_after.is_some_and(|after| self.polls > after) {
+            return Ok(Some(3));
+        }
+        Ok(match (self.released_at, self.exits_after_release) {
+            (Some(at), Some((after, code))) if self.polls > at + after => Some(code),
+            _ => None,
+        })
     }
 
     fn release(&mut self) {
@@ -507,55 +508,240 @@ impl RunningLaunch for FakeLaunch {
 }
 
 #[test]
-fn supervision_releases_then_stops_the_guest_and_terminates_on_timeout_or_cancel() {
+fn supervision_always_confirms_the_guest_stop_after_release() {
     let grace = Duration::from_millis(200);
     let mut stops = 0;
     let mut child = FakeLaunch::new(Some(2), None);
-    let outcome = supervise(&mut child, None, grace, &|| false, &mut || stops += 1);
+    let outcome = supervise(&mut child, None, grace, &|| false, &mut || {
+        stops += 1;
+        Ok(())
+    });
     assert_eq!(outcome, Ok(LaunchOutcome::Exited(3)));
     assert_eq!(
         (child.released_at, child.terminated, stops),
         (None, false, 0)
     );
 
-    // Timeout: the closed lifetime pipe lets the guest watcher end the launch.
-    let mut child = FakeLaunch::new(None, Some(1));
+    // Timeout: the wrapper confirms its own cleanup; the explicit stop still
+    // confirms independently, and nothing remains to terminate.
+    let mut child = FakeLaunch::new(None, Some((1, 143)));
     let outcome = supervise(
         &mut child,
         Some(Duration::from_millis(50)),
         grace,
         &|| false,
-        &mut || stops += 1,
+        &mut || {
+            stops += 1;
+            Ok(())
+        },
     );
     assert_eq!(outcome, Ok(LaunchOutcome::TimedOut));
     assert!(child.released_at.is_some());
-    assert_eq!((child.terminated, stops), (false, 0));
+    assert_eq!((child.terminated, stops), (false, 1));
 
-    // Cancellation with an unresponsive guest: explicit stop, then terminate.
+    // Cancellation with an unresponsive wrapper: explicit stop, then terminate.
     let mut child = FakeLaunch::new(None, None);
-    let outcome = supervise(&mut child, None, grace, &|| true, &mut || stops += 1);
+    let outcome = supervise(&mut child, None, grace, &|| true, &mut || {
+        stops += 1;
+        Ok(())
+    });
     assert_eq!(outcome, Ok(LaunchOutcome::Cancelled));
-    assert!(child.released_at.is_some());
-    assert_eq!((child.terminated, stops), (true, 1));
+    assert_eq!((child.terminated, stops), (true, 2));
+
+    // The wrapper reports an unconfirmed cleanup but the explicit stop
+    // confirms it: the outcome stands.
+    let mut child = FakeLaunch::new(None, Some((1, EXIT_CLEANUP_UNCONFIRMED)));
+    let outcome = supervise(&mut child, None, grace, &|| true, &mut || Ok(()));
+    assert_eq!(outcome, Ok(LaunchOutcome::Cancelled));
+
+    // Neither the wrapper nor the explicit stop confirms: report failure.
+    let mut child = FakeLaunch::new(None, Some((1, EXIT_CLEANUP_UNCONFIRMED)));
+    let error = supervise(&mut child, None, grace, &|| true, &mut || {
+        Err("scope still active".into())
+    })
+    .expect_err("unconfirmed cleanup is reported");
+    assert!(error.contains("after cancellation"), "{error}");
+    assert!(error.contains("could not be confirmed stopped"), "{error}");
+    assert!(error.contains("scope still active"), "{error}");
+    assert!(error.contains("wrapper also"), "{error}");
+    assert!(!child.terminated, "the wrapper already exited");
+
+    // A hung wrapper and a failed stop: the Windows side is still terminated.
+    let mut child = FakeLaunch::new(None, None);
+    let error = supervise(
+        &mut child,
+        Some(Duration::from_millis(20)),
+        grace,
+        &|| false,
+        &mut || Err("user manager unreachable".into()),
+    )
+    .expect_err("unconfirmed cleanup is reported");
+    assert!(error.contains("after timeout"), "{error}");
+    assert!(child.terminated);
 }
 
-/// Runs the guest wrapper in `direct` mode with a held lifetime pipe.
+#[test]
+fn only_an_attached_console_window_is_shared() {
+    assert_eq!(console_creation_flags(true), 0);
+    assert_eq!(console_creation_flags(false), CREATE_NO_WINDOW);
+}
+
+#[test]
+fn guest_scripts_disable_expansion_and_confirm_the_stop() {
+    for script in [ROUTE_SCRIPT, STOP_SCRIPT] {
+        assert!(script.contains("--user show -p ActiveState --value -- \"$unit.scope\""));
+        assert!(script.contains("--user kill --signal=SIGKILL -- \"$unit.scope\""));
+        assert!(
+            !script.contains("|| :\n}\n"),
+            "the stop result is never discarded"
+        );
+    }
+    assert!(ROUTE_SCRIPT.contains("expand=--expand-environment=no"));
+    assert!(ROUTE_SCRIPT.contains("[ \"$version\" -lt 254 ]"));
+    // The watcher starts before the workload, which starts only if no release
+    // was observed.
+    let watcher = ROUTE_SCRIPT.find("watcher=$!").expect("watcher");
+    let start = ROUTE_SCRIPT
+        .find("\"$systemd_run\" --user --scope")
+        .expect("start");
+    assert!(watcher < start);
+    assert!(ROUTE_SCRIPT[watcher..start].contains("if [ \"$cancelled\" -eq 0 ]; then"));
+}
+
+/// Guest wrapper runs against recorded stand-ins for `systemctl` and
+/// `systemd-run`, which model scope registration, `$` expansion on systemd
+/// 254 and later, and the scope's active state.
 #[cfg(unix)]
-fn guest_wrapper(command: &[&str]) -> std::process::Child {
-    std::process::Command::new("/bin/sh")
-        .args(["-c", ROUTE_SCRIPT, "mars-wsl-route", "direct", "/", "unit"])
-        .args(command)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn sh")
+struct GuestStubs {
+    dir: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl GuestStubs {
+    fn new(version: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().display().to_string();
+        let systemd_run = format!(
+            r#"#!/bin/sh
+d='{root}'
+if [ "$1" = --version ]; then
+    printf 'systemd %s (stub)\n' "$(cat "$d/version")"
+    exit 0
+fi
+printf '%s\n' "$@" > "$d/run.args"
+expand=yes
+while [ $# -gt 0 ]; do
+    case $1 in
+        --expand-environment=no) expand=no ;;
+        --) shift; break ;;
+    esac
+    shift
+done
+if [ -e "$d/delay" ]; then sleep "$(cat "$d/delay")"; fi
+printf '%s\n' $$ > "$d/scope.pid"
+release=$(cat "$d/version")
+case $release in *[!0-9]* | '') release=999 ;; esac
+if [ "$release" -ge 254 ] && [ "$expand" = yes ]; then
+    for value; do
+        shift
+        case $value in
+            *'$'*) set -- "$@" EXPANDED ;;
+            *) set -- "$@" "$value" ;;
+        esac
+    done
+fi
+exec "$@"
+"#
+        );
+        let systemctl = format!(
+            r#"#!/bin/sh
+d='{root}'
+printf '%s\n' "$*" >> "$d/systemctl.log"
+alive() {{
+    pid=$(cat "$d/scope.pid" 2>/dev/null) || return 1
+    state=$(ps -o stat= -p "$pid" 2>/dev/null) || return 1
+    case $state in Z* | '') return 1 ;; esac
+}}
+case $2 in
+    show-environment) exit 0 ;;
+    show)
+        if [ -e "$d/stuck" ] || alive; then echo active; else echo inactive; fi ;;
+    stop)
+        if [ ! -e "$d/stuck" ] && alive; then kill -TERM "$pid"; fi ;;
+    kill)
+        if [ ! -e "$d/stuck" ] && alive; then kill -KILL "$pid"; fi ;;
+esac
+exit 0
+"#
+        );
+        for (name, body) in [("systemd-run", systemd_run), ("systemctl", systemctl)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).expect("write stub");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub");
+        }
+        std::fs::write(dir.path().join("version"), version).expect("version");
+        Self { dir }
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.path(name)).unwrap_or_default()
+    }
+
+    fn script(&self, script: &str) -> String {
+        let root = self.dir.path().display();
+        let stubbed = script
+            .replacen(
+                "systemctl=/usr/bin/systemctl\n",
+                &format!("systemctl='{root}/systemctl'\n"),
+                1,
+            )
+            .replacen(
+                "systemd_run=/usr/bin/systemd-run\n",
+                &format!("systemd_run='{root}/systemd-run'\n"),
+                1,
+            );
+        assert!(
+            !stubbed.contains("=/usr/bin/systemctl"),
+            "stubbed systemctl"
+        );
+        stubbed
+    }
+
+    /// Starts the wrapper with a held lifetime pipe, or none at all.
+    fn route(&self, held: bool, command: &[&str]) -> std::process::Child {
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(self.script(ROUTE_SCRIPT))
+            .args(["mars-wsl-route", "/", "mars-wsl-route-test"])
+            .args(command)
+            .stdin(if held {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sh")
+    }
+}
+
+#[cfg(unix)]
+fn ordinary_user() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() != 0 }
 }
 
 #[cfg(unix)]
 fn wait_bounded(child: &mut std::process::Child) -> Option<std::process::ExitStatus> {
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(10) {
+    while started.elapsed() < Duration::from_secs(20) {
         if let Some(status) = child.try_wait().expect("wait") {
             return Some(status);
         }
@@ -567,43 +753,157 @@ fn wait_bounded(child: &mut std::process::Child) -> Option<std::process::ExitSta
 
 #[cfg(unix)]
 #[test]
-fn guest_wrapper_preserves_exit_status_and_stops_when_the_launcher_goes_away() {
-    let mut finished = guest_wrapper(&["/bin/sh", "-c", "exit 7"]);
-    let status = wait_bounded(&mut finished).expect("exits");
-    assert_eq!(status.code(), Some(7));
+fn guest_wrapper_preserves_literal_dollars_through_the_scope() {
+    if !ordinary_user() {
+        return;
+    }
+    for (version, flag) in [("255", true), ("253", false), ("unknown", true)] {
+        let stubs = GuestStubs::new(version);
+        let tools = stubs.path("bin$HOME ${PATH}");
+        std::fs::create_dir(&tools).expect("mkdir");
+        let output = stubs.path("argv.out");
+        let record = tools.join("record");
+        std::fs::write(
+            &record,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                output.display()
+            ),
+        )
+        .expect("write record");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let executable = record.to_str().expect("UTF-8");
+        let mut child = stubs.route(true, &[executable, "$HOME", "${PATH}", "a$(id)b", "$"]);
+        let status = wait_bounded(&mut child).expect("exits");
+        assert_eq!(status.code(), Some(0), "{version}");
+        assert_eq!(
+            stubs.read("argv.out"),
+            "$HOME\n${PATH}\na$(id)b\n$\n",
+            "{version}"
+        );
+        let arguments = stubs.read("run.args");
+        assert_eq!(
+            arguments
+                .lines()
+                .any(|line| line == "--expand-environment=no"),
+            flag,
+            "{version}: {arguments}"
+        );
+        assert!(arguments
+            .lines()
+            .any(|line| line == "--unit=mars-wsl-route-test"));
+    }
+}
 
-    let mut held = guest_wrapper(&["sleep", "60"]);
-    std::thread::sleep(Duration::from_millis(300));
+#[cfg(unix)]
+#[test]
+fn guest_wrapper_preserves_exit_status_and_confirms_the_stop_on_release() {
+    if !ordinary_user() {
+        return;
+    }
+    let stubs = GuestStubs::new("255");
+    let mut finished = stubs.route(true, &["/bin/sh", "-c", "exit 7"]);
+    assert_eq!(wait_bounded(&mut finished).expect("exits").code(), Some(7));
+    assert!(
+        !stubs.read("systemctl.log").contains(" stop "),
+        "no stop after a natural exit"
+    );
+
+    let stubs = GuestStubs::new("255");
+    let mut held = stubs.route(true, &["sleep", "60"]);
+    std::thread::sleep(Duration::from_millis(500));
     assert!(held.try_wait().expect("wait").is_none(), "pipe still held");
     // Closing the pipe models launcher exit, timeout or cancellation.
     drop(held.stdin.take());
-    let status = wait_bounded(&mut held).expect("watcher stopped the workload");
-    assert!(!status.success());
+    let status = wait_bounded(&mut held).expect("the wrapper stopped the workload");
+    assert_eq!(status.code(), Some(143));
+    let log = stubs.read("systemctl.log");
+    assert!(
+        log.contains("--user stop --no-block -- mars-wsl-route-test.scope"),
+        "{log}"
+    );
+    assert!(log.contains("--user show -p ActiveState --value -- mars-wsl-route-test.scope"));
+}
 
-    if !std::path::Path::new("/usr/bin/systemctl").exists() {
-        let mut scoped = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                ROUTE_SCRIPT,
-                "mars-wsl-route",
-                "scope",
-                "/",
-                "unit",
-                "true",
-            ])
-            .stdin(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn sh");
-        let status = wait_bounded(&mut scoped).expect("exits");
-        // SAFETY: geteuid has no preconditions.
-        let expected = if unsafe { libc::geteuid() } == 0 {
-            EXIT_ROOT_USER
-        } else {
-            EXIT_NO_USER_MANAGER
-        };
-        assert_eq!(status.code(), Some(expected));
+#[cfg(unix)]
+#[test]
+fn guest_wrapper_never_starts_a_launch_released_before_its_scope_exists() {
+    if !ordinary_user() {
+        return;
     }
+    let stubs = GuestStubs::new("255");
+    // Scope registration takes a second; the pipe is already closed.
+    std::fs::write(stubs.path("delay"), "1").expect("delay");
+    let marker = stubs.path("started");
+    let touch = format!("touch '{}'", marker.display());
+    let mut released = stubs.route(false, &["/bin/sh", "-c", &touch]);
+    let status = wait_bounded(&mut released).expect("exits");
+    assert_eq!(status.code(), Some(143));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!marker.exists(), "a released launch never starts late");
+}
+
+#[cfg(unix)]
+#[test]
+fn guest_cleanup_failure_is_reported_not_ignored() {
+    if !ordinary_user() {
+        return;
+    }
+    let stubs = GuestStubs::new("255");
+    std::fs::write(stubs.path("stuck"), "").expect("stuck");
+    let mut held = stubs.route(true, &["sleep", "60"]);
+    std::thread::sleep(Duration::from_millis(300));
+    drop(held.stdin.take());
+    let status = wait_bounded(&mut held).expect("exits after bounded retries");
+    assert_eq!(status.code(), Some(EXIT_CLEANUP_UNCONFIRMED));
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut held.stderr.take().expect("stderr"), &mut stderr)
+        .expect("read stderr");
+    assert!(stderr.contains("cannot confirm"), "{stderr}");
+    assert!(stubs
+        .read("systemctl.log")
+        .contains("kill --signal=SIGKILL"));
+
+    let stop = |stubs: &GuestStubs| {
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(stubs.script(STOP_SCRIPT))
+            .args(["mars-wsl-stop", "mars-wsl-route-test"])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run stop")
+    };
+    assert_eq!(stop(&stubs).code(), Some(1), "a stuck scope fails the stop");
+    std::fs::remove_file(stubs.path("stuck")).expect("unstick");
+    assert!(
+        stop(&stubs).success(),
+        "an absent scope is confirmed stopped"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn guest_wrapper_requires_an_ordinary_user_and_a_user_manager() {
+    if std::path::Path::new("/usr/bin/systemctl").exists() {
+        return;
+    }
+    let mut scoped = std::process::Command::new("/bin/sh")
+        .args(["-c", ROUTE_SCRIPT, "mars-wsl-route", "/", "unit", "true"])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn sh");
+    let status = wait_bounded(&mut scoped).expect("exits");
+    let expected = if ordinary_user() {
+        EXIT_NO_USER_MANAGER
+    } else {
+        EXIT_ROOT_USER
+    };
+    assert_eq!(status.code(), Some(expected));
 }
 
 #[test]

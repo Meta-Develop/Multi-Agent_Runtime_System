@@ -295,7 +295,7 @@ fn invalid_or_oversized_checkpoints_fail_closed() {
         .unwrap();
     // Rewrite in place so the file keeps its private owner and access.
     let rewrite = |text: &str| {
-        let mut file = OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .write(true)
             .truncate(true)
             .open(store.path())
@@ -361,4 +361,35 @@ fn symlinked_ancestors_cannot_escape_the_boundary() {
         .unwrap_err();
     assert!(format!("{error:#}").contains("must be inside"), "{error:#}");
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[test]
+fn transactions_stay_on_the_verified_directory_when_an_ancestor_is_swapped() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store_in(root.path(), "state/mars/first-run.json");
+    let anchored = store.anchor(true).unwrap().expect("created");
+    let ancestor = root.path().join("state");
+    let moved = root.path().join("moved");
+    let swapped = std::fs::rename(&ancestor, &moved);
+    if cfg!(windows) {
+        // The pinned chain cannot be renamed while the transaction holds it.
+        assert!(swapped.is_err(), "a pinned ancestor was renamed");
+        return;
+    }
+    swapped.unwrap();
+    // A different directory now occupies the verified path.
+    std::fs::create_dir_all(ancestor.join("mars")).unwrap();
+    let lock = anchored.open_lock(&store.lock_name()).unwrap();
+    drop(lock);
+    let checkpoint = FirstRunCheckpoint::new(HostPlatform::Linux);
+    store.write(&anchored, &checkpoint).unwrap();
+    let verified = moved.join("mars");
+    assert!(verified.join(FILE_NAME).is_file());
+    assert!(verified.join("first-run.json.lock").is_file());
+    assert_eq!(
+        std::fs::read_dir(ancestor.join("mars")).unwrap().count(),
+        0,
+        "nothing reached the swapped-in directory"
+    );
+    assert_eq!(store.load_file(&anchored).unwrap(), Some(checkpoint));
 }
