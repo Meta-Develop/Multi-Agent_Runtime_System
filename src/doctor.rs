@@ -538,6 +538,29 @@ pub(crate) fn run(repo: &Path, json: bool) -> Result<()> {
     write_report(&collect(repo), json, &mut std::io::stdout())
 }
 
+/// Renders the same report as [`run`] but returns the FAIL row ids instead of
+/// failing, so first-run setup can record an observed outcome.
+pub(crate) fn report_failures(
+    repo: &Path,
+    json: bool,
+    output: &mut impl Write,
+) -> Result<Vec<&'static str>> {
+    let report = evaluate(&collect(repo));
+    render(&report, json, output)?;
+    output.flush()?;
+    Ok(failing_ids(&report))
+}
+
+fn failing_ids(report: &Report) -> Vec<&'static str> {
+    report
+        .checks
+        .iter()
+        .chain(&report.storage.checks)
+        .filter(|row| row.status == Status::Fail)
+        .map(|row| row.id)
+        .collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -584,6 +607,25 @@ pub(crate) mod tests {
         "catalogs",
         "launch_configuration",
     ];
+
+    #[test]
+    fn failing_ids_cover_every_fail_row_for_setup_outcomes() {
+        let mut snapshot = healthy_doctor_snapshot();
+        snapshot.repository = Err("not a Git checkout".into());
+        snapshot.linux = false;
+        let report = evaluate(&snapshot);
+        let ids = failing_ids(&report);
+        assert!(ids.contains(&"repository"), "{ids:?}");
+        assert!(ids.contains(&"platform"), "{ids:?}");
+        assert_eq!(report.has_failures, !ids.is_empty());
+        let expected = report
+            .checks
+            .iter()
+            .chain(&report.storage.checks)
+            .filter(|row| row.status == Status::Fail)
+            .count();
+        assert_eq!(ids.len(), expected);
+    }
 
     pub(super) fn healthy_doctor_snapshot() -> Snapshot {
         Snapshot {

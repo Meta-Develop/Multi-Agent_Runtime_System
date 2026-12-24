@@ -27,7 +27,9 @@ Keep credentials in the provider's supported sign-in storage, never in setup JSO
 
 ## Follow the ordered plan
 
-`first_run::FirstRunCheckpoint::new(platform)` plans these steps:
+`mars setup start` creates the plan for this host (`--platform windows-wsl2`,
+`linux` or `macos-interim` overrides detection); the library entry point is
+`first_run::FirstRunCheckpoint::new(platform)`. The steps are:
 
 1. `DetectPrerequisites`: identify missing prerequisites and required approvals.
 2. `PrepareExecutionBackend`: prepare and verify the selected Linux backend.
@@ -37,15 +39,42 @@ Keep credentials in the provider's supported sign-in storage, never in setup JSO
 6. `FirstReviewedTask`: follow the [operator quickstart](OPERATOR_QUICKSTART.md)
    for a bounded task and record its independently reviewed result.
 
-This PR supplies an offline library planner, not a setup CLI or installer.
-Its guidance performs no OS changes, process launches, network access or deletion.
-The integrating caller performs each operation and records observed outcomes.
+`mars setup` records observed outcomes; it is not an installer. Apart from
+`mars setup doctor`, it performs no OS changes, process launches, network access
+or deletion. The operator (or GUI) performs each operation and records it:
+
+```text
+mars setup start
+mars setup status [--json]
+mars setup record STEP --completed SUMMARY
+mars setup record STEP --needs-user-action os-approval|system-restart|provider-sign-in|repository-selection --instructions TEXT
+mars setup record STEP --blocked REASON
+mars setup confirm STEP --action KIND --summary TEXT
+mars setup clear STEP
+mars setup select-repository ABSOLUTE_PATH
+mars setup doctor [--distro NAME] [--wsl-mars PATH]
+mars setup check-uninstall-plan PLAN.json
+```
+
+`STEP` is the kebab-case step name, for example `detect-prerequisites` or
+`run-doctor-check`. `mars setup doctor` runs doctor against the selected
+repository and records `RunDoctorCheck` as completed when no FAIL row remains,
+or as blocked with the FAIL row ids. On Windows it runs the guest doctor through
+`mars wsl exec`; on Linux and macOS it runs the local doctor. Native macOS doctor
+fails the `platform` row, so on the interim macOS route run setup inside the
+Linux coordinator instead.
 
 ## Resume after interruption
 
-The caller saves `to_json()` output atomically in owner-private persistent
-storage after every successful transition and before handing control to a
-user. Keep the checkpoint outside temporary directories. Reopen it with
+`mars setup` saves the checkpoint atomically after every successful transition
+in owner-private persistent storage: `%LOCALAPPDATA%\MARS\first-run.json` on
+Windows, `~/Library/Application Support/MARS/first-run.json` on macOS, and
+`$XDG_STATE_HOME/mars/first-run.json` (default `~/.local/state/mars`) on Linux.
+`--checkpoint FILE` overrides the path. On Unix the directory must be owned by
+the user with mode `0700`, the file `0600`; symbolic links, oversized files and
+invalid checkpoints are refused rather than replaced. `mars setup start` resumes
+an existing checkpoint unchanged. Library callers save `to_json()` output the
+same way. Keep the checkpoint outside temporary directories. Reopen it with
 `from_json()` after reboot, sign-in or interruption; schema version 1 rejects
 unknown fields, invalid paths, reordered/duplicate steps and inconsistent progress.
 Directly constructed or deserialized public fields require `validate()` too.
@@ -65,7 +94,8 @@ reconcile the external operation's actual state before retrying it.
 
 ## Safe upgrade and uninstall
 
-Use `UninstallPlan` to declare MARS-owned runtime, cache and temporary roots in
+`mars setup check-uninstall-plan PLAN.json` validates the plan below and removes
+nothing. Use `UninstallPlan` to declare MARS-owned runtime, cache and temporary roots in
 `managed_paths`. Declare user repositories, user WSL distribution storage roots,
 and unrelated system/home configuration in `preserved_user_assets`. User assets
 are never removal targets. Preserve active control state and unresolved work

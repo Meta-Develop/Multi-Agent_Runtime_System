@@ -1,0 +1,859 @@
+//! Native Windows route for Linux-only MARS commands in an explicit WSL2 distribution.
+//!
+//! This is the in-binary counterpart of `scripts/wsl/mars-wsl-run.py`. Planning
+//! is pure and performs no host probes. Execution goes through [`WslHost`], so
+//! the full validation, translation, parity and launch sequence is testable
+//! without Windows, WSL or a guest MARS. The Linux guest keeps containment,
+//! repository-state admission and every fail-closed check; this module only
+//! refuses unsafe inputs earlier and builds a fixed, shell-free launch command.
+
+use serde::Serialize;
+use thiserror::Error;
+
+/// Commands that the native binary also exposes directly at the top level.
+pub(crate) const FLAT_COMMANDS: &[&str] = &[
+    "run",
+    "plan",
+    "status",
+    "collect",
+    "resume",
+    "feedback",
+    "re-audit",
+    "artifacts",
+];
+
+/// Unknown first words go to MARS's literal goal router. The route requires an
+/// explicit command so that router cannot bypass scope admission in the guest.
+pub(crate) const EXPLICIT_COMMANDS: &[&str] = &[
+    "agent",
+    "agents",
+    "autopilot",
+    "consult",
+    "coord",
+    "doctor",
+    "eval-harness",
+    "evaluation",
+    "help",
+    "inbox",
+    "init",
+    "issue",
+    "live",
+    "llm",
+    "machine-global",
+    "merge",
+    "optimizer",
+    "orchestrate",
+    "peer",
+    "pr",
+    "refresh-codex-models",
+    "repo",
+    "review",
+    "scope",
+    "setup",
+    "state",
+    "steer",
+    "supervise",
+    "sync",
+    "worktree",
+    "--help",
+    "--version",
+];
+
+/// Fixed guest script for supervised runs. Every value stays positional.
+const SCOPE_SCRIPT: &str = "set -eu
+umask 077
+uid=$(/usr/bin/id -u)
+if [ \"$uid\" -eq 0 ]; then
+    printf '%s\\n' 'mars run requires an ordinary non-root WSL user' >&2
+    exit 1
+fi
+export XDG_RUNTIME_DIR=\"/run/user/$uid\"
+export DBUS_SESSION_BUS_ADDRESS=\"unix:path=$XDG_RUNTIME_DIR/bus\"
+repo=$1
+shift
+exec /usr/bin/systemd-run --user --scope --quiet -p Delegate=yes --working-directory=\"$repo\" -- \"$@\"
+";
+
+/// Read-only guest lookup for a trusted default MARS outside the repository.
+/// Kept byte-identical with the Python launcher's embedded copy.
+pub const GUEST_MARS_LOOKUP: &str = include_str!("wsl_route/guest_mars_lookup.py");
+
+const WSL: &str = "wsl.exe";
+const MAX_TEXT_CHARS: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{0}")]
+pub struct Refusal(pub String);
+
+type Result<T> = std::result::Result<T, Refusal>;
+
+fn require(condition: bool, message: impl Into<String>) -> Result<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(Refusal(message.into()))
+    }
+}
+
+/// Operator inputs for one routed command.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouteRequest {
+    pub distro: String,
+    pub repo: String,
+    /// Explicit guest MARS; otherwise a trusted default is resolved in the guest.
+    pub wsl_mars: Option<String>,
+    /// Exact registered persistent Linux repository-state root in the guest.
+    pub state_dir: Option<String>,
+    /// Diagnostic only; never permitted for run or other mutating commands.
+    pub allow_version_mismatch: bool,
+    /// Explicit MARS command and its arguments, forwarded after the separator.
+    pub arguments: Vec<String>,
+}
+
+/// One structured warning, emitted as a JSON line before any launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RouteWarning {
+    pub schema: u8,
+    pub level: &'static str,
+    pub code: &'static str,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wsl: Option<String>,
+}
+
+impl RouteWarning {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            schema: 1,
+            level: "warning",
+            code,
+            message: message.into(),
+            repo: None,
+            windows: None,
+            wsl: None,
+        }
+    }
+}
+
+/// The offline launch plan; identical in shape to the Python launcher's plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RoutePlan {
+    pub schema: u8,
+    pub mode: &'static str,
+    pub distro: String,
+    pub repo: String,
+    pub state_dir: Option<String>,
+    pub argv: Vec<String>,
+    pub translation: &'static str,
+    pub version_parity: &'static str,
+    #[serde(skip)]
+    pub warnings: Vec<RouteWarning>,
+}
+
+/// Host operations needed to execute a route. `argv[0]` is always `wsl.exe`;
+/// implementations must resolve the system WSL executable, never `PATH`.
+pub trait WslHost {
+    /// Runs a bounded, hidden, noninteractive probe; returns stdout on exit 0.
+    fn probe(&self, argv: &[String]) -> std::result::Result<String, String>;
+    /// Launches the final command without a new visible window; returns its exit code.
+    fn launch(&self, argv: &[String]) -> std::result::Result<i32, String>;
+}
+
+fn clean_text(value: &str, allow_empty: bool) -> bool {
+    (allow_empty || !value.is_empty())
+        && value.chars().count() <= MAX_TEXT_CHARS
+        && !value
+            .chars()
+            .any(|c| (c as u32) < 32 || (127..=159).contains(&(c as u32)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathKind {
+    Windows,
+    Linux,
+}
+
+fn is_windows_drive_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn is_reserved_windows_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part).to_ascii_lowercase();
+    match stem.as_str() {
+        "con" | "prn" | "aux" | "nul" => true,
+        _ => {
+            let bytes = stem.as_bytes();
+            bytes.len() == 4
+                && (stem.starts_with("com") || stem.starts_with("lpt"))
+                && bytes[3].is_ascii_digit()
+        }
+    }
+}
+
+/// Is this a Linux path under a WSL Windows drive mount (`/mnt/<letter>`)?
+pub fn is_drvfs_mount_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/mnt/") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    !bytes.is_empty() && bytes[0].is_ascii_alphabetic() && (bytes.len() == 1 || bytes[1] == b'/')
+}
+
+/// Validates before normalization, which would otherwise hide traversal.
+fn repo_path(value: &str) -> Result<(PathKind, String)> {
+    require(
+        clean_text(value, false),
+        "Repository path is empty or contains controls",
+    )?;
+    require(
+        !value.starts_with("\\\\") && !value.starts_with("//"),
+        "UNC/network paths are refused",
+    )?;
+    if is_windows_drive_prefix(value) {
+        let parts: Vec<&str> = value[3..].split(['\\', '/']).collect();
+        require(
+            parts.iter().filter(|part| !part.is_empty()).all(|part| {
+                *part != "." && *part != ".." && !part.ends_with(' ') && !part.ends_with('.')
+            }),
+            "Repository traversal or ambiguous path refused",
+        )?;
+        require(
+            !value[2..].chars().any(|c| ":*?\"<>|".contains(c)),
+            "Unsupported Windows repository path",
+        )?;
+        require(
+            !parts.iter().any(|part| is_reserved_windows_name(part)),
+            "Reserved Windows repository path",
+        )?;
+        let joined = parts
+            .iter()
+            .filter(|part| !part.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\\");
+        return Ok((PathKind::Windows, format!("{}\\{joined}", &value[..2])));
+    }
+    require(
+        value.starts_with('/') && !value.contains('\\'),
+        "Repository must be an absolute Windows drive path or Linux path",
+    )?;
+    require(
+        value.split('/').all(|part| part != "." && part != ".."),
+        "Repository traversal refused",
+    )?;
+    let trimmed = value.trim_end_matches('/');
+    Ok((
+        PathKind::Linux,
+        if trimmed.is_empty() { "/" } else { trimmed }.to_string(),
+    ))
+}
+
+fn guest_executable(value: &str) -> Result<String> {
+    let (kind, normalized) = repo_path(value)?;
+    require(
+        kind == PathKind::Linux,
+        "Executable override must use an absolute path on its own platform",
+    )?;
+    Ok(normalized)
+}
+
+/// Checks spelling only; the Linux guest verifies filesystem and authority.
+fn linux_private_path(value: &str, label: &str, persistent: bool) -> Result<String> {
+    require(
+        clean_text(value, false) && value.starts_with('/') && !value.contains('\\'),
+        format!("{label} must be an absolute Linux path, never a Windows path"),
+    )?;
+    let parts: Vec<&str> = value[1..].split('/').collect();
+    require(
+        parts
+            .iter()
+            .all(|part| !part.is_empty() && *part != "." && *part != ".." && *part == part.trim()),
+        format!("{label} has an ambiguous or noncanonical spelling"),
+    )?;
+    require(
+        !is_drvfs_mount_path(value),
+        format!("{label} must be Linux-private, outside Windows drive mounts"),
+    )?;
+    if persistent {
+        require(
+            !matches!(parts[0], "run" | "tmp" | "dev" | "proc" | "sys"),
+            format!("{label} requires persistent Linux storage, separate from transient runtime"),
+        )?;
+    }
+    Ok(value.to_string())
+}
+
+fn overlaps(left: &str, right: &str) -> bool {
+    let nested =
+        |inner: &str, outer: &str| inner.starts_with(&format!("{}/", outer.trim_end_matches('/')));
+    left == right || nested(left, right) || nested(right, left)
+}
+
+fn check_separation(left: Option<&str>, right: Option<&str>, message: &str) -> Result<()> {
+    if let (Some(left), Some(right)) = (left, right) {
+        require(!overlaps(left, right), message)?;
+    }
+    Ok(())
+}
+
+fn valid_distro(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (1..=128).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+fn valid_runtime_root_id(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+fn is_plan_command(arguments: &[String]) -> bool {
+    let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    matches!(
+        words.as_slice(),
+        ["plan", ..] | ["run", "--dry-run", ..] | ["supervise", "plan", ..]
+    ) || matches!(words.as_slice(), ["run", file, "--dry-run", ..] if !file.starts_with('-'))
+}
+
+fn is_run_command(arguments: &[String]) -> bool {
+    let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    matches!(words.as_slice(), ["supervise", "run", ..])
+        || (matches!(words.as_slice(), ["run", ..]) && !is_plan_command(arguments))
+}
+
+/// Builds the fixed, shell-free `wsl.exe` command line.
+fn launch_command(
+    distro: &str,
+    repo: &str,
+    mars: &str,
+    arguments: &[String],
+    state_dir: Option<&str>,
+) -> Vec<String> {
+    let mut argv: Vec<String> = [WSL, "--distribution", distro, "--cd", repo, "--exec"]
+        .iter()
+        .map(|value| value.to_string())
+        .collect();
+    if is_run_command(arguments) {
+        argv.extend(
+            ["/bin/sh", "-c", SCOPE_SCRIPT, "mars-wsl-run", repo]
+                .iter()
+                .map(|value| value.to_string()),
+        );
+    }
+    argv.push(mars.to_string());
+    if let Some(state_dir) = state_dir {
+        argv.push("--state-dir".into());
+        argv.push(state_dir.to_string());
+    }
+    argv.extend(arguments.iter().cloned());
+    argv
+}
+
+fn check_arguments(
+    arguments: &[String],
+    repo: &str,
+    state_dir: Option<&str>,
+    windows_drive: bool,
+) -> Result<()> {
+    require(
+        arguments.first().is_some_and(|first| {
+            FLAT_COMMANDS.contains(&first.as_str()) || EXPLICIT_COMMANDS.contains(&first.as_str())
+        }),
+        "Pass an explicit MARS command after --. For a goal, use mars run --from-goal FILE",
+    )?;
+    require(
+        arguments.iter().all(|value| clean_text(value, true)),
+        "Forwarded arguments contain controls or are too long",
+    )?;
+    const WORKTREE: &str = "--worktree-root";
+    let plan = is_plan_command(arguments);
+    let live_run = is_run_command(arguments);
+    let mut options = vec![
+        "--repo",
+        "--machine-global-config",
+        "--machine-global-runtime-root-id",
+    ];
+    if (live_run || plan) && (state_dir.is_some() || windows_drive) {
+        options.push(WORKTREE);
+    }
+    let mut authority: Vec<(&str, String)> = Vec::new();
+    let mut index = 0;
+    while index < arguments.len() {
+        let value = arguments[index].as_str();
+        if value == "--" {
+            break; // Remaining values are literal MARS operands.
+        }
+        let (name, operand) = match value.split_once('=') {
+            Some((name, operand)) => (name, Some(operand.to_string())),
+            None => (value, None),
+        };
+        require(
+            name != "--state-dir",
+            "Pass --state-dir once before the route command, not after --",
+        )?;
+        if let Some(option) = options.iter().copied().find(|option| *option == name) {
+            require(
+                !authority.iter().any(|(seen, _)| *seen == option),
+                format!("Duplicate forwarded {option} refused"),
+            )?;
+            let operand = match operand {
+                Some(operand) => operand,
+                None => {
+                    index += 1;
+                    let next = arguments.get(index).filter(|next| !next.starts_with("--"));
+                    require(
+                        next.is_some(),
+                        format!("Missing value for forwarded {option}"),
+                    )?;
+                    next.cloned().unwrap_or_default()
+                }
+            };
+            require(
+                !operand.is_empty(),
+                format!("Missing value for forwarded {option}"),
+            )?;
+            match option {
+                "--repo" => require(
+                    operand == "." || operand == repo,
+                    "Forwarded --repo must be . or the declared Linux repository",
+                )?,
+                "--machine-global-config" | WORKTREE => {
+                    linux_private_path(&operand, &format!("Forwarded {option}"), false)?;
+                }
+                _ => require(
+                    valid_runtime_root_id(&operand),
+                    "Forwarded --machine-global-runtime-root-id is invalid",
+                )?,
+            }
+            authority.push((option, operand));
+        }
+        index += 1;
+    }
+    let has = |option: &str| authority.iter().any(|(seen, _)| *seen == option);
+    let has_config = has("--machine-global-config");
+    let has_runtime_root_id = has("--machine-global-runtime-root-id");
+    if plan {
+        require(
+            !has_runtime_root_id || has_config,
+            "Forward --machine-global-config when using --machine-global-runtime-root-id",
+        )?;
+    } else {
+        require(
+            has_config == has_runtime_root_id,
+            "Forward --machine-global-config and --machine-global-runtime-root-id together",
+        )?;
+    }
+    if windows_drive && live_run {
+        require(
+            state_dir.is_some() && has_config,
+            "Windows-drive supervision requires --state-dir and the guest machine-global config and runtime root ID",
+        )?;
+    }
+    let worktree = authority
+        .iter()
+        .find(|(option, _)| *option == WORKTREE)
+        .map(|(_, value)| value.as_str());
+    check_separation(
+        state_dir,
+        Some(repo),
+        "--state-dir must be separate from the repository",
+    )?;
+    check_separation(
+        worktree,
+        Some(repo),
+        "--worktree-root must be separate from the repository",
+    )?;
+    check_separation(
+        worktree,
+        state_dir,
+        "--worktree-root must be separate from --state-dir",
+    )
+}
+
+/// Only doctor options known to be read-only may use the version override.
+fn diagnostic_command(arguments: &[String]) -> bool {
+    let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["--version"] | ["--help"] => return true,
+        ["doctor", ..] => {}
+        _ => return false,
+    }
+    let mut index = 1;
+    while index < words.len() {
+        let value = words[index];
+        if value == "--repo" {
+            index += 2; // check_arguments validates the repository value.
+        } else if value == "--json" || value == "--help" || value.starts_with("--repo=") {
+            index += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn semver_identifiers(value: &str) -> bool {
+    value.split('.').all(|identifier| {
+        !identifier.is_empty()
+            && identifier
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
+}
+
+fn is_semver(value: &str) -> bool {
+    let (rest, build) = match value.split_once('+') {
+        Some((rest, build)) => (rest, Some(build)),
+        None => (value, None),
+    };
+    let (core, prerelease) = match rest.split_once('-') {
+        Some((core, prerelease)) => (core, Some(prerelease)),
+        None => (rest, None),
+    };
+    let numbers: Vec<&str> = core.split('.').collect();
+    numbers.len() == 3
+        && numbers
+            .iter()
+            .all(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+        && prerelease.is_none_or(semver_identifiers)
+        && build.is_none_or(semver_identifiers)
+}
+
+/// Structured build identity from `mars --version`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionIdentity {
+    pub package_version: String,
+    pub source_revision: String,
+}
+
+/// Accepts LF/CRLF records with one optional terminal line ending; requires a
+/// known clean revision so parity never compares unknown builds.
+pub fn version_identity(value: &str) -> Result<VersionIdentity> {
+    require(
+        !value.is_empty() && value.chars().count() <= MAX_TEXT_CHARS,
+        "MARS version is missing or too long",
+    )?;
+    let value = value
+        .strip_suffix("\r\n")
+        .or_else(|| value.strip_suffix('\n'))
+        .unwrap_or(value)
+        .replace("\r\n", "\n");
+    let lines: Vec<&str> = value.split('\n').collect();
+    require(
+        lines.len() == 4,
+        "MARS version requires a four-line structured build identity",
+    )?;
+    require(
+        lines.iter().all(|line| clean_text(line, false)),
+        "MARS version is missing or contains controls",
+    )?;
+    let header = lines[0]
+        .strip_prefix("mars ")
+        .filter(|version| is_semver(version))
+        .ok_or_else(|| Refusal("Unrecognized MARS version output".into()))?;
+    let package = lines[1]
+        .strip_prefix("package_version=")
+        .filter(|version| is_semver(version));
+    let revision = lines[2]
+        .strip_prefix("source_revision=")
+        .filter(|revision| {
+            revision.len() == 40
+                && revision
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        });
+    let clean = lines[3] == "source_state=clean";
+    let (Some(package), Some(revision), true) = (package, revision, clean) else {
+        return Err(Refusal(
+            "MARS structured version requires valid identity fields, a known source_revision and clean source_state".into(),
+        ));
+    };
+    require(header == package, "MARS header and package_version differ")?;
+    Ok(VersionIdentity {
+        package_version: package.to_string(),
+        source_revision: revision.to_string(),
+    })
+}
+
+/// Does the guest's root help advertise `name` as a command row?
+fn help_advertises(output: &str, name: &str) -> bool {
+    let normalized = format!("\n{}", output.replace("\r\n", "\n"));
+    let Some((_, commands)) = normalized.split_once("\nCommands:\n") else {
+        return false;
+    };
+    for line in commands.split('\n') {
+        let Some(row) = line.strip_prefix("  ") else {
+            break;
+        };
+        // Clap indents command rows by two spaces and continuations further.
+        if row
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("  "))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Removes exactly one terminal line ending; other lines and controls remain
+/// and are rejected by later validation.
+fn strip_line_ending(value: &str) -> &str {
+    value
+        .strip_suffix("\r\n")
+        .or_else(|| value.strip_suffix('\n'))
+        .unwrap_or(value)
+}
+
+struct Validated {
+    kind: PathKind,
+    path: String,
+    provisional: String,
+    wsl_mars: Option<String>,
+    state_dir: Option<String>,
+}
+
+fn validate(request: &RouteRequest) -> Result<Validated> {
+    require(
+        valid_distro(&request.distro),
+        "An explicit, simple WSL distro name is required",
+    )?;
+    let (kind, path) = repo_path(&request.repo)?;
+    let wsl_mars = request
+        .wsl_mars
+        .as_deref()
+        .map(guest_executable)
+        .transpose()?;
+    let state_dir = request
+        .state_dir
+        .as_deref()
+        .map(|value| linux_private_path(value, "--state-dir", true))
+        .transpose()?;
+    // Validate all arguments before permitting even a translation probe.
+    let provisional = match kind {
+        PathKind::Windows => {
+            let drive = path[..1].to_ascii_lowercase();
+            let rest = path[3..].replace('\\', "/");
+            let joined = format!("/mnt/{drive}/{rest}");
+            let trimmed = joined.trim_end_matches('/');
+            if trimmed.is_empty() { "/" } else { trimmed }.to_string()
+        }
+        PathKind::Linux => path.clone(),
+    };
+    require(
+        !request.allow_version_mismatch || diagnostic_command(&request.arguments),
+        "--allow-version-mismatch is restricted to read-only diagnostics (doctor, --version, --help)",
+    )?;
+    check_arguments(
+        &request.arguments,
+        &provisional,
+        state_dir.as_deref(),
+        kind == PathKind::Windows || is_drvfs_mount_path(&provisional),
+    )?;
+    Ok(Validated {
+        kind,
+        path,
+        provisional,
+        wsl_mars,
+        state_dir,
+    })
+}
+
+fn drvfs_warning(path: &str) -> Option<RouteWarning> {
+    is_drvfs_mount_path(path).then(|| RouteWarning {
+        repo: Some(path.to_string()),
+        ..RouteWarning::new(
+            "drvfs_9p_repository",
+            "DrvFs/9p Git operations can be slow. Follow Option A's Windows NVMe repository layout; Option A' adds disposable ext4 Cargo targets only, never source or Git metadata. See docs/OPERATOR_QUICKSTART.md.",
+        )
+    })
+}
+
+/// Builds an offline plan. No host probe runs, so translation and version
+/// parity remain unverified until execution.
+pub fn plan(request: &RouteRequest) -> Result<RoutePlan> {
+    let validated = validate(request)?;
+    let repo = validated.provisional;
+    let mars = validated.wsl_mars.as_deref().unwrap_or("mars");
+    Ok(RoutePlan {
+        schema: 1,
+        mode: "plan",
+        distro: request.distro.clone(),
+        argv: launch_command(
+            &request.distro,
+            &repo,
+            mars,
+            &request.arguments,
+            validated.state_dir.as_deref(),
+        ),
+        repo: repo.clone(),
+        state_dir: validated.state_dir,
+        translation: match validated.kind {
+            PathKind::Windows => "unverified_standard_drive_mapping",
+            PathKind::Linux => "declared_linux_path",
+        },
+        version_parity: "unchecked; execute probes before launch",
+        warnings: drvfs_warning(&repo).into_iter().collect(),
+    })
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| value.to_string()).collect()
+}
+
+fn probe(host: &dyn WslHost, argv: Vec<String>) -> Result<String> {
+    host.probe(&argv).map_err(|error| {
+        Refusal(format!(
+            "Probe failed: {}: {error}",
+            serde_json::to_string(&argv).unwrap_or_default()
+        ))
+    })
+}
+
+/// Validates, translates, checks build parity and launches one command.
+///
+/// `native_version` is this executable's `mars --version` text. Warnings are
+/// passed to `warn` before launch so callers can stream them.
+pub fn execute(
+    request: &RouteRequest,
+    host: &dyn WslHost,
+    native_version: &str,
+    warn: &mut dyn FnMut(&RouteWarning),
+) -> Result<i32> {
+    let validated = validate(request)?;
+    let distro = request.distro.as_str();
+    let path = if validated.kind == PathKind::Windows {
+        let output = probe(
+            host,
+            strings(&[
+                WSL,
+                "--distribution",
+                distro,
+                "--exec",
+                "/usr/bin/wslpath",
+                "-a",
+                "-u",
+                &validated.path,
+            ]),
+        )?;
+        let (kind, translated) = repo_path(strip_line_ending(&output))?;
+        require(
+            kind == PathKind::Linux,
+            "Translator must return an absolute Linux path",
+        )?;
+        translated
+    } else {
+        validated.provisional.clone()
+    };
+    let state_dir = validated.state_dir.as_deref();
+    check_arguments(
+        &request.arguments,
+        &path,
+        state_dir,
+        validated.kind == PathKind::Windows || is_drvfs_mount_path(&path),
+    )?;
+    if let Some(warning) = drvfs_warning(&path) {
+        warn(&warning);
+    }
+    let wsl_mars = match validated.wsl_mars {
+        Some(mars) => mars,
+        None => {
+            // Isolated Python ignores guest PYTHONPATH and resolves without running MARS.
+            let output = host
+                .probe(&strings(&[
+                    WSL,
+                    "--distribution",
+                    distro,
+                    "--cd",
+                    "/",
+                    "--exec",
+                    "/usr/bin/python3",
+                    "-I",
+                    "-c",
+                    GUEST_MARS_LOOKUP,
+                    &path,
+                ]))
+                .map_err(|_| {
+                    Refusal(
+                        "No trusted default WSL MARS found; install MARS or pass --wsl-mars".into(),
+                    )
+                })?;
+            guest_executable(strip_line_ending(&output))?
+        }
+    };
+    let guest_version = probe(
+        host,
+        strings(&[
+            WSL,
+            "--distribution",
+            distro,
+            "--exec",
+            &wsl_mars,
+            "--version",
+        ]),
+    )?;
+    let native_identity = version_identity(native_version)?;
+    let guest_identity = version_identity(&guest_version)?;
+    if native_identity != guest_identity {
+        require(
+            request.allow_version_mismatch,
+            "Native Windows and WSL MARS versions differ; install matching builds before launch",
+        )?;
+        warn(&RouteWarning {
+            windows: Some(native_version.to_string()),
+            wsl: Some(guest_version),
+            ..RouteWarning::new(
+                "version_mismatch_allowed",
+                "Diagnostic version mismatch override is active",
+            )
+        });
+    }
+    let command = request.arguments.first().map_or("", String::as_str);
+    if FLAT_COMMANDS.contains(&command) {
+        let help = probe(
+            host,
+            strings(&[WSL, "--distribution", distro, "--exec", &wsl_mars, "--help"]),
+        )?;
+        require(
+            help_advertises(&help, command),
+            format!(
+                "WSL MARS root help does not advertise {command}; install a build with this command"
+            ),
+        )?;
+    }
+    host.launch(&launch_command(
+        distro,
+        &path,
+        &wsl_mars,
+        &request.arguments,
+        state_dir,
+    ))
+    .map_err(Refusal)
+}
+
+#[cfg(all(target_os = "windows", not(test)))]
+mod native;
+
+/// The system WSL host. Only available on Windows.
+#[cfg(all(target_os = "windows", not(test)))]
+pub fn native_host() -> impl WslHost {
+    native::NativeHost
+}
+
+#[cfg(test)]
+mod tests;

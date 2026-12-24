@@ -17,9 +17,17 @@ mapping. On Windows and macOS it expects the diagnostic
 `bounded worktree status requires the verified Linux containment boundary`.
 
 ```text
-cargo test --locked --lib first_run::tests
+cargo test --locked --lib first_run::
+cargo test --locked --lib cli::setup_commands::
 cargo test --locked --test first_run_lifecycle
+cargo test --locked --test setup_cli
 ```
+
+`setup_cli` drives the `mars setup` binary through separate processes: a pause
+for OS approval, a blocked backend step, an explicit clear, repository
+selection and resume at `RunDoctorCheck`. It also verifies that a corrupt
+checkpoint is refused rather than recreated and that uninstall plans overlapping
+a repository or user distribution are refused.
 
 The lifecycle tests feed missing-prerequisite observations into the checkpoint,
 serialize a blocked or waiting step, and verify explicit recovery and forward
@@ -72,9 +80,9 @@ npm test -- src/pages/Workbench.test.tsx src/pages/AuthorityRecovery.test.tsx
 
 For each clean-host run, start with a committed Git fixture and unrelated
 environment sentinels. Record the release version, architecture, entrypoint,
-backend, first doctor outcome and recovery actions. Stop during a required
-restart, sign-in or other setup step. Reopen the original setup after observing
-the prerequisite and verify that completed steps and any selected repository
+backend, first doctor outcome and recovery actions. Record each step with `mars setup`. Stop during a required
+restart, sign-in or other setup step. Reopen the original setup (`mars setup
+status`) after observing the prerequisite and verify that completed steps and any selected repository
 survive and prerequisite checks are repeated as needed. Repeat through an
 upgrade with incomplete setup and record the package versions and retained state.
 

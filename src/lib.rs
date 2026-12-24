@@ -83,6 +83,7 @@ pub mod swarm_health;
 pub mod sync;
 pub mod sync_store;
 pub mod worktree;
+pub mod wsl_route;
 
 pub(crate) mod authenticated_snapshot;
 pub(crate) mod budget_ledger;

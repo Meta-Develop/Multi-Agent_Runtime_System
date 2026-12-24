@@ -27,7 +27,7 @@ EXPLICIT_COMMANDS = FLAT_COMMANDS | frozenset((
     'agent', 'agents', 'autopilot', 'consult', 'coord', 'doctor',
     'eval-harness', 'evaluation', 'help', 'inbox', 'init', 'issue', 'live', 'llm',
     'machine-global', 'merge', 'optimizer', 'orchestrate', 'peer', 'pr',
-    'refresh-codex-models', 'repo', 'review', 'scope', 'state', 'steer',
+    'refresh-codex-models', 'repo', 'review', 'scope', 'setup', 'state', 'steer',
     'supervise', 'sync', 'worktree', '--help', '--version',
 ))
 

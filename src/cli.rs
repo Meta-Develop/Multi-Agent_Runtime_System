@@ -457,6 +457,8 @@ impl Cli {
             Command::EvalHarness(command) => command.run(),
             Command::Optimizer(command) => command.run(),
             Command::Steer(command) => command.run(),
+            Command::Setup(command) => command.run(),
+            Command::Wsl(command) => command.run(state_dir),
         }
     }
 }
@@ -489,6 +491,8 @@ fn gate_repository_state_selection(
             | ["evaluation", "run" | "rescore"]
             | ["supervise", "selection-preflight"]
             | ["autopilot", "plan" | "run"]
+            | ["setup", ..]
+            | ["wsl", ..]
     ) {
         return Ok(None);
     }
@@ -1903,6 +1907,10 @@ enum Command {
     Optimizer(OptimizerCommand),
     /// Submit authenticated in-flight steering against registered assignments.
     Steer(SteerCommand),
+    /// Resume first-run setup from its owner-private checkpoint.
+    Setup(SetupCommand),
+    /// Launch Linux-only commands from Windows through an explicit WSL2 distribution.
+    Wsl(WslCommand),
 }
 
 #[derive(Debug, Args)]
@@ -8388,7 +8396,9 @@ mod peer_capacity_cli_tests {
 
 include!("cli/part2.rs");
 
+mod setup_commands;
 mod steering_commands;
+use setup_commands::{SetupCommand, WslCommand};
 use steering_commands::SteerCommand;
 
 #[cfg(test)]
