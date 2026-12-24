@@ -169,7 +169,9 @@ The current implementation covers a local-first command-line slice:
   `final_report_available: false` and use
   `<unavailable-until-finalized>` instead of an empty or invented plan path.
 - `mars resume <run-id>` resumes safe finalization from an authenticated
-  scheduler checkpoint.
+  scheduler checkpoint. When `--continue-approved` launches approved work from
+  a paused shared-account run, supply the reviewed `--shared-account-trust FILE`
+  again so that new dispatches use the same allowance authority.
 - `mars re-audit <source-run-id> <assignment-id>` reruns evidence reporting
   and parent audit for a preserved assignment diff.
 - `mars artifacts list/latest/prune` inspects or prunes durable
