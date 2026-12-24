@@ -1,5 +1,8 @@
 # Live qualification preparation
 
+For single-flight ChatGPT credential refresh, see the
+[Codex token refresh regression and live acceptance gate](codex-token-refresh.md).
+
 For macOS hosts, see [macOS host qualification](macos.md), which documents an
 interim Linux route that has not been run on a physical Mac.
 
