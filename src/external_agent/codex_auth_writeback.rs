@@ -787,6 +787,7 @@ mod tests {
         let dir = tempfile::Builder::new()
             .prefix("mars-auth-refresh-")
             .tempdir_in(home)?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
         let source = dir.path().join("auth.json");
         write_fixture_auth(&source, bytes)?;
         Ok((dir, source))
@@ -1226,6 +1227,10 @@ case "$auth" in
     *'"refresh_token":""'*)
         expected_refresh=false
         case "$auth" in *'"old"'*|*'"rotated"'*) exit 20 ;; esac
+        case "$auth" in
+            *'"access_token":"e30.eyJleHAiOjQxMDI0NDQ4MDB9.sig"'*) ;;
+            *) exit 23 ;;
+        esac
         : > "$MOCK_ROOT/live-$MOCK_INDEX"
         ;;
     *) exit 21 ;;
@@ -1294,7 +1299,46 @@ if IFS= read -r message; then exit 19; fi
     #[test]
     fn same_source_rotates_once_and_fresh_targets_overlap() -> Result<()> {
         let expired = jwt_auth_bytes("acct-1", "eyJleHAiOjF9"); // {"exp":1}
-        let (root, source) = trusted_source_fixture(&expired)?;
+        assert_same_source_rotates_once_and_fresh_targets_overlap(&expired)
+    }
+
+    #[test]
+    fn near_expiry_source_rotates_once_before_expiry_and_fresh_targets_overlap() -> Result<()> {
+        let now = SystemTime::now();
+        let expires = now.duration_since(SystemTime::UNIX_EPOCH)?.as_secs() + 24 * 60 * 60;
+        let claims = format!("{{\"exp\":{expires}}}");
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut payload = String::new();
+        let mut bits = 0u32;
+        let mut count = 0;
+        for byte in claims.bytes() {
+            bits = (bits << 8) | u32::from(byte);
+            count += 8;
+            while count >= 6 {
+                count -= 6;
+                payload.push(alphabet[((bits >> count) & 63) as usize] as char);
+            }
+            bits &= (1 << count) - 1;
+        }
+        if count != 0 {
+            payload.push(alphabet[(bits << (6 - count)) as usize] as char);
+        }
+        let near_expiry = jwt_auth_bytes("acct-1", &payload);
+        assert!(access_token_valid_through(
+            &near_expiry,
+            now,
+            REFRESH_TEST_TIMEOUT
+        ));
+        assert!(codex_auth_refresh_due(
+            &near_expiry,
+            now,
+            CODEX_AUTH_PROACTIVE_REFRESH_MARGIN
+        ));
+        assert_same_source_rotates_once_and_fresh_targets_overlap(&near_expiry)
+    }
+
+    fn assert_same_source_rotates_once_and_fresh_targets_overlap(launch: &[u8]) -> Result<()> {
+        let (root, source) = trusted_source_fixture(launch)?;
         let root = root.path();
         let mut rotated: serde_json::Value = serde_json::from_slice(&jwt_auth_bytes(
             "acct-1",
@@ -1586,6 +1630,39 @@ if IFS= read -r message; then exit 19; fi
                 ));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn successful_refresh_without_rotation_keeps_the_source_fenced() -> Result<()> {
+        let _socket = CamAuthoritySocketTestGuard::install(None);
+        let launch = jwt_auth_bytes("acct-1", "eyJleHAiOjF9");
+        let (dir, source) = trusted_source_fixture(&launch)?;
+        let staged = tempfile::tempdir_in(dir.path())?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let cancellation = ProcessCancellation::new();
+        let (auth, lease) =
+            admit_fixture(dir.path(), Some(staged.path()), deadline, &cancellation)?;
+        let auth = auth.context("fixture auth missing")?;
+        let lease = lease.context("fixture lease missing")?;
+        let (staged_auth, lease) = lease.prepare_target(&auth, deadline, Ok)?;
+        let lease = lease.context("fixture must retain refresh custody")?;
+        // A successful account/read response alone cannot establish rotation.
+        let error = lease
+            .finish(&auth, Ok(Some(staged_auth)), true)
+            .expect_err("unchanged credentials must not settle a refresh");
+        assert!(matches!(
+            error.downcast_ref::<CodexAuthLeaseFailure>(),
+            Some(CodexAuthLeaseFailure::Unsettled)
+        ));
+        let error = admit_fixture(dir.path(), Some(staged.path()), deadline, &cancellation)
+            .err()
+            .context("the next invocation must not reuse the old credential")?;
+        assert!(matches!(
+            error.downcast_ref::<CodexAuthLeaseFailure>(),
+            Some(CodexAuthLeaseFailure::Unsettled)
+        ));
+        assert_eq!(read_source(&source), launch);
         Ok(())
     }
 
