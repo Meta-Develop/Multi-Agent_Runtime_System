@@ -15795,6 +15795,7 @@ pub(super) mod tests {
         plan.review_lenses.clear();
         let root = tempfile::tempdir()?;
         let frozen = load_routing_policy(root.path())?;
+        let _policy = crate::selection::routing_policy::bind_routing_policy(Some(frozen.clone()))?;
         let (assessment, features) = fixture_task_assessment_for_policy(&plan, &frozen)?;
         let admission = test_admission();
         let objective = default_resolved_profile();

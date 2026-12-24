@@ -8131,13 +8131,14 @@ pub(super) fn acquire_normal_intake_catalog(
             )?
             .context("normal intake selected account is no longer available")?;
             selected.validate_binding(&(&observation.binding).into())?;
-            super::selection_bridge::selected_launch_from_account_observation(
+            let revalidated = super::selection_bridge::selected_launch_from_account_observation(
                 selected.candidate().clone(),
                 &observation,
                 frozen,
                 selected.task_features.clone(),
                 selected.control_transport,
             )?;
+            validate_vm_cam_intake_receipt(selected, &revalidated)?;
             let models = observation
                 .models
                 .as_ref()
@@ -8342,6 +8343,9 @@ pub(crate) fn select_normal_intake(
     }
     #[cfg(target_os = "linux")]
     {
+        if let Some(relay) = crate::macos_vm_cam::active_relay() {
+            relay.verify_ready()?;
+        }
         let _policy = crate::selection::routing_policy::bind_routing_policy(Some(frozen.clone()))?;
         let Some(assessment) = assessment else {
             bail!(
@@ -8457,7 +8461,7 @@ pub(crate) fn select_normal_intake(
         // ordinary supervisor. Execution still performs its own account checks.
         let provider = &selected.account_binding().provider_id;
         let live = if let Some(catalog) = vm_cam_catalog_for_selection()? {
-            catalog.binding
+            Some(catalog.binding)
         } else if let Some(socket) =
             crate::account_authority::cam_socket_for_run_selection(run_id.as_str(), provider)?
         {
@@ -8775,8 +8779,9 @@ pub(crate) fn account_observations_for_selection(
     }
 }
 
-/// Only the live, authenticated run attachment may supply this envelope. An
-/// expired explicit attachment is an error, never permission for local discovery.
+/// The run attachment supplies an immutable envelope after broker admission.
+/// Check liveness once at normal intake and again at each actual launch; pure
+/// selector reconstruction must keep using the exact admitted observation.
 #[cfg(target_os = "linux")]
 pub(crate) fn vm_cam_catalog_for_selection() -> Result<Option<crate::macos_vm_cam::VmCamCatalog>> {
     #[cfg(test)]
@@ -8784,9 +8789,6 @@ pub(crate) fn vm_cam_catalog_for_selection() -> Result<Option<crate::macos_vm_ca
         return validate_vm_cam_selection_catalog(bound, catalog);
     }
     let relay = crate::macos_vm_cam::active_relay();
-    if let Some(relay) = &relay {
-        relay.verify_ready()?;
-    }
     validate_vm_cam_selection_catalog(relay.is_some(), crate::macos_vm_cam::active_catalog())
 }
 
@@ -8845,6 +8847,20 @@ fn record_observed_vm_cam_selection(
         Some(&catalog.binding),
         None,
     );
+}
+
+#[cfg(target_os = "linux")]
+fn validate_vm_cam_intake_receipt(
+    selected: &crate::selection::routing_policy::SelectedLaunchRequest,
+    revalidated: &crate::selection::routing_policy::SelectedLaunchRequest,
+) -> Result<()> {
+    if vm_cam_catalog_for_selection()?.is_some()
+        && (selected.catalog_digest != revalidated.catalog_digest
+            || selected.catalog_revision != revalidated.catalog_revision)
+    {
+        bail!("normal intake receipt differs from the frozen VM CAM catalog");
+    }
+    Ok(())
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -9517,6 +9533,7 @@ fn initialize_supervisor_selection_with_catalog_discovery(
                         selected.task_features.clone(),
                         selected.control_transport,
                     )?;
+                validate_vm_cam_intake_receipt(selected, &revalidated)?;
                 // Persist current catalog qualification and uncertainty rather
                 // than carrying an earlier advertisement as live access proof.
                 plan_metadata.normal_intake_selection = Some(revalidated);
@@ -16821,6 +16838,49 @@ mod selection_policy_tests {
                 &[],
             )
             .is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn vm_cam_intake_catalog_acquisition_refuses_changed_receipt() -> Result<()> {
+            let catalog = vm_cam_catalog_fixture("claude-code")?;
+            let _attached = TestVmCamAttachmentGuard::bind(Some(catalog.clone()));
+            let (_, observation) = vm_cam_observation_from_catalog(&catalog)?;
+            let root = tempfile::tempdir()?;
+            let policy = crate::selection::routing_policy::load_routing_policy(root.path())?;
+            let selected =
+                super::super::super::selection_bridge::selected_launch_from_account_observation(
+                    crate::selection::CandidateKey {
+                        runtime: "claude-code".into(),
+                        model: "claude-sonnet-4-6".into(),
+                        effort: crate::selection::ReasoningEffort::High,
+                    },
+                    &observation,
+                    &policy,
+                    super::super::super::selection_bridge::routing_features_from_plan(
+                        &super::test_plan(),
+                    ),
+                    None,
+                )?;
+            let mut options =
+                super::predispatch_options(root.path(), root.path(), "vm-cam-receipt-revalidation");
+            options.runtime = SupervisorRuntime::ClaudeCode;
+            assert!(acquire_supervisor_catalog_guard(&options)?.is_none());
+            assert_eq!(
+                acquire_normal_intake_catalog(&options, &selected, &policy)
+                    .map_err(|failure| anyhow!(failure.summary))?,
+                RuntimeModelCatalog::OperatorDeclared,
+            );
+            let mut changed_digest = selected.clone();
+            changed_digest.catalog_digest = "different-observation".into();
+            assert!(acquire_normal_intake_catalog(&options, &changed_digest, &policy).is_err());
+            let mut changed_host = selected;
+            changed_host.catalog_revision = "different-host-envelope".into();
+            assert!(acquire_normal_intake_catalog(&options, &changed_host, &policy).is_err());
+            crate::account_authority::admit_claude_run_account_binding(
+                options.run_id.as_str(),
+                None,
+            );
             Ok(())
         }
 

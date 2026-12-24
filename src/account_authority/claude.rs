@@ -246,6 +246,9 @@ fn acquire_from_lima(
     {
         bail!("Lima Claude launch authority disagrees with the host catalog binding");
     }
+    if deadline_unix_millis >= relay.deadline_unix_millis {
+        bail!("Lima host Claude grant expires before the assignment deadline");
+    }
     let managed_data_root = project_dirs()
         .context("Coding Agent Manager data directory is unavailable")?
         .data_dir()

@@ -107,6 +107,7 @@ impl HostRelay {
                 catalog,
                 relay_port,
                 relay_token,
+                relay_deadline_unix_millis: deadline,
             },
         ))
     }

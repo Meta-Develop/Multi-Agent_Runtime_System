@@ -1065,8 +1065,12 @@ evidence carries an account-observation digest and the verified host catalog
 digest. The host holds the selected-use lease and forwards only admitted Claude
 inference through a loopback listener. The provider access and refresh tokens
 stay on the host. The relay holds the existing access token for at most one
-hour and refuses expired or replaced material. It leaves refresh to the host
-CAM lifecycle. The guest supervisor receives a session capability in memory
+hour and refuses expired or replaced material. An assignment must fit inside
+that deadline. The relay leaves refresh to the host CAM lifecycle and carries
+Claude Code's version header, capability header and native Messages query
+through both hops. [Claude Code gateway compatibility](https://code.claude.com/docs/en/llm-gateway-protocol#request-headers)
+
+The guest supervisor receives a session capability in memory
 over the same Lima channel that owns its lifetime. The guest child receives a
 different synthetic grant in its private tmpfs config home.
 
@@ -1080,8 +1084,10 @@ providers, leave `MARS_LIMA_CAM_PROVIDER` unset.
 
 Fresh diagnostics and planning use temporary sessions and retire them after a
 successful exit. Planning reads committed source from its guest checkout.
-Interrupted previews may leave evidence. There is no automatic age-based
-session or boot-state deletion. Keep retained
+For a failed or interrupted preview, use the printed guest checkout path to
+inspect it with `limactl shell` and a read-only command such as
+`git --no-optional-locks -C <guest-checkout> status --short`. There is no
+automatic age-based session or boot-state deletion. Keep retained
 `~/mars-bridge-sessions/<session-id>/session.json`, its `repo` (including
 candidate worktrees, staged inputs and `.mars` evidence), and any related state
 until the owner has finished review, integration, collection and follow-up.
