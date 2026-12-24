@@ -21,6 +21,8 @@ pub(super) struct Session {
     pub repo: String,
     pub head: String,
     host_repo_id: String,
+    #[serde(default)]
+    pub preview: bool,
 }
 
 pub(super) fn check_session_selection(command: &str, session: Option<&str>) -> anyhow::Result<()> {
@@ -254,6 +256,7 @@ pub(super) fn prepare_session(
     repo: &Path,
     host_id: &str,
     selected: Option<&str>,
+    preview: bool,
 ) -> anyhow::Result<Session> {
     let output = if let Some(selected) = selected {
         guest_command(limactl, vm, "open", home, host_id)
@@ -263,7 +266,8 @@ pub(super) fn prepare_session(
         let head = resolve_host_head_oid(repo)?.ok_or_else(|| anyhow::anyhow!(
             "committed-only macOS candidates require a host HEAD commit; commit source before running"))?;
         let (format, pack) = snapshot_pack(repo, &head)?;
-        let mut command = guest_command(limactl, vm, "create", home, host_id);
+        let action = if preview { "create-preview" } else { "create" };
+        let mut command = guest_command(limactl, vm, action, home, host_id);
         command.args([&head, &format]);
         match (
             read_host_repo_config(repo, "user.name")?,
@@ -286,7 +290,7 @@ pub(super) fn prepare_session(
     let session: Session = serde_json::from_slice(&output.stdout)?;
     check_session_selection("run", Some(&session.session))?;
     anyhow::ensure!(
-        session.host_repo_id == host_id,
+        session.host_repo_id == host_id && session.preview == preview,
         "guest session host checkout binding mismatch"
     );
     anyhow::ensure!(
@@ -299,6 +303,27 @@ pub(super) fn prepare_session(
         "guest session repository path mismatch"
     );
     Ok(session)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn retire_preview(
+    limactl: &Path,
+    vm: &str,
+    home: &str,
+    session: &Session,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        session.preview,
+        "only fresh Lima preview sessions can be retired"
+    );
+    let output = guest_command(limactl, vm, "retire-preview", home, &session.host_repo_id)
+        .args([&session.session, &session.head])
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Lima preview session retirement refused"
+    );
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", all(test, unix)))]

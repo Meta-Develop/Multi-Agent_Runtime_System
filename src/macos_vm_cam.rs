@@ -9,8 +9,13 @@ pub use coding_agent_manager_lib::account_authority::vm_bridge::{
     VmCamReadiness, VmCamSession,
 };
 
+#[cfg(target_os = "macos")]
+mod host_relay;
 mod route;
 #[cfg(target_os = "macos")]
-pub(crate) use route::{prepare_bridge_observation, DOCTOR_INPUT_FLAG};
+pub(crate) use route::prepare_bridge_observation;
 #[cfg(target_os = "linux")]
-pub(crate) use route::{read_doctor_observation, DoctorObservation};
+pub(crate) use route::{
+    active_catalog, active_relay, bind_run_from_stdin, read_doctor_observation, DoctorObservation,
+    GuestRelay,
+};

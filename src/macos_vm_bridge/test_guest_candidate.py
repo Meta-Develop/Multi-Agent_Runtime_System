@@ -21,7 +21,7 @@ class GuestCommandTests(unittest.TestCase):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         ) as command:
             try:
-                command.stdin.write(b'1')
+                command.stdin.write(bytes(4))
                 command.stdin.flush()
                 ready, _, _ = select.select([command.stdout], [], [], 5)
                 self.assertTrue(ready)
@@ -29,6 +29,23 @@ class GuestCommandTests(unittest.TestCase):
                 command.stdin.close()
                 self.assertEqual(command.wait(timeout=8), 124)
                 self.assertIn(b'host lease ended', command.stderr.read())
+            finally:
+                if command.poll() is None:
+                    command.kill()
+
+    @unittest.skipUnless(hasattr(os, 'memfd_create'), 'requires Linux memory file descriptors')
+    def test_metadata_packet_reaches_child_without_heartbeat_bytes(self):
+        supervisor = Path(__file__).with_name('guest_command.py')
+        payload = b'{"catalog": "fixture"}'
+        with subprocess.Popen(
+            [sys.executable, '-I', str(supervisor), '/bin/cat'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as command:
+            try:
+                command.stdin.write(len(payload).to_bytes(4, 'big') + payload + b'111')
+                command.stdin.flush()
+                self.assertEqual(command.wait(timeout=5), 0, command.stderr.read())
+                self.assertEqual(command.stdout.read(), payload)
             finally:
                 if command.poll() is None:
                     command.kill()
@@ -73,6 +90,37 @@ class CandidateTests(unittest.TestCase):
         stream.write(self.git(self.host, 'pack-objects', '--stdout', input=b'\n'.join(sorted(objects)) + b'\n'))
         stream.seek(0)
         return stream
+
+    def test_preview_retirement_requires_the_exact_preview_manifest(self):
+        (self.host / 'README.md').write_text('fixture')
+        head = self.commit()
+        sessions = self.root / 'mars-bridge-sessions'
+        sessions.mkdir(mode=0o700)
+        host_id = 'a' * 64
+        original = os.getcwd()
+        root_fd = os.open(sessions, bridge.DIRECTORY_FLAGS)
+        try:
+            retained = bridge.create(root_fd, str(self.root), host_id, head, 'sha1', self.pack(head))
+            preview = bridge.create(root_fd, str(self.root), host_id, head, 'sha1', self.pack(head), preview=True)
+            for entry, stated_head in ((retained, head), (preview, '0' * 40)):
+                session_fd, record = bridge.read_session(root_fd, entry['session'], host_id)
+                try:
+                    with self.assertRaisesRegex(RuntimeError, 'exact preview session'):
+                        bridge.retire_preview(root_fd, session_fd, record, stated_head)
+                finally:
+                    os.close(session_fd)
+                self.assertTrue((sessions / entry['session']).exists())
+            session_fd, record = bridge.read_session(root_fd, preview['session'], host_id)
+            try:
+                self.assertEqual(bridge.retire_preview(root_fd, session_fd, record, head), {'retired': True})
+            finally:
+                os.close(session_fd)
+            self.assertFalse((sessions / preview['session']).exists())
+            self.assertTrue((sessions / retained['session']).exists())
+        finally:
+            os.fchdir(root_fd)
+            os.chdir(original)
+            os.close(root_fd)
 
     def test_exact_shallow_tree_omits_dirty_index_untracked_ignored_history_and_other_refs(self):
         (self.host / 'old-only').write_text('history secret')

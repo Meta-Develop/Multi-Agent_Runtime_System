@@ -25,7 +25,7 @@ use std::fmt;
 #[cfg(target_os = "linux")]
 use std::io::{Read, Write};
 #[cfg(target_os = "linux")]
-use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(target_os = "linux")]
@@ -1248,6 +1248,12 @@ impl ClaudeParentBroker {
 /// Live two-hop relay. The front listener is the only endpoint given to Claude;
 /// the CAM relay owns TLS and substitutes the selected OAuth grant upstream.
 #[cfg(target_os = "linux")]
+pub(crate) enum ClaudeRelayUpstream {
+    Local(Secret),
+    Lima(Arc<crate::macos_vm_cam::GuestRelay>),
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) struct ClaudeManagedRelay {
     socket_path: PathBuf,
     binding: ClaudeBrokerBinding,
@@ -1344,7 +1350,7 @@ impl ClaudeManagedRelay {
     pub(crate) fn start(
         binding: ClaudeBrokerBinding,
         child_oauth_secret: Secret,
-        upstream_oauth_secret: Secret,
+        upstream: ClaudeRelayUpstream,
         helper_registration_nonce: String,
         containment_owner: crate::process_runner::ClaudeContainmentOwnerBinding,
         parent_socket: &Path,
@@ -1362,98 +1368,129 @@ impl ClaudeManagedRelay {
             binding.clone(),
             child_oauth_secret.expose().to_vec(),
         )?;
-        let local_relay_token = binding.parent_nonce.clone();
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u16, String>>(1);
-        let (rear_stop_tx, rear_stop_rx) = mpsc::channel();
-        let rear_token = local_relay_token.clone();
-        let rear_deadline = binding.deadline_unix_millis;
-        let rear = std::thread::Builder::new()
-            .name("mars-claude-upstream-relay".to_string())
-            .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|error| format!("Claude relay runtime failed: {error}"))?;
-                runtime.block_on(async move {
-                    let target = RelayTarget::new(
-                        "https://api.anthropic.com/",
-                        WireFormat::AnthropicMessages,
-                    )
-                    .and_then(|target| {
-                        target.with_auth(RelayUpstreamAuth::bearer(upstream_oauth_secret))
-                    })
-                    .map_err(|error| format!("Claude upstream target failed: {error}"))?;
-                    let server = RelayServer::start(
-                        RelayConfig {
-                            bind_address: "127.0.0.1".to_string(),
-                            port: 0,
-                            auth_token: Some(rear_token),
-                        },
-                        Some(target),
-                        Arc::new(CoreTranslator),
-                    )
-                    .await
-                    .map_err(|error| format!("Claude upstream relay failed to start: {error}"))?;
-                    let status = server.status();
-                    if ready_tx.send(Ok(status.port)).is_err() {
-                        let stop_timeout = rear_deadline
-                            .checked_sub(unix_millis_now()?)
-                            .filter(|remaining| *remaining != 0)
-                            .map(|remaining| Duration::from_millis(remaining.min(500)))
-                            .unwrap_or_else(|| Duration::from_millis(1));
-                        tokio::time::timeout(stop_timeout, server.stop())
+        let (rear_address, relay_token, mut rear_guard) = match upstream {
+            ClaudeRelayUpstream::Local(upstream_oauth_secret) => {
+                let local_relay_token = binding.parent_nonce.clone();
+                let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u16, String>>(1);
+                let (rear_stop_tx, rear_stop_rx) = mpsc::channel();
+                let rear_token = local_relay_token.clone();
+                let rear_deadline = binding.deadline_unix_millis;
+                let rear = std::thread::Builder::new()
+                    .name("mars-claude-upstream-relay".to_string())
+                    .spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|error| format!("Claude relay runtime failed: {error}"))?;
+                        runtime.block_on(async move {
+                            let target = RelayTarget::new(
+                                "https://api.anthropic.com/",
+                                WireFormat::AnthropicMessages,
+                            )
+                            .and_then(|target| {
+                                target.with_auth(RelayUpstreamAuth::bearer(upstream_oauth_secret))
+                            })
+                            .map_err(|error| format!("Claude upstream target failed: {error}"))?;
+                            let server = RelayServer::start(
+                                RelayConfig {
+                                    bind_address: "127.0.0.1".to_string(),
+                                    port: 0,
+                                    auth_token: Some(rear_token),
+                                },
+                                Some(target),
+                                Arc::new(CoreTranslator),
+                            )
                             .await
-                            .map_err(|_| "Claude upstream relay stop timed out".to_string())?
                             .map_err(|error| {
-                                format!("Claude upstream relay failed to stop: {error}")
+                                format!("Claude upstream relay failed to start: {error}")
                             })?;
-                        return Err("Claude relay owner disappeared during startup".to_string());
-                    }
-                    loop {
-                        match rear_stop_rx.try_recv() {
-                            Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
-                            Err(mpsc::TryRecvError::Empty) => {
-                                if unix_millis_now()? >= rear_deadline {
-                                    break;
-                                }
-                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            let status = server.status();
+                            if ready_tx.send(Ok(status.port)).is_err() {
+                                let stop_timeout = rear_deadline
+                                    .checked_sub(unix_millis_now()?)
+                                    .filter(|remaining| *remaining != 0)
+                                    .map(|remaining| Duration::from_millis(remaining.min(500)))
+                                    .unwrap_or_else(|| Duration::from_millis(1));
+                                tokio::time::timeout(stop_timeout, server.stop())
+                                    .await
+                                    .map_err(|_| {
+                                        "Claude upstream relay stop timed out".to_string()
+                                    })?
+                                    .map_err(|error| {
+                                        format!("Claude upstream relay failed to stop: {error}")
+                                    })?;
+                                return Err(
+                                    "Claude relay owner disappeared during startup".to_string()
+                                );
                             }
-                        }
+                            loop {
+                                match rear_stop_rx.try_recv() {
+                                    Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
+                                    Err(mpsc::TryRecvError::Empty) => {
+                                        if unix_millis_now()? >= rear_deadline {
+                                            break;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(20)).await;
+                                    }
+                                }
+                            }
+                            let stop_timeout = rear_deadline
+                                .checked_sub(unix_millis_now()?)
+                                .filter(|remaining| *remaining != 0)
+                                .map(|remaining| Duration::from_millis(remaining.min(500)))
+                                .unwrap_or_else(|| Duration::from_millis(1));
+                            tokio::time::timeout(stop_timeout, server.stop())
+                                .await
+                                .map_err(|_| "Claude upstream relay stop timed out".to_string())?
+                                .map(|_| ())
+                                .map_err(|error| {
+                                    format!("Claude upstream relay failed to stop: {error}")
+                                })
+                        })
+                    })
+                    .map_err(|error| format!("Claude upstream relay thread failed: {error}"))?;
+                let rear_guard = ClaudeRearStartupGuard::new(rear_stop_tx, rear, startup_timeout);
+                let rear_port = match ready_rx.recv_timeout(startup_timeout) {
+                    Ok(Ok(port)) => port,
+                    Ok(Err(error)) => return Err(rear_guard.fail(error)),
+                    Err(_) => {
+                        return Err(
+                            rear_guard.fail("Claude upstream relay startup timed out".to_string())
+                        )
                     }
-                    let stop_timeout = rear_deadline
-                        .checked_sub(unix_millis_now()?)
-                        .filter(|remaining| *remaining != 0)
-                        .map(|remaining| Duration::from_millis(remaining.min(500)))
-                        .unwrap_or_else(|| Duration::from_millis(1));
-                    tokio::time::timeout(stop_timeout, server.stop())
-                        .await
-                        .map_err(|_| "Claude upstream relay stop timed out".to_string())?
-                        .map(|_| ())
-                        .map_err(|error| format!("Claude upstream relay failed to stop: {error}"))
-                })
-            })
-            .map_err(|error| format!("Claude upstream relay thread failed: {error}"))?;
-        let rear_guard = ClaudeRearStartupGuard::new(rear_stop_tx, rear, startup_timeout);
-        let rear_port = match ready_rx.recv_timeout(startup_timeout) {
-            Ok(Ok(port)) => port,
-            Ok(Err(error)) => return Err(rear_guard.fail(error)),
-            Err(_) => {
-                return Err(rear_guard.fail("Claude upstream relay startup timed out".to_string()))
+                };
+                (
+                    SocketAddrV4::new(Ipv4Addr::LOCALHOST, rear_port).into(),
+                    local_relay_token,
+                    Some(rear_guard),
+                )
             }
+            ClaudeRelayUpstream::Lima(relay) => {
+                let token = std::str::from_utf8(relay.token.expose())
+                    .map_err(|_| "Lima Claude relay capability is invalid".to_string())?
+                    .to_owned();
+                (relay.address, token, None)
+            }
+        };
+        let mut fail = |error: String| match rear_guard.take() {
+            Some(guard) => guard.fail(error),
+            None => error,
         };
 
         if !parent_socket.is_absolute() {
-            return Err(rear_guard.fail("Claude capture relay socket is not absolute".to_string()));
+            return Err(fail(
+                "Claude capture relay socket is not absolute".to_string(),
+            ));
         }
         match std::fs::symlink_metadata(parent_socket) {
             Ok(_) => {
-                return Err(
-                    rear_guard.fail("Claude capture relay socket path already existed".to_string())
-                );
+                return Err(fail(
+                    "Claude capture relay socket path already existed".to_string(),
+                ));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                return Err(rear_guard.fail(format!(
+                return Err(fail(format!(
                     "Claude capture relay socket path failed closed: {error}"
                 )));
             }
@@ -1472,7 +1509,7 @@ impl ClaudeManagedRelay {
             Ok(listener) => listener,
             Err(error) => {
                 let _ = std::fs::remove_file(parent_socket);
-                return Err(rear_guard.fail(error));
+                return Err(fail(error));
             }
         };
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -1529,8 +1566,8 @@ impl ClaudeManagedRelay {
                                 Ok(request) => broker.handle_http(&request, |request| {
                                     forward_to_cam_relay(
                                         request,
-                                        rear_port,
-                                        &local_relay_token,
+                                        rear_address,
+                                        &relay_token,
                                         &front_shutdown,
                                         deadline,
                                     )
@@ -1579,19 +1616,19 @@ impl ClaudeManagedRelay {
             Ok(front) => front,
             Err(error) => {
                 let _ = std::fs::remove_file(parent_socket);
-                return Err(rear_guard.fail(format!(
+                return Err(fail(format!(
                     "Claude capture relay thread failed: {error}"
                 )));
             }
         };
-        let (rear_stop_tx, rear) = rear_guard.release();
+        let (rear_stop_tx, rear) = rear_guard.map(ClaudeRearStartupGuard::release).unzip();
         Ok(Self {
             socket_path: parent_socket.to_path_buf(),
             binding,
             shutdown,
             front: Some(front),
-            rear_stop: Some(rear_stop_tx),
-            rear: Some(rear),
+            rear_stop: rear_stop_tx,
+            rear,
         })
     }
 
@@ -1622,13 +1659,15 @@ impl ClaudeManagedRelay {
             .map_err(|_| "Claude capture relay thread panicked".to_string());
         let socket_cleanup = std::fs::remove_file(&self.socket_path)
             .map_err(|error| format!("Claude capture relay socket cleanup failed: {error}"));
-        let rear_result = self
-            .rear
-            .take()
-            .ok_or_else(|| "Claude upstream relay owner was missing".to_string())?
-            .join()
-            .map_err(|_| "Claude upstream relay thread panicked".to_string())
-            .and_then(|result| result);
+        let rear_result = match self.rear.take() {
+            Some(rear) => rear
+                .join()
+                .map_err(|_| "Claude upstream relay thread panicked".to_string())
+                .and_then(|result| result),
+            // The host owns this relay for the whole bridge session. Joining
+            // the capture thread closes this launch's upstream connection.
+            None => Ok(()),
+        };
         let (broker, front_error) = front_result?;
         let rear_error = rear_result.err();
         let listener_closed = front_error.is_none();
@@ -2059,7 +2098,7 @@ fn http_content_length(head: &str) -> Result<usize, String> {
 #[cfg(target_os = "linux")]
 fn forward_to_cam_relay(
     request: &ClaudeBrokerUpstreamRequest<'_>,
-    rear_port: u16,
+    rear_address: SocketAddr,
     local_relay_token: &str,
     shutdown: &AtomicBool,
     deadline_unix_millis: u64,
@@ -2068,18 +2107,15 @@ fn forward_to_cam_relay(
         return Err("Claude upstream relay request was interrupted".to_string());
     }
     let connect_timeout = remaining_io_timeout(deadline_unix_millis)?;
-    let mut stream = TcpStream::connect_timeout(
-        &SocketAddrV4::new(Ipv4Addr::LOCALHOST, rear_port).into(),
-        connect_timeout,
-    )
-    .map_err(|error| format!("Claude upstream relay connection failed: {error}"))?;
+    let mut stream = TcpStream::connect_timeout(&rear_address, connect_timeout)
+        .map_err(|error| format!("Claude upstream relay connection failed: {error}"))?;
     stream
         .set_read_timeout(Some(Duration::from_millis(200)))
         .and_then(|()| stream.set_write_timeout(Some(Duration::from_millis(200))))
         .map_err(|error| format!("Claude upstream relay timeout failed: {error}"))?;
     let body = request.request_body();
     let head = format!(
-        "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{rear_port}\r\nAuthorization: Bearer {local_relay_token}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /v1/messages HTTP/1.1\r\nHost: {rear_address}\r\nAuthorization: Bearer {local_relay_token}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     write_with_shutdown(

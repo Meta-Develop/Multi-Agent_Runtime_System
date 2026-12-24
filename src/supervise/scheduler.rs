@@ -8131,7 +8131,7 @@ pub(super) fn acquire_normal_intake_catalog(
             )?
             .context("normal intake selected account is no longer available")?;
             selected.validate_binding(&(&observation.binding).into())?;
-            crate::selection::routing_policy::SelectedLaunchRequest::from_observation(
+            super::selection_bridge::selected_launch_from_account_observation(
                 selected.candidate().clone(),
                 &observation,
                 frozen,
@@ -8228,6 +8228,31 @@ fn discover_normal_intake_observations_filtered(
     exclude_secondary_codex: bool,
     explicit_additional_runtime_bins: &[(SupervisorRuntime, PathBuf)],
 ) -> Result<(Vec<(SupervisorRuntime, AccountObserveResult)>, String)> {
+    if let Some(catalog) = vm_cam_catalog_for_selection()? {
+        let (runtime, observation) = vm_cam_observation_from_catalog(&catalog)?;
+        // An explicit attachment is the entire candidate set. Qualification
+        // failure must never reopen discovery of ambient guest accounts.
+        return normal_intake_observations(
+            [runtime],
+            |runtime| {
+                if !super::runtime_executables::runtime_allowed(runtime)
+                    || (exclude_secondary_codex && runtime == SupervisorRuntime::Codex)
+                {
+                    bail!("attached VM CAM runtime is outside the frozen executable allowlist");
+                }
+                qualify_normal_intake_runtime_with_explicit(
+                    repo,
+                    runtime,
+                    codex_bin,
+                    explicit_additional_runtime_bins,
+                )
+            },
+            |_| {
+                record_observed_vm_cam_selection(&catalog, run_id);
+                Ok(Some(observation.clone()))
+            },
+        );
+    }
     let runtimes = coding_agent_manager_lib::providers::registry()
         .iter()
         .filter_map(|adapter| super::selection_bridge::runtime_for_account_provider(adapter.id()))
@@ -8338,39 +8363,48 @@ pub(crate) fn select_normal_intake(
                     .context("failed to project authenticated quota consumption for normal intake")
             })
             .transpose()?;
-        let (secondary_executables, explicit_secondary_allowlist) = if let Some(explicit) =
-            config.explicit_additional_runtime_bins
-        {
-            let mut seen = Vec::with_capacity(explicit.len());
-            for (runtime, _) in explicit {
-                if seen.contains(runtime) {
-                    bail!(
-                        "held-out additional runtime binding for '{}' is duplicated",
-                        runtime.as_str()
-                    );
+        let (secondary_executables, explicit_secondary_allowlist) =
+            if vm_cam_catalog_for_selection()?.is_some() {
+                if config
+                    .explicit_additional_runtime_bins
+                    .is_some_and(|bins| !bins.is_empty())
+                {
+                    bail!("attached VM CAM intake refuses additional guest runtimes");
                 }
-                seen.push(*runtime);
-            }
-            (explicit.to_vec(), true)
-        } else if super::runtime_executables::captured_binding().is_some() {
-            (
-                super::selection_bridge::bound_non_cam_secondary_executables(),
-                false,
-            )
-        } else {
-            let mut discovered =
-                crate::cli::discover_installed_non_cam_secondary_runtimes(repo, run_id.as_str());
-            if let Some(context) = quota_context.as_ref() {
-                let allowed: std::collections::BTreeSet<&str> = context
-                    .config
-                    .pools
-                    .iter()
-                    .map(|pool| pool.runtime.as_str())
-                    .collect();
-                discovered.retain(|(runtime, _)| allowed.contains(runtime.as_str()));
-            }
-            (discovered, false)
-        };
+                (Vec::new(), true)
+            } else if let Some(explicit) = config.explicit_additional_runtime_bins {
+                let mut seen = Vec::with_capacity(explicit.len());
+                for (runtime, _) in explicit {
+                    if seen.contains(runtime) {
+                        bail!(
+                            "held-out additional runtime binding for '{}' is duplicated",
+                            runtime.as_str()
+                        );
+                    }
+                    seen.push(*runtime);
+                }
+                (explicit.to_vec(), true)
+            } else if super::runtime_executables::captured_binding().is_some() {
+                (
+                    super::selection_bridge::bound_non_cam_secondary_executables(),
+                    false,
+                )
+            } else {
+                let mut discovered = crate::cli::discover_installed_non_cam_secondary_runtimes(
+                    repo,
+                    run_id.as_str(),
+                );
+                if let Some(context) = quota_context.as_ref() {
+                    let allowed: std::collections::BTreeSet<&str> = context
+                        .config
+                        .pools
+                        .iter()
+                        .map(|pool| pool.runtime.as_str())
+                        .collect();
+                    discovered.retain(|(runtime, _)| allowed.contains(runtime.as_str()));
+                }
+                (discovered, false)
+            };
         let explicit_bins = config.explicit_additional_runtime_bins.unwrap_or(&[]);
         let admission = SupervisorAdmissionPolicyInput::resolve_with_quota(
             repo,
@@ -8422,7 +8456,9 @@ pub(crate) fn select_normal_intake(
         // Check the complete live tuple again before handing this binding to the
         // ordinary supervisor. Execution still performs its own account checks.
         let provider = &selected.account_binding().provider_id;
-        let live = if let Some(socket) =
+        let live = if let Some(catalog) = vm_cam_catalog_for_selection()? {
+            catalog.binding
+        } else if let Some(socket) =
             crate::account_authority::cam_socket_for_run_selection(run_id.as_str(), provider)?
         {
             crate::account_authority::selected_binding_via_authority_socket(&socket, provider)?
@@ -8697,6 +8733,15 @@ pub(crate) fn account_observations_for_selection(
     primary_runtime: SupervisorRuntime,
     run_id: Option<&str>,
 ) -> Result<Vec<(SupervisorRuntime, AccountObserveResult)>> {
+    #[cfg(target_os = "linux")]
+    if let Some(catalog) = vm_cam_catalog_for_selection()? {
+        let (runtime, observation) = vm_cam_observation_from_catalog(&catalog)?;
+        if primary_runtime != runtime || !super::runtime_executables::runtime_allowed(runtime) {
+            bail!("selection runtime differs from the attached VM CAM runtime");
+        }
+        record_observed_vm_cam_selection(&catalog, run_id);
+        return Ok(vec![(runtime, observation)]);
+    }
     if primary_runtime == SupervisorRuntime::Fake {
         return Ok(Vec::new());
     }
@@ -8730,11 +8775,117 @@ pub(crate) fn account_observations_for_selection(
     }
 }
 
+/// Only the live, authenticated run attachment may supply this envelope. An
+/// expired explicit attachment is an error, never permission for local discovery.
+#[cfg(target_os = "linux")]
+pub(crate) fn vm_cam_catalog_for_selection() -> Result<Option<crate::macos_vm_cam::VmCamCatalog>> {
+    #[cfg(test)]
+    if let Some((bound, catalog)) = TEST_VM_CAM_ATTACHMENT.with(|slot| slot.borrow().clone()) {
+        return validate_vm_cam_selection_catalog(bound, catalog);
+    }
+    let relay = crate::macos_vm_cam::active_relay();
+    if let Some(relay) = &relay {
+        relay.verify_ready()?;
+    }
+    validate_vm_cam_selection_catalog(relay.is_some(), crate::macos_vm_cam::active_catalog())
+}
+
+#[cfg(target_os = "linux")]
+fn validate_vm_cam_selection_catalog(
+    bound: bool,
+    catalog: Option<crate::macos_vm_cam::VmCamCatalog>,
+) -> Result<Option<crate::macos_vm_cam::VmCamCatalog>> {
+    match (bound, catalog) {
+        (false, None) => Ok(None),
+        (true, Some(catalog)) => {
+            vm_cam_observation_from_catalog(&catalog)?;
+            Ok(Some(catalog))
+        }
+        _ => bail!("explicit VM CAM attachment has no live admitted broker catalog"),
+    }
+}
+
+/// Shared with preflight capture: preserve the host source qualification and
+/// exact effort metadata, without inventing guest authentication or quota.
+#[cfg(target_os = "linux")]
+pub(crate) fn vm_cam_observation_from_catalog(
+    catalog: &crate::macos_vm_cam::VmCamCatalog,
+) -> Result<(SupervisorRuntime, AccountObserveResult)> {
+    catalog.validate(&catalog.authority_id, &catalog.binding)?;
+    if catalog.binding.provider_id != crate::account_authority::CLAUDE_CODE_PROVIDER_ID {
+        bail!("attached VM CAM intake requires a broker-capable Claude Code runtime");
+    }
+    Ok((
+        SupervisorRuntime::ClaudeCode,
+        AccountObserveResult {
+            binding: catalog.binding.clone(),
+            observed_at: catalog.observed_at.clone(),
+            auth: None,
+            models: Some(
+                coding_agent_manager_lib::account_authority::CategoryObservation {
+                    outcome:
+                        coding_agent_manager_lib::account_authority::ObservationOutcome::Observed,
+                    content: Some(catalog.models.clone()),
+                },
+            ),
+            quota: None,
+        },
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn record_observed_vm_cam_selection(
+    catalog: &crate::macos_vm_cam::VmCamCatalog,
+    run_id: Option<&str>,
+) {
+    record_observed_managed_selection(
+        run_id,
+        &catalog.binding.provider_id,
+        Some(catalog.authority_id.clone()),
+        Some(&catalog.binding),
+        None,
+    );
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static TEST_VM_CAM_ATTACHMENT: RefCell<Option<(bool, Option<crate::macos_vm_cam::VmCamCatalog>)>> = const { RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) struct TestVmCamAttachmentGuard;
+
+#[cfg(all(test, target_os = "linux"))]
+impl TestVmCamAttachmentGuard {
+    pub(super) fn bind(catalog: Option<crate::macos_vm_cam::VmCamCatalog>) -> Self {
+        TEST_VM_CAM_ATTACHMENT.with(|slot| {
+            assert!(slot.borrow_mut().replace((true, catalog)).is_none());
+        });
+        Self
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for TestVmCamAttachmentGuard {
+    fn drop(&mut self) {
+        TEST_VM_CAM_ATTACHMENT.with(|slot| slot.replace(None));
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn account_observation_for_launch_runtime(
     runtime: SupervisorRuntime,
     run_id: Option<&str>,
 ) -> Result<Option<AccountObserveResult>> {
+    if let Some(catalog) = vm_cam_catalog_for_selection()? {
+        let (bound_runtime, observation) = vm_cam_observation_from_catalog(&catalog)?;
+        return if runtime == bound_runtime {
+            record_observed_vm_cam_selection(&catalog, run_id);
+            Ok(Some(observation))
+        } else {
+            Ok(None)
+        };
+    }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (runtime, run_id);
@@ -8842,6 +8993,9 @@ fn freeze_observed_managed_selection_from_registry(
 
 #[cfg(target_os = "linux")]
 fn freeze_selected_codex_launch_binding(run_id: Option<&str>) -> Result<()> {
+    if vm_cam_catalog_for_selection()?.is_some() {
+        return Ok(());
+    }
     let Some(run_id) = run_id else { return Ok(()) };
     if crate::account_authority::codex_run_account_binding(run_id).is_some() {
         return Ok(());
@@ -8924,6 +9078,10 @@ fn freeze_selected_codex_launch_binding(run_id: Option<&str>) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn freeze_selected_claude_launch_binding(run_id: Option<&str>) -> Result<()> {
+    if let Some(catalog) = vm_cam_catalog_for_selection()? {
+        record_observed_vm_cam_selection(&catalog, run_id);
+        return Ok(());
+    }
     const PROVIDER: &str = crate::account_authority::CLAUDE_CODE_PROVIDER_ID;
     let socket_path = match run_id {
         Some(run_id) => crate::account_authority::cam_socket_for_run_selection(run_id, PROVIDER)?,
@@ -9027,6 +9185,9 @@ fn freeze_selected_secondary_managed_launch_bindings(
     primary_runtime: SupervisorRuntime,
     run_id: Option<&str>,
 ) -> Result<()> {
+    if vm_cam_catalog_for_selection()?.is_some() {
+        return Ok(());
+    }
     let Some(run_id) = run_id else { return Ok(()) };
     let has_nested_workers = plan.assignments.iter().any(|assignment| {
         assignment.role == AgentRole::ChildOrchestrator && !assignment.worker_assignments.is_empty()
@@ -9346,7 +9507,7 @@ fn initialize_supervisor_selection_with_catalog_discovery(
                     .context("normal intake account observation disappeared before selection")?;
                 selected.validate_binding(&(&observed.binding).into())?;
                 let revalidated =
-                    crate::selection::routing_policy::SelectedLaunchRequest::from_observation(
+                    super::selection_bridge::selected_launch_from_account_observation(
                         selected.candidate().clone(),
                         observed,
                         plan_metadata
@@ -9751,13 +9912,17 @@ struct SupervisorRunStartGuards {
     supervisor_worktree_root: Option<SafeRoot>,
     invocation_runtime: Option<SafeRoot>,
     #[cfg(target_os = "linux")]
-    _catalog_guard: crate::codex_catalog::RunCatalogGuard,
+    _catalog_guard: Option<crate::codex_catalog::RunCatalogGuard>,
 }
 
 #[cfg(target_os = "linux")]
 fn acquire_supervisor_catalog_guard(
     options: &SupervisorRunOptions,
-) -> Result<crate::codex_catalog::RunCatalogGuard> {
+) -> Result<Option<crate::codex_catalog::RunCatalogGuard>> {
+    if vm_cam_catalog_for_selection()?.is_some() {
+        // The host owns catalog exclusion and account state for this run.
+        return Ok(None);
+    }
     #[cfg(test)]
     let fixture = captured_cam_observe_test_harness();
     #[cfg(test)]
@@ -9784,6 +9949,7 @@ fn acquire_supervisor_catalog_guard(
             crate::codex_catalog::trusted_version(&options.repo)
         }
     })
+    .map(Some)
 }
 
 fn establish_supervisor_run_start_guards(
@@ -16530,6 +16696,133 @@ mod selection_policy_tests {
         };
         use coding_agent_manager_lib::paths::stored_accounts_path;
         use coding_agent_manager_lib::providers::ProviderAdapter;
+
+        fn vm_cam_catalog_fixture(provider: &str) -> Result<crate::macos_vm_cam::VmCamCatalog> {
+            use coding_agent_manager_lib::account_authority::{
+                ModelAccessOutcome, ModelCatalogProvenance, ModelCatalogSourceKind,
+                SelectedAccountBinding,
+            };
+            let binding = SelectedAccountBinding {
+                provider_id: provider.into(),
+                account_id: "host-selected".into(),
+                account_incarnation: "0123456789abcdef0123456789abcdef".into(),
+                selection_revision: 7,
+            };
+            let observation = AccountObserveResult {
+                binding: binding.clone(),
+                observed_at: "2026-12-24T00:00:00Z".into(),
+                auth: None,
+                models: Some(CategoryObservation::observed(ModelsObservation {
+                    models: vec![ObservedModel {
+                        model_id: "claude-sonnet-4-6".into(),
+                        supported_efforts: Some(vec!["xhigh".into(), "high".into()]),
+                        default_effort: Some("high".into()),
+                        access: ModelAccessOutcome::UnknownAccess,
+                    }],
+                    provenance: Some(ModelCatalogProvenance {
+                        source_kind: ModelCatalogSourceKind::ManagedHomeCache,
+                        fetched_at: Some("2026-12-24T00:00:00Z".into()),
+                        client_version: Some("2.1.0".into()),
+                        stale: false,
+                        principal_binding: None,
+                        access_basis: None,
+                    }),
+                })),
+                quota: None,
+            };
+            Ok(crate::macos_vm_cam::VmCamCatalog::from_observation(
+                "host-authority",
+                &binding,
+                &observation,
+            )?)
+        }
+
+        #[test]
+        fn vm_cam_intake_preserves_host_metadata_without_guest_authentication() -> Result<()> {
+            let catalog = vm_cam_catalog_fixture("claude-code")?;
+            let (runtime, observation) = vm_cam_observation_from_catalog(&catalog)?;
+            assert_eq!(runtime, SupervisorRuntime::ClaudeCode);
+            assert_eq!(observation.binding, catalog.binding);
+            assert_eq!(observation.observed_at, catalog.observed_at);
+            assert_eq!(
+                observation.models.unwrap().content,
+                Some(catalog.models.clone())
+            );
+            assert!(observation.auth.is_none());
+            assert!(observation.quota.is_none());
+
+            let mut tampered = catalog.clone();
+            tampered.models.models[0].supported_efforts = Some(vec!["low".into()]);
+            assert!(vm_cam_observation_from_catalog(&tampered).is_err());
+            assert!(
+                vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("codex-cli")?).is_err()
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn vm_cam_intake_never_observes_ambient_guest_accounts() -> Result<()> {
+            // An ambient observation would fail through this stub. Neither a
+            // different provider nor failed executable qualification may use it.
+            let _ambient = activate_stub(true, SchedulerObserveStubMode::ObserveError);
+            let catalog = vm_cam_catalog_fixture("claude-code")?;
+            let _attached = TestVmCamAttachmentGuard::bind(Some(catalog.clone()));
+            let run = RunId::new("vm-cam-intake-host-account")?;
+            let accounts = account_observations_for_selection(
+                SupervisorRuntime::ClaudeCode,
+                Some(run.as_str()),
+            )?;
+            assert_eq!(accounts, vec![vm_cam_observation_from_catalog(&catalog)?]);
+            assert!(
+                account_observation_for_launch_runtime(SupervisorRuntime::Codex, None)?.is_none()
+            );
+            assert!(account_observations_for_selection(SupervisorRuntime::Codex, None).is_err());
+            let frozen = crate::account_authority::claude_run_account_binding(run.as_str())
+                .context("host launch binding")?;
+            assert_eq!(
+                frozen.authority_id.as_deref(),
+                Some(catalog.authority_id.as_str())
+            );
+            assert!(frozen.matches_selected_binding(&catalog.binding));
+            assert!(frozen.authority_socket.is_none());
+
+            let root = tempfile::tempdir()?;
+            let error = discover_normal_intake_observations_filtered(
+                root.path(),
+                None,
+                None,
+                false,
+                &[(
+                    SupervisorRuntime::ClaudeCode,
+                    root.path().join("missing-claude"),
+                )],
+            )
+            .expect_err("missing attached executable must fail closed");
+            let detail = format!("{error:#}");
+            assert!(detail.contains("claude-code"), "{detail}");
+            assert!(!detail.contains("codex"), "{detail}");
+            crate::account_authority::admit_claude_run_account_binding(run.as_str(), None);
+            Ok(())
+        }
+
+        #[test]
+        fn vm_cam_intake_expired_attachment_refuses_before_ambient_discovery() -> Result<()> {
+            let _attached = TestVmCamAttachmentGuard::bind(None);
+            assert!(
+                account_observation_for_launch_runtime(SupervisorRuntime::ClaudeCode, None)
+                    .is_err()
+            );
+            assert!(account_observations_for_selection(SupervisorRuntime::Fake, None).is_err());
+            assert!(discover_normal_intake_observations_filtered(
+                Path::new("."),
+                None,
+                None,
+                false,
+                &[],
+            )
+            .is_err());
+            Ok(())
+        }
 
         enum SchedulerObserveStubMode {
             ObservedModels,

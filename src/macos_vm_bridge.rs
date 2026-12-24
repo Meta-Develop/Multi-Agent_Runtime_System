@@ -618,6 +618,7 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
     let cam = crate::macos_vm_cam::prepare_bridge_observation(subcommand)?;
     let selected_session = std::env::var("MARS_LIMA_SESSION").ok();
     candidate::check_session_selection(subcommand, selected_session.as_deref())?;
+    let preview = selected_session.is_none() && matches!(subcommand, "doctor" | "plan");
     let (session, workdir) = match host_repo.as_ref() {
         Some(repo) => {
             let repo_hash = sha256_hex(repo.as_os_str().as_encoded_bytes());
@@ -628,13 +629,16 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
                 repo,
                 &repo_hash,
                 selected_session.as_deref(),
+                preview,
             )?;
             let wd = guest_workdir_for_host_cwd(&session.repo, repo, host_cwd.as_deref());
-            eprintln!(
-                "macOS bridge session: {} (committed source {}); candidate/evidence: {}. \
-                 Follow up with MARS_LIMA_SESSION={}; guest changes require reviewed host integration.",
-                session.session, session.head, session.repo, session.session
-            );
+            if !session.preview {
+                eprintln!(
+                    "macOS bridge session: {} (committed source {}); candidate/evidence: {}. \
+                     Follow up with MARS_LIMA_SESSION={}; guest changes require reviewed host integration.",
+                    session.session, session.head, session.repo, session.session
+                );
+            }
             (Some(session), wd)
         }
         None => {
@@ -679,22 +683,15 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
         .arg("KillMode=control-group")
         .arg(format!("--working-directory={workdir}"))
         .arg("--");
-    if cam.is_none() {
-        cmd.args([
-            "/usr/bin/python3",
-            "-I",
-            "-c",
-            include_str!("macos_vm_bridge/guest_command.py"),
-        ]);
-    }
+    cmd.args([
+        "/usr/bin/python3",
+        "-I",
+        "-c",
+        include_str!("macos_vm_bridge/guest_command.py"),
+    ]);
     cmd.arg(&guest_mars_bin).args(&rewritten);
-    if let Some((_, packet)) = &cam {
-        use std::io::{Seek, Write};
-
-        let mut input = tempfile::tempfile()?;
-        input.write_all(packet)?;
-        input.rewind()?;
-        cmd.arg(crate::macos_vm_cam::DOCTOR_INPUT_FLAG).stdin(input);
+    if let Some(attachment) = &cam {
+        cmd.arg(attachment.flag);
     }
     if matches!(
         subcommand,
@@ -702,7 +699,18 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
     ) {
         lease.retain_runtime()?;
     }
-    let code = run_child_preserving_drop(cmd, cam.is_none())?;
+    let packet = cam
+        .as_ref()
+        .map_or(&[][..], |attachment| attachment.packet.as_slice());
+    let code = run_child_preserving_drop(cmd, true, packet)?;
+    if let Some(session) = session
+        .as_ref()
+        .filter(|session| session.preview && code == 0)
+    {
+        if let Err(error) = candidate::retire_preview(&limactl, &vm_name, guest_home, session) {
+            eprintln!("Lima preview session {} retained: {error}", session.session);
+        }
+    }
     Ok(Some(code))
 }
 
@@ -800,7 +808,11 @@ impl Drop for BridgeSignalGuard {
 /// forwarding `SIGINT`/`SIGTERM` to the child and returning cleanly so outer
 /// `StageGuard` and `VmLeaseGuard::drop` run and release the VM when idle.
 #[cfg(target_os = "macos")]
-fn run_child_preserving_drop(mut cmd: std::process::Command, guarded: bool) -> anyhow::Result<i32> {
+fn run_child_preserving_drop(
+    mut cmd: std::process::Command,
+    guarded: bool,
+    packet: &[u8],
+) -> anyhow::Result<i32> {
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
@@ -812,6 +824,9 @@ fn run_child_preserving_drop(mut cmd: std::process::Command, guarded: bool) -> a
     if guarded {
         cmd.stdin(std::process::Stdio::piped());
     }
+    let mut initial = u32::try_from(packet.len())?.to_be_bytes().to_vec();
+    initial.extend_from_slice(packet);
+    let mut pending = initial.as_slice();
     let mut child = cmd.spawn()?;
     let mut channel = child.stdin.take();
     if let Some(pipe) = &channel {
@@ -859,7 +874,17 @@ fn run_child_preserving_drop(mut cmd: std::process::Command, guarded: bool) -> a
             let _ = child.wait();
             return Ok(128 + sig);
         }
-        if Instant::now() >= next_heartbeat {
+        if !pending.is_empty() {
+            if let Some(pipe) = &mut channel {
+                match pipe.write(pending) {
+                    Ok(written) => pending = &pending[written..],
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => {
+                        channel.take();
+                    }
+                }
+            }
+        } else if Instant::now() >= next_heartbeat {
             next_heartbeat = Instant::now() + Duration::from_secs(1);
             if let Some(pipe) = &mut channel {
                 if let Err(error) = pipe.write_all(b"1") {
@@ -2286,9 +2311,9 @@ mod tests {
     fn run_child_preserving_drop_returns_child_exit_code_and_forwards_signals() {
         let _guard = BridgeSignalGuard::install().expect("install signal guard");
         let mut cmd = std::process::Command::new("/usr/bin/true");
-        assert_eq!(run_child_preserving_drop(cmd, false).unwrap(), 0);
+        assert_eq!(run_child_preserving_drop(cmd, false, &[]).unwrap(), 0);
         cmd = std::process::Command::new("/usr/bin/false");
-        assert_eq!(run_child_preserving_drop(cmd, false).unwrap(), 1);
+        assert_eq!(run_child_preserving_drop(cmd, false, &[]).unwrap(), 1);
 
         // Verify SIGTERM delivery forwards SIGTERM to a long-running child (recorded by the
         // child's trap), returns 128 + SIGTERM (143), and allows outer Drop guards to execute.
@@ -2322,7 +2347,7 @@ mod tests {
                 .arg(&marker)
                 .arg(&ready);
             let started = std::time::Instant::now();
-            let code = run_child_preserving_drop(long_cmd, false).unwrap();
+            let code = run_child_preserving_drop(long_cmd, false, &[]).unwrap();
             sleeper.join().unwrap();
             assert_eq!(code, 128 + libc::SIGTERM);
             assert!(
