@@ -1291,7 +1291,11 @@ impl SystemdUnit {
                     status,
                     &startup_output,
                     self.target_program_path.as_deref(),
-                    "before transient-unit ownership was observed",
+                    if self.observed_owned {
+                        "before transient-unit attachment completed"
+                    } else {
+                        "before transient-unit ownership was observed"
+                    },
                 ));
             }
             thread::sleep(IO_CANCEL_POLL_INTERVAL);

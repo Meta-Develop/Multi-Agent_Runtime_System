@@ -518,6 +518,37 @@ pub(super) struct VibeOidcSession {
     tokens: Vec<u8>,
     auth_mechanism: Option<Vec<u8>>,
     pub(super) redaction_tokens: Vec<String>,
+    #[cfg(target_os = "linux")]
+    usable_until: Option<f64>,
+}
+
+#[cfg(target_os = "linux")]
+impl VibeOidcSession {
+    pub(super) fn is_fresh_at(&self, now_unix_seconds: f64) -> bool {
+        // Match the CLI's token-expiry leeway.
+        self.usable_until
+            .is_some_and(|until| until > now_unix_seconds + 30.0)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn oidc_usable_until(object: &serde_json::Map<String, serde_json::Value>) -> Option<f64> {
+    for field in ["access_token", "id_token"] {
+        if object.get(field)?.as_str()?.trim().is_empty() {
+            return None;
+        }
+    }
+    let access = object.get("expires_at")?.as_f64()?;
+    let Some(id) = object
+        .get("id_token_expires_at")
+        .and_then(serde_json::Value::as_f64)
+    else {
+        tracing::debug!(
+            "Vibe OIDC freshness cannot be determined: id_token_expires_at is missing or invalid"
+        );
+        return None;
+    };
+    Some(access.min(id))
 }
 
 #[cfg(unix)]
@@ -578,11 +609,17 @@ pub(super) fn load_oidc_session_from_dir(vibe_dir: &Path) -> Result<Option<VibeO
         .context("Vibe OIDC session file must be a JSON object")?;
     let mut redaction_tokens = Vec::new();
     let mut has_token = collect_and_validate_oidc_token_object(object, &mut redaction_tokens)?;
+    #[cfg(target_os = "linux")]
+    let mut usable_until = if object.contains_key("entries") {
+        None
+    } else {
+        oidc_usable_until(object)
+    };
     if let Some(entries_value) = object.get_mut("entries") {
         let entries = entries_value
             .as_object_mut()
             .context("Vibe OIDC session entries field must be a JSON object")?;
-        for entry_value in entries.values_mut() {
+        for (_key, entry_value) in entries.iter_mut() {
             match entry_value {
                 serde_json::Value::String(raw_inner) => {
                     let inner_parsed: serde_json::Value = serde_json::from_str(raw_inner)
@@ -590,6 +627,10 @@ pub(super) fn load_oidc_session_from_dir(vibe_dir: &Path) -> Result<Option<VibeO
                     let inner_object = inner_parsed
                         .as_object()
                         .context("Vibe OIDC session entry JSON must be an object")?;
+                    #[cfg(target_os = "linux")]
+                    if _key == "cli-oidc:v1:tokens" {
+                        usable_until = oidc_usable_until(inner_object);
+                    }
                     if collect_and_validate_oidc_token_object(inner_object, &mut redaction_tokens)?
                     {
                         has_token = true;
@@ -598,6 +639,10 @@ pub(super) fn load_oidc_session_from_dir(vibe_dir: &Path) -> Result<Option<VibeO
                         .context("failed to canonicalize Vibe OIDC session entry")?;
                 }
                 serde_json::Value::Object(inner_object) => {
+                    #[cfg(target_os = "linux")]
+                    if _key == "cli-oidc:v1:tokens" {
+                        usable_until = oidc_usable_until(inner_object);
+                    }
                     if collect_and_validate_oidc_token_object(inner_object, &mut redaction_tokens)?
                     {
                         has_token = true;
@@ -631,6 +676,8 @@ pub(super) fn load_oidc_session_from_dir(vibe_dir: &Path) -> Result<Option<VibeO
         tokens: canonical_tokens,
         auth_mechanism,
         redaction_tokens,
+        #[cfg(target_os = "linux")]
+        usable_until,
     }))
 }
 
@@ -1079,11 +1126,19 @@ pub(super) fn verify_journal_shell(staging: &VibeStaging) -> Result<()> {
     Ok(())
 }
 
-/// Returns `true` when either `MARS_VIBE_CREDENTIAL_FILE` or the operator's
-/// owner-only `~/.vibe/oidc_tokens.json` OAuth/OIDC session is usable for Vibe launch.
+/// Automatic selection requires an explicit key or a locally fresh OIDC session.
+/// Refresh inside the staged home cannot establish availability at selection time.
 #[cfg(target_os = "linux")]
 pub(crate) fn has_usable_credential() -> bool {
-    load_credential().ok().flatten().is_some() || load_oidc_session().ok().flatten().is_some()
+    if load_credential().ok().flatten().is_some() {
+        return true;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    load_oidc_session()
+        .ok()
+        .flatten()
+        .zip(now.ok())
+        .is_some_and(|(session, now)| session.is_fresh_at(now.as_secs_f64()))
 }
 
 /// Applies the private Vibe environment to the sanitized child environment map.
