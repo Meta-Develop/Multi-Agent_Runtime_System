@@ -1038,6 +1038,28 @@ PYPLAN
 Generated assignment ids can differ from the shipped plan. Do not substitute a
 new task into hash-bound notes or edit assessment scores/digests by hand.
 
+#### Goals without a check known before launch
+
+An ordinary goal can also pass pre-claim when it names every target file itself,
+for example `Make scripts/deploy.sh quieter.` Goal lowering then attaches a typed
+`post_work_verification` contract and the pre-claim record says
+`clear_verification_path=deferred`. All of these conditions apply:
+
+- The goal lowers to one workstream with at most 16 files. Every path-like word is
+  an exact tracked path or a bare name that only one file has. Inferred files,
+  directories, glob patterns, missing files and files the goal excludes do not qualify.
+- Each file is a clean, tracked, readable regular file, and the acquired risk
+  evidence covers exactly those files without errors.
+- The contract matches the complete requested plan (ids, phases, roles, paths and
+  task hashes). An altered or extra assignment parks. A simulation cannot use it.
+
+Before review, the parent rejects the candidate unless the diff is nonempty and in
+scope, every reported validation succeeded, and one of them exactly matches a
+journaled command that exited 0 on the final content. Changes to anything except
+prose documents also need a check beyond `git`, output and text-inspection commands.
+A rejected candidate is not retried. This floor proves that a check ran, not that it
+is sufficient: every configured review lens still runs and can reject the candidate.
+
 The verification path is to preserve the original README bytes, append the
 single literal line with a terminating newline, run `git diff --check`, and
 confirm the diff and changed-path list contain only that append to `README.md`.

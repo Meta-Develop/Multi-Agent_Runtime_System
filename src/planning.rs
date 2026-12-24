@@ -3231,6 +3231,114 @@ fn match_named_paths_in_text(
     }
 }
 
+/// Whether a goal names every assigned file itself: each path-like word must be
+/// one exact tracked file or the unique file with that bare name, and together
+/// they must equal the assigned scope. Inferred files, directory prefixes, glob
+/// patterns, traversal, missing files and files the goal excludes all fail.
+pub(crate) fn goal_explicitly_names_files(
+    text: &str,
+    files: &BTreeSet<PathBuf>,
+    assigned: &[PathBuf],
+) -> bool {
+    // A hidden line break leaves the requested text itself ambiguous.
+    if text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || matches!(c, '\u{2028}' | '\u{2029}')
+    }) {
+        return false;
+    }
+    let mut named = BTreeSet::new();
+    for line in text.lines() {
+        if ["ない", "せず", "以外", "除"]
+            .iter()
+            .any(|word| line.contains(word))
+        {
+            return false;
+        }
+        let mut excluded = false;
+        let mut path_seen = false;
+        let mut previous = String::new();
+        for word in line.split_whitespace() {
+            let mut is_path = false;
+            for piece in word.split(['`', '\'', '"']) {
+                let Some(token) = normalize_path_token(piece.trim_end_matches('?'))
+                    .filter(|token| looks_like_repo_relative_path(token))
+                else {
+                    continue;
+                };
+                let Some(file) = unique_named_file(&token, files) else {
+                    return false;
+                };
+                if excluded {
+                    return false;
+                }
+                is_path = true;
+                named.insert(file);
+            }
+            path_seen |= is_path;
+            if !is_path {
+                let plain = word
+                    .chars()
+                    .filter(|c| c.is_ascii_alphabetic())
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                excluded |= match plain.as_str() {
+                    // "does not work in <file>" describes the problem.
+                    "not" => !matches!(
+                        previous.as_str(),
+                        "is" | "are" | "was" | "were" | "does" | "did" | "has" | "have"
+                    ),
+                    "dont" | "never" | "without" | "avoid" | "except" | "excluding" | "leave"
+                    | "ignore" | "skip" | "preserve" => true,
+                    _ => false,
+                };
+                let protects_named_file = matches!(
+                    plain.as_str(),
+                    "unchanged" | "untouched" | "unmodified" | "intact" | "alone" | "readonly"
+                ) || (matches!(previous.as_str(), "not" | "never")
+                    && matches!(
+                        plain.as_str(),
+                        "be" | "change" | "modify" | "edit" | "touch" | "alter"
+                    ));
+                if path_seen && protects_named_file {
+                    return false;
+                }
+                previous = plain;
+            }
+            if word
+                .trim_end_matches(['`', '\'', '"', ')', ']'])
+                .ends_with(['.', ';', '!', '?'])
+            {
+                excluded = false;
+                path_seen = false;
+            }
+        }
+    }
+    !assigned.is_empty()
+        && named.len() == assigned.len()
+        && assigned.iter().all(|path| named.contains(path))
+}
+
+fn unique_named_file(token: &str, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+    if token.ends_with('/')
+        || token.contains(['*', '?', '[', ']', '{', '}', '\\'])
+        || token.split('/').any(|part| part == "..")
+    {
+        return None;
+    }
+    let path = normalize_repo_relative_path(token).ok()?;
+    if path.as_os_str().is_empty() || is_excluded_planning_path(&path) {
+        return None;
+    }
+    if path.components().count() > 1 {
+        return files.contains(&path).then_some(path);
+    }
+    let mut matching = files
+        .iter()
+        .filter(|file| file.file_name() == path.file_name());
+    let file = matching.next()?;
+    matching.next().is_none().then(|| file.clone())
+}
+
 fn resolve_path_token(
     token: &str,
     files: &[PathBuf],
@@ -3719,6 +3827,89 @@ mod tests {
     use super::*;
     use crate::llm::{FakeOutcome, FakeProvider, ProviderError};
     use std::fs;
+
+    #[test]
+    fn goal_names_files_only_by_exact_or_unique_unexcluded_tokens() {
+        let files = [
+            "README.md",
+            "docs/README.md",
+            "docs/guide.md",
+            "scripts/deploy.sh",
+            "tools/report.py",
+        ]
+        .map(PathBuf::from)
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+        let names = |text: &str, assigned: &[&str]| {
+            let assigned = assigned.iter().map(PathBuf::from).collect::<Vec<_>>();
+            goal_explicitly_names_files(text, &files, &assigned)
+        };
+        for (text, assigned) in [
+            (
+                "Make scripts/deploy.sh quieter.",
+                &["scripts/deploy.sh"][..],
+            ),
+            ("Make `scripts/deploy.sh` quieter!", &["scripts/deploy.sh"]),
+            ("Can you fix deploy.sh?", &["scripts/deploy.sh"]),
+            (
+                "Update docs/guide.md and tools/report.py.",
+                &["tools/report.py", "docs/guide.md"],
+            ),
+            (
+                "The flag does not work in tools/report.py. Fix it.",
+                &["tools/report.py"],
+            ),
+            (
+                "Do not rename the flag. Update tools/report.py.",
+                &["tools/report.py"],
+            ),
+        ] {
+            assert!(names(text, assigned), "{text}");
+        }
+        for (text, assigned) in [
+            // Inferred, partial and excess scope.
+            ("Fix the review issue", &["scripts/deploy.sh"][..]),
+            (
+                "Fix scripts/deploy.sh",
+                &["scripts/deploy.sh", "docs/guide.md"],
+            ),
+            (
+                "Fix scripts/deploy.sh and docs/guide.md",
+                &["scripts/deploy.sh"],
+            ),
+            ("Fix scripts/deploy.sh", &[]),
+            // A bare name shared by two files.
+            (
+                "Fix guide.md and README.md",
+                &["README.md", "docs/guide.md"],
+            ),
+            // Directories, globs, traversal, missing and absolute paths.
+            ("Fix everything in scripts/", &["scripts/deploy.sh"]),
+            ("Fix ./scripts/deploy.sh in docs/", &["scripts/deploy.sh"]),
+            ("Fix scripts/*.sh", &["scripts/deploy.sh"]),
+            ("Fix scripts/../scripts/deploy.sh", &["scripts/deploy.sh"]),
+            (
+                "Fix scripts/deploy.sh like scripts/old.sh",
+                &["scripts/deploy.sh"],
+            ),
+            ("Fix /scripts/deploy.sh", &["scripts/deploy.sh"]),
+            // Files that the goal protects.
+            ("Do not touch scripts/deploy.sh", &["scripts/deploy.sh"]),
+            (
+                "Fix the bug without editing deploy.sh",
+                &["scripts/deploy.sh"],
+            ),
+            ("Leave scripts/deploy.sh as it is", &["scripts/deploy.sh"]),
+            ("Keep scripts/deploy.sh unchanged", &["scripts/deploy.sh"]),
+            (
+                "scripts/deploy.sh must not be changed",
+                &["scripts/deploy.sh"],
+            ),
+            ("scripts/deploy.sh は変更しない", &["scripts/deploy.sh"]),
+        ] {
+            assert!(!names(text, assigned), "{text}");
+        }
+    }
 
     #[test]
     fn pure_task_input_validation_uses_exact_fragment_rules_without_repository_access() {
