@@ -1137,6 +1137,36 @@ fn supervise_plan_from_goal_emits_parent_gated_traceable_disjoint_workers() -> R
     Ok(())
 }
 
+/// macOS forwards `run` to its Linux guest, so only Linux handles the flag here.
+#[cfg(target_os = "linux")]
+#[test]
+fn supervise_run_refuses_the_live_planner_on_another_runtime_before_a_run_exists() -> Result<()> {
+    let temp = TempDir::new().context("tempdir")?;
+    let repo_path = create_committed_repo(temp.path())?;
+    let goal_path = temp.path().join("goal.md");
+    fs::write(&goal_path, "Explain the unmatched frobnicator.\n")?;
+    let error = run_failure_stderr(&[
+        "run",
+        "--from-goal",
+        path_str(&goal_path)?,
+        "--live-planner",
+        "--runtime",
+        "grok",
+        "--repo",
+        path_str(&repo_path)?,
+        "--run-id",
+        "refused-live-planner",
+    ])?;
+    assert!(
+        error.contains("the live planner runs on Codex"),
+        "unexpected refusal: {error}"
+    );
+    assert!(!repo_path
+        .join(".mars/o2/runs/refused-live-planner")
+        .exists());
+    Ok(())
+}
+
 #[test]
 fn supervise_plan_from_goal_emits_scoped_coverage_gaps_and_run_refuses_unassessed_intake(
 ) -> Result<()> {

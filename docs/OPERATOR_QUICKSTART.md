@@ -1085,6 +1085,26 @@ check passed, and only read-only commands may stand next to a check.
 A rejected candidate is not retried. This floor proves that a check ran, not that it
 is sufficient: every configured review lens still runs and can reject the candidate.
 
+A goal that does not name its files, or that needs a new file, can use the opt-in
+`mars run --from-goal <FILE> --live-planner`. If deterministic planning already gives a
+complete plan with a check known before launch or the contract above, nothing changes.
+Otherwise one read-only, contained Codex turn (at most 10 minutes, charged to the run
+budget) proposes exact existing files and files to create. The parent validates every
+path against the repository and refuses unknown, protected, linked, overlapping or
+already existing new files. The accepted plan is signed with the repository key, gets the
+same `post_work_verification` contract and floor, and is archived as `planner/plan.json`
+in the run directory. Continuing that run id with the same goal reuses the archived plan
+and never plans again. The floor also requires every planned new file to exist as a
+regular file in the candidate. Any planner failure ends the command before a run exists.
+The flag needs Linux and the Codex runtime, and it does not work with a VM-attached
+account. Two more limits fail closed:
+
+- Evidence-only re-audit does not support live-planner runs. The re-audit copies the
+  signed contract under a new run id, and MARS refuses a contract from another run.
+- A run with a cost ceiling, such as `--max-cost-usd`, refuses the live planner before
+  launch with `MissingCostEstimate`, because the planner command has no model price. Use
+  a token or duration limit instead.
+
 The verification path is to preserve the original README bytes, append the
 single literal line with a terminating newline, run `git diff --check`, and
 confirm the diff and changed-path list contain only that append to `README.md`.

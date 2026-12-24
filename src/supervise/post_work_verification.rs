@@ -7,9 +7,12 @@
 //! floor proves that a check ran. Independent review still judges its adequacy.
 use super::bounded_change::AssignmentBinding;
 use super::*;
+use crate::artifacts::state_auth::{
+    sha256_hex, AuthenticationDomain, AuthenticationTag, RepositoryAuthenticator,
+};
 use anyhow::ensure;
 
-const PREFIX: &str = "mars-preclaim-v1:";
+pub(super) const PREFIX: &str = "mars-preclaim-v1:";
 const KIND: &str = "post_work_verification";
 /// Same bound as the deterministic preclaim scope limit.
 const MAX_PATHS: usize = 16;
@@ -32,7 +35,51 @@ pub(super) struct Contract {
     execution_assignment: AssignmentBinding,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     planning_assignment: Option<AssignmentBinding>,
+    /// Present only for a scope that a validated live planner proposed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    planner: Option<PlannerBinding>,
 }
+
+/// Replaces the requirement that the goal itself names every file. The tag is
+/// made with the repository key, so assignment text cannot supply the binding.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PlannerBinding {
+    pub run_id: String,
+    /// The subset of `paths` that the Worker creates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_files: Vec<String>,
+    /// Binds every assignment of the planner's complete plan.
+    assignment_set_sha256: String,
+    tag: String,
+}
+
+impl Contract {
+    pub(super) fn planner(&self) -> Option<&PlannerBinding> {
+        self.planner.as_ref()
+    }
+
+    pub(super) fn creates(&self, path: &str) -> bool {
+        self.planner
+            .as_ref()
+            .is_some_and(|planner| planner.new_files.iter().any(|new_file| new_file == path))
+    }
+
+    /// The signed bytes: the complete contract with an empty tag.
+    fn planner_payload(&self) -> Result<Vec<u8>> {
+        let mut unsigned = self.clone();
+        unsigned
+            .planner
+            .as_mut()
+            .context("post-work verification has no planner binding")?
+            .tag
+            .clear();
+        Ok(serde_json::to_vec(&unsigned)?)
+    }
+}
+
+const PLANNER_TAG_DOMAIN: AuthenticationDomain =
+    AuthenticationDomain::new(b"MACO\0live-planner-scope\0v1\0");
 
 /// The contract declared by an assignment's requested-plan notes. A directive
 /// that names this kind but is malformed, or carries anything else, is an error.
@@ -84,6 +131,9 @@ pub(super) fn bound_execution<'a>(
     assignments: &'a [OrchestratorAssignment],
     contract: &Contract,
 ) -> Result<&'a OrchestratorAssignment> {
+    if let Some(planner) = &contract.planner {
+        return planner_execution(assignments, contract, planner);
+    }
     let paths = contract.paths.iter().map(PathBuf::from).collect::<Vec<_>>();
     ensure!(
         !paths.is_empty()
@@ -141,6 +191,171 @@ pub(super) fn bound_execution<'a>(
         );
     }
     Ok(execution)
+}
+
+/// Match one Worker of a planner's plan against the complete requested plan.
+/// This proves consistency only; `authenticate` proves where the plan is from.
+fn planner_execution<'a>(
+    assignments: &'a [OrchestratorAssignment],
+    contract: &Contract,
+    planner: &PlannerBinding,
+) -> Result<&'a OrchestratorAssignment> {
+    let paths = contract.paths.iter().map(PathBuf::from).collect::<Vec<_>>();
+    let distinct = |values: &[String]| values.iter().collect::<BTreeSet<_>>().len() == values.len();
+    ensure!(
+        !paths.is_empty() && paths.len() <= MAX_PATHS && distinct(&contract.paths),
+        "post-work verification requires 1 to {MAX_PATHS} distinct files"
+    );
+    ensure!(
+        distinct(&planner.new_files)
+            && planner
+                .new_files
+                .iter()
+                .all(|new_file| contract.paths.contains(new_file)),
+        "post-work verification new files differ from its scope"
+    );
+    ensure!(
+        contract.planning_assignment.is_none()
+            && planner.assignment_set_sha256 == assignment_set_sha256(assignments)?,
+        "post-work verification assignment set differs"
+    );
+    let mut owned = BTreeSet::new();
+    let mut execution = None;
+    for assignment in assignments {
+        let declared = declaration(assignment)?
+            .context("a planner assignment has no post-work verification contract")?;
+        ensure!(
+            assignment.phase == AssignmentPhase::Execution
+                && assignment.role == AgentRole::Worker
+                && assignment.role_category == Some(RoleCategory::NonDelegatingTerminalWorker)
+                && assignment.worker_assignments.is_empty()
+                && assignment.environment_requirements.is_empty()
+                && assignment.licensed_breakage.is_none()
+                && AssignmentBinding::from_assignment(assignment)? == declared.execution_assignment
+                && assignment.assigned_paths
+                    == declared.paths.iter().map(PathBuf::from).collect::<Vec<_>>()
+                && declared.planner.as_ref().is_some_and(|other| {
+                    other.run_id == planner.run_id
+                        && other.assignment_set_sha256 == planner.assignment_set_sha256
+                }),
+            "post-work verification scope or declaration differs"
+        );
+        ensure!(
+            assignment
+                .assigned_paths
+                .iter()
+                .all(|path| owned.insert(path)),
+            "planner assignments share a file"
+        );
+        if declared == *contract {
+            ensure!(
+                execution.replace(assignment).is_none(),
+                "post-work verification assignment identity is duplicated"
+            );
+        }
+    }
+    execution.context("post-work verification assignment identity, role or task differs")
+}
+
+/// Every field of the planner's assignments that decides what a Worker may do.
+fn assignment_set_sha256(assignments: &[OrchestratorAssignment]) -> Result<String> {
+    let set = assignments
+        .iter()
+        .map(|assignment| {
+            Ok(json!({
+                "binding": AssignmentBinding::from_assignment(assignment)?,
+                "assigned_paths": assignment.assigned_paths,
+                "semantic_symbols": assignment.semantic_symbols,
+                "semantic_modules": assignment.semantic_modules,
+            }))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        assignments
+            .iter()
+            .map(|assignment| &assignment.id)
+            .collect::<BTreeSet<_>>()
+            .len()
+            == assignments.len(),
+        "planner assignment identities are duplicated"
+    );
+    Ok(sha256_hex(&serde_json::to_vec(&set)?))
+}
+
+/// Prove with the repository key that a planner contract was issued by MARS.
+/// Contracts without a planner binding are re-derived from the goal instead.
+pub(super) fn authenticate(repo: &Path, contract: &Contract) -> Result<()> {
+    let Some(planner) = &contract.planner else {
+        return Ok(());
+    };
+    crate::artifacts::repository_authenticator_key_only(repo)?
+        .verify_tag(
+            PLANNER_TAG_DOMAIN,
+            &contract.planner_payload()?,
+            &AuthenticationTag::parse(planner.tag.clone())?,
+        )
+        .context("post-work verification planner binding is not authentic")
+}
+
+/// Bind a validated planner scope. `new_files` maps an assignment id to the
+/// files it creates; every other assigned path must be a clean tracked file.
+pub(super) fn attach_planner(
+    repo: &Path,
+    authenticator: &RepositoryAuthenticator,
+    run_id: &str,
+    new_files: &BTreeMap<String, Vec<PathBuf>>,
+    assignments: &mut [OrchestratorAssignment],
+) -> Result<()> {
+    let repository = Repository::open(repo)?;
+    let assignment_set_sha256 = assignment_set_sha256(assignments)?;
+    let utf8 = |path: &PathBuf| {
+        path.to_str()
+            .map(str::to_string)
+            .context("planner scope path is not UTF-8")
+    };
+    let mut contracts = Vec::with_capacity(assignments.len());
+    for assignment in assignments.iter_mut() {
+        let created = new_files
+            .get(&assignment.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if let Some(path) = assignment.assigned_paths.iter().find(|path| {
+            !created.contains(path) && !clean_tracked_regular_file(&repository, repo, path)
+        }) {
+            bail!(
+                "planner scope file '{}' is not a clean tracked regular file",
+                path.display()
+            );
+        }
+        let mut contract = Contract {
+            paths: assignment
+                .assigned_paths
+                .iter()
+                .map(utf8)
+                .collect::<Result<_>>()?,
+            execution_assignment: AssignmentBinding::from_assignment(assignment)?,
+            planning_assignment: None,
+            planner: Some(PlannerBinding {
+                run_id: run_id.to_string(),
+                new_files: created.iter().map(utf8).collect::<Result<_>>()?,
+                assignment_set_sha256: assignment_set_sha256.clone(),
+                tag: String::new(),
+            }),
+        };
+        let tag = authenticator.sign(PLANNER_TAG_DOMAIN, &contract.planner_payload()?)?;
+        if let Some(planner) = &mut contract.planner {
+            planner.tag = tag.as_str().to_string();
+        }
+        assignment.notes = Some(format!(
+            "{PREFIX}{}",
+            json!({"verification_contract": {"kind": KIND, "contract": contract}})
+        ));
+        contracts.push(contract);
+    }
+    for contract in &contracts {
+        bound_execution(assignments, contract)?;
+    }
+    Ok(())
 }
 
 fn planning_task(execution: &OrchestratorAssignment) -> String {
@@ -209,6 +424,7 @@ fn contract_notes(repo: &Path, assignments: &[OrchestratorAssignment]) -> Option
             .map(AssignmentBinding::from_assignment)
             .transpose()
             .ok()?,
+        planner: None,
     };
     let notes = format!(
         "{PREFIX}{}",
@@ -281,6 +497,7 @@ pub(super) fn check_candidate(
     }
     let result = contract.and_then(|contract| {
         let candidate = candidate.context("candidate evidence is missing")?;
+        authenticate(context.repo, &contract)?;
         let worktree = match (&preflight.worktree_write_lease, context.execution_target) {
             (Some(lease), _) => lease.path(),
             (None, Some(_)) => context.repo,
@@ -314,6 +531,9 @@ fn verify_candidate(
         "executed assignment differs from its post-work verification contract"
     );
     let binding = crate::safe_state::DirectoryBindingGuard::bind(worktree)?;
+    if let Some(planner) = &contract.planner {
+        verify_new_files(&planner.new_files, worktree, changed)?;
+    }
     verify_floor(
         &contract.paths,
         worktree,
@@ -322,6 +542,22 @@ fn verify_candidate(
         journal,
         |path| Ok(observed_path_digest(&binding, path)?.0),
     )
+}
+
+/// A Worker must create every file that its planner scope adds. The floor below
+/// also reads each changed path without following links in its parents.
+fn verify_new_files(new_files: &[String], worktree: &Path, changed: &[PathBuf]) -> Result<()> {
+    for new_file in new_files {
+        ensure!(
+            changed.iter().any(|path| path == Path::new(new_file)),
+            "the candidate does not create the planned new file '{new_file}'"
+        );
+        ensure!(
+            fs::symlink_metadata(worktree.join(new_file)).is_ok_and(|metadata| metadata.is_file()),
+            "the planned new file '{new_file}' is not a regular file in the candidate"
+        );
+    }
+    Ok(())
 }
 
 fn enforce(result: Result<()>, paths: &[PathBuf], report: &mut OrchestratorReviewReport) -> bool {
