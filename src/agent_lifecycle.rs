@@ -1,5 +1,6 @@
 use crate::{
     artifacts::{discover_repo_root, state_auth::BoundStateLock},
+    execution_backend::{stop_registered_session, InteractiveProcess},
     hierarchy_ledger::RoleCategory,
     mutation_taxonomy::{
         AssignmentProcessLaunchKind, ReservedMechanicalExecutorExecution,
@@ -141,6 +142,7 @@ pub struct AgentProcessRecord {
     pub argv: Vec<String>,
     pub launch_timestamp_ms: u64,
     pub mechanical_executor: Option<MechanicalExecutorLaunchEvidence>,
+    pub interactive: Option<InteractiveProcess>,
 }
 
 /// Authority MARS derived from the declared lifecycle role and the exact
@@ -178,6 +180,8 @@ struct AgentProcessRecordWire {
     launch_authority: Option<LaunchAuthorityBinding>,
     #[serde(default)]
     mechanical_executor: Option<MechanicalExecutorLaunchEvidence>,
+    #[serde(default)]
+    interactive: Option<InteractiveProcess>,
 }
 
 impl AgentProcessRecord {
@@ -212,6 +216,13 @@ impl AgentProcessRecord {
             }
         }
         self.historical_launch_authority()?;
+        if let Some(interactive) = &self.interactive {
+            ensure!(
+                self.mechanical_executor.is_none(),
+                "interactive processes cannot hold mechanical executor authority"
+            );
+            interactive.validate()?;
+        }
         Ok(())
     }
 
@@ -226,18 +237,30 @@ impl AgentProcessRecord {
     /// Durable mechanical-executor evidence is historical inspect data: it
     /// cannot mint a reusable live proof.
     pub fn launch_authority(&self) -> Result<LaunchAuthorityBinding> {
+        ensure!(
+            self.interactive.is_none(),
+            "operator-managed sessions do not carry supervisor assignment authority"
+        );
         self.validate_mechanical_executor_identity()?;
         derive_launch_authority(&self.role, &self.argv, self.mechanical_executor.as_ref())
     }
 
     fn historical_launch_authority(&self) -> Result<LaunchAuthorityBinding> {
         self.validate_mechanical_executor_identity()?;
-        derive_launch_authority_with_validation(
+        let mut authority = derive_launch_authority_with_validation(
             &self.role,
             &self.argv,
             self.mechanical_executor.as_ref(),
             LaunchAuthorityValidation::Historical,
-        )
+        )?;
+        if self.interactive.is_some() {
+            authority.may_delegate = false;
+            authority.may_write = false;
+            authority.may_judge_acceptance = false;
+            authority.may_mutate_git_history = false;
+            authority.source = "operator_managed_interactive".to_owned();
+        }
+        Ok(authority)
     }
 
     fn validate_mechanical_executor_identity(&self) -> Result<()> {
@@ -282,6 +305,9 @@ impl Serialize for AgentProcessRecord {
         if self.mechanical_executor.is_some() {
             field_count += 1;
         }
+        if self.interactive.is_some() {
+            field_count += 1;
+        }
         let mut state = serializer.serialize_struct("AgentProcessRecord", field_count)?;
         state.serialize_field("pid", &self.pid)?;
         state.serialize_field("process_start_time", &self.process_start_time)?;
@@ -297,6 +323,9 @@ impl Serialize for AgentProcessRecord {
         state.serialize_field("launch_authority", &launch_authority)?;
         if let Some(evidence) = &self.mechanical_executor {
             state.serialize_field("mechanical_executor", evidence)?;
+        }
+        if let Some(interactive) = &self.interactive {
+            state.serialize_field("interactive", interactive)?;
         }
         state.end()
     }
@@ -320,6 +349,7 @@ impl<'de> Deserialize<'de> for AgentProcessRecord {
             argv: wire.argv,
             launch_timestamp_ms: wire.launch_timestamp_ms,
             mechanical_executor: wire.mechanical_executor,
+            interactive: wire.interactive,
         };
         let reconstructed = record
             .historical_launch_authority()
@@ -1085,6 +1115,34 @@ impl AgentRegistry {
         pid: u32,
         argv: Vec<String>,
     ) -> Result<AgentProcessRecord> {
+        self.register_process(metadata, pid, argv, &metadata.repo, None)
+    }
+
+    pub(crate) fn register_interactive(
+        &self,
+        metadata: &AgentLaunchMetadata,
+        identity: (u32, &str),
+        argv: Vec<String>,
+        cwd: &Path,
+        interactive: InteractiveProcess,
+    ) -> Result<AgentProcessRecord> {
+        self.register_process(
+            metadata,
+            identity.0,
+            argv,
+            cwd,
+            Some((identity.1, interactive)),
+        )
+    }
+
+    fn register_process(
+        &self,
+        metadata: &AgentLaunchMetadata,
+        pid: u32,
+        argv: Vec<String>,
+        cwd: &Path,
+        interactive: Option<(&str, InteractiveProcess)>,
+    ) -> Result<AgentProcessRecord> {
         metadata.validate()?;
         if metadata.repo != self.repo {
             bail!(
@@ -1098,11 +1156,19 @@ impl AgentRegistry {
         }
         // Registry maintenance validates old records historically. This new
         // record must independently pass current admission before any update.
-        authorize_process_launch_before_spawn(metadata, &argv, &metadata.repo, None)?;
+        authorize_process_launch_before_spawn(metadata, &argv, cwd, None)?;
+        let start_time = process_start_time(pid)
+            .with_context(|| format!("failed to identify launched agent PID {pid}"))?;
+        if let Some((expected, _)) = interactive.as_ref() {
+            ensure!(
+                *expected == start_time
+                    && process_state(pid, &start_time)? == ProcessIdentityState::Live,
+                "interactive workload PID {pid} changed before registration"
+            );
+        }
         let record = AgentProcessRecord {
             pid,
-            process_start_time: process_start_time(pid)
-                .with_context(|| format!("failed to identify launched agent PID {pid}"))?,
+            process_start_time: start_time,
             role: metadata.role.clone(),
             run_id: metadata.run_id.clone(),
             task_id: metadata.task_id.clone(),
@@ -1111,13 +1177,11 @@ impl AgentRegistry {
             argv,
             launch_timestamp_ms: unix_timestamp_ms()?,
             mechanical_executor: None,
+            interactive: interactive.map(|(_, binding)| binding),
         };
         record.validate(&self.repo)?;
         self.update_state(|state| {
-            state.processes.retain(|existing| existing.pid != pid);
-            if state.processes.len() >= MAX_REGISTRY_RECORDS {
-                bail!("agent registry is full");
-            }
+            prepare_process_registration(state, &record)?;
             state.processes.push(record.clone());
             state.processes.sort_by_key(|process| {
                 (
@@ -1166,13 +1230,11 @@ impl AgentRegistry {
             argv,
             launch_timestamp_ms: unix_timestamp_ms()?,
             mechanical_executor,
+            interactive: None,
         };
         record.validate(&self.repo)?;
         self.update_state(|state| {
-            state.processes.retain(|existing| existing.pid != pid);
-            if state.processes.len() >= MAX_REGISTRY_RECORDS {
-                bail!("agent registry is full");
-            }
+            prepare_process_registration(state, &record)?;
             state.processes.push(record.clone());
             state.processes.sort_by_key(|process| {
                 (
@@ -1218,7 +1280,8 @@ impl AgentRegistry {
     pub(crate) fn refuse_live_supervise_catalog_refresh(&self) -> Result<()> {
         let refuse_coordinators = |records: Vec<AgentProcessRecord>| {
             if records.iter().any(|process| {
-                matches!(process.role.as_str(), "supervise" | "autopilot")
+                process.interactive.is_none()
+                    && matches!(process.role.as_str(), "supervise" | "autopilot")
                     && live_or_uncertain(process)
             }) {
                 bail!("catalog refresh refuses a live or uncertain supervise run");
@@ -1243,7 +1306,10 @@ impl AgentRegistry {
         let lock = BoundStateLock::acquire(&root, REGISTRY_LOCK)?;
         let state = read_state(&root, &self.repo, self.shared_common())?;
         let mut matches = state.processes.iter().filter(|record| {
-            record.repo == self.repo && record.run_id == run_id && record.task_id == task_id
+            record.interactive.is_none()
+                && record.repo == self.repo
+                && record.run_id == run_id
+                && record.task_id == task_id
         });
         let Some(process) = matches.next() else {
             return Ok(None);
@@ -1268,6 +1334,22 @@ impl AgentRegistry {
         self.remove_identity(pid, start_time)
     }
 
+    pub(crate) fn unregister_interactive(
+        &self,
+        pid: u32,
+        start_time: &str,
+        binding: &InteractiveProcess,
+    ) -> Result<()> {
+        self.update_state(|state| {
+            state.processes.retain(|record| {
+                record.pid != pid
+                    || record.process_start_time != start_time
+                    || record.interactive.as_ref() != Some(binding)
+            });
+            Ok(())
+        })
+    }
+
     pub fn list(&self, filter: &AgentListFilter) -> Result<Vec<AgentProcessRecord>> {
         if let Some(run_id) = &filter.run_id {
             validate_text_field("run id", run_id, MAX_IDENTIFIER_BYTES)?;
@@ -1287,7 +1369,12 @@ impl AgentRegistry {
                         }
                         retained.push(record);
                     }
-                    ProcessIdentityState::Gone | ProcessIdentityState::Reused => {}
+                    ProcessIdentityState::Gone | ProcessIdentityState::Reused => {
+                        // The terminal can still own descendants after its workload leader exits.
+                        if record.interactive.is_some() {
+                            retained.push(record);
+                        }
+                    }
                 }
             }
             state.processes = retained;
@@ -1377,7 +1464,7 @@ impl AgentRegistry {
                 wait,
                 |process, wait| {
                     root.verify()?;
-                    terminate_process(process, wait)
+                    self.terminate_registered(process, wait)
                 },
                 |process| {
                     let lock =
@@ -1408,7 +1495,11 @@ impl AgentRegistry {
         let matches = self
             .snapshot_records()?
             .into_iter()
-            .filter(|process| process.run_id == run_id && process.task_id == task_id)
+            .filter(|process| {
+                process.interactive.is_none()
+                    && process.run_id == run_id
+                    && process.task_id == task_id
+            })
             .collect::<Vec<_>>();
         if matches.is_empty() {
             return Ok(AgentStopReport::default());
@@ -1435,9 +1526,31 @@ impl AgentRegistry {
         records: Vec<AgentProcessRecord>,
         wait: Duration,
     ) -> Result<AgentStopReport> {
-        self.stop_records_with_operations(records, wait, terminate_process, |process| {
-            self.remove_identity(process.pid, &process.process_start_time)
-        })
+        self.stop_records_with_operations(
+            records,
+            wait,
+            |process, wait| self.terminate_registered(process, wait),
+            |process| self.remove_identity(process.pid, &process.process_start_time),
+        )
+    }
+
+    fn terminate_registered(
+        &self,
+        process: &AgentProcessRecord,
+        wait: Duration,
+    ) -> Result<AgentStopOutcome> {
+        let Some(binding) = &process.interactive else {
+            return terminate_process(process, wait);
+        };
+        let registry = if process.repo == self.repo {
+            self.clone()
+        } else {
+            Self::open(&process.repo)?
+        };
+        if stop_registered_session(registry, process, binding, wait)? {
+            return Ok(AgentStopOutcome::Terminated);
+        }
+        Ok(AgentStopOutcome::AlreadyExited)
     }
 
     fn stop_records_with_operations(
@@ -1583,6 +1696,31 @@ fn forget_identity(state: &mut RegistryState, pid: u32, start_time: &str) {
         .retain(|process| !(process.pid == pid && process.process_start_time == start_time));
 }
 
+fn prepare_process_registration(
+    state: &mut RegistryState,
+    record: &AgentProcessRecord,
+) -> Result<()> {
+    for existing in state.processes.iter().filter(|existing| {
+        existing.pid == record.pid && existing.process_start_time == record.process_start_time
+    }) {
+        ensure!(
+            existing.interactive == record.interactive,
+            "agent PID {} is already registered with a different launch backend",
+            record.pid
+        );
+    }
+    state.processes.retain(|existing| {
+        existing.pid != record.pid
+            || (existing.interactive.is_some()
+                && existing.process_start_time != record.process_start_time)
+    });
+    ensure!(
+        state.processes.len() < MAX_REGISTRY_RECORDS,
+        "agent registry is full"
+    );
+    Ok(())
+}
+
 fn competing_stop_records<'a>(
     records: impl Iterator<Item = &'a AgentProcessRecord>,
 ) -> Vec<&'a AgentProcessRecord> {
@@ -1638,6 +1776,10 @@ enum ProcessIdentityState {
 
 fn process_state(pid: u32, expected_start_time: &str) -> Result<ProcessIdentityState> {
     process_state_with_probes(pid, expected_start_time, process_exists, process_identity)
+}
+
+pub(crate) fn process_incarnation_is_live(pid: u32, start_time: &str) -> Result<bool> {
+    Ok(process_state(pid, start_time)? == ProcessIdentityState::Live)
 }
 
 fn process_state_with_probes(
@@ -2175,6 +2317,7 @@ mod tests {
             argv: vec!["test".to_string()],
             launch_timestamp_ms: unix_timestamp_ms()?,
             mechanical_executor: None,
+            interactive: None,
         };
         reused.process_start_time.push('0');
         registry.replace_records(vec![dead_record, reused])?;
@@ -2543,6 +2686,7 @@ mod tests {
             argv: vec!["fixture".into()],
             launch_timestamp_ms: 1,
             mechanical_executor: None,
+            interactive: None,
         };
         registry.replace_records(vec![record.clone()])?;
         let registry_path = registry.repo().join(".mars/agents/registry.json");
@@ -2988,6 +3132,7 @@ mod tests {
             argv: vec!["test".to_string()],
             launch_timestamp_ms: unix_timestamp_ms()?,
             mechanical_executor: None,
+            interactive: None,
         };
         let outcome = terminate_process(&record, Duration::from_millis(10))?;
         assert_eq!(outcome, AgentStopOutcome::AlreadyExited);
@@ -3009,6 +3154,7 @@ mod tests {
             argv: vec!["sleep".to_string()],
             launch_timestamp_ms: unix_timestamp_ms()?,
             mechanical_executor: None,
+            interactive: None,
         };
         let target = bind_linux_signal_target(&record)?.context("live process must bind")?;
         assert!(matches!(target, LinuxSignalTarget::Pidfd(_)));
@@ -3051,6 +3197,7 @@ mod tests {
             ],
             launch_timestamp_ms: 1,
             mechanical_executor: None,
+            interactive: None,
         };
         let authority = record.launch_authority()?;
         assert_eq!(authority.source, "role_and_exact_requested_argv");
@@ -3095,6 +3242,7 @@ mod tests {
             argv: evidence.argv.clone(),
             launch_timestamp_ms: 1,
             mechanical_executor: Some(evidence.clone()),
+            interactive: None,
         };
         let authority = matching.launch_authority()?;
         assert_eq!(

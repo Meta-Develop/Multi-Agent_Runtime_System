@@ -5,7 +5,9 @@
 //! instead of dropping it. They are descriptive operator evidence and carry no
 //! claim, review, or acceptance authority.
 
-use super::{validate_identifier, BackendKind, Containment, Session, SessionSpec};
+use super::{
+    validate_identifier, BackendKind, Containment, Session, SessionGeneration, SessionSpec,
+};
 use crate::safe_state::{AtomicStateWriter, BoundedRegularReader};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -27,6 +29,8 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RecordStatus {
+    /// Durable intent written before the backend can activate user code.
+    Launching,
     /// Launched and not yet stopped through MARS.
     Active,
     /// Stopped through `mars session stop`.
@@ -42,9 +46,38 @@ pub struct ManagedBinding {
     pub role: String,
     pub task_id: String,
     pub parent: Option<String>,
-    /// Workload PID and incarnation token recorded in the agent registry.
+    /// Workload PID and incarnation token observed for registry registration.
     pub registered_pid: Option<u32>,
     pub registered_start_time: Option<String>,
+}
+
+/// Registry link to the exact terminal session that owns a managed process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InteractiveProcess {
+    pub(crate) socket_path: PathBuf,
+    pub(crate) instance: String,
+    pub(crate) agent_id: String,
+    pub(crate) generation: String,
+    pub(crate) target: String,
+}
+
+impl InteractiveProcess {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.socket_path.is_absolute(),
+            "interactive socket path must be absolute"
+        );
+        validate_identifier("backend instance", &self.instance)?;
+        validate_identifier("agent id", &self.agent_id)?;
+        ensure!(
+            self.target.strip_prefix('%').is_some_and(|id| {
+                !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
+            }),
+            "interactive terminal target must be a tmux pane id"
+        );
+        validate_identifier("generation", &self.generation)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +88,12 @@ pub struct SessionRecord {
     pub agent_id: String,
     pub run_id: Option<String>,
     pub backend: BackendKind,
+    /// Configured endpoint, independent of the server's current incarnation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    /// Exact endpoint used to recover a managed session without ambient configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_path: Option<PathBuf>,
     /// Backend reference at launch; may be stale after a backend restart.
     pub target: String,
     pub pid: Option<u32>,
@@ -73,24 +112,83 @@ pub struct SessionRecord {
 }
 
 impl SessionRecord {
-    pub(crate) fn launched(spec: &SessionSpec, session: &Session, created_ms: u64) -> Self {
+    pub(crate) fn launched(
+        spec: &SessionSpec,
+        session: &Session,
+        instance: String,
+        created_ms: u64,
+    ) -> Self {
+        let mut record = Self::for_generation(
+            spec,
+            session.backend,
+            instance,
+            session.generation.clone(),
+            created_ms,
+        );
+        record.observe_session(session);
+        record
+    }
+
+    pub(crate) fn launching(
+        spec: &SessionSpec,
+        backend: BackendKind,
+        instance: String,
+        generation: &SessionGeneration,
+        created_ms: u64,
+    ) -> Self {
+        Self::for_generation(
+            spec,
+            backend,
+            instance,
+            Some(generation.as_str().to_owned()),
+            created_ms,
+        )
+    }
+
+    fn for_generation(
+        spec: &SessionSpec,
+        backend: BackendKind,
+        instance: String,
+        generation: Option<String>,
+        created_ms: u64,
+    ) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
             project: spec.project.clone(),
             agent_id: spec.agent_id.clone(),
             run_id: spec.run_id.clone(),
-            backend: session.backend,
-            target: session.target.clone(),
-            pid: session.pid,
+            backend,
+            instance: Some(instance),
+            socket_path: None,
+            target: String::new(),
+            pid: None,
             cwd: spec.cwd.clone(),
             argv: spec.argv.clone(),
             containment: spec.containment,
             created_ms,
-            status: RecordStatus::Active,
+            status: RecordStatus::Launching,
             stopped_ms: None,
-            generation: session.generation.clone(),
+            generation,
             managed: None,
         }
+    }
+
+    pub(crate) fn observe_session(&mut self, session: &Session) {
+        self.target.clone_from(&session.target);
+        self.pid = session.pid;
+        self.status = RecordStatus::Active;
+    }
+
+    pub(crate) fn matches(&self, session: &Session, instance: &str) -> bool {
+        self.instance.as_deref() == Some(instance)
+            && session.instance == instance
+            && self.generation.is_some()
+            && self.generation == session.generation
+            && self.backend == session.backend
+            && self.project == session.project
+            && self.agent_id == session.agent_id
+            && self.run_id == session.run_id
+            && (self.status == RecordStatus::Launching || self.target == session.target)
     }
 
     fn validate(&self) -> Result<()> {
@@ -106,6 +204,27 @@ impl SessionRecord {
         }
         if let Some(generation) = &self.generation {
             validate_identifier("generation", generation)?;
+        }
+        if let Some(instance) = &self.instance {
+            validate_identifier("backend instance", instance)?;
+        }
+        if let Some(socket_path) = &self.socket_path {
+            ensure!(
+                socket_path.is_absolute(),
+                "recorded tmux socket path must be absolute"
+            );
+        }
+        if self.status == RecordStatus::Launching {
+            ensure!(
+                self.managed.is_some()
+                    && self.run_id.is_some()
+                    && self.socket_path.is_some()
+                    && self.instance.is_some()
+                    && self.generation.is_some()
+                    && self.target.is_empty()
+                    && self.pid.is_none(),
+                "invalid pending managed launch record"
+            );
         }
         Ok(())
     }
@@ -133,6 +252,7 @@ impl Drop for AgentLock {
 pub struct SessionStore {
     dir: PathBuf,
     project: String,
+    instance: Option<String>,
 }
 
 impl SessionStore {
@@ -144,7 +264,43 @@ impl SessionStore {
         Ok(Self {
             dir: root.into().join(project),
             project: project.to_owned(),
+            instance: None,
         })
+    }
+
+    pub(crate) fn for_instance(mut self, instance: &str) -> Result<Self> {
+        validate_identifier("backend instance", instance)?;
+        self.dir.push(instance);
+        self.instance = Some(instance.to_owned());
+        Ok(self)
+    }
+
+    pub(crate) fn instances(&self) -> Result<Vec<String>> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to list {}", self.dir.display()))
+            }
+        };
+        let mut instances = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            if let Ok(name) = entry.file_name().into_string() {
+                if validate_identifier("backend instance", &name).is_ok() {
+                    instances.push(name);
+                    ensure!(
+                        instances.len() <= MAX_RECORDS_PER_PROJECT,
+                        "session store has too many backend instances"
+                    );
+                }
+            }
+        }
+        instances.sort_unstable();
+        Ok(instances)
     }
 
     pub fn dir(&self) -> &Path {
@@ -203,26 +359,21 @@ impl SessionStore {
     }
 
     /// Rewrite the record for `agent_id` only if it still describes the
-    /// session incarnation `expected_generation`. Call with the agent lock held.
-    /// A record without a generation (written before generations existed) is
-    /// accepted for any incarnation.
+    /// same endpoint and session incarnation as `expected`.
+    /// Call with the agent lock held.
     pub fn update_fenced(
         &self,
-        agent_id: &str,
-        expected_generation: Option<&str>,
+        expected: &SessionRecord,
         update: impl FnOnce(&mut SessionRecord),
     ) -> Result<()> {
+        let agent_id = &expected.agent_id;
         let mut record = self
             .load(agent_id)?
             .with_context(|| format!("no session record for agent {agent_id}"))?;
-        if let (Some(recorded), Some(expected)) =
-            (record.generation.as_deref(), expected_generation)
-        {
-            ensure!(
-                recorded == expected,
-                "session record for agent {agent_id} now describes a newer session ({recorded}, expected {expected}); not overwriting it"
-            );
-        }
+        ensure!(
+            record == *expected && expected.instance.is_some() && expected.generation.is_some(),
+            "session record for agent {agent_id} no longer matches the expected session"
+        );
         update(&mut record);
         self.save(&record)
     }
@@ -247,7 +398,12 @@ impl SessionStore {
             .with_context(|| format!("invalid session record {}", path.display()))?;
         record.validate()?;
         ensure!(
-            record.agent_id == agent_id && record.project == self.project,
+            record.agent_id == agent_id
+                && record.project == self.project
+                && self
+                    .instance
+                    .as_ref()
+                    .is_none_or(|instance| record.instance.as_ref() == Some(instance)),
             "session record {} does not match its location",
             path.display()
         );
@@ -257,10 +413,12 @@ impl SessionStore {
     pub fn save(&self, record: &SessionRecord) -> Result<()> {
         record.validate()?;
         ensure!(
-            record.project == self.project,
-            "session record belongs to project {}, not {}",
-            record.project,
-            self.project
+            record.project == self.project
+                && self
+                    .instance
+                    .as_ref()
+                    .is_none_or(|instance| record.instance.as_ref() == Some(instance)),
+            "session record belongs to a different project or backend instance"
         );
         let path = self.path_for(&record.agent_id)?;
         AtomicStateWriter::write_json(&path, record)

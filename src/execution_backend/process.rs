@@ -76,9 +76,10 @@ impl ProcessTable {
         let mut children = self
             .entries
             .iter()
-            .filter(|entry| entry.ppid == shim_pid && !entry.zombie);
+            .filter(|entry| entry.ppid == shim_pid && entry.pgid == entry.pid);
         let first = children.next()?;
-        (children.next().is_none() && first.pgid == first.pid).then_some(first.pid)
+        (children.next().is_none() && (!first.zombie || !self.group_members(first.pgid).is_empty()))
+            .then_some(first.pid)
     }
 
     /// Live (non-zombie) members of a process group.
@@ -103,6 +104,9 @@ pub(crate) struct Incarnation(String);
 impl Incarnation {
     /// `Ok(None)` when the process does not exist.
     pub(crate) fn capture(pid: u32) -> Result<Option<Self>> {
+        if pid <= 1 || i32::try_from(pid).is_err() {
+            return Ok(None);
+        }
         #[cfg(target_os = "linux")]
         {
             match crate::agent_lifecycle::process_start_time(pid) {
@@ -246,10 +250,44 @@ mod tests {
     }
 
     #[test]
+    fn unreaped_leader_keeps_the_group_discoverable_after_command_exit() {
+        let table = ProcessTable::from_entries(vec![
+            ProcEntry {
+                pid: 10,
+                ppid: 1,
+                pgid: 10,
+                stopped: false,
+                zombie: false,
+            },
+            ProcEntry {
+                pid: 11,
+                ppid: 10,
+                pgid: 11,
+                stopped: false,
+                zombie: true,
+            },
+            ProcEntry {
+                pid: 12,
+                ppid: 1,
+                pgid: 11,
+                stopped: false,
+                zombie: false,
+            },
+        ]);
+        assert_eq!(table.workload_of(10), Some(11));
+        assert_eq!(table.group_members(11).len(), 1);
+        let drained = ProcessTable::from_entries(table.entries[..2].to_vec());
+        assert_eq!(drained.workload_of(10), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn incarnation_distinguishes_missing_and_live_processes() {
         let live = Incarnation::capture(std::process::id()).unwrap();
         assert!(live.is_some());
         assert_eq!(live, Incarnation::capture(std::process::id()).unwrap());
-        assert!(Incarnation::capture(u32::MAX - 1).unwrap().is_none());
+        assert!(Incarnation::capture(super::super::TEST_ABSENT_PID)
+            .unwrap()
+            .is_none());
     }
 }

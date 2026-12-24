@@ -10,24 +10,19 @@ use multi_agent_runtime_system::execution_backend::{
 };
 use std::{
     collections::BTreeMap,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
-    sync::{
-        atomic::{AtomicU32, Ordering},
-        Mutex,
-    },
     thread,
     time::{Duration, Instant},
 };
-
-static NEXT_SOCKET: AtomicU32 = AtomicU32::new(0);
 
 /// Dedicated tmux server whose workloads are always reaped when the test ends,
 /// even when an assertion failed halfway.
 struct Harness {
     backend: TmuxBackend,
     directory: tempfile::TempDir,
-    workloads: Mutex<Vec<u32>>,
+    _runtime: tempfile::TempDir,
 }
 
 impl Harness {
@@ -46,18 +41,21 @@ impl Harness {
                 return None;
             }
         }
-        let socket = format!(
-            "mars-test-{}-{}",
-            std::process::id(),
-            NEXT_SOCKET.fetch_add(1, Ordering::Relaxed)
-        );
-        let mut config = TmuxConfig::new(discovered.binary, &socket).unwrap();
+        let runtime = tempfile::Builder::new()
+            .prefix("mt-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let mut config = TmuxConfig::new(discovered.binary, "mars-backend-test")
+            .unwrap()
+            .with_runtime_dir(runtime.path())
+            .unwrap();
         config.shim = PathBuf::from(env!("CARGO_BIN_EXE_mars"));
         config.terminate_grace = Duration::from_millis(500);
         Some(Self {
             backend: TmuxBackend::new(config, "proj").unwrap(),
             directory: tempfile::tempdir().unwrap(),
-            workloads: Mutex::new(Vec::new()),
+            _runtime: runtime,
         })
     }
 
@@ -100,17 +98,14 @@ impl Harness {
         agent: &str,
         argv: &[&str],
     ) -> multi_agent_runtime_system::execution_backend::Session {
-        let session = backend.spawn(&self.spec_for(project, agent, argv)).unwrap();
-        if let Some(pid) = session.pid {
-            self.workloads.lock().unwrap().push(pid);
-        }
-        session
+        backend.spawn(&self.spec_for(project, agent, argv)).unwrap()
     }
 
     fn tmux(&self, arguments: &[&str]) -> std::process::Output {
         let config = self.backend.config();
         Command::new(&config.binary)
-            .args(["-f", "/dev/null", "-L", &config.socket])
+            .args(["-N", "-f", "/dev/null", "-S"])
+            .arg(config.socket_path().unwrap())
             .args(arguments)
             .env_clear()
             .env("HOME", std::env::var_os("HOME").unwrap_or_default())
@@ -161,20 +156,19 @@ impl Drop for Harness {
             }
         }
         let _ = self.tmux(&["kill-server"]);
-        for pid in self.workloads.lock().unwrap().iter() {
-            let Ok(pid) = libc::pid_t::try_from(*pid) else {
-                continue;
-            };
-            // SAFETY: killpg/kill on PIDs this test started; ESRCH is expected.
-            unsafe {
-                libc::killpg(pid, libc::SIGKILL);
-                libc::kill(pid, libc::SIGKILL);
-            }
-        }
     }
 }
 
 fn process_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if stat
+            .rsplit_once(") ")
+            .is_some_and(|(_, status)| status.starts_with('Z'))
+        {
+            return false;
+        }
+    }
     // SAFETY: signal 0 only probes existence.
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
@@ -295,8 +289,7 @@ fn arguments_directory_and_environment_reach_the_workload_verbatim() {
     std::fs::create_dir(&hostile).unwrap();
     let mut spec = harness.spec("cwd", &["sh", "-c", "echo cwd=$(pwd -P); sleep 5"]);
     spec.cwd = hostile.canonicalize().unwrap();
-    let session = harness.backend.spawn(&spec).unwrap();
-    harness.workloads.lock().unwrap().extend(session.pid);
+    harness.backend.spawn(&spec).unwrap();
     let text = harness.wait_for_capture("cwd", "cwd=");
     assert!(text.contains("#{session_name};x"), "{text}");
 
@@ -312,8 +305,7 @@ fn arguments_directory_and_environment_reach_the_workload_verbatim() {
     );
     spec.env
         .insert("MARS_MODE".to_owned(), "#{pane_id}".to_owned());
-    let session = harness.backend.spawn(&spec).unwrap();
-    harness.workloads.lock().unwrap().extend(session.pid);
+    harness.backend.spawn(&spec).unwrap();
     let text = harness.wait_for_capture("envcheck", "mode=");
     assert!(text.contains("leak=unset"), "{text}");
     assert!(text.contains("mode=#{pane_id}"), "{text}");
@@ -430,6 +422,47 @@ fn termination_escalates_to_sigkill_for_the_whole_workload_group() {
 }
 
 #[test]
+fn termination_escalates_after_the_workload_leader_exits() {
+    let Some(harness) = Harness::start() else {
+        return;
+    };
+    let session = harness.spawn(
+        "leader-exits",
+        &["sh", "-c", "trap 'exit 0' TERM; (trap '' TERM HUP; exec sleep 300) & echo $! > child.pid; echo armed; while :; do sleep 1; done"],
+    );
+    let child_pid_file = harness.cwd().join("child.pid");
+    assert!(harness
+        .wait_for_capture("leader-exits", "armed")
+        .contains("armed"));
+    let child = std::fs::read_to_string(child_pid_file)
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    assert!(process_alive(child));
+    harness.backend.terminate_session(&session).unwrap();
+    assert!(harness.backend.inspect("leader-exits").unwrap().is_none());
+    wait_until("descendant gone after leader exits", || {
+        !process_alive(child)
+    });
+}
+
+#[test]
+fn a_previous_generation_cannot_terminate_its_replacement() {
+    let Some(harness) = Harness::start() else {
+        return;
+    };
+    let first = harness.spawn("same", &["cat"]);
+    harness.backend.terminate_session(&first).unwrap();
+    let replacement = harness.spawn("same", &["cat"]);
+    assert_ne!(first.generation, replacement.generation);
+    harness.backend.terminate_session(&first).unwrap();
+    let live = harness.backend.inspect("same").unwrap().unwrap();
+    assert_eq!(live.generation, replacement.generation);
+    assert_eq!(live.state, SessionState::Running);
+}
+
+#[test]
 fn sessions_survive_a_new_supervisor_and_projects_share_one_server() {
     let Some(harness) = Harness::start() else {
         return;
@@ -531,16 +564,13 @@ fn numeric_and_renamed_windows_never_redirect_an_operation() {
     };
     for id in ["0", "1", "10"] {
         let plan = harness.backend.attach_plan(id, false).unwrap();
-        let select = plan
+        let body = plan
             .args
             .iter()
-            .position(|argument| argument == "select-window")
+            .find(|argument| argument.contains("'select-window'"))
             .unwrap();
-        let target = &plan.args[select + 2];
-        assert!(
-            target.ends_with(&format!(":{}", window_of(id))),
-            "{id}: {target}"
-        );
+        let target = format!(":{}'", window_of(id));
+        assert!(body.contains(&target), "{id}: {body}");
     }
 
     // Renaming windows (even onto another agent's window name) changes nothing:
@@ -616,6 +646,86 @@ fn a_foreign_window_with_the_same_name_blocks_the_start_cleanly() {
         "a failed start must not leak a pane"
     );
     assert!(harness.backend.inspect("newcomer").unwrap().is_none());
+}
+
+#[test]
+fn a_tagging_failure_rolls_back_the_new_pane_before_user_code_runs() {
+    use std::fs;
+
+    let Some(harness) = Harness::start() else {
+        return;
+    };
+    harness.spawn("keeper", &["cat"]);
+    let mut config = harness.backend.config().clone();
+    let binary = config.binary.to_string_lossy().replace('\'', "'\\''");
+    let wrapper = harness.cwd().join("tmux-with-tagging-fault");
+    fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+fault=0
+for arg do
+    if [ "$arg" = new-window ]; then fault=1; fi
+done
+for arg do
+    shift
+    case "$fault:$arg" in
+        1:*@mars_agent*) arg=invalid-mars-tagging-command ;;
+    esac
+    set -- "$@" "$arg"
+done
+exec '{binary}' "$@"
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    config.binary = wrapper;
+    let fail_tagging = TmuxBackend::new(config, "proj").unwrap();
+    let error = fail_tagging
+        .spawn(&harness.spec(
+            "rollback",
+            &["sh", "-c", "touch workload-started; exec cat"],
+        ))
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("pane was removed"),
+        "{error:#}"
+    );
+    assert!(!harness.cwd().join("workload-started").exists());
+    let panes = harness.tmux_stdout(&["list-panes", "-a", "-F", "#{@mars_agent}"]);
+    assert_eq!(panes.lines().collect::<Vec<_>>(), vec!["keeper"]);
+}
+
+#[test]
+fn an_unreceipted_socket_is_rejected_before_connecting() {
+    use std::{io::ErrorKind, os::unix::net::UnixListener};
+
+    let Ok(discovered) = TmuxConfig::discover() else {
+        eprintln!("skipping socket ownership test: tmux is not available");
+        return;
+    };
+    let runtime = tempfile::Builder::new()
+        .prefix("mt-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let config = TmuxConfig::new(discovered.binary, "mars-ordinary-looking")
+        .unwrap()
+        .with_runtime_dir(runtime.path())
+        .unwrap();
+    let candidate = config.socket_path().unwrap();
+    let listener = UnixListener::bind(candidate).unwrap();
+    std::fs::set_permissions(
+        config.socket_path().unwrap(),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let backend = TmuxBackend::new(config, "proj").unwrap();
+    let error = backend.list().unwrap_err().to_string();
+    assert!(error.contains("unverified"), "{error}");
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 
 #[test]

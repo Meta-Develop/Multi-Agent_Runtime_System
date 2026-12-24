@@ -2,10 +2,11 @@ use crate::{
     agent_lifecycle::{AgentLaunchMetadata, AgentRegistry},
     artifacts::discover_repo_root,
     execution_backend::{
-        project_id_for_repo, BackendKind, Containment, ManagedLaunch, ManagedSessions,
-        SessionInput, SessionKey, SessionListing, SessionManager, SessionSpec, SessionState,
-        SessionStore, TmuxBackend, TmuxConfig, DEFAULT_CAPTURE_LINES,
+        BackendKind, Containment, ManagedSessions, SessionInput, SessionKey, SessionListing,
+        SessionManager, SessionSpec, SessionState, TmuxConfig, DEFAULT_CAPTURE_LINES,
     },
+    external_agent::launch_external_agent_interactive,
+    process_runner::{ContainmentPolicy, EnvironmentMode, ProcessSpec},
 };
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Subcommand};
@@ -102,7 +103,7 @@ struct SessionStartArgs {
     #[arg(long, requires_all = ["run_id", "task_id"])]
     role: Option<String>,
     /// Task identifier for a managed launch.
-    #[arg(long)]
+    #[arg(long, requires = "role")]
     task_id: Option<String>,
     /// Parent agent identifier for a managed launch.
     #[arg(long, requires = "role")]
@@ -238,23 +239,17 @@ fn open_sessions(
     let repo_root = discover_repo_root(&scope.repo)?
         .canonicalize()
         .context("failed to canonicalize the repository root")?;
-    let project = project_id_for_repo(&repo_root)?;
     let registry = AgentRegistry::open(&repo_root)?;
-    let store = SessionStore::new(registry.sibling_state_dir("sessions")?, &project)?;
-    let backend = match scope.backend {
+    let sessions = match scope.backend {
         BackendKind::Tmux => {
             let mut config = TmuxConfig::discover()?;
             if let Some(grace) = terminate_grace {
                 config.terminate_grace = grace;
             }
-            Box::new(TmuxBackend::new(config, &project)?)
-                as Box<dyn crate::execution_backend::ExecutionBackend>
+            ManagedSessions::open_tmux(registry, config)?
         }
     };
-    Ok((
-        repo_root,
-        ManagedSessions::new(registry, SessionManager::new(backend, store)),
-    ))
+    Ok((repo_root, sessions))
 }
 
 fn run_start(args: SessionStartArgs) -> Result<()> {
@@ -283,17 +278,18 @@ fn run_start(args: SessionStartArgs) -> Result<()> {
             if let Some(parent) = args.parent {
                 metadata = metadata.with_parent(parent)?;
             }
-            sessions.launch(&ManagedLaunch {
-                metadata,
-                agent_id: args.agent_id,
-                cwd,
-                argv: args.command,
-                env: BTreeMap::new(),
-                containment: Containment::None,
-            })?
+            let (program, argv) = args
+                .command
+                .split_first()
+                .context("empty session command")?;
+            let spec = ProcessSpec::direct("interactive agent", program, argv, cwd, 0)
+                .with_agent_lifecycle(metadata)
+                .with_environment(EnvironmentMode::ClearAndSet(BTreeMap::new()))
+                .with_containment(ContainmentPolicy::TrustedBestEffort);
+            launch_external_agent_interactive(&spec, &args.agent_id, &sessions)?
         }
         _ => sessions.manager().start(&SessionSpec {
-            project: project_id_for_repo(&repo_root)?,
+            project: sessions.manager().project().to_owned(),
             agent_id: args.agent_id,
             run_id: args.run_id,
             cwd,

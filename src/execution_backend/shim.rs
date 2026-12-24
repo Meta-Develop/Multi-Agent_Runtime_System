@@ -15,6 +15,7 @@ use std::{ffi::OsString, io};
 
 /// First argument that selects shim mode in the `mars` binary.
 pub const SHIM_ARG: &str = "__mars_session_shim__";
+pub(super) const ATTACH_ARG: &str = "__mars_tmux_attach__";
 
 /// Run the shim when the process was started in shim mode.
 ///
@@ -25,6 +26,9 @@ pub fn maybe_run_shim_from_args() -> io::Result<bool> {
     let _program = args.next();
     match args.next() {
         Some(marker) if marker == SHIM_ARG => {}
+        Some(marker) if marker == ATTACH_ARG => {
+            return super::tmux::run_attach(args.collect()).map_err(io::Error::other);
+        }
         _ => return Ok(false),
     }
     let argv: Vec<OsString> = args.collect();
@@ -84,9 +88,13 @@ fn run(argv: Vec<OsString>) -> io::Result<bool> {
         command.pre_exec(|| {
             // Own process group, owning the terminal foreground. SIGTTOU is
             // still ignored here (inherited), so tcsetpgrp cannot stop us.
-            libc::setpgid(0, 0);
-            if libc::isatty(libc::STDIN_FILENO) == 1 {
-                libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpgrp());
+            if libc::setpgid(0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::isatty(libc::STDIN_FILENO) == 1
+                && libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpgrp()) != 0
+            {
+                return Err(io::Error::last_os_error());
             }
             libc::signal(libc::SIGTTOU, libc::SIG_DFL);
             libc::signal(libc::SIGTTIN, libc::SIG_DFL);
@@ -108,7 +116,8 @@ fn run(argv: Vec<OsString>) -> io::Result<bool> {
             std::process::exit(code);
         }
     };
-    let pid = libc::pid_t::try_from(child.id()).unwrap_or(0);
+    let pid = libc::pid_t::try_from(child.id())
+        .map_err(|_| io::Error::other("workload PID does not fit pid_t"))?;
     if pid > 1 {
         // SAFETY: both processes set the group; the loser gets a harmless error.
         unsafe { libc::setpgid(pid, pid) };
@@ -120,19 +129,47 @@ fn run(argv: Vec<OsString>) -> io::Result<bool> {
         }
     }
 
+    // Observe exit without reaping. The zombie retains its PID and PGID and
+    // remains a child of this shim while any descendants in its group live.
+    // A restarted backend can therefore still discover and verify the group.
+    loop {
+        // SAFETY: siginfo_t is an integer/pointer record, valid when zeroed.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: waitid observes our child; WNOWAIT deliberately retains it.
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if waited == 0 {
+            break;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    loop {
+        match super::process::ProcessTable::snapshot() {
+            Ok(table) if table.group_members(pid as u32).is_empty() => break,
+            // Keep the anchor if process inspection fails; do not abandon an
+            // unverified group simply because ps was temporarily unavailable.
+            _ => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+    // Stop forwarding before reaping the leader can free its process-group ID.
+    CHILD_GROUP.store(0, Ordering::SeqCst);
     loop {
         let mut status: libc::c_int = 0;
-        // SAFETY: waiting on our own child with a valid status pointer.
-        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) };
+        // SAFETY: reap our child only after all live group members are gone.
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
         if waited < 0 {
             if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            std::process::exit(1);
-        }
-        if libc::WIFSTOPPED(status) {
-            // A paused workload keeps the shim (and so the tmux pane) alive.
-            continue;
+            return Err(io::Error::last_os_error());
         }
         if libc::WIFEXITED(status) {
             std::process::exit(libc::WEXITSTATUS(status));

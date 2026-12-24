@@ -27,11 +27,12 @@ operating system, the backend, or MARS's own records.
   is not group/world-writable and is owned by root or the current user.
   Relative `PATH` entries are ignored.
 - A Unix host. Native Windows is refused; use WSL2.
-- `MARS_TMUX_SOCKET` (default `mars`) names the dedicated tmux server socket.
-  It must be MARS-owned: `mars` or a label starting with `mars-`. `default` and
-  any other label are refused, so MARS never uses your default tmux server or
-  `~/.tmux.conf` (the server starts with `-f /dev/null`) and cannot disturb
-  your own tmux sessions.
+- `MARS_TMUX_SOCKET` selects an endpoint label (`mars` by default, or a label
+  beginning with `mars-`). MARS uses an explicit socket path under its private
+  runtime directory. `MARS_TMUX_RUNTIME_DIR` can select an owner-only directory
+  for a separate set of endpoints. MARS verifies endpoint ownership before
+  connecting and starts its servers with `-f /dev/null`. Ordinary tmux sockets
+  created with `tmux -L` are outside this namespace.
 - The `mars` executable itself acts as the per-session shim (see
   [Process model](#process-model-pause-and-stop)); it must be the binary that
   runs `mars session` (or the supervisor embedding the backend).
@@ -81,7 +82,8 @@ mars session stop worker-1 [--grace-seconds 5]
   Detach with the tmux prefix then `d` (default `Ctrl-b d`); the agent keeps
   running and MARS supervision is unaffected. Over SSH run
   `ssh -t host mars session attach worker-1 --repo /path/to/checkout`;
-  `--print-command` prints the raw tmux invocation for that host.
+  `--print-command` prints a shell command that verifies the endpoint again
+  when run on that host.
 - `logs` returns sanitized text (control characters removed, bounded to 1 MiB).
 - `send` delivers text literally (never as key names); keys are limited to
   `enter, escape, tab, up, down, left, right, ctrl-c, ctrl-d`. Input is capped at
@@ -108,47 +110,49 @@ claims; they are operator tools. Managed launches (below) do register there.
    spawned; the checkout must match the agent registry's and the working
    directory must be inside it.
 2. **Identity.** The workload PID and its incarnation are registered in the
-   agent registry, so `mars agents list|stop`, stale-PID pruning and run
-   stops see the interactive child like any other agent. This needs the Linux
-   process-incarnation identity; on other hosts the managed launch fails
-   closed and tears the session down again.
-3. **Containment.** Stated explicitly (`Containment::None`) and recorded. A
-   `ProcessSpec` can be launched this way with
-   `process_runner::launch_interactive_session`, which refuses the default
-   `ContainmentPolicy::Required`, shell strings, and inherited environments.
+   agent registry for `mars agents list|stop`. Managed launches require Linux
+   process-incarnation identity and are refused before spawn on other hosts.
+3. **Containment.** The CLI opts in with `--uncontained` through the external-agent
+   interactive launch entry point. The process runner requires
+   `ContainmentPolicy::TrustedBestEffort`, a direct argv, and an explicit
+   environment. Automated provider launches still require verified containment.
 4. **Audit.** The durable record keeps argv, cwd, containment, run/task/role
-   identity, the registry binding and the session generation.
+   identity, the registry binding, the backend endpoint, and the session
+   generation. The launch intent pins the endpoint and generation before
+   the backend activates the workload.
 5. **Recovery.** `mars session reattach` (or `ManagedSessions::reattach`)
    rediscovers surviving sessions from the backend after a supervisor restart.
    Sessions whose registry entry survived are `already_registered`; surviving
-   workloads missing from the registry are re-admitted and `reregistered`;
-   `lost`, `exited`, `unmanaged` and `unrecorded` sessions are only reported. A
-   live session MARS has no record of is never adopted.
+   workloads missing from the registry are re-admitted and `reregistered`.
+   Supervisor resume checks the selected run's recorded endpoints. Active
+   records, including those for lost or exited sessions, require an explicit
+   stop before continuation. Recovery reports unmanaged and unrecorded sessions
+   without adopting them.
 
-Claims: a managed launch does not take path or semantic claims itself. The
-supervisor that owns the assignment holds them and passes the run/task identity
-it already claimed; `mars agents stop --run-id` then stops the interactive
-child with the rest of the run.
+Managed registration records the supplied run and task identity for audit and
+teardown. Path claims, semantic claims, steering authority, and task acceptance
+remain with the authenticated supervisor paths. Use `mars agents stop --all
+--run-id RUN` to tear down each interactive child through its recorded endpoint.
 
 ## Process model, pause and stop
 
 tmux answers a stopped pane child with `SIGCONT`, so a workload that *is* the
 pane command can never stay paused. Each pane therefore runs the **session
 shim** (`mars __mars_session_shim__ <argv...>`): the shim is the pane child and
-never stops; it runs the workload with `execvp` semantics (no shell, no
-builtins) in its own process group that owns the terminal foreground, forwards
-`SIGTERM`/`SIGHUP`/`SIGQUIT` to that group, and exits with the workload's
-status (`128 + n` for death by signal `n`, 127/126 if it cannot be executed).
-Pausing the workload group is invisible to tmux and persists until resume.
+never stops. It runs the workload with `execvp` semantics in its own foreground
+process group. The shim preserves the workload's exit status and keeps group
+ownership verifiable while descendants are still running, so stop can escalate
+after the leader exits. Exit status is `128 + n` for death by signal `n` and
+127 or 126 if execution fails. Pausing the workload group persists until resume.
 
 Every operation is bound to what was resolved, not to a name:
 
 - Windows are found by their `@mars_agent` tag and addressed by window id (`@N`)
   and pane id (`%N`), so agent ids such as `0` or `1` cannot be read as window
   indexes and renaming a window changes nothing.
-- Signals are sent only after the pane and the shim's OS process incarnation
-  were re-verified, and `stop` re-checks the session generation before removing
-  the pane (pane ids restart at `%0` with each new tmux server).
+- Signals use a verified OS process and group identity. The tmux server checks
+  the session generation in the same command that mutates the pane, including
+  when stop removes it. Pane numbers can repeat after a server restart.
 - Window creation and tagging run in one tmux command queue; a start that
   fails after the pane exists removes the pane again, and a start is refused if
   an unmanaged window already carries the agent's window name.
@@ -161,7 +165,7 @@ Every operation is bound to what was resolved, not to a name:
 
 ## Topology and recovery
 
-One tmux server (`-L mars`), one tmux session per project
+One tmux server per verified endpoint, one tmux session per project
 (`mars-<repo-name>-<path digest>`), one window per agent. Every agent window is
 tagged with tmux user options (`@mars_agent`, `@mars_run`, `@mars_gen`), so a
 restarted supervisor rediscovers surviving sessions from tmux alone. Discovery
@@ -169,7 +173,9 @@ lists the whole server and filters by exact session name, so a live server that
 has no session for a project yet is an empty project, not an error, and several
 projects share one socket: `mars session list`
 merges that discovery with the durable per-agent JSON records under
-`.mars/sessions/<project>/` (or the selected state root's `sessions/`).
+`.mars/sessions/<project>/<endpoint-id>/` (or the selected state root's
+`sessions/`). The same agent identifier can have independent records on
+different endpoints.
 
 - Session survived, record present: normal row.
 - Session survived, record missing (state directory removed): shown with

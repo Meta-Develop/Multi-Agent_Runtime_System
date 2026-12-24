@@ -1,5 +1,7 @@
 use super::*;
+#[cfg(unix)]
 use crate::execution_backend::Containment;
+#[cfg(unix)]
 use std::collections::BTreeMap;
 
 #[test]
@@ -110,15 +112,22 @@ fn tmux_format_expansion_is_neutralised() {
     assert_eq!(escape_format("/plain"), "/plain");
 }
 
-fn config() -> TmuxConfig {
-    TmuxConfig {
-        binary: PathBuf::from("/usr/bin/tmux"),
-        socket: "mars-unit".to_owned(),
-        shim: PathBuf::from("/opt/mars/bin/mars"),
-        terminate_grace: Duration::from_millis(200),
-    }
+#[cfg(unix)]
+fn backend_fixture() -> (tempfile::TempDir, TmuxBackend) {
+    use std::os::unix::fs::PermissionsExt;
+    let runtime = tempfile::Builder::new()
+        .prefix("mt-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let config = TmuxConfig::new(std::env::current_exe().unwrap(), "mars-unit")
+        .unwrap()
+        .with_runtime_dir(runtime.path())
+        .unwrap();
+    (runtime, TmuxBackend::new(config, "proj").unwrap())
 }
 
+#[cfg(unix)]
 fn spec_in(directory: &Path, agent: &str, argv: &[&str]) -> SessionSpec {
     SessionSpec {
         project: "proj".to_owned(),
@@ -131,57 +140,84 @@ fn spec_in(directory: &Path, agent: &str, argv: &[&str]) -> SessionSpec {
     }
 }
 
+#[cfg(unix)]
 #[test]
-fn creation_arguments_run_the_shim_directly_and_tag_the_window_atomically() {
+fn creation_stages_a_placeholder_and_fences_every_tag_on_its_unique_name() {
     let directory = tempfile::tempdir().unwrap();
-    let backend = TmuxBackend::new(config(), "proj").unwrap();
-    let mut spec = spec_in(directory.path(), "agent-1", &["codex", "--flag", "a;", "b"]);
+    let (_runtime, backend) = backend_fixture();
+    let mut spec = spec_in(
+        directory.path(),
+        "agent-1",
+        &["program", "--flag", "a;", "b"],
+    );
     spec.env.insert("MODE".to_owned(), "x;".to_owned());
     let arguments = backend.creation_arguments(&spec, "g1-2-3", true);
-
     assert_eq!(&arguments[..2], ["new-session", "-d"]);
-    // A numeric agent id can never be read as a window index: the window
-    // name always carries the `mars-` prefix.
     assert!(arguments
         .windows(2)
-        .any(|pair| pair == ["-n", "mars-agent-1"]));
-    let separator = arguments
+        .any(|pair| pair == ["-n", "mars-agent-1-g1-2-3"]));
+    let start = arguments
         .iter()
         .position(|argument| argument == "--")
         .unwrap();
     assert_eq!(
-        &arguments[separator + 1..separator + 3],
-        ["/opt/mars/bin/mars", SHIM_ARG]
+        &arguments[start + 1..start + 3],
+        [backend.startup_sleep, STARTUP_SLEEP_SECONDS]
     );
+    assert!(!arguments.iter().any(|argument| argument == "program"));
+    assert!(!arguments.iter().any(|argument| argument == "-e"));
     assert_eq!(
-        &arguments[separator + 3..separator + 7],
-        ["codex", "--flag", r"a\;", "b"]
-    );
-    assert!(arguments.windows(2).any(|pair| pair == ["-e", r"MODE=x\;"]));
-    // Every bare `;` is one of the four option-setting separators we chose.
-    assert_eq!(
-        arguments.iter().filter(|argument| *argument == ";").count(),
+        arguments
+            .iter()
+            .filter(|argument| *argument == "if-shell")
+            .count(),
         4
     );
-    assert!(arguments.windows(5).any(|window| window[0] == "set-option"
-        && window[3] == "=mars-proj:=mars-agent-1"
-        && window[4] == "remain-on-exit"));
     assert!(arguments
-        .windows(2)
-        .any(|pair| pair == ["@mars_gen", "g1-2-3"]));
-    assert!(arguments.contains(&"@mars_run".to_owned()));
-
+        .iter()
+        .any(|argument| argument.contains("'@mars_gen' 'g1-2-3'")));
     let window = backend.creation_arguments(&spec, "g1-2-3", false);
     assert_eq!(&window[..2], ["new-window", "-d"]);
     assert!(window.windows(2).any(|pair| pair == ["-t", "=mars-proj:"]));
 }
 
+#[cfg(unix)]
+#[test]
+fn mutation_fences_include_every_expected_identity_field() {
+    let (_runtime, backend) = backend_fixture();
+    let row = parse_pane_row("mars-proj|@2|%3|4242|0|||agent-1|run-9|g1-2-3", "mars-proj").unwrap();
+    let args = backend
+        .fenced_arguments(
+            &row,
+            &["kill-pane".to_owned(), "-t".to_owned(), "%3".to_owned()],
+        )
+        .unwrap();
+    assert_eq!(&args[..4], ["if-shell", "-F", "-t", "=mars-proj:@2.%3"]);
+    for field in [
+        "session_name",
+        "window_id",
+        "pane_id",
+        "pane_pid",
+        "@mars_agent",
+        "@mars_run",
+        "@mars_gen",
+    ] {
+        assert!(args[4].contains(field), "{field}");
+    }
+    assert!(args[4].contains("g1-2-3"));
+    assert_eq!(args[5], "'kill-pane' '-t' '%3'");
+    let mut untagged = row;
+    untagged.generation = None;
+    assert!(backend.fence(&untagged).is_err());
+}
+
+#[cfg(unix)]
 #[test]
 fn the_working_directory_reaches_tmux_literally() {
     let directory = tempfile::tempdir().unwrap();
     let hostile = directory.path().join("#{session_name};");
     std::fs::create_dir(&hostile).unwrap();
-    let backend = TmuxBackend::new(config(), "proj").unwrap();
+    let (_runtime, backend) = backend_fixture();
     let spec = spec_in(&hostile, "agent-1", &["true"]);
     let arguments = backend.creation_arguments(&spec, "g1", false);
     let position = arguments
@@ -258,129 +294,249 @@ fn default_and_foreign_sockets_are_refused_by_the_constructor() {
             .to_string();
         assert!(error.contains("not MARS-owned"), "{error}");
     }
-    let mut bad = config();
-    bad.socket = "default".to_owned();
-    assert!(TmuxBackend::new(bad, "proj").is_err());
+    #[cfg(unix)]
+    {
+        let (_runtime, backend) = backend_fixture();
+        let mut bad = backend.config().clone();
+        bad.socket = "default".to_owned();
+        assert!(TmuxBackend::new(bad, "proj").is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_creation_pid_is_rejected_and_rolled_back_with_a_name_fence() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::Builder::new()
+        .prefix("mt-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let binary = directory.path().join("fake-tmux");
+    let calls = directory.path().join("calls");
+    std::fs::write(
+        &binary,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+for arg do
+    case "$arg" in
+        new-window|new-session) printf '@1|%%1|\n'; exit 0 ;;
+        if-shell) exit 0 ;;
+    esac
+done
+printf 'no server running\n' >&2
+exit 1
+"#,
+            calls.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = TmuxConfig::new(binary, "mars-missing-pid")
+        .unwrap()
+        .with_runtime_dir(directory.path())
+        .unwrap();
+    let backend = TmuxBackend::new(config, "proj").unwrap();
+    let spec = spec_in(directory.path(), "missingpid", &["cat"]);
+    let error = backend.create_pane(&spec, "g-missing").unwrap_err();
+    assert!(error.to_string().contains("missing PID"), "{error:#}");
+    let calls = std::fs::read_to_string(calls).unwrap();
+    let rollback = calls
+        .lines()
+        .find(|line| line.contains("kill-pane"))
+        .unwrap();
+    assert!(rollback.contains("if-shell -F -t =mars-proj:@1.%1"));
+    assert!(rollback.contains("window_name"));
+    assert!(rollback.contains("mars-missingpid-g-missing"));
 }
 
 // ---- Real tmux, private-API tests ------------------------------------------
 
-/// Backend over a throwaway tmux server whose shim is a trivial script, so
-/// private operations can be exercised without the `mars` binary.
-struct ScriptShimHarness {
-    backend: TmuxBackend,
-    directory: tempfile::TempDir,
-}
+#[cfg(unix)]
+mod real_tmux {
+    use super::*;
 
-impl ScriptShimHarness {
-    fn start() -> Option<Self> {
-        use std::os::unix::fs::PermissionsExt;
-        let discovered = TmuxConfig::discover().ok()?;
-        if discovered.version().ok()? < MIN_TMUX_VERSION {
-            return None;
+    /// Backend over a throwaway tmux server whose shim is a trivial script, so
+    /// private operations can be exercised without the `mars` binary.
+    struct ScriptShimHarness {
+        backend: TmuxBackend,
+        directory: tempfile::TempDir,
+        _runtime: tempfile::TempDir,
+    }
+
+    impl ScriptShimHarness {
+        fn start() -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            let discovered = TmuxConfig::discover().ok()?;
+            if discovered.version().ok()? < MIN_TMUX_VERSION {
+                return None;
+            }
+            let directory = tempfile::tempdir().unwrap();
+            let shim = directory.path().canonicalize().unwrap().join("shim");
+            std::fs::write(&shim, "#!/bin/sh\nshift\nexec \"$@\"\n").unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let socket = format!(
+                "mars-unit-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            // Keep the explicit -S path short on Darwin without process-wide env.
+            let runtime = tempfile::Builder::new()
+                .prefix("mt-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in("/tmp")
+                .unwrap();
+            let mut config = TmuxConfig::new(discovered.binary, &socket)
+                .unwrap()
+                .with_runtime_dir(runtime.path())
+                .unwrap();
+            config.shim = shim;
+            config.terminate_grace = Duration::from_millis(300);
+            Some(Self {
+                backend: TmuxBackend::new(config, "proj").unwrap(),
+                directory,
+                _runtime: runtime,
+            })
         }
-        let directory = tempfile::tempdir().unwrap();
-        let shim = directory.path().canonicalize().unwrap().join("shim");
-        std::fs::write(&shim, "#!/bin/sh\nshift\nexec \"$@\"\n").unwrap();
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let socket = format!(
-            "mars-unit-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let mut config = TmuxConfig::new(discovered.binary, &socket).unwrap();
-        config.shim = shim;
-        config.terminate_grace = Duration::from_millis(300);
-        Some(Self {
-            backend: TmuxBackend::new(config, "proj").unwrap(),
-            directory,
-        })
+
+        fn spec(&self, agent: &str, argv: &[&str]) -> SessionSpec {
+            spec_in(&self.directory.path().canonicalize().unwrap(), agent, argv)
+        }
     }
 
-    fn spec(&self, agent: &str, argv: &[&str]) -> SessionSpec {
-        spec_in(&self.directory.path().canonicalize().unwrap(), agent, argv)
+    impl Drop for ScriptShimHarness {
+        fn drop(&mut self) {
+            let _ = self.backend.run(&["kill-server".to_owned()]);
+        }
     }
-}
 
-impl Drop for ScriptShimHarness {
-    fn drop(&mut self) {
-        let _ = self.backend.run(&["kill-server".to_owned()]);
+    #[test]
+    fn a_stale_stop_never_signals_the_replacement_incarnation() {
+        // `with_keeper`: another pane keeps the server alive, so the replacement
+        // gets a fresh pane id. Without it the server exits with its last pane and
+        // the next server reuses `%0`, so only pid/generation tell them apart.
+        for with_keeper in [true, false] {
+            let Some(harness) = ScriptShimHarness::start() else {
+                eprintln!("skipping real-tmux test: tmux >= 3.2 is not available");
+                return;
+            };
+            let backend = &harness.backend;
+            if with_keeper {
+                backend
+                    .spawn(&harness.spec("keeper", &["sleep", "123"]))
+                    .unwrap();
+            }
+            backend
+                .spawn(&harness.spec("swap", &["sleep", "120"]))
+                .unwrap();
+            let stale = backend.find_row("swap").unwrap().unwrap();
+
+            // The first incarnation goes away and the id is reused by a new one.
+            backend.kill_pane(&stale).unwrap();
+            backend
+                .spawn(&harness.spec("swap", &["sleep", "121"]))
+                .unwrap();
+            let current = backend.find_row("swap").unwrap().unwrap();
+            assert_eq!(stale.pane_id != current.pane_id, with_keeper);
+            assert_ne!(stale.generation, current.generation);
+
+            // A stop that resolved the old row must be a no-op for the new session.
+            backend.terminate_row(&stale).unwrap();
+            let after = backend.find_row("swap").unwrap().unwrap();
+            assert_eq!(after.pane_id, current.pane_id);
+            assert!(!after.dead);
+            assert!(backend.target(&after).unwrap().is_some());
+
+            // And a target captured for the old pane is reported dead, never signalled.
+            let target = backend.target(&current).unwrap().unwrap();
+            backend.terminate_row(&current).unwrap();
+            assert!(!backend.target_alive(&target).unwrap());
+            assert!(!backend.signal_target(&target, Signal::Kill).unwrap());
+        }
     }
-}
 
-#[test]
-fn a_stale_stop_never_signals_the_replacement_incarnation() {
-    // `with_keeper`: another pane keeps the server alive, so the replacement
-    // gets a fresh pane id. Without it the server exits with its last pane and
-    // the next server reuses `%0`, so only pid/generation tell them apart.
-    for with_keeper in [true, false] {
-        let Some(harness) = ScriptShimHarness::start() else {
+    #[test]
+    fn a_failed_activation_automatically_rolls_back_the_created_pane() {
+        let Some(mut harness) = ScriptShimHarness::start() else {
             eprintln!("skipping real-tmux test: tmux >= 3.2 is not available");
             return;
         };
+        // An executable path passes spawn's structural check, but cannot run.
+        let unavailable = harness.directory.path().join("not-executable");
+        std::fs::write(&unavailable, "not executable").unwrap();
+        harness.backend.config.shim = unavailable;
         let backend = &harness.backend;
-        if with_keeper {
-            backend
-                .spawn(&harness.spec("keeper", &["sleep", "123"]))
-                .unwrap();
+        let spec = harness.spec("activationfail", &["sleep", "122"]);
+        // tmux itself may report a dead pane rather than failing respawn. Either
+        // outcome must leave no running workload; explicit stop handles dead panes.
+        match backend.spawn(&spec) {
+            Ok(session) => {
+                let deadline = Instant::now() + WORKLOAD_WAIT;
+                while backend
+                    .inspect(&session.agent_id)
+                    .unwrap()
+                    .is_some_and(|session| session.state.is_live())
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(POLL_INTERVAL);
+                }
+                assert!(!backend
+                    .inspect(&session.agent_id)
+                    .unwrap()
+                    .unwrap()
+                    .state
+                    .is_live());
+                backend.terminate_session(&session).unwrap();
+            }
+            Err(_) => assert!(backend.list().unwrap().is_empty()),
         }
-        backend
-            .spawn(&harness.spec("swap", &["sleep", "120"]))
-            .unwrap();
-        let stale = backend.find_row("swap").unwrap().unwrap();
-
-        // The first incarnation goes away and the id is reused by a new one.
-        backend.kill_pane(&stale.pane_id).unwrap();
-        backend
-            .spawn(&harness.spec("swap", &["sleep", "121"]))
-            .unwrap();
-        let current = backend.find_row("swap").unwrap().unwrap();
-        assert_eq!(stale.pane_id != current.pane_id, with_keeper);
-        assert_ne!(stale.generation, current.generation);
-
-        // A stop that resolved the old row must be a no-op for the new session.
-        backend.terminate_row(&stale).unwrap();
-        let after = backend.find_row("swap").unwrap().unwrap();
-        assert_eq!(after.pane_id, current.pane_id);
-        assert!(!after.dead);
-        assert!(backend.target(&after).unwrap().is_some());
-
-        // And a target captured for the old pane is reported dead, never signalled.
-        let target = backend.target(&current).unwrap().unwrap();
-        backend.terminate_row(&current).unwrap();
-        assert!(!backend.target_alive(&target).unwrap());
-        assert!(!backend.signal_target(&target, Signal::Kill).unwrap());
+        assert!(backend.list().unwrap().is_empty());
     }
-}
 
-#[test]
-fn a_failed_tagging_step_leaves_no_running_pane() {
-    let Some(harness) = ScriptShimHarness::start() else {
-        eprintln!("skipping real-tmux test: tmux >= 3.2 is not available");
-        return;
-    };
-    let backend = &harness.backend;
-    let mut spec = harness.spec("tagfail", &["sleep", "122"]);
-    // An invalid run tag makes the queued `set-option` fail after the window
-    // was created; the pane must be withdrawn again.
-    spec.run_id = Some("bad run".to_owned());
-    let arguments = backend.creation_arguments(&spec, "g1", true);
-    let output = backend.run(&arguments).unwrap();
-    // Creation succeeded far enough to print a pane id, tagging may or may not
-    // have failed; either way the backend's own cleanup path must finish clean.
-    let created = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if is_pane_id(&created) {
-        backend.discard_pane(&created).unwrap();
+    #[test]
+    fn partial_tagging_rolls_back_using_the_creation_receipt() {
+        let Some(harness) = ScriptShimHarness::start() else {
+            return;
+        };
+        let backend = &harness.backend;
+        let spec = harness.spec("tagfail", &["sleep", "122"]);
+        // Invalid option fails after creation and the first ownership tag. The
+        // public spawn path has the same automatic create_pane rollback handling.
+        let mut arguments = backend.creation_arguments(&spec, "g1", true);
+        let branch = arguments
+            .iter_mut()
+            .find(|argument| argument.contains("'remain-on-exit'"))
+            .unwrap();
+        *branch = branch.replace("'remain-on-exit'", "'invalid-mars-option'");
+        let output = backend.run(&arguments).unwrap();
+        assert!(!output.status.success());
+        let fields: Vec<_> = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .trim()
+            .split('|')
+            .collect();
+        let receipt = PaneRow {
+            window_id: fields[0].to_owned(),
+            pane_id: fields[1].to_owned(),
+            pid: fields[2].parse().ok(),
+            dead: false,
+            exit_code: None,
+            agent: spec.agent_id.clone(),
+            run: spec.run_id.clone(),
+            generation: Some("g1".to_owned()),
+        };
+        backend.discard_created(&receipt).unwrap();
+        assert!(backend.list().unwrap().is_empty());
+        let output = backend
+            .run(&[
+                "list-panes".to_owned(),
+                "-a".to_owned(),
+                "-F".to_owned(),
+                "#{pane_id}".to_owned(),
+            ])
+            .unwrap();
+        assert!(!output.status.success() || output.stdout.is_empty());
     }
-    assert!(backend.list().unwrap().is_empty());
-    let panes = backend
-        .run(&[
-            "list-panes".to_owned(),
-            "-a".to_owned(),
-            "-F".to_owned(),
-            "#{pane_id}".to_owned(),
-        ])
-        .unwrap();
-    assert!(String::from_utf8_lossy(&panes.stdout).trim().is_empty() || !panes.status.success());
 }
