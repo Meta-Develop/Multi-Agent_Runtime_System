@@ -3231,91 +3231,448 @@ fn match_named_paths_in_text(
     }
 }
 
-/// Whether a goal names every assigned file itself: each path-like word must be
-/// one exact tracked file or the unique file with that bare name, and together
-/// they must equal the assigned scope. Inferred files, directory prefixes, glob
-/// patterns, traversal, missing files and files the goal excludes all fail.
+/// Words and phrases that can exclude, restrict, defer, compare or merely cite a
+/// named file. A goal containing any of them is never admitted, because which
+/// file they apply to cannot be decided from the words alone. Matched against
+/// whole lowercase words without apostrophes, with `-` read as a space.
+const NAMED_FILE_GOAL_BLOCKERS: &[&str] = &[
+    // Negation and prohibition; every `n't` contraction is matched separately.
+    "no",
+    "not",
+    "never",
+    "none",
+    "nothing",
+    "neither",
+    "nor",
+    "cannot",
+    "cant",
+    "dont",
+    "doesnt",
+    "didnt",
+    "shouldnt",
+    "mustnt",
+    "wont",
+    "wouldnt",
+    "couldnt",
+    "isnt",
+    "arent",
+    "without",
+    "avoid",
+    "avoiding",
+    "refrain",
+    "forbid",
+    "forbidden",
+    "prohibit",
+    "prohibited",
+    "disallowed",
+    "banned",
+    "stop",
+    // Restriction and exclusion.
+    "except",
+    "excepting",
+    "exclude",
+    "excluded",
+    "excludes",
+    "excluding",
+    "besides",
+    "only",
+    "solely",
+    "skip",
+    "skipping",
+    "ignore",
+    "ignoring",
+    "omit",
+    "omitting",
+    "leave",
+    "leaving",
+    "keep",
+    "keeping",
+    "preserve",
+    "preserving",
+    "protect",
+    "protected",
+    "retain",
+    "stay",
+    "stays",
+    "remain",
+    "remains",
+    "unchanged",
+    "untouched",
+    "unmodified",
+    "unaltered",
+    "intact",
+    "alone",
+    "readonly",
+    "read only",
+    "frozen",
+    "locked",
+    "immutable",
+    "as is",
+    "out of scope",
+    "off limits",
+    "hands off",
+    // Deferral.
+    "later",
+    "defer",
+    "deferred",
+    "postpone",
+    "postponed",
+    "until",
+    "wait",
+    // Comparison and citation.
+    "instead",
+    "rather",
+    "unlike",
+    "like",
+    "similar",
+    "versus",
+    "vs",
+    "compare",
+    "compared",
+    "example",
+    "examples",
+    "eg",
+    "e g",
+    "hypothetical",
+    "hypothetically",
+];
+
+/// A sentence that starts with one of these asks for an answer, not an edit.
+const READ_ONLY_REQUESTS: &[&str] = &[
+    "analyse",
+    "analyze",
+    "audit",
+    "describe",
+    "discuss",
+    "explain",
+    "inspect",
+    "investigate",
+    "propose",
+    "review",
+    "study",
+    "suggest",
+    "summarise",
+    "summarize",
+];
+
+/// Edit verbs whose direct object may be the file, or `<something> in <file>`.
+const FILE_EDIT_VERBS: &[&str] = &[
+    "adjust", "change", "clarify", "correct", "edit", "extend", "fix", "harden", "improve",
+    "modify", "patch", "polish", "refactor", "repair", "rewrite", "simplify", "tighten", "update",
+];
+
+/// Edit verbs that act on something inside the file; the file is never their
+/// direct object.
+const CONTENT_EDIT_VERBS: &[&str] = &["document", "handle", "implement", "replace", "resolve"];
+const INSERT_VERBS: &[&str] = &["add", "append", "insert"];
+const REMOVE_VERBS: &[&str] = &["delete", "drop", "remove", "strip"];
+
+/// Words that make a neighbouring file the thing referred to, not the edited file.
+const FILE_RELATIONS: &[&str] = &[
+    "call",
+    "caller",
+    "callers",
+    "calls",
+    "consumers",
+    "link",
+    "links",
+    "mention",
+    "mentions",
+    "pointer",
+    "pointers",
+    "reference",
+    "references",
+    "users",
+];
+
+/// Further words between an edit verb and `in <file>` that make the file a source.
+const SOURCE_WORDS: &[&str] = &[
+    "according",
+    "after",
+    "against",
+    "based",
+    "because",
+    "before",
+    "by",
+    "defined",
+    "described",
+    "documented",
+    "explained",
+    "following",
+    "from",
+    "listed",
+    "mentioned",
+    "noted",
+    "per",
+    "reported",
+    "shown",
+    "since",
+    "specified",
+    "than",
+    "that",
+    "using",
+    "via",
+    "when",
+    "where",
+    "which",
+    "while",
+    "with",
+];
+
+/// Whether a goal names every assigned file itself as the object of an explicit
+/// edit instruction. Each path-like word must be one exact tracked file or the
+/// unique file with that bare name, stand where its sentence names the edited
+/// file, and together they must equal the assigned scope. Everything else fails:
+/// inferred files, directories, glob patterns, traversal, missing files, and any
+/// goal with excluding, deferring, comparing or illustrating words.
 pub(crate) fn goal_explicitly_names_files(
     text: &str,
     files: &BTreeSet<PathBuf>,
     assigned: &[PathBuf],
 ) -> bool {
-    // A hidden line break leaves the requested text itself ambiguous.
+    // A hidden line break leaves the requested text itself ambiguous, and the
+    // word rules below read English only.
     if text.chars().any(|c| {
-        (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || matches!(c, '\u{2028}' | '\u{2029}')
+        (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            || matches!(c, '\u{2028}' | '\u{2029}')
+            || (c.is_alphabetic() && !c.is_ascii())
     }) {
         return false;
     }
     let mut named = BTreeSet::new();
-    for line in text.lines() {
-        if ["ない", "せず", "以外", "除"]
-            .iter()
-            .any(|word| line.contains(word))
-        {
+    for sentence in goal_sentences(text) {
+        let plain = plain_goal_words(&sentence);
+        if matches!(
+            plain.as_str(),
+            " do not change any other file " | " do not change any other files "
+        ) {
+            continue;
+        }
+        if sentence_blocks_named_files(&sentence, &plain) {
             return false;
         }
-        let mut excluded = false;
-        let mut path_seen = false;
-        let mut previous = String::new();
-        for word in line.split_whitespace() {
-            let mut is_path = false;
-            for piece in word.split(['`', '\'', '"']) {
-                let Some(token) = normalize_path_token(piece.trim_end_matches('?'))
-                    .filter(|token| looks_like_repo_relative_path(token))
-                else {
-                    continue;
-                };
-                let Some(file) = unique_named_file(&token, files) else {
-                    return false;
-                };
-                if excluded {
-                    return false;
-                }
-                is_path = true;
-                named.insert(file);
-            }
-            path_seen |= is_path;
-            if !is_path {
-                let plain = word
-                    .chars()
-                    .filter(|c| c.is_ascii_alphabetic())
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                excluded |= match plain.as_str() {
-                    // "does not work in <file>" describes the problem.
-                    "not" => !matches!(
-                        previous.as_str(),
-                        "is" | "are" | "was" | "were" | "does" | "did" | "has" | "have"
-                    ),
-                    "dont" | "never" | "without" | "avoid" | "except" | "excluding" | "leave"
-                    | "ignore" | "skip" | "preserve" => true,
-                    _ => false,
-                };
-                let protects_named_file = matches!(
-                    plain.as_str(),
-                    "unchanged" | "untouched" | "unmodified" | "intact" | "alone" | "readonly"
-                ) || (matches!(previous.as_str(), "not" | "never")
-                    && matches!(
-                        plain.as_str(),
-                        "be" | "change" | "modify" | "edit" | "touch" | "alter"
-                    ));
-                if path_seen && protects_named_file {
-                    return false;
-                }
-                previous = plain;
-            }
-            if word
-                .trim_end_matches(['`', '\'', '"', ')', ']'])
-                .ends_with(['.', ';', '!', '?'])
-            {
-                excluded = false;
-                path_seen = false;
-            }
+        match edited_files_in_sentence(&sentence, files) {
+            Some(edited) => named.extend(edited),
+            None => return false,
         }
     }
     !assigned.is_empty()
         && named.len() == assigned.len()
         && assigned.iter().all(|path| named.contains(path))
+}
+
+/// One word of a goal. `quoted` marks words inside a multi-word quotation.
+struct GoalWord<'a> {
+    raw: &'a str,
+    quoted: bool,
+}
+
+impl GoalWord<'_> {
+    /// The word in lowercase without its trailing punctuation.
+    fn plain(&self) -> String {
+        self.raw
+            .trim_end_matches([',', ';', ':', '.', '!', '?'])
+            .to_ascii_lowercase()
+    }
+
+    fn ends_with_comma(&self) -> bool {
+        self.raw.ends_with(',')
+    }
+
+    fn is_path_like(&self) -> bool {
+        self.raw
+            .split(['`', '\'', '"'])
+            .filter_map(|piece| normalize_path_token(piece.trim_end_matches('?')))
+            .any(|token| looks_like_repo_relative_path(&token))
+    }
+}
+
+/// Split a goal at sentence punctuation outside quotations. A line break is an
+/// ordinary space, so a heading or lead-in stays part of what follows it.
+fn goal_sentences(text: &str) -> Vec<Vec<GoalWord<'_>>> {
+    let mut sentences = vec![Vec::new()];
+    let mut open: Option<char> = None;
+    for raw in text.split_whitespace() {
+        let body = raw.trim_end_matches([',', ';', ':', '.', '!', '?']);
+        let was_open = open.is_some();
+        match open {
+            Some(quote) if body.ends_with(quote) => open = None,
+            Some(_) => {}
+            None => {
+                let quote = body
+                    .chars()
+                    .next()
+                    .filter(|c| matches!(c, '`' | '\'' | '"'));
+                open = quote.filter(|quote| body.len() == 1 || !body.ends_with(*quote));
+            }
+        }
+        if let Some(sentence) = sentences.last_mut() {
+            sentence.push(GoalWord {
+                raw,
+                quoted: was_open || open.is_some(),
+            });
+        }
+        if open.is_none() && raw.ends_with(['.', ';', '!', '?']) {
+            sentences.push(Vec::new());
+        }
+    }
+    sentences
+}
+
+/// Lowercase words joined and surrounded by single spaces, for phrase matching.
+/// Path-like words are left out: `examples/keep.sh` restricts nothing.
+fn plain_goal_words(sentence: &[GoalWord<'_>]) -> String {
+    let mut plain = String::from(" ");
+    for word in sentence.iter().filter(|word| !word.is_path_like()) {
+        let lower = word
+            .raw
+            .to_ascii_lowercase()
+            .replace(['\'', '\u{2018}', '\u{2019}'], "");
+        for part in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if !part.is_empty() {
+                plain.push_str(part);
+                plain.push(' ');
+            }
+        }
+    }
+    plain
+}
+
+fn sentence_blocks_named_files(sentence: &[GoalWord<'_>], plain: &str) -> bool {
+    sentence.iter().any(|word| {
+        let lower = word.raw.to_ascii_lowercase();
+        lower.contains("n't") || lower.contains("n\u{2019}t")
+    }) || NAMED_FILE_GOAL_BLOCKERS
+        .iter()
+        .any(|blocker| plain.contains(&format!(" {blocker} ")))
+        || plain
+            .split_whitespace()
+            .next()
+            .is_some_and(|first| READ_ONLY_REQUESTS.contains(&first))
+}
+
+/// The files that one sentence orders to edit: empty when it has no path-like
+/// word, `None` when a path-like word is not in an edited position.
+///
+/// Accepted forms, after an optional `Please` or `Can you`:
+/// `<verb> [the] <files> ...`, `<verb> <something> in <files> ...` and
+/// `In <files>, <verb> ...`. No path may follow outside that one file list.
+fn edited_files_in_sentence(
+    sentence: &[GoalWord<'_>],
+    files: &BTreeSet<PathBuf>,
+) -> Option<Vec<PathBuf>> {
+    let Some(first) = sentence.iter().position(GoalWord::is_path_like) else {
+        return Some(Vec::new());
+    };
+    let mut lead = sentence
+        .get(..first)?
+        .iter()
+        .map(|word| {
+            if word.quoted {
+                String::new()
+            } else {
+                word.plain()
+            }
+        })
+        .collect::<Vec<_>>();
+    let polite = match lead.first().map(String::as_str) {
+        Some("please" | "also" | "then") => 1,
+        Some("can" | "could" | "would") if lead.get(1).map(String::as_str) == Some("you") => {
+            2 + usize::from(lead.get(2).map(String::as_str) == Some("please"))
+        }
+        _ => 0,
+    };
+    lead.drain(..polite);
+
+    // The contiguous file list: `a`, `a and b`, `a, b, and c`.
+    let mut edited = Vec::new();
+    let mut index = first;
+    let end = loop {
+        let word = sentence.get(index)?;
+        edited.push(edited_file(word, files)?);
+        let joined = sentence
+            .get(index + 1)
+            .is_some_and(|word| matches!(word.raw.to_ascii_lowercase().as_str(), "and" | "&"));
+        let next = index + 1 + usize::from(joined);
+        let continues = joined || word.ends_with_comma();
+        if !continues || !sentence.get(next).is_some_and(GoalWord::is_path_like) {
+            break index;
+        }
+        index = next;
+    };
+    let rest = sentence.get(end + 1..)?;
+    if rest.iter().any(GoalWord::is_path_like) {
+        return None;
+    }
+
+    if lead == ["in"] {
+        let ordered = rest.first().is_some_and(|word| {
+            let verb = word.plain();
+            [
+                FILE_EDIT_VERBS,
+                CONTENT_EDIT_VERBS,
+                INSERT_VERBS,
+                REMOVE_VERBS,
+            ]
+            .iter()
+            .any(|verbs| verbs.contains(&verb.as_str()))
+        });
+        return (ordered && sentence.get(end)?.ends_with_comma()).then_some(edited);
+    }
+    if rest
+        .first()
+        .is_some_and(|word| FILE_RELATIONS.contains(&word.plain().as_str()))
+    {
+        return None;
+    }
+    let (verb, between) = lead.split_first()?;
+    let verb = verb.as_str();
+    let directly_named = between
+        .iter()
+        .all(|word| matches!(word.as_str(), "the" | "file" | "files" | "script" | "both"));
+    if directly_named {
+        return (verb == "make" || FILE_EDIT_VERBS.contains(&verb)).then_some(edited);
+    }
+    let (preposition, object) = between.split_last()?;
+    let preposition = preposition.as_str();
+    let located = if INSERT_VERBS.contains(&verb) {
+        matches!(preposition, "to" | "in" | "into")
+    } else if REMOVE_VERBS.contains(&verb) {
+        matches!(preposition, "from" | "in")
+    } else {
+        preposition == "in"
+            && (FILE_EDIT_VERBS.contains(&verb) || CONTENT_EDIT_VERBS.contains(&verb))
+    };
+    (located
+        && !object.is_empty()
+        && !object
+            .iter()
+            .map(String::as_str)
+            .any(|word| FILE_RELATIONS.contains(&word) || SOURCE_WORDS.contains(&word)))
+    .then_some(edited)
+}
+
+/// The tracked file named by one complete word, optionally in matching quotes.
+fn edited_file(word: &GoalWord<'_>, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+    if word.quoted {
+        return None;
+    }
+    let mut token = word.raw.trim_end_matches([',', ';', ':', '!', '?']);
+    for quote in ['`', '\'', '"'] {
+        let sentence_end = token.strip_suffix('.').unwrap_or(token);
+        if let Some(inner) = sentence_end
+            .strip_prefix(quote)
+            .and_then(|inner| inner.strip_suffix(quote))
+        {
+            token = inner;
+            break;
+        }
+    }
+    if token.contains(['`', '\'', '"', '(', ')']) {
+        return None;
+    }
+    let token = normalize_path_token(token).filter(|token| looks_like_repo_relative_path(token))?;
+    unique_named_file(&token, files)
 }
 
 fn unique_named_file(token: &str, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
@@ -3834,6 +4191,7 @@ mod tests {
             "README.md",
             "docs/README.md",
             "docs/guide.md",
+            "examples/keep.sh",
             "scripts/deploy.sh",
             "tools/report.py",
         ]
@@ -3855,13 +4213,39 @@ mod tests {
                 "Update docs/guide.md and tools/report.py.",
                 &["tools/report.py", "docs/guide.md"],
             ),
+            ("Fix the bug in tools/report.py.", &["tools/report.py"]),
             (
-                "The flag does not work in tools/report.py. Fix it.",
+                "Update scripts/deploy.sh to quote paths.",
+                &["scripts/deploy.sh"],
+            ),
+            (
+                "Update docs/guide.md with the new flag.",
+                &["docs/guide.md"],
+            ),
+            (
+                "Update tools/report.py. Do not change any other file.",
                 &["tools/report.py"],
             ),
             (
-                "Do not rename the flag. Update tools/report.py.",
-                &["tools/report.py"],
+                "Add a `--quiet` flag to `scripts/deploy.sh`.",
+                &["scripts/deploy.sh"],
+            ),
+            (
+                "Please remove the debug output\nfrom scripts/deploy.sh.",
+                &["scripts/deploy.sh"],
+            ),
+            (
+                "In scripts/deploy.sh, add `See the. old. note` unless it is there.",
+                &["scripts/deploy.sh"],
+            ),
+            ("Fix examples/keep.sh.", &["examples/keep.sh"]),
+            (
+                "Fix the parser in tools/report.py. Update docs/guide.md.",
+                &["tools/report.py", "docs/guide.md"],
+            ),
+            (
+                "Update docs/guide.md, tools/report.py, and deploy.sh.",
+                &["docs/guide.md", "tools/report.py", "scripts/deploy.sh"],
             ),
         ] {
             assert!(names(text, assigned), "{text}");
@@ -3906,8 +4290,105 @@ mod tests {
                 &["scripts/deploy.sh"],
             ),
             ("scripts/deploy.sh は変更しない", &["scripts/deploy.sh"]),
+            ("Update tools/report.py（説明のみ）", &["tools/report.py"]),
+            // Negation anywhere, even where a reader could tell it is harmless.
+            (
+                "Do not rename the flag. Update tools/report.py.",
+                &["tools/report.py"],
+            ),
+            // Files that are described, cited or quoted but not ordered edited.
+            (
+                "The flag is broken in tools/report.py. Fix it.",
+                &["tools/report.py"],
+            ),
+            (
+                "Fix the callers using scripts/deploy.sh",
+                &["scripts/deploy.sh"],
+            ),
+            ("Fix the bug described in docs/guide.md", &["docs/guide.md"]),
+            ("Add a link to docs/guide.md", &["docs/guide.md"]),
+            ("Add scripts/deploy.sh to the docs", &["scripts/deploy.sh"]),
+            (
+                "Update scripts/deploy.sh references in the docs",
+                &["scripts/deploy.sh"],
+            ),
+            (
+                "Update tools/report.py to match scripts/deploy.sh",
+                &["tools/report.py", "scripts/deploy.sh"],
+            ),
+            (
+                "Add 'a note in scripts/deploy.sh now' to the page",
+                &["scripts/deploy.sh"],
+            ),
+            ("Update scripts/deploy.sh's callers", &["scripts/deploy.sh"]),
+            ("Make sure scripts/deploy.sh works", &["scripts/deploy.sh"]),
+            (
+                "Changes we rejected:\n- Update scripts/deploy.sh",
+                &["scripts/deploy.sh"],
+            ),
+            (
+                "Explain the plan. Update scripts/deploy.sh.",
+                &["scripts/deploy.sh"],
+            ),
         ] {
             assert!(!names(text, assigned), "{text}");
+        }
+    }
+
+    #[test]
+    fn goal_that_excludes_cites_or_only_reads_a_file_never_names_it() {
+        let files = ["scripts/deploy.sh", "tools/report.py"]
+            .map(PathBuf::from)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let scopes = [
+            vec![PathBuf::from("scripts/deploy.sh")],
+            vec![
+                PathBuf::from("scripts/deploy.sh"),
+                PathBuf::from("tools/report.py"),
+            ],
+        ];
+        for text in [
+            "Update tools/report.py. Do not touch scripts/deploy.sh.",
+            "Update tools/report.py. Make no changes to scripts/deploy.sh.",
+            "Update tools/report.py with no edits to scripts/deploy.sh.",
+            "Update tools/report.py. You shouldn't change scripts/deploy.sh.",
+            "Update tools/report.py. You shouldn\u{2019}t change scripts/deploy.sh.",
+            "Update tools/report.py. You mustn't touch scripts/deploy.sh.",
+            "Update tools/report.py. You cannot modify scripts/deploy.sh.",
+            "Update tools/report.py. You can't modify scripts/deploy.sh.",
+            "Update tools/report.py. Keep scripts/deploy.sh as is.",
+            "Update tools/report.py. scripts/deploy.sh is out of scope.",
+            "Update tools/report.py. scripts/deploy.sh is off limits.",
+            "Update tools/report.py. scripts/deploy.sh is read-only.",
+            "Update tools/report.py. Refrain from editing scripts/deploy.sh.",
+            "Update tools/report.py. Leave scripts/deploy.sh alone.",
+            "Update tools/report.py instead of scripts/deploy.sh.",
+            "Update tools/report.py rather than scripts/deploy.sh.",
+            "Update tools/report.py except scripts/deploy.sh.",
+            "Update tools/report.py, never scripts/deploy.sh.",
+            "Update tools/report.py. Skip scripts/deploy.sh.",
+            "Update tools/report.py.\nDo not modify:\n- scripts/deploy.sh",
+            "Update tools/report.py.\n\nOut of scope:\n- scripts/deploy.sh",
+            "Update tools/report.py but do not\ntouch scripts/deploy.sh.",
+            "Update tools/report.py and scripts/deploy.sh. The latter stays as it is.",
+            "Make no changes to scripts/deploy.sh.",
+            "Reduce the deploy output but you mustn't edit scripts/deploy.sh.",
+            "Make the report quieter, for example like \"scripts/deploy.sh\".",
+            "Make the report quieter, e.g. scripts/deploy.sh.",
+            "Explain what scripts/deploy.sh does.",
+            "Describe scripts/deploy.sh.",
+            "Summarize scripts/deploy.sh.",
+            "Investigate the failure in scripts/deploy.sh.",
+            "Review only scripts/deploy.sh.",
+            "What does scripts/deploy.sh do?",
+        ] {
+            for assigned in &scopes {
+                assert!(
+                    !goal_explicitly_names_files(text, &files, assigned),
+                    "{text}"
+                );
+            }
         }
     }
 

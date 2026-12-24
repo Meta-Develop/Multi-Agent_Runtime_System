@@ -1047,7 +1047,15 @@ for example `Make scripts/deploy.sh quieter.` Goal lowering then attaches a type
 
 - The goal lowers to one workstream with at most 16 files. Every path-like word is
   an exact tracked path or a bare name that only one file has. Inferred files,
-  directories, glob patterns, missing files and files the goal excludes do not qualify.
+  directories, glob patterns and missing files do not qualify.
+- Each file is the object of a direct English edit instruction, such as
+  `Update <file> to ...`, `Fix ... in <file>` or `In <file>, add ...`. A goal that
+  contains negation, exclusion, deferral, comparison or example wording (`no`, `not`,
+  `only`, `keep`, `instead of`, `for example`) parks as a whole, even if the wording
+  is harmless. The sentence `Do not change any other file.` is allowed.
+- No check is known before launch. A goal on a test file, on a Rust file with its own
+  test module, or on a file that a test imports keeps the ordinary
+  `clear_verification_path=yes` route and gets no contract.
 - Each file is a clean, tracked, readable regular file, and the acquired risk
   evidence covers exactly those files without errors.
 - The contract matches the complete requested plan (ids, phases, roles, paths and
@@ -1055,8 +1063,12 @@ for example `Make scripts/deploy.sh quieter.` Goal lowering then attaches a type
 
 Before review, the parent rejects the candidate unless the diff is nonempty and in
 scope, every reported validation succeeded, and one of them exactly matches a
-journaled command that exited 0 on the final content. Changes to anything except
-prose documents also need a check beyond `git`, output and text-inspection commands.
+journaled command that exited 0 on the final content. For changes to anything except
+prose documents, that command must be a recognized test, lint, type-check, build or
+syntax-check command (for example `cargo test`, `pytest`, `bash -n <file>`,
+`shellcheck <file>` or `make test`) or a repository test script. Unrecognized programs,
+inline code, and version, help, listing or dry-run modes do not count. In an inline
+shell script, the exit status must prove that every check passed.
 A rejected candidate is not retried. This floor proves that a check ran, not that it
 is sufficient: every configured review lens still runs and can reject the candidate.
 

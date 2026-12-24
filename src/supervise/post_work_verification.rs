@@ -20,8 +20,8 @@ pub(super) const WORKER_GUIDANCE: &str = r#"
 Post-work verification (mandatory; MARS rejects the candidate before review otherwise):
 - After the final edit, run at least one check through the bound journal. It must exit 0 and leave the worktree unchanged. Any later edit invalidates it; run it again.
 - Report that check in validation_results with command as a JSON array copied byte-for-byte from its journal record.
-- For anything except prose documentation the check must exercise the change: tests, a syntax or type check, a linter, or running the program. git, echo, true, cat and grep commands are not enough.
-- Run the check directly or as a simple `&&` chain. Do not use pipes, `||`, heredocs or command substitution, and do not follow it with `; <another command>`.
+- For anything except prose documentation the check must be a recognized test, lint, type-check, build or syntax-check command, for example `cargo test`, `pytest`, `python3 -m py_compile <file>`, `bash -n <file>`, `shellcheck <file>`, `node --check <file>`, `npm test`, `go vet`, `make test`, or a repository test script such as `scripts/tests/<name>`. Other programs, inline code (`-c`, `-e`) and version, help, list or dry-run options do not count.
+- Run the check directly or as a simple `&&` chain. Do not use pipes, `||`, heredocs, variables or command substitution, and do not follow it with `; <another command>`.
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -218,6 +218,11 @@ fn contract_notes(repo: &Path, assignments: &[OrchestratorAssignment]) -> Option
         assignment.notes = Some(notes.clone());
     }
     bound_execution(&bound, &contract).ok()?;
+    // A goal that already has a check known before launch keeps that route. This
+    // scans the repository, so it runs only after every other condition holds.
+    if scheduler::verification_known_before_launch(repo, assignments) != Some(false) {
+        return None;
+    }
     Some(notes)
 }
 
@@ -382,8 +387,8 @@ fn verify_floor(
     );
     ensure!(
         changed.iter().all(|path| is_prose_document(path))
-            || supported.any(|validation| exercises_code(&validation.command, changed, 0)),
-        "code changes need a check beyond git, output and text-inspection commands, run directly or as a simple `&&` chain"
+            || supported.any(|validation| is_real_check(&validation.command, 0)),
+        "code changes need a check that is a recognized test, lint, type-check, build or syntax-check command, run directly or as a simple `&&` chain"
     );
     Ok(())
 }
@@ -433,134 +438,108 @@ fn is_prose_document(path: &Path) -> bool {
     }
 }
 
-/// Programs whose success says nothing about changed code.
-const INERT_PROGRAMS: &[&str] = &[
-    ":",
-    ".",
-    "[",
-    "awk",
-    "basename",
-    "cat",
-    "cd",
-    "cmp",
-    "cut",
-    "date",
-    "diff",
-    "dirname",
-    "du",
-    "echo",
-    "egrep",
-    "export",
-    "false",
-    "fgrep",
-    "file",
-    "find",
-    "git",
-    "grep",
-    "head",
-    "hash",
-    "id",
-    "less",
-    "ls",
-    "mkdir",
-    "more",
-    "od",
-    "popd",
-    "printenv",
-    "printf",
-    "ps",
-    "pushd",
-    "pwd",
-    "readlink",
-    "realpath",
-    "rg",
-    "sed",
-    "set",
-    "sha256sum",
-    "sleep",
-    "sort",
-    "source",
-    "stat",
-    "tail",
-    "test",
-    "touch",
-    "tr",
-    "tree",
-    "true",
-    "type",
-    "ulimit",
-    "umask",
-    "uname",
-    "uniq",
-    "unset",
-    "wc",
-    "which",
-    "whoami",
-    "xargs",
-    "yes",
+/// Harmless commands that may stand next to a check in a shell script. They are
+/// never credited, and any other unrecognized program voids the whole script.
+const NEUTRAL_PROGRAMS: &[&str] = &[
+    ":", "cat", "cd", "echo", "git", "ls", "mkdir", "printf", "pwd", "true",
 ];
 
-/// Shell words that change control flow, so exit status alone proves nothing.
-const CONTROL_WORDS: &[&str] = &[
-    "!", "[[", "alias", "break", "builtin", "case", "continue", "coproc", "do", "done", "elif",
-    "else", "enable", "esac", "eval", "exec", "exit", "fi", "for", "function", "if", "return",
-    "select", "shopt", "then", "trap", "until", "while", "{", "}",
+/// Variables that can replace a tool or turn its check into a no-op.
+const BEHAVIOR_VARIABLES: &[&str] = &[
+    "BASHOPTS",
+    "BASH_ENV",
+    "ENV",
+    "GNUMAKEFLAGS",
+    "GOFLAGS",
+    "IFS",
+    "MAKEFILES",
+    "MAKEFLAGS",
+    "MFLAGS",
+    "NODE_OPTIONS",
+    "PATH",
+    "PERL5OPT",
+    "PYTEST_ADDOPTS",
+    "PYTHONSTARTUP",
+    "RUBYOPT",
+    "RUSTC",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTC_WRAPPER",
+    "SHELL",
+    "SHELLOPTS",
+    "ZDOTDIR",
+];
+const BEHAVIOR_VARIABLE_PREFIXES: &[&str] = &[
+    "CARGO_ALIAS_",
+    "CARGO_BUILD_",
+    "CARGO_TARGET_",
+    "DYLD_",
+    "LD_",
+    "NPM_CONFIG_",
 ];
 
-/// Whether a successful exit proves that some check beyond an inert command
-/// ran. Unsupported syntax is not credited; review judges the check's adequacy.
-fn exercises_code(command: &[String], changed: &[PathBuf], depth: usize) -> bool {
-    let words = command
-        .iter()
-        .skip_while(|word| is_environment_assignment(word))
-        .cloned()
-        .collect::<Vec<_>>();
-    let Some((program, args)) = words.split_first() else {
+/// Whether a successful exit proves that a recognized test, lint, type-check,
+/// build or syntax-check command ran and passed. Anything unrecognized fails
+/// closed. Review still judges whether the check is adequate.
+fn is_real_check(command: &[String], depth: usize) -> bool {
+    let Some((program, args)) = strip_environment(command).and_then(<[String]>::split_first) else {
         return false;
     };
-    if depth > MAX_COMMAND_NESTING || program.contains('$') {
+    if depth > MAX_COMMAND_NESTING {
         return false;
     }
-    let name = program.rsplit('/').next().unwrap_or_default();
-    if name.is_empty() || INERT_PROGRAMS.contains(&name) || CONTROL_WORDS.contains(&name) {
-        return false;
-    }
-    if let [only] = args {
-        if matches!(
-            only.as_str(),
-            "--version" | "-V" | "-v" | "version" | "--help" | "-h" | "help"
-        ) && !mentions_changed_file(&words, changed)
-        {
-            return false;
-        }
-    }
-    if args.iter().any(|arg| arg == "--collect-only") {
-        return false;
-    }
+    // A program with a path is a tool only inside a `bin` directory; any other
+    // path must be a repository test script.
+    let name = match program.rsplit_once('/') {
+        None => program.as_str(),
+        Some((parent, name)) if matches!(parent.rsplit('/').next(), Some("bin" | ".bin")) => name,
+        Some(_) => return is_check_script(program) && !has_inert_option(program, args),
+    };
+    let nested = |inner: &[String]| is_real_check(inner, depth + 1);
     match name {
-        "bash" | "sh" | "dash" | "zsh" | "ksh" => shell_exercises_code(args, changed, depth),
-        "command" | "env" | "nice" | "nohup" | "time" | "timeout" => wrapped_command(name, args)
-            .is_some_and(|inner| exercises_code(inner, changed, depth + 1)),
-        "nix" => match args
-            .iter()
-            .position(|arg| arg == "-c" || arg == "--command")
+        "bash" | "sh" | "dash" | "zsh" | "ksh" => shell_runs_check(args, depth),
+        "command" | "env" | "nice" | "nohup" | "time" | "timeout" => {
+            wrapped_command(name, args).is_some_and(nested)
+        }
+        "nix" => nix_inner_command(args).is_some_and(nested),
+        "uv" | "poetry" | "pipenv" | "pdm" => {
+            matches!(args.split_first(), Some((run, inner)) if run == "run" && nested(inner))
+        }
+        "npx" | "bunx" => nested(args),
+        "npm" | "pnpm" | "yarn" | "bun"
+            if matches!(args.first().map(String::as_str), Some("exec" | "x")) =>
         {
-            Some(index) => exercises_code(&args[index + 1..], changed, depth + 1),
-            None => matches!(args.first().map(String::as_str), Some("build" | "flake")),
-        },
-        "uv" | "poetry" | "pipenv" | "pdm" => match args.split_first() {
-            Some((run, inner)) if run == "run" => exercises_code(inner, changed, depth + 1),
-            _ => false,
-        },
-        "node" | "perl" | "ruby" => interpreter_exercises_code(args, "-e", changed),
-        name if name.starts_with("python") => interpreter_exercises_code(args, "-c", changed),
-        _ => true,
+            nested(&args[1..])
+        }
+        _ => !has_inert_option(name, args) && tool_runs_check(name, args),
     }
+}
+
+/// Drop leading assignments, or `None` if one can change what the tools do.
+fn strip_environment(command: &[String]) -> Option<&[String]> {
+    let count = command
+        .iter()
+        .take_while(|word| is_environment_assignment(word))
+        .count();
+    let (assignments, rest) = command.split_at(count);
+    let safe = assignments
+        .iter()
+        .filter_map(|word| word.split_once('='))
+        .all(|(name, _)| {
+            let name = name.to_ascii_uppercase();
+            // `CARGO_TARGET_DIR` only moves build output.
+            name == "CARGO_TARGET_DIR"
+                || (!BEHAVIOR_VARIABLES.contains(&name.as_str())
+                    && !BEHAVIOR_VARIABLE_PREFIXES
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix)))
+        });
+    safe.then_some(rest)
 }
 
 fn is_environment_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
         !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
             && name
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
@@ -583,180 +562,568 @@ fn wrapped_command<'a>(wrapper: &str, args: &'a [String]) -> Option<&'a [String]
     args.get(index..)
 }
 
-/// Inline interpreter code must at least refer to a changed file or module.
-fn interpreter_exercises_code(args: &[String], inline: &str, changed: &[PathBuf]) -> bool {
-    match args.iter().position(|arg| arg == inline) {
-        Some(index) => mentions_changed_file(&args[index + 1..], changed),
-        None => args.iter().any(|arg| !arg.starts_with('-')),
+/// The command of `nix develop [<installable>] -c ...` or `nix shell ... -c ...`.
+fn nix_inner_command(args: &[String]) -> Option<&[String]> {
+    let mut operands = Vec::new();
+    let mut index = 0;
+    loop {
+        match args.get(index)?.as_str() {
+            "-c" | "--command" => break,
+            "--extra-experimental-features" | "--experimental-features" => index += 1,
+            "-i"
+            | "-L"
+            | "--accept-flake-config"
+            | "--ignore-environment"
+            | "--impure"
+            | "--no-update-lock-file"
+            | "--no-write-lock-file"
+            | "--offline"
+            | "--print-build-logs"
+            | "--quiet" => {}
+            option if option.starts_with('-') => return None,
+            operand => operands.push(operand),
+        }
+        index += 1;
+    }
+    let valid = match operands.as_slice() {
+        ["develop"] | ["develop", _] => true,
+        ["shell", installables @ ..] => !installables.is_empty(),
+        _ => false,
+    };
+    if valid {
+        args.get(index + 1..)
+    } else {
+        None
     }
 }
 
-fn mentions_changed_file(words: &[String], changed: &[PathBuf]) -> bool {
-    changed.iter().any(|path| {
-        let name = path.file_name().and_then(std::ffi::OsStr::to_str);
-        let stem = path.file_stem().and_then(std::ffi::OsStr::to_str);
-        words.iter().any(|word| {
-            name.is_some_and(|name| word.contains(name))
-                || stem.is_some_and(|stem| {
-                    word.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-'))
-                        .any(|part| part == stem)
-                })
-        })
+/// Options that make a tool print, list, plan, read standard input or always
+/// succeed instead of checking anything.
+fn has_inert_option(tool: &str, args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let option = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        if arg == "-" || arg.starts_with("/dev/") {
+            return true;
+        }
+        if ["--help", "--version", "--list", "--generate-"]
+            .iter()
+            .any(|prefix| option.starts_with(prefix))
+        {
+            return true;
+        }
+        // `-h`, `-V` and bundles such as `-qV`; `ctest -V` only means verbose.
+        if let Some(flags) = option.strip_prefix('-') {
+            if flags.bytes().all(|flag| b"hqsvxV".contains(&flag))
+                && (flags.contains('h') || (flags.contains('V') && tool != "ctest"))
+            {
+                return true;
+            }
+        }
+        matches!(
+            option,
+            "-help"
+                | "-version"
+                | "--clean"
+                | "--co"
+                | "--collect-only"
+                | "--dry"
+                | "--dry-run"
+                | "--env-info"
+                | "--exit-zero"
+                | "--fixtures"
+                | "--fixtures-per-test"
+                | "--if-present"
+                | "--init"
+                | "--just-print"
+                | "--markers"
+                | "--print-config"
+                | "--print-labels"
+                | "--recon"
+                | "--setup-only"
+                | "--setup-plan"
+                | "--show-files"
+                | "--show-only"
+                | "--show-settings"
+                | "--showConfig"
+                | "--stdin"
+        )
     })
 }
 
-fn shell_exercises_code(args: &[String], changed: &[PathBuf], depth: usize) -> bool {
-    let mut inline = false;
-    let mut errexit = false;
-    let mut noexec = false;
-    let mut index = 0;
-    while let Some(option) = args.get(index).filter(|arg| arg.starts_with('-')) {
-        let Some(flags) = option.strip_prefix('-').filter(|flags| {
-            !flags.is_empty() && flags.bytes().all(|flag| b"celnoux".contains(&flag))
-        }) else {
-            return false;
-        };
-        inline |= flags.contains('c');
-        errexit |= flags.contains('e');
-        noexec |= flags.contains('n');
-        index += 1 + usize::from(flags.contains('o'));
+/// The allowlist of check tools. `has_inert_option` has already been applied.
+fn tool_runs_check(name: &str, args: &[String]) -> bool {
+    let has = |options: &[&str]| args.iter().any(|arg| options.contains(&arg.as_str()));
+    let first = args.first().map(String::as_str);
+    let has_operand = args.iter().any(|arg| !arg.starts_with('-'));
+    match name {
+        "cargo" => cargo_runs_check(args),
+        "go" => go_runs_check(args),
+        "make" | "gmake" => make_runs_check(args),
+        "npm" | "pnpm" | "yarn" | "bun" => package_script_runs_check(name, args),
+        "node" => node_runs_check(args),
+        "perl" | "ruby" => syntax_or_script_check(args),
+        "jq" => {
+            matches!(args.split_first(), Some((filter, files)) if filter == "empty"
+                && !files.is_empty()
+                && files.iter().all(|file| !file.starts_with('-')))
+        }
+        "pytest" | "py.test" | "pyright" | "flake8" => true,
+        "pylint" | "shellcheck" | "yamllint" => has_operand && !has(&["-v"]),
+        "mypy" => !has(&["-c", "--command"]),
+        "ruff" => {
+            first == Some("check") || (first == Some("format") && has(&["--check", "--diff"]))
+        }
+        "black" => has(&["--check"]) && !has(&["-c", "--code"]),
+        "prettier" => has(&["--check", "-c"]) && has_operand && !has(&["-v"]),
+        "shfmt" => has(&["-d", "--diff"]) && has_operand,
+        // `-v` prints the version of these tools.
+        "tsc" => !has(&["-v", "-d"]),
+        "eslint" | "bats" => has_operand && !has(&["-v"]),
+        "jest" => !has(&["-v"]),
+        "vitest" => !has(&["-v"]) && !matches!(first, Some("list" | "init" | "bench")),
+        "ctest" => !has(&["-N"]),
+        name if is_python(name) => python_runs_check(args),
+        _ => false,
     }
+}
+
+fn is_python(name: &str) -> bool {
+    name.strip_prefix("python").is_some_and(|version| {
+        version
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    })
+}
+
+fn cargo_runs_check(args: &[String]) -> bool {
+    let args = match args.split_first() {
+        Some((toolchain, rest)) if toolchain.starts_with('+') => rest,
+        _ => args,
+    };
+    let checks_only = args.iter().any(|arg| arg == "--check");
+    match args.first().map(String::as_str) {
+        Some("test" | "check" | "clippy" | "build") => true,
+        Some("nextest") => args.get(1).is_some_and(|sub| sub == "run"),
+        Some("fmt") => checks_only,
+        _ => false,
+    }
+}
+
+fn go_runs_check(args: &[String]) -> bool {
+    matches!(
+        args.first().map(String::as_str),
+        Some("test" | "vet" | "build")
+    ) && !args.iter().skip(1).any(|arg| {
+        let option = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        option.starts_with('-')
+            && matches!(
+                option.trim_start_matches('-'),
+                "n" | "list" | "exec" | "toolexec" | "vettool" | "h" | "help"
+            )
+    })
+}
+
+/// Only options that keep every recipe running and its failure visible.
+fn make_runs_check(args: &[String]) -> bool {
+    let mut found = false;
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        match arg.as_str() {
+            "-C" | "-f" => index += 1,
+            "-B" | "-k" | "-s" => {}
+            jobs if jobs
+                .strip_prefix("-j")
+                .is_some_and(|count| count.bytes().all(|byte| byte.is_ascii_digit())) => {}
+            other if other.starts_with('-') || other.contains('=') => return false,
+            target => found |= is_check_task(target),
+        }
+        index += 1;
+    }
+    found
+}
+
+fn package_script_runs_check(tool: &str, args: &[String]) -> bool {
+    // `-v` prints the version of the package manager.
+    if args.iter().any(|arg| arg == "-v") {
+        return false;
+    }
+    let builds = |task: &str| task == "build" || is_check_task(task);
+    match (args.first().map(String::as_str), args.get(1)) {
+        (Some("test" | "t"), _) => true,
+        (Some("run" | "run-script"), Some(task)) => builds(task),
+        // These also run a package script by its bare name.
+        (Some("check"), _) if tool == "yarn" => false,
+        (Some(task), _) if matches!(tool, "pnpm" | "yarn") => builds(task),
+        _ => false,
+    }
+}
+
+/// A make target or package script whose name says that it checks something.
+fn is_check_task(task: &str) -> bool {
+    !task.starts_with('-')
+        && task.split(['-', '_', ':', '.', '/']).any(|part| {
+            matches!(
+                part,
+                "test" | "tests" | "check" | "checks" | "lint" | "typecheck" | "verify"
+            )
+        })
+}
+
+fn node_runs_check(args: &[String]) -> bool {
+    let Some((first, rest)) = args.split_first() else {
+        return false;
+    };
+    let plain_operands = |args: &[String]| args.iter().all(|arg| !arg.starts_with('-'));
+    match first.as_str() {
+        "--test" => rest
+            .iter()
+            .all(|arg| !arg.starts_with('-') || arg.starts_with("--test-")),
+        "--check" | "-c" => !rest.is_empty() && plain_operands(rest),
+        script => is_check_script(script),
+    }
+}
+
+/// `ruby -c <file>`, `perl -wc <file>`, or a test script.
+fn syntax_or_script_check(args: &[String]) -> bool {
+    let options = args.iter().take_while(|arg| arg.starts_with('-')).count();
+    let (options, operands) = args.split_at(options);
+    let Some(operand) = operands.first() else {
+        return false;
+    };
+    let mut syntax = false;
+    for option in options {
+        let flags = option.trim_start_matches('-');
+        let include_path = flags.len() > 1 && flags.starts_with('I');
+        let known = !flags.is_empty() && flags.bytes().all(|flag| b"cw".contains(&flag));
+        if option.starts_with("--") || !(include_path || known) {
+            return false;
+        }
+        syntax |= known && flags.contains('c');
+    }
+    syntax || is_check_script(operand)
+}
+
+fn python_runs_check(args: &[String]) -> bool {
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        match arg.as_str() {
+            "-m" => {
+                let Some((module, rest)) = args.get(index + 1..).and_then(<[String]>::split_first)
+                else {
+                    return false;
+                };
+                let has_operand = rest.iter().any(|arg| !arg.starts_with('-'));
+                return match module.as_str() {
+                    "unittest" => true,
+                    "py_compile" | "compileall" => has_operand,
+                    "pytest" | "mypy" | "ruff" | "flake8" | "pylint" | "black" | "yamllint" => {
+                        tool_runs_check(module, rest)
+                    }
+                    _ => false,
+                };
+            }
+            "-W" | "-X" => index += 2,
+            // Switches without a value. Inline code (`-c`, `-Bc`) is not one.
+            flags
+                if flags.len() > 1
+                    && flags.starts_with('-')
+                    && flags[1..]
+                        .bytes()
+                        .all(|flag| b"BEIOPSbdqsuv".contains(&flag)) =>
+            {
+                index += 1;
+            }
+            script => return is_check_script(script),
+        }
+    }
+    false
+}
+
+/// A repository-relative script whose name or directory says that it is a test
+/// or check. Absolute paths would also admit system programs such as `test`.
+fn is_check_script(script: &str) -> bool {
+    let path = Path::new(script);
+    if script.starts_with(['-', '/', '~'])
+        || script.contains(['*', '?', '[', ']', '{', '}', '$'])
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let is_check_word = |word: &str| {
+        matches!(
+            word,
+            "test" | "tests" | "check" | "checks" | "lint" | "verify" | "spec" | "specs"
+        )
+    };
+    let in_test_directory = path.parent().is_some_and(|parent| {
+        parent.components().any(|part| {
+            part.as_os_str()
+                .to_str()
+                .is_some_and(|part| matches!(part, "test" | "tests" | "__tests__" | "spec"))
+        })
+    });
+    let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+        return false;
+    };
+    in_test_directory || name.split(['-', '_', '.']).any(is_check_word)
+}
+
+/// Options shared by the shell command line and the `set` builtin.
+#[derive(Default)]
+struct ShellOptions {
+    inline: bool,
+    errexit: bool,
+    noexec: bool,
+}
+
+/// Parse leading short options and return them with the first operand's index.
+/// Unknown options and `-o` names fail, so nothing is silently misread.
+fn shell_options(args: &[String], allowed: &[u8]) -> Option<(ShellOptions, usize)> {
+    let mut options = ShellOptions::default();
+    let mut index = 0;
+    while let Some(arg) = args.get(index).filter(|arg| arg.starts_with(['-', '+'])) {
+        let flags = arg.strip_prefix('-').filter(|flags| !flags.is_empty())?;
+        if !flags.bytes().all(|flag| allowed.contains(&flag)) {
+            return None;
+        }
+        options.inline |= flags.contains('c');
+        options.errexit |= flags.contains('e');
+        options.noexec |= flags.contains('n');
+        index += 1;
+        // `-o` takes its name from the next word, so only one may be bundled.
+        match flags.matches('o').count() {
+            0 => {}
+            1 => {
+                match args.get(index)?.as_str() {
+                    "errexit" => options.errexit = true,
+                    "nounset" | "pipefail" | "xtrace" => {}
+                    _ => return None,
+                }
+                index += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some((options, index))
+}
+
+fn shell_runs_check(args: &[String], depth: usize) -> bool {
+    let Some((options, index)) = shell_options(args, b"celnoux") else {
+        return false;
+    };
     let Some(operand) = args.get(index) else {
         return false;
     };
-    if !inline {
-        // Running a script, or `bash -n <script>` as a syntax check.
-        return true;
+    match (options.inline, options.noexec) {
+        (true, true) => false,
+        (true, false) => script_runs_check(operand, options.errexit, depth),
+        (false, true) => !operand.starts_with("/dev/"),
+        (false, false) => is_check_script(operand) && !has_inert_option("sh", &args[index + 1..]),
     }
-    if noexec {
-        return false;
-    }
-    let Some(lists) = shell_command_lists(operand) else {
+}
+
+/// Whether the exit status of an inline script proves that its checks passed.
+///
+/// Only two positions decide that status: every member of the final `&&` list,
+/// and an earlier stand-alone command under errexit. A check anywhere else can
+/// fail unnoticed, so it voids the script, as does any unrecognized command.
+fn script_runs_check(script: &str, mut errexit: bool, depth: usize) -> bool {
+    let Some(mut lists) = shell_command_lists(script) else {
         return false;
     };
-    let last = lists.len().saturating_sub(1);
-    for (position, list) in lists.iter().enumerate() {
-        for segment in list {
-            let program = segment
-                .iter()
-                .find(|word| !is_environment_assignment(word))
-                .map(String::as_str)
-                .unwrap_or_default();
-            if CONTROL_WORDS.contains(&program) {
-                return false;
+    // `set` counts only as the unconditional first command.
+    let sets_options = |segment: &[String]| segment.first().is_some_and(|word| word == "set");
+    if let [segment] = lists[0].as_slice() {
+        if sets_options(segment) {
+            match shell_options(&segment[1..], b"euox") {
+                Some((options, end)) if end > 0 && end + 1 == segment.len() => {
+                    errexit |= options.errexit;
+                }
+                _ => return false,
             }
-            if program == "set" {
-                if position != 0 || !plain_set_options(&segment[1..]) {
+            lists.remove(0);
+        }
+    }
+    let last = lists.len().saturating_sub(1);
+    let mut found = false;
+    for (position, list) in lists.iter().enumerate() {
+        let decides_status = position == last || (errexit && list.len() == 1);
+        for segment in list {
+            if is_real_check(segment, depth + 1) {
+                if !decides_status {
                     return false;
                 }
-                errexit |= segment[1..]
-                    .iter()
-                    .any(|word| word == "errexit" || (word.starts_with('-') && word.contains('e')));
+                found = true;
+            } else if !is_neutral(segment) {
+                return false;
             }
         }
     }
-    // Only these commands decide the script's exit status: every member of the
-    // final `&&` list, and earlier stand-alone commands under errexit.
-    lists.iter().enumerate().any(|(position, list)| {
-        (position == last || (errexit && list.len() == 1))
-            && list
-                .iter()
-                .any(|segment| exercises_code(segment, changed, depth + 1))
-    })
+    found
 }
 
-fn plain_set_options(options: &[String]) -> bool {
-    !options.is_empty()
-        && options.iter().all(|word| {
-            matches!(word.as_str(), "errexit" | "nounset" | "pipefail" | "xtrace")
-                || word.strip_prefix('-').is_some_and(|flags| {
-                    !flags.is_empty() && flags.bytes().all(|flag| b"euox".contains(&flag))
-                })
-        })
+fn is_neutral(segment: &[String]) -> bool {
+    match segment.split_first() {
+        Some((program, assignments)) if program == "export" => {
+            !assignments.is_empty()
+                && assignments
+                    .iter()
+                    .all(|word| is_environment_assignment(word))
+                && strip_environment(assignments).is_some()
+        }
+        Some((program, _)) => NEUTRAL_PROGRAMS.contains(&program.as_str()),
+        None => false,
+    }
 }
 
-/// Split a script into `;`/newline separated lists of `&&`-joined commands.
-/// Returns `None` for syntax that can hide or replace an exit status.
+/// Split a script into `;`/newline separated lists of `&&`-joined commands,
+/// without redirections. The result is never empty. Returns `None` for syntax
+/// that can hide or replace an exit status or that expands to other words.
 fn shell_command_lists(script: &str) -> Option<Vec<Vec<Vec<String>>>> {
     let mut lists: Vec<Vec<Vec<String>>> = Vec::new();
     let mut list: Vec<Vec<String>> = Vec::new();
-    let mut words: Vec<String> = Vec::new();
-    let mut word: Option<String> = None;
+    let mut words = SegmentWords::default();
     let mut quote: Option<char> = None;
     let mut joined = false;
     let mut chars = script.chars().peekable();
     while let Some(c) = chars.next() {
         if let Some(open) = quote {
-            let current = word.get_or_insert_with(String::new);
             match c {
                 c if c == open => quote = None,
-                '\\' if open == '"' => current.extend(chars.next()),
-                '`' if open == '"' => return None,
-                '$' if open == '"' && chars.peek() == Some(&'(') => return None,
-                c => current.push(c),
+                '`' | '$' if open == '"' => return None,
+                '\\' if open == '"' => match chars.next()? {
+                    '\n' => {}
+                    escaped @ ('"' | '\\' | '$' | '`') => words.push(escaped),
+                    other => {
+                        words.push('\\');
+                        words.push(other);
+                    }
+                },
+                c => words.push(c),
             }
             continue;
         }
         match c {
             '\'' | '"' => {
                 quote = Some(c);
-                word.get_or_insert_with(String::new);
+                words.open();
             }
             '\\' => match chars.next()? {
                 '\n' => {}
-                escaped => word.get_or_insert_with(String::new).push(escaped),
+                escaped => words.push(escaped),
             },
-            '`' | '|' | '(' | ')' => return None,
-            '$' if chars.peek() == Some(&'(') => return None,
-            '#' if word.is_none() => return None,
+            '`' | '$' | '|' | '(' | ')' | '{' | '}' => return None,
+            '#' if words.current.is_none() => return None,
             '<' | '>' => {
-                words.extend(word.take());
+                words.start_redirection()?;
                 match chars.peek() {
                     Some('<') => return None,
+                    Some('>') if c == '<' => return None,
                     Some('>' | '&') => {
                         chars.next();
                     }
                     _ => {}
                 }
             }
-            ' ' | '\t' => words.extend(word.take()),
+            ' ' | '\t' => words.end_word(),
             '&' => {
                 if chars.next() != Some('&') {
                     return None;
                 }
-                words.extend(word.take());
-                if words.is_empty() {
+                let segment = words.finish()?;
+                if segment.is_empty() {
                     return None;
                 }
-                list.push(std::mem::take(&mut words));
+                list.push(segment);
                 joined = true;
             }
             ';' | '\n' => {
-                words.extend(word.take());
-                if words.is_empty() {
+                let segment = words.finish()?;
+                if segment.is_empty() {
                     if c == ';' {
                         return None;
                     }
                     // Blank line, or a line break directly after `&&`.
                     continue;
                 }
-                list.push(std::mem::take(&mut words));
+                list.push(segment);
                 lists.push(std::mem::take(&mut list));
                 joined = false;
             }
             c if c.is_whitespace() || c.is_control() => return None,
-            c => word.get_or_insert_with(String::new).push(c),
+            c => words.push(c),
         }
     }
-    words.extend(word);
-    if quote.is_some() || (joined && words.is_empty()) {
+    let segment = words.finish()?;
+    if quote.is_some() || (joined && segment.is_empty()) {
         return None;
     }
-    if !words.is_empty() {
-        list.push(words);
+    if !segment.is_empty() {
+        list.push(segment);
         lists.push(list);
     }
     (!lists.is_empty()).then_some(lists)
+}
+
+/// The words of one simple command while it is read; redirections are dropped.
+#[derive(Default)]
+struct SegmentWords {
+    words: Vec<String>,
+    current: Option<String>,
+    redirecting: bool,
+    redirected: bool,
+}
+
+impl SegmentWords {
+    fn open(&mut self) {
+        self.current.get_or_insert_with(String::new);
+    }
+
+    fn push(&mut self, c: char) {
+        self.current.get_or_insert_with(String::new).push(c);
+    }
+
+    fn end_word(&mut self) {
+        if let Some(word) = self.current.take() {
+            // A redirection target is not an argument.
+            if !std::mem::take(&mut self.redirecting) {
+                self.words.push(word);
+            }
+        }
+    }
+
+    /// A number directly before the operator is a file descriptor.
+    fn start_redirection(&mut self) -> Option<()> {
+        let descriptor = self
+            .current
+            .as_deref()
+            .is_some_and(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()));
+        if descriptor && !self.redirecting {
+            self.current = None;
+        }
+        self.end_word();
+        // `> >file` has no target for the first operator.
+        if self.redirecting {
+            return None;
+        }
+        self.redirecting = true;
+        self.redirected = true;
+        Some(())
+    }
+
+    /// The finished command, or `None` if a redirection has no target or no
+    /// command. A bare `>file` succeeds and would hide the status before it.
+    fn finish(&mut self) -> Option<Vec<String>> {
+        self.end_word();
+        let redirected = std::mem::take(&mut self.redirected);
+        let words = std::mem::take(&mut self.words);
+        if self.redirecting || (redirected && words.is_empty()) {
+            return None;
+        }
+        Some(words)
+    }
 }
 
 #[cfg(test)]

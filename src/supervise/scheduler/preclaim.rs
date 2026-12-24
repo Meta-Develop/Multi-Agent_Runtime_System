@@ -759,6 +759,24 @@ fn requested_post_work_contract(
             .all(|target| mapped_git_visible_readable_regular_file(repo_map, target))
 }
 
+/// Whether a test target, own test module or related test already gives any of
+/// these freshly lowered assignments a verification path. `None` means the
+/// semantic evidence could not be acquired. The caller has already excluded
+/// assignments with a typed contract.
+pub(in crate::supervise) fn verification_known_before_launch(
+    repo: &Path,
+    assignments: &[OrchestratorAssignment],
+) -> Option<bool> {
+    let semantic_map = crate::repo_semantic::scan_repository(repo).ok()?;
+    let is_regular_file = |path: &Path| {
+        std::fs::symlink_metadata(repo.join(path)).is_ok_and(|metadata| metadata.is_file())
+    };
+    Some(assignments.iter().any(|assignment| {
+        let risk = risk_report_for_paths(&semantic_map, &assignment.assigned_paths);
+        test_verification_path(assignment, &is_regular_file, Some(&risk)) == ViabilityFinding::Yes
+    }))
+}
+
 fn known_verification_path(
     assignment: &OrchestratorAssignment,
     requested_assignments: &[OrchestratorAssignment],
@@ -819,19 +837,26 @@ fn known_verification_path(
     {
         return ViabilityFinding::Yes;
     }
-    let assignment_names_exact_test_target = assignment
-        .assigned_paths
-        .iter()
-        .any(|path| is_recognized_test_target(path));
-
     let Some(repo_map) = repo_map else {
         return ViabilityFinding::Unknown;
     };
-    if assignment_names_exact_test_target
-        && assignment
-            .assigned_paths
-            .iter()
-            .any(|path| is_recognized_test_target(path) && mapped_regular_file(repo_map, path))
+    test_verification_path(
+        assignment,
+        &|path| mapped_regular_file(repo_map, path),
+        risk_report,
+    )
+}
+
+/// The verification path given by existing tests for the assigned files.
+fn test_verification_path(
+    assignment: &OrchestratorAssignment,
+    is_regular_file: &dyn Fn(&Path) -> bool,
+    risk_report: Option<&SemanticRiskReport>,
+) -> ViabilityFinding {
+    if assignment
+        .assigned_paths
+        .iter()
+        .any(|path| is_recognized_test_target(path) && is_regular_file(path))
     {
         return ViabilityFinding::Yes;
     }
@@ -850,7 +875,7 @@ fn known_verification_path(
         && assignment
             .assigned_paths
             .iter()
-            .any(|path| rust_file_has_own_test_module(risk_report, repo_map, path))
+            .any(|path| rust_file_has_own_test_module(risk_report, is_regular_file, path))
     {
         return ViabilityFinding::Yes;
     }
@@ -859,7 +884,7 @@ fn known_verification_path(
         && assignment.worker_assignments.iter().all(|worker| {
             worker.assigned_paths.iter().any(|path| {
                 assignment.assigned_paths.contains(path)
-                    && rust_file_has_own_test_module(risk_report, repo_map, path)
+                    && rust_file_has_own_test_module(risk_report, is_regular_file, path)
             })
         })
     {
@@ -871,7 +896,7 @@ fn known_verification_path(
             && impact.related_file.as_ref().is_some_and(|related_file| {
                 risk_report.impacted_files.contains(related_file)
                     && is_recognized_test_target(related_file)
-                    && mapped_regular_file(repo_map, related_file)
+                    && is_regular_file(related_file)
             })
     });
     if related_test_target {
@@ -1501,11 +1526,11 @@ fn mapped_regular_file(repo_map: &RepoMap, path: &Path) -> bool {
 
 fn rust_file_has_own_test_module(
     risk_report: &SemanticRiskReport,
-    repo_map: &RepoMap,
+    is_regular_file: &dyn Fn(&Path) -> bool,
     path: &Path,
 ) -> bool {
     path.extension().and_then(|extension| extension.to_str()) == Some("rs")
-        && mapped_regular_file(repo_map, path)
+        && is_regular_file(path)
         && risk_report.touched_symbols.iter().any(|symbol| {
             symbol.kind == SemanticSymbolKind::Module
                 && (symbol.name == "tests" || symbol.name.ends_with("_tests"))
