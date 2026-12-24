@@ -1070,7 +1070,10 @@ stay on the host. The relay holds the existing access token for at most one
 hour and refuses expired or replaced material. An assignment must fit inside
 that deadline. The relay leaves refresh to the host CAM lifecycle and carries
 Claude Code's version header, capability header and native Messages query
-through both hops. [Claude Code gateway compatibility](https://code.claude.com/docs/en/llm-gateway-protocol#request-headers)
+through both hops. The relay also allows `claude-haiku-4-5-20251001` even when
+it is absent from the host catalog, so the pinned native client can make its
+tool-free auxiliary request. The guest broker checks the auxiliary request's
+shape, and primary model selection uses the observed catalog. [Claude Code gateway compatibility](https://code.claude.com/docs/en/llm-gateway-protocol#request-headers)
 
 The guest supervisor receives a session capability in memory
 over the same Lima channel that owns its lifetime. The guest child receives a
@@ -1225,15 +1228,16 @@ Limitations and release rules for script-created VMs:
 
 ## What is prepared and what is qualified
 
-State as of 2026-12-22:
+State as of 2026-12-24:
 
 | Item | State |
 | --- | --- |
 | Darwin build, doctor, pre-spawn refusal | Configured in `macos-latest` CI; counts only when it passes on the submitted revision |
 | Trusted tool and state primitives | Unit tests configured for `macos-latest` (same condition); no physical-Mac account evidence |
 | Embedded Darwin VM Phase 5v-a through 5v-d host contracts, image firewall wiring, and Swift helper (`0.4.0`) | Host-side Rust contracts implemented (reproducible `mkfs.ext4` + `debugfs` image derivation with `nftables` + `/etc/mars/firewall.nft` + `/etc/mars/firewall-policy.json` + hardened `mars-guest-firewall.service`/`mars-guest-preflight.service`, isolated Ed25519 manifest signer, separated trust roots, monotonic revocation floor, `(dev, ino)` layout-bound launch plan, host-side `AF_VSOCK` frame codec/session tracker, 4 KiB sector-aligned ephemeral seed disk builder & destruction proof, six-class teardown + bounded freeze/thaw state machine, `Helper.swift` `seed_disk` + `max_freeze_secs` + transitional-state-safe stop + `SIGUSR1`/`SIGUSR2` pause/resume + `SIGPIPE`-safe scoped shredding). Still open: live guest `AF_VSOCK` agent daemon, guest seed-disk reader & dynamic `apple_nat` nftables loader, guest-side `GuestCgroupLimits` enforcement, host-side `AF_VSOCK` socket bridge in `Helper.swift`, and Phase 5v-e production Developer ID signing/notarization and signed physical Mac live VM qualification |
-| VM and SSH runbooks | Documented, not executed |
-| Linux guest containment on a Mac (arm64 or x86_64) | Open (guest `AF_VSOCK` agent + seed reader + cgroup/firewall runtime enforcement, host vsock bridge, and Phase 5v-e live signed guest VM qualification + offline production release policy activation required) |
+| Scripted Lima route (arm64 Mac) | Live guest setup, tracked source transport and Codex Worker execution observed. Candidate review and integration remain open. |
+| Manual VM and SSH runbooks | Documented. Live evidence above covers scripted Lima. |
+| Embedded Linux guest containment on a Mac (arm64 or x86_64) | Open (guest `AF_VSOCK` agent + seed reader + cgroup/firewall runtime enforcement, host vsock bridge, and Phase 5v-e live signed guest VM qualification + offline production release policy activation required) |
 | Supervised SSH executor | Candidate-only, not qualified |
 | Native Darwin writable containment | Refused (`MacOsHasNoReviewedProfile`; XNU lacks unprivileged aggregate ceilings and a race-free hold barrier) |
 

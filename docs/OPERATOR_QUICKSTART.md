@@ -199,6 +199,10 @@ limitations and qualification gates](qualification/supervised-ssh.md): it is
 candidate-only and not qualified. Neither route grants local macOS writable
 admission or establishes native macOS `--ssh-trust` binding.
 
+For host-backed Claude runs, the Lima relay expires one hour after it starts,
+or when the host OAuth access token expires, whichever comes first. Each
+assignment's deadline must fit within the relay's remaining lifetime.
+
 ## Stateless WSL2 Storage Policy (< 5 GiB)
 
 Keep the distro root's **used bytes** below 5 GiB: it holds the OS, toolchains,

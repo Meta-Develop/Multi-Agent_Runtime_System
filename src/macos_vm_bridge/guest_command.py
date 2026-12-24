@@ -55,9 +55,12 @@ def main(command):
                 return 124
             # The authentication capability stays in kernel memory and out
             # of both the guest filesystem and process arguments/environment.
-            input_fd = os.memfd_create('mars-bridge-packet', os.MFD_CLOEXEC)
-            with os.fdopen(os.dup(input_fd), 'wb') as stream:
-                stream.write(packet)
+            try:
+                input_fd = os.memfd_create('mars-bridge-packet', os.MFD_CLOEXEC)
+                with os.fdopen(os.dup(input_fd), 'wb') as stream:
+                    stream.write(packet)
+            finally:
+                packet[:] = bytes(len(packet))
             os.lseek(input_fd, 0, os.SEEK_SET)
         child = subprocess.Popen(command, stdin=subprocess.DEVNULL if input_fd is None else input_fd)
     finally:

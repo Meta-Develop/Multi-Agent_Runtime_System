@@ -571,24 +571,22 @@ fn scoped_transport_honors_tightened_request_limits_before_provider_access() {
 #[cfg(unix)]
 #[test]
 fn partial_guest_requests_cannot_extend_the_host_request_deadline() {
+    use coding_agent_manager_lib::account_authority::REQUEST_IO_DEADLINE;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
-    use std::time::{Duration, Instant};
-    let (_temp, mut context, binding, calls) = fixture(false);
-    Arc::get_mut(&mut context)
-        .unwrap()
-        .bounds
-        .request_io_deadline = Duration::from_millis(50);
+    use std::time::Duration;
+
+    let (_temp, context, binding, calls) = fixture(false);
     let session = prepare_session("apple_nat", context, binding).unwrap();
     let (server, mut client) = UnixStream::pair().unwrap();
+    // Leave scheduling headroom for the server's compiled deadline while
+    // the client keeps the incomplete frame open.
     client
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(REQUEST_IO_DEADLINE + Duration::from_secs(3)))
         .unwrap();
-    let start = Instant::now();
-    let thread = std::thread::spawn(move || session.serve_connection(server).unwrap());
     client.write_all(&[0]).unwrap();
-    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    let thread = std::thread::spawn(move || session.serve_connection(server).unwrap());
+    assert_eq!(client.read(&mut [0_u8; 1]).unwrap(), 0);
     thread.join().unwrap();
-    assert!(start.elapsed() < Duration::from_secs(2));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
