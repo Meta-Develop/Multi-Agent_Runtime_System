@@ -187,7 +187,19 @@ fn source_git(repo: &Path) -> Command {
 
 #[cfg(target_os = "macos")]
 fn read_host_repo_config(repo: &Path, key: &str) -> anyhow::Result<Option<String>> {
-    for scope in ["--worktree", "--local"] {
+    // Git refuses `--worktree` (exit 128) in a repository with linked
+    // worktrees unless extensions.worktreeConfig is enabled.
+    let worktree_config = source_git(repo)
+        .args(["config", "--no-includes", "--local", "--type=bool"])
+        .args(["--get", "extensions.worktreeConfig"])
+        .output()?;
+    let scopes: &[&str] =
+        if worktree_config.status.success() && worktree_config.stdout.trim_ascii() == b"true" {
+            &["--worktree", "--local"]
+        } else {
+            &["--local"]
+        };
+    for &scope in scopes {
         let output = source_git(repo)
             .args(["config", "--no-includes", scope, "--get", key])
             .output()?;
