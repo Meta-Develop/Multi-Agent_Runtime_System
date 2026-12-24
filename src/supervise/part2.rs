@@ -287,23 +287,43 @@ impl DispatchBudgetReservation<'_> {
     }
 
     fn with_ssh_launch_admission(
-        &self,
+        &mut self,
         placed_runtime: Option<&str>,
+        plan: &SupervisorPlan,
+        budget: &SupervisorBudgetConfig,
+        record: &dyn Fn(&DispatchBudgetReservation<'_>, &ExternalAgentCommand, bool) -> Result<()>,
         dispatch: impl FnOnce(
             &dyn Fn(crate::peer_quota::authority::QuotaAttempt) -> Result<()>,
+            &remote_execution::LocalRecaptureAdmission<'_>,
         ) -> Result<ExternalAgentRun>,
     ) -> Result<ExternalAgentRun> {
         // The SSH transport records a textual no-start receipt. Retain the typed
         // fence refusal for checkpoint handling once custody confirms no launch.
         let weekly_refusal = std::cell::Cell::new(None);
+        let owner = RefCell::new(self);
         dispatch(
-            &|attempt| match self.claim_before_ssh_launch(attempt, placed_runtime) {
+            &|attempt| match owner
+                .borrow()
+                .claim_before_ssh_launch(attempt, placed_runtime)
+            {
                 Err(error) if error.is::<account_quota::WeeklyReleaseRefused>() => {
                     let message = format!("{error:#}");
                     weekly_refusal.set(Some(error));
                     Err(anyhow::Error::msg(message))
                 }
                 admission => admission,
+            },
+            &|command, cancellation, remaining, recapture| {
+                let mut owner = owner.borrow_mut();
+                owner.admit_ssh_local_recapture(
+                    plan,
+                    budget,
+                    command,
+                    cancellation,
+                    remaining,
+                    record,
+                    recapture,
+                )
             },
         )
         .map_err(|error| {
@@ -315,6 +335,98 @@ impl DispatchBudgetReservation<'_> {
             }
             error
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_ssh_local_recapture(
+        &mut self,
+        plan: &SupervisorPlan,
+        budget: &SupervisorBudgetConfig,
+        command: &ExternalAgentCommand,
+        cancellation: &ProcessCancellation,
+        remaining: Duration,
+        record: &dyn Fn(&DispatchBudgetReservation<'_>, &ExternalAgentCommand, bool) -> Result<()>,
+        recapture: &mut dyn FnMut(
+            &ExternalAgentCommand,
+            &ProcessCancellation,
+        ) -> Result<ExternalAgentRun>,
+    ) -> Result<ExternalAgentRun> {
+        let DispatchBudgetReservationState::Invoked(runtime) = self.state else {
+            bail!("SSH local recapture has no held peer invocation");
+        };
+        if runtime != SupervisorRuntime::Codex {
+            bail!("SSH local recapture requires the native Codex admission route");
+        }
+        if command
+            .bound_live_token_grant()
+            .map_err(anyhow::Error::msg)?
+            .is_some()
+        {
+            bail!("SSH peer command must not carry a local provider live grant");
+        }
+        let deadline = std::time::Instant::now()
+            .checked_add(remaining)
+            .context("SSH local recapture deadline overflow")?;
+        let cancellation =
+            cancellation.child_scope_with_stop_check(move || std::time::Instant::now() >= deadline);
+        if cancellation.is_cancelled() {
+            bail!("SSH local recapture cancelled before admission");
+        }
+        let peer_command = command;
+        let mut command = peer_command.clone();
+        let mut local = match reserve_dispatch_budget_cancellable(
+            plan,
+            budget,
+            self.ledger,
+            (self.reservation.role, runtime),
+            &command,
+            &ExecutorSelection::Local,
+            &cancellation,
+        )? {
+            DispatchBudgetAdmission::Admitted(local) => local,
+            DispatchBudgetAdmission::Refused(refusal) => {
+                bail!("SSH local recapture budget refused: {refusal:?}")
+            }
+        };
+        assignment_execution::bind_final_dispatch_live_budget(&mut command, &local)?;
+        record(&local, &command, false)?;
+        if cancellation.is_cancelled() {
+            bail!("SSH local recapture cancelled before provider release");
+        }
+        local.mark_invoked_for_runtime(runtime)?;
+        let mut run = match recapture(&command, &cancellation) {
+            Ok(run) => run,
+            Err(error) => {
+                // An intent may already be durable. No returned capture proves
+                // local non-release; retain a separate unknown local charge.
+                let settlement = local.settle_invoked_without_usage();
+                let persistence = record(&local, &command, true);
+                return Err(match settlement.and(persistence) {
+                    Ok(()) => error,
+                    Err(settlement) => error.context(format!(
+                        "SSH local recapture settlement failed: {settlement:#}"
+                    )),
+                });
+            }
+        };
+        run.retain_ssh_local_recapture(command.clone(), local.reservation.id.get());
+        run.retain_ssh_candidate_remote_usage_unknown();
+        // Keep the actual local reservation for normal settlement/reporting.
+        // Only now may the unknown peer floor latch uncertainty and stop grants.
+        let mut peer = std::mem::replace(self, local);
+        let settlement = peer.settle_invoked_without_usage();
+        let persistence = record(&peer, peer_command, true);
+        if let Err(error) = settlement.and(persistence) {
+            run.publishable = false;
+            run.error = Some(format!(
+                "{}SSH peer accounting requires reconciliation: {error:#}",
+                run.error
+                    .as_ref()
+                    .map(|error| format!("{error}; "))
+                    .unwrap_or_default()
+            ));
+        }
+        Ok(run)
     }
 
     fn validate_before_invocation(&self, launch_runtime: SupervisorRuntime) -> Result<()> {
@@ -413,7 +525,17 @@ impl DispatchBudgetReservation<'_> {
         let DispatchBudgetReservationState::Invoked(launch_runtime) = self.state else {
             bail!("budget reservation was settled before its dispatch was invoked")
         };
-        let remote_usage_unknown = run.ssh_candidate_remote_usage_unknown();
+        let separate_recapture = run.ssh_local_recapture();
+        if separate_recapture
+            .is_some_and(|(admitted, id)| admitted != command || id != self.reservation.id.get())
+        {
+            self.settle_invoked_without_usage()?;
+            bail!(
+                "SSH local recapture command or reservation does not match its private admission"
+            );
+        }
+        let remote_usage_unknown =
+            run.ssh_candidate_remote_usage_unknown() && separate_recapture.is_none();
         if launch_runtime == SupervisorRuntime::GeminiCli && !remote_usage_unknown {
             // Complete allocation comes only from the private bridge. Failed or
             // partial attempts retain their lower bound without becoming zero.
@@ -604,7 +726,7 @@ impl DispatchBudgetReservation<'_> {
             && !run.timed_out
             && run.exit_code == Some(2)
             && !run.stdout.raw_capture_truncated();
-        let settlement = if remote_usage_unknown
+        let mut settlement = if remote_usage_unknown
             || external_dispatch_may_have_started(run, launch_runtime)
         {
             let (measurement, reliability) = if remote_usage_unknown {
@@ -722,6 +844,15 @@ impl DispatchBudgetReservation<'_> {
         self.state = DispatchBudgetReservationState::Settled;
         if !identity_verified || (returned.is_some() && returned != invocation.as_ref()) {
             bail!("returned live budget invocation does not match the admitted reservation");
+        }
+        if separate_recapture.is_some() && run.ssh_candidate_remote_usage_unknown() {
+            // The local ledger row is exact; the overall attempt still includes
+            // an independently charged peer with unknown provider spend.
+            settlement.reliability = if settlement.observed_usage.is_some() {
+                DispatchUsageReliability::Estimated
+            } else {
+                DispatchUsageReliability::Missing
+            };
         }
         Ok(settlement)
     }

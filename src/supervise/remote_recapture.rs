@@ -3,22 +3,23 @@
 use super::*;
 use crate::{
     mutation_taxonomy::AssignmentProcessLaunchKind,
-    safe_state::{AtomicStateWriter, RegularFileBindingGuard},
+    safe_state::{DirectChildType, FileIdentity, RegularFileBindingGuard},
 };
 use remote_execution::SupervisedSshCoordinator;
 use std::{
-    ffi::CString,
-    os::{
-        fd::AsRawFd,
-        unix::{
-            ffi::OsStrExt,
-            fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-        },
-    },
+    os::unix::fs::{MetadataExt, PermissionsExt},
     time::Instant,
 };
 
 pub(super) fn validate(command: &ExternalAgentCommand, result: &CollectedResult) -> Result<()> {
+    validate_capabilities(command, result)?;
+    command
+        .bound_live_token_grant()
+        .map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
+fn validate_capabilities(command: &ExternalAgentCommand, result: &CollectedResult) -> Result<()> {
     if !CandidateCoordinator.command_uses_canonical_candidate_route(command)
         || command.assignment_process_launch_kind
             != Some(AssignmentProcessLaunchKind::AssignmentChild)
@@ -27,9 +28,6 @@ pub(super) fn validate(command: &ExternalAgentCommand, result: &CollectedResult)
     {
         bail!("remote candidate bytes cannot create native runtime evidence; coordinator recapture requires the parent-bound native assignment command");
     }
-    command
-        .bound_live_token_grant()
-        .map_err(anyhow::Error::msg)?;
     candidate_report(result)?;
     Ok(())
 }
@@ -55,6 +53,144 @@ fn candidate_report(result: &CollectedResult) -> Result<&[u8]> {
         bail!("SSH candidate final report must be a JSON object");
     }
     Ok(report.bytes())
+}
+
+/// Validate only schema bytes held by the coordinator for this exact stage.
+/// The production caller must use this before native intent or admission.
+pub(super) fn validate_from_inputs(
+    command: &ExternalAgentCommand,
+    result: &CollectedResult,
+    manifest: &InputManifest,
+) -> Result<()> {
+    manifest.revalidate()?;
+    if manifest.digest() != result.identity().staged_digest() {
+        bail!("SSH report schema manifest differs from the frozen execution");
+    }
+    // Frozen report validation performs no mutable input reads. Native grant
+    // authentication remains mandatory separately in the admitted run below.
+    validate_capabilities(command, result)?;
+    let report: Value = serde_json::from_slice(candidate_report(result)?)?;
+    validate_held_schema(command, manifest, &report)
+}
+
+struct HeldSchemaResources(BTreeMap<String, Value>);
+
+impl boon::UrlLoader for HeldSchemaResources {
+    fn load(&self, url: &str) -> std::result::Result<Value, Box<dyn std::error::Error>> {
+        self.0.get(url).cloned().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "schema is outside the frozen manifest",
+            )
+            .into()
+        })
+    }
+}
+
+fn held_schema(manifest: &InputManifest, path: &str) -> Result<Value> {
+    let entry = manifest
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == path)
+        .context("SSH frozen report schema is missing")?;
+    if !matches!(
+        entry.purpose(),
+        ManifestPurpose::Schema | ManifestPurpose::ReadOnlyInput
+    ) {
+        bail!("SSH frozen report schema has the wrong manifest purpose");
+    }
+    let bytes = entry
+        .input_bytes()
+        .context("SSH frozen report schema is not an input")?;
+    if bytes.len() as u64 > MAX_INPUT {
+        bail!("SSH frozen report schema exceeds the staging limit");
+    }
+    serde_json::from_slice(bytes).context("SSH frozen report schema is malformed JSON")
+}
+
+fn validate_held_schema(
+    command: &ExternalAgentCommand,
+    manifest: &InputManifest,
+    report: &Value,
+) -> Result<()> {
+    let Some(schema_path) = &command.output_schema else {
+        if !command.read_only_input_files.is_empty()
+            || manifest
+                .entries()
+                .iter()
+                .any(|entry| entry.path().as_str() == "input/schema")
+        {
+            bail!("SSH frozen schema lacks its declared output-schema binding");
+        }
+        return Ok(());
+    };
+    if command.read_only_input_files.len() > MAX_SCHEMA_INPUTS {
+        bail!("SSH frozen schema resource count exceeds the staging limit");
+    }
+    let name = schema_path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .context("SSH output schema name is not UTF-8")?;
+    repository::source_path(name)?;
+    let origin = url::Url::parse("https://mars.invalid/ssh-report-schemas/")?;
+    let primary = origin.join(name)?;
+    let schema = held_schema(manifest, "input/schema")?;
+    let canonical = match schema.get("$id").and_then(Value::as_str) {
+        Some(id) => primary.join(id)?,
+        None => primary.clone(),
+    };
+    let mut resources = BTreeMap::new();
+    let mut register = |url: url::Url, schema: &Value| -> Result<()> {
+        if resources
+            .get(url.as_str())
+            .is_some_and(|previous| previous != schema)
+        {
+            bail!("SSH frozen schema resource identities collide");
+        }
+        resources.insert(url.to_string(), schema.clone());
+        Ok(())
+    };
+    register(primary.clone(), &schema)?;
+    register(canonical.clone(), &schema)?;
+    let mut seen = BTreeSet::new();
+    for input in &command.read_only_input_files {
+        if input == schema_path || !seen.insert(input) {
+            continue;
+        }
+        let name = input
+            .file_name()
+            .and_then(OsStr::to_str)
+            .filter(|name| name.ends_with(".schema.json"))
+            .filter(|_| input.parent() == schema_path.parent())
+            .context("SSH schema resource is outside the declared sibling binding")?;
+        repository::source_path(name)?;
+        let dependency = held_schema(manifest, &format!("input/schemas/{name}"))?;
+        let alias = origin.join(name)?;
+        register(alias.clone(), &dependency)?;
+        if let Ok(relative) = canonical.join(name) {
+            register(relative, &dependency)?;
+        }
+        if let Some(id) = dependency.get("$id").and_then(Value::as_str) {
+            register(alias.join(id)?, &dependency)?;
+        }
+    }
+    let mut compiler = boon::Compiler::new();
+    compiler.set_default_draft(boon::Draft::V2020_12);
+    // This closed loader replaces boon's filesystem loader as well as any
+    // network loader. Only the exact held resources above can resolve a ref.
+    compiler.use_loader(Box::new(HeldSchemaResources(resources)));
+    compiler
+        .add_resource(primary.as_str(), schema)
+        .map_err(|_| anyhow!("SSH frozen report schema could not be registered"))?;
+    let mut schemas = boon::Schemas::new();
+    let index = compiler
+        .compile(primary.as_str(), &mut schemas)
+        .map_err(|_| {
+            anyhow!("SSH frozen report schema could not be compiled from held resources")
+        })?;
+    schemas
+        .validate(report, index)
+        .map_err(|_| anyhow!("SSH candidate report failed the frozen output schema"))
 }
 
 pub(super) fn run(
@@ -99,7 +235,7 @@ fn run_with_runner(
     remaining: Duration,
     runner: &dyn Fn(&ExternalAgentCommand, &ProcessCancellation) -> ExternalAgentRun,
 ) -> Result<ExternalAgentRun> {
-    validate(command, result)?;
+    validate_from_inputs(command, result, manifest)?;
     // The live grant seals prompt/input contents, paths and timeout. Do not
     // mutate or rebind it. The parent already admitted this exact unspent local
     // invocation; remote events never consume or manufacture its native grant.
@@ -212,38 +348,12 @@ fn materialize_candidate(
             hook();
         }
         parent.verify()?;
-        match desired {
-            Some((blob, mode)) => {
-                if let Some(original) = original {
-                    let mut before_publication = true;
-                    AtomicStateWriter::write_direct_fenced(&parent, name, blob.content(), || {
-                        parent.verify()?;
-                        // The writer invokes this fence before replacement and
-                        // after publication. The original generation must still
-                        // be bound at the first call; publication replaces it.
-                        if std::mem::take(&mut before_publication) {
-                            original.verify()?;
-                        }
-                        Ok(())
-                    })?;
-                } else {
-                    // An addition has no replace authority. O_EXCL creation
-                    // preserves a regular file created after the absence check.
-                    parent.create_private_direct_child_file_pinned(name, blob.content())?;
-                }
-                parent.sync_direct_child_regular_file_pinned(
-                    name,
-                    Some(if mode == 0o100755 { 0o700 } else { 0o600 }),
-                )?;
-            }
-            None => unlink_candidate_file(
-                &parent,
-                name,
-                original
-                    .as_ref()
-                    .context("SSH deletion lacks its original file binding")?,
-            )?,
-        }
+        materialize_leaf(
+            &parent,
+            name,
+            original.as_ref(),
+            desired.as_ref().map(|(blob, mode)| (blob.content(), *mode)),
+        )?;
         parent.sync_directory_pinned()?;
         root.verify()?;
     }
@@ -254,37 +364,197 @@ fn materialize_candidate(
     Ok(())
 }
 
-// Deletion is relative to an opened parent inode, never a multi-component
-// pathname. Reopening is checked against the pinned SafeRoot before unlinkat.
-fn unlink_candidate_file(
+// No source name is replaced or unlinked. An entry moved after the final
+// identity check is quarantined, inspected, and restored without replacement.
+// On every error the reservation is intentionally retained for reconciliation.
+fn materialize_leaf(
     parent: &SafeRoot,
     name: &OsStr,
-    original: &RegularFileBindingGuard,
+    original: Option<&RegularFileBindingGuard>,
+    desired: Option<(&[u8], i32)>,
 ) -> Result<()> {
-    original.verify()?;
-    let binding = parent.bind_owned_direct_child(
-        name,
-        original.identity(),
-        crate::safe_state::DirectChildType::SingleLinkRegularFile,
-    )?;
-    let directory = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(parent.path())?;
-    let metadata = directory.metadata()?;
-    if metadata.dev() != parent.identity().device || metadata.ino() != parent.identity().file {
-        bail!("SSH candidate deletion parent changed");
+    let reserved = parent.reserve_random_direct_child_directory("ssh-recapture-")?;
+    let slot = reserved.bind_owner_private_pinned(parent)?;
+    slot.sync_directory_and_parent_fenced()?;
+    let work = (|| -> Result<()> {
+        let staged = if let Some((bytes, mode)) = desired {
+            let file =
+                slot.create_private_direct_child_file_held(OsStr::new("candidate"), bytes)?;
+            let before = file.metadata()?;
+            let identity = FileIdentity {
+                device: before.dev(),
+                file: before.ino(),
+            };
+            materialize_window(
+                MaterializeWindow::BeforeMode,
+                &slot.direct_child("candidate")?,
+                &parent.direct_child(name)?,
+            );
+            // This descriptor was created exclusively above. A substituted name
+            // can never redirect chmod to somebody else's generation.
+            file.set_permissions(fs::Permissions::from_mode(if mode == 0o100755 {
+                0o700
+            } else {
+                0o600
+            }))?;
+            file.sync_all()?;
+            slot.bind_owned_direct_child(
+                "candidate",
+                &identity,
+                DirectChildType::SingleLinkRegularFile,
+            )?
+            .verify(&slot)?;
+            if BoundedRegularReader::read_direct(&slot, "candidate", 2 * MAX_INPUT)? != bytes {
+                bail!("SSH owned candidate staging bytes changed");
+            }
+            Some((file, identity))
+        } else {
+            None
+        };
+        if let Some(original) = original {
+            original.verify()?;
+            parent.verify()?;
+            let mut generation = None;
+            BoundedRegularReader::read_direct_validated(parent, name, 2 * MAX_INPUT, |metadata| {
+                generation = Some(metadata.clone());
+                Ok(())
+            })?;
+            original.verify()?;
+            let generation = generation.context("SSH original file generation is missing")?;
+            materialize_window(
+                MaterializeWindow::BeforeQuarantine,
+                &slot.direct_child("original")?,
+                &parent.direct_child(name)?,
+            );
+            let moved =
+                parent.rename_direct_child_noreplace_to(name, &slot, OsStr::new("original"));
+            materialize_window(
+                MaterializeWindow::AfterQuarantine,
+                &slot.direct_child("original")?,
+                &parent.direct_child(name)?,
+            );
+            let verified = (|| -> Result<()> {
+                moved?;
+                slot.bind_owned_direct_child(
+                    "original",
+                    original.identity(),
+                    DirectChildType::SingleLinkRegularFile,
+                )?
+                .verify(&slot)?;
+                let bytes = BoundedRegularReader::read_direct_validated(
+                    &slot,
+                    "original",
+                    2 * MAX_INPUT,
+                    |metadata| {
+                        // Rename changes ctime, but not contents, mode, ownership,
+                        // link count or mtime. Preserve in-place owner edits too.
+                        if metadata.mode() != generation.mode()
+                            || metadata.uid() != generation.uid()
+                            || metadata.gid() != generation.gid()
+                            || metadata.nlink() != generation.nlink()
+                            || metadata.mtime() != generation.mtime()
+                            || metadata.mtime_nsec() != generation.mtime_nsec()
+                        {
+                            bail!("SSH original metadata changed while entering quarantine");
+                        }
+                        Ok(())
+                    },
+                )?;
+                if bytes != original.contents() {
+                    bail!("SSH original generation changed while entering quarantine");
+                }
+                Ok(())
+            })();
+            if let Err(error) = verified {
+                // A failed rename may have taken effect before a flush failed.
+                // Never delete what it captured; restore if the source is empty,
+                // otherwise retain both entries and their exact inodes.
+                if slot.direct_child_exists("original")? {
+                    if let Err(restore) =
+                        slot.rename_direct_child_noreplace_to(OsStr::new("original"), parent, name)
+                    {
+                        return Err(error.context(format!(
+                            "SSH quarantine retained; no-replace restoration refused: {restore:#}"
+                        )));
+                    }
+                }
+                return Err(error);
+            }
+        }
+        if let Some((file, identity)) = staged {
+            parent.verify()?;
+            slot.bind_owned_direct_child(
+                "candidate",
+                &identity,
+                DirectChildType::SingleLinkRegularFile,
+            )?
+            .verify(&slot)?;
+            materialize_window(
+                MaterializeWindow::BeforePublish,
+                &slot.direct_child("candidate")?,
+                &parent.direct_child(name)?,
+            );
+            slot.rename_direct_child_noreplace_to(OsStr::new("candidate"), parent, name)?;
+            materialize_window(
+                MaterializeWindow::AfterPublish,
+                &slot.direct_child("candidate")?,
+                &parent.direct_child(name)?,
+            );
+            // Never reopen this pathname to chmod, overwrite or roll it back.
+            // If somebody replaced it, preserve their file and all held state.
+            parent
+                .bind_owned_direct_child(name, &identity, DirectChildType::SingleLinkRegularFile)?
+                .verify(parent)?;
+            let held = file.metadata()?;
+            if held.dev() != identity.device || held.ino() != identity.file || held.nlink() != 1 {
+                bail!("SSH published candidate lost its owned inode");
+            }
+        } else {
+            parent.ensure_direct_child_absent(name)?;
+        }
+        if let Some(original) = original {
+            let held = slot.bind_owned_direct_child(
+                "original",
+                original.identity(),
+                DirectChildType::SingleLinkRegularFile,
+            )?;
+            // Only the verified original is retired, through its held descriptor
+            // and the existing private inode-verified quarantine implementation.
+            held.set_permissions_fenced(&slot, 0o600)?;
+            held.unlink_fenced(&slot)?;
+        }
+        slot.verify()?;
+        Ok(())
+    })();
+    if let Err(error) = work {
+        return Err(error.context(format!(
+            "SSH tentative filesystem custody retained at {}",
+            slot.path().display()
+        )));
     }
-    parent.verify()?;
-    original.verify()?;
-    binding.verify(parent)?;
-    let name = CString::new(name.as_bytes())?;
-    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("unlink exact SSH candidate path");
+    parent.remove_empty_reserved_direct_child_directory(reserved)?;
+    parent.sync_directory_pinned()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MaterializeWindow {
+    BeforeMode,
+    BeforeQuarantine,
+    AfterQuarantine,
+    BeforePublish,
+    AfterPublish,
+}
+
+fn materialize_window(window: MaterializeWindow, staged: &Path, target: &Path) {
+    #[cfg(test)]
+    if let Some(hook) = MATERIALIZE_WINDOW.with(|slot| {
+        let matches = slot.borrow().as_ref().is_some_and(|(at, _)| *at == window);
+        matches.then(|| slot.borrow_mut().take()).flatten()
+    }) {
+        hook.1(staged, target);
     }
-    directory.sync_all()?;
-    parent.verify()?;
-    Ok(())
+    #[cfg(not(test))]
+    let _ = (window, staged, target);
 }
 
 fn verify_paths(
@@ -363,3 +633,29 @@ pub(crate) fn with_test_runner<T>(runner: Box<TestRunner>, test: impl FnOnce() -
     let _restore = Restore(TEST_RUNNER.with(|slot| slot.replace(Some(runner))));
     test()
 }
+
+#[cfg(test)]
+type WindowHook = Box<dyn FnOnce(&Path, &Path)>;
+#[cfg(test)]
+thread_local! {
+    static MATERIALIZE_WINDOW: RefCell<Option<(MaterializeWindow, WindowHook)>> = const { RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn with_materialize_window<T>(
+    at: MaterializeWindow,
+    hook: WindowHook,
+    test: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<(MaterializeWindow, WindowHook)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MATERIALIZE_WINDOW.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(MATERIALIZE_WINDOW.with(|slot| slot.replace(Some((at, hook)))));
+    test()
+}
+
+#[cfg(test)]
+#[path = "remote_recapture_tests.rs"]
+mod filesystem_and_schema_tests;

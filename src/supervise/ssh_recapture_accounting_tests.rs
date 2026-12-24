@@ -395,3 +395,377 @@ fn serialized_recapture_cannot_restore_private_provenance_or_upgrade_bound_usage
     assert!(held.settle_bound_runtime(&restored, &command).is_err());
     assert_uncertain(&ledger, 40);
 }
+
+fn admission_plan() -> SupervisorPlan {
+    serde_json::from_value(json!({})).unwrap()
+}
+
+fn admission_budget() -> SupervisorBudgetConfig {
+    SupervisorBudgetConfig {
+        role_token_reservations: BTreeMap::from([(AgentRole::Worker, 40)]),
+        ..Default::default()
+    }
+}
+
+fn admission_peer(ledger: &RunBudgetLedger) -> DispatchBudgetReservation<'_> {
+    let reservation = ledger
+        .reserve(BudgetReservationRequest {
+            role: AgentRole::Worker,
+            tokens: 40,
+            cost_usd: None,
+        })
+        .unwrap()
+        .reservation()
+        .unwrap()
+        .clone();
+    // Simulate the already submitted peer, without allocating it a local grant.
+    DispatchBudgetReservation {
+        ledger,
+        reservation,
+        pricing: None,
+        pricing_model: None,
+        state: DispatchBudgetReservationState::Invoked(SupervisorRuntime::Codex),
+    }
+}
+
+fn admission_command(root: &Path) -> ExternalAgentCommand {
+    use crate::mutation_taxonomy::{
+        admit_assignment_child_process_intent, AssignmentProcessLaunchKind,
+        ASSIGNMENT_CHILD_PROCESS_DUTY,
+    };
+    let command = command(root)
+        .with_workspace_access(WorkspaceAccess::ReadWrite)
+        .with_writable_launch_target(
+            crate::runtime_adapter::WritableLaunchTarget::ManagedChildWorktree,
+        )
+        .with_agent_lifecycle(root, "worker", "separate-recapture", "worker");
+    let grant = admit_assignment_child_process_intent(
+        "separate-recapture",
+        "worker",
+        1,
+        Path::new("codex"),
+        command.model.as_deref(),
+        ASSIGNMENT_CHILD_PROCESS_DUTY,
+    )
+    .unwrap();
+    command.with_assignment_process_launch(AssignmentProcessLaunchKind::AssignmentChild, grant)
+}
+
+fn record_admission(
+    held: &DispatchBudgetReservation<'_>,
+    command: &ExternalAgentCommand,
+    settled: bool,
+) -> Result<()> {
+    if !settled {
+        if let Some(invocation) = command
+            .live_budget_invocation()
+            .map_err(anyhow::Error::msg)?
+        {
+            held.ledger.bind_dispatch(
+                held.reservation.id,
+                invocation,
+                command
+                    .bound_live_token_grant()
+                    .map_err(anyhow::Error::msg)?
+                    .context("new grant")?,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn separate_admission_refuses_exhausted_run_before_local_release() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = RunBudgetLedger::new(RunBudgetLimits {
+        hard_tokens: Some(40),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut peer = admission_peer(&ledger);
+    let peer_id = peer.reservation.id;
+    let error = peer
+        .admit_ssh_local_recapture(
+            &admission_plan(),
+            &admission_budget(),
+            &admission_command(root.path()),
+            &ProcessCancellation::new(),
+            Duration::from_secs(1),
+            &record_admission,
+            &mut |_, _| panic!("exhausted run budget released a second provider"),
+        )
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("budget refused"));
+    assert_eq!(peer.reservation.id, peer_id);
+    assert_eq!(ledger.report().unwrap().reserved.tokens, 40);
+    peer.settle_invoked_without_usage().unwrap();
+    assert_uncertain(&ledger, 40);
+}
+
+#[cfg(unix)]
+#[test]
+fn separate_admission_refuses_exhausted_shared_account_before_local_release() {
+    let (root, store, mut route) = account_quota::tests::fixture(10);
+    route.runtime = "codex".into();
+    let _binding = account_quota::bind_shared_account_routes(vec![route]).unwrap();
+    let ledger = ledger();
+    let mut peer = admission_peer(&ledger);
+    peer.claim_before_ssh_launch([8; 32], Some("codex"))
+        .unwrap();
+    let peer_id = peer.reservation.id;
+    let error = peer
+        .admit_ssh_local_recapture(
+            &admission_plan(),
+            &admission_budget(),
+            &admission_command(root.path()),
+            &ProcessCancellation::new(),
+            Duration::from_secs(1),
+            &record_admission,
+            &mut |_, _| panic!("exhausted shared allowance released a second provider"),
+        )
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("account quota exhausted"));
+    assert_eq!(peer.reservation.id, peer_id);
+    assert_eq!(ledger.report().unwrap().active_reservations, 1);
+    peer.settle_invoked_without_usage().unwrap();
+    drop(peer);
+    assert_uncertain(&ledger, 40);
+    assert!(store.claimed_attempt(1, 11, [8; 32]).unwrap().is_some());
+}
+
+#[test]
+fn separate_admission_keeps_exact_local_charge_and_actual_command_without_double_charge() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = ledger();
+    let mut held = admission_peer(&ledger);
+    let peer_id = held.reservation.id;
+    let source = admission_command(root.path());
+    let run = held
+        .admit_ssh_local_recapture(
+            &admission_plan(),
+            &admission_budget(),
+            &source,
+            &ProcessCancellation::new(),
+            Duration::from_secs(1),
+            &record_admission,
+            &mut |admitted, _| {
+                assert_eq!(ledger.report().unwrap().active_reservations, 2);
+                assert_eq!(ledger.report().unwrap().consumed.tokens, 0);
+                let mut run = native_run(admitted, 24);
+                run.retain_live_budget_invocation_for_test(admitted);
+                Ok(run)
+            },
+        )
+        .unwrap();
+    let (admitted, local_id) = run.ssh_local_recapture().unwrap();
+    assert_ne!(local_id, peer_id.get());
+    assert_eq!(local_id, held.reservation.id.get());
+    assert!(source.bound_live_token_grant().unwrap().is_none());
+    #[cfg(target_os = "linux")]
+    {
+        let grant = admitted.bound_live_token_grant().unwrap().unwrap();
+        let binding = ledger.report().unwrap().dispatch_bindings.pop().unwrap();
+        assert_eq!(binding.reservation_id, local_id);
+        assert_eq!(binding.grant_id, grant.id());
+        assert_ne!(
+            admitted.live_budget_invocation().unwrap(),
+            source.live_budget_invocation().unwrap()
+        );
+    }
+    let settled = held.settle_bound_runtime(&run, admitted).unwrap();
+    assert_eq!(settled.observed_usage.unwrap().total_tokens, 24);
+    assert!(settled.is_degraded());
+    assert_uncertain(&ledger, 64);
+    let report = ledger.report().unwrap();
+    assert_eq!(report.charges.len(), 2);
+    assert!(
+        !report
+            .charges
+            .iter()
+            .find(|charge| charge.reservation_id == peer_id.get())
+            .unwrap()
+            .usage_complete
+    );
+    let local = report
+        .charges
+        .iter()
+        .find(|charge| charge.reservation_id == local_id)
+        .unwrap();
+    assert!(local.usage_complete);
+    assert_eq!(local.tokens, 24);
+    assert!(held.settle_bound_runtime(&run, admitted).is_err());
+    let restored: ExternalAgentRun =
+        serde_json::from_value(serde_json::to_value(&run).unwrap()).unwrap();
+    assert!(restored.ssh_local_recapture().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn separate_admission_claims_both_account_holds_before_second_release() {
+    let (root, store, mut route) = account_quota::tests::fixture(20);
+    route.runtime = "codex".into();
+    let _binding = account_quota::bind_shared_account_routes(vec![route]).unwrap();
+    let ledger = ledger();
+    let mut held = admission_peer(&ledger);
+    held.claim_before_ssh_launch([9; 32], Some("codex"))
+        .unwrap();
+    let run = held
+        .admit_ssh_local_recapture(
+            &admission_plan(),
+            &admission_budget(),
+            &admission_command(root.path()),
+            &ProcessCancellation::new(),
+            Duration::from_secs(1),
+            &record_admission,
+            &mut |admitted, _| {
+                assert_eq!(
+                    store.reserve(1, 12, 1, crate::budget_ledger::unix_now().unwrap()),
+                    Err(crate::peer_quota::PeerQuotaError::QuotaExhausted)
+                );
+                let mut run = native_run(admitted, 24);
+                run.retain_live_budget_invocation_for_test(admitted);
+                Ok(run)
+            },
+        )
+        .unwrap();
+    held.settle_bound_runtime(&run, run.ssh_local_recapture().unwrap().0)
+        .unwrap();
+    drop(held);
+    assert_uncertain(&ledger, 64);
+    assert!(store.claimed_attempt(1, 11, [9; 32]).unwrap().is_some());
+    assert_eq!(
+        store.reserve(1, 12, 1, crate::budget_ledger::unix_now().unwrap()),
+        Err(crate::peer_quota::PeerQuotaError::QuotaExhausted)
+    );
+}
+
+#[test]
+fn separate_admission_local_prelaunch_refusal_refunds_only_the_local_reservation() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = ledger();
+    let mut held = admission_peer(&ledger);
+    let peer_id = held.reservation.id;
+    let run = held
+        .admit_ssh_local_recapture(
+            &admission_plan(),
+            &admission_budget(),
+            &admission_command(root.path()),
+            &ProcessCancellation::new(),
+            Duration::from_secs(1),
+            &record_admission,
+            &mut |admitted, _| {
+                let mut run = crate::external_agent::refused_external_run_before_launch(
+                    admitted,
+                    "cancelled before local release".into(),
+                );
+                run.stdout.target_launch_attempted = false;
+                run.retain_live_budget_invocation_for_test(admitted);
+                Ok(run)
+            },
+        )
+        .unwrap();
+    let (command, local_id) = run.ssh_local_recapture().unwrap();
+    assert_ne!(local_id, peer_id.get());
+    let settled = held.settle_bound_runtime(&run, command).unwrap();
+    assert!(settled.is_degraded());
+    assert!(settled.observed_usage.is_none());
+    assert_uncertain(&ledger, 40);
+    assert_eq!(ledger.report().unwrap().charges.len(), 1);
+}
+
+#[test]
+fn separate_admission_unknown_local_custody_retains_two_conservative_charges() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = ledger();
+    let mut held = admission_peer(&ledger);
+    let peer_id = held.reservation.id;
+    let error = held
+        .admit_ssh_local_recapture(
+            &admission_plan(),
+            &admission_budget(),
+            &admission_command(root.path()),
+            &ProcessCancellation::new(),
+            Duration::from_secs(1),
+            &record_admission,
+            &mut |_, _| bail!("local invocation reply lost"),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("reply lost"));
+    assert_eq!(held.reservation.id, peer_id);
+    assert_eq!(ledger.report().unwrap().consumed.tokens, 40);
+    held.settle_invoked_without_usage().unwrap();
+    assert_uncertain(&ledger, 80);
+    assert_eq!(ledger.report().unwrap().charges.len(), 2);
+}
+
+#[test]
+fn separate_admission_rejects_old_peer_live_grant_and_cancelled_release() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = ledger();
+    let mut held = admission_peer(&ledger);
+    let mut command = admission_command(root.path());
+    command.bind_live_token_grant(ledger.live_token_grant(held.reservation.id).unwrap());
+    assert!(held
+        .admit_ssh_local_recapture(
+            &admission_plan(),
+            &admission_budget(),
+            &command,
+            &ProcessCancellation::new(),
+            Duration::from_secs(1),
+            &record_admission,
+            &mut |_, _| panic!("reused peer grant released a local provider"),
+        )
+        .is_err());
+    command.bind_live_token_grant(None);
+    let cancellation = ProcessCancellation::new();
+    cancellation.cancel();
+    assert!(held
+        .admit_ssh_local_recapture(
+            &admission_plan(),
+            &admission_budget(),
+            &command,
+            &cancellation,
+            Duration::from_secs(1),
+            &record_admission,
+            &mut |_, _| panic!("cancelled admission released a local provider"),
+        )
+        .is_err());
+    assert_eq!(ledger.report().unwrap().active_reservations, 1);
+    held.settle_invoked_without_usage().unwrap();
+    assert_uncertain(&ledger, 40);
+}
+
+#[cfg(unix)]
+#[test]
+fn separate_admission_preparation_failure_rolls_back_only_unclaimed_local_hold() {
+    let (root, store, mut route) = account_quota::tests::fixture(20);
+    route.runtime = "codex".into();
+    let _binding = account_quota::bind_shared_account_routes(vec![route]).unwrap();
+    let ledger = ledger();
+    let mut held = admission_peer(&ledger);
+    held.claim_before_ssh_launch([10; 32], Some("codex"))
+        .unwrap();
+    assert!(held
+        .admit_ssh_local_recapture(
+            &admission_plan(),
+            &admission_budget(),
+            &admission_command(root.path()),
+            &ProcessCancellation::new(),
+            Duration::from_secs(1),
+            &|_, _, _| bail!("admission persistence refused before release"),
+            &mut |_, _| panic!("unpersisted admission released a provider"),
+        )
+        .is_err());
+    assert_eq!(ledger.report().unwrap().active_reservations, 1);
+    assert_eq!(ledger.report().unwrap().consumed.tokens, 0);
+    let available = store
+        .reserve(1, 12, 10, crate::budget_ledger::unix_now().unwrap())
+        .unwrap();
+    store
+        .cancel_unclaimed(available, crate::budget_ledger::unix_now().unwrap())
+        .unwrap();
+    held.settle_invoked_without_usage().unwrap();
+    drop(held);
+    assert_uncertain(&ledger, 40);
+    assert!(store.claimed_attempt(1, 11, [10; 32]).unwrap().is_some());
+}

@@ -180,10 +180,11 @@ rejection with no artifact payload. The coordinator persists the rejection befor
 requesting cleanup and refuses candidate import.
 
 A failed remote attempt with confirmed terminal removal remains a launched attempt.
-Before local recapture intent, the supervisor releases local scratch and records missing native provider
-usage in the run budget. For explicitly placed model-bearing work, the
-coordinator requires a shared-account route for the selected runtime before
-claiming admission. On completion, failure or cancellation, it requests
+The peer retains its original budget reservation and shared-account claim.
+Local recapture requires a separate reservation, live grant and account admission
+before provider release; insufficient remaining capacity refuses local execution.
+For explicitly placed model-bearing work, the coordinator requires a
+shared-account route for the selected runtime. On completion, failure or cancellation, it requests
 settlement using the original reservation. The authority settles only final
 usage supplied by its trusted observer. Identical requests replay the same
 receipt. If final usage is unavailable, the reservation stays charged against
@@ -195,9 +196,10 @@ again against its held bundle, checks every destination against the frozen base,
 and tentatively materializes only the scoped, bounded regular files. Local dirty
 files, hard links, symlink ancestors, changed source HEAD and conflicting modes
 refuse. Writes and deletions use held directory identities and no-follow access;
-the local HEAD and index remain unchanged. The original command, prompt, input
-receipts, model/account, process grant, live-budget seal and journal capabilities
-are passed unchanged to the existing verified local runner. The remaining shared
+the local HEAD and index remain unchanged. The original prompt, input receipts,
+model/account, process grant and journal capabilities are preserved. The supervisor
+binds the separately admitted local live-budget grant before the verified runner.
+The remaining shared
 deadline is enforced by an inherited cancellation scope. This is an ordinary
 local assignment continuation from candidate edits, capable of finishing the work
 locally, and still subject to normal local scope, validation, journal,

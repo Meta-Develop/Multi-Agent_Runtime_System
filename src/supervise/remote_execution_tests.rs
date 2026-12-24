@@ -2505,6 +2505,8 @@ struct Fixture {
     transport: FakeTransport,
     coordinator: Arc<Coordinator>,
     host: SupervisedSshHost,
+    #[cfg(target_os = "linux")]
+    recapture_budget: Option<(RunBudgetLedger, crate::supervise_budget::BudgetReservation)>,
 }
 
 impl Fixture {
@@ -2545,6 +2547,8 @@ impl Fixture {
             transport,
             coordinator,
             host,
+            #[cfg(target_os = "linux")]
+            recapture_budget: None,
         }
     }
 
@@ -7527,22 +7531,8 @@ mod native_recapture {
         else {
             bail!("test budget refused");
         };
-        fixture
-            .command
-            .bind_live_token_grant(ledger.live_token_grant(reservation.id)?);
-        ledger.bind_dispatch(
-            reservation.id,
-            fixture
-                .command
-                .live_budget_invocation()
-                .map_err(anyhow::Error::msg)?
-                .context("live identity")?,
-            fixture
-                .command
-                .bound_live_token_grant()
-                .map_err(anyhow::Error::msg)?
-                .context("live grant")?,
-        )?;
+        // The peer keeps its own reservation and never receives a local grant.
+        fixture.recapture_budget = Some((ledger.clone(), reservation));
         Ok((fixture, host, ledger))
     }
 
@@ -7560,8 +7550,66 @@ mod native_recapture {
             &mut metadata,
         )?;
         assignment_executor::validate_assignment_executors_pre_dispatch(&metadata)?;
-        assignment_executor::dispatch_assignment_external(
-            &metadata,
+        dispatch_selected(&metadata, f, cancellation)
+    }
+
+    fn dispatch_selected(
+        metadata: &AssignmentMetadata,
+        f: &Fixture,
+        cancellation: &ProcessCancellation,
+    ) -> Result<ExternalAgentRun> {
+        let (ledger, peer) = f
+            .recapture_budget
+            .as_ref()
+            .context("peer budget fixture missing")?;
+        let admission = |command: &ExternalAgentCommand,
+                         cancellation: &ProcessCancellation,
+                         remaining: Duration,
+                         recapture: &mut dyn FnMut(
+            &ExternalAgentCommand,
+            &ProcessCancellation,
+        ) -> Result<ExternalAgentRun>| {
+            // Exercise the actual supervisor-owned admission route: a distinct
+            // reservation/grant, normal account release, and a retained peer row.
+            // This callback is lazy so replay cannot recreate a settled owner.
+            let mut owner = DispatchBudgetReservation {
+                ledger,
+                reservation: peer.clone(),
+                pricing: None,
+                pricing_model: None,
+                state: DispatchBudgetReservationState::Invoked(SupervisorRuntime::Codex),
+            };
+            owner.admit_ssh_local_recapture(
+                &serde_json::from_value(json!({}))?,
+                &SupervisorBudgetConfig {
+                    role_token_reservations: BTreeMap::from([(AgentRole::Worker, 100)]),
+                    ..Default::default()
+                },
+                command,
+                cancellation,
+                remaining,
+                &|held, command, settled| {
+                    if !settled {
+                        let invocation = command
+                            .live_budget_invocation()
+                            .map_err(anyhow::Error::msg)?
+                            .context("separate invocation")?;
+                        held.ledger.bind_dispatch(
+                            held.reservation.id,
+                            invocation,
+                            command
+                                .bound_live_token_grant()
+                                .map_err(anyhow::Error::msg)?
+                                .context("separate grant")?,
+                        )?;
+                    }
+                    Ok(())
+                },
+                recapture,
+            )
+        };
+        assignment_executor::dispatch_assignment_external_with_recapture_admission(
+            metadata,
             &f.repo,
             &crate::orchestrator::RunId::new("run-7")?,
             "assignment-4",
@@ -7573,6 +7621,7 @@ mod native_recapture {
             None,
             &|_, _, _| panic!("explicit SSH used the Local fallback"),
             &|_| Ok(()),
+            Some(&admission),
         )
     }
 
@@ -7603,9 +7652,11 @@ mod native_recapture {
     fn shipped_dispatch_preserves_real_command_seal_and_tentatively_materializes() -> Result<()> {
         let (f, host, _ledger) = fixture()?;
         let original = f.command.clone();
-        let invocation = original
-            .live_budget_invocation()
-            .map_err(anyhow::Error::msg)?;
+        assert!(original
+            .bound_live_token_grant()
+            .map_err(anyhow::Error::msg)?
+            .is_none());
+        let peer_id = f.recapture_budget.as_ref().context("peer")?.1.id.get();
         let index = fs::read(Repository::open(&f.command.cwd)?.path().join("index"))?;
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
@@ -7613,7 +7664,11 @@ mod native_recapture {
         let repo = f.repo.clone();
         let run = with_test_runner(
             Box::new(move |command, cancellation| {
-                assert_eq!(command, &original);
+                assert!(command.bound_live_token_grant().unwrap().is_some());
+                let mut unbound = command.clone();
+                unbound.bind_live_token_grant(None);
+                unbound.live_budget_stop = None;
+                assert_eq!(unbound, original);
                 assert!(!cancellation.is_cancelled());
                 assert_eq!(fs::read(command.cwd.join("src/lib.rs")).unwrap(), b"new\n");
                 let history = phases(&repo);
@@ -7627,7 +7682,17 @@ mod native_recapture {
             || dispatch(&f, &host, &ProcessCancellation::new()),
         )?;
         assert!(!run.publishable);
-        assert_eq!(run.live_budget_invocation(), invocation.as_ref());
+        let (admitted, local_id) = run
+            .ssh_local_recapture()
+            .context("separate local receipt")?;
+        assert_ne!(local_id, peer_id);
+        assert_eq!(
+            run.live_budget_invocation(),
+            admitted
+                .live_budget_invocation()
+                .map_err(anyhow::Error::msg)?
+                .as_ref()
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             fs::read(Repository::open(&f.command.cwd)?.path().join("index"))?,
@@ -7647,16 +7712,15 @@ mod native_recapture {
     fn returned_native_observations_survive_receipt_and_cleanup_failure() -> Result<()> {
         for failure in ["candidate_held", "cleanup"] {
             let (f, host, _ledger) = fixture()?;
-            let invocation = f
-                .command
-                .live_budget_invocation()
-                .map_err(anyhow::Error::msg)?;
+            let invocation = Arc::new(Mutex::new(None));
+            let observed = invocation.clone();
             if failure == "cleanup" {
                 f.transport.0.lock().unwrap().lost_cleanup = true;
             }
             let run = with_test_runner(
                 Box::new(move |command, _| {
                     let run = production_binding_probe(command);
+                    *observed.lock().unwrap() = command.live_budget_invocation().unwrap();
                     if failure == "candidate_held" {
                         FAIL_PHASE.with(|slot| slot.replace(Some(failure.into())));
                     }
@@ -7664,7 +7728,10 @@ mod native_recapture {
                 }),
                 || dispatch(&f, &host, &ProcessCancellation::new()),
             )?;
-            assert_eq!(run.live_budget_invocation(), invocation.as_ref());
+            assert_eq!(
+                run.live_budget_invocation(),
+                invocation.lock().unwrap().as_ref()
+            );
             assert!(!run.publishable);
             assert!(run
                 .error
@@ -7961,6 +8028,109 @@ mod native_recapture {
     }
 
     #[test]
+    fn final_filesystem_windows_keep_submitted_custody_and_never_launch_locally() -> Result<()> {
+        use crate::supervise::remote_cli::recapture::{with_materialize_window, MaterializeWindow};
+        use std::os::unix::fs::PermissionsExt;
+        for window in [
+            MaterializeWindow::BeforeMode,
+            MaterializeWindow::BeforeQuarantine,
+            MaterializeWindow::BeforePublish,
+            MaterializeWindow::AfterPublish,
+        ] {
+            let (f, host, _ledger) = fixture()?;
+            let owner = Arc::new(Mutex::new(None));
+            let observed = owner.clone();
+            let saved = f._temp.path().join("saved-window-generation");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed_calls = calls.clone();
+            let index = Repository::open(&f.command.cwd)?.path().join("index");
+            let before_index = fs::read(&index)?;
+            let error = with_materialize_window(
+                window,
+                Box::new(move |staged, target| {
+                    let path = if window == MaterializeWindow::BeforeMode {
+                        staged
+                    } else {
+                        target
+                    };
+                    if path.exists() {
+                        fs::rename(path, &saved).unwrap();
+                    }
+                    fs::write(path, b"foreign final-window bytes").unwrap();
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o640)).unwrap();
+                    *observed.lock().unwrap() = Some((
+                        path.to_path_buf(),
+                        BoundedRegularReader::identity(path).unwrap(),
+                    ));
+                }),
+                || {
+                    with_test_runner(
+                        Box::new(move |_, _| {
+                            observed_calls.fetch_add(1, Ordering::SeqCst);
+                            panic!("final filesystem race released a local provider")
+                        }),
+                        || dispatch(&f, &host, &ProcessCancellation::new()),
+                    )
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<LaunchCustody>(),
+                Some(&LaunchCustody::Submitted),
+                "{error:#}"
+            );
+            let (path, identity) = owner
+                .lock()
+                .unwrap()
+                .clone()
+                .context("final-window hook missing")?;
+            assert_eq!(fs::read(&path)?, b"foreign final-window bytes");
+            assert_eq!(BoundedRegularReader::identity(&path)?, identity);
+            assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o640);
+            assert_eq!(fs::read(&index)?, before_index);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+            let retry = dispatch(&f, &host, &ProcessCancellation::new()).unwrap_err();
+            assert_eq!(
+                retry.downcast_ref::<LaunchCustody>(),
+                Some(&LaunchCustody::Submitted)
+            );
+            assert!(format!("{retry:#}").contains("already submitted"));
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn schema_invalid_remote_object_refuses_before_native_intent_or_new_admission() -> Result<()> {
+        let (mut f, host, ledger) = fixture()?;
+        let schema = f._temp.path().join("required-report.schema.json");
+        fs::write(&schema, br#"{"type":"object","required":["answer"]}"#)?;
+        f.command.output_schema = Some(schema);
+        f.transport.0.lock().unwrap().collection_result = Some(b"{}".to_vec());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let error = with_test_runner(
+            Box::new(move |_, _| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                panic!("schema-invalid peer report released a local provider")
+            }),
+            || dispatch(&f, &host, &ProcessCancellation::new()),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("failed the frozen output schema"),
+            "{error:#}"
+        );
+        assert!(!phases(&f.repo).contains(&"before_native_recapture".into()));
+        assert!(terminal_cleanup_confirmed(&error));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(ledger.report()?.dispatch_bindings.is_empty());
+        assert_eq!(fs::read(f.command.cwd.join("src/lib.rs"))?, b"old\n");
+        Ok(())
+    }
+
+    #[test]
     fn binary_addition_executable_mode_and_deletion_keep_the_index_unchanged() -> Result<()> {
         let (f, host, _ledger) = fixture()?;
         let scratch = tempfile::tempdir()?;
@@ -8073,22 +8243,7 @@ mod native_recapture {
                     assert!(!busy);
                     production_binding_probe(command)
                 }),
-                || {
-                    assignment_executor::dispatch_assignment_external(
-                        &metadata,
-                        &f.repo,
-                        &crate::orchestrator::RunId::new("run-7")?,
-                        "assignment-4",
-                        None,
-                        3,
-                        &[PathBuf::from("src")],
-                        &f.command,
-                        &ProcessCancellation::new(),
-                        None,
-                        &|_, _, _| panic!("explicit peer used Local fallback"),
-                        &|_| Ok(()),
-                    )
-                },
+                || dispatch_selected(&metadata, &f, &ProcessCancellation::new()),
             );
             if busy {
                 assert!(result.is_err());

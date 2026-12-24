@@ -1413,7 +1413,18 @@ impl SafeRoot {
         name: impl AsRef<OsStr>,
         bytes: &[u8],
     ) -> Result<()> {
-        let name = name.as_ref();
+        drop(self.create_private_direct_child_file_held(name.as_ref(), bytes)?);
+        Ok(())
+    }
+
+    /// Retains the exclusive no-follow file descriptor for pre-publication
+    /// permission changes and identity checks by its owner.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn create_private_direct_child_file_held(
+        &self,
+        name: &OsStr,
+        bytes: &[u8],
+    ) -> Result<File> {
         validate_single_component(name)?;
         self.verify_descriptor_pinned()?;
         let mut file = open_new_private_file_at(self, name)?;
@@ -1433,7 +1444,38 @@ impl SafeRoot {
         verify_linux_mount_for_fd(file.as_raw_fd(), root_mount, "created private file")?;
         file.write_all(bytes)?;
         self.verify_descriptor_pinned()?;
-        Ok(())
+        Ok(file)
+    }
+
+    /// Move one direct entry without replacing anything in either held root.
+    /// The caller must inspect the moved inode; a pathname is not an identity.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn rename_direct_child_noreplace_to(
+        &self,
+        source: &OsStr,
+        destination_root: &SafeRoot,
+        destination: &OsStr,
+    ) -> Result<()> {
+        validate_single_component(source)?;
+        validate_single_component(destination)?;
+        self.verify()?;
+        destination_root.verify()?;
+        if self.identity.device != destination_root.identity.device
+            || linux_mount_identity_for_fd(self.directory.as_raw_fd())?.mount_id
+                != linux_mount_identity_for_fd(destination_root.directory.as_raw_fd())?.mount_id
+        {
+            bail!("direct child no-replace move crosses a filesystem or mount");
+        }
+        rename_noreplace_between(
+            self.directory.as_raw_fd(),
+            &c_string(source)?,
+            destination_root.directory.as_raw_fd(),
+            &c_string(destination)?,
+        )?;
+        self.sync_directory_pinned()?;
+        destination_root.sync_directory_pinned()?;
+        self.verify()?;
+        destination_root.verify()
     }
 
     fn open_direct_child_directory_with(
