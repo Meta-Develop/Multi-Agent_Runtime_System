@@ -20,6 +20,7 @@ mod helper_native;
 
 const EVENTS_OUTPUT: &str = "output/events";
 const RUNNER_EVENTS: &str = "runner-events.json";
+const MAX_STAGE_FILES_DEPTH: usize = 512;
 
 #[cfg(test)]
 #[path = "capacity_tests.rs"]
@@ -77,7 +78,7 @@ fn remove_assignment_files(dir: &Path) -> Result<()> {
         &root,
         "files",
         crate::safe_state::TreeLinkPolicy::RejectLinksAndSpecialFiles,
-        512,
+        MAX_STAGE_FILES_DEPTH,
     )
 }
 
@@ -286,30 +287,37 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                         file.sync_all()?;
                     }
                 }
-                if let Some(bundle) = stage
+                let bundle = stage
                     .manifest
                     .entries()
                     .iter()
                     .find(|entry| entry.path().as_str() == super::repository::BUNDLE_PATH)
-                {
-                    if bundle.purpose() != ManifestPurpose::Schema {
-                        bail!("reserved bundle must use its repository input declaration");
-                    }
-                    if stage
-                        .manifest
-                        .entries()
-                        .iter()
-                        .any(|entry| entry.purpose() == ManifestPurpose::WorkspaceInput)
-                    {
-                        bail!("repository bundle cannot be mixed with loose workspace inputs");
-                    }
-                    let repo = git2::Repository::init(&files)?;
-                    let base = super::repository::fetch_bundle(
-                        &repo,
+                    .map(|bundle| {
+                        if bundle.purpose() != ManifestPurpose::Schema {
+                            bail!("reserved bundle must use its repository input declaration");
+                        }
+                        if stage
+                            .manifest
+                            .entries()
+                            .iter()
+                            .any(|entry| entry.purpose() == ManifestPurpose::WorkspaceInput)
+                        {
+                            bail!("repository bundle cannot be mixed with loose workspace inputs");
+                        }
                         bundle
                             .input_bytes()
-                            .context("repository bundle must be an input")?,
-                    )?;
+                            .context("repository bundle must be an input")
+                    })
+                    .transpose()?;
+                owned.verify(&owned_root)?;
+                let files_root = owned_root
+                    .open_direct_child_directory(stage.key.as_str())?
+                    .open_direct_child_directory("files")?
+                    .require_owner_private()?;
+                let (repo, git) =
+                    super::repository::initialize_stage_git(&files_root, bundle.is_none())?;
+                if let Some(bundle) = bundle {
+                    let base = super::repository::fetch_bundle(&repo, bundle)?;
                     let tree = repo.find_commit(base)?.tree()?;
                     super::repository::materialize(&repo, &tree, &files)?;
                     let mut index = repo.index()?;
@@ -317,7 +325,6 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                     index.write()?;
                 } else {
                     // Only workspace inputs enter the baseline. Prompt/schema/output are separate.
-                    let repo = git2::Repository::init(&files)?;
                     let mut index = repo.index()?;
                     for entry in stage
                         .manifest
@@ -344,6 +351,7 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                         &[],
                     )?;
                 }
+                git.verify()?;
                 create_dir(&files.join("workspace"))?;
                 let receipt = StageTransportReceipt::from_wire(
                     EXECUTOR_PROTOCOL_VERSION,
@@ -357,6 +365,7 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                     request: request.clone(),
                     receipt: receipt.clone(),
                 };
+                owned.verify(&owned_root)?;
                 atomic(&dir.join("stage.json"), &state)?;
                 // Config/account refusal is still a no-launch effect owned by this reservation.
                 // Freeze before acknowledging staging so partial-stage rollback can remove it.

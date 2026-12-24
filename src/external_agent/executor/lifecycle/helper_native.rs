@@ -7,7 +7,7 @@ use crate::{
     artifacts::state_auth::sha256_hex,
     external_agent::{run_external_agent_cancellable, ExternalAgentCommand, ExternalAgentRun},
     process_runner::ProcessCancellation,
-    safe_state::{FileIdentity, SafeRoot},
+    safe_state::{BoundedTreeEntryKind, FileIdentity, SafeRoot},
 };
 use coding_agent_manager_lib::{
     account_authority::{authority_id_for, StoredAccountRegistry},
@@ -110,10 +110,7 @@ impl NativeWorkspace {
     fn prepare(dir: &Path) -> Result<Self> {
         let files = private_files(dir)?;
         let workspace = private_child(&files, "workspace")?;
-        let reservation = workspace.reserve_direct_child_directory(".git")?;
-        let head = super::super::repository::prepare_native_git(files.path(), workspace.path())?;
-        reservation.verify(&workspace)?;
-        let git = private_child(&workspace, ".git")?;
+        let (head, git) = super::super::repository::prepare_native_git(files.path(), &workspace)?;
         let git_state = [
             git.reserve_direct_child_directory(GIT_STATE_ROOTS[0])?
                 .identity()
@@ -214,6 +211,72 @@ impl NativeWorkspace {
             empty_controls,
         })
     }
+
+    fn sync_prepared_stage(&self, dir: &Path, manifest: &InputManifest) -> Result<()> {
+        let session = SafeRoot::open_existing(dir)?.require_owner_private()?;
+        let files = private_child(&session, "files")?;
+        if files.identity() != &self.files {
+            bail!("native peer stage files were replaced before sync");
+        }
+        // Each loose path component can contribute one staged entry and one
+        // object in each Git view. The bundle allowance covers the bounded
+        // materialized tree, both Git stores, and their fixed metadata.
+        let loose = manifest
+            .entries()
+            .iter()
+            .map(|entry| entry.path().as_str().split('/').count())
+            .sum::<usize>();
+        let mut remaining = 3 * loose + 8 * super::super::repository::MAX_REPOSITORY_ENTRIES;
+        sync_prepared_tree(&files, &mut remaining, 0)?;
+        session.sync_directory_fenced()?;
+        #[cfg(test)]
+        record_prepared_sync(session.path().to_path_buf());
+        Ok(())
+    }
+}
+
+fn sync_prepared_tree(root: &SafeRoot, remaining: &mut usize, depth: usize) -> Result<()> {
+    if depth > MAX_STAGE_FILES_DEPTH {
+        bail!("native peer stage sync exceeds assignment depth limit");
+    }
+    let names = root.direct_child_names_bounded_pinned((*remaining).max(1))?;
+    *remaining = remaining
+        .checked_sub(names.len())
+        .context("native peer stage sync exceeds assignment entry limit")?;
+    for name in names {
+        match root.direct_child_kind_pinned(&name)? {
+            Some(BoundedTreeEntryKind::Directory) => {
+                let child = root.open_direct_child_directory_pinned(&name)?;
+                sync_prepared_tree(&child, remaining, depth + 1)?;
+            }
+            Some(BoundedTreeEntryKind::RegularFile) => {
+                root.sync_direct_child_regular_file_pinned(&name, None)?;
+                #[cfg(test)]
+                record_prepared_sync(root.path().join(name));
+            }
+            _ => bail!("native peer stage sync encountered a link, special or missing entry"),
+        }
+    }
+    root.sync_directory_pinned()?;
+    #[cfg(test)]
+    record_prepared_sync(root.path().to_path_buf());
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static PREPARED_SYNCS: std::cell::RefCell<Option<(PathBuf, Vec<PathBuf>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record_prepared_sync(path: PathBuf) {
+    PREPARED_SYNCS.with(|slot| {
+        if let Some((session, paths)) = slot.borrow_mut().as_mut() {
+            assert!(!session.join(FROZEN).exists(), "sync must precede freeze");
+            paths.push(path);
+        }
+    });
 }
 
 impl NativeSelection {
@@ -327,12 +390,21 @@ fn prepare_with_account(
         .map(|config| -> Result<NativeSelection> {
             let account = select(&config)?;
             require_account(&config, &account)?;
+            let workspace = NativeWorkspace::prepare(dir)?;
             let selected = NativeSelection {
                 config,
                 account,
-                workspace: Some(NativeWorkspace::prepare(dir)?),
+                workspace: Some(workspace),
             };
             command(&selected, dir, request)?;
+            let state: StageState = read(&dir.join("stage.json"))?;
+            selected
+                .workspace
+                .as_ref()
+                .context("native peer workspace preparation was lost")?
+                .sync_prepared_stage(dir, state.request.stage.manifest())
+                .context("failed to flush the prepared native peer Stage")?;
+            selected.verify_workspace(dir)?;
             Ok(selected)
         })
         .transpose()?;
@@ -1252,8 +1324,7 @@ mod tests {
                 .visible_read_only_roots()
                 .contains(&spec.cwd.join(name)));
         }
-        spec.validate_peer_native_codex_binding()?;
-        crate::external_agent::verify_managed_codex_release(None, &controls)
+        crate::external_agent::codex_release_validator(None, &controls)()
             .map_err(anyhow::Error::msg)?;
         let argv = crate::external_agent::command_argv(spec);
         assert!(argv
@@ -1268,6 +1339,110 @@ mod tests {
         assert!(argv
             .iter()
             .any(|a| a == "permissions.mars_external_codex.network={enabled=false}"));
+        Ok(())
+    }
+
+    #[test]
+    fn peer_native_git_drift_at_the_paused_start_gate_refuses_release() -> Result<()> {
+        use crate::process_runner::{
+            run_process_cancellable_with_start_gate_and_filesystem_evidence,
+            start_gate_fixture_tests::with_paused_child, ContainedProcessStartGate, ProcessSpec,
+            ProcessStartGateCallbacks, SideEffectConfinementProfile, StrictOfflineWorkspaceProfile,
+        };
+
+        let (_temp, _dir, _request, spec) = admitted()?;
+        let controls = crate::external_agent::protected_worktree_controls(&spec)?;
+        let git = spec.cwd.join(".git");
+        let repository = git2::Repository::open(&spec.cwd)?;
+        let marker = spec.cwd.join("released");
+        const CONTROL_STOP: &str = "fixture stopped after successful release validation";
+        for (metadata, expected) in [
+            (None, CONTROL_STOP),
+            (
+                Some("HEAD"),
+                "native peer Git view differs from its staged baseline",
+            ),
+            (Some("config"), "native peer Git config or index changed"),
+            (Some("index"), "native peer Git config or index changed"),
+        ] {
+            let path = metadata.map(|name| git.join(name));
+            let original = path.as_ref().map(fs::read).transpose()?;
+            let change = || -> Result<()> {
+                assert!(!marker.exists());
+                match metadata {
+                    Some("HEAD") => {
+                        let head = repository.head()?.peel_to_commit()?;
+                        let tree = head.tree()?;
+                        let signature = head.author();
+                        let moved = repository.commit(
+                            None,
+                            &signature,
+                            &signature,
+                            "same tree, changed HEAD",
+                            &tree,
+                            &[&head],
+                        )?;
+                        fs::write(git.join("HEAD"), format!("{moved}\n"))?;
+                    }
+                    Some("config") => {
+                        OpenOptions::new()
+                            .append(true)
+                            .open(git.join("config"))?
+                            .write_all(b"\n# changed after containment setup\n")?;
+                    }
+                    Some("index") => {
+                        let mut index = repository.index()?;
+                        index.remove_path(Path::new("a.txt"))?;
+                        index.write()?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            };
+            // Invoked by the existing fixture after the owned child reaches
+            // its pause barrier, immediately before the production validator.
+            let mut prepare = |_: &ContainedProcessStartGate<'_>| {
+                change().map_err(|error| format!("fixture setup: {error:#}"))
+            };
+            let mut validate = crate::external_agent::codex_release_validator(None, &controls);
+            validate().map_err(anyhow::Error::msg)?;
+            let mut stop_after_validator = || {
+                validate()?;
+                Err(CONTROL_STOP.to_string())
+            };
+            let process = ProcessSpec::direct(
+                "offline peer-native release fixture",
+                "/bin/sh",
+                ["-c", "printf released > released"],
+                &spec.cwd,
+                128,
+            )
+            .with_side_effect_confinement(
+                SideEffectConfinementProfile::StrictOfflineWorkspace(
+                    StrictOfflineWorkspaceProfile::read_write(&spec.cwd),
+                ),
+            );
+            let error = with_paused_child(|| {
+                run_process_cancellable_with_start_gate_and_filesystem_evidence(
+                    process,
+                    &ProcessCancellation::new(),
+                    ProcessStartGateCallbacks {
+                        prepare: Some(&mut prepare),
+                        validate: Some(&mut stop_after_validator),
+                    },
+                )
+            })
+            .err()
+            .context("paused fixture must stop without executing a target")?;
+            if let (Some(path), Some(original)) = (path, original) {
+                fs::write(path, original)?;
+            }
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(error
+                .pre_release_rollback_evidence()
+                .is_some_and(|evidence| evidence.process_tree.is_verified_empty()));
+            assert!(!marker.exists());
+        }
         Ok(())
     }
 
@@ -1574,7 +1749,7 @@ mod account_admission_tests {
                 .context("test module path")?;
             let name = format!("{module}::{test_name}");
             let output = Command::new(std::env::current_exe()?)
-                .args(["--exact", &name, "--nocapture"])
+                .args(["--exact", &name, "--nocapture", "--test-threads=1"])
                 .env(CHILD, &root)
                 .env("HOME", root.join("home"))
                 .env("CODEX_HOME", root.join("ambient-codex"))
@@ -1698,10 +1873,27 @@ mod account_admission_tests {
         with_synthetic_peer(
             "native_command_admits_exact_operator_account_and_keeps_native_profiles",
             |root, _| {
-                check_native_stage_round_trip(&root.join("loose"), false, true, false)?;
-                check_native_stage_round_trip(&root.join("bundle"), true, true, false)?;
-                check_native_stage_round_trip(&root.join("empty"), true, false, false)?;
-                check_native_stage_round_trip(&root.join("scoped"), false, true, true)
+                check_native_stage_round_trip(&root.join("loose"), false, true, false, None)?;
+                check_native_stage_round_trip(&root.join("bundle"), true, true, false, None)?;
+                check_native_stage_round_trip(&root.join("empty"), true, false, false, None)?;
+                check_native_stage_round_trip(&root.join("scoped"), false, true, true, None)
+            },
+        )
+    }
+
+    #[test]
+    fn native_stage_round_trip_with_group_writable_umask() -> Result<()> {
+        with_synthetic_peer(
+            "native_stage_round_trip_with_group_writable_umask",
+            |root, _| {
+                check_native_stage_round_trip(
+                    &root.join("loose"),
+                    false,
+                    true,
+                    false,
+                    Some(0o002),
+                )?;
+                check_native_stage_round_trip(&root.join("bundle"), true, true, false, Some(0o002))
             },
         )
     }
@@ -1727,18 +1919,93 @@ mod account_admission_tests {
         read_frame(&mut reply.as_slice(), MAX_FRAME)
     }
 
+    fn framed_stage_request(root: &Path) -> Result<StageTransportRequest> {
+        let mut request = tests::fixture_request(root)?;
+        let mut target = serde_json::to_value(&request.target)?;
+        target["helper"] = serde_json::to_value(std::env::current_exe()?.canonicalize()?)?;
+        request.target = serde_json::from_value(target)?;
+        Ok(request)
+    }
+
+    #[test]
+    fn native_stage_flush_failure_returns_no_ack_and_rolls_back_owned_session() -> Result<()> {
+        with_synthetic_peer(
+            "native_stage_flush_failure_returns_no_ack_and_rolls_back_owned_session",
+            |root, _| {
+                let root = root.join("flush-refusal");
+                create_dir(&root)?;
+                tests::write_config(&root, &tests::config()?)?;
+                let request = framed_stage_request(&root)?;
+                let dir = root.join(request.stage.key().as_str());
+                let unrelated = root.join("unrelated");
+                create_dir(&unrelated)?;
+                fs::write(unrelated.join("kept"), b"foreign state")?;
+                let alias = root.join("alias");
+                std::os::unix::fs::symlink(&unrelated, &alias)?;
+
+                crate::safe_state::fail_next_directory_sync(
+                    &dir.join("files/workspace/.git/refs/heads"),
+                );
+                let mut reply = Vec::new();
+                let error = serve_request(&root, "test-peer", Request::Stage(request), &mut reply)
+                    .err()
+                    .context("native Stage must propagate nested directory fsync failure")?;
+                assert!(format!("{error:#}").contains("injected directory sync failure"));
+                assert!(reply.is_empty(), "failed Stage must emit no ack");
+                assert!(!entry_exists(&dir)?);
+                assert!(!entry_exists(&dir.join(FROZEN))?);
+                assert!(!entry_exists(&dir.join("launch-intent.json"))?);
+                assert_eq!(fs::read(unrelated.join("kept"))?, b"foreign state");
+                assert!(fs::symlink_metadata(&alias)?.file_type().is_symlink());
+                Ok(())
+            },
+        )
+    }
+
+    fn assert_stage_sync_order(dir: &Path, synced: Vec<PathBuf>) -> Result<()> {
+        use std::collections::HashMap;
+
+        assert_eq!(synced.last().map(PathBuf::as_path), Some(dir));
+        let order: HashMap<_, _> = synced
+            .into_iter()
+            .enumerate()
+            .map(|(i, path)| (path, i))
+            .collect();
+        let files = dir.join("files");
+        let outer_git = files.join(".git");
+        let native_git = files.join("workspace/.git");
+        let mut pending = vec![files];
+        while let Some(path) = pending.pop() {
+            let synced = order
+                .get(&path)
+                .with_context(|| format!("missing sync for {path:?}"))?;
+            let parent = order
+                .get(path.parent().context("staged parent")?)
+                .context("parent sync")?;
+            assert!(synced < parent, "parent must sync after {path:?}");
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.is_dir() {
+                if path.starts_with(&outer_git) || path.starts_with(&native_git) {
+                    assert_eq!(metadata.mode() & 0o777, 0o700, "{path:?}");
+                }
+                for entry in fs::read_dir(path)? {
+                    pending.push(entry?.path());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn check_native_stage_round_trip(
         root: &Path,
         bundled: bool,
         tracked: bool,
         outside_scope: bool,
+        stage_umask: Option<libc::mode_t>,
     ) -> Result<()> {
         create_dir(root)?;
         tests::write_config(root, &tests::config()?)?;
-        let mut stage = tests::fixture_request(root)?;
-        let mut target = serde_json::to_value(&stage.target)?;
-        target["helper"] = serde_json::to_value(std::env::current_exe()?.canonicalize()?)?;
-        stage.target = serde_json::from_value(target)?;
+        let mut stage = framed_stage_request(root)?;
         let mut entries = stage.stage.manifest().entries().to_vec();
         if bundled {
             entries.retain(|entry| entry.purpose() != ManifestPurpose::WorkspaceInput);
@@ -1766,8 +2033,29 @@ mod account_admission_tests {
             stage.stage.launch_spec().clone(),
             policy,
         )?;
-        let receipt: StageTransportReceipt = lifecycle_reply(root, Request::Stage(stage.clone()))?;
+        let expected = root.join(stage.stage.key().as_str());
+        PREPARED_SYNCS.with(|slot| *slot.borrow_mut() = Some((expected.clone(), Vec::new())));
+        let result = {
+            struct RestoreUmask(libc::mode_t);
+            impl Drop for RestoreUmask {
+                fn drop(&mut self) {
+                    // SAFETY: this child runs one exact fixture with one test thread.
+                    unsafe { libc::umask(self.0) };
+                }
+            }
+            let _restore = stage_umask.map(|mask| {
+                // SAFETY: the isolated test child has finished its fixture setup.
+                RestoreUmask(unsafe { libc::umask(mask) })
+            });
+            lifecycle_reply(root, Request::Stage(stage.clone()))
+        };
+        let (_, synced) = PREPARED_SYNCS
+            .with(|slot| slot.take())
+            .context("observed Stage syncs")?;
+        let receipt: StageTransportReceipt = result?;
         let dir = root.join(receipt.session_id().as_str());
+        assert_eq!(dir, expected);
+        assert_stage_sync_order(&dir, synced)?;
         let state: StageState = read(&dir.join("stage.json"))?;
         let launch = staged_launch(&state);
         let native = load(&dir, &launch)?.context("native selection from real Stage")?;

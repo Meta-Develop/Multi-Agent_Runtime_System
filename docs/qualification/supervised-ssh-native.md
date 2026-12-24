@@ -35,8 +35,11 @@ Git repository at the provider's working directory. Its HEAD and index describe
 the staged workspace, and the native profile exposes its Git metadata and
 control roots read-only. The helper retains the outer repository as the
 collection baseline and returns patches under `workspace/`. The freeze binds
-the private workspace to the assignment. A configuration, account or workspace
-preparation refusal rolls back that owned partial stage.
+the private workspace to the assignment. Before publishing the freeze, Stage
+flushes prepared files and directories within the owned session, including
+both Git stores. Stage creates private Git directories even under a
+group-writable umask. A configuration, account, workspace preparation or
+flush failure rolls back the owned partial stage.
 Replaying Stage or Launch requires the existing frozen decision to match the
 exact staged launch. Neither operation selects from current operator config.
 A crash after `stage.json` but before `native-launch.json`, or a predecessor
@@ -75,8 +78,9 @@ remain mandatory; a private `ROOT/bin/codex` fixture never gains provider access
 A private, nonserialized capability binds the full transport request, execution
 identity, exact command and input receipts to the frozen helper launch. It does
 not impersonate a coordinator Worker or create coordinator claims, journals,
-process grants, budget grants or selection observations. Command/input mutation
-refuses admission before credential use and is rechecked before target release.
+process grants, budget grants or selection observations. The runner checks the
+command, inputs and native Git proof before credential use and again at the
+paused child start gate, after containment setup.
 Ordinary local observation guards are unchanged when this capability is absent.
 Provider access uses the existing `ExternalCodexProfile`, private credential
 home, inner Codex permissions and verified process-tree containment.

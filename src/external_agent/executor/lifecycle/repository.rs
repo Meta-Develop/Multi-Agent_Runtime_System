@@ -1,4 +1,5 @@
 //! Bounded, self-contained Git bundles. No clone, alternates, hooks or network.
+use crate::safe_state::SafeRoot;
 use anyhow::{bail, Context, Result};
 use git2::{Oid, Repository};
 use libz_sys as zlib;
@@ -160,17 +161,41 @@ fn copy_tree(source: &Repository, tree: Oid, destination: &Repository) -> Result
     Ok(())
 }
 
-/// The outer stage already admitted this tree. Copy the workspace subtree into
-/// a standalone Git view without applying filters or sharing Git storage.
-pub(super) fn prepare_native_git(outer: &Path, workspace: &Path) -> Result<Oid> {
-    let source = Repository::open(outer)?;
-    let baseline = source.head()?.peel_to_tree()?;
+/// Initialize only fresh helper-owned Git storage. libgit2's loose backend and
+/// reflog writer create parents with ambient-umask modes when they are absent.
+pub(super) fn initialize_stage_git(
+    worktree: &SafeRoot,
+    writes_loose_objects: bool,
+) -> Result<(Repository, SafeRoot)> {
+    let git = worktree
+        .create_direct_child_directory_pinned(".git")?
+        .require_owner_private()?;
     let mut options = git2::RepositoryInitOptions::new();
     options
         .external_template(false)
         .no_reinit(true)
-        .initial_head("assignment");
-    let native = Repository::init_opts(workspace, &options)?;
+        .mode(git2::RepositoryInitMode::from_bits_retain(0o700))
+        .initial_head("assignment")?;
+    let repo = Repository::init_opts(worktree.path(), &options)?;
+    git.verify()?;
+    if writes_loose_objects {
+        let objects = git.open_direct_child_directory_pinned("objects")?;
+        for prefix in u8::MIN..=u8::MAX {
+            objects.create_direct_child_directory_pinned(format!("{prefix:02x}"))?;
+        }
+    }
+    git.create_direct_child_directory_pinned("logs")?
+        .create_direct_child_directory_pinned("refs")?
+        .create_direct_child_directory_pinned("heads")?;
+    Ok((repo, git))
+}
+
+/// The outer stage already admitted this tree. Copy the workspace subtree into
+/// a standalone Git view without applying filters or sharing Git storage.
+pub(super) fn prepare_native_git(outer: &Path, workspace: &SafeRoot) -> Result<(Oid, SafeRoot)> {
+    let source = Repository::open(outer)?;
+    let baseline = source.head()?.peel_to_tree()?;
+    let (native, git) = initialize_stage_git(workspace, true)?;
     let tree_id = match baseline.get_name("workspace") {
         Some(entry) if entry.kind() == Some(git2::ObjectType::Tree) => {
             copy_tree(&source, entry.id(), &native)?;
@@ -188,14 +213,16 @@ pub(super) fn prepare_native_git(outer: &Path, workspace: &Path) -> Result<Oid> 
         "lifecycle@invalid",
         &git2::Time::new(0, 0),
     )?;
-    Ok(native.commit(
+    let head = native.commit(
         Some("HEAD"),
         &signature,
         &signature,
         "native peer workspace baseline",
         &tree,
         &[],
-    )?)
+    )?;
+    git.verify()?;
+    Ok((head, git))
 }
 
 fn finish_snapshot(snapshot: &Repository, tree_id: Oid) -> Result<Vec<u8>> {
