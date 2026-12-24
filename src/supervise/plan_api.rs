@@ -2097,6 +2097,66 @@ mod task_routing_lowering_tests {
     }
 
     #[test]
+    fn unassessed_reason_names_the_actual_cause() {
+        const MISSING_POLICY: &str = "automatic task assessment is unassessed: adopt task_estimation in the loaded routing policy before normal intake";
+        let repo = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo.path()).unwrap();
+        let reason = |loaded: &LoadedSupervisorPlan| {
+            assert!(loaded.plan_metadata.task_routing_assessment.is_none());
+            unassessed_task_routing_reason(
+                &loaded.plan,
+                loaded
+                    .plan_metadata
+                    .resolved_routing_policy
+                    .as_ref()
+                    .unwrap(),
+                &intake_document(loaded),
+            )
+            .unwrap()
+        };
+
+        let mut degraded = proposal();
+        degraded.diagnostics.degraded = true;
+        degraded.diagnostics.notes = vec!["semantic scan failed".to_string()];
+        let mut uncovered = proposal();
+        uncovered.fragments.push(planning::TaskSpecFragment {
+            id: "b".to_string(),
+            text: "Explain the unmatched frobnicator".to_string(),
+        });
+        let mut both = uncovered.clone();
+        both.diagnostics = degraded.diagnostics.clone();
+
+        let degraded = reason(&loaded(repo.path(), degraded));
+        assert!(degraded.contains("planning was degraded (semantic scan failed)"));
+        assert!(!degraded.contains("not covered"));
+        let uncovered = reason(&loaded(repo.path(), uncovered));
+        assert!(uncovered.contains("spec fragment(s) b are not covered"));
+        assert!(!uncovered.contains("degraded"));
+        let both = reason(&loaded(repo.path(), both));
+        assert!(both.contains("planning was degraded") && both.contains("not covered"));
+
+        let mut stripped = loaded(repo.path(), proposal());
+        stripped.plan_metadata.task_routing_assessment = None;
+        let missing = reason(&stripped);
+        assert!(missing.contains("plan document has no task_routing_assessment"));
+        for message in [&degraded, &uncovered, &both, &missing] {
+            assert!(message.starts_with("automatic task assessment is unassessed: "));
+            assert!(!message.contains("task_estimation"), "{message}");
+        }
+
+        // A repository-local policy without the estimator keeps the original guidance.
+        let frozen = stripped
+            .plan_metadata
+            .resolved_routing_policy
+            .as_mut()
+            .unwrap();
+        frozen.policy.task_estimation = None;
+        frozen.sha256 =
+            crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&frozen.policy).unwrap());
+        assert_eq!(reason(&stripped), MISSING_POLICY);
+    }
+
+    #[test]
     fn small_scope_is_one_worker_with_actual_direct_preclaim_identity() {
         let repo = tempfile::tempdir().unwrap();
         git2::Repository::init(repo.path()).unwrap();
@@ -5802,6 +5862,59 @@ pub(crate) fn task_routing_assessment_from_plan_document(
     }
     validate_task_routing_assessment_binding(plan, &metadata)?;
     Ok(metadata.task_routing_assessment)
+}
+
+/// Explain why a plan document carries no task assessment, using the evidence
+/// lowering already recorded in it. The conditions mirror
+/// `goal_spec_proposal_admits_task_routing_assessment`.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn unassessed_task_routing_reason(
+    plan: &SupervisorPlan,
+    frozen: &crate::selection::routing_policy::FrozenRoutingPolicy,
+    document: &Value,
+) -> Result<String> {
+    const PREFIX: &str = "automatic task assessment is unassessed";
+    if frozen.policy.task_estimation.is_none() {
+        return Ok(format!(
+            "{PREFIX}: adopt task_estimation in the loaded routing policy before normal intake"
+        ));
+    }
+    let metadata = supervisor_plan_metadata_from_value(document, plan.max_depth)?;
+    let mut reasons = Vec::new();
+    if metadata.path_proposal.degraded {
+        let notes = if metadata.path_proposal.notes.is_empty() {
+            "no planning notes recorded".to_string()
+        } else {
+            metadata.path_proposal.notes.join("; ")
+        };
+        reasons.push(format!(
+            "goal/spec planning was degraded ({notes}); resolve the degradation or narrow the goal to fully supported scope"
+        ));
+    }
+    let covered = metadata
+        .spec_fragment_ids_by_assignment
+        .values()
+        .flatten()
+        .collect::<BTreeSet<_>>();
+    let uncovered = metadata
+        .spec_fragment_ids
+        .iter()
+        .filter(|fragment| !covered.contains(fragment))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if !uncovered.is_empty() {
+        reasons.push(format!(
+            "spec fragment(s) {} are not covered by any assignment; name a repository path or symbol for each, or remove them from the goal",
+            uncovered.join(", ")
+        ));
+    }
+    if reasons.is_empty() {
+        reasons.push(
+            "the plan document has no task_routing_assessment; regenerate the plan from its goal"
+                .to_string(),
+        );
+    }
+    Ok(format!("{PREFIX}: {}", reasons.join("; also, ")))
 }
 
 fn validate_task_routing_assessment_binding(
