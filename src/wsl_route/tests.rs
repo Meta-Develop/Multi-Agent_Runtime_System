@@ -22,28 +22,37 @@ fn help(commands: &[&str]) -> String {
     format!("Usage: mars [OPTIONS] <COMMAND>\n\nCommands:\n{rows}\nOptions:\n  -h, --help  Print help\n")
 }
 
+const DISTROS: &str =
+    "  NAME            STATE           VERSION\n* ExampleLinux    Running         2\n";
+
 struct FakeHost {
+    distros: String,
+    top_level: std::result::Result<String, String>,
     translated: String,
     lookup: std::result::Result<String, String>,
     guest_version: String,
     help: String,
-    exit: i32,
+    outcome: LaunchOutcome,
     probes: RefCell<Vec<Vec<String>>>,
     launches: RefCell<Vec<Vec<String>>>,
     outputs: RefCell<Vec<LaunchOutput>>,
+    specs: RefCell<Vec<LaunchSpec>>,
 }
 
 impl Default for FakeHost {
     fn default() -> Self {
         Self {
+            distros: DISTROS.into(),
+            top_level: Ok("/mnt/c/projects/example\n".into()),
             translated: "/mnt/c/projects/example\n".into(),
             lookup: Ok("/usr/local/bin/mars\n".into()),
             guest_version: native() + "\n",
             help: help(FLAT_COMMANDS),
-            exit: 0,
+            outcome: LaunchOutcome::Exited(0),
             probes: RefCell::default(),
             launches: RefCell::default(),
             outputs: RefCell::default(),
+            specs: RefCell::default(),
         }
     }
 }
@@ -52,9 +61,13 @@ impl WslHost for FakeHost {
     fn probe(&self, argv: &[String]) -> std::result::Result<String, String> {
         self.probes.borrow_mut().push(argv.to_vec());
         assert_eq!(argv[0], "wsl.exe");
+        if argv[1..] == ["--list", "--verbose"] {
+            return Ok(self.distros.clone());
+        }
         assert_eq!(argv[1..3], ["--distribution", "ExampleLinux"]);
         let tail: Vec<&str> = argv.iter().map(String::as_str).collect();
         match tail.as_slice() {
+            [.., "/usr/bin/git", "rev-parse", "--show-toplevel"] => self.top_level.clone(),
             [.., "/usr/bin/wslpath", "-a", "-u", _] => Ok(self.translated.clone()),
             [.., "/usr/bin/python3", "-I", "-c", script, _] => {
                 assert_eq!(*script, GUEST_MARS_LOOKUP);
@@ -66,11 +79,28 @@ impl WslHost for FakeHost {
         }
     }
 
-    fn launch(&self, argv: &[String], output: LaunchOutput) -> std::result::Result<i32, String> {
-        self.outputs.borrow_mut().push(output);
-        self.launches.borrow_mut().push(argv.to_vec());
-        Ok(self.exit)
+    fn launch(&self, spec: &LaunchSpec) -> std::result::Result<LaunchOutcome, String> {
+        self.outputs.borrow_mut().push(spec.output);
+        self.launches.borrow_mut().push(spec.argv.clone());
+        self.specs.borrow_mut().push(spec.clone());
+        Ok(self.outcome)
     }
+}
+
+/// Splits a launch into (mode, repo, unit, guest command) after checking the
+/// fixed `wsl.exe` prefix and the bound guest wrapper.
+fn guest(argv: &[String]) -> (&str, &str, &str, &[String]) {
+    assert_eq!(argv[0], "wsl.exe");
+    assert_eq!(argv[1..3], ["--distribution", "ExampleLinux"]);
+    assert_eq!(argv[3], "--cd");
+    assert_eq!(argv[5..8], ["--exec", "/bin/sh", "-c"]);
+    assert_eq!(argv[8], ROUTE_SCRIPT);
+    assert_eq!(argv[9], "mars-wsl-route");
+    assert_eq!(
+        argv[11], argv[4],
+        "scope working directory is the --cd path"
+    );
+    (&argv[10], &argv[11], &argv[12], &argv[13..])
 }
 
 fn request(repo: &str, arguments: &[&str]) -> RouteRequest {
@@ -83,7 +113,7 @@ fn request(repo: &str, arguments: &[&str]) -> RouteRequest {
     }
 }
 
-fn run(request: &RouteRequest, host: &FakeHost) -> (Result<i32>, Vec<RouteWarning>) {
+fn run(request: &RouteRequest, host: &FakeHost) -> (Result<LaunchOutcome>, Vec<RouteWarning>) {
     let mut warnings = Vec::new();
     let result = execute(request, host, &native(), &mut |warning| {
         warnings.push(warning.clone())
@@ -107,22 +137,13 @@ fn windows_plan_maps_drive_and_warns_without_probes() {
     .expect("plan");
     assert_eq!(plan.repo, "/mnt/c/projects/example");
     assert_eq!(plan.translation, "unverified_standard_drive_mapping");
+    let (mode, repo, unit, command) = guest(&plan.argv);
+    // Doctor runs in the delegated scope it checks, as supervised runs do.
     assert_eq!(
-        plan.argv,
-        [
-            "wsl.exe",
-            "--distribution",
-            "ExampleLinux",
-            "--cd",
-            "/mnt/c/projects/example",
-            "--exec",
-            GUEST,
-            "doctor",
-            "--repo",
-            ".",
-            "--json"
-        ]
+        (mode, repo, unit),
+        ("scope", "/mnt/c/projects/example", PLANNED_UNIT)
     );
+    assert_eq!(command, [GUEST, "doctor", "--repo", ".", "--json"]);
     assert_eq!(plan.warnings.len(), 1);
     assert_eq!(plan.warnings[0].code, "drvfs_9p_repository");
     let json = serde_json::to_value(&plan).expect("json");
@@ -161,19 +182,11 @@ fn run_plan_uses_fixed_scope_script_and_global_state_selector() {
     let plan = plan(&routed).expect("plan");
     assert!(plan.warnings.is_empty());
     assert_eq!(plan.translation, "declared_linux_path");
-    assert_eq!(plan.argv[6..8], ["/bin/sh", "-c"]);
-    assert_eq!(plan.argv[8], SCOPE_SCRIPT);
-    assert!(SCOPE_SCRIPT.contains("systemd-run --user --scope --quiet -p Delegate=yes"));
-    assert_eq!(
-        plan.argv[9..14],
-        [
-            "mars-wsl-run",
-            "/srv/projects/example",
-            GUEST,
-            "--state-dir",
-            "/var/lib/mars/state"
-        ]
-    );
+    let (mode, repo, _, command) = guest(&plan.argv);
+    assert_eq!((mode, repo), ("scope", "/srv/projects/example"));
+    assert!(ROUTE_SCRIPT
+        .contains("systemd-run --user --scope --quiet --collect -p Delegate=yes --unit=\"$unit\""));
+    assert_eq!(command[..3], [GUEST, "--state-dir", "/var/lib/mars/state"]);
     assert_eq!(plan.argv.last().map(String::as_str), Some("$(id)"));
 }
 
@@ -186,10 +199,15 @@ fn dry_runs_skip_the_runtime_scope() {
         &["supervise", "plan", "goal.json"],
     ] {
         let plan = plan(&request("/srv/example", arguments)).expect("plan");
-        assert_eq!(plan.argv[6], GUEST, "{arguments:?}");
+        let (mode, _, _, command) = guest(&plan.argv);
+        assert_eq!(
+            (mode, command[0].as_str()),
+            ("direct", GUEST),
+            "{arguments:?}"
+        );
     }
     let live = plan(&request("/srv/example", &["run", "-x", "--dry-run"])).expect("plan");
-    assert_eq!(live.argv[6], "/bin/sh");
+    assert_eq!(guest(&live.argv).0, "scope");
 }
 
 #[test]
@@ -321,43 +339,271 @@ fn unsafe_repositories_and_distros_are_refused() {
 #[test]
 fn execute_translates_resolves_checks_parity_and_preserves_exit_code() {
     let host = FakeHost {
-        exit: 7,
+        outcome: LaunchOutcome::Exited(7),
         ..FakeHost::default()
     };
     let mut routed = request(r"C:\projects\example", &["status", "--run", "r1"]);
     routed.wsl_mars = None;
+    routed.timeout = Some(Duration::from_secs(30));
     let (result, warnings) = run(&routed, &host);
-    assert_eq!(result, Ok(7));
+    assert_eq!(result, Ok(LaunchOutcome::Exited(7)));
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0].repo.as_deref(), Some("/mnt/c/projects/example"));
     let probes = host.probes.borrow();
-    assert_eq!(probes.len(), 4);
+    assert_eq!(probes.len(), 5);
+    // The WSL2 check precedes every guest command.
+    assert_eq!(probes[0], ["wsl.exe", "--list", "--verbose"]);
     assert_eq!(
-        probes[0].last().map(String::as_str),
+        probes[1].last().map(String::as_str),
         Some(r"C:\projects\example")
     );
     assert_eq!(
-        probes[1].last().map(String::as_str),
+        probes[2].last().map(String::as_str),
         Some("/mnt/c/projects/example")
     );
-    assert_eq!(probes[2][4], "/usr/local/bin/mars");
-    assert_eq!(probes[3].last().map(String::as_str), Some("--help"));
-    let launches = host.launches.borrow();
+    assert_eq!(probes[3][4], "/usr/local/bin/mars");
+    assert_eq!(probes[4].last().map(String::as_str), Some("--help"));
+    let specs = host.specs.borrow();
+    let (mode, repo, unit, command) = guest(&specs[0].argv);
+    assert_eq!((mode, repo), ("direct", "/mnt/c/projects/example"));
+    assert!(unit.starts_with("mars-wsl-route-") && unit != PLANNED_UNIT);
+    assert_eq!(command, ["/usr/local/bin/mars", "status", "--run", "r1"]);
+    assert_eq!(specs[0].timeout, Some(Duration::from_secs(30)));
+    assert_eq!(specs[0].stop_argv, None, "direct launches own no scope");
+}
+
+#[test]
+fn doctor_and_runs_launch_in_a_named_scope_with_an_explicit_stop() {
+    let host = FakeHost::default();
+    for arguments in [
+        &["doctor", "--repo", ".", "--json"][..],
+        &["run", "plan.json"],
+    ] {
+        assert_eq!(
+            run(&request("/srv/example", arguments), &host).0,
+            Ok(LaunchOutcome::Exited(0))
+        );
+    }
+    let specs = host.specs.borrow();
+    let mut units = Vec::new();
+    for spec in specs.iter() {
+        let (mode, _, unit, _) = guest(&spec.argv);
+        assert_eq!(mode, "scope");
+        let suffix = unit.strip_prefix("mars-wsl-route-").expect("unit prefix");
+        assert_eq!(suffix.len(), 24);
+        assert!(suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let stop = spec.stop_argv.as_ref().expect("scope stop");
+        assert_eq!(stop[..3], ["wsl.exe", "--distribution", "ExampleLinux"]);
+        assert_eq!(stop[stop.len() - 3..], [STOP_SCRIPT, "mars-wsl-stop", unit]);
+        units.push(unit.to_string());
+    }
+    assert_ne!(units[0], units[1], "every launch owns a fresh scope");
+}
+
+#[test]
+fn missing_ambiguous_and_wsl1_distributions_are_refused_before_guest_code() {
+    for (table, expected) in [
+        ("  NAME STATE VERSION\n* Other Running 2\n", "unavailable"),
+        (
+            "  NAME STATE VERSION\n  ExampleLinux Running 2\n  ExampleLinux Stopped 2\n",
+            "ambiguous",
+        ),
+        ("  NAME STATE VERSION\n  ExampleLinux Stopped 1\n", "WSL1"),
+        ("garbage\n* broken\n", "unrecognized"),
+    ] {
+        let host = FakeHost {
+            distros: table.into(),
+            ..FakeHost::default()
+        };
+        let message = refusal(run(&request(r"C:\repo", &["doctor"]), &host).0);
+        assert!(message.contains(expected), "{message}");
+        assert_eq!(host.probes.borrow().len(), 1, "only the list probe ran");
+        assert!(host.launches.borrow().is_empty());
+        assert!(verify_checkout(&host, "ExampleLinux", "/srv/example").is_err());
+    }
+}
+
+#[test]
+fn checkout_verification_requires_the_guest_git_top_level() {
+    let host = FakeHost::default();
     assert_eq!(
-        launches[0],
-        [
-            "wsl.exe",
-            "--distribution",
-            "ExampleLinux",
-            "--cd",
-            "/mnt/c/projects/example",
-            "--exec",
-            "/usr/local/bin/mars",
-            "status",
-            "--run",
-            "r1"
-        ]
+        verify_checkout(&host, "ExampleLinux", r"C:\projects\example"),
+        Ok("/mnt/c/projects/example".into())
     );
+    let probes = host.probes.borrow();
+    assert_eq!(probes[0], ["wsl.exe", "--list", "--verbose"]);
+    assert_eq!(probes[2][3..5], ["--cd", "/mnt/c/projects/example"]);
+    for top_level in [
+        Ok("/mnt/c/projects\n".to_string()),
+        Err("fatal: not a git repository".to_string()),
+    ] {
+        let host = FakeHost {
+            top_level,
+            ..FakeHost::default()
+        };
+        assert!(verify_checkout(&host, "ExampleLinux", r"C:\projects\example").is_err());
+    }
+    let host = FakeHost::default();
+    for (distro, repo) in [("-d", "/srv/x"), ("ExampleLinux", "relative")] {
+        assert!(verify_checkout(&host, distro, repo).is_err());
+    }
+    assert!(
+        host.probes.borrow().is_empty(),
+        "invalid input is never probed"
+    );
+}
+
+#[test]
+fn reserved_route_exits_name_their_remedy() {
+    assert!(route_exit_reason(EXIT_ROOT_USER).is_some_and(|text| text.contains("non-root")));
+    assert!(route_exit_reason(EXIT_NO_USER_MANAGER)
+        .is_some_and(|text| text.contains("systemd user manager")));
+    assert_eq!(route_exit_reason(0), None);
+    assert_eq!(route_exit_reason(1), None);
+}
+
+/// A scripted launch for [`supervise`].
+struct FakeLaunch {
+    /// Polls until the child exits by itself; None never exits.
+    exits_after: Option<usize>,
+    /// Polls after release until the guest watcher ends the launch.
+    exits_after_release: Option<usize>,
+    polls: usize,
+    released_at: Option<usize>,
+    terminated: bool,
+}
+
+impl FakeLaunch {
+    fn new(exits_after: Option<usize>, exits_after_release: Option<usize>) -> Self {
+        Self {
+            exits_after,
+            exits_after_release,
+            polls: 0,
+            released_at: None,
+            terminated: false,
+        }
+    }
+}
+
+impl RunningLaunch for FakeLaunch {
+    fn try_wait(&mut self) -> std::result::Result<Option<i32>, String> {
+        self.polls += 1;
+        let natural = self.exits_after.is_some_and(|after| self.polls > after);
+        let released = matches!(
+            (self.released_at, self.exits_after_release),
+            (Some(at), Some(after)) if self.polls > at + after
+        );
+        Ok((natural || released).then_some(if natural { 3 } else { 143 }))
+    }
+
+    fn release(&mut self) {
+        self.released_at = Some(self.polls);
+    }
+
+    fn terminate(&mut self) -> std::result::Result<(), String> {
+        self.terminated = true;
+        Ok(())
+    }
+}
+
+#[test]
+fn supervision_releases_then_stops_the_guest_and_terminates_on_timeout_or_cancel() {
+    let grace = Duration::from_millis(200);
+    let mut stops = 0;
+    let mut child = FakeLaunch::new(Some(2), None);
+    let outcome = supervise(&mut child, None, grace, &|| false, &mut || stops += 1);
+    assert_eq!(outcome, Ok(LaunchOutcome::Exited(3)));
+    assert_eq!(
+        (child.released_at, child.terminated, stops),
+        (None, false, 0)
+    );
+
+    // Timeout: the closed lifetime pipe lets the guest watcher end the launch.
+    let mut child = FakeLaunch::new(None, Some(1));
+    let outcome = supervise(
+        &mut child,
+        Some(Duration::from_millis(50)),
+        grace,
+        &|| false,
+        &mut || stops += 1,
+    );
+    assert_eq!(outcome, Ok(LaunchOutcome::TimedOut));
+    assert!(child.released_at.is_some());
+    assert_eq!((child.terminated, stops), (false, 0));
+
+    // Cancellation with an unresponsive guest: explicit stop, then terminate.
+    let mut child = FakeLaunch::new(None, None);
+    let outcome = supervise(&mut child, None, grace, &|| true, &mut || stops += 1);
+    assert_eq!(outcome, Ok(LaunchOutcome::Cancelled));
+    assert!(child.released_at.is_some());
+    assert_eq!((child.terminated, stops), (true, 1));
+}
+
+/// Runs the guest wrapper in `direct` mode with a held lifetime pipe.
+#[cfg(unix)]
+fn guest_wrapper(command: &[&str]) -> std::process::Child {
+    std::process::Command::new("/bin/sh")
+        .args(["-c", ROUTE_SCRIPT, "mars-wsl-route", "direct", "/", "unit"])
+        .args(command)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn sh")
+}
+
+#[cfg(unix)]
+fn wait_bounded(child: &mut std::process::Child) -> Option<std::process::ExitStatus> {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(10) {
+        if let Some(status) = child.try_wait().expect("wait") {
+            return Some(status);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    None
+}
+
+#[cfg(unix)]
+#[test]
+fn guest_wrapper_preserves_exit_status_and_stops_when_the_launcher_goes_away() {
+    let mut finished = guest_wrapper(&["/bin/sh", "-c", "exit 7"]);
+    let status = wait_bounded(&mut finished).expect("exits");
+    assert_eq!(status.code(), Some(7));
+
+    let mut held = guest_wrapper(&["sleep", "60"]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(held.try_wait().expect("wait").is_none(), "pipe still held");
+    // Closing the pipe models launcher exit, timeout or cancellation.
+    drop(held.stdin.take());
+    let status = wait_bounded(&mut held).expect("watcher stopped the workload");
+    assert!(!status.success());
+
+    if !std::path::Path::new("/usr/bin/systemctl").exists() {
+        let mut scoped = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                ROUTE_SCRIPT,
+                "mars-wsl-route",
+                "scope",
+                "/",
+                "unit",
+                "true",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sh");
+        let status = wait_bounded(&mut scoped).expect("exits");
+        // SAFETY: geteuid has no preconditions.
+        let expected = if unsafe { libc::geteuid() } == 0 {
+            EXIT_ROOT_USER
+        } else {
+            EXIT_NO_USER_MANAGER
+        };
+        assert_eq!(status.code(), Some(expected));
+    }
 }
 
 #[test]
@@ -370,13 +616,13 @@ fn linux_repository_needs_no_translation_and_hidden_supervise_needs_no_advertise
         &request("/srv/example", &["supervise", "status", "--run", "r1"]),
         &host,
     );
-    assert_eq!(result, Ok(0));
+    assert_eq!(result, Ok(LaunchOutcome::Exited(0)));
     assert!(warnings.is_empty());
-    assert_eq!(host.probes.borrow().len(), 1, "version probe only");
+    assert_eq!(host.probes.borrow().len(), 2, "WSL2 check and version only");
     assert_eq!(*host.outputs.borrow(), [LaunchOutput::Inherit]);
     let mut diverted = request("/srv/example", &["doctor", "--json"]);
     diverted.output = LaunchOutput::Stderr;
-    assert_eq!(run(&diverted, &host).0, Ok(0));
+    assert_eq!(run(&diverted, &host).0, Ok(LaunchOutcome::Exited(0)));
     assert_eq!(host.outputs.borrow()[1], LaunchOutput::Stderr);
 }
 
@@ -397,7 +643,7 @@ fn version_mismatch_fails_closed_unless_read_only_diagnostic() {
         let mut diagnostic = request("/srv/example", &["doctor", "--repo", ".", "--json"]);
         diagnostic.allow_version_mismatch = true;
         let (result, warnings) = run(&diagnostic, &host);
-        assert_eq!(result, Ok(0));
+        assert_eq!(result, Ok(LaunchOutcome::Exited(0)));
         assert_eq!(warnings[0].code, "version_mismatch_allowed");
         assert_eq!(warnings[0].wsl.as_deref(), Some(guest.as_str()));
     }
@@ -500,9 +746,11 @@ fn drvfs_boundary_matches_single_letter_mounts_only() {
     assert!(!is_drvfs_mount_path("/srv/mnt/c"));
 }
 
-/// The Python launcher remains supported; both routes must stay in lockstep.
+/// The Python launcher remains supported. It shares the lookup script and
+/// command sets; the native route's wrapper additionally binds the guest
+/// workload to the launcher lifetime, so it keeps the Python scope guards.
 #[test]
-fn python_launcher_shares_lookup_script_scope_script_and_command_sets() {
+fn python_launcher_shares_lookup_script_scope_guards_and_command_sets() {
     let python = include_str!("../../scripts/wsl/mars-wsl-run.py");
     assert!(python.contains(&format!("GUEST_MARS_LOOKUP = r'''\n{GUEST_MARS_LOOKUP}'''")));
     let scope = python
@@ -510,7 +758,17 @@ fn python_launcher_shares_lookup_script_scope_script_and_command_sets() {
         .and_then(|(_, rest)| rest.split_once("'''"))
         .map(|(script, _)| script.replace("\\\\", "\\"))
         .expect("python scope script");
-    assert_eq!(scope, SCOPE_SCRIPT);
+    for guard in [
+        "umask 077",
+        "uid=$(/usr/bin/id -u)",
+        "if [ \"$uid\" -eq 0 ]; then",
+        "export XDG_RUNTIME_DIR=\"/run/user/$uid\"",
+        "export DBUS_SESSION_BUS_ADDRESS=\"unix:path=$XDG_RUNTIME_DIR/bus\"",
+        "--working-directory=\"$repo\"",
+    ] {
+        assert!(scope.contains(guard), "python scope lacks {guard}");
+        assert!(ROUTE_SCRIPT.contains(guard), "native wrapper lacks {guard}");
+    }
     let quoted =
         |names: &[&str]| -> Vec<String> { names.iter().map(|name| format!("'{name}'")).collect() };
     for name in quoted(FLAT_COMMANDS)

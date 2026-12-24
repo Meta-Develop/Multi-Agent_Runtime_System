@@ -2,14 +2,24 @@
 //! Windows route into an explicit WSL2 distribution).
 
 use crate::first_run::{
-    store, FirstRunCheckpoint, HostPlatform, SetupStep, StepStatus, UninstallPlan, UserActionKind,
+    store::{self, CheckpointStore},
+    FirstRunCheckpoint, HostPlatform, SetupStep, StepStatus, UninstallPlan, UserActionKind,
 };
-use crate::wsl_route::{self, LaunchOutput, RouteRequest, RouteWarning};
+use crate::wsl_route::{self, LaunchOutcome, LaunchOutput, Refusal, RouteRequest, RouteWarning};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 const MAX_UNINSTALL_PLAN_BYTES: u64 = 256 * 1024;
+/// Upper bound for the guest doctor; the owned scope is stopped afterwards.
+const SETUP_DOCTOR_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Exit status for a route stopped by `--timeout`, as timeout(1) uses.
+const EXIT_TIMED_OUT: i32 = 124;
+/// Exit status for an operator-cancelled route (128 + SIGINT).
+const EXIT_CANCELLED: i32 = 130;
 
 #[derive(Debug, Args)]
 pub(super) struct SetupCommand {
@@ -35,7 +45,7 @@ enum SetupSubcommand {
     Confirm(SetupConfirmArgs),
     /// Permit a retry after resolving the recorded cause of a blocked step.
     Clear(SetupStepArgs),
-    /// Select an existing repository by absolute path in the backend's namespace.
+    /// Verify a Git checkout in the backend and record it as the selection.
     SelectRepository(SetupSelectArgs),
     /// Run doctor against the selected repository and record the result.
     Doctor(SetupDoctorArgs),
@@ -147,6 +157,12 @@ struct SetupStepArgs {
 struct SetupSelectArgs {
     /// Absolute repository path; on Windows a drive path such as C:\src\app.
     path: String,
+    /// Replace a completed selection; invalidates the doctor result for the old one.
+    #[arg(long)]
+    replace: bool,
+    /// WSL2 distribution that verifies the checkout (default: MARS_WSL_DISTRO).
+    #[arg(long, env = "MARS_WSL_DISTRO")]
+    distro: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -176,42 +192,31 @@ impl SetupCommand {
                     .context("cannot locate per-user state; pass --checkpoint FILE")?
             }
         };
+        let path = std::path::absolute(&path)
+            .with_context(|| format!("cannot resolve checkpoint path {}", path.display()))?;
+        let store = CheckpointStore::new(&path)?;
         let json = self.json;
-        match self.command {
-            SetupSubcommand::Status => {
-                let checkpoint = store::load(&path)?;
-                print_status(&path, checkpoint.as_ref(), json)
-            }
+        let checkpoint = match self.command {
+            SetupSubcommand::Status => store.load()?,
             SetupSubcommand::Start(args) => {
-                let checkpoint = match store::load(&path)? {
-                    // Never recreate a checkpoint; that would skip a recorded failure.
-                    Some(existing) => {
-                        if let Some(platform) = args.platform.map(HostPlatform::from) {
-                            if platform != existing.platform {
-                                bail!(
-                                    "existing checkpoint {} is for {:?}; resume it instead of starting {:?}",
-                                    path.display(),
-                                    existing.platform,
-                                    platform
-                                );
-                            }
-                        }
-                        existing
-                    }
-                    None => {
-                        let platform = match args.platform {
-                            Some(platform) => platform.into(),
-                            None => HostPlatform::current()
-                                .context("pass --platform on this operating system")?,
-                        };
-                        let checkpoint = FirstRunCheckpoint::new(platform);
-                        store::save(&path, &checkpoint)?;
-                        checkpoint
-                    }
+                let requested = args.platform.map(HostPlatform::from);
+                let platform = match requested.or_else(HostPlatform::current) {
+                    Some(platform) => platform,
+                    None => bail!("pass --platform on this operating system"),
                 };
-                print_status(&path, Some(&checkpoint), json)
+                // Never recreate a checkpoint; that would skip a recorded failure.
+                let checkpoint = store.create(&FirstRunCheckpoint::new(platform))?;
+                if requested.is_some_and(|platform| platform != checkpoint.platform) {
+                    bail!(
+                        "existing checkpoint {} is for {:?}; resume it instead of starting {:?}",
+                        path.display(),
+                        checkpoint.platform,
+                        platform
+                    );
+                }
+                Some(checkpoint)
             }
-            SetupSubcommand::Record(args) => update(&path, json, |checkpoint| {
+            SetupSubcommand::Record(args) => Some(store.update(None, |checkpoint| {
                 let outcome = match (args.completed, args.needs_user_action, args.blocked) {
                     (Some(summary), None, None) => StepStatus::Completed { summary },
                     (None, Some(action), None) => StepStatus::NeedsUserAction {
@@ -223,47 +228,147 @@ impl SetupCommand {
                 };
                 checkpoint.record_step_outcome(args.step.into(), outcome)?;
                 Ok(())
-            }),
-            SetupSubcommand::Confirm(args) => update(&path, json, |checkpoint| {
+            })?),
+            SetupSubcommand::Confirm(args) => Some(store.update(None, |checkpoint| {
                 checkpoint.complete_user_action(
                     args.step.into(),
                     args.action.into(),
                     args.summary,
                 )?;
                 Ok(())
-            }),
-            SetupSubcommand::Clear(args) => update(&path, json, |checkpoint| {
+            })?),
+            SetupSubcommand::Clear(args) => Some(store.update(None, |checkpoint| {
                 checkpoint.clear_blocked_step(args.step.into())?;
                 Ok(())
-            }),
-            SetupSubcommand::SelectRepository(args) => update(&path, json, |checkpoint| {
-                checkpoint.select_repository(args.path)?;
-                Ok(())
-            }),
-            SetupSubcommand::Doctor(args) => update(&path, json, |checkpoint| {
-                let outcome = run_setup_doctor(checkpoint, args)?;
-                checkpoint.record_step_outcome(SetupStep::RunDoctorCheck, outcome)?;
-                Ok(())
-            }),
-            SetupSubcommand::CheckUninstallPlan(args) => check_uninstall_plan(&args.plan, json),
-        }
+            })?),
+            SetupSubcommand::SelectRepository(args) => Some(select_repository(&store, args)?),
+            SetupSubcommand::Doctor(args) => {
+                // Observe without the lock, then record only if nothing
+                // changed meanwhile, so a delayed doctor never overwrites a
+                // newer recorded transition.
+                let snapshot = existing(&store)?;
+                let outcome = run_setup_doctor(&snapshot, args)?;
+                Some(store.update(Some(&snapshot), |checkpoint| {
+                    checkpoint.record_step_outcome(SetupStep::RunDoctorCheck, outcome)?;
+                    Ok(())
+                })?)
+            }
+            SetupSubcommand::CheckUninstallPlan(args) => {
+                return check_uninstall_plan(&args.plan, json)
+            }
+        };
+        print_status(&path, checkpoint.as_ref(), json)
     }
 }
 
-fn update(
-    path: &Path,
-    json: bool,
-    change: impl FnOnce(&mut FirstRunCheckpoint) -> Result<()>,
-) -> Result<()> {
-    let mut checkpoint = store::load(path)?.with_context(|| {
+fn existing(store: &CheckpointStore) -> Result<FirstRunCheckpoint> {
+    store.load()?.with_context(|| {
         format!(
             "no first-run checkpoint at {}; run mars setup start",
-            path.display()
+            store.path().display()
         )
-    })?;
-    change(&mut checkpoint)?;
-    store::save(path, &checkpoint)?;
-    print_status(path, Some(&checkpoint), json)
+    })
+}
+
+fn require_backend_host(checkpoint: &FirstRunCheckpoint, action: &str) -> Result<()> {
+    if Some(checkpoint.platform) != HostPlatform::current() {
+        bail!(
+            "this checkpoint plans a {:?} backend; run mars setup {action} on that host",
+            checkpoint.platform
+        );
+    }
+    Ok(())
+}
+
+/// Accepts only the top level of a non-bare local Git checkout.
+fn verify_local_checkout(path: &str) -> Result<String> {
+    let requested = Path::new(path);
+    let repository = git2::Repository::open_ext(
+        requested,
+        git2::RepositoryOpenFlags::NO_SEARCH,
+        std::iter::empty::<&std::ffi::OsStr>(),
+    )
+    .with_context(|| format!("{path} is not the top level of a Git checkout"))?;
+    let workdir = repository
+        .workdir()
+        .with_context(|| format!("{path} is a bare repository; select a checkout"))?;
+    let canonical = |value: &Path| {
+        std::fs::canonicalize(value).with_context(|| format!("cannot resolve {}", value.display()))
+    };
+    if canonical(workdir)? != canonical(requested)? {
+        bail!("{path} is not the top level of its Git checkout");
+    }
+    Ok(format!("verified Git checkout at {path}"))
+}
+
+/// Verifies the checkout in the checkpoint's backend before recording it.
+fn verify_selection(checkpoint: &FirstRunCheckpoint, args: &SetupSelectArgs) -> Result<String> {
+    require_backend_host(checkpoint, "select-repository")?;
+    if checkpoint.platform == HostPlatform::WindowsWsl2 {
+        let distro = args
+            .distro
+            .clone()
+            .context("select the WSL2 distribution with --distro or MARS_WSL_DISTRO")?;
+        let guest = verify_wsl_checkout(&distro, &args.path)?;
+        return Ok(format!(
+            "verified Git checkout {} (guest {guest}) in {distro}",
+            args.path
+        ));
+    }
+    verify_local_checkout(&args.path)
+}
+
+fn select_repository(store: &CheckpointStore, args: SetupSelectArgs) -> Result<FirstRunCheckpoint> {
+    let snapshot = existing(store)?;
+    // Lexical validation and step checks first: no probe for a refused change.
+    let mut candidate = snapshot.clone();
+    apply_selection(&mut candidate, &args, "verification pending")?;
+    let summary = verify_selection(&snapshot, &args)?;
+    store.update(Some(&snapshot), |checkpoint| {
+        apply_selection(checkpoint, &args, &summary)
+    })
+}
+
+/// Records a verified selection: completes the current step, or with
+/// `--replace` replaces a completed one and invalidates its doctor result.
+fn apply_selection(
+    checkpoint: &mut FirstRunCheckpoint,
+    args: &SetupSelectArgs,
+    summary: &str,
+) -> Result<()> {
+    let current = checkpoint.next_resumable_step().map(|step| step.step);
+    if current == Some(SetupStep::SelectRepository) {
+        let mut candidate = checkpoint.clone();
+        candidate.select_repository(args.path.clone())?;
+        let summary = summary.to_string();
+        match candidate.next_resumable_step().map(|step| &step.outcome) {
+            Some(StepStatus::NeedsUserAction { .. }) => candidate.complete_user_action(
+                SetupStep::SelectRepository,
+                UserActionKind::RepositorySelection,
+                summary,
+            )?,
+            _ => candidate.record_step_outcome(
+                SetupStep::SelectRepository,
+                StepStatus::Completed { summary },
+            )?,
+        }
+        *checkpoint = candidate;
+        return Ok(());
+    }
+    let selected = checkpoint.steps.iter().any(|entry| {
+        entry.step == SetupStep::SelectRepository
+            && matches!(entry.outcome, StepStatus::Completed { .. })
+    });
+    if !selected {
+        bail!("complete the earlier setup steps before selecting a repository");
+    }
+    if !args.replace {
+        bail!(
+            "a repository is already selected; pass --replace to change it, which invalidates the doctor result for the old selection"
+        );
+    }
+    checkpoint.reselect_repository(args.path.clone(), format!("replaced selection; {summary}"))?;
+    Ok(())
 }
 
 fn require_doctor_step(checkpoint: &FirstRunCheckpoint) -> Result<String> {
@@ -289,34 +394,37 @@ fn require_doctor_step(checkpoint: &FirstRunCheckpoint) -> Result<String> {
 /// Runs doctor where the checkpoint's backend lives and maps it to an outcome.
 fn run_setup_doctor(checkpoint: &FirstRunCheckpoint, args: SetupDoctorArgs) -> Result<StepStatus> {
     let repository = require_doctor_step(checkpoint)?;
-    if Some(checkpoint.platform) != HostPlatform::current() {
-        bail!(
-            "this checkpoint plans a {:?} backend; run mars setup doctor on that host",
-            checkpoint.platform
-        );
-    }
+    require_backend_host(checkpoint, "doctor")?;
     if checkpoint.platform == HostPlatform::WindowsWsl2 {
         let distro = args
             .distro
             .context("select the WSL2 distribution with --distro or MARS_WSL_DISTRO")?;
-        let request = RouteRequest {
-            distro,
-            repo: repository,
-            wsl_mars: args.wsl_mars,
-            arguments: ["doctor", "--repo", ".", "--json"]
-                .map(String::from)
-                .to_vec(),
-            // Keep stdout for the setup status, as on the local doctor path.
-            output: LaunchOutput::Stderr,
-            ..RouteRequest::default()
-        };
-        let code = execute_route(&request)?;
-        return Ok(doctor_outcome_from_exit(code));
+        let request = setup_doctor_request(distro, repository, args.wsl_mars);
+        // Input errors are refused without recording; observations are recorded.
+        wsl_route::plan(&request)?;
+        return route_doctor_outcome(execute_route(&request));
     }
     // The report goes to stderr so stdout stays the setup status (or its JSON).
     let mut stderr = std::io::stderr();
     let failures = crate::doctor::report_failures(Path::new(&repository), false, &mut stderr)?;
     Ok(doctor_outcome(&failures))
+}
+
+/// Guest doctor runs through the route's delegated systemd scope, the same
+/// containment context supervised runs use.
+fn setup_doctor_request(distro: String, repo: String, wsl_mars: Option<String>) -> RouteRequest {
+    RouteRequest {
+        distro,
+        repo,
+        wsl_mars,
+        arguments: ["doctor", "--repo", ".", "--json"]
+            .map(String::from)
+            .to_vec(),
+        // Keep stdout for the setup status, as on the local doctor path.
+        output: LaunchOutput::Stderr,
+        timeout: Some(SETUP_DOCTOR_TIMEOUT),
+        ..RouteRequest::default()
+    }
 }
 
 fn doctor_outcome(failures: &[&str]) -> StepStatus {
@@ -333,15 +441,30 @@ fn doctor_outcome(failures: &[&str]) -> StepStatus {
     }
 }
 
-fn doctor_outcome_from_exit(code: i32) -> StepStatus {
-    if code == 0 {
-        doctor_outcome(&[])
-    } else {
-        StepStatus::Blocked {
-            reason: format!(
+/// Maps a routed guest doctor to an outcome. Route refusals and precondition
+/// failures are observations about the backend, so they are recorded as
+/// actionable blocks; only operator cancellation records nothing.
+fn route_doctor_outcome(result: Result<LaunchOutcome>) -> Result<StepStatus> {
+    let blocked = |reason: String| Ok(StepStatus::Blocked { reason });
+    match result {
+        Ok(LaunchOutcome::Exited(0)) => Ok(doctor_outcome(&[])),
+        Ok(LaunchOutcome::Exited(code)) => match wsl_route::route_exit_reason(code) {
+            Some(reason) => blocked(format!("WSL route precondition failed: {reason}")),
+            None => blocked(format!(
                 "guest mars doctor exited with status {code}; inspect its JSON FAIL rows"
-            ),
+            )),
+        },
+        Ok(LaunchOutcome::TimedOut) => blocked(format!(
+            "guest mars doctor exceeded {} seconds; its guest scope was stopped; inspect the guest and rerun",
+            SETUP_DOCTOR_TIMEOUT.as_secs()
+        )),
+        Ok(LaunchOutcome::Cancelled) => {
+            bail!("mars setup doctor was cancelled; nothing was recorded")
         }
+        Err(error) => match error.downcast::<Refusal>() {
+            Ok(Refusal(reason)) => blocked(format!("WSL route refused the guest doctor: {reason}")),
+            Err(error) => Err(error),
+        },
     }
 }
 
@@ -474,6 +597,9 @@ struct WslExecArgs {
     /// Diagnostic only: allow differing valid clean build identities for doctor.
     #[arg(long)]
     allow_version_mismatch: bool,
+    /// Stop the owned Windows and guest workload after this many seconds.
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: Option<u64>,
 }
 
 impl WslRouteArgs {
@@ -497,6 +623,7 @@ impl WslRouteArgs {
             allow_version_mismatch,
             arguments: self.arguments,
             output: LaunchOutput::Inherit,
+            timeout: None,
         })
     }
 }
@@ -519,10 +646,26 @@ impl WslCommand {
                 Ok(())
             }
             WslSubcommand::Exec(args) => {
-                let request = args
+                let mut request = args
                     .route
                     .into_request(state_dir, args.allow_version_mismatch)?;
-                let code = execute_route(&request)?;
+                request.timeout = args.timeout.map(Duration::from_secs);
+                let code = match execute_route(&request)? {
+                    LaunchOutcome::Exited(code) => {
+                        if let Some(reason) = wsl_route::route_exit_reason(code) {
+                            eprintln!("mars wsl exec: {reason}");
+                        }
+                        code
+                    }
+                    LaunchOutcome::TimedOut => {
+                        eprintln!("mars wsl exec: timed out; the owned workload was stopped");
+                        EXIT_TIMED_OUT
+                    }
+                    LaunchOutcome::Cancelled => {
+                        eprintln!("mars wsl exec: cancelled; the owned workload was stopped");
+                        EXIT_CANCELLED
+                    }
+                };
                 if code != 0 {
                     std::process::exit(code);
                 }
@@ -533,7 +676,7 @@ impl WslCommand {
 }
 
 #[cfg(all(target_os = "windows", not(test)))]
-fn execute_route(request: &RouteRequest) -> Result<i32> {
+fn execute_route(request: &RouteRequest) -> Result<LaunchOutcome> {
     let native = format!("mars {}", crate::build_identity::LONG_VERSION);
     Ok(wsl_route::execute(
         request,
@@ -543,16 +686,31 @@ fn execute_route(request: &RouteRequest) -> Result<i32> {
     )?)
 }
 
+#[cfg(all(target_os = "windows", not(test)))]
+fn verify_wsl_checkout(distro: &str, repo: &str) -> Result<String> {
+    Ok(wsl_route::verify_checkout(
+        &wsl_route::native_host(),
+        distro,
+        repo,
+    )?)
+}
+
 #[cfg(not(all(target_os = "windows", not(test))))]
-fn execute_route(request: &RouteRequest) -> Result<i32> {
+fn execute_route(request: &RouteRequest) -> Result<LaunchOutcome> {
     // Validate first so operators get the same refusal on any host.
     wsl_route::plan(request)?;
     bail!("mars wsl exec requires Windows; on Linux run the command directly, or use mars wsl plan to inspect the route")
 }
 
+#[cfg(not(all(target_os = "windows", not(test))))]
+fn verify_wsl_checkout(_distro: &str, _repo: &str) -> Result<String> {
+    bail!("verifying a WSL2 repository selection requires Windows")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wsl_route::WslHost;
     use clap::Parser;
 
     #[test]
@@ -607,7 +765,7 @@ mod tests {
         assert_eq!(request.arguments, ["doctor", "--repo", "."]);
         let plan = wsl_route::plan(&request).unwrap();
         assert_eq!(plan.repo, "/mnt/c/src/app");
-        assert_eq!(plan.argv[7..9], ["--state-dir", "/var/lib/mars/state"]);
+        assert_eq!(plan.argv[14..16], ["--state-dir", "/var/lib/mars/state"]);
         assert!(
             super::super::Cli::try_parse_from([
                 "mars", "wsl", "plan", "--distro", "D", "--repo", "/srv/r", "doctor"
@@ -646,14 +804,181 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn identity() -> String {
+        format!("mars 0.4.0\npackage_version=0.4.0\nsource_revision={REVISION}\nsource_state=clean")
+    }
+
+    /// A healthy WSL2 host whose final launch reports `outcome`.
+    struct Guest {
+        distros: &'static str,
+        outcome: std::result::Result<LaunchOutcome, String>,
+        launches: std::cell::RefCell<Vec<wsl_route::LaunchSpec>>,
+    }
+
+    impl Guest {
+        fn new(outcome: std::result::Result<LaunchOutcome, String>) -> Self {
+            Self {
+                distros: "  NAME STATE VERSION\n* ExampleLinux Running 2\n",
+                outcome,
+                launches: Default::default(),
+            }
+        }
+    }
+
+    impl WslHost for Guest {
+        fn probe(&self, argv: &[String]) -> std::result::Result<String, String> {
+            let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+            match words.as_slice() {
+                [_, "--list", "--verbose"] => Ok(self.distros.into()),
+                [.., "/usr/bin/wslpath", "-a", "-u", _] => Ok("/mnt/c/src/app\n".into()),
+                [.., "--version"] => Ok(identity()),
+                other => panic!("unexpected probe {other:?}"),
+            }
+        }
+
+        fn launch(
+            &self,
+            spec: &wsl_route::LaunchSpec,
+        ) -> std::result::Result<LaunchOutcome, String> {
+            self.launches.borrow_mut().push(spec.clone());
+            self.outcome.clone()
+        }
+    }
+
+    fn windows_doctor(host: &Guest) -> Result<StepStatus> {
+        let request = setup_doctor_request(
+            "ExampleLinux".into(),
+            r"C:\src\app".into(),
+            Some("/usr/local/bin/mars".into()),
+        );
+        wsl_route::plan(&request)?;
+        route_doctor_outcome(
+            wsl_route::execute(&request, host, &identity(), &mut |_| {}).map_err(Into::into),
+        )
+    }
+
+    fn reason(status: StepStatus) -> String {
+        match status {
+            StepStatus::Blocked { reason } => reason,
+            other => panic!("expected a block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn windows_setup_doctor_runs_in_the_delegated_scope_and_records_route_failures() {
+        let healthy = Guest::new(Ok(LaunchOutcome::Exited(0)));
         assert!(matches!(
-            doctor_outcome_from_exit(0),
+            windows_doctor(&healthy).unwrap(),
             StepStatus::Completed { .. }
         ));
-        assert!(matches!(
-            doctor_outcome_from_exit(1),
-            StepStatus::Blocked { .. }
-        ));
+        let launches = healthy.launches.borrow();
+        let spec = &launches[0];
+        assert_eq!(spec.argv[10], "scope", "doctor sees the delegated scope");
+        assert_eq!(
+            spec.argv[13..],
+            ["/usr/local/bin/mars", "doctor", "--repo", ".", "--json"]
+        );
+        assert_eq!(spec.output, LaunchOutput::Stderr);
+        assert_eq!(spec.timeout, Some(SETUP_DOCTOR_TIMEOUT));
+        assert!(spec.stop_argv.is_some());
+
+        let failing = windows_doctor(&Guest::new(Ok(LaunchOutcome::Exited(1)))).unwrap();
+        assert!(reason(failing).contains("FAIL rows"));
+        let no_manager = windows_doctor(&Guest::new(Ok(LaunchOutcome::Exited(
+            wsl_route::EXIT_NO_USER_MANAGER,
+        ))))
+        .unwrap();
+        assert!(reason(no_manager).contains("enable-linger"));
+        let timed_out = windows_doctor(&Guest::new(Ok(LaunchOutcome::TimedOut))).unwrap();
+        assert!(reason(timed_out).contains("scope was stopped"));
+        let mut wsl1 = Guest::new(Ok(LaunchOutcome::Exited(0)));
+        wsl1.distros = "  NAME STATE VERSION\n* ExampleLinux Running 1\n";
+        let refused = reason(windows_doctor(&wsl1).unwrap());
+        assert!(refused.contains("WSL2 is required"), "{refused}");
+        assert!(wsl1.launches.borrow().is_empty());
+        let broken = windows_doctor(&Guest::new(Err("cannot contain WSL".into()))).unwrap();
+        assert!(reason(broken).contains("cannot contain WSL"));
+        // Cancellation and invalid input are not observations; nothing is recorded.
+        assert!(windows_doctor(&Guest::new(Ok(LaunchOutcome::Cancelled))).is_err());
+        let invalid = setup_doctor_request("ExampleLinux".into(), "relative".into(), None);
+        assert!(wsl_route::plan(&invalid).is_err());
+    }
+
+    fn select_args(path: &str, replace: bool) -> SetupSelectArgs {
+        SetupSelectArgs {
+            path: path.into(),
+            replace,
+            distro: None,
+        }
+    }
+
+    #[test]
+    fn selection_completes_the_step_and_replacement_requires_an_explicit_flag() {
+        let mut checkpoint = FirstRunCheckpoint::new(HostPlatform::Linux);
+        assert!(apply_selection(&mut checkpoint, &select_args("/srv/a", false), "ok").is_err());
+        for step in [
+            SetupStep::DetectPrerequisites,
+            SetupStep::PrepareExecutionBackend,
+            SetupStep::ConnectProvider,
+        ] {
+            checkpoint
+                .record_step_outcome(
+                    step,
+                    StepStatus::Completed {
+                        summary: "ok".into(),
+                    },
+                )
+                .unwrap();
+        }
+        apply_selection(
+            &mut checkpoint,
+            &select_args("/srv/typo", false),
+            "verified",
+        )
+        .unwrap();
+        assert_eq!(
+            checkpoint.next_resumable_step().map(|step| step.step),
+            Some(SetupStep::RunDoctorCheck)
+        );
+        checkpoint
+            .record_step_outcome(
+                SetupStep::RunDoctorCheck,
+                StepStatus::Blocked {
+                    reason: "repository".into(),
+                },
+            )
+            .unwrap();
+        let blocked = checkpoint.clone();
+        let error = apply_selection(&mut checkpoint, &select_args("/srv/app", false), "verified")
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("--replace"));
+        assert_eq!(checkpoint, blocked);
+        apply_selection(&mut checkpoint, &select_args("/srv/app", true), "verified").unwrap();
+        assert_eq!(checkpoint.selected_repository.as_deref(), Some("/srv/app"));
+        assert_eq!(
+            checkpoint.next_resumable_step().map(|step| &step.outcome),
+            Some(&StepStatus::Pending),
+            "the old doctor block is invalidated"
+        );
+    }
+
+    #[test]
+    fn local_selection_requires_a_checkout_top_level() {
+        let root = tempfile::tempdir().unwrap();
+        let text = |path: &Path| path.to_str().unwrap().to_string();
+        assert!(verify_local_checkout(&text(root.path())).is_err());
+        git2::Repository::init(root.path()).unwrap();
+        assert!(verify_local_checkout(&text(root.path())).is_ok());
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        assert!(verify_local_checkout(&text(&nested)).is_err());
+        let bare = root.path().join("bare.git");
+        git2::Repository::init_bare(&bare).unwrap();
+        assert!(verify_local_checkout(&text(&bare)).is_err());
     }
 
     #[test]

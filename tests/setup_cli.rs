@@ -6,11 +6,17 @@ use std::{path::Path, process::Command};
 const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 fn mars(arguments: &[&str]) -> (bool, String, String) {
-    let output = Command::new(BIN)
-        .args(arguments)
-        .env_remove("MARS_WSL_DISTRO")
-        .output()
-        .expect("run mars");
+    mars_in(None, arguments)
+}
+
+/// Runs mars with an isolated per-user `LOCALAPPDATA` boundary when given.
+fn mars_in(local_app_data: Option<&Path>, arguments: &[&str]) -> (bool, String, String) {
+    let mut command = Command::new(BIN);
+    command.args(arguments).env_remove("MARS_WSL_DISTRO");
+    if let Some(base) = local_app_data {
+        command.env("LOCALAPPDATA", base);
+    }
+    let output = command.output().expect("run mars");
     (
         output.status.success(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -18,11 +24,21 @@ fn mars(arguments: &[&str]) -> (bool, String, String) {
     )
 }
 
+/// Checkpoints live at `<root>/state/first-run.json`; `<root>` stands in for
+/// the per-user `%LOCALAPPDATA%` boundary on Windows.
+fn boundary(checkpoint: &Path) -> &Path {
+    checkpoint
+        .parent()
+        .and_then(Path::parent)
+        .expect("checkpoint under <root>/state")
+}
+
 fn setup(checkpoint: &Path, arguments: &[&str]) -> (bool, Value, String) {
+    let base = boundary(checkpoint);
     let checkpoint = checkpoint.to_str().expect("UTF-8 path");
     let mut argv = vec!["setup", "--checkpoint", checkpoint, "--json"];
     argv.extend_from_slice(arguments);
-    let (success, stdout, stderr) = mars(&argv);
+    let (success, stdout, stderr) = mars_in(Some(base), &argv);
     let json = serde_json::from_str(&stdout).unwrap_or(Value::Null);
     (success, json, stderr)
 }
@@ -40,12 +56,18 @@ fn setup_resumes_paused_and_blocked_steps_across_processes() {
     assert!(success);
     assert_eq!(status["started"], false);
 
-    let (success, started, stderr) = setup(&checkpoint, &["start", "--platform", "linux"]);
+    // The host platform: selection and doctor verify in the local backend.
+    let (success, started, stderr) = setup(&checkpoint, &["start"]);
     assert!(success, "{stderr}");
     assert_eq!(next_step(&started), "DetectPrerequisites");
     // Starting again resumes unchanged and refuses a different platform.
     assert!(setup(&checkpoint, &["start"]).0);
-    let (success, _, stderr) = setup(&checkpoint, &["start", "--platform", "windows-wsl2"]);
+    let other = if cfg!(target_os = "linux") {
+        "windows-wsl2"
+    } else {
+        "linux"
+    };
+    let (success, _, stderr) = setup(&checkpoint, &["start", "--platform", other]);
     assert!(!success);
     assert!(stderr.contains("resume it"), "{stderr}");
 
@@ -127,30 +149,65 @@ fn setup_resumes_paused_and_blocked_steps_across_processes() {
         assert!(setup(&checkpoint, &["record", step, "--completed", summary]).0);
     }
     assert!(!setup(&checkpoint, &["select-repository", "relative/repo"]).0);
-    assert!(setup(&checkpoint, &["select-repository", "/srv/projects/app"]).0);
-    let (success, selected, _) = setup(
-        &checkpoint,
-        &[
-            "record",
-            "select-repository",
-            "--completed",
-            "existing repo",
-        ],
-    );
-    assert!(success);
+    let repository = root.path().join("app");
+    let other_repository = root.path().join("other");
+    for path in [&repository, &other_repository] {
+        git2::Repository::init(path).expect("init fixture checkout");
+    }
+    let text = |path: &Path| path.to_str().expect("UTF-8").to_string();
+    if cfg!(target_os = "windows") {
+        // Windows verifies the checkout inside the selected WSL2 guest.
+        let (success, _, stderr) = setup(&checkpoint, &["select-repository", &text(&repository)]);
+        assert!(!success);
+        assert!(stderr.contains("WSL2 distribution"), "{stderr}");
+        let (_, status, _) = setup(&checkpoint, &["status"]);
+        assert_eq!(next_step(&status), "SelectRepository");
+        return;
+    }
+    // Only the top level of an existing checkout is accepted.
+    let nested = repository.join("src");
+    std::fs::create_dir(&nested).expect("mkdir");
+    for path in [root.path().join("missing"), nested] {
+        let (success, _, stderr) = setup(&checkpoint, &["select-repository", &text(&path)]);
+        assert!(!success, "{}", path.display());
+        assert!(stderr.contains("Git checkout"), "{stderr}");
+    }
+    let (success, selected, stderr) =
+        setup(&checkpoint, &["select-repository", &text(&repository)]);
+    assert!(success, "{stderr}");
     assert_eq!(next_step(&selected), "RunDoctorCheck");
     assert_eq!(
         selected["checkpoint"]["selected_repository"],
-        "/srv/projects/app"
+        text(&repository)
+    );
+    // A completed selection is replaced only explicitly.
+    let (success, _, stderr) = setup(
+        &checkpoint,
+        &["select-repository", &text(&other_repository)],
+    );
+    assert!(!success);
+    assert!(stderr.contains("--replace"), "{stderr}");
+    let (success, replaced, stderr) = setup(
+        &checkpoint,
+        &["select-repository", "--replace", &text(&other_repository)],
+    );
+    assert!(success, "{stderr}");
+    assert_eq!(next_step(&replaced), "RunDoctorCheck");
+    assert_eq!(
+        replaced["checkpoint"]["selected_repository"],
+        text(&other_repository)
     );
 
     // Text status names the resumable step for a human.
-    let (success, text, _) = mars(&[
-        "setup",
-        "--checkpoint",
-        checkpoint.to_str().expect("UTF-8"),
-        "status",
-    ]);
+    let (success, text, _) = mars_in(
+        Some(boundary(&checkpoint)),
+        &[
+            "setup",
+            "--checkpoint",
+            checkpoint.to_str().expect("UTF-8"),
+            "status",
+        ],
+    );
     assert!(success);
     assert!(text.contains("next: RunDoctorCheck"), "{text}");
     assert!(text.contains("[x] ConnectProvider (completed): provider CLI signed in"));
@@ -259,9 +316,9 @@ fn wsl_plan_is_probe_free_and_validates_before_launch() {
 fn setup_doctor_records_the_local_doctor_outcome() {
     let root = tempfile::tempdir().expect("tempdir");
     let checkpoint = root.path().join("state").join("first-run.json");
-    let not_a_repository = root.path().join("not a repository");
-    std::fs::create_dir(&not_a_repository).expect("mkdir");
-    let repository = not_a_repository.to_str().expect("UTF-8");
+    let repository = root.path().join("fixture repository");
+    git2::Repository::init(&repository).expect("init fixture checkout");
+    let repository = repository.to_str().expect("UTF-8");
     assert!(setup(&checkpoint, &["start"]).0);
     // Doctor refuses to run before its step and before a selection.
     assert!(!setup(&checkpoint, &["doctor"]).0);
@@ -272,26 +329,54 @@ fn setup_doctor_records_the_local_doctor_outcome() {
     ] {
         assert!(setup(&checkpoint, &["record", step, "--completed", "observed"]).0);
     }
-    assert!(setup(&checkpoint, &["select-repository", repository]).0);
-    assert!(
-        setup(
-            &checkpoint,
-            &["record", "select-repository", "--completed", "selected"]
-        )
-        .0
-    );
+    let (success, _, stderr) = setup(&checkpoint, &["select-repository", repository]);
+    assert!(success, "{stderr}");
     let (success, status, stderr) = setup(&checkpoint, &["doctor"]);
     assert!(success, "{stderr}");
     // stdout stays one JSON document; the doctor report goes to stderr.
-    assert_eq!(status["next_step"]["step"], "RunDoctorCheck");
-    assert_eq!(status["next_step"]["outcome"]["status"], "Blocked");
-    let reason = status["next_step"]["outcome"]["reason"]
-        .as_str()
-        .expect("reason");
-    assert!(reason.contains("repository"), "{reason}");
-    assert!(stderr.contains("FAIL repository"), "{stderr}");
-    // A blocked doctor step must be cleared explicitly before rerunning.
+    assert!(
+        stderr.contains("PASS") || stderr.contains("FAIL"),
+        "{stderr}"
+    );
+    let outcome = &status["checkpoint"]["steps"][4]["outcome"];
     let (success, _, stderr) = setup(&checkpoint, &["doctor"]);
+    assert!(!success, "doctor never records over an observed outcome");
+    match outcome["status"].as_str() {
+        Some("Blocked") => {
+            let reason = outcome["reason"].as_str().expect("reason");
+            assert!(reason.starts_with("mars doctor FAIL rows: "), "{reason}");
+            assert!(stderr.contains("setup clear run-doctor-check"), "{stderr}");
+        }
+        Some("Completed") => assert!(stderr.contains("not RunDoctorCheck"), "{stderr}"),
+        other => panic!("unexpected doctor outcome {other:?}"),
+    }
+    // Replacing the selection invalidates the observed doctor result.
+    let (success, replaced, stderr) =
+        setup(&checkpoint, &["select-repository", "--replace", repository]);
+    assert!(success, "{stderr}");
+    assert_eq!(replaced["next_step"]["step"], "RunDoctorCheck");
+    assert_eq!(replaced["next_step"]["outcome"]["status"], "Pending");
+}
+
+/// On Windows the checkpoint must stay inside the per-user `%LOCALAPPDATA%`;
+/// the boundary is checked before any directory is created.
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_checkpoints_outside_local_app_data_are_refused_before_creation() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let local = root.path().join("local");
+    std::fs::create_dir(&local).expect("mkdir");
+    let outside = root.path().join("shared").join("first-run.json");
+    let (success, _, stderr) = mars_in(
+        Some(&local),
+        &[
+            "setup",
+            "--checkpoint",
+            outside.to_str().expect("UTF-8"),
+            "start",
+        ],
+    );
     assert!(!success);
-    assert!(stderr.contains("setup clear run-doctor-check"), "{stderr}");
+    assert!(stderr.contains("must be inside"), "{stderr}");
+    assert!(!root.path().join("shared").exists());
 }

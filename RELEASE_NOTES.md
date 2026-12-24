@@ -7,10 +7,20 @@
   without Python. It translates Windows-drive repositories with `wslpath`,
   resolves a trusted guest binary, requires matching clean build identities,
   and starts no visible console window. The Python launcher remains supported.
+  The native route refuses missing, ambiguous and WSL1 distributions before
+  any guest command runs. It resolves `wsl.exe` from the OS system directory.
+  It runs `run` and `doctor` in a named delegated systemd scope and contains
+  every `wsl.exe` in a kill-on-close Job Object. It stops the owned guest
+  workload on launcher exit, `--timeout`, Ctrl+C or console close.
 - Added `mars setup` to create, resume and record the first-run checkpoint in
-  owner-private per-user state. It also runs doctor against the selected
-  repository (through WSL2 on Windows) and validates uninstall plans without
-  removing anything.
+  owner-private per-user state. Transitions are serialized by a lock, and stale
+  writers are rejected. Ownership and access are verified on opened handles
+  (Unix modes, Windows owner and DACL), and the Windows `%LOCALAPPDATA%`
+  boundary is checked before creation. `select-repository` verifies a Git
+  checkout top level in the backend, and `--replace` corrects a completed
+  selection. Setup runs doctor against the selected repository, through the
+  delegated WSL2 scope on Windows, where route failures are recorded as
+  actionable blocks. It validates uninstall plans without removing anything.
 
 - Standardized application display names as **MARS Desktop** (GUI) and
   **MARS CLI** (command line). The command remains `mars`; package and bundle

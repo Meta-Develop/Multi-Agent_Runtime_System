@@ -120,13 +120,33 @@ mars wsl exec @route -- doctor --repo . --json
 ```
 
 `mars wsl` applies the same validation, translation, guest executable lookup,
-version parity, command advertisement and fixed delegated-scope launch as the
-Python launcher below, and a unit test keeps the two in lockstep. It resolves
-`System32\wsl.exe` only, keeps child stdin closed, and starts children without
-a new console window (`CREATE_NO_WINDOW` when no console is attached). The
-native identity is this executable's own build identity, so `--windows-mars`
-does not apply. On non-Windows hosts `mars wsl plan` still validates a route and
-`mars wsl exec` refuses. The Python launcher remains supported:
+version parity and command advertisement as the Python launcher below; a unit
+test keeps the shared lookup script, command sets and scope guards in lockstep.
+The native route adds the following:
+
+- Before any guest command runs, it reads `wsl.exe --list --verbose` and
+  refuses a missing, ambiguous or WSL1 distribution.
+- It resolves `wsl.exe` from the OS system directory (`GetSystemDirectoryW`),
+  never from `PATH` or `SystemRoot`.
+- `run` and `doctor` run in a uniquely named delegated systemd user scope, so
+  doctor observes the containment context that supervised runs use.
+- Every `wsl.exe` process starts suspended inside a private kill-on-close
+  Windows Job Object. If containment fails, the route refuses the launch.
+- The guest wrapper watches a lifetime pipe held only by the launcher. When
+  the launcher exits, `--timeout SECONDS` expires or Ctrl+C or console close
+  cancels it, the wrapper stops the owned scope (or the direct child). If the
+  guest does not exit within the grace period, the launcher runs an explicit
+  `systemctl --user stop` for that unit and then terminates the job. Unrelated
+  WSL sessions and scopes are left alone.
+
+Timeouts exit with status 124 and cancellations with 130. Exits 121 (root
+guest user) and 122 (unreachable guest systemd user manager) are reserved for
+route preconditions and print their remedy. Children start without a new
+console window (`CREATE_NO_WINDOW` when no console is attached). The native
+identity is this executable's own build identity, so `--windows-mars` does not
+apply. On non-Windows hosts `mars wsl plan` still validates a route and
+`mars wsl exec` refuses. The Python launcher remains supported but has no
+lifetime binding:
 
 ```powershell
 python scripts/wsl/mars-wsl-run.py @route --plan -- doctor --repo . --json
@@ -186,7 +206,10 @@ Pass goals to the wrapper through `run --from-goal` to enter this scope.
 A `/mnt/<drive>` repository emits a structured **DrvFs/9p Git overhead** warning.
 Follow the Option A layout in the [storage policy](#stateless-wsl2-storage-policy--5-gib):
 canonical repositories and retained payloads on Windows NVMe, with private
-Linux control and managed worktree roots. [Option A'](#optional-option-a-disposable-cargo-scratch-vhd)
+Linux control roots. Managed worktrees on private Linux storage are an
+**interim** layout: [#1144](https://github.com/Meta-Develop/Multi-Agent_Runtime_System/issues/1144)
+requires guarded managed worktrees on Windows NVMe, which the route currently
+refuses. [Option A'](#optional-option-a-disposable-cargo-scratch-vhd)
 adds a separate disposable ext4 VHD for Cargo targets. Review the performance warning
 alongside `mars doctor` storage/permission results before a writable run.
 

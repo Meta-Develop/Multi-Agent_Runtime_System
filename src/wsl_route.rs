@@ -8,7 +8,10 @@
 //! refuses unsafe inputs earlier and builds a fixed, shell-free launch command.
 
 use serde::Serialize;
+use std::time::{Duration, Instant};
 use thiserror::Error;
+
+pub(crate) mod distributions;
 
 /// Commands that the native binary also exposes directly at the top level.
 pub(crate) const FLAT_COMMANDS: &[&str] = &[
@@ -59,20 +62,89 @@ pub(crate) const EXPLICIT_COMMANDS: &[&str] = &[
     "--version",
 ];
 
-/// Fixed guest script for supervised runs. Every value stays positional.
-const SCOPE_SCRIPT: &str = "set -eu
+/// Fixed guest wrapper for every launch. Every value stays positional.
+///
+/// `$1` selects `scope` (a delegated transient systemd user scope, used for
+/// supervised runs and doctor so containment checks observe the delegated
+/// context) or `direct`. Standard input is a pipe held only by the Windows
+/// launcher's Job Object: end of input means the launcher, its timeout or its
+/// cancellation released the route, so the watcher stops the owned workload.
+/// The workload itself reads `/dev/null`. Exit codes 121 and 122 are reserved
+/// for route preconditions, see [`route_exit_reason`].
+pub const ROUTE_SCRIPT: &str = "set -eu
 umask 077
-uid=$(/usr/bin/id -u)
-if [ \"$uid\" -eq 0 ]; then
-    printf '%s\\n' 'mars run requires an ordinary non-root WSL user' >&2
-    exit 1
+mode=$1
+repo=$2
+unit=$3
+shift 3
+exec 3<&0
+child=
+stop() {
+    if [ \"$mode\" = scope ]; then
+        /usr/bin/systemctl --user stop -- \"$unit.scope\" >/dev/null 2>&1 || :
+    elif [ -n \"$child\" ]; then
+        kill -TERM \"$child\" 2>/dev/null || :
+    fi
+}
+if [ \"$mode\" = scope ]; then
+    uid=$(/usr/bin/id -u)
+    if [ \"$uid\" -eq 0 ]; then
+        printf '%s\\n' 'mars-wsl-route: requires an ordinary non-root WSL user' >&2
+        exit 121
+    fi
+    export XDG_RUNTIME_DIR=\"/run/user/$uid\"
+    export DBUS_SESSION_BUS_ADDRESS=\"unix:path=$XDG_RUNTIME_DIR/bus\"
+    if ! /usr/bin/systemctl --user show-environment >/dev/null 2>&1; then
+        printf '%s\\n' 'mars-wsl-route: the guest systemd user manager is unreachable' >&2
+        exit 122
+    fi
+    /usr/bin/systemd-run --user --scope --quiet --collect -p Delegate=yes --unit=\"$unit\" --working-directory=\"$repo\" -- \"$@\" </dev/null 3<&- &
+else
+    \"$@\" </dev/null 3<&- &
 fi
+child=$!
+trap 'stop; exit 143' HUP INT TERM
+(
+    while IFS= read -r _line; do :; done
+    stop
+) <&3 &
+watcher=$!
+exec 3<&-
+status=0
+wait \"$child\" || status=$?
+trap - HUP INT TERM
+kill \"$watcher\" 2>/dev/null || :
+exit \"$status\"
+";
+
+/// Explicit guest-side fallback that stops one owned scope by unit name.
+pub const STOP_SCRIPT: &str = "set -eu
+uid=$(/usr/bin/id -u)
 export XDG_RUNTIME_DIR=\"/run/user/$uid\"
 export DBUS_SESSION_BUS_ADDRESS=\"unix:path=$XDG_RUNTIME_DIR/bus\"
-repo=$1
-shift
-exec /usr/bin/systemd-run --user --scope --quiet -p Delegate=yes --working-directory=\"$repo\" -- \"$@\"
+exec /usr/bin/systemctl --user stop -- \"$1.scope\"
 ";
+
+/// Reserved [`ROUTE_SCRIPT`] exit: the guest user is root.
+pub const EXIT_ROOT_USER: i32 = 121;
+/// Reserved [`ROUTE_SCRIPT`] exit: no reachable guest systemd user manager.
+pub const EXIT_NO_USER_MANAGER: i32 = 122;
+
+/// Actionable text for a reserved route precondition exit code.
+pub fn route_exit_reason(code: i32) -> Option<&'static str> {
+    match code {
+        EXIT_ROOT_USER => Some(
+            "the WSL route requires an ordinary non-root default user; set [user] default in the guest /etc/wsl.conf and restart the distribution",
+        ),
+        EXIT_NO_USER_MANAGER => Some(
+            "the guest systemd user manager is unreachable; enable systemd in /etc/wsl.conf, run loginctl enable-linger for the user, restart the distribution and rerun",
+        ),
+        _ => None,
+    }
+}
+
+/// Unit name used by [`plan`], which never generates a live identifier.
+pub const PLANNED_UNIT: &str = "mars-wsl-route-planned";
 
 /// Read-only guest lookup for a trusted default MARS outside the repository.
 /// Kept byte-identical with the Python launcher's embedded copy.
@@ -110,6 +182,8 @@ pub struct RouteRequest {
     pub arguments: Vec<String>,
     /// Destination of the launched command's standard output.
     pub output: LaunchOutput,
+    /// Wall-clock limit after which the owned workload is stopped.
+    pub timeout: Option<Duration>,
 }
 
 /// One structured warning, emitted as a JSON line before any launch.
@@ -166,13 +240,86 @@ pub enum LaunchOutput {
     Stderr,
 }
 
+/// One final launch and how to stop it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchSpec {
+    pub argv: Vec<String>,
+    pub output: LaunchOutput,
+    pub timeout: Option<Duration>,
+    /// Explicit guest stop for the owned scope, used when closing the
+    /// lifetime pipe does not end the launch within the grace period.
+    pub stop_argv: Option<Vec<String>>,
+}
+
+/// How a supervised launch ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchOutcome {
+    Exited(i32),
+    /// The timeout elapsed; the owned workload was stopped.
+    TimedOut,
+    /// The operator cancelled (Ctrl+C, console close); the workload was stopped.
+    Cancelled,
+}
+
 /// Host operations needed to execute a route. `argv[0]` is always `wsl.exe`;
 /// implementations must resolve the system WSL executable, never `PATH`.
 pub trait WslHost {
     /// Runs a bounded, hidden, noninteractive probe; returns stdout on exit 0.
+    /// Output is decoded with [`distributions::decode_output`] rules.
     fn probe(&self, argv: &[String]) -> std::result::Result<String, String>;
-    /// Launches the final command without a new visible window; returns its exit code.
-    fn launch(&self, argv: &[String], output: LaunchOutput) -> std::result::Result<i32, String>;
+    /// Launches the final command without a new visible window, contained
+    /// so that launcher exit, timeout and cancellation stop it.
+    fn launch(&self, spec: &LaunchSpec) -> std::result::Result<LaunchOutcome, String>;
+}
+
+/// A started, contained launch as seen by [`supervise`].
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) trait RunningLaunch {
+    /// Non-blocking exit check.
+    fn try_wait(&mut self) -> std::result::Result<Option<i32>, String>;
+    /// Closes the lifetime pipe so the guest watcher stops the workload.
+    fn release(&mut self);
+    /// Terminates every Windows process in the launch's containment.
+    fn terminate(&mut self) -> std::result::Result<(), String>;
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const POLL: Duration = Duration::from_millis(25);
+
+/// Waits for `child`; on timeout or cancellation releases the guest, waits
+/// `grace`, then runs the explicit guest stop and terminates the containment.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn supervise(
+    child: &mut dyn RunningLaunch,
+    timeout: Option<Duration>,
+    grace: Duration,
+    cancelled: &dyn Fn() -> bool,
+    stop_guest: &mut dyn FnMut(),
+) -> std::result::Result<LaunchOutcome, String> {
+    let started = Instant::now();
+    let outcome = loop {
+        if let Some(code) = child.try_wait()? {
+            return Ok(LaunchOutcome::Exited(code));
+        }
+        if cancelled() {
+            break LaunchOutcome::Cancelled;
+        }
+        if timeout.is_some_and(|limit| started.elapsed() >= limit) {
+            break LaunchOutcome::TimedOut;
+        }
+        std::thread::sleep(POLL);
+    };
+    child.release();
+    let released = Instant::now();
+    while released.elapsed() < grace {
+        if child.try_wait()?.is_some() {
+            return Ok(outcome);
+        }
+        std::thread::sleep(POLL);
+    }
+    stop_guest();
+    child.terminate()?;
+    Ok(outcome)
 }
 
 fn clean_text(value: &str, allow_empty: bool) -> bool {
@@ -348,6 +495,15 @@ fn is_run_command(arguments: &[String]) -> bool {
         || (matches!(words.as_slice(), ["run", ..]) && !is_plan_command(arguments))
 }
 
+fn is_doctor_command(arguments: &[String]) -> bool {
+    arguments.first().is_some_and(|first| first == "doctor")
+}
+
+/// Supervised runs and doctor execute in the delegated scope they require.
+fn uses_scope(arguments: &[String]) -> bool {
+    is_run_command(arguments) || is_doctor_command(arguments)
+}
+
 /// Builds the fixed, shell-free `wsl.exe` command line.
 fn launch_command(
     distro: &str,
@@ -355,25 +511,57 @@ fn launch_command(
     mars: &str,
     arguments: &[String],
     state_dir: Option<&str>,
+    unit: &str,
 ) -> Vec<String> {
-    let mut argv: Vec<String> = [WSL, "--distribution", distro, "--cd", repo, "--exec"]
-        .iter()
-        .map(|value| value.to_string())
-        .collect();
-    if is_run_command(arguments) {
-        argv.extend(
-            ["/bin/sh", "-c", SCOPE_SCRIPT, "mars-wsl-run", repo]
-                .iter()
-                .map(|value| value.to_string()),
-        );
-    }
-    argv.push(mars.to_string());
+    let mode = if uses_scope(arguments) {
+        "scope"
+    } else {
+        "direct"
+    };
+    let mut argv = strings(&[
+        WSL,
+        "--distribution",
+        distro,
+        "--cd",
+        repo,
+        "--exec",
+        "/bin/sh",
+        "-c",
+        ROUTE_SCRIPT,
+        "mars-wsl-route",
+        mode,
+        repo,
+        unit,
+        mars,
+    ]);
     if let Some(state_dir) = state_dir {
         argv.push("--state-dir".into());
         argv.push(state_dir.to_string());
     }
     argv.extend(arguments.iter().cloned());
     argv
+}
+
+fn stop_command(distro: &str, unit: &str) -> Vec<String> {
+    strings(&[
+        WSL,
+        "--distribution",
+        distro,
+        "--cd",
+        "/",
+        "--exec",
+        "/bin/sh",
+        "-c",
+        STOP_SCRIPT,
+        "mars-wsl-stop",
+        unit,
+    ])
+}
+
+fn new_unit() -> Result<String> {
+    let id = crate::artifacts::state_auth::random_identifier()
+        .map_err(|error| Refusal(format!("cannot name the guest scope: {error:#}")))?;
+    Ok(format!("mars-wsl-route-{}", &id[..id.len().min(24)]))
 }
 
 fn check_arguments(
@@ -712,6 +900,7 @@ pub fn plan(request: &RouteRequest) -> Result<RoutePlan> {
             mars,
             &request.arguments,
             validated.state_dir.as_deref(),
+            PLANNED_UNIT,
         ),
         repo: repo.clone(),
         state_dir: validated.state_dir,
@@ -737,6 +926,82 @@ fn probe(host: &dyn WslHost, argv: Vec<String>) -> Result<String> {
     })
 }
 
+/// Refuses missing, ambiguous and WSL1 selections before any guest code runs.
+fn require_wsl2(host: &dyn WslHost, distro: &str) -> Result<()> {
+    let table = host
+        .probe(&strings(&[WSL, "--list", "--verbose"]))
+        .map_err(|error| Refusal(format!("cannot list WSL distributions: {error}")))?;
+    let installed = distributions::distributions(&table).map_err(Refusal)?;
+    distributions::select_wsl2(installed, Some(distro))
+        .map(drop)
+        .map_err(|error| Refusal(format!("{error}; no guest command was run")))
+}
+
+/// Translates a validated repository into the guest namespace.
+fn guest_repository(host: &dyn WslHost, distro: &str, validated: &Validated) -> Result<String> {
+    if validated.kind != PathKind::Windows {
+        return Ok(validated.provisional.clone());
+    }
+    let output = probe(
+        host,
+        strings(&[
+            WSL,
+            "--distribution",
+            distro,
+            "--exec",
+            "/usr/bin/wslpath",
+            "-a",
+            "-u",
+            &validated.path,
+        ]),
+    )?;
+    let (kind, translated) = repo_path(strip_line_ending(&output))?;
+    require(
+        kind == PathKind::Linux,
+        "Translator must return an absolute Linux path",
+    )?;
+    Ok(translated)
+}
+
+/// Verifies that `repo` names the top level of a Git checkout inside the WSL2
+/// guest. Returns the guest path. Runs only read-only guest probes.
+pub fn verify_checkout(host: &dyn WslHost, distro: &str, repo: &str) -> Result<String> {
+    require(
+        valid_distro(distro),
+        "An explicit, simple WSL distro name is required",
+    )?;
+    let validated = validate(&RouteRequest {
+        distro: distro.to_string(),
+        repo: repo.to_string(),
+        arguments: vec!["doctor".into()],
+        ..RouteRequest::default()
+    })?;
+    require_wsl2(host, distro)?;
+    let path = guest_repository(host, distro, &validated)?;
+    let top = host
+        .probe(&strings(&[
+            WSL,
+            "--distribution",
+            distro,
+            "--cd",
+            &path,
+            "--exec",
+            "/usr/bin/git",
+            "rev-parse",
+            "--show-toplevel",
+        ]))
+        .map_err(|error| {
+            Refusal(format!(
+                "{path} is not an accessible Git checkout in {distro}: {error}"
+            ))
+        })?;
+    require(
+        strip_line_ending(&top) == path,
+        format!("{path} is inside a Git checkout but is not its top level"),
+    )?;
+    Ok(path)
+}
+
 /// Validates, translates, checks build parity and launches one command.
 ///
 /// `native_version` is this executable's `mars --version` text. Warnings are
@@ -746,32 +1011,11 @@ pub fn execute(
     host: &dyn WslHost,
     native_version: &str,
     warn: &mut dyn FnMut(&RouteWarning),
-) -> Result<i32> {
+) -> Result<LaunchOutcome> {
     let validated = validate(request)?;
     let distro = request.distro.as_str();
-    let path = if validated.kind == PathKind::Windows {
-        let output = probe(
-            host,
-            strings(&[
-                WSL,
-                "--distribution",
-                distro,
-                "--exec",
-                "/usr/bin/wslpath",
-                "-a",
-                "-u",
-                &validated.path,
-            ]),
-        )?;
-        let (kind, translated) = repo_path(strip_line_ending(&output))?;
-        require(
-            kind == PathKind::Linux,
-            "Translator must return an absolute Linux path",
-        )?;
-        translated
-    } else {
-        validated.provisional.clone()
-    };
+    require_wsl2(host, distro)?;
+    let path = guest_repository(host, distro, &validated)?;
     let state_dir = validated.state_dir.as_deref();
     check_arguments(
         &request.arguments,
@@ -848,15 +1092,29 @@ pub fn execute(
             ),
         )?;
     }
-    host.launch(
-        &launch_command(distro, &path, &wsl_mars, &request.arguments, state_dir),
-        request.output,
-    )
+    let unit = new_unit()?;
+    host.launch(&LaunchSpec {
+        argv: launch_command(
+            distro,
+            &path,
+            &wsl_mars,
+            &request.arguments,
+            state_dir,
+            &unit,
+        ),
+        output: request.output,
+        timeout: request.timeout,
+        stop_argv: uses_scope(&request.arguments).then(|| stop_command(distro, &unit)),
+    })
     .map_err(Refusal)
 }
 
 #[cfg(all(target_os = "windows", not(test)))]
 mod native;
+
+/// The system `wsl.exe`, resolved from the OS system directory.
+#[cfg(all(target_os = "windows", not(test)))]
+pub(crate) use native::system_wsl;
 
 /// The system WSL host. Only available on Windows.
 #[cfg(all(target_os = "windows", not(test)))]
