@@ -1078,6 +1078,13 @@ fallback. A VirtioFS lowerdir with an ext4 overlay requires separate
 qualification for APFS case aliases, mount and inode identities, symlink
 resolution, and build performance.
 
+Scratch qualification on the same Mac verified an absolute staged goal,
+Codex Worker spawn for a scoped goal file and a scoped bare instruction, and
+process exit after closing the host channel. The probes used a guest scratch
+binary and stopped before candidate acceptance. A matching installed
+host/guest pair still needs a reboot re-apply and a full review and integration
+qualification.
+
 Limitations and release rules for script-created VMs:
 
 - Scripted setup and offline unit tests do **not** constitute live physical-Mac

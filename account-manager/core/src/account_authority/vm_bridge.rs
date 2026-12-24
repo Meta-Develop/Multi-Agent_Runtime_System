@@ -185,6 +185,8 @@ pub fn execution_support(provider_id: &str) -> VmCamExecutionSupport {
 pub struct VmCamReadiness {
     pub authority_id: String,
     pub binding: SelectedAccountBinding,
+    /// The host-side scoped capability is prepared. The transport owner must
+    /// independently prove guest connectivity; this is not a relay health probe.
     pub metadata_bridge_ready: bool,
     pub catalog_observed: bool,
     pub execution_support: VmCamExecutionSupport,
