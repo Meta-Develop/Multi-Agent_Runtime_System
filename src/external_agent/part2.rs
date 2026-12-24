@@ -2502,6 +2502,8 @@ struct ProtectedWorktreeControls {
     managed_git_view: Option<ManagedChildGitView>,
     #[cfg(target_os = "linux")]
     ssh_local_admission: Option<std::sync::Arc<SshLocalAdmission>>,
+    #[cfg(target_os = "linux")]
+    peer_native_codex_binding: Option<std::sync::Arc<PeerNativeCodexBinding>>,
     control_hidden_roots: Vec<PathBuf>,
     exact_read_only_input_files: Vec<PathBuf>,
     exact_writable_artifact_files: Vec<ExactWritableArtifactFile>,
@@ -4136,6 +4138,10 @@ fn protected_worktree_controls_with_worker_settings(
 ) -> Result<ProtectedWorktreeControls> {
     let mut controls =
         protected_worktree_controls_for(&spec.cwd, &spec.worktree_control_exceptions)?;
+    #[cfg(target_os = "linux")]
+    {
+        controls.peer_native_codex_binding = spec.peer_native_codex_binding.clone();
+    }
     let state = external_control_state_binding(&spec.cwd)?;
     if let Some(state) = &state {
         controls.control_hidden_roots = state.hidden_roots().to_vec();

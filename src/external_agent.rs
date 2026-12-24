@@ -13378,10 +13378,25 @@ fn verify_managed_codex_release(
     if let Some(admission) = &controls.ssh_local_admission {
         admission.verify_worktree()?;
     }
+    if let Some(binding) = &controls.peer_native_codex_binding {
+        // The runner redirects the target's output to private staging. Recheck
+        // the sealed original command and its live stage, input and Git proof.
+        binding.validate(&binding.command).map_err(|error| {
+            format!("peer native Codex admission changed at the start gate: {error:#}")
+        })?;
+    }
     Ok(())
 }
 
-// These adapters add selected-auth revalidation to the paused start gate.
+#[cfg(target_os = "linux")]
+fn codex_release_validator<'a>(
+    auth: Option<&'a ValidatedCodexAuth>,
+    controls: &'a ProtectedWorktreeControls,
+) -> impl FnMut() -> Result<(), String> + 'a {
+    move || verify_managed_codex_release(auth, controls)
+}
+
+// These adapters revalidate launch authority at the paused start gate.
 // Unmanaged commands retain the existing runner, stdin and protocol behavior.
 fn run_codex_batch_process(
     spec: ProcessSpec,
@@ -13393,6 +13408,7 @@ fn run_codex_batch_process(
     if auth.is_some()
         || controls.managed_git_view.is_some()
         || controls.ssh_local_admission.is_some()
+        || controls.peer_native_codex_binding.is_some()
     {
         return run_managed_batch_process(
             spec,
@@ -13401,7 +13417,7 @@ fn run_codex_batch_process(
                 .map(|authority| authority.launch.custody())
                 .as_deref_mut(),
             controls,
-            || verify_managed_codex_release(auth, controls),
+            codex_release_validator(auth, controls),
         );
     }
     #[cfg(not(target_os = "linux"))]
@@ -13472,6 +13488,7 @@ where
     if auth.is_some()
         || controls.managed_git_view.is_some()
         || controls.ssh_local_admission.is_some()
+        || controls.peer_native_codex_binding.is_some()
     {
         let result = executor::launch_lifecycle::execute(
             auth.and_then(|auth| auth.managed_authority.as_ref())
@@ -13484,7 +13501,7 @@ where
                     cancellation,
                     ProcessStartGateCallbacks {
                         prepare: None,
-                        validate: Some(&mut || verify_managed_codex_release(auth, controls)),
+                        validate: Some(&mut codex_release_validator(auth, controls)),
                     },
                     handler,
                 )
