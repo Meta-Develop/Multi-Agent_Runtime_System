@@ -457,6 +457,7 @@ impl Cli {
             Command::EvalHarness(command) => command.run(),
             Command::Optimizer(command) => command.run(),
             Command::Steer(command) => command.run(),
+            Command::Session(command) => command.run(),
         }
     }
 }
@@ -1903,6 +1904,8 @@ enum Command {
     Optimizer(OptimizerCommand),
     /// Submit authenticated in-flight steering against registered assignments.
     Steer(SteerCommand),
+    /// Run and operate interactive agent sessions through an execution backend (default: tmux).
+    Session(SessionCommand),
 }
 
 #[derive(Debug, Args)]
@@ -8396,7 +8399,9 @@ mod peer_capacity_cli_tests {
 
 include!("cli/part2.rs");
 
+mod session_commands;
 mod steering_commands;
+use session_commands::SessionCommand;
 use steering_commands::SteerCommand;
 
 #[cfg(test)]

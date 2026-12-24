@@ -4056,6 +4056,207 @@ fn supervise_resume_finalizes_an_authenticated_retained_checkpoint() -> Result<(
     Ok(())
 }
 
+#[cfg(unix)]
+fn corrupt_interactive_session_record(repo: &Path) -> Result<()> {
+    use crate::{
+        agent_lifecycle::AgentRegistry,
+        execution_backend::{project_id_for_repo, SessionStore},
+    };
+    let registry = AgentRegistry::open(repo)?;
+    let project = project_id_for_repo(repo)?;
+    let store = SessionStore::new(registry.sibling_state_dir("sessions")?, &project)?
+        .for_instance("interactive-fixture")?;
+    fs::create_dir_all(store.dir())?;
+    // Recovery must refuse before opening a backend or starting any terminal.
+    fs::write(store.dir().join("interactive-worker.json"), b"{broken")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn production_supervisor_resume_paths_require_interactive_recovery_before_continuation(
+) -> Result<()> {
+    let (temp, repo) = injected_repository();
+    let options = injected_options(&repo, temp.path(), "interactive-recovery-refusal");
+    let run_id = options.run_id.clone();
+    let writer = ArtifactRunWriter::reserve(
+        &repo,
+        RunArtifactFamily::Supervise,
+        run_id.clone(),
+        "interactive-recovery-test",
+    )?;
+    drop(writer);
+    corrupt_interactive_session_record(&repo)?;
+    let primary = resume_supervisor_run(&repo, run_id).unwrap_err();
+    assert!(
+        format!("{primary:#}").contains("supervisor interactive-session recovery failed"),
+        "{primary:#}"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn production_cascade_resume_requires_interactive_recovery_before_finalization() -> Result<()> {
+    let (temp, repo) = injected_repository();
+    let options = injected_options(&repo, temp.path(), "cascade-interactive-recovery-refusal");
+    let run_id = options.run_id.clone();
+    let plan = injected_plan(injected_assignment(false), 0);
+    let document = serde_json::to_string(&plan)?;
+    fs::write(&options.plan_file, &document)?;
+    let loaded = parse_supervisor_plan_with_consultant(&document)?;
+    let (_, side_effect, retained_claim) =
+        interrupted_final_report_checkpoint_with_pricing(&repo, &run_id, Some(loaded));
+    corrupt_interactive_session_record(&repo)?;
+    assert_eq!(
+        supervisor_status(&repo, run_id.clone())?.lifecycle,
+        SupervisorRunLifecycle::Resumable
+    );
+    let before = resume_state_inventory(&repo);
+    let error = resume_supervisor_plan_file_cascade_with_concurrency_policy(
+        options,
+        SupervisorConcurrencyPolicy::Fixed(NonZeroUsize::MIN),
+    )
+    .expect_err("production cascade must recover interactive sessions before finalization");
+    assert!(
+        format!("{error:#}").contains("supervisor interactive-session recovery failed"),
+        "{error:#}"
+    );
+    assert_eq!(resume_state_inventory(&repo), before);
+    assert_eq!(fs::read(side_effect)?, b"execution-count=1\n");
+    assert_eq!(SyncStore::open(&repo)?.snapshot()?, vec![retained_claim]);
+    assert!(ArtifactRunReader::open(&repo, RunArtifactFamily::Supervise, &run_id).is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn production_awaiting_human_resume_requires_interactive_recovery_after_pause_authentication(
+) -> Result<()> {
+    use super::super::{
+        escalation::{
+            EscalationDispositionState, EscalationProposal, EscalationProposalKind,
+            EscalationRecord,
+        },
+        scheduler::{paused_awaiting_human_state_path, PausedAwaitingHumanRunState},
+    };
+    let (temp, repo) = injected_repository();
+    let options = injected_options(&repo, temp.path(), "paused-interactive-recovery-refusal");
+    let run_id = options.run_id.clone();
+    let plan = injected_plan(injected_assignment(false), 0);
+    let budget = RunBudgetLedger::new(RunBudgetLimits::default())?.report()?;
+    let records = vec![EscalationRecord {
+        proposal: EscalationProposal {
+            proposal_id: "interactive-recovery-approval".into(),
+            origin_assignment_id: plan.assignments[0].id.clone(),
+            origin_role: AgentRole::ChildOrchestrator,
+            kind: EscalationProposalKind::HumanDecisionRequired,
+            summary: "Confirm continuation".into(),
+            evidence: vec!["README.md:1".into()],
+            suggested_paths: vec![PathBuf::from("README.md")],
+            blocking: true,
+        },
+        state: EscalationDispositionState::AwaitingHuman {
+            question: "Confirm continuation".into(),
+        },
+    }];
+    let mut report = artifact_test_final_report(&run_id);
+    report.runtime = options.runtime;
+    report.success = false;
+    report.run_lifecycle = SupervisorRunLifecycle::Resumable;
+    report.run_budget = Some(budget.clone());
+    report.escalation_records = records.clone();
+    let paused_state = PausedAwaitingHumanRunState {
+        schema_version: 1,
+        run_id: run_id.as_str().into(),
+        plan: plan.clone(),
+        requested_plan: plan.clone(),
+        dynamic_o1_expansion: Default::default(),
+        run_budget_config: Default::default(),
+        run_budget_max_duration_seconds: None,
+        effective_max_duration_seconds: None,
+        operator_pricing: None,
+        assignment_schedule: Vec::new(),
+        runtime: options.runtime,
+        execution_runtime: SupervisorExecutionRuntime::Verified,
+        max_concurrent_children: 1,
+        admission_policy_input: SupervisorAdmissionPolicyInput::resolve(
+            &repo,
+            1,
+            SupervisorAdmissionConfig::default(),
+            SupervisorAdmissionConfig::default(),
+        )?,
+        resolved_routing_policy: None,
+        plan_coverage_gaps: Vec::new(),
+        paused_report: report,
+        usage_samples: Vec::new(),
+        candidate_inspections: BTreeMap::new(),
+        command_records: Vec::new(),
+        selection_decisions: Vec::new(),
+        prior_findings: Vec::new(),
+        prior_gate_denials: Vec::new(),
+        prior_gate_correction_outcomes: Vec::new(),
+        prior_pre_action_review_metrics: Vec::new(),
+        budget_degradations: Vec::new(),
+        assignment_effort_bindings: Vec::new(),
+        created_worktree_incarnations: Vec::new(),
+        preclaim_parked_assignment_ids: BTreeSet::new(),
+    };
+    let mut writer = ArtifactRunWriter::reserve(
+        &repo,
+        RunArtifactFamily::Supervise,
+        run_id.clone(),
+        "paused-interactive-recovery-test",
+    )?;
+    let mut checkpoint = SupervisorCheckpointWriter::create(
+        &repo,
+        SupervisorCheckpointPreparation::new(
+            &run_id,
+            &current_head_oid(&repo)?,
+            normalized_supervisor_plan_sha256(
+                &plan,
+                &SupervisorConsultantPlan::default(),
+                &AssignmentMetadata::new(),
+                &SupervisorPlanMetadata::default(),
+            )?,
+            1,
+            &plan,
+            writer.resume_binding()?,
+            budget.clone(),
+        ),
+    )?;
+    let bytes = serde_json::to_vec_pretty(&paused_state)?;
+    writer.write_bytes(
+        paused_awaiting_human_state_path(0),
+        &bytes,
+        ArtifactFileDisposition::PrivateEvidence,
+    )?;
+    checkpoint.awaiting_human_paused(
+        writer.resume_binding()?,
+        budget,
+        &records,
+        crate::artifacts::state_auth::sha256_hex(&bytes),
+    )?;
+    drop(checkpoint);
+    drop(writer);
+    // Prove the authenticated checkpoint and manifested paused state are accepted
+    // before introducing the session corruption that must block continuation.
+    assert_eq!(
+        inspect_supervisor_awaiting_human_runtime(&repo, run_id.clone())?,
+        options.runtime
+    );
+    assert_eq!(inspect_supervisor_awaiting_human(&repo, run_id)?, records);
+    corrupt_interactive_session_record(&repo)?;
+    let before = resume_state_inventory(&repo);
+    let error = resume_supervisor_awaiting_human_run(options).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("supervisor interactive-session recovery failed"),
+        "{error:#}"
+    );
+    assert_eq!(resume_state_inventory(&repo), before);
+    Ok(())
+}
+
 #[test]
 fn authenticated_resume_finalizes_without_reexecuting_completed_work_and_preserves_budget() {
     skip_without_containment!();
