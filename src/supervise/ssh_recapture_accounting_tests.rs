@@ -429,10 +429,17 @@ fn admission_peer(ledger: &RunBudgetLedger) -> DispatchBudgetReservation<'_> {
 }
 
 fn admission_command(root: &Path) -> ExternalAgentCommand {
+    let mut command = admission_command_unfrozen(root);
+    command.freeze_ssh_recapture_inputs().unwrap();
+    command
+}
+
+fn admission_command_unfrozen(root: &Path) -> ExternalAgentCommand {
     use crate::mutation_taxonomy::{
         admit_assignment_child_process_intent, AssignmentProcessLaunchKind,
         ASSIGNMENT_CHILD_PROCESS_DUTY,
     };
+    std::fs::write(root.join("prompt"), b"original local assignment\n").unwrap();
     let command = command(root)
         .with_workspace_access(WorkspaceAccess::ReadWrite)
         .with_writable_launch_target(
@@ -768,4 +775,204 @@ fn separate_admission_preparation_failure_rolls_back_only_unclaimed_local_hold()
     drop(held);
     assert_uncertain(&ledger, 40);
     assert!(store.claimed_attempt(1, 11, [10; 32]).unwrap().is_some());
+}
+
+fn original_input_command(root: &Path) -> ExternalAgentCommand {
+    let mut command = admission_command_unfrozen(root);
+    std::fs::write(root.join("schema"), br#"{"type":"object"}"#).unwrap();
+    std::fs::write(root.join("sibling"), b"original sibling schema").unwrap();
+    std::fs::write(root.join("source"), b"original source input").unwrap();
+    command.output_schema = Some(root.join("schema"));
+    command.read_only_input_files = vec![root.join("sibling")];
+    command.researcher_source_inputs = vec![
+        crate::external_agent::researcher_inputs::ResearcherSourceInput {
+            path: "source".into(),
+            sha256: crate::artifacts::state_auth::sha256_hex(b"original source input"),
+        },
+    ];
+    command.freeze_ssh_recapture_inputs().unwrap();
+    command
+}
+
+#[test]
+fn original_inputs_cannot_be_resealed_after_peer_changed_or_removed_them() {
+    for path in ["prompt", "schema", "sibling", "source"] {
+        for removed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut command = original_input_command(root.path());
+            if removed {
+                std::fs::remove_file(root.path().join(path)).unwrap();
+            } else {
+                std::fs::write(root.path().join(path), b"changed while SSH ran").unwrap();
+            }
+            assert!(
+                command.freeze_ssh_recapture_inputs().is_err(),
+                "{path}, removed={removed}"
+            );
+            let ledger = ledger();
+            let mut peer = admission_peer(&ledger);
+            let error = peer
+                .admit_ssh_local_recapture(
+                    &admission_plan(),
+                    &admission_budget(),
+                    &command,
+                    &ProcessCancellation::new(),
+                    Duration::from_secs(1),
+                    &record_admission,
+                    &mut |_, _| panic!("changed original inputs reached local provider"),
+                )
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("input"));
+            assert_eq!(ledger.report().unwrap().active_reservations, 1);
+            peer.settle_invoked_without_usage().unwrap();
+            assert_uncertain(&ledger, 40);
+        }
+    }
+}
+
+#[test]
+fn missing_original_input_receipts_refuse_without_minting_a_new_seal() {
+    let root = tempfile::tempdir().unwrap();
+    let mut command = admission_command_unfrozen(root.path());
+    let ledger = ledger();
+    let mut peer = admission_peer(&ledger);
+    let error = peer
+        .admit_ssh_local_recapture(
+            &admission_plan(),
+            &admission_budget(),
+            &command,
+            &ProcessCancellation::new(),
+            Duration::from_secs(1),
+            &record_admission,
+            &mut |_, _| panic!("missing original receipts reached local provider"),
+        )
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("lacks original pre-dispatch input receipts"));
+    std::fs::remove_file(&command.prompt).unwrap();
+    assert!(command.freeze_ssh_recapture_inputs().is_err());
+    assert!(command.verify_ssh_recapture_inputs().is_err());
+    assert_eq!(ledger.report().unwrap().active_reservations, 1);
+    peer.settle_invoked_without_usage().unwrap();
+    assert_uncertain(&ledger, 40);
+}
+
+#[test]
+fn actual_new_grant_receipts_must_match_original_even_after_input_is_restored() {
+    let root = tempfile::tempdir().unwrap();
+    let mut command = admission_command(root.path());
+    let original = std::fs::read(&command.prompt).unwrap();
+    command.verify_ssh_recapture_inputs().unwrap();
+    let ledger = ledger();
+    let mut peer = admission_peer(&ledger);
+    let mut local = admission_peer(&ledger);
+    assert_ne!(peer.reservation.id, local.reservation.id);
+    // Race the precheck: the actual separately allocated grant captures B,
+    // then the pathname has the original A again before release validation.
+    std::fs::write(&command.prompt, b"different at grant binding").unwrap();
+    command.bind_live_token_grant(ledger.live_token_grant(local.reservation.id).unwrap());
+    std::fs::write(&command.prompt, original).unwrap();
+    assert!(command
+        .verify_ssh_recapture_inputs()
+        .unwrap_err()
+        .contains("resealed different"));
+    assert!(command.bound_live_token_grant().is_err());
+    local.settle_not_started().unwrap();
+    peer.settle_invoked_without_usage().unwrap();
+    assert_uncertain(&ledger, 40);
+}
+
+#[test]
+fn input_change_after_new_grant_recording_refuses_before_local_release() {
+    let root = tempfile::tempdir().unwrap();
+    let command = admission_command(root.path());
+    let ledger = ledger();
+    let mut peer = admission_peer(&ledger);
+    assert!(peer
+        .admit_ssh_local_recapture(
+            &admission_plan(),
+            &admission_budget(),
+            &command,
+            &ProcessCancellation::new(),
+            Duration::from_secs(1),
+            &|held, admitted, settled| {
+                record_admission(held, admitted, settled)?;
+                if !settled {
+                    std::fs::write(&admitted.prompt, b"raced after admission")?;
+                }
+                Ok(())
+            },
+            &mut |_, _| panic!("input changed after precheck reached local provider"),
+        )
+        .is_err());
+    assert_eq!(ledger.report().unwrap().active_reservations, 1);
+    assert_eq!(ledger.report().unwrap().consumed.tokens, 0);
+    peer.settle_invoked_without_usage().unwrap();
+    assert_uncertain(&ledger, 40);
+}
+
+#[test]
+fn ungranted_original_ssh_reservation_still_propagates_sibling_budget_stop() {
+    let root = tempfile::tempdir().unwrap();
+    let mut command = admission_command(root.path());
+    let ledger = ledger();
+    let mut peer = admission_peer(&ledger);
+    peer.bind_ssh_dispatch_context(&mut command, &admission_budget())
+        .unwrap();
+    assert!(command.bound_live_token_grant().unwrap().is_none());
+    let parent = ProcessCancellation::new();
+    let running_peer_scope = command.live_cost_cancellation_scope(&parent).unwrap();
+    assert!(!running_peer_scope.is_cancelled());
+    let mut sibling = admission_peer(&ledger);
+    sibling.settle_invoked_without_usage().unwrap();
+    assert!(running_peer_scope.is_cancelled());
+    assert!(!parent.is_cancelled());
+    peer.settle_invoked_without_usage().unwrap();
+    assert_uncertain(&ledger, 80);
+}
+
+#[test]
+fn required_worker_live_token_limit_refuses_actual_direct_and_nested_ssh_executor() {
+    let root = tempfile::tempdir().unwrap();
+    let command = admission_command(root.path());
+    #[cfg(target_os = "linux")]
+    assert!(
+        command.uses_live_app_server_budget(),
+        "the local shape supports control; the peer executor does not"
+    );
+    let mut budget = admission_budget();
+    budget.worker_live_token_limits.insert("worker".into(), 100);
+    for worker in [None, Some("worker")] {
+        let mut metadata = AssignmentMetadata::new();
+        metadata.executors.insert(
+            ("assignment".into(), worker.map(str::to_owned)),
+            serde_json::from_value(json!({"kind":"ssh", "target": {
+                "host_id":"test-host", "endpoint":"test.invalid", "user":"runner", "port":22,
+                "helper":"/opt/test/helper", "root":"/srv/test/workspaces"
+            }}))
+            .unwrap(),
+        );
+        let ledger = ledger();
+        let error = match reserve_dispatch_budget_cancellable(
+            &admission_plan(),
+            &budget,
+            &ledger,
+            (AgentRole::Worker, SupervisorRuntime::Codex),
+            &command,
+            &metadata.executor("assignment", worker),
+            &ProcessCancellation::new(),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("required native control admitted an unattested SSH executor"),
+        };
+        assert!(error
+            .to_string()
+            .contains("live token control is unsupported"));
+        assert_eq!(ledger.report().unwrap().active_reservations, 0);
+        let peer = admission_peer(&ledger);
+        assert!(
+            peer.bind_ssh_dispatch_context(&mut command.clone(), &budget)
+                .is_err(),
+            "prelaunch binding must independently refuse the required limit"
+        );
+    }
 }

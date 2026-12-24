@@ -7503,6 +7503,12 @@ mod native_recapture {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn fixture() -> Result<(Fixture, SupervisedSshHost, RunBudgetLedger)> {
+        fixture_with(|_| Ok(()))
+    }
+
+    fn fixture_with(
+        configure: impl FnOnce(&mut Fixture) -> Result<()>,
+    ) -> Result<(Fixture, SupervisedSshHost, RunBudgetLedger)> {
         let (mut fixture, host) = candidate_fixture()?;
         let grant = admit_assignment_child_process_intent(
             "run-7",
@@ -7533,6 +7539,11 @@ mod native_recapture {
         };
         // The peer keeps its own reservation and never receives a local grant.
         fixture.recapture_budget = Some((ledger.clone(), reservation));
+        configure(&mut fixture)?;
+        fixture
+            .command
+            .freeze_ssh_recapture_inputs()
+            .map_err(anyhow::Error::msg)?;
         Ok((fixture, host, ledger))
     }
 
@@ -7643,15 +7654,37 @@ mod native_recapture {
         let refused = run_external_agent_cancellable_reviewed(&changed, &stopped, None);
         assert_eq!(
             refused.error.as_deref(),
-            Some("live token grant launch binding changed")
+            Some("SSH original local command inputs changed after dispatch")
         );
+        assert!(!refused.stdout.target_launch_attempted);
         run
+    }
+
+    fn candidate_status_paths(command: &ExternalAgentCommand) -> BTreeSet<String> {
+        let repo = Repository::open(&command.cwd).unwrap();
+        let mut options = git2::StatusOptions::new();
+        options.include_untracked(true).recurse_untracked_dirs(true);
+        let statuses = repo.statuses(Some(&mut options)).unwrap();
+        statuses
+            .iter()
+            .map(|entry| entry.path().unwrap().to_owned())
+            .collect()
+    }
+
+    fn assert_only_candidate_path_changed(
+        command: &ExternalAgentCommand,
+        before: &BTreeSet<String>,
+    ) {
+        let mut expected = before.clone();
+        expected.insert("src/lib.rs".into());
+        assert_eq!(candidate_status_paths(command), expected);
     }
 
     #[test]
     fn shipped_dispatch_preserves_real_command_seal_and_tentatively_materializes() -> Result<()> {
         let (f, host, _ledger) = fixture()?;
         let original = f.command.clone();
+        let before_paths = candidate_status_paths(&f.command);
         assert!(original
             .bound_live_token_grant()
             .map_err(anyhow::Error::msg)?
@@ -7671,6 +7704,7 @@ mod native_recapture {
                 assert_eq!(unbound, original);
                 assert!(!cancellation.is_cancelled());
                 assert_eq!(fs::read(command.cwd.join("src/lib.rs")).unwrap(), b"new\n");
+                assert_only_candidate_path_changed(command, &before_paths);
                 let history = phases(&repo);
                 let at = |phase| history.iter().position(|p| p == phase).unwrap();
                 assert!(at("collection_committed") < at("candidate_imported"));
@@ -8102,11 +8136,130 @@ mod native_recapture {
     }
 
     #[test]
+    fn late_original_fd_writes_survive_native_dispatch_failure_and_replay() -> Result<()> {
+        use crate::supervise::remote_cli::recapture::{with_materialize_window, MaterializeWindow};
+        use std::{
+            io::{Seek, SeekFrom, Write},
+            os::unix::fs::PermissionsExt,
+        };
+        for delete in [false, true] {
+            for fail_flush in [false, true] {
+                let (f, host, _ledger) = fixture()?;
+                if delete {
+                    f.transport.0.lock().unwrap().collection_patch = Some((
+                        b"diff --git a/workspace/src/lib.rs b/workspace/src/lib.rs\ndeleted file mode 100644\n--- a/workspace/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n".to_vec(),
+                        vec!["workspace/src/lib.rs".into()],
+                    ));
+                }
+                let source = f.command.cwd.join("src/lib.rs");
+                let before_paths = candidate_status_paths(&f.command);
+                let expected_paths = before_paths.clone();
+                let original = BoundedRegularReader::identity(&source)?;
+                let mode = fs::metadata(&source)?.permissions().mode();
+                // Open before materialization. No pathname reopen creates the
+                // late write; this is the editor's existing inode capability.
+                let writer = Arc::new(Mutex::new(
+                    fs::OpenOptions::new().write(true).open(&source)?,
+                ));
+                let editor = writer.clone();
+                let retained = Arc::new(Mutex::new(None));
+                let observed = retained.clone();
+                let calls = Arc::new(AtomicUsize::new(0));
+                let local_calls = calls.clone();
+                let index = Repository::open(&f.command.cwd)?.path().join("index");
+                let original_index = fs::read(&index)?;
+                let outcome = with_materialize_window(
+                    MaterializeWindow::BeforeRetain,
+                    Box::new(move |quarantined, target| {
+                        let mut editor = editor.lock().unwrap();
+                        editor.set_len(0).unwrap();
+                        editor.write_all(b"late editor bytes\n").unwrap();
+                        editor.sync_all().unwrap();
+                        *observed.lock().unwrap() = Some(quarantined.to_path_buf());
+                        if fail_flush {
+                            crate::safe_state::fail_next_directory_sync(target.parent().unwrap());
+                        }
+                    }),
+                    || {
+                        with_test_runner(
+                            Box::new(move |command, _| {
+                                assert!(
+                                    !fail_flush,
+                                    "uncertain filesystem effects launched locally"
+                                );
+                                local_calls.fetch_add(1, Ordering::SeqCst);
+                                assert_only_candidate_path_changed(command, &expected_paths);
+                                production_binding_probe(command)
+                            }),
+                            || dispatch(&f, &host, &ProcessCancellation::new()),
+                        )
+                    },
+                );
+                if fail_flush {
+                    let error = outcome.unwrap_err();
+                    assert_eq!(
+                        error.downcast_ref::<LaunchCustody>(),
+                        Some(&LaunchCustody::Submitted),
+                        "{error:#}"
+                    );
+                } else {
+                    assert!(!outcome?.publishable);
+                }
+                let path = retained
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .context("late-write hook missing")?;
+                let custody = Repository::open(&f.repo)?
+                    .commondir()
+                    .join("maco/ssh-recapture-custody")
+                    .join(f.identity().journal_id()?);
+                assert!(path.starts_with(custody));
+                assert!(!path.starts_with(&f.command.cwd));
+                assert_eq!(fs::read(&path)?, b"late editor bytes\n");
+                assert_eq!(BoundedRegularReader::identity(&path)?, original);
+                assert_eq!(fs::metadata(&path)?.permissions().mode(), mode);
+                assert_eq!(fs::read(&index)?, original_index);
+                assert_eq!(calls.load(Ordering::SeqCst), usize::from(!fail_flush));
+                assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+                assert_only_candidate_path_changed(&f.command, &before_paths);
+                if delete {
+                    assert!(!source.exists());
+                } else {
+                    assert_eq!(fs::read(&source)?, b"new\n");
+                }
+                let replay = dispatch(&f, &host, &ProcessCancellation::new()).unwrap_err();
+                assert_eq!(
+                    replay.downcast_ref::<LaunchCustody>(),
+                    Some(&LaunchCustody::Submitted),
+                    "{replay:#}"
+                );
+                assert!(format!("{replay:#}").contains("already submitted"));
+                assert_eq!(fs::read(&path)?, b"late editor bytes\n");
+                assert_eq!(BoundedRegularReader::identity(&path)?, original);
+                assert_eq!(fs::metadata(&path)?.permissions().mode(), mode);
+                assert_eq!(fs::read(&index)?, original_index);
+                assert_eq!(calls.load(Ordering::SeqCst), usize::from(!fail_flush));
+                assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+                let mut writer = writer.lock().unwrap();
+                writer.set_len(0)?;
+                writer.seek(SeekFrom::Start(0))?;
+                writer.write_all(b"owner writes after replay\n")?;
+                writer.sync_all()?;
+                assert_eq!(fs::read(path)?, b"owner writes after replay\n");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn schema_invalid_remote_object_refuses_before_native_intent_or_new_admission() -> Result<()> {
-        let (mut f, host, ledger) = fixture()?;
-        let schema = f._temp.path().join("required-report.schema.json");
-        fs::write(&schema, br#"{"type":"object","required":["answer"]}"#)?;
-        f.command.output_schema = Some(schema);
+        let (f, host, ledger) = fixture_with(|f| {
+            let schema = f._temp.path().join("required-report.schema.json");
+            fs::write(&schema, br#"{"type":"object","required":["answer"]}"#)?;
+            f.command.output_schema = Some(schema);
+            Ok(())
+        })?;
         f.transport.0.lock().unwrap().collection_result = Some(b"{}".to_vec());
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();

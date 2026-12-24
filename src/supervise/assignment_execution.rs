@@ -5251,6 +5251,9 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                 .clone()
                 .with_worktree_writable_confinement(admission);
         }
+        if assignment_metadata.executor(&assignment.id, None) != ExecutorSelection::Local {
+            budget_reservation.bind_ssh_dispatch_context(&mut command, context.budget_config)?;
+        }
         super::runtime_executables::validate_launch(&command)?;
         record_live_budget_admission(artifacts, &budget_reservation, &command)?;
         Ok(messaging_server)

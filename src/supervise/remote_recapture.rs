@@ -194,6 +194,7 @@ fn validate_held_schema(
 }
 
 pub(super) fn run(
+    custody_root: &SafeRoot,
     command: &ExternalAgentCommand,
     result: &CollectedResult,
     manifest: &InputManifest,
@@ -204,6 +205,7 @@ pub(super) fn run(
     if let Some(run) = TEST_RUNNER.with(|slot| {
         slot.borrow().as_ref().map(|runner| {
             run_with_runner(
+                custody_root,
                 command,
                 result,
                 manifest,
@@ -216,6 +218,7 @@ pub(super) fn run(
         return run;
     }
     run_with_runner(
+        custody_root,
         command,
         result,
         manifest,
@@ -228,6 +231,7 @@ pub(super) fn run(
 }
 
 fn run_with_runner(
+    custody_root: &SafeRoot,
     command: &ExternalAgentCommand,
     result: &CollectedResult,
     manifest: &InputManifest,
@@ -249,7 +253,8 @@ fn run_with_runner(
     if cancellation.is_cancelled() {
         bail!("SSH native recapture cancelled or assignment deadline exhausted");
     }
-    materialize_candidate(command, result, manifest, &cancellation)?;
+    materialize_candidate(custody_root, command, result, manifest, &cancellation)?;
+    custody_root.verify()?;
     if cancellation.is_cancelled() {
         bail!("SSH native recapture cancelled before local launch; tentative candidate retained");
     }
@@ -264,6 +269,7 @@ fn run_with_runner(
 }
 
 fn materialize_candidate(
+    custody_root: &SafeRoot,
     command: &ExternalAgentCommand,
     result: &CollectedResult,
     manifest: &InputManifest,
@@ -290,6 +296,14 @@ fn materialize_candidate(
         candidate::apply_candidate(&snapshot, &base, result.patch(), result.changed_paths())?;
     let candidate = snapshot.find_tree(candidate_id)?;
     let root = SafeRoot::open_existing(&command.cwd)?;
+    // Custody must survive the writable candidate and its cleanup. Neither
+    // directory may contain the other; held-root verification rejects rebinds.
+    let custody_root = custody_root.clone().require_owner_private()?;
+    custody_root.verify()?;
+    if custody_root.path().starts_with(root.path()) || root.path().starts_with(custody_root.path())
+    {
+        bail!("SSH original custody overlaps the writable candidate worktree");
+    }
     // Check every path before any change, including additions, deletions, modes,
     // symlink ancestors and hard links. Never overwrite preexisting local work.
     verify_paths(&root, &snapshot, &base, result.changed_paths())?;
@@ -349,6 +363,7 @@ fn materialize_candidate(
         }
         parent.verify()?;
         materialize_leaf(
+            &custody_root,
             &parent,
             name,
             original.as_ref(),
@@ -366,17 +381,42 @@ fn materialize_candidate(
 
 // No source name is replaced or unlinked. An entry moved after the final
 // identity check is quarantined, inspected, and restored without replacement.
-// On every error the reservation is intentionally retained for reconciliation.
+// Originals remain named outside the writable worktree even on success: an
+// editor may still hold a writable descriptor after every generation check.
+// Reconciliation must preserve/export that inode and exclude existing writers
+// before an operator can authorize retirement. Recapture never retires it.
 fn materialize_leaf(
+    custody_root: &SafeRoot,
     parent: &SafeRoot,
     name: &OsStr,
     original: Option<&RegularFileBindingGuard>,
     desired: Option<(&[u8], i32)>,
 ) -> Result<()> {
-    let reserved = parent.reserve_random_direct_child_directory("ssh-recapture-")?;
-    let slot = reserved.bind_owner_private_pinned(parent)?;
+    let custody_root = custody_root.clone().require_owner_private()?;
+    let reserved = custody_root.reserve_random_direct_child_directory("ssh-recapture-")?;
+    let slot = reserved.bind_owner_private_pinned(&custody_root)?;
     slot.sync_directory_and_parent_fenced()?;
     let work = (|| -> Result<()> {
+        let source = parent.direct_child(name)?;
+        let mut original_mode = None;
+        if let Some(original) = original {
+            original.verify()?;
+            BoundedRegularReader::read_direct_validated(parent, name, 2 * MAX_INPUT, |metadata| {
+                original_mode = Some(metadata.mode());
+                Ok(())
+            })?;
+            original.verify()?;
+        }
+        let metadata = serde_json::to_vec(&json!({
+            "version": 1,
+            "source": source,
+            "original_identity": original.map(RegularFileBindingGuard::identity),
+            "original_mode": original_mode,
+            "retirement": "operator reconciliation and writer quiescence required",
+        }))?;
+        slot.create_private_direct_child_file_held(OsStr::new("custody.json"), &metadata)?
+            .sync_all()?;
+        slot.sync_directory_pinned()?;
         let staged = if let Some((bytes, mode)) = desired {
             let file =
                 slot.create_private_direct_child_file_held(OsStr::new("candidate"), bytes)?;
@@ -512,28 +552,26 @@ fn materialize_leaf(
         } else {
             parent.ensure_direct_child_absent(name)?;
         }
-        if let Some(original) = original {
-            let held = slot.bind_owned_direct_child(
-                "original",
-                original.identity(),
-                DirectChildType::SingleLinkRegularFile,
-            )?;
-            // Only the verified original is retired, through its held descriptor
-            // and the existing private inode-verified quarantine implementation.
-            held.set_permissions_fenced(&slot, 0o600)?;
-            held.unlink_fenced(&slot)?;
-        }
+        // This is deliberately after quarantine verification and publication,
+        // where retirement used to unlink the original. No check can exclude
+        // an editor already holding a writable FD, so retain its named inode.
+        materialize_window(
+            MaterializeWindow::BeforeRetain,
+            &slot.direct_child("original")?,
+            &parent.direct_child(name)?,
+        );
         slot.verify()?;
-        Ok(())
+        custody_root.verify()?;
+        parent.sync_directory_pinned()
     })();
-    if let Err(error) = work {
-        return Err(error.context(format!(
+    // Reservation Drop performs no cleanup. Keep provenance and any original,
+    // candidate or unknown generation for the assignment's reconciliation.
+    work.with_context(|| {
+        format!(
             "SSH tentative filesystem custody retained at {}",
             slot.path().display()
-        )));
-    }
-    parent.remove_empty_reserved_direct_child_directory(reserved)?;
-    parent.sync_directory_pinned()
+        )
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -543,6 +581,7 @@ pub(crate) enum MaterializeWindow {
     AfterQuarantine,
     BeforePublish,
     AfterPublish,
+    BeforeRetain,
 }
 
 fn materialize_window(window: MaterializeWindow, staged: &Path, target: &Path) {

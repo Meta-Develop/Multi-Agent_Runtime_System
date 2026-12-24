@@ -397,6 +397,8 @@ pub struct ExternalAgentCommand {
     /// model, effort, executable, cwd, invocation, or adapter-config change fails closed.
     writable_runtime_selection: Option<WritableRuntimeSelectionEvidence>,
     live_token_grant: Option<BoundLiveTokenGrant>,
+    /// Original coordinator inputs held before SSH, independent of any local grant.
+    ssh_recapture_inputs: Option<Box<SshRecaptureInputs>>,
     pub(crate) live_budget_stop: Option<LiveBudgetStopHandle>,
     /// Parent-private reservation identity and exact Claude launch snapshot. This exists even
     /// when the ledger has no hard-token ceiling and therefore issues no live token grant.
@@ -726,6 +728,14 @@ struct BoundLiveTokenGrant {
     process_kind: Option<AssignmentProcessLaunchKind>,
     process_attempt: Option<usize>,
     process_duty: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SshRecaptureInputs {
+    input_receipts: Vec<(PathBuf, Option<String>)>,
+    command: WorktreeConfinementSnapshot,
+    native_delegation_disabled: bool,
+    managed_readonly_route: CodexManagedReadonlyRoute,
 }
 
 fn live_budget_input_receipts(
@@ -1899,6 +1909,48 @@ struct BoundClaudeReservationBinding {
 }
 
 impl ExternalAgentCommand {
+    pub(crate) fn freeze_ssh_recapture_inputs(&mut self) -> Result<(), String> {
+        if self.live_token_grant.is_some() {
+            return Err("SSH original inputs cannot be frozen from a local live grant".into());
+        }
+        if self.ssh_recapture_inputs.is_some() {
+            return self.verify_ssh_recapture_inputs();
+        }
+        let input_receipts = live_budget_input_receipts(self)?;
+        if input_receipts.iter().any(|(_, receipt)| receipt.is_none()) {
+            return Err("SSH original local input is missing before dispatch".into());
+        }
+        self.ssh_recapture_inputs = Some(Box::new(SshRecaptureInputs {
+            input_receipts,
+            command: WorktreeConfinementSnapshot::from_command(self, true),
+            native_delegation_disabled: self.codex_native_delegation_disabled,
+            managed_readonly_route: self.codex_managed_readonly_route,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn verify_ssh_recapture_inputs(&self) -> Result<(), String> {
+        let original = self
+            .ssh_recapture_inputs
+            .as_ref()
+            .ok_or("SSH local recapture lacks original pre-dispatch input receipts")?;
+        if !original.command.matches_command(self, true)
+            || original.native_delegation_disabled != self.codex_native_delegation_disabled
+            || original.managed_readonly_route != self.codex_managed_readonly_route
+            || original.input_receipts != live_budget_input_receipts(self)?
+        {
+            return Err("SSH original local command inputs changed after dispatch".into());
+        }
+        if let Some(bound) = &self.live_token_grant {
+            // Compare the actual newly captured grant, not just a fresh read.
+            // A changed input restored after resealing must still be refused.
+            if bound.input_receipts.as_ref().map_err(Clone::clone)? != &original.input_receipts {
+                return Err("SSH local live grant resealed different original inputs".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn live_cost_cancellation_scope(
         &self,
         cancellation: &ProcessCancellation,
@@ -2104,6 +2156,9 @@ impl ExternalAgentCommand {
     pub(crate) fn bound_live_token_grant(
         &self,
     ) -> Result<Option<&crate::supervise_budget::LiveTokenGrant>, String> {
+        if self.ssh_recapture_inputs.is_some() {
+            self.verify_ssh_recapture_inputs()?;
+        }
         let Some(bound) = &self.live_token_grant else {
             return Ok(None);
         };
@@ -4126,6 +4181,7 @@ impl ExternalAgentCommand {
             writable_launch_target: WritableLaunchTarget::ManagedChildWorktree,
             writable_runtime_selection: None,
             live_token_grant: None,
+            ssh_recapture_inputs: None,
             live_budget_stop: None,
             claude_reservation_binding: None,
             worktree_writable_confinement: None,
@@ -4200,6 +4256,7 @@ impl ExternalAgentCommand {
             writable_launch_target: WritableLaunchTarget::ManagedChildWorktree,
             writable_runtime_selection: None,
             live_token_grant: None,
+            ssh_recapture_inputs: None,
             live_budget_stop: None,
             claude_reservation_binding: None,
             worktree_writable_confinement: None,
@@ -4272,6 +4329,7 @@ impl ExternalAgentCommand {
             writable_launch_target: WritableLaunchTarget::ManagedChildWorktree,
             writable_runtime_selection: None,
             live_token_grant: None,
+            ssh_recapture_inputs: None,
             live_budget_stop: None,
             claude_reservation_binding: None,
             worktree_writable_confinement: None,
