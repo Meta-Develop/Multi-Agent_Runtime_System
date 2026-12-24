@@ -468,6 +468,8 @@ class MarsMacosSetupTests(unittest.TestCase):
             if '--porcelain' in argv:
                 return FakeResult(0, '')
             if 'cargo build --locked --release --bin mars' in ' '.join(argv):
+                self.assertIn('CARGO_PROFILE_RELEASE_OPT_LEVEL=1', ' '.join(argv))
+                self.assertIn('--bin mars --jobs 1', ' '.join(argv))
                 self.assertIn('env -u MARS_SOURCE_STATE -u MARS_SOURCE_REVISION', ' '.join(argv))
                 self.assertIn('run "$5" cargo build', ' '.join(argv))
                 return FakeResult(0, '')
