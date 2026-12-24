@@ -61,6 +61,38 @@ fn partial_request_cannot_extend_io_deadline() {
 }
 
 #[test]
+fn trickling_request_bytes_cannot_extend_io_deadline() {
+    let (mut server, mut client) = UnixStream::pair().unwrap();
+    let (stop, stopped) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        // Keep each inter-byte delay below the request deadline. The finite
+        // bound also lets a regressed reader finish without leaking a worker.
+        for _ in 0..120 {
+            if client.write_all(b"x").is_err() {
+                break;
+            }
+            if stopped.recv_timeout(Duration::from_millis(10))
+                != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                break;
+            }
+        }
+    });
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(300);
+    let mut body = [0; 128];
+    let result = read_exact_deadline(&mut server, &mut body, deadline);
+    let elapsed = started.elapsed();
+    let _ = stop.send(());
+    writer.join().unwrap();
+
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(&body[..3], b"xxx", "multiple partial reads must occur");
+    assert!(elapsed >= Duration::from_millis(300));
+    assert!(elapsed < Duration::from_millis(900));
+}
+
+#[test]
 fn backpressured_response_cannot_extend_io_deadline() {
     let (mut server, _client) = UnixStream::pair().unwrap();
     server.set_nonblocking(true).unwrap();

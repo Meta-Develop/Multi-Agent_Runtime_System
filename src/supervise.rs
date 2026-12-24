@@ -269,6 +269,7 @@ pub use assignment_shape::{
 mod assignment_executor;
 pub mod authored_checks;
 mod bounded_change;
+mod post_work_verification;
 #[cfg(target_os = "linux")]
 pub mod remote_cli;
 pub mod remote_execution;
@@ -489,6 +490,7 @@ mod journal_command;
 use journal::*;
 
 mod checkpoint;
+mod interactive_sessions;
 pub(crate) use checkpoint::validate_supervisor_checkpoint_migration;
 use checkpoint::*;
 
@@ -561,6 +563,7 @@ pub fn resume_supervisor_run(
     if status.lifecycle != SupervisorRunLifecycle::Finalized {
         if let Some(run) = resolve_supervisor_run(&repo, &run_id)? {
             run.verify()?;
+            interactive_sessions::recover_before_resume(&repo, &run_id)?;
             messaging_bridge::recover_supervisor_messaging_session(run.path())
                 .context("supervisor messaging resume preflight failed")?;
             run.verify()?;
@@ -643,6 +646,8 @@ pub fn resume_supervisor_awaiting_human_run(
     options: SupervisorRunOptions,
 ) -> Result<SupervisorFinalReport> {
     let repo = discover_repo_root(&options.repo)?;
+    scheduler::inspect_paused_awaiting_human_runtime(&repo, &options.run_id)?;
+    interactive_sessions::recover_before_resume(&repo, &options.run_id)?;
     let manager = WorktreeManager::new(&repo);
     let cleanliness = manager.acquire_repository_cleanliness()?;
     let runtime_model_catalog =

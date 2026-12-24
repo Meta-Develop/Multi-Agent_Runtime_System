@@ -41,6 +41,13 @@ pub(super) fn reserve_dispatch_budget_cancellable<'a>(
     cancellation: &ProcessCancellation,
 ) -> Result<DispatchBudgetAdmission<'a>> {
     let (role, runtime) = role_runtime;
+    if ledger.has_depth_budget()?
+        && runtime != SupervisorRuntime::Fake
+        && (!super::selection_bridge::depth_budget_runtime_supported(role, Some(runtime))
+            || executor.ssh_target().is_some())
+    {
+        bail!("depth allocation requires coordinator-local live token control for this dispatch");
+    }
     let live_limit = command
         .agent_lifecycle
         .as_ref()
@@ -164,6 +171,10 @@ pub(super) fn external_dispatch_may_have_started(
             && (run.process_tree.is_some() || !run.scratch_quiescence_verified()))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("the assigned depth budget has no remaining capacity for this dispatch")]
+pub(super) struct ScopedDepthBudgetStop;
+
 pub(super) fn record_budget_dispatch_refusal(
     outcome: &mut AssignmentExecutionOutcome,
     assignment: &OrchestratorAssignment,
@@ -188,7 +199,8 @@ pub(super) fn record_budget_dispatch_refusal(
                 BudgetAdmissionRefusal::MissingCostEstimate => {
                     BudgetAdmissionDenial::MissingCostEstimate
                 }
-                BudgetAdmissionRefusal::HardTokenCeiling { .. } => {
+                BudgetAdmissionRefusal::HardTokenCeiling { .. }
+                | BudgetAdmissionRefusal::DepthTokenCeiling { .. } => {
                     BudgetAdmissionDenial::HardTokenCeiling
                 }
                 BudgetAdmissionRefusal::HardCostCeiling { .. } => {
@@ -209,13 +221,22 @@ pub(super) fn record_budget_dispatch_refusal(
         .context("gate correction tracker was not initialized")?
         .escalate(denial, artifacts, &assignment.id, journal_parent_id)?;
     outcome.assignment_failed = true;
-    outcome.budget_dispatch_stopped = true;
-    let guidance = if matches!(refusal, BudgetAdmissionRefusal::MissingCostEstimate) {
-        let (runtime, command, ledger) =
-            pricing_context.context("missing pricing context for cost-estimate refusal")?;
-        operator_pricing::missing_cost_estimate_guidance(runtime, command, ledger)
-    } else {
-        "inspect the typed gate denial and run_budget report".to_string()
+    outcome.budget_dispatch_stopped |=
+        !matches!(refusal, BudgetAdmissionRefusal::DepthTokenCeiling { .. });
+    let guidance = match refusal {
+        BudgetAdmissionRefusal::MissingCostEstimate => {
+            let (runtime, command, ledger) =
+                pricing_context.context("missing pricing context for cost-estimate refusal")?;
+            operator_pricing::missing_cost_estimate_guidance(runtime, command, ledger)
+        }
+        BudgetAdmissionRefusal::DepthTokenCeiling {
+            limit,
+            committed,
+            requested,
+        } => {
+            format!("depth allocation has {committed} of {limit} tokens committed and the dispatch requires {requested}")
+        }
+        _ => "inspect the typed gate denial and run_budget report".to_string(),
     };
     outcome.findings.push(Finding {
         severity: FindingSeverity::Error,

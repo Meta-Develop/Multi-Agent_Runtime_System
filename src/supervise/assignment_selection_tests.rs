@@ -388,6 +388,180 @@ fn delegating_shape_fixture(
 }
 
 #[test]
+fn nested_initial_launches_bind_and_retain_each_sibling() -> Result<()> {
+    let _policy = bind_fixture_routing_policy()?;
+    let (mut plan, shapes, parent_shape) = delegating_shape_fixture(false, true)?;
+    let catalog = codex_catalog()?;
+    let resolution = initialize_supervisor_selection_with_shapes(
+        &mut plan,
+        SupervisorRuntime::Codex,
+        &catalog,
+        &test_admission(),
+        &AdvertisedCatalogSet::empty(),
+        Some(&default_resolved_profile()),
+        SupervisorQuotaSelectionInput::default(),
+        None,
+        &[],
+        None,
+        &shapes,
+    )?;
+    let initial = resolution
+        .automatic_state
+        .context("validated selector state")?;
+    let parent = &plan.assignments[0];
+    let parent_policy =
+        super::super::scheduler::assignment_policy_after_completed_settlement_for_test(
+            initial.clone(),
+            parent,
+            &RunBudgetLedger::new(RunBudgetLimits::default())?.report()?,
+            &plan,
+            &catalog,
+            SupervisorRuntime::Codex,
+        )?;
+    let mut events = parent_policy.selector_decisions.clone();
+    let mut identities = BTreeSet::new();
+    let mut retry = Vec::new();
+    for worker in &parent.worker_assignments {
+        let mut worker_policy = parent_policy.clone();
+        let selected =
+            super::super::assignment_execution::reselect_nested_worker_for_initial_launch(
+                SupervisorRuntime::Codex,
+                &catalog,
+                &mut worker_policy,
+                &parent.id,
+                &worker.id,
+                1,
+            )?;
+        let [event] = selected.as_slice() else {
+            bail!("Worker must have one launch decision")
+        };
+        let identity = event
+            .provenance
+            .normalized_input
+            .assignment_shape_identity
+            .as_ref()
+            .context("exact Worker shape")?;
+        assert_ne!(identity, parent_shape.identity());
+        assert!(identities.insert(identity.clone()));
+        shapes.validate_nested_worker_event(&parent.id, &worker.id, event)?;
+        let selected_candidate = &event
+            .provenance
+            .choice
+            .as_ref()
+            .context("Worker choice")?
+            .candidate;
+        assert_eq!(
+            worker_policy.selected_runtime_for(AgentRole::Worker),
+            Some(runtime_from_name(&selected_candidate.runtime)?)
+        );
+        assert_eq!(
+            event.provenance.normalized_task.authority_role,
+            AuthorityRole::TerminalLeaf
+        );
+        events.extend(selected);
+        if retry.is_empty() {
+            retry = super::super::vibe_worker::reselect_capacity_worker_with_policy(
+                SupervisorRuntime::Codex,
+                &catalog,
+                &mut worker_policy,
+                &parent.id,
+                &worker.id,
+                1,
+            )?;
+        }
+    }
+    let rows = build_assignment_selection_ledger(&plan, &events, SupervisorRuntime::Codex);
+    for worker in &parent.worker_assignments {
+        let row = rows
+            .iter()
+            .find(|row| row.assignment_id == format!("{}::{}", parent.id, worker.id))
+            .context("separate Worker launch row")?;
+        assert_eq!(row.selection_source, AssignmentSelectionSource::Automatic);
+        assert!(row.selected_model.is_some() && row.selected_reasoning_effort.is_some());
+    }
+    let mut refused = events[parent_policy.selector_decisions.len()].clone();
+    let mut input = refused.provenance.normalized_input.clone();
+    input
+        .constraints
+        .forbidden_runtimes
+        .extend(input.catalogs.iter().map(|catalog| catalog.runtime.clone()));
+    refused.provenance = select_with_live_switch_cost_for_policy(
+        &input,
+        refused.provenance.routing_policy.as_ref(),
+    )?;
+    assert_eq!(refused.provenance.status, DecisionStatus::FailClosed);
+    let mut refused_events = parent_policy.selector_decisions.clone();
+    refused_events.push(refused.clone());
+    let rows = build_assignment_selection_ledger(&plan, &refused_events, SupervisorRuntime::Codex);
+    let refused_row = rows
+        .iter()
+        .find(|row| {
+            row.assignment_id == format!("{}::{}", parent.id, parent.worker_assignments[0].id,)
+        })
+        .context("exact Worker refusal row")?;
+    assert!(refused_row.selected_model.is_none() && refused_row.evidence_gap.is_some());
+    initial
+        .clone()
+        .commit_completed_selection_events_for_assignment(
+            SupervisorRuntime::Codex,
+            Some(&parent.id),
+            None,
+            &refused_events,
+        )?;
+    assert_eq!(retry.len(), 1);
+    events.extend(retry);
+    let mut manager = initial;
+    manager.commit_completed_selection_events_for_assignment(
+        SupervisorRuntime::Codex,
+        Some(&parent.id),
+        None,
+        &events,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn depth_budget_requires_a_runtime_with_live_token_control() -> Result<()> {
+    use crate::optimizer::depth_decision::DepthBudgetSplit;
+    use crate::supervise_budget::{DepthBudgetScope, DepthRuntimeBudget};
+    let ledger = RunBudgetLedger::new(RunBudgetLimits {
+        hard_tokens: Some(100),
+        ..Default::default()
+    })?;
+    let mut input = selection::selection_test_base_input();
+    let mut claude = input.catalogs[0].clone();
+    claude.runtime = runtime_name(SupervisorRuntime::ClaudeCode).into();
+    input.catalogs[0].runtime = "vibe".into();
+    input.catalogs.push(claude);
+    constrain_depth_budget_runtimes(&mut input, AgentRole::Worker, Some(&ledger))?;
+    assert!(!input.constraints.forbidden_runtimes.contains("vibe"));
+    ledger.configure_depth_budget(DepthRuntimeBudget {
+        split: DepthBudgetSplit {
+            depth: 1,
+            parent_budget_tokens: 100,
+            required_tokens: 100,
+            levels: Vec::new(),
+            reserve_tokens: 0,
+        },
+        scopes: vec![DepthBudgetScope {
+            level: 1,
+            role: AgentRole::Worker,
+            task_ids: vec!["test-worker".into()],
+            parent_id: None,
+            tokens: 100,
+        }],
+        reservations: BTreeMap::new(),
+    })?;
+    constrain_depth_budget_runtimes(&mut input, AgentRole::Worker, Some(&ledger))?;
+    assert!(input.constraints.forbidden_runtimes.contains("vibe"));
+    assert!(input
+        .constraints
+        .forbidden_runtimes
+        .contains(runtime_name(SupervisorRuntime::ClaudeCode)));
+    Ok(())
+}
+
+#[test]
 fn delegating_assignment_shapes_bind_nested_workers_on_initial_dispatch_and_degrade() -> Result<()>
 {
     let _policy = bind_fixture_routing_policy()?;

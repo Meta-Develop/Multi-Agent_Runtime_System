@@ -258,16 +258,22 @@ policy.
 Doctor also reports whether `limactl`, `orb` and `ssh` exist at fixed paths;
 presence is not qualification.
 
-Run the whole workflow on Linux, following the
-[interim supported route](qualification/macos.md#interim-supported-route):
-Option A uses a new local Linux VM, and Option B signs in to a Linux host over
-SSH. The route has not been run on a physical Mac. Separately, supervised remote
+To submit from a Mac, provision an isolated guest with the
+[scripted Lima setup](qualification/macos.md#scripted-lima-helpers) and run
+`mars doctor` from the host. The Linux coordinator applies the same containment,
+review, and candidate gates as a direct Linux launch. The
+[manual Linux route](qualification/macos.md#interim-supported-route) is also
+available in a dedicated VM or over SSH. Separately, supervised remote
 SSH orchestration using `--ssh-trust TRUST.json` currently binds only on Linux
 coordinator hosts: `src/cli.rs` rejects the option on non-Linux hosts with
 `supervised SSH requires Linux`. It is subject to the existing [supervised SSH
 limitations and qualification gates](qualification/supervised-ssh.md): it is
 candidate-only and not qualified. Neither route grants local macOS writable
 admission or establishes native macOS `--ssh-trust` binding.
+
+For host-backed Claude runs, the Lima relay expires one hour after it starts,
+or when the host OAuth access token expires, whichever comes first. Each
+assignment's deadline must fit within the relay's remaining lifetime.
 
 ## Stateless WSL2 Storage Policy (< 5 GiB)
 
@@ -1109,6 +1115,47 @@ PYPLAN
 
 Generated assignment ids can differ from the shipped plan. Do not substitute a
 new task into hash-bound notes or edit assessment scores/digests by hand.
+
+#### Goals without a check known before launch
+
+An ordinary goal can also pass pre-claim when it names every target file itself,
+for example `Make scripts/deploy.sh quieter.` Goal lowering then attaches a typed
+`post_work_verification` contract and the pre-claim record says
+`clear_verification_path=deferred`. All of these conditions apply:
+
+- The goal lowers to one workstream with at most 16 files. Every path-like word is
+  an exact tracked path or a bare name that only one file has. Inferred files,
+  directories, glob patterns and missing files do not qualify.
+- Each file is the object of a direct English edit instruction, such as
+  `Update <file> to ...`, `Fix ... in <file>` or `In <file>, add ...`. After the file
+  list, the sentence may only end or go on with `to`, `with`, `for` or `so that`. Every
+  other sentence must be an edit instruction too, and must not refer back to a file
+  (`the second one`, `it`). Questions, dry runs, status requests, and work described in
+  a document (`Implement the plan in PLAN.md`) do not qualify. A goal that contains
+  negation, exclusion, deferral, comparison or example wording (`no`, `not`, `only`,
+  `keep`, `instead of`, `for example`) parks as a whole, even if the wording is harmless.
+  The exact sentence `Do not change any other file.` is allowed.
+- At least one assignment has no check known before launch. A goal on a test file, on a
+  file that a test imports, or on a Rust file with its own test module keeps the ordinary
+  `clear_verification_path=yes` route and gets no contract. A destructive goal on such a
+  Rust file still gets one, because its planning root has no known check.
+- Each file is a clean, tracked, readable regular file, and the acquired risk
+  evidence covers exactly those files without errors.
+- The contract matches the complete requested plan (ids, phases, roles, paths and
+  task hashes). An altered or extra assignment parks. A simulation cannot use it.
+
+Before review, the parent rejects the candidate unless the diff is nonempty and in
+scope, every reported validation succeeded, and one of them exactly matches a
+journaled command that exited 0 on the final content. For changes to anything except
+prose documents, that command must be a recognized test, lint, type-check, build or
+syntax-check command (for example `cargo test`, `pytest`, `bash -n <file>`,
+`shellcheck <file>` or `make test`) or a repository test script. Unrecognized programs
+and options, inline code, tools outside standard `bin` directories, and checks in another
+directory do not count. `make <target>` does not count if a file or directory with the
+target's name exists. In an inline shell script, the exit status must prove that every
+check passed, and only read-only commands may stand next to a check.
+A rejected candidate is not retried. This floor proves that a check ran, not that it
+is sufficient: every configured review lens still runs and can reject the candidate.
 
 The verification path is to preserve the original README bytes, append the
 single literal line with a terminating newline, run `git diff --check`, and

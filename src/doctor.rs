@@ -29,6 +29,8 @@ struct Snapshot {
     storage: crate::host_storage::StorageReport,
     windows_wsl: Option<crate::host_storage::WslRoute>,
     macos_route: Option<crate::host_storage::MacOsRoute>,
+    /// Present only when the tmux execution backend is explicitly enabled.
+    execution_backend: Option<Check>,
 }
 
 fn collect(repo: &Path, bound: Option<&git2::Repository>) -> Snapshot {
@@ -75,6 +77,7 @@ fn collect(repo: &Path, bound: Option<&git2::Repository>) -> Snapshot {
                 None
             }
         },
+        execution_backend: collect_execution_backend(),
         macos_route: {
             #[cfg(target_os = "macos")]
             {
@@ -86,6 +89,24 @@ fn collect(repo: &Path, bound: Option<&git2::Repository>) -> Snapshot {
             }
         },
     }
+}
+
+/// Readiness of the opt-in tmux execution backend. The row exists only when
+/// `MARS_EXECUTION_BACKEND=tmux` selects it, so the default doctor schema and
+/// exit status do not depend on tmux being installed.
+fn collect_execution_backend() -> Option<Check> {
+    if std::env::var("MARS_EXECUTION_BACKEND").ok()?.as_str() != "tmux" {
+        return None;
+    }
+    Some(match crate::execution_backend::tmux_readiness() {
+        Ok(reason) => check("execution_backend_tmux", Status::Pass, &reason, ""),
+        Err(error) => check(
+            "execution_backend_tmux",
+            Status::Fail,
+            &first_line_reason(error),
+            "install tmux 3.2 or newer (apt install tmux, brew install tmux) or set MARS_TMUX_BIN to its absolute path; unset MARS_EXECUTION_BACKEND to skip this check",
+        ),
+    })
 }
 
 pub(crate) fn collect_catalog(repo: &Path) -> Option<Check> {
@@ -276,6 +297,9 @@ struct Report {
     has_failures: bool,
     checks: Vec<Check>,
     storage: crate::host_storage::StorageReport,
+    #[cfg(target_os = "linux")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lima_cam: Option<crate::macos_vm_cam::DoctorObservation>,
 }
 
 fn evaluate(snapshot: &Snapshot) -> Report {
@@ -471,10 +495,11 @@ fn evaluate(snapshot: &Snapshot) -> Report {
                     .collect::<Vec<_>>()
                     .join("; ")
             ),
-            "run the entire workflow on a Linux coordinator with systemd and cgroup v2, in a VM or on a Linux host. Qualify the Linux route separately using \"Interim supported route\" in docs/qualification/macos.md. Use --ssh-trust only from a qualified Linux coordinator. Native macOS writable containment requires a reviewed Darwin backend",
+            "set up an isolated Lima guest and run mars doctor from macOS, or run the entire workflow on a Linux coordinator with systemd and cgroup v2. Qualify the Linux route separately using \"Interim supported route\" in docs/qualification/macos.md. Use --ssh-trust only from a qualified Linux coordinator. Native macOS writable containment requires a reviewed Darwin backend",
         );
         storage.observations.macos_route = Some(route.clone());
     }
+    checks.extend(snapshot.execution_backend.clone());
     Report {
         schema_version: 2,
         scope: "default_codex_host_prerequisites",
@@ -482,6 +507,8 @@ fn evaluate(snapshot: &Snapshot) -> Report {
             || storage.has_failures,
         checks,
         storage,
+        #[cfg(target_os = "linux")]
+        lima_cam: None,
     }
 }
 
@@ -523,13 +550,28 @@ fn render(report: &Report, json: bool, output: &mut impl Write) -> Result<()> {
             output,
             "{failures} FAIL rows; readiness incomplete: WARN rows were not checked"
         )?;
+        #[cfg(target_os = "linux")]
+        if let Some(cam) = &report.lima_cam {
+            writeln!(
+                output,
+                "Lima CAM metadata received for {} (binding {}, selection revision {}, catalog {}), execution support {:?}",
+                cam.provider_id,
+                cam.binding_sha256,
+                cam.selection_revision,
+                cam.catalog_sha256.as_deref().unwrap_or("unobserved"),
+                cam.execution_support,
+            )?;
+        }
     }
     Ok(())
 }
 
 fn write_report(snapshot: &Snapshot, json: bool, output: &mut impl Write) -> Result<()> {
-    let report = evaluate(snapshot);
-    render(&report, json, output)?;
+    write_evaluated_report(&evaluate(snapshot), json, output)
+}
+
+fn write_evaluated_report(report: &Report, json: bool, output: &mut impl Write) -> Result<()> {
+    render(report, json, output)?;
     output.flush()?;
     ensure!(
         !report.has_failures,
@@ -557,18 +599,22 @@ fn open_bound_checkout(repo: &Path, expected: &str) -> Result<git2::Repository> 
 }
 
 pub(crate) fn run(repo: &Path, json: bool, expected: Option<&str>) -> Result<()> {
-    let bound = match expected
+    let bound = bound_checkout_or_exit(repo, expected)?;
+    write_report(&collect(repo, bound.as_ref()), json, &mut std::io::stdout())
+}
+
+fn bound_checkout_or_exit(repo: &Path, expected: Option<&str>) -> Result<Option<git2::Repository>> {
+    match expected
         .map(|identity| open_bound_checkout(repo, identity))
         .transpose()
     {
-        Ok(bound) => bound,
+        Ok(bound) => Ok(bound),
         Err(error) if error.is::<CheckoutChanged>() => {
             eprintln!("mars doctor: {error:#}");
             std::process::exit(EXIT_CHECKOUT_CHANGED);
         }
-        Err(error) => return Err(error),
-    };
-    write_report(&collect(repo, bound.as_ref()), json, &mut std::io::stdout())
+        Err(error) => Err(error),
+    }
 }
 
 /// Renders the report for the verified checkout and returns the FAIL row IDs
@@ -594,6 +640,19 @@ fn failing_ids(report: &Report) -> Vec<&'static str> {
         .filter(|row| row.status == Status::Fail)
         .map(|row| row.id)
         .collect()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_with_lima_cam_observation(
+    repo: &Path,
+    json: bool,
+    expected: Option<&str>,
+) -> Result<()> {
+    let bound = bound_checkout_or_exit(repo, expected)?;
+    let observation = crate::macos_vm_cam::read_doctor_observation(std::io::stdin().lock())?;
+    let mut report = evaluate(&collect(repo, bound.as_ref()));
+    report.lima_cam = Some(observation);
+    write_evaluated_report(&report, json, &mut std::io::stdout())
 }
 
 #[cfg(test)]
@@ -674,6 +733,7 @@ pub(crate) mod tests {
             storage: crate::host_storage::not_checked(),
             windows_wsl: None,
             macos_route: None,
+            execution_backend: None,
         }
     }
 
@@ -758,6 +818,40 @@ pub(crate) mod tests {
         let mut snapshot = healthy_doctor_snapshot();
         snapshot.storage = storage;
         evaluate(&snapshot)
+    }
+
+    #[test]
+    fn doctor_tmux_backend_row_is_opt_in_and_failing_when_enabled_but_unusable() {
+        let mut snapshot = healthy_doctor_snapshot();
+        assert!(evaluate(&snapshot)
+            .checks
+            .iter()
+            .all(|row| row.id != "execution_backend_tmux"));
+
+        snapshot.execution_backend = Some(check(
+            "execution_backend_tmux",
+            Status::Pass,
+            "tmux 3.6 at /usr/bin/tmux",
+            "",
+        ));
+        let report = evaluate(&snapshot);
+        let row = report.checks.last().unwrap();
+        assert_eq!(row.id, "execution_backend_tmux");
+        assert!(!report.has_failures);
+
+        snapshot.execution_backend = Some(check(
+            "execution_backend_tmux",
+            Status::Fail,
+            "tmux was not found",
+            "install tmux",
+        ));
+        let report = evaluate(&snapshot);
+        assert!(report.has_failures);
+        let mut text = Vec::new();
+        render(&report, false, &mut text).unwrap();
+        assert!(String::from_utf8(text)
+            .unwrap()
+            .contains("FAIL execution_backend_tmux: tmux was not found; remedy: install tmux"));
     }
 
     #[test]

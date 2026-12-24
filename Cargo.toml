@@ -57,8 +57,10 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2.5.9"
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 coding_agent_manager_lib = { path = "account-manager/core", package = "coding-agent-manager", version = "0.1.0", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 # Already used by git2; expose its fixed-buffer decoder for untrusted binary patches.
 libz-sys = { version = "1.1.33", default-features = false }
 

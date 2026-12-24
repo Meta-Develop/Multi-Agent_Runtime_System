@@ -31,7 +31,7 @@ pub(super) struct AssignmentBinding {
 }
 
 impl AssignmentBinding {
-    fn from_assignment(a: &OrchestratorAssignment) -> Result<Self> {
+    pub(super) fn from_assignment(a: &OrchestratorAssignment) -> Result<Self> {
         Ok(Self {
             id: a.id.clone(),
             phase: a.phase,
