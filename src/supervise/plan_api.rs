@@ -1084,6 +1084,7 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
     let explicit_new_file_workstream = authoritative_new_file_workstream_id(&proposal);
     let explicit_existing_file_edit_workstream =
         authoritative_existing_file_edit_workstream_id(&proposal);
+    let names_complete_scope = goal_spec_proposal_admits_task_routing_assessment(&proposal);
 
     let spec_fragment_ids = proposal
         .fragments
@@ -1242,6 +1243,9 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
         &assignment_schedule,
         &declared_dependencies,
     )?;
+    if let Some(repo) = repo.filter(|_| names_complete_scope) {
+        post_work_verification::attach(repo, &mut assignments);
+    }
     let plan = SupervisorPlan {
         version: SUPERVISOR_SCHEMA_VERSION,
         task,
@@ -5727,6 +5731,7 @@ fn parse_supervisor_plan_with_effective_transform(
     let assignment_metadata = assignment_metadata_from_plan_value(&value, &plan)?;
     validate_authored_check_metadata(&plan, &assignment_metadata)?;
     bounded_change::validate_plan(repo, &plan, plan_metadata.bounded_code_change.as_ref())?;
+    post_work_verification::validate_plan(&plan)?;
     if plan_metadata.bounded_code_change.is_some()
         && (plan_metadata.execution_target.is_some()
             || plan_metadata.evidence_only_reaudit.is_some()

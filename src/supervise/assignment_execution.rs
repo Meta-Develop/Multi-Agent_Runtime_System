@@ -10973,6 +10973,13 @@ fn execute_supervisor_assignment_inner(
                     pre_auditor_candidate.as_ref(),
                     &mut child_report,
                 )?;
+                child_gate_terminal |= !post_work_verification::check_candidate(
+                    context,
+                    &preflight,
+                    pre_auditor_candidate.as_ref(),
+                    &review_worker_journals,
+                    &mut child_report,
+                );
             }
             let parent_held_out =
                 if let Some(authority) = &context.assignment_metadata.parent_validation {

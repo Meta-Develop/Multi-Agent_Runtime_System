@@ -32,9 +32,9 @@ use active_session::{
     execute_with_serial_active_session_monitor, SchedulerActiveSessionGate,
     ACTIVE_SESSION_ADMISSION_POLL, ACTIVE_SESSION_CANCELLATION_POLL,
 };
-pub(super) use preclaim::assignment_requires_file_change;
 #[cfg(test)]
 use preclaim::evaluate_preclaim_viability;
+pub(super) use preclaim::{assignment_requires_file_change, verification_known_before_launch};
 use preclaim::{
     parked_preclaim_outcome, persist_preclaim_decision, preclaim_assignment, PreclaimDecision,
     PreclaimRunEvidence,

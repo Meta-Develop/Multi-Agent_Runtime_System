@@ -1359,6 +1359,8 @@ fn render_direct_terminal_worker_prompt(
             )
         })
         .unwrap_or_default();
+    let post_work_guidance = post_work_verification::declaration(assignment)?
+        .map_or("", |_| post_work_verification::WORKER_GUIDANCE);
     let prompt = format!(
         r#"{cacheable_prefix}{runtime_guidance}{role_prefix}{field_guide_section}{instruction_profile_section}
 
@@ -1374,7 +1376,7 @@ Direct-worker assignment context:
 - Execution journal path: {journal_path}
 - Exact WorkerReport output-last-message path: {report_path}
 - WorkerReport schema path: {worker_schema_path}
-
+{post_work_guidance}
 Declared role selection:
 - Direct worker runtime: {launch_runtime}
 - Direct worker model: {worker_model}
@@ -1405,6 +1407,7 @@ Direct worker assignment JSON:
         journal_path = journal_path.display(),
         report_path = report_path.display(),
         worker_schema_path = worker_schema_path.display(),
+        post_work_guidance = post_work_guidance,
         launch_runtime = launch_runtime.as_str(),
         worker_model = worker_model.as_deref().unwrap_or("<runtime default>"),
         worker_reasoning_effort = worker_reasoning_effort
