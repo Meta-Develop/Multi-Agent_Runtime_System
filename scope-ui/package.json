@@ -2,7 +2,7 @@
   "name": "mars-scope-ui",
   "private": true,
   "type": "module",
-  "description": "MARS Desktop loopback web client for Scope. No runtime dependencies.",
+  "description": "Loopback web client for MARS Scope. No runtime dependencies.",
   "engines": {
     "node": "22.x"
   },
