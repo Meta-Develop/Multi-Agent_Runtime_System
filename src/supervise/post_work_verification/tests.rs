@@ -182,6 +182,7 @@ fn floor(
 ) -> Result<()> {
     verify_floor(
         &words(allowed),
+        &journal.repo,
         &paths(changed),
         validations,
         Some(&journal.evidence()),
@@ -267,6 +268,7 @@ fn empty_unjournaled_and_failed_validation_are_rejected() {
     ] {
         assert!(verify_floor(
             &words(&[SCRIPT]),
+            &journal.repo,
             &paths(&[SCRIPT]),
             &passed(&check),
             journal_evidence.as_ref(),
@@ -333,14 +335,39 @@ fn code_validated_only_by_git_or_inert_commands_is_rejected() {
     }
 }
 
+/// The nonexistent worktree of commands that are judged without running them.
+const WORKTREE: &str = "/work/tree";
+
 fn is_check(command: &[&str]) -> bool {
-    is_real_check(&words(command), 0)
+    is_real_check(&words(command), Path::new(WORKTREE), 0)
 }
 
 #[test]
 fn recognized_checks_are_accepted() {
     for check in [
         &["cargo", "test", "--lib", "foo"][..],
+        &["cargo", "test", "--locked", "--lib", "foo"],
+        &[
+            "cargo",
+            "test",
+            "-p",
+            "core",
+            "--",
+            "--nocapture",
+            "--exact",
+            "a::b",
+        ],
+        &["cargo", "test", "--", "--test-threads=1"],
+        &["cargo", "test", "--target-dir", "/tmp/target"],
+        &[
+            "cargo",
+            "clippy",
+            "--locked",
+            "--no-deps",
+            "-j4",
+            "--",
+            "-Dwarnings",
+        ],
         &["cargo", "+stable", "nextest", "run"],
         &["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
         &["cargo", "fmt", "--all", "--", "--check"],
@@ -349,7 +376,17 @@ fn recognized_checks_are_accepted() {
         &["nix", "develop", "-c", "bash", "-lc", "cargo check"],
         &["pytest", "tests/test_a.py"],
         &["pytest", "-qv", "tests"],
-        &["/repo/.venv/bin/pytest"],
+        &["pytest", "/work/tree/tests/test_a.py"],
+        &["pytest", "-x", "-k", "foo", "--tb=short", "--maxfail", "1"],
+        &["/usr/bin/python3", "-m", "pytest"],
+        &["/bin/bash", "-n", SCRIPT],
+        &["/usr/local/bin/pytest"],
+        &["/opt/homebrew/bin/shellcheck", SCRIPT],
+        &["/run/current-system/sw/bin/pytest"],
+        &[
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-ruff-0.6/bin/ruff",
+            "check",
+        ],
         &["python3", "-m", "pytest", "-q"],
         &["python3", "-m", "py_compile", "tools/report.py"],
         &[
@@ -371,14 +408,24 @@ fn recognized_checks_are_accepted() {
         &["sh", "-n", "scripts/a.sh"],
         &["go", "test", "-v", "./..."],
         &["go", "vet", "./..."],
+        &["go", "test", "-race", "-count=1", "-run", "TestA", "./..."],
+        &["go", "build", "-o", "/dev/null", "./..."],
         &["npm", "test"],
         &["npm", "run", "lint"],
         &["pnpm", "typecheck"],
+        &["npm", "test", "--", "--run", "src/a.test.ts"],
         &["npx", "tsc", "--noEmit"],
+        &["tsc", "-p", "web", "--incremental", "false"],
+        &["jest", "--ci", "src/a.test.js"],
+        &["vitest", "run", "src"],
+        &["vitest", "--run"],
+        &["flake8", "--max-line-length=100", "tools"],
+        &["black", "--check", "."],
+        &["prettier", "--check", "web"],
         &["node", "--test"],
         &["node", "--check", "web/app.js"],
         &["make", "test"],
-        &["make", "-C", "sub", "-j4", "check"],
+        &["make", "-j4", "check"],
         &["ctest", "-V"],
         &["ruby", "-c", "lib/a.rb"],
         &["perl", "-wc", "lib/a.pl"],
@@ -389,8 +436,21 @@ fn recognized_checks_are_accepted() {
         &["./scripts/test.sh"],
         &["bash", "scripts/tests/deploy.sh"],
         &["bash", "-lc", "python3 -m pytest -q && git diff --check"],
-        &["bash", "-c", "cd tools && FOO=bar pytest >/dev/null 2>&1"],
-        &["bash", "-c", "cd tools; pytest"],
+        &[
+            "bash",
+            "-c",
+            "git status --short && FOO=bar pytest >/dev/null 2>&1",
+        ],
+        &[
+            "bash",
+            "-c",
+            "git log --oneline -n 1; git show --stat HEAD; pytest",
+        ],
+        &[
+            "bash",
+            "-c",
+            "git rev-parse HEAD && git diff --check -- tools && pytest",
+        ],
         &[
             "bash",
             "-c",
@@ -441,6 +501,230 @@ fn a_check_whose_failure_can_be_hidden_is_rejected() {
     }
     assert!(!is_check(&["bash", "-o", "noexec", "-c", "pytest"]));
     assert!(!is_check(&["bash", "-nc", "pytest"]));
+}
+
+#[test]
+fn a_script_that_can_check_other_content_is_rejected() {
+    for script in [
+        "git stash -q && bash -n scripts/deploy.sh && git stash pop -q",
+        "set -e; git stash; pytest; git stash pop",
+        "git checkout HEAD~1 && pytest && git checkout -",
+        "git switch other && pytest && git switch -",
+        "git restore . && pytest",
+        "git reset --hard && pytest",
+        "git clean -fdx && pytest",
+        "git apply -R /tmp/p && pytest && git apply /tmp/p",
+        "git am x && pytest",
+        "git merge x && pytest",
+        "git rebase x && pytest",
+        "git cherry-pick x && pytest",
+        "git worktree add ../x && pytest",
+        "git -C /other/checkout diff && pytest",
+        "git -c alias.diff=stash diff && pytest",
+        "git diff --output=scripts/deploy.sh && pytest",
+        "git && pytest",
+        "cd /other/checkout && cargo test",
+        "cd tools && pytest",
+        "cd tools; pytest",
+        "pushd /other && pytest && popd",
+        "popd && pytest",
+        "env -C /other pytest",
+        "make -C /other test",
+        "mkdir test && make test",
+        "cp a b && pytest && cp c b",
+        "cat /tmp/good >scripts/deploy.sh && bash -n scripts/deploy.sh",
+        "echo ok >> scripts/deploy.sh && pytest",
+        "echo ok >&scripts/deploy.sh && pytest",
+        "echo ok 1>scripts/deploy.sh && pytest",
+    ] {
+        assert!(!is_check(&["bash", "-c", script]), "{script}");
+    }
+    for command in [
+        &["pytest", "/other/checkout/tests"][..],
+        &["pytest", "../other/tests"],
+        &["pytest", "~/other/tests"],
+        &["pytest", "@args.txt"],
+        &["bash", "-n", "/other/deploy.sh"],
+        &["cargo", "test", "--manifest-path", "/other/Cargo.toml"],
+        &["cargo", "test", "--manifest-path=../other/Cargo.toml"],
+        &["cargo", "-C", "/other", "test"],
+        &["go", "test", "-C", "/other", "./..."],
+        &["go", "test", "-overlay=x.json", "./..."],
+        &["go", "test", "-o", "x", "-count=0"],
+        &["npm", "--prefix", "/other", "test"],
+        &["make", "-C", "sub", "test"],
+        &["make", "-f", "other.mk", "test"],
+        &["env", "-C", "/other", "pytest"],
+        &["ruby", "-c", "/other/a.rb"],
+        &["jq", "empty", "/other/config.json"],
+    ] {
+        assert!(!is_check(command), "{command:?}");
+    }
+}
+
+#[test]
+fn only_tools_from_standard_directories_are_trusted() {
+    for program in [
+        "/tmp/bin/pytest",
+        "/repo/.venv/bin/pytest",
+        ".venv/bin/pytest",
+        "bin/pytest",
+        "./pytest",
+        "/usr/bin/../../tmp/bin/pytest",
+        "/nix/store/bin/pytest",
+        "/nix/store/x/bin/pytest",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-a/b/bin/pytest",
+        "/nix/store/../../tmp/bin/pytest",
+    ] {
+        assert!(!is_check(&[program]), "{program}");
+    }
+}
+
+#[test]
+fn make_counts_only_when_its_target_does_not_exist() {
+    let fixture = fixture();
+    let makes = |target: &str| is_real_check(&words(&["make", target]), &fixture.repo, 0);
+    for target in ["test", "tests", "check", "lint"] {
+        assert!(makes(target), "{target}");
+    }
+    fs::create_dir(fixture.repo.join("test")).expect("test directory");
+    fs::create_dir(fixture.repo.join("tests")).expect("tests directory");
+    fs::write(fixture.repo.join("lint"), "").expect("lint file");
+    for (target, expected) in [
+        ("test", false),
+        ("tests", false),
+        ("lint", false),
+        ("check", true),
+    ] {
+        assert_eq!(makes(target), expected, "{target}");
+    }
+    let nested = words(&["bash", "-c", "make check test"]);
+    assert!(!is_real_check(&nested, &fixture.repo, 0));
+
+    // The floor looks at the real candidate worktree.
+    let mut journal = Journal::new(&fixture.repo);
+    journal.edit(SCRIPT, "echo changed\n");
+    journal.run(&["make", "test"], 0);
+    journal.run(&["make", "check"], 0);
+    let judge = |command: &[&str]| floor(&journal, &[SCRIPT], &[SCRIPT], &passed(command));
+    assert!(error(judge(&["make", "test"])).contains("code changes need a check"));
+    judge(&["make", "check"]).expect("target without a file");
+}
+
+#[test]
+fn unlisted_tool_options_are_rejected() {
+    for command in [
+        &["cargo", "clippy", "--explain", "clippy::all"][..],
+        &["cargo", "clippy", "--fix"],
+        &["cargo", "clippy", "-V"],
+        &["cargo", "test", "--no-run"],
+        &["cargo", "test", "--", "--ignored"],
+        &["cargo", "test", "--config", "target.x.runner='true'"],
+        &["cargo", "build", "--print", "cfg"],
+        &[
+            "cargo",
+            "fmt",
+            "--check",
+            "--",
+            "--config",
+            "disable_all_formatting=true",
+        ],
+        &["cargo", "nextest", "list"],
+        &["ruff", "check", "-e", "."],
+        &["ruff", "check", "--fix", "."],
+        &["ruff", "check", "--diff", "."],
+        &["ruff", "check", "--add-noqa", "."],
+        &["ruff", "check", "--show-settings", "."],
+        &["ruff", "check", "--config", "exclude=['*']", "."],
+        &["ruff", "format", "--check", "-e", "."],
+        &["ruff", "format", "--check", "--exit-zero", "."],
+        &["pytest", "--collectonly"],
+        &["pytest", "--collect"],
+        &["pytest", "--funcargs"],
+        &["pytest", "--fixtures"],
+        &["pytest", "--markers"],
+        &["pytest", "--cache-show"],
+        &["pytest", "--setup-plan"],
+        &["pytest", "--setup-only"],
+        &["pytest", "--setup-show"],
+        &["pytest", "--trace-config"],
+        &["pytest", "--override-ini", "addopts=--co"],
+        &["pytest", "-o", "addopts=--co"],
+        &["pytest", "-c", "other.ini"],
+        &["pytest", "-p", "no:python"],
+        &["pytest", "-k", "--co"],
+        &["pytest", "-k"],
+        &["python3", "-m", "pytest", "--collectonly"],
+        &["python3", "-O", "-m", "pytest"],
+        &["env", "PYTHONOPTIMIZE=1", "pytest"],
+        &["python3", "-m", "unittest", "--help"],
+        &["tsc", "--all"],
+        &["tsc", "--noEmit", "--noCheck"],
+        &["tsc", "--showConfig"],
+        &["tsc", "--listFilesOnly"],
+        &["tsc", "--init"],
+        &["tsc", "--build", "--clean"],
+        &["jest", "--clearCache"],
+        &["jest", "--showConfig"],
+        &["jest", "--listTests"],
+        &["jest", "--init"],
+        &["jest", "-u"],
+        &["jest", "--updateSnapshot"],
+        &["jest", "--passWithNoTests"],
+        &["jest", "--config", "{\"passWithNoTests\":true}"],
+        &["vitest", "--passWithNoTests"],
+        &["vitest", "list"],
+        &["vitest", "--run", "list"],
+        &["flake8", "--bug-report"],
+        &["flake8", "--exit-zero"],
+        &["go", "vet", "-flags"],
+        &["go", "vet", "-json", "./..."],
+        &["go", "vet", "-n", "./..."],
+        &["go", "test", "-count", "0", "./..."],
+        &["go", "test", "-h"],
+        &["go", "version"],
+        &["go", "list", "./..."],
+        &["make", "-q", "test"],
+        &["make", "--question", "test"],
+        &["make", "-p", "test"],
+        &["make", "--print-data-base", "test"],
+        &["black", "--check"],
+        &["prettier", "--check", "--ignore-unknown", SCRIPT],
+        &["npm", "test", "--ignore-scripts"],
+        &["npm", "test", "--script-shell=/usr/bin/true"],
+        &["npm", "test", "--", "--listTests"],
+        &["npm", "test", "list"],
+        &["./scripts/test.sh", "--dry-run"],
+        &["./scripts/test.sh", "list"],
+        &["python3", "tests/test_a.py", "--help"],
+    ] {
+        assert!(!is_check(command), "{command:?}");
+    }
+}
+
+#[test]
+fn a_run_that_checks_nothing_never_passes_the_floor() {
+    let fixture = fixture();
+    for check in [
+        &["ruff", "check", "-e", "."][..],
+        &["pytest", "--collectonly"],
+        &["cargo", "clippy", "--explain", "clippy::all"],
+        &[
+            "bash",
+            "-c",
+            "git stash -q && bash -n scripts/deploy.sh && git stash pop -q",
+        ],
+        &["/tmp/bin/pytest"],
+    ] {
+        let mut journal = Journal::new(&fixture.repo);
+        journal.edit(SCRIPT, "echo changed\n");
+        journal.run(check, 0);
+        assert!(
+            error(floor(&journal, &[SCRIPT], &[SCRIPT], &passed(check)))
+                .contains("code changes need a check"),
+            "{check:?}"
+        );
+    }
 }
 
 #[test]
@@ -705,7 +989,7 @@ fn lowering_attaches_only_to_clean_tracked_files_named_by_the_goal() {
     for (task, expected) in [
         ("Make scripts/deploy.sh quieter.", SCRIPT),
         ("Fix the output format in report.py.", "tools/report.py"),
-        ("Clarify docs/guide.md.", "docs/guide.md"),
+        ("Polish docs/guide.md.", "docs/guide.md"),
         ("Fix the bug in tools/report.py.", "tools/report.py"),
         ("Update scripts/deploy.sh to quote paths.", SCRIPT),
         ("Update docs/guide.md with the new flag.", "docs/guide.md"),
@@ -714,10 +998,7 @@ fn lowering_attaches_only_to_clean_tracked_files_named_by_the_goal() {
         assert_eq!(contract.paths, [expected], "{task}");
     }
     // One of two tracked files with this bare name.
-    assert_eq!(
-        declared(repo, "README.md", "Clarify the README.md wording"),
-        None
-    );
+    assert_eq!(declared(repo, "README.md", "Polish README.md"), None);
 
     let task = "Make scripts/deploy.sh quieter.";
     fs::write(repo.join(SCRIPT), "echo dirty\n").expect("dirty file");
@@ -742,6 +1023,11 @@ fn lowering_never_covers_a_file_the_goal_excludes() {
         "Make no changes to scripts/deploy.sh.",
         "Make the report quieter, for example like \"scripts/deploy.sh\".",
         "Explain what scripts/deploy.sh does.",
+        "Fix tools/report.py and scripts/deploy.sh will follow in another PR.",
+        "Update tools/report.py, scripts/deploy.sh belongs to another team.",
+        "Update me on the failures in scripts/deploy.sh.",
+        "Update tools/report.py and scripts/deploy.sh. Hold off on the second one.",
+        "Update tools/report.py and scripts/deploy.sh. Do not change scripts/deploy.sh any other file.",
     ] {
         let Ok(plan) =
             planning::task_planning_session_with_test_inventory(repo, "", task, inventory.to_vec())
@@ -828,6 +1114,22 @@ fn goals_with_a_check_known_before_launch_keep_their_route() {
     ] {
         let task = format!("Fix the output in {file}.");
         assert_eq!(declared(repo, file, &task).is_some(), deferred, "{file}");
+    }
+    // A planning root needs the contract unless it has a known check itself. A
+    // Rust file's own test module gives one only to the Worker.
+    for (file, deferred) in [
+        ("src/plain.rs", true),
+        ("src/tested.rs", true),
+        ("tests/test_report.py", false),
+        ("tools/covered.py", false),
+    ] {
+        let task = format!("Delete the obsolete behavior from {file}.");
+        let plan = lower(repo, file, &task);
+        assert_eq!(plan.assignments.len(), 2, "{file}");
+        for assignment in &plan.assignments {
+            let contract = declaration(assignment).expect("valid notes");
+            assert_eq!(contract.is_some(), deferred, "{file}");
+        }
     }
 }
 
