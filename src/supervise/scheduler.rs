@@ -5975,8 +5975,13 @@ fn prepare_supervisor_run(
         options.budget_max_duration_seconds,
     )
     .context("failed to initialize the supervise run budget ledger")?;
-    super::depth_budget::configure(&budget_ledger, &plan, &plan_metadata)
-        .context("failed to apply the trusted goal/spec depth budget")?;
+    super::depth_budget::configure_and_record(
+        &mut artifact_writer,
+        &budget_ledger,
+        &plan,
+        &plan_metadata,
+    )
+    .context("failed to apply or record the trusted goal/spec depth budget")?;
     budget_ledger.operator_pricing = plan_metadata
         .operator_pricing
         .as_ref()

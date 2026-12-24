@@ -2695,6 +2695,8 @@ pub(super) fn depth_budget_runtime_supported(
 ) -> bool {
     match role {
         AgentRole::ChildOrchestrator => runtime == Some(SupervisorRuntime::Codex),
+        // Claude Code can bind a managed Worker reservation, but its relay
+        // does not enforce that reservation's token grant during dispatch.
         AgentRole::Auditor | AgentRole::Worker => matches!(
             runtime,
             Some(SupervisorRuntime::Codex | SupervisorRuntime::GeminiCli)
