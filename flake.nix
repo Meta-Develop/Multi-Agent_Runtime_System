@@ -1,5 +1,5 @@
 {
-  description = "Installable mars package and development shell for the Multi-Agent Runtime System";
+  description = "MARS CLI package and development shell";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

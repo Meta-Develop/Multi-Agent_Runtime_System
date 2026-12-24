@@ -1,5 +1,5 @@
 {
-  description = "Coding Agent Manager — development shell for a Tauri v2 + React application";
+  description = "MARS Desktop — development shell for a Tauri v2 + React application";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -75,7 +75,7 @@
             # Nix-provided GPU stacks; without this `tauri dev` opens a blank
             # window. See docs/DEVELOPMENT.md.
             export WEBKIT_DISABLE_DMABUF_RENDERER=1
-            echo "Coding Agent Manager dev shell — node $(node --version), cargo $(cargo --version | cut -d' ' -f2)"
+            echo "MARS Desktop dev shell — node $(node --version), cargo $(cargo --version | cut -d' ' -f2)"
           '';
         };
 

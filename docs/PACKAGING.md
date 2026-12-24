@@ -1,7 +1,7 @@
 # Packaging and global install
 
-`mars` is an ordinary command-line program. The supported invocation surface
-is a machine-global `mars` on `PATH`, not a per-repository `cargo run` wrapper
+MARS CLI is the command-line application, invoked as `mars`. The supported
+invocation surface is a machine-global `mars` on `PATH`, not a per-repository `cargo run` wrapper
 around a pinned checkout.
 
 The CLI is built from `src/bin/mars.rs`.

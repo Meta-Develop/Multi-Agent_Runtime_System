@@ -421,7 +421,7 @@ jobs:
           python3 -I -B scripts/ci/verify_workbench_release.py generate-checksums --dir "${root}"
           python3 -I -B scripts/ci/verify_workbench_release.py verify-checksums --dir "${root}"
           cat > "${GITHUB_STEP_SUMMARY}" <<EOF
-          ### MARS Workbench Unsigned Release Staging
+          ### MARS Desktop Unsigned Release Staging
 
           - Source commit: \`${GITHUB_SHA}\`
           - Signed: \`false\`

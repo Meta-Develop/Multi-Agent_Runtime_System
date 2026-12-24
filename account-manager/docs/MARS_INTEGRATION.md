@@ -15,7 +15,7 @@ dependency. Root `cargo audit --deny warnings` and `cargo deny` apply to the roo
 lock only; desktop-only advisories stay on the documented desktop baseline
 ([DEPENDENCY_AUDIT.md](DEPENDENCY_AUDIT.md)), not root suppressions.
 
-MARS Workbench owns accounts, login, and credential use.
+MARS Desktop owns accounts, login, and credential use.
 [Multi-Agent Runtime System (MARS)](https://github.com/Meta-Develop/Multi-Agent_Runtime_System)
 owns task execution, resource admission, proposal validation, and review. The
 integration lets MARS request an operation using one explicitly selected account.

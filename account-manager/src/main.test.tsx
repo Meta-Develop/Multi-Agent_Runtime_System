@@ -66,7 +66,7 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
     ).toBeVisible()
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('session_routes'))
     const user = userEvent.setup()
-    expect(screen.getByText('MARS Workbench')).toBeVisible()
+    expect(screen.getByText('MARS Desktop')).toBeVisible()
     await user.tab()
     expect(screen.getByRole('link', { name: 'Skip to content' })).toHaveFocus()
     await user.keyboard('{Enter}')

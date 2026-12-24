@@ -1,8 +1,8 @@
-# MARS Workbench
+# MARS Desktop
 
 Runtime workbench and account, credential, quota, relay, and routing manager for AI agents.
 
-MARS Workbench is a pre-alpha desktop application with provider-specific
+MARS Desktop is a pre-alpha desktop application with provider-specific
 account operations. It does not offer the same switch mechanism for every
 provider: Codex CLI uses a legacy configuration-file replacement, Claude Code
 rewrites the live `~/.claude` identity pair, Gemini CLI and Grok CLI use
@@ -253,7 +253,7 @@ backup for every managed-tool configuration replacement. The reasoning is in
 
 ## Relationship to other projects
 
-MARS Workbench applies a provider-adapter design across multiple AI agents.
+MARS Desktop applies a provider-adapter design across multiple AI agents.
 Historical notices and provenance details are retained in [`NOTICE`](NOTICE)
 and [`docs/OAUTH_PROVENANCE.md`](docs/OAUTH_PROVENANCE.md).
 
