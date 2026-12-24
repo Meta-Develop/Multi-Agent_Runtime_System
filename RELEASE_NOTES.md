@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed macOS Lima candidate creation from linked Git worktrees without
+  `extensions.worktreeConfig`. Repository-local identity remains available,
+  while enabled worktree overrides retain precedence, including explicitly
+  empty values (Refs #1221).
 - Generated direct and coordinated goal/spec plans now persist
   `depth_decision.mode = "applied"` and lowering evidence even with the default
   Worker bound, where earlier plans recorded `"shadow"`. Consumers should
