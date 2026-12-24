@@ -191,10 +191,6 @@ impl TmuxConfig {
     /// Resolve tmux from `MARS_TMUX_BIN` or the absolute `PATH` entries, and
     /// the socket from `MARS_TMUX_SOCKET` (default `mars`).
     pub fn discover() -> Result<Self> {
-        let binary = resolve_binary(
-            std::env::var_os(ENV_BINARY).as_deref(),
-            std::env::var_os("PATH").as_deref(),
-        )?;
         let socket = match std::env::var(ENV_SOCKET) {
             Ok(value) => value,
             Err(std::env::VarError::NotPresent) => DEFAULT_SOCKET.to_owned(),
@@ -202,6 +198,11 @@ impl TmuxConfig {
                 bail!("{ENV_SOCKET} must be valid UTF-8")
             }
         };
+        validate_socket(&socket)?;
+        let binary = resolve_binary(
+            std::env::var_os(ENV_BINARY).as_deref(),
+            std::env::var_os("PATH").as_deref(),
+        )?;
         Self::new(binary, &socket)
     }
 

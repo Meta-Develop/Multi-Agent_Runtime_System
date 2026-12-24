@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Validate tmux socket labels before executable discovery so refusals are
+  deterministic without tmux; include tmux in the default Nix dev shell (Refs #1210).
+
 - Added `mars wsl plan|exec` so a native Windows `mars` launches Linux-only
   commands, including delegated-scope `run`, in an explicit WSL2 distribution
   without Python. It translates Windows-drive repositories with `wslpath`,
