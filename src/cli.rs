@@ -3357,6 +3357,10 @@ fn run_supervise_command(
             pin_cam_authority_socket(args.cam_authority_socket.as_deref())?;
             let run_id = RunId::new(&args.run_id)?;
             if args.continue_approved {
+                let _shared_account_binding = match args.shared_account_trust.as_deref() {
+                    Some(path) => crate::shared_quota_cli::bind_operator_shared_accounts(path)?,
+                    None => supervise::account_quota::bind_shared_account_routes(Vec::new())?,
+                };
                 let retention_config = args.machine_global_config.with_context(|| {
                     "supervise resume --continue-approved requires --machine-global-config"
                 })?;
@@ -4107,6 +4111,9 @@ struct ResumeSuperviseArgs {
     /// AwaitingHuman run through the production reviewed runner.
     #[arg(long)]
     continue_approved: bool,
+    /// Owner-controlled shared allowance trust file for model-bearing continuation.
+    #[arg(long, value_name = "FILE", requires = "continue_approved")]
+    shared_account_trust: Option<PathBuf>,
     /// Runtime (must match the paused run's runtime when --continue-approved is set).
     #[arg(long, value_enum)]
     runtime: Option<supervise::SupervisorRuntime>,
@@ -10497,6 +10504,8 @@ mod cli_integration_tests {
             "resume",
             "run-1",
             "--continue-approved",
+            "--shared-account-trust",
+            "/tmp/account-trust.json",
             "--runtime",
             "codex",
             "--max-rolling-tokens",
@@ -10514,6 +10523,10 @@ mod cli_integration_tests {
                 SuperviseSubcommand::Resume(args) => {
                     assert_eq!(args.run_id, "run-1");
                     assert!(args.continue_approved);
+                    assert_eq!(
+                        args.shared_account_trust.as_deref(),
+                        Some(Path::new("/tmp/account-trust.json"))
+                    );
                     assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Codex));
                     assert!(args.budget.rolling_quota().is_some());
                     assert_eq!(

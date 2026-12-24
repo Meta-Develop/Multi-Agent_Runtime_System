@@ -543,6 +543,26 @@ impl PeerQuotaStore {
         })
     }
 
+    /// Coordinator recovery by the durable attempt binding, without a local
+    /// reservation ID. Never reserves, claims or accepts an amount: it applies
+    /// only a trusted observation already recorded for the exact claim, and
+    /// replays an existing receipt unchanged. `Ok(None)` means the claim is
+    /// bound but its final observation has not arrived; the hold remains.
+    /// `ReservationUnknown` means no claim carries this attempt for this host
+    /// and account, which proves nothing about provider-side consumption.
+    pub fn settle_attempt(
+        &self,
+        account_id: u64,
+        host_id: u64,
+        attempt: QuotaAttempt,
+        now: u64,
+    ) -> Result<Option<PeerUsageReceipt>, PeerQuotaError> {
+        let request = self
+            .claimed_attempt(account_id, host_id, attempt)?
+            .ok_or(PeerQuotaError::ReservationUnknown)?;
+        self.reconcile_claim(request, now)
+    }
+
     /// Immediate settlement for the trusted authority-side observer.
     pub fn settle_observed(
         &self,
@@ -690,11 +710,19 @@ fn require_pending(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Operation {
-    Reserve { account_id: u64, units: u64 },
+    Reserve {
+        account_id: u64,
+        units: u64,
+    },
     Claim(PeerAdmissionRequest),
     ClaimAttempt(PeerAdmissionRequest, QuotaAttempt),
     Cancel(PeerAdmissionRequest),
     Settle(PeerAdmissionRequest),
+    /// Settle by the durable attempt digest; the host comes from the trusted wrapper.
+    SettleAttempt {
+        account_id: u64,
+        attempt: QuotaAttempt,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -830,6 +858,43 @@ impl PeerQuotaClient {
         }
     }
 
+    /// Recover final settlement for a bound SSH attempt after a restart or lost
+    /// reply. It reserves nothing and sends no usage amount. `Ok(None)` retains
+    /// the hold until a trusted observation exists; `ReservationUnknown` means
+    /// no claim carries this attempt. A returned receipt may be replayed.
+    pub fn settle_attempt(
+        &self,
+        account_id: u64,
+        host_id: u64,
+        attempt: QuotaAttempt,
+    ) -> Result<Option<PeerUsageReceipt>, PeerQuotaError> {
+        if account_id == 0 || host_id == 0 || attempt == [0; 32] {
+            return Err(PeerQuotaError::InvalidRequest);
+        }
+        match self.call(
+            host_id,
+            Operation::SettleAttempt {
+                account_id,
+                attempt,
+            },
+        )? {
+            Receipt::Settlement(None) => Ok(None),
+            Receipt::Settlement(Some(receipt))
+                if receipt.settlement.account_id == account_id
+                    && receipt.settlement.host_id == host_id
+                    && receipt.settlement.reservation_id != 0
+                    && receipt.combined_used_units >= receipt.settlement.actual_units
+                    && receipt
+                        .combined_used_units
+                        .checked_add(receipt.remaining_reserved_units)
+                        .is_some() =>
+            {
+                Ok(Some(receipt))
+            }
+            _ => Err(PeerQuotaError::LedgerCorrupt),
+        }
+    }
+
     fn call(&self, host: u64, operation: Operation) -> Result<Receipt, PeerQuotaError> {
         match self {
             Self::CoordinatorLocal(store) => execute(store, host, operation, now()?),
@@ -870,6 +935,12 @@ fn execute(
         Operation::Settle(request) if request.host_id == trusted_host => {
             store.reconcile_claim(request, now).map(Receipt::Settlement)
         }
+        Operation::SettleAttempt {
+            account_id,
+            attempt,
+        } => store
+            .settle_attempt(account_id, trusted_host, attempt, now)
+            .map(Receipt::Settlement),
         _ => Err(PeerQuotaError::AuthorityMismatch),
     }
 }
@@ -1066,7 +1137,9 @@ pub fn serve_stdio_once(
     read(&mut frame[4..])?;
     let request: Request = decode_frame(&frame)?;
     let account = match request.operation {
-        Operation::Reserve { account_id, .. } => account_id,
+        Operation::Reserve { account_id, .. } | Operation::SettleAttempt { account_id, .. } => {
+            account_id
+        }
         Operation::Claim(r)
         | Operation::ClaimAttempt(r, _)
         | Operation::Cancel(r)
