@@ -539,7 +539,15 @@ fn oidc_usable_until(object: &serde_json::Map<String, serde_json::Value>) -> Opt
         }
     }
     let access = object.get("expires_at")?.as_f64()?;
-    let id = object.get("id_token_expires_at")?.as_f64()?;
+    let Some(id) = object
+        .get("id_token_expires_at")
+        .and_then(serde_json::Value::as_f64)
+    else {
+        tracing::debug!(
+            "Vibe OIDC freshness cannot be determined: id_token_expires_at is missing or invalid"
+        );
+        return None;
+    };
     Some(access.min(id))
 }
 

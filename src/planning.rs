@@ -8,7 +8,7 @@ use crate::{
     },
     sync::normalize_repo_relative_path,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -920,7 +920,18 @@ fn propose_task_decomposition_from_inventory(
         anyhow::bail!("internal task decomposition produced overlapping assignment scopes");
     }
     if assignments.is_empty() {
-        if let Some(path) = unresolved_named_paths.first() {
+        let full_text = format!("{title}\n{body}");
+        let directory_scopes = explicit_scope_declarations(&full_text)
+            .filter_map(|raw| normalize_repo_relative_path(raw.trim_matches(['`', '\'', '"'])).ok())
+            .filter(|scope| {
+                fs::symlink_metadata(repo.join(scope)).is_ok_and(|metadata| metadata.is_dir())
+            })
+            .collect::<BTreeSet<_>>();
+        if let Some(path) = unresolved_named_paths.iter().find(|path| {
+            normalize_repo_relative_path(path)
+                .ok()
+                .is_none_or(|path| !directory_scopes.contains(&path))
+        }) {
             anyhow::bail!(
                 "named repository path '{path}' is not a readable regular file in the repository; provide an existing Git-visible or on-disk repo-relative file (documentation, policy, script, or other), or a Rust module/symbol"
             );
@@ -945,11 +956,6 @@ fn authoritative_single_file_assignment(
 ) -> Result<Option<TaskAssignmentProposal>> {
     let full_text = format!("{title}\n{body}");
     let only_path = if let Some(path) = explicit_single_file_scope(&full_text, file_set)? {
-        ensure!(
-            file_set.contains(&path),
-            "single-file scope '{}' is not an inventoried repository file",
-            path.display()
-        );
         path
     } else {
         let named = match_named_paths_in_text(repo, &full_text, files, file_set);
@@ -998,21 +1004,7 @@ fn authoritative_single_file_assignment(
 
 fn explicit_single_file_scope(text: &str, file_set: &BTreeSet<PathBuf>) -> Result<Option<PathBuf>> {
     let mut scope = None;
-    for sentence in text.lines().flat_map(|line| line.split(". ")) {
-        let Some((label, declaration)) = sentence.trim().split_once(':') else {
-            continue;
-        };
-        if !label.eq_ignore_ascii_case("scope") {
-            continue;
-        }
-        let clause = declaration.trim().trim_end_matches('.');
-        let Some((path, qualifier)) = clause.rsplit_once(char::is_whitespace) else {
-            continue;
-        };
-        if !qualifier.eq_ignore_ascii_case("only") {
-            continue;
-        }
-        let raw = path.trim();
+    for raw in explicit_scope_declarations(text) {
         let parsed = literal_line_edit_path(raw);
         // A prose scope such as "Rust only" is not a file declaration.
         if !raw.starts_with(['`', '\'', '"'])
@@ -1023,15 +1015,94 @@ fn explicit_single_file_scope(text: &str, file_set: &BTreeSet<PathBuf>) -> Resul
         {
             continue;
         }
-        let Some((path, "")) = parsed else {
+        if raw.contains(['\\', ':'])
+            || raw
+                .split(|ch: char| ch.is_whitespace() || matches!(ch, '`' | '\'' | '"' | ','))
+                .any(|token| {
+                    token.starts_with('/')
+                        || token.split('/').any(|component| {
+                            component == ".." || component.eq_ignore_ascii_case(".git")
+                        })
+                })
+        {
             bail!("single-file scope must name one exact repository-relative file");
+        }
+        let Some((path, "")) = parsed else {
+            continue;
         };
+        // Missing files, directories and multi-path scopes use ordinary planning.
+        if !file_set.contains(&path) {
+            continue;
+        }
         if scope.as_ref().is_some_and(|previous| previous != &path) {
             bail!("conflicting single-file scopes");
         }
         scope = Some(path);
     }
     Ok(scope)
+}
+
+fn explicit_scope_declarations(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .flat_map(scope_sentences)
+        .filter_map(|sentence| {
+            let (label, declaration) = sentence.trim().split_once(':')?;
+            if !label.eq_ignore_ascii_case("scope") {
+                return None;
+            }
+            let clause = declaration.trim().trim_end_matches('.');
+            // Prefer the terminal qualifier over dots in filenames such as
+            // `only.rs`. A capitalized sentence may follow without a space.
+            let clause = if clause
+                .split_whitespace()
+                .next_back()
+                .is_some_and(|word| word.eq_ignore_ascii_case("only"))
+            {
+                clause
+            } else {
+                let (index, _) = clause.match_indices('.').rfind(|(index, _)| {
+                    clause[..*index]
+                        .split_whitespace()
+                        .next_back()
+                        .is_some_and(|word| word.eq_ignore_ascii_case("only"))
+                        && clause[index + 1..]
+                            .chars()
+                            .next()
+                            .is_some_and(char::is_uppercase)
+                })?;
+                &clause[..index]
+            };
+            let (path, qualifier) = clause.rsplit_once(char::is_whitespace)?;
+            if !qualifier.eq_ignore_ascii_case("only") {
+                return None;
+            }
+            Some(path.trim())
+        })
+}
+
+fn scope_sentences(mut remaining: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if remaining.is_empty() {
+            return None;
+        }
+        let end = remaining
+            .match_indices('.')
+            .find(|(index, _)| {
+                // A terminal `..` path component is not sentence punctuation.
+                (!remaining[..*index].ends_with('.')
+                    && remaining[index + 1..]
+                        .chars()
+                        .next()
+                        .is_none_or(char::is_whitespace))
+                    || remaining[index + 1..]
+                        .get(.."Scope:".len())
+                        .is_some_and(|label| label.eq_ignore_ascii_case("scope:"))
+            })
+            .map_or(remaining.len(), |(index, _)| index + 1);
+        let (sentence, rest) = remaining.split_at(end);
+        remaining = rest;
+        Some(sentence)
+    })
 }
 
 fn is_single_file_only_directive(line: &str) -> bool {
@@ -4716,6 +4787,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
         let files = [
             ("flake.nix", "{}"),
             ("account-manager/flake.nix", "{}"),
+            ("only.rs", "fn example() {}"),
             ("tests/session_cli.rs", "fn tmux() {}"),
             ("tests/tmux_backend.rs", "fn tmux() {}"),
         ];
@@ -4726,21 +4798,20 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             .iter()
             .map(|(file, _)| PathBuf::from(file))
             .collect::<Vec<_>>();
-        let instruction = "Scope: flake.nix only. Add tmux to the default devShell packages in flake.nix so the tests in tests/tmux_backend.rs and tests/session_cli.rs run.";
-        let proposal = decompose_with_test_inventory(repo, "", instruction, inventory.clone())?;
-        let [assignment] = proposal.assignments.as_slice() else {
-            panic!("expected one scoped assignment");
-        };
-        assert_eq!(assignment.assigned_paths, [PathBuf::from("flake.nix")]);
-        assert!(assignment.semantic_symbols.is_empty());
-        assert!(assignment.semantic_modules.is_empty());
-        assert!(proposal.coverage_gaps.is_empty());
+        for boundary in [". ", ".", ".\t", ".\n"] {
+            let instruction = format!("Scope: flake.nix only{boundary}Add tmux to the default devShell packages in flake.nix so the tests in tests/tmux_backend.rs and tests/session_cli.rs run.");
+            let proposal =
+                decompose_with_test_inventory(repo, "", &instruction, inventory.clone())?;
+            let [assignment] = proposal.assignments.as_slice() else {
+                panic!("expected one scoped assignment");
+            };
+            assert_eq!(assignment.assigned_paths, [PathBuf::from("flake.nix")]);
+            assert!(assignment.semantic_symbols.is_empty());
+            assert!(assignment.semantic_modules.is_empty());
+            assert!(proposal.coverage_gaps.is_empty());
+        }
 
         for (instruction, expected_error) in [
-            (
-                "Scope: missing/flake.nix only. Update flake.nix.",
-                "is not an inventoried repository file",
-            ),
             (
                 "Scope: flake.nix only.\nScope: tests/session_cli.rs only.",
                 "conflicting single-file scopes",
@@ -4750,7 +4821,35 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
                 "conflicting single-file scopes",
             ),
             (
+                "Scope: flake.nix only.Scope: tests/session_cli.rs only.",
+                "conflicting single-file scopes",
+            ),
+            (
+                "Scope: only.rs only. Scope: flake.nix only.",
+                "conflicting single-file scopes",
+            ),
+            (
                 "Scope: ../flake.nix only. Update flake.nix.",
+                "must name one exact repository-relative file",
+            ),
+            (
+                "Scope: .git/config only. Update flake.nix.",
+                "must name one exact repository-relative file",
+            ),
+            (
+                "Scope: flake.nix and ../other.nix only.",
+                "must name one exact repository-relative file",
+            ),
+            (
+                "Scope: .. only. Scope: flake.nix only.",
+                "must name one exact repository-relative file",
+            ),
+            (
+                "Scope: src/.. only. Scope: flake.nix only.",
+                "must name one exact repository-relative file",
+            ),
+            (
+                "Scope: flake.nix and /other.nix only.",
                 "must name one exact repository-relative file",
             ),
         ] {
@@ -4769,6 +4868,76 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             .notes
             .iter()
             .any(|note| note.contains("explicit single-file-only")));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_scope_defers_non_single_file_declarations() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        write_file(repo, "src/lib.rs", "pub fn example() {}\n");
+        write_file(repo, "README.md", "# Example\n");
+        write_file(repo, "only.rs", "fn example() {}\n");
+        let inventory = vec![
+            PathBuf::from("src/lib.rs"),
+            PathBuf::from("README.md"),
+            PathBuf::from("only.rs"),
+        ];
+        let file_set = inventory.iter().cloned().collect();
+        for instruction in [
+            "Scope: new.txt only.",
+            "Scope: src/ only.",
+            "Scope: src only.",
+            "Scope: src/lib.rs and README.md only.",
+            "Scope: src/lib.rs, README.md only.",
+            "Scope: `src/lib.rs` and `README.md` only.",
+            "Scope: README.md only.rs only.",
+            "Scope: README.md only.rs, only.",
+            "Scope: README.md only.missing only.",
+            "Scope: README.md only.missing, only.",
+            "Scope: README.md only.missing only.Add a line.",
+        ] {
+            assert_eq!(explicit_single_file_scope(instruction, &file_set)?, None);
+            assert_eq!(
+                authoritative_single_file_assignment(
+                    repo,
+                    "",
+                    instruction,
+                    &[],
+                    &inventory,
+                    &file_set,
+                )?,
+                None,
+                "{instruction}"
+            );
+        }
+        let proposal =
+            decompose_with_test_inventory(repo, "", "Scope: src/ only.", inventory.clone())?;
+        assert!(!proposal
+            .diagnostics
+            .notes
+            .iter()
+            .any(|note| note.contains("explicit single-file-only")));
+
+        let proposal = decompose_with_test_inventory(
+            repo,
+            "",
+            "Scope: new.txt only. Create a new file named new.txt containing exactly one line: Hello.",
+            inventory,
+        )?;
+        assert_eq!(proposal.assignments.len(), 1);
+        assert_eq!(
+            proposal.assignments[0].assigned_paths,
+            [PathBuf::from("new.txt")]
+        );
+        assert!(proposal.coverage_gaps.is_empty());
+        assert!(proposal
+            .diagnostics
+            .notes
+            .iter()
+            .any(|note| note.contains("explicit safe new-file creation directive")));
+        assert!(!repo.join("new.txt").exists());
         Ok(())
     }
 
