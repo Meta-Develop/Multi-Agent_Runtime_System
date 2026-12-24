@@ -123,9 +123,10 @@ enum IncompleteWorkerCause {
 }
 
 pub(super) fn is_clean_budget_stop(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<IncompleteWorkerOutcome>()
-        .is_some_and(|outcome| outcome.clean_budget_stop)
+    error.is::<ScopedDepthBudgetStop>()
+        || error
+            .downcast_ref::<IncompleteWorkerOutcome>()
+            .is_some_and(|outcome| outcome.clean_budget_stop)
 }
 
 pub(super) fn require_completed(

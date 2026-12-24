@@ -474,13 +474,19 @@ pub struct DepthBudgetSplit {
     pub required_tokens: u64,
     /// One entry per level, counted top-down.
     pub levels: Vec<DepthLevelBudget>,
-    /// Tokens left after the per-worker bonus was spread.
+    /// Rounding remainder after allocating proportional overhead and work.
     pub reserve_tokens: u64,
 }
 
 /// Errors for splitting a parent budget across depth levels.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DepthBudgetError {
+    /// The persisted record does not match its deterministic inputs.
+    #[error("depth decision record is inconsistent with its inputs")]
+    InvalidRecord,
+    /// The exact allocation cannot be represented in tokens.
+    #[error("depth budget token arithmetic overflowed")]
+    TokenOverflow,
     /// The depth decision was refused.
     #[error("depth decision was refused; no budget split is possible")]
     DecisionRefused,
@@ -502,9 +508,9 @@ pub enum DepthBudgetError {
 
 /// Split a parent token budget across the levels of a selected depth.
 ///
-/// The surplus above the required tokens is spread evenly over the terminal
-/// Workers; the remainder is kept as the reserve. Every coordinator level
-/// keeps one auditor per coordinator.
+/// Each node and auditor receives its prior requirement and a proportional
+/// share of the surplus. The remainder is kept as the reserve. Every
+/// coordinator level keeps one auditor per coordinator.
 pub fn split_budget(
     record: &DepthDecisionRecord,
     parent_budget_tokens: u64,
@@ -518,20 +524,36 @@ pub fn split_budget(
         .iter()
         .find(|candidate| candidate.depth == depth)
         .ok_or(DepthBudgetError::MissingCandidate { depth })?;
-
+    let expected = evaluate_depths(
+        &record.input,
+        &record.model,
+        &EvaluationFunction::new(record.quality_threshold_bp),
+        record.fixed_workstreams,
+    )
+    .map_err(|_| DepthBudgetError::InvalidRecord)?;
+    if &expected != record {
+        return Err(DepthBudgetError::InvalidRecord);
+    }
     let fan_out = (record.input.max_child_assignments as u64).max(1);
-    let workers = candidate.workers.max(1);
+    let workers = candidate.workers;
     let model = &record.model;
     let worker_tokens = candidate
         .per_worker_load_tokens
-        .saturating_add(model.per_worker_overhead_tokens);
-    let required_tokens = workers.saturating_mul(worker_tokens).saturating_add(
-        candidate.coordinators.saturating_mul(
-            model
-                .per_coordinator_overhead_tokens
-                .saturating_add(model.per_auditor_overhead_tokens),
-        ),
-    );
+        .checked_add(model.per_worker_overhead_tokens)
+        .ok_or(DepthBudgetError::TokenOverflow)?;
+    let coordinator_tokens = model
+        .per_coordinator_overhead_tokens
+        .checked_add(model.per_auditor_overhead_tokens)
+        .ok_or(DepthBudgetError::TokenOverflow)?;
+    let required_tokens = workers
+        .checked_mul(worker_tokens)
+        .and_then(|leaves| {
+            candidate
+                .coordinators
+                .checked_mul(coordinator_tokens)
+                .and_then(|overhead| leaves.checked_add(overhead))
+        })
+        .ok_or(DepthBudgetError::TokenOverflow)?;
     if parent_budget_tokens < required_tokens {
         return Err(DepthBudgetError::InsufficientBudget {
             required: required_tokens,
@@ -539,29 +561,35 @@ pub fn split_budget(
         });
     }
 
-    let surplus = parent_budget_tokens - required_tokens;
-    let bonus = surplus / workers;
-    let reserve_tokens = surplus - bonus * workers;
+    let allocate = |minimum| {
+        let tokens = (u128::from(minimum) * u128::from(parent_budget_tokens))
+            .checked_div(u128::from(required_tokens))
+            .ok_or(DepthBudgetError::InvalidRecord)?;
+        u64::try_from(tokens).map_err(|_| DepthBudgetError::TokenOverflow)
+    };
 
     let mut levels = Vec::new();
     for (index, nodes) in coordinator_counts(depth, workers, fan_out, record.fixed_workstreams)
         .into_iter()
         .enumerate()
     {
-        let level_tokens = nodes
-            .saturating_mul(model.per_coordinator_overhead_tokens)
-            .saturating_add(nodes.saturating_mul(model.per_auditor_overhead_tokens));
+        let tokens_per_node = allocate(model.per_coordinator_overhead_tokens)?;
+        let tokens_per_auditor = allocate(model.per_auditor_overhead_tokens)?;
+        let level_tokens = tokens_per_node
+            .checked_add(tokens_per_auditor)
+            .and_then(|tokens_per_pair| nodes.checked_mul(tokens_per_pair))
+            .ok_or(DepthBudgetError::TokenOverflow)?;
         levels.push(DepthLevelBudget {
             level: index as u8 + 1,
             role: DepthLevelRole::Coordinator,
             nodes,
             auditors: nodes,
-            tokens_per_node: model.per_coordinator_overhead_tokens,
-            tokens_per_auditor: model.per_auditor_overhead_tokens,
+            tokens_per_node,
+            tokens_per_auditor,
             level_tokens,
         });
     }
-    let worker_per_node = worker_tokens.saturating_add(bonus);
+    let worker_per_node = allocate(worker_tokens)?;
     levels.push(DepthLevelBudget {
         level: depth,
         role: DepthLevelRole::Worker,
@@ -569,9 +597,17 @@ pub fn split_budget(
         auditors: 0,
         tokens_per_node: worker_per_node,
         tokens_per_auditor: 0,
-        level_tokens: workers.saturating_mul(worker_per_node),
+        level_tokens: workers
+            .checked_mul(worker_per_node)
+            .ok_or(DepthBudgetError::TokenOverflow)?,
     });
 
+    let reserve_tokens = levels
+        .iter()
+        .try_fold(parent_budget_tokens, |left, level| {
+            left.checked_sub(level.level_tokens)
+                .ok_or(DepthBudgetError::InvalidRecord)
+        })?;
     Ok(DepthBudgetSplit {
         depth,
         parent_budget_tokens,
@@ -984,7 +1020,7 @@ mod tests {
     }
 
     #[test]
-    fn split_depth_two_spreads_the_surplus_over_workers() {
+    fn split_depth_two_spreads_the_surplus_over_coordinators_auditors_and_workers() {
         let record = decide_depth(
             &input(4, 1_200_000, 4, 4),
             &DepthCostModel::uncalibrated_prior(),
@@ -994,7 +1030,7 @@ mod tests {
         let split = split_budget(&record, 2_000_000).expect("split succeeds");
         assert_eq!(split.depth, 2);
         assert_eq!(split.required_tokens, 1_580_000);
-        assert_eq!(split.reserve_tokens, 0);
+        assert_eq!(split.reserve_tokens, 3);
         assert_eq!(
             split.levels,
             vec![
@@ -1003,18 +1039,18 @@ mod tests {
                     role: DepthLevelRole::Coordinator,
                     nodes: 1,
                     auditors: 1,
-                    tokens_per_node: 120_000,
-                    tokens_per_auditor: 80_000,
-                    level_tokens: 200_000,
+                    tokens_per_node: 151_898,
+                    tokens_per_auditor: 101_265,
+                    level_tokens: 253_163,
                 },
                 DepthLevelBudget {
                     level: 2,
                     role: DepthLevelRole::Worker,
                     nodes: 3,
                     auditors: 0,
-                    tokens_per_node: 600_000,
+                    tokens_per_node: 582_278,
                     tokens_per_auditor: 0,
-                    level_tokens: 1_800_000,
+                    level_tokens: 1_746_834,
                 },
             ]
         );
@@ -1127,6 +1163,30 @@ mod tests {
         assert_eq!(
             split_budget(&record, 2_000_000),
             Err(DepthBudgetError::MissingCandidate { depth: 2 })
+        );
+    }
+
+    #[test]
+    fn split_rejects_inconsistent_selected_costs_and_token_overflow() {
+        let mut record = goal_spec_record(2, 2);
+        record.candidates[1].coordinators = 0;
+        assert_eq!(
+            split_budget(&record, u64::MAX),
+            Err(DepthBudgetError::InvalidRecord)
+        );
+        let record = decide_goal_spec_depth(
+            &input(1, u64::MAX, 1, 1),
+            &DepthCostModel {
+                worker_capacity_tokens: u64::MAX,
+                per_worker_overhead_tokens: 1,
+                ..DepthCostModel::uncalibrated_prior()
+            },
+            &EvaluationFunction::shipped_default(),
+        )
+        .expect("valid inputs");
+        assert_eq!(
+            split_budget(&record, u64::MAX),
+            Err(DepthBudgetError::TokenOverflow)
         );
     }
 

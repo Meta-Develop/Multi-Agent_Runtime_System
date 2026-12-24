@@ -296,6 +296,92 @@ where
     }
 }
 
+pub(super) fn select_nested_worker_for_launch(
+    context: &AssignmentExecutionContext<'_, '_>,
+    outcome: &mut AssignmentExecutionOutcome,
+    policy: &mut AssignmentBudgetPolicy,
+    parent_id: &str,
+    worker_id: &str,
+    attempt: usize,
+) -> Result<()> {
+    let selection = reselect_nested_worker_for_initial_launch(
+        context.options.runtime,
+        context.runtime_model_catalog,
+        policy,
+        parent_id,
+        worker_id,
+        attempt,
+    );
+    let relative = PathBuf::from("selection-decisions/nested")
+        .join(normalize_agent_id(parent_id)?)
+        .join(normalize_agent_id(worker_id)?)
+        .join(format!("attempt-{attempt}.json"));
+    super::selection_bridge::write_launch_selection_receipt(
+        context.artifacts,
+        &relative,
+        selection.as_deref(),
+    )?;
+    if let Err(error) = &selection {
+        outcome.selection_decisions.extend(
+            super::selection_bridge::nested_worker_selection_refusal(
+                error,
+                parent_id,
+                worker_id,
+                attempt,
+                SupervisorSelectionEventCause::Initial,
+            ),
+        );
+    }
+    outcome.selection_decisions.extend(selection?);
+    Ok(())
+}
+
+pub(in crate::supervise) fn reselect_nested_worker_for_initial_launch(
+    runtime: SupervisorRuntime,
+    catalog: &RuntimeModelCatalog,
+    policy: &mut AssignmentBudgetPolicy,
+    parent_id: &str,
+    worker_id: &str,
+    attempt: usize,
+) -> Result<Vec<SupervisorSelectionEvent>> {
+    // An authored Worker with a validated enclosing declaration has an exact
+    // parent-qualified selection identity. Legacy routes retain their
+    // conservative role-wide binding until such a declaration is available.
+    if !policy.selector_decisions.iter().any(|event| {
+        event.role == AgentRole::Worker
+            && event.assignment_id.as_deref() == Some(parent_id)
+            && event.parent_assignment_id.is_none()
+            && event
+                .provenance
+                .normalized_input
+                .assignment_shape_identity
+                .is_some()
+    }) {
+        return Ok(Vec::new());
+    }
+    let events = policy.reselect_nested_worker(
+        runtime,
+        catalog,
+        parent_id,
+        SelectorReselectionRequest {
+            roles: &[AgentRole::Worker],
+            assignment_id: Some(worker_id),
+            attempt,
+            primary_cause: SupervisorSelectionEventCause::Initial,
+            retry_count: 0,
+            budget_signal: policy.active_budget_signal,
+            environment_rejections: &[],
+        },
+    )?;
+    if events.len() != 1 {
+        bail!("nested Worker has no exact launch selection under its validated parent");
+    }
+    policy
+        .selector_decisions
+        .splice(0..0, events.iter().cloned());
+    Ok(events)
+}
+
 /// One execution per worker per enclosing attempt. The exclusive permit borrow
 /// serializes nested execution while frozen evidence shares the preflight lease.
 /// A distinct outcome cannot bypass that one-shot permit. Its caller must
@@ -310,8 +396,21 @@ pub(super) fn execute_nested_worker_attempt(
     worker_id: &str,
 ) -> Result<NestedWorkerAttemptEvidence> {
     let mut capacity_retry_used = false;
+    let _worker_auth_scope =
+        crate::selection::routing_policy::scope_selected_authorization(AgentRole::Worker.as_str());
+    let mut initial_policy = context.budget_policy.clone();
+    permit.revalidate(preflight, parent_attempt)?;
+    terminal_subject(&preflight.assignment, worker_id)?;
+    select_nested_worker_for_launch(
+        context,
+        outcome,
+        &mut initial_policy,
+        &preflight.assignment.id,
+        worker_id,
+        parent_attempt,
+    )?;
     run_nested_worker_attempt_loop(
-        &context.budget_policy,
+        &initial_policy,
         outcome,
         |outcome, policy| {
             execute_nested_worker_dispatch(
@@ -641,12 +740,32 @@ fn execute_nested_worker_dispatch(
         permit.revalidate(preflight, parent_attempt)?;
         super::runtime_executables::validate_launch(&command)?;
         record_live_budget_admission(context.artifacts, &reservation, &command)?;
-        reservation.mark_invoked_for_executor(
+        let invocation = record_depth_budget_checkpoint(
+            context.artifacts,
+            &reservation,
+            worker_id,
+            parent_attempt,
             runtime,
-            context.assignment_metadata,
-            &preflight.assignment.id,
-            Some(worker_id),
-        )?;
+            false,
+        )
+        .and_then(|()| {
+            reservation.mark_invoked_for_executor(
+                runtime,
+                context.assignment_metadata,
+                &preflight.assignment.id,
+                Some(worker_id),
+            )
+        });
+        if let Err(error) = invocation {
+            settle_unstarted_dispatch(
+                context.artifacts,
+                &mut reservation,
+                worker_id,
+                parent_attempt,
+                runtime,
+            )?;
+            return Err(error);
+        }
         invoked = true;
         let mut review_journal = SupervisorPreActionJournalSink {
             artifacts: context.artifacts,
@@ -681,7 +800,16 @@ fn execute_nested_worker_dispatch(
                 outcome.usage_incomplete = true;
                 let settlement = reservation.settle_invoked_without_usage();
                 let persistence =
-                    persist_live_budget_binding(context.artifacts, &reservation, true);
+                    persist_live_budget_binding(context.artifacts, &reservation, true).and(
+                        record_depth_budget_checkpoint(
+                            context.artifacts,
+                            &reservation,
+                            worker_id,
+                            parent_attempt,
+                            runtime,
+                            true,
+                        ),
+                    );
                 drop(incoming_root);
                 drop(capture_root);
                 let cleanup = with_supervisor_artifacts(context.artifacts, |writer, _| {
@@ -719,7 +847,13 @@ fn execute_nested_worker_dispatch(
             Ok(Err(error)) if !remote_execution::launch_may_have_started(&error) => {
                 invoked = false;
                 reservation.state = DispatchBudgetReservationState::Reserved(runtime);
-                reservation.settle_not_started()?;
+                settle_unstarted_dispatch(
+                    context.artifacts,
+                    &mut reservation,
+                    worker_id,
+                    parent_attempt,
+                    runtime,
+                )?;
                 return Err(error);
             }
             Ok(run) => run?,
@@ -743,7 +877,16 @@ fn execute_nested_worker_dispatch(
         quiescence_verified = run.scratch_quiescence_verified();
         let settlement = reservation.settle_bound_runtime(&run, &command);
         let budget_binding_persistence =
-            persist_live_budget_binding(context.artifacts, &reservation, true);
+            persist_live_budget_binding(context.artifacts, &reservation, true).and(
+                record_depth_budget_checkpoint(
+                    context.artifacts,
+                    &reservation,
+                    worker_id,
+                    parent_attempt,
+                    runtime,
+                    true,
+                ),
+            );
         let report = read_worker_report(run.output_last_message(), &artifacts.raw_report_relative)
             .and_then(|parsed| {
                 validate_report_binding(

@@ -84,10 +84,14 @@ impl AssignmentShapeDeclaration {
     /// so re-assessment after coalescing never lowers declared risk,
     /// boundedness, context, or horizon.
     pub(super) fn preserve_conservative_bounds(&mut self, previous: &Self) {
-        self.profile.risk = self.profile.risk.max(previous.profile.risk);
-        self.profile.boundedness = self.profile.boundedness.max(previous.profile.boundedness);
-        self.profile.context = self.profile.context.max(previous.profile.context);
-        self.profile.horizon = self.profile.horizon.max(previous.profile.horizon);
+        self.preserve_profile_bounds(&previous.profile);
+    }
+
+    pub(super) fn preserve_profile_bounds(&mut self, minimum: &TaskProfile) {
+        self.profile.risk = self.profile.risk.max(minimum.risk);
+        self.profile.boundedness = self.profile.boundedness.max(minimum.boundedness);
+        self.profile.context = self.profile.context.max(minimum.context);
+        self.profile.horizon = self.profile.horizon.max(minimum.horizon);
     }
 
     /// Reject replay drift and dimensions below policy-derived minimums. A
