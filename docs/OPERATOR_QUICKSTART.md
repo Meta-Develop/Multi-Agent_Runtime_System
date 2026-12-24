@@ -1094,8 +1094,16 @@ path against the repository and refuses unknown, protected, linked, overlapping 
 already existing new files. The accepted plan is signed with the repository key, gets the
 same `post_work_verification` contract and floor, and is archived as `planner/plan.json`
 in the run directory. Continuing that run id with the same goal reuses the archived plan
-and never plans again. Any planner failure ends the command before a run exists. The flag needs Linux and the Codex
-runtime, and it does not work with a VM-attached account.
+and never plans again. The floor also requires every planned new file to exist as a
+regular file in the candidate. Any planner failure ends the command before a run exists.
+The flag needs Linux and the Codex runtime, and it does not work with a VM-attached
+account. Two more limits fail closed:
+
+- Evidence-only re-audit does not support live-planner runs. The re-audit copies the
+  signed contract under a new run id, and MARS refuses a contract from another run.
+- A run with a cost ceiling, such as `--max-cost-usd`, refuses the live planner before
+  launch with `MissingCostEstimate`, because the planner command has no model price. Use
+  a token or duration limit instead.
 
 The verification path is to preserve the original README bytes, append the
 single literal line with a terminating newline, run `git diff --check`, and

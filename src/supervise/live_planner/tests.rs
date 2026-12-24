@@ -220,7 +220,9 @@ fn a_goal_the_deterministic_plan_covers_needs_no_planner() {
 #[test]
 fn invalid_scopes_are_refused() {
     let fixture = fixture(&[]);
-    fs::create_dir_all(fixture.repo.join(".agents")).expect("protected directory");
+    for directory in [".agents", "nested/.agents"] {
+        fs::create_dir_all(fixture.repo.join(directory)).expect("protected directory");
+    }
     let refuse = |paths: &[&str], new_files: &[&str]| {
         let context = format!("{paths:?} {new_files:?}");
         assert_refused(
@@ -244,6 +246,17 @@ fn invalid_scopes_are_refused() {
         "tests/../new.py",
         "./new.py",
         "tests\\new.py",
+        "tests/*.py",
+        "tests/[ab]?.py",
+        "tests/ new.py ",
+        "tests/HELPER.py",
+        "tests/.agents",
+        "tests/.AGENTS",
+        "tests/.agent",
+        "tests/.git",
+        "tests/.mars",
+        "tests/.maco",
+        "nested/.agents/rule.md",
         "/tmp/new.py",
         "missing/new.py",
         "foo.py/new.py",
@@ -253,6 +266,8 @@ fn invalid_scopes_are_refused() {
     }
     refuse(&["foo.py"], &["tests/new.py", "tests/new.py"]);
     refuse(&["foo.py"], &["tests/new.py", "tests/NEW.py"]);
+    let error = refuse(&["foo.py"], &["tests/\u{e9}.py", "tests/e\u{301}.py"]);
+    assert!(error.contains("repeats new file"), "{error}");
     refuse(&[], &[]);
 
     #[cfg(unix)]
@@ -446,6 +461,57 @@ fn both_launch_routes_and_resume_reuse_one_plan() {
     assert!(archived_plan(&fixture.repo, &other, "", BUG_GOAL).is_err());
 }
 
+/// Resume must not fall back to another plan when the archived one is gone or
+/// is reached through a link, even a link to the authentic bytes.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn a_missing_or_linked_archived_plan_fails_closed() {
+    let fixture = fixture(&[]);
+    let mut provider = scripted(&reply(&["foo.py"], &["tests/test_foo.py"]));
+    let guard = bind(&fixture.repo, BUG_GOAL, &mut provider).expect("valid plan");
+    let loaded = lower(&fixture.repo, BUG_GOAL).expect("bound plan");
+    let archived = archive_bound(&fixture.repo, &loaded);
+    drop(guard);
+    let run_dir = crate::artifacts::run_dir(&fixture.repo, RunArtifactFamily::Supervise, &run_id());
+    // Run preparation also stores the requested plan, which names the contract.
+    fs::create_dir_all(run_dir.join("assignments")).expect("assignments directory");
+    fs::write(
+        run_dir.join("assignments/supervisor-plan.json"),
+        serde_json::to_vec(&loaded.plan).expect("encode plan"),
+    )
+    .expect("write requested plan");
+    let resume = || archived_plan(&fixture.repo, &run_id(), "", BUG_GOAL);
+    let refused = |context: &str| match resume() {
+        Ok(_) => panic!("{context}: resume must be refused"),
+        Err(error) => refusal(&error, context),
+    };
+    assert!(resume().expect("intact record").is_some());
+
+    let moved = archived.with_file_name("moved.json");
+    fs::rename(&archived, &moved).expect("move record");
+    let error = refused("missing");
+    assert!(
+        error.contains("archived live planner plan of run 'planned-run' is missing"),
+        "{error}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        for target in ["moved.json", "nowhere.json"] {
+            symlink(target, &archived).expect("link record");
+            refused(target);
+            fs::remove_file(&archived).expect("remove link");
+        }
+    }
+    fs::rename(&moved, &archived).expect("restore record");
+    assert!(resume().expect("restored record").is_some());
+    assert_eq!(provider.calls().len(), 1);
+}
+
 #[test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -500,17 +566,26 @@ fn altered_planner_contracts_park_and_foreign_ones_do_not_start() {
     assert!(record_for_run(&fixture.repo, &run_id(), &valid).is_err());
 }
 
-/// Run the Codex provider with `runner` in place of the contained process.
 fn launch_with(
     repo: &Path,
     limits: RunBudgetLimits,
     runner: &dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
 ) -> (Result<LivePlannerGuard>, RunBudgetReport) {
-    let run_id = run_id();
+    launch_goal(repo, &run_id(), BUG_GOAL, limits, runner)
+}
+
+/// Run the Codex provider with `runner` in place of the contained process.
+pub(in crate::supervise) fn launch_goal(
+    repo: &Path,
+    run_id: &RunId,
+    goal: &str,
+    limits: RunBudgetLimits,
+    runner: &dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
+) -> (Result<LivePlannerGuard>, RunBudgetReport) {
     let launch = LivePlannerLaunch {
         repo,
-        run_id: &run_id,
-        goal: BUG_GOAL,
+        run_id,
+        goal,
         runtime: Some(SupervisorRuntime::Codex),
         codex_bin: Path::new("codex"),
         budget_overrides: limits,
@@ -520,7 +595,7 @@ fn launch_with(
             config: repo.join("unused-machine-global.json"),
             root_id: "runtime".to_string(),
             owner: "mars-supervise-test".to_string(),
-            correction_correlation_id: RUN.to_string(),
+            correction_correlation_id: run_id.as_str().to_string(),
         },
     };
     let ledger = RunBudgetLedger::new_composed(RunBudgetLimits::default(), limits, None, None)
@@ -531,12 +606,15 @@ fn launch_with(
         runner,
     };
     let result = with_index_inventory_for_test(|| {
-        bind_with_provider(repo, &run_id, "", BUG_GOAL, &mut provider, &ledger)
+        bind_with_provider(repo, run_id, "", goal, &mut provider, &ledger)
     });
     (result, ledger.report().expect("budget report"))
 }
 
-fn completed(command: &ExternalAgentCommand, message: &str) -> ExternalAgentRun {
+pub(in crate::supervise) fn completed(
+    command: &ExternalAgentCommand,
+    message: &str,
+) -> ExternalAgentRun {
     fs::write(&command.output_last_message, message).expect("write reply");
     super::super::tests::injected_verified_run(command)
 }
