@@ -3335,6 +3335,20 @@ const NAMED_FILE_GOAL_BLOCKERS: &[&str] = &[
     "e g",
     "hypothetical",
     "hypothetically",
+    // Exclusion and deferral phrases.
+    "aside from",
+    "apart from",
+    "disregard",
+    "hold off",
+    "other than",
+    // Requests for an answer or a preview.
+    "check whether",
+    "clarify",
+    "dry run",
+    "just tell",
+    "let me know",
+    "report on",
+    "tell me",
 ];
 
 /// A sentence that starts with one of these asks for an answer, not an edit.
@@ -3357,8 +3371,8 @@ const READ_ONLY_REQUESTS: &[&str] = &[
 
 /// Edit verbs whose direct object may be the file, or `<something> in <file>`.
 const FILE_EDIT_VERBS: &[&str] = &[
-    "adjust", "change", "clarify", "correct", "edit", "extend", "fix", "harden", "improve",
-    "modify", "patch", "polish", "refactor", "repair", "rewrite", "simplify", "tighten", "update",
+    "adjust", "change", "correct", "edit", "extend", "fix", "harden", "improve", "modify", "patch",
+    "polish", "refactor", "repair", "rewrite", "simplify", "tighten", "update",
 ];
 
 /// Edit verbs that act on something inside the file; the file is never their
@@ -3366,6 +3380,48 @@ const FILE_EDIT_VERBS: &[&str] = &[
 const CONTENT_EDIT_VERBS: &[&str] = &["document", "handle", "implement", "replace", "resolve"];
 const INSERT_VERBS: &[&str] = &["add", "append", "insert"];
 const REMOVE_VERBS: &[&str] = &["delete", "drop", "remove", "strip"];
+
+/// Words that point back at an already named file. A sentence without a path may
+/// not use them, because it could take that file out of the request again.
+const FILE_REFERENTS: &[&str] = &[
+    "another", "both", "either", "file", "files", "first", "former", "it", "last", "latter", "one",
+    "ones", "other", "others", "second", "that", "them", "these", "third", "this", "those",
+];
+
+/// An object that starts with one of these asks a question or addresses a person.
+const QUESTION_OBJECTS: &[&str] = &[
+    "how", "if", "me", "us", "what", "when", "where", "whether", "which", "who", "why",
+];
+
+/// Parts of a prose document. `fix the <part> in <document>` edits the document;
+/// any other object, such as `issues` or `findings`, may only be recorded there.
+const DOCUMENT_PARTS: &[&str] = &[
+    "caption",
+    "description",
+    "formatting",
+    "grammar",
+    "heading",
+    "headings",
+    "instructions",
+    "introduction",
+    "link",
+    "links",
+    "paragraph",
+    "paragraphs",
+    "punctuation",
+    "section",
+    "sections",
+    "sentence",
+    "sentences",
+    "spelling",
+    "table",
+    "tables",
+    "text",
+    "title",
+    "typo",
+    "typos",
+    "wording",
+];
 
 /// Words that make a neighbouring file the thing referred to, not the edited file.
 const FILE_RELATIONS: &[&str] = &[
@@ -3441,13 +3497,10 @@ pub(crate) fn goal_explicitly_names_files(
     }
     let mut named = BTreeSet::new();
     for sentence in goal_sentences(text) {
-        let plain = plain_goal_words(&sentence);
-        if matches!(
-            plain.as_str(),
-            " do not change any other file " | " do not change any other files "
-        ) {
+        if sentence.is_empty() || confirms_exact_scope(&sentence) {
             continue;
         }
+        let plain = plain_goal_words(&sentence);
         if sentence_blocks_named_files(&sentence, &plain) {
             return false;
         }
@@ -3459,6 +3512,20 @@ pub(crate) fn goal_explicitly_names_files(
     !assigned.is_empty()
         && named.len() == assigned.len()
         && assigned.iter().all(|path| named.contains(path))
+}
+
+/// The one allowed negative sentence, compared word for word as written so that
+/// nothing else, such as another path, can hide in it.
+fn confirms_exact_scope(sentence: &[GoalWord<'_>]) -> bool {
+    let written = sentence
+        .iter()
+        .map(|word| word.raw.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    matches!(
+        written.strip_suffix('.').unwrap_or(&written),
+        "do not change any other file" | "do not change any other files"
+    )
 }
 
 /// One word of a goal. `quoted` marks words inside a multi-word quotation.
@@ -3541,7 +3608,8 @@ fn plain_goal_words(sentence: &[GoalWord<'_>]) -> String {
 fn sentence_blocks_named_files(sentence: &[GoalWord<'_>], plain: &str) -> bool {
     sentence.iter().any(|word| {
         let lower = word.raw.to_ascii_lowercase();
-        lower.contains("n't") || lower.contains("n\u{2019}t")
+        // A question asks for an answer, not an edit.
+        lower.contains('?') || lower.contains("n't") || lower.contains("n\u{2019}t")
     }) || NAMED_FILE_GOAL_BLOCKERS
         .iter()
         .any(|blocker| plain.contains(&format!(" {blocker} ")))
@@ -3551,21 +3619,21 @@ fn sentence_blocks_named_files(sentence: &[GoalWord<'_>], plain: &str) -> bool {
             .is_some_and(|first| READ_ONLY_REQUESTS.contains(&first))
 }
 
-/// The files that one sentence orders to edit: empty when it has no path-like
-/// word, `None` when a path-like word is not in an edited position.
+/// The files that one sentence orders to edit: empty when it is an instruction
+/// without a path-like word, `None` when it is anything else.
 ///
 /// Accepted forms, after an optional `Please` or `Can you`:
-/// `<verb> [the] <files> ...`, `<verb> <something> in <files> ...` and
+/// `<verb> [the] <files> [<continuation>]`,
+/// `<verb> <something> in <files> [<continuation>]`,
+/// `Make <files> [more] <adjective> [<continuation>]` and
 /// `In <files>, <verb> ...`. No path may follow outside that one file list.
 fn edited_files_in_sentence(
     sentence: &[GoalWord<'_>],
     files: &BTreeSet<PathBuf>,
 ) -> Option<Vec<PathBuf>> {
-    let Some(first) = sentence.iter().position(GoalWord::is_path_like) else {
-        return Some(Vec::new());
-    };
+    let first = sentence.iter().position(GoalWord::is_path_like);
     let mut lead = sentence
-        .get(..first)?
+        .get(..first.unwrap_or(sentence.len()))?
         .iter()
         .map(|word| {
             if word.quoted {
@@ -3583,6 +3651,20 @@ fn edited_files_in_sentence(
         _ => 0,
     };
     lead.drain(..polite);
+    let Some(first) = first else {
+        // `Update: ...` is a heading, so the verb must stand as a plain word.
+        let verb = lead.first()?;
+        let instructs = (matches!(verb.as_str(), "make" | "use")
+            || [FILE_EDIT_VERBS, CONTENT_EDIT_VERBS, INSERT_VERBS]
+                .iter()
+                .any(|verbs| verbs.contains(&verb.as_str())))
+            && sentence.get(polite)?.raw.eq_ignore_ascii_case(verb)
+            && !asks_or_informs(verb, lead.get(1..)?)
+            && !lead
+                .iter()
+                .any(|word| FILE_REFERENTS.contains(&word.as_str()));
+        return instructs.then(Vec::new);
+    };
 
     // The contiguous file list: `a`, `a and b`, `a, b, and c`.
     let mut edited = Vec::new();
@@ -3600,38 +3682,48 @@ fn edited_files_in_sentence(
         }
         index = next;
     };
+    let last = sentence.get(end)?;
     let rest = sentence.get(end + 1..)?;
     if rest.iter().any(GoalWord::is_path_like) {
         return None;
     }
+    let rest = rest.iter().map(GoalWord::plain).collect::<Vec<_>>();
+    let has_prose = edited.iter().any(|path| is_prose_target(path));
 
     if lead == ["in"] {
-        let ordered = rest.first().is_some_and(|word| {
-            let verb = word.plain();
-            [
-                FILE_EDIT_VERBS,
-                CONTENT_EDIT_VERBS,
-                INSERT_VERBS,
-                REMOVE_VERBS,
-            ]
-            .iter()
-            .any(|verbs| verbs.contains(&verb.as_str()))
-        });
-        return (ordered && sentence.get(end)?.ends_with_comma()).then_some(edited);
-    }
-    if rest
-        .first()
-        .is_some_and(|word| FILE_RELATIONS.contains(&word.plain().as_str()))
-    {
-        return None;
+        let (verb, object) = rest.split_first()?;
+        let verb = verb.as_str();
+        let ordered = last.ends_with_comma()
+            && is_edit_verb(verb)
+            && !asks_or_informs(verb, object)
+            && (!has_prose
+                || edits_document(verb, |parts| {
+                    object.iter().any(|word| parts.contains(&word.as_str()))
+                }));
+        return ordered.then_some(edited);
     }
     let (verb, between) = lead.split_first()?;
     let verb = verb.as_str();
     let directly_named = between
         .iter()
         .all(|word| matches!(word.as_str(), "the" | "file" | "files" | "script" | "both"));
+    if verb == "make" {
+        // `quieter`, or `more robust`, and then the usual end of the request.
+        let words = 1 + usize::from(matches!(
+            rest.first().map(String::as_str),
+            Some("more" | "less")
+        ));
+        return (directly_named && rest.len() >= words && continues_edit(rest.get(words..)?))
+            .then_some(edited);
+    }
+    // `Update <file>: append ...` spells the edit out after the colon.
+    let spelled_out =
+        last.raw.ends_with(':') && rest.first().is_some_and(|word| is_edit_verb(word));
+    if !spelled_out && !continues_edit(&rest) {
+        return None;
+    }
     if directly_named {
-        return (verb == "make" || FILE_EDIT_VERBS.contains(&verb)).then_some(edited);
+        return FILE_EDIT_VERBS.contains(&verb).then_some(edited);
     }
     let (preposition, object) = between.split_last()?;
     let preposition = preposition.as_str();
@@ -3645,11 +3737,72 @@ fn edited_files_in_sentence(
     };
     (located
         && !object.is_empty()
+        && !asks_or_informs(verb, object)
+        && (!has_prose
+            || edits_document(verb, |parts| {
+                object
+                    .last()
+                    .is_some_and(|word| parts.contains(&word.as_str()))
+            }))
         && !object
             .iter()
             .map(String::as_str)
             .any(|word| FILE_RELATIONS.contains(&word) || SOURCE_WORDS.contains(&word)))
     .then_some(edited)
+}
+
+fn is_edit_verb(verb: &str) -> bool {
+    [
+        FILE_EDIT_VERBS,
+        CONTENT_EDIT_VERBS,
+        INSERT_VERBS,
+        REMOVE_VERBS,
+    ]
+    .iter()
+    .any(|verbs| verbs.contains(&verb))
+}
+
+/// Whether nothing follows the file list, or only words that say how to edit it.
+/// Anything else can be a new clause whose subject is the last listed file.
+fn continues_edit(rest: &[String]) -> bool {
+    let word = |index: usize| rest.get(index).map(String::as_str);
+    match word(0) {
+        None => true,
+        Some("to" | "with") => rest.len() > 1,
+        Some("so") => word(1) == Some("that") && rest.len() > 2,
+        Some("for") => rest.len() > 1 && word(1) != Some("example"),
+        Some(_) => false,
+    }
+}
+
+/// `Update me on ...`, `Correct me if ...` or `Update the team about ...`.
+fn asks_or_informs(verb: &str, object: &[String]) -> bool {
+    object
+        .first()
+        .is_some_and(|word| QUESTION_OBJECTS.contains(&word.as_str()))
+        || (verb == "update"
+            && object
+                .iter()
+                .any(|word| matches!(word.as_str(), "on" | "about")))
+}
+
+/// Whether an edit located inside a prose document changes the document itself.
+/// `Implement the plan in PLAN.md` or `Fix the issues in review.md` only cite it.
+fn edits_document(verb: &str, names_part: impl Fn(&[&str]) -> bool) -> bool {
+    INSERT_VERBS.contains(&verb)
+        || REMOVE_VERBS.contains(&verb)
+        || matches!(verb, "document" | "replace")
+        || (FILE_EDIT_VERBS.contains(&verb) && names_part(DOCUMENT_PARTS))
+}
+
+fn is_prose_target(path: &Path) -> bool {
+    path.extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|extension| {
+            ["md", "markdown", "txt", "rst", "adoc", "org"]
+                .iter()
+                .any(|prose| extension.eq_ignore_ascii_case(prose))
+        })
 }
 
 /// The tracked file named by one complete word, optionally in matching quotes.
@@ -4208,7 +4361,28 @@ mod tests {
                 &["scripts/deploy.sh"][..],
             ),
             ("Make `scripts/deploy.sh` quieter!", &["scripts/deploy.sh"]),
-            ("Can you fix deploy.sh?", &["scripts/deploy.sh"]),
+            ("Can you fix deploy.sh", &["scripts/deploy.sh"]),
+            (
+                "Make scripts/deploy.sh more robust so that retries work.",
+                &["scripts/deploy.sh"],
+            ),
+            (
+                "Update scripts/deploy.sh for the new host.",
+                &["scripts/deploy.sh"],
+            ),
+            (
+                "Update docs/guide.md: append one line: Hello.",
+                &["docs/guide.md"],
+            ),
+            ("Fix the typos in docs/guide.md.", &["docs/guide.md"]),
+            (
+                "Fix the parser in tools/report.py. Add a clear error message.",
+                &["tools/report.py"],
+            ),
+            (
+                "Update tools/report.py and scripts/deploy.sh. Do not change any other files.",
+                &["tools/report.py", "scripts/deploy.sh"],
+            ),
             (
                 "Update docs/guide.md and tools/report.py.",
                 &["tools/report.py", "docs/guide.md"],
@@ -4382,10 +4556,99 @@ mod tests {
             "Investigate the failure in scripts/deploy.sh.",
             "Review only scripts/deploy.sh.",
             "What does scripts/deploy.sh do?",
+            // A path that starts a new clause.
+            "Fix tools/report.py and scripts/deploy.sh will work again.",
+            "Fix tools/report.py and scripts/deploy.sh will follow in another PR.",
+            "Fix the bug in tools/report.py and scripts/deploy.sh will follow.",
+            "Update tools/report.py, scripts/deploy.sh is fine.",
+            "Update tools/report.py, scripts/deploy.sh belongs to another team.",
+            "Update tools/report.py and scripts/deploy.sh are fine.",
+            "Update tools/report.py and scripts/deploy.sh looks good.",
+            "Make tools/report.py quieter, scripts/deploy.sh is fine.",
+            "Update scripts/deploy.sh for example.",
+            // Questions, status requests and dry runs.
+            "Can you fix scripts/deploy.sh?",
+            "Update me on the failures in scripts/deploy.sh.",
+            "Update us on scripts/deploy.sh.",
+            "Update the team on the failures in scripts/deploy.sh.",
+            "Clarify how retries work in scripts/deploy.sh.",
+            "Correct me if I am wrong about the loop in scripts/deploy.sh.",
+            "Fix what fails in scripts/deploy.sh.",
+            "In scripts/deploy.sh, change what fails.",
+            "Would you change scripts/deploy.sh or is it fine?",
+            "Update scripts/deploy.sh as a dry run, just tell me what would change.",
+            "Update scripts/deploy.sh with a dry-run.",
+            "Update scripts/deploy.sh. Just tell the team.",
+            "Update scripts/deploy.sh. Tell me what changed.",
+            "Update scripts/deploy.sh to check whether it works.",
+            "Update scripts/deploy.sh. Let me know.",
+            "Update scripts/deploy.sh to report on failures.",
+            // Exclusions that refer back to a named file.
+            "Update tools/report.py and scripts/deploy.sh. Hold off on the second one.",
+            "Update tools/report.py and scripts/deploy.sh. Disregard the second file.",
+            "Update tools/report.py and scripts/deploy.sh apart from the second.",
+            "Update tools/report.py and scripts/deploy.sh to quote paths apart from the second.",
+            "Update tools/report.py and scripts/deploy.sh to quote paths aside from the second.",
+            "Update tools/report.py and scripts/deploy.sh to quote paths other than the second.",
+            "Update tools/report.py and scripts/deploy.sh. Ignore the second.",
+            "Update tools/report.py and scripts/deploy.sh. Defer the second.",
+            "Update tools/report.py and scripts/deploy.sh. Postpone the second.",
+            "Update tools/report.py and scripts/deploy.sh. Skip the second.",
+            "Update tools/report.py and scripts/deploy.sh. The second belongs to another team.",
+            "Update tools/report.py and scripts/deploy.sh. Update: another team owns deploy.",
+            "Update tools/report.py and scripts/deploy.sh. Change the first.",
+            // Only the exact sentence confirms the scope.
+            "Update tools/report.py and scripts/deploy.sh. Do not change scripts/deploy.sh any other file.",
+            "Update tools/report.py and scripts/deploy.sh. Do not change any other file scripts/deploy.sh.",
+            "Update tools/report.py and scripts/deploy.sh. Do not change any other file: scripts/deploy.sh",
         ] {
             for assigned in &scopes {
                 assert!(
                     !goal_explicitly_names_files(text, &files, assigned),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn goal_that_works_from_a_document_never_names_it() {
+        for extension in ["md", "txt", "rst", "adoc", "org"] {
+            let path = format!("docs/PLAN.{extension}");
+            let assigned = [PathBuf::from(&path)];
+            let files = assigned.iter().cloned().collect::<BTreeSet<_>>();
+            for request in [
+                "Implement the plan in",
+                "Resolve the comments in",
+                "Handle the cases in",
+                "Fix the issues in",
+                "Fix the findings in",
+                "Fix the failures in",
+                "Address the comments in",
+                "Follow the steps in",
+            ] {
+                let text = format!("{request} {path}.");
+                assert!(
+                    !goal_explicitly_names_files(&text, &files, &assigned),
+                    "{text}"
+                );
+            }
+            for text in [
+                format!("In {path}, implement the plan."),
+                format!("In {path}, fix the issues."),
+            ] {
+                assert!(
+                    !goal_explicitly_names_files(&text, &files, &assigned),
+                    "{text}"
+                );
+            }
+            for text in [
+                format!("Fix the wording in {path}."),
+                format!("Document the new flag in {path}."),
+                format!("In {path}, add a summary."),
+            ] {
+                assert!(
+                    goal_explicitly_names_files(&text, &files, &assigned),
                     "{text}"
                 );
             }

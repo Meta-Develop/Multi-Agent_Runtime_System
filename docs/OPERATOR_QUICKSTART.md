@@ -1049,13 +1049,18 @@ for example `Make scripts/deploy.sh quieter.` Goal lowering then attaches a type
   an exact tracked path or a bare name that only one file has. Inferred files,
   directories, glob patterns and missing files do not qualify.
 - Each file is the object of a direct English edit instruction, such as
-  `Update <file> to ...`, `Fix ... in <file>` or `In <file>, add ...`. A goal that
-  contains negation, exclusion, deferral, comparison or example wording (`no`, `not`,
-  `only`, `keep`, `instead of`, `for example`) parks as a whole, even if the wording
-  is harmless. The sentence `Do not change any other file.` is allowed.
-- No check is known before launch. A goal on a test file, on a Rust file with its own
-  test module, or on a file that a test imports keeps the ordinary
-  `clear_verification_path=yes` route and gets no contract.
+  `Update <file> to ...`, `Fix ... in <file>` or `In <file>, add ...`. After the file
+  list, the sentence may only end or go on with `to`, `with`, `for` or `so that`. Every
+  other sentence must be an edit instruction too, and must not refer back to a file
+  (`the second one`, `it`). Questions, dry runs, status requests, and work described in
+  a document (`Implement the plan in PLAN.md`) do not qualify. A goal that contains
+  negation, exclusion, deferral, comparison or example wording (`no`, `not`, `only`,
+  `keep`, `instead of`, `for example`) parks as a whole, even if the wording is harmless.
+  The exact sentence `Do not change any other file.` is allowed.
+- At least one assignment has no check known before launch. A goal on a test file, on a
+  file that a test imports, or on a Rust file with its own test module keeps the ordinary
+  `clear_verification_path=yes` route and gets no contract. A destructive goal on such a
+  Rust file still gets one, because its planning root has no known check.
 - Each file is a clean, tracked, readable regular file, and the acquired risk
   evidence covers exactly those files without errors.
 - The contract matches the complete requested plan (ids, phases, roles, paths and
@@ -1066,9 +1071,11 @@ scope, every reported validation succeeded, and one of them exactly matches a
 journaled command that exited 0 on the final content. For changes to anything except
 prose documents, that command must be a recognized test, lint, type-check, build or
 syntax-check command (for example `cargo test`, `pytest`, `bash -n <file>`,
-`shellcheck <file>` or `make test`) or a repository test script. Unrecognized programs,
-inline code, and version, help, listing or dry-run modes do not count. In an inline
-shell script, the exit status must prove that every check passed.
+`shellcheck <file>` or `make test`) or a repository test script. Unrecognized programs
+and options, inline code, tools outside standard `bin` directories, and checks in another
+directory do not count. `make <target>` does not count if a file or directory with the
+target's name exists. In an inline shell script, the exit status must prove that every
+check passed, and only read-only commands may stand next to a check.
 A rejected candidate is not retried. This floor proves that a check ran, not that it
 is sufficient: every configured review lens still runs and can reject the candidate.
 

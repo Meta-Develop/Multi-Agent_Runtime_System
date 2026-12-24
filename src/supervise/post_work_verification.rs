@@ -20,8 +20,9 @@ pub(super) const WORKER_GUIDANCE: &str = r#"
 Post-work verification (mandatory; MARS rejects the candidate before review otherwise):
 - After the final edit, run at least one check through the bound journal. It must exit 0 and leave the worktree unchanged. Any later edit invalidates it; run it again.
 - Report that check in validation_results with command as a JSON array copied byte-for-byte from its journal record.
-- For anything except prose documentation the check must be a recognized test, lint, type-check, build or syntax-check command, for example `cargo test`, `pytest`, `python3 -m py_compile <file>`, `bash -n <file>`, `shellcheck <file>`, `node --check <file>`, `npm test`, `go vet`, `make test`, or a repository test script such as `scripts/tests/<name>`. Other programs, inline code (`-c`, `-e`) and version, help, list or dry-run options do not count.
-- Run the check directly or as a simple `&&` chain. Do not use pipes, `||`, heredocs, variables or command substitution, and do not follow it with `; <another command>`.
+- For anything except prose documentation the check must be a recognized test, lint, type-check, build or syntax-check command, for example `cargo test`, `pytest`, `python3 -m py_compile <file>`, `bash -n <file>`, `shellcheck <file>`, `node --check <file>`, `npm test`, `go vet`, `make test`, or a repository test script such as `scripts/tests/<name>`. Other programs, inline code (`-c`, `-e`) and unrecognized options do not count, so use only common options. Version, help, list, dry-run, fix and configuration-override options are never recognized.
+- Name tools without a directory, for example `pytest` and not `.venv/bin/pytest`. Run them from the worktree root on files inside it: `cd`, `-C <dir>` and paths outside the worktree do not count. `make <target>` does not count if a file or directory named `<target>` exists.
+- Run the check directly or as a simple `&&` chain. Next to it only `echo`, `cat`, `ls`, `pwd` and read-only `git diff`, `status`, `log`, `show` or `rev-parse` are allowed. Do not use pipes, `||`, heredocs, variables, command substitution or output redirection except to `/dev/null`, and do not follow it with `; <another command>`.
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -313,9 +314,14 @@ fn verify_candidate(
         "executed assignment differs from its post-work verification contract"
     );
     let binding = crate::safe_state::DirectoryBindingGuard::bind(worktree)?;
-    verify_floor(&contract.paths, changed, validations, journal, |path| {
-        Ok(observed_path_digest(&binding, path)?.0)
-    })
+    verify_floor(
+        &contract.paths,
+        worktree,
+        changed,
+        validations,
+        journal,
+        |path| Ok(observed_path_digest(&binding, path)?.0),
+    )
 }
 
 fn enforce(result: Result<()>, paths: &[PathBuf], report: &mut OrchestratorReviewReport) -> bool {
@@ -339,6 +345,7 @@ fn enforce(result: Result<()>, paths: &[PathBuf], report: &mut OrchestratorRevie
 
 fn verify_floor(
     allowed: &[String],
+    worktree: &Path,
     changed: &[PathBuf],
     validations: &[ValidationResult],
     journal: Option<&WorkerExecutionJournalEvidence>,
@@ -387,7 +394,7 @@ fn verify_floor(
     );
     ensure!(
         changed.iter().all(|path| is_prose_document(path))
-            || supported.any(|validation| is_real_check(&validation.command, 0)),
+            || supported.any(|validation| is_real_check(&validation.command, worktree, 0)),
         "code changes need a check that is a recognized test, lint, type-check, build or syntax-check command, run directly or as a simple `&&` chain"
     );
     Ok(())
@@ -440,9 +447,8 @@ fn is_prose_document(path: &Path) -> bool {
 
 /// Harmless commands that may stand next to a check in a shell script. They are
 /// never credited, and any other unrecognized program voids the whole script.
-const NEUTRAL_PROGRAMS: &[&str] = &[
-    ":", "cat", "cd", "echo", "git", "ls", "mkdir", "printf", "pwd", "true",
-];
+/// None of them can change a file or the directory that the check runs in.
+const NEUTRAL_PROGRAMS: &[&str] = &[":", "cat", "echo", "ls", "printf", "pwd", "true"];
 
 /// Variables that can replace a tool or turn its check into a no-op.
 const BEHAVIOR_VARIABLES: &[&str] = &[
@@ -459,6 +465,7 @@ const BEHAVIOR_VARIABLES: &[&str] = &[
     "PATH",
     "PERL5OPT",
     "PYTEST_ADDOPTS",
+    "PYTHONOPTIMIZE",
     "PYTHONSTARTUP",
     "RUBYOPT",
     "RUSTC",
@@ -479,24 +486,25 @@ const BEHAVIOR_VARIABLE_PREFIXES: &[&str] = &[
 
 /// Whether a successful exit proves that a recognized test, lint, type-check,
 /// build or syntax-check command ran and passed. Anything unrecognized fails
-/// closed. Review still judges whether the check is adequate.
-fn is_real_check(command: &[String], depth: usize) -> bool {
+/// closed. Review still judges whether the check is adequate. The journal runs
+/// every command in `worktree`, the root of the candidate.
+fn is_real_check(command: &[String], worktree: &Path, depth: usize) -> bool {
     let Some((program, args)) = strip_environment(command).and_then(<[String]>::split_first) else {
         return false;
     };
     if depth > MAX_COMMAND_NESTING {
         return false;
     }
-    // A program with a path is a tool only inside a `bin` directory; any other
+    // A program with a path is a tool only in a standard directory; any other
     // path must be a repository test script.
     let name = match program.rsplit_once('/') {
         None => program.as_str(),
-        Some((parent, name)) if matches!(parent.rsplit('/').next(), Some("bin" | ".bin")) => name,
-        Some(_) => return is_check_script(program) && !has_inert_option(program, args),
+        Some((directory, name)) if is_standard_bin(directory) => name,
+        Some(_) => return is_check_script(program) && script_arguments(args, worktree),
     };
-    let nested = |inner: &[String]| is_real_check(inner, depth + 1);
+    let nested = |inner: &[String]| is_real_check(inner, worktree, depth + 1);
     match name {
-        "bash" | "sh" | "dash" | "zsh" | "ksh" => shell_runs_check(args, depth),
+        "bash" | "sh" | "dash" | "zsh" | "ksh" => shell_runs_check(args, worktree, depth),
         "command" | "env" | "nice" | "nohup" | "time" | "timeout" => {
             wrapped_command(name, args).is_some_and(nested)
         }
@@ -510,8 +518,26 @@ fn is_real_check(command: &[String], depth: usize) -> bool {
         {
             nested(&args[1..])
         }
-        _ => !has_inert_option(name, args) && tool_runs_check(name, args),
+        _ => tool_runs_check(name, args, worktree),
     }
+}
+
+/// Standard system and toolchain directories. Any other directory can hold a
+/// program that only shares its name with a check tool.
+fn is_standard_bin(directory: &str) -> bool {
+    matches!(
+        directory,
+        "/bin" | "/usr/bin" | "/usr/local/bin" | "/opt/homebrew/bin" | "/run/current-system/sw/bin"
+    ) || directory
+        .strip_prefix("/nix/store/")
+        .and_then(|rest| rest.strip_suffix("/bin"))
+        .and_then(|entry| entry.split_once('-'))
+        .is_some_and(|(hash, name)| {
+            hash.len() == 32
+                && hash.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                && !name.is_empty()
+                && !name.contains('/')
+        })
 }
 
 /// Drop leading assignments, or `None` if one can change what the tools do.
@@ -597,92 +623,660 @@ fn nix_inner_command(args: &[String]) -> Option<&[String]> {
     }
 }
 
-/// Options that make a tool print, list, plan, read standard input or always
-/// succeed instead of checking anything.
-fn has_inert_option(tool: &str, args: &[String]) -> bool {
-    args.iter().any(|arg| {
-        let option = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
-        if arg == "-" || arg.starts_with("/dev/") {
-            return true;
-        }
-        if ["--help", "--version", "--list", "--generate-"]
-            .iter()
-            .any(|prefix| option.starts_with(prefix))
-        {
-            return true;
-        }
-        // `-h`, `-V` and bundles such as `-qV`; `ctest -V` only means verbose.
-        if let Some(flags) = option.strip_prefix('-') {
-            if flags.bytes().all(|flag| b"hqsvxV".contains(&flag))
-                && (flags.contains('h') || (flags.contains('V') && tool != "ctest"))
-            {
-                return true;
-            }
-        }
-        matches!(
-            option,
-            "-help"
-                | "-version"
-                | "--clean"
-                | "--co"
-                | "--collect-only"
-                | "--dry"
-                | "--dry-run"
-                | "--env-info"
-                | "--exit-zero"
-                | "--fixtures"
-                | "--fixtures-per-test"
-                | "--if-present"
-                | "--init"
-                | "--just-print"
-                | "--markers"
-                | "--print-config"
-                | "--print-labels"
-                | "--recon"
-                | "--setup-only"
-                | "--setup-plan"
-                | "--show-files"
-                | "--show-only"
-                | "--show-settings"
-                | "--showConfig"
-                | "--stdin"
-        )
-    })
+/// The options that a check tool may be given. Every other option fails closed:
+/// it could list, print, fix, always succeed or check something else.
+struct ToolOptions {
+    /// Letters of short options without a value, which may be bundled.
+    letters: &'static str,
+    /// Complete options without a separate value.
+    switches: &'static [&'static str],
+    /// Options with a value, as the next word or after `=`.
+    valued: &'static [&'static str],
 }
 
-/// The allowlist of check tools. `has_inert_option` has already been applied.
-fn tool_runs_check(name: &str, args: &[String]) -> bool {
+impl ToolOptions {
+    /// The operands, or `None` if an option is not listed or a path leaves the
+    /// worktree.
+    fn operands<'a>(&self, args: &'a [String], worktree: &Path) -> Option<Vec<&'a str>> {
+        let mut operands = Vec::new();
+        let mut words = args.iter().map(String::as_str);
+        while let Some(word) = words.next() {
+            if !word.starts_with('-') {
+                if !stays_inside(word, worktree) {
+                    return None;
+                }
+                operands.push(word);
+                continue;
+            }
+            let bundled = word.strip_prefix('-').is_some_and(|flags| {
+                !flags.is_empty() && flags.chars().all(|flag| self.letters.contains(flag))
+            });
+            if bundled || self.switches.contains(&word) {
+                continue;
+            }
+            let (option, value) = if self.valued.contains(&word) {
+                (word, words.next()?)
+            } else if let Some((option, value)) = word.split_once('=') {
+                (option, value)
+            } else {
+                // `-j4`; other attached values could spell a different option.
+                let (option, value) = word.split_at_checked(2)?;
+                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                (option, value)
+            };
+            if !self.valued.contains(&option) || !is_plain_value(option, value, worktree) {
+                return None;
+            }
+        }
+        Some(operands)
+    }
+}
+
+/// Whether an option value is a real value that keeps the check in the worktree.
+fn is_plain_value(option: &str, value: &str, worktree: &Path) -> bool {
+    if value.is_empty() || value.starts_with('-') {
+        return false;
+    }
+    match option {
+        // These only say where output goes.
+        "--target-dir" | "--cache-dir" | "-o" => true,
+        // A configuration file, never inline settings.
+        "--config" | "--config-file" | "--rcfile" | "-c" => {
+            !value.contains(['=', '{']) && stays_inside(value, worktree)
+        }
+        _ => stays_inside(value, worktree),
+    }
+}
+
+/// Whether a word cannot name content outside the worktree, standard input or a
+/// file of further arguments.
+fn stays_inside(word: &str, worktree: &Path) -> bool {
+    let path = Path::new(word);
+    word != "-"
+        && !word.starts_with(['@', '~'])
+        && !path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        && (!path.is_absolute() || path.starts_with(worktree))
+}
+
+const CARGO: ToolOptions = ToolOptions {
+    letters: "qrv",
+    switches: &[
+        "--all",
+        "--all-features",
+        "--all-targets",
+        "--benches",
+        "--bins",
+        "--examples",
+        "--frozen",
+        "--keep-going",
+        "--lib",
+        "--locked",
+        "--no-default-features",
+        "--offline",
+        "--quiet",
+        "--release",
+        "--tests",
+        "--verbose",
+        "--workspace",
+    ],
+    valued: &[
+        "--bench",
+        "--bin",
+        "--color",
+        "--example",
+        "--exclude",
+        "--features",
+        "--jobs",
+        "--manifest-path",
+        "--message-format",
+        "--package",
+        "--profile",
+        "--target",
+        "--target-dir",
+        "--test",
+        "-F",
+        "-j",
+        "-p",
+    ],
+};
+const CARGO_FMT: ToolOptions = ToolOptions {
+    letters: "qv",
+    switches: &["--all", "--check", "--quiet", "--verbose"],
+    valued: &["--manifest-path", "--package", "-p"],
+};
+const RUSTFMT: ToolOptions = ToolOptions {
+    letters: "",
+    switches: &["--check"],
+    valued: &["--color", "--edition"],
+};
+const CLIPPY_LINTS: ToolOptions = ToolOptions {
+    letters: "",
+    switches: &["-Dwarnings"],
+    valued: &[
+        "--allow", "--deny", "--forbid", "--warn", "-A", "-D", "-F", "-W",
+    ],
+};
+/// Options of the test binary, after `--`.
+const LIBTEST: ToolOptions = ToolOptions {
+    letters: "q",
+    switches: &[
+        "--exact",
+        "--include-ignored",
+        "--no-capture",
+        "--nocapture",
+        "--quiet",
+        "--show-output",
+    ],
+    valued: &["--color", "--test-threads"],
+};
+const RUFF_CHECK: ToolOptions = ToolOptions {
+    letters: "qv",
+    // `--diff` succeeds while violations without an automatic fix remain.
+    switches: &[
+        "--isolated",
+        "--no-cache",
+        "--no-fix",
+        "--preview",
+        "--quiet",
+        "--respect-gitignore",
+        "--show-source",
+        "--statistics",
+        "--verbose",
+    ],
+    valued: &[
+        "--cache-dir",
+        "--config",
+        "--extend-ignore",
+        "--extend-select",
+        "--ignore",
+        "--line-length",
+        "--output-format",
+        "--select",
+        "--target-version",
+    ],
+};
+const RUFF_FORMAT: ToolOptions = ToolOptions {
+    letters: "qv",
+    switches: &[
+        "--check",
+        "--diff",
+        "--isolated",
+        "--no-cache",
+        "--preview",
+        "--quiet",
+        "--respect-gitignore",
+        "--verbose",
+    ],
+    valued: &[
+        "--cache-dir",
+        "--config",
+        "--line-length",
+        "--target-version",
+    ],
+};
+const PYTEST: ToolOptions = ToolOptions {
+    letters: "lqsvx",
+    switches: &[
+        "--disable-warnings",
+        "--exitfirst",
+        "--no-header",
+        "--no-summary",
+        "--quiet",
+        "--showlocals",
+        "--strict-config",
+        "--strict-markers",
+        "--verbose",
+        "-rA",
+        "-ra",
+    ],
+    valued: &[
+        "--capture",
+        "--color",
+        "--durations",
+        "--import-mode",
+        "--maxfail",
+        "--tb",
+        "-W",
+        "-k",
+        "-m",
+        "-n",
+    ],
+};
+const UNITTEST: ToolOptions = ToolOptions {
+    letters: "bcfqv",
+    switches: &["--buffer", "--catch", "--failfast", "--quiet", "--verbose"],
+    valued: &[
+        "--pattern",
+        "--start-directory",
+        "--top-level-directory",
+        "-k",
+        "-p",
+        "-s",
+        "-t",
+    ],
+};
+const PY_COMPILE: ToolOptions = ToolOptions {
+    letters: "q",
+    switches: &["--quiet"],
+    valued: &[],
+};
+const COMPILEALL: ToolOptions = ToolOptions {
+    letters: "fq",
+    switches: &[],
+    valued: &["-j"],
+};
+const MYPY: ToolOptions = ToolOptions {
+    letters: "v",
+    switches: &[
+        "--check-untyped-defs",
+        "--explicit-package-bases",
+        "--ignore-missing-imports",
+        "--namespace-packages",
+        "--no-color-output",
+        "--no-error-summary",
+        "--no-incremental",
+        "--pretty",
+        "--show-error-codes",
+        "--strict",
+        "--verbose",
+        "--warn-unused-ignores",
+    ],
+    valued: &[
+        "--cache-dir",
+        "--config-file",
+        "--follow-imports",
+        "--module",
+        "--package",
+        "--platform",
+        "--python-version",
+        "-m",
+        "-p",
+    ],
+};
+const PYRIGHT: ToolOptions = ToolOptions {
+    letters: "",
+    switches: &["--outputjson", "--stats", "--verbose", "--warnings"],
+    valued: &[
+        "--project",
+        "--pythonplatform",
+        "--pythonversion",
+        "--threads",
+        "-p",
+    ],
+};
+const FLAKE8: ToolOptions = ToolOptions {
+    letters: "qv",
+    switches: &[
+        "--count",
+        "--quiet",
+        "--show-source",
+        "--statistics",
+        "--verbose",
+    ],
+    valued: &[
+        "--config",
+        "--exclude",
+        "--extend-ignore",
+        "--extend-select",
+        "--format",
+        "--ignore",
+        "--jobs",
+        "--max-complexity",
+        "--max-line-length",
+        "--select",
+        "-j",
+    ],
+};
+const PYLINT: ToolOptions = ToolOptions {
+    letters: "E",
+    switches: &["--errors-only"],
+    valued: &[
+        "--enable",
+        "--jobs",
+        "--output-format",
+        "--rcfile",
+        "--recursive",
+        "--score",
+        "-f",
+        "-j",
+    ],
+};
+const YAMLLINT: ToolOptions = ToolOptions {
+    letters: "s",
+    switches: &["--strict"],
+    valued: &["--config-file", "--format", "-c", "-f"],
+};
+const BLACK: ToolOptions = ToolOptions {
+    letters: "Sqv",
+    switches: &[
+        "--check",
+        "--color",
+        "--diff",
+        "--no-color",
+        "--preview",
+        "--quiet",
+        "--skip-string-normalization",
+        "--verbose",
+    ],
+    valued: &[
+        "--config",
+        "--line-length",
+        "--target-version",
+        "--workers",
+        "-W",
+        "-l",
+        "-t",
+    ],
+};
+const SHELLCHECK: ToolOptions = ToolOptions {
+    letters: "ax",
+    switches: &["--check-sourced", "--external-sources", "--norc"],
+    valued: &[
+        "--color",
+        "--enable",
+        "--exclude",
+        "--format",
+        "--severity",
+        "--shell",
+        "--source-path",
+        "-P",
+        "-S",
+        "-e",
+        "-f",
+        "-o",
+        "-s",
+    ],
+};
+const SHFMT: ToolOptions = ToolOptions {
+    letters: "",
+    switches: &[
+        "--diff",
+        "--simplify",
+        "-bn",
+        "-ci",
+        "-d",
+        "-fn",
+        "-kp",
+        "-s",
+        "-sr",
+    ],
+    valued: &["--indent", "--language-dialect", "-i", "-ln"],
+};
+const PRETTIER: ToolOptions = ToolOptions {
+    letters: "c",
+    switches: &["--check", "--no-color"],
+    valued: &["--config", "--log-level", "--parser"],
+};
+const TSC: ToolOptions = ToolOptions {
+    letters: "",
+    // A following `true` or `false` is read as an operand.
+    switches: &[
+        "--composite",
+        "--incremental",
+        "--noEmit",
+        "--pretty",
+        "--skipLibCheck",
+        "--strict",
+    ],
+    valued: &["--project", "-p"],
+};
+const ESLINT: ToolOptions = ToolOptions {
+    letters: "",
+    switches: &[
+        "--cache",
+        "--color",
+        "--no-color",
+        "--no-inline-config",
+        "--quiet",
+        "--report-unused-disable-directives",
+    ],
+    valued: &[
+        "--config",
+        "--ext",
+        "--format",
+        "--max-warnings",
+        "-c",
+        "-f",
+    ],
+};
+const BATS: ToolOptions = ToolOptions {
+    letters: "Tprtx",
+    switches: &[
+        "--pretty",
+        "--print-output-on-failure",
+        "--recursive",
+        "--tap",
+        "--timing",
+        "--trace",
+        "--verbose-run",
+    ],
+    valued: &["--formatter", "--jobs", "-F", "-j"],
+};
+const JEST: ToolOptions = ToolOptions {
+    letters: "bi",
+    switches: &[
+        "--bail",
+        "--ci",
+        "--colors",
+        "--coverage",
+        "--no-cache",
+        "--runInBand",
+        "--silent",
+        "--verbose",
+        "--watch=false",
+        "--watchAll=false",
+    ],
+    valued: &[
+        "--config",
+        "--maxWorkers",
+        "--testNamePattern",
+        "--testPathPattern",
+        "--testTimeout",
+        "-c",
+        "-t",
+        "-w",
+    ],
+};
+const VITEST: ToolOptions = ToolOptions {
+    letters: "",
+    switches: &["--coverage", "--globals", "--run", "--silent"],
+    valued: &[
+        "--config",
+        "--environment",
+        "--maxWorkers",
+        "--pool",
+        "--project",
+        "--reporter",
+        "--testNamePattern",
+        "--testTimeout",
+        "-c",
+        "-t",
+    ],
+};
+const CTEST: ToolOptions = ToolOptions {
+    letters: "QV",
+    switches: &[
+        "--extra-verbose",
+        "--output-on-failure",
+        "--progress",
+        "--quiet",
+        "--stop-on-failure",
+        "--verbose",
+    ],
+    valued: &[
+        "--build-config",
+        "--label-regex",
+        "--parallel",
+        "--test-dir",
+        "--tests-regex",
+        "--timeout",
+        "-C",
+        "-L",
+        "-R",
+        "-j",
+    ],
+};
+const GO_BUILD: ToolOptions = ToolOptions {
+    letters: "av",
+    switches: &["-asan", "-msan", "-race", "-trimpath"],
+    valued: &["-mod", "-o", "-p", "-tags"],
+};
+/// `go vet -json` succeeds even with findings.
+const GO_VET: ToolOptions = ToolOptions {
+    letters: "v",
+    switches: &["-race"],
+    valued: &["-mod", "-p", "-tags"],
+};
+const GO_TEST: ToolOptions = ToolOptions {
+    letters: "av",
+    switches: &[
+        "-asan",
+        "-cover",
+        "-failfast",
+        "-json",
+        "-msan",
+        "-race",
+        "-short",
+        "-trimpath",
+    ],
+    valued: &[
+        "-count",
+        "-covermode",
+        "-coverpkg",
+        "-coverprofile",
+        "-cpu",
+        "-mod",
+        "-p",
+        "-parallel",
+        "-run",
+        "-shuffle",
+        "-tags",
+        "-timeout",
+        "-vet",
+    ],
+};
+const NODE_TEST: ToolOptions = ToolOptions {
+    letters: "",
+    switches: &[],
+    valued: &[
+        "--test-concurrency",
+        "--test-name-pattern",
+        "--test-reporter",
+        "--test-timeout",
+    ],
+};
+/// Options for a package script, which hands them on to an unknown test runner.
+const PACKAGE_SCRIPT: ToolOptions = ToolOptions {
+    letters: "",
+    switches: &[
+        "--ci",
+        "--coverage",
+        "--run",
+        "--runInBand",
+        "--silent",
+        "--verbose",
+        "--watch=false",
+        "--watchAll=false",
+    ],
+    valued: &["--workspace", "-w"],
+};
+const REPOSITORY_SCRIPT: ToolOptions = ToolOptions {
+    letters: "qv",
+    switches: &["--quiet", "--verbose"],
+    valued: &[],
+};
+const NO_OPTIONS: ToolOptions = ToolOptions {
+    letters: "",
+    switches: &[],
+    valued: &[],
+};
+/// Read-only `git` that may stand next to a check.
+const NEUTRAL_GIT: ToolOptions = ToolOptions {
+    letters: "bpqsuz",
+    switches: &[
+        "--abbrev-ref",
+        "--branch",
+        "--cached",
+        "--check",
+        "--exit-code",
+        "--name-only",
+        "--name-status",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-patch",
+        "--numstat",
+        "--oneline",
+        "--porcelain",
+        "--porcelain=v1",
+        "--porcelain=v2",
+        "--quiet",
+        "--short",
+        "--shortstat",
+        "--show-toplevel",
+        "--staged",
+        "--stat",
+        "--summary",
+        "--verify",
+        "-1",
+    ],
+    valued: &["--max-count", "-n"],
+};
+
+/// The allowlist of check tools and their options.
+fn tool_runs_check(name: &str, args: &[String], worktree: &Path) -> bool {
     let has = |options: &[&str]| args.iter().any(|arg| options.contains(&arg.as_str()));
-    let first = args.first().map(String::as_str);
-    let has_operand = args.iter().any(|arg| !arg.starts_with('-'));
+    let known = |options: &ToolOptions| options.operands(args, worktree).is_some();
+    let on_files = |options: &ToolOptions| {
+        options
+            .operands(args, worktree)
+            .is_some_and(|operands| !operands.is_empty())
+    };
     match name {
-        "cargo" => cargo_runs_check(args),
-        "go" => go_runs_check(args),
-        "make" | "gmake" => make_runs_check(args),
-        "npm" | "pnpm" | "yarn" | "bun" => package_script_runs_check(name, args),
-        "node" => node_runs_check(args),
-        "perl" | "ruby" => syntax_or_script_check(args),
+        "cargo" => cargo_runs_check(args, worktree),
+        "go" => go_runs_check(args, worktree),
+        "make" | "gmake" => make_runs_check(args, worktree),
+        "npm" | "pnpm" | "yarn" | "bun" => package_script_runs_check(name, args, worktree),
+        "node" => node_runs_check(args, worktree),
+        "perl" | "ruby" => syntax_or_script_check(args, worktree),
         "jq" => {
             matches!(args.split_first(), Some((filter, files)) if filter == "empty"
-                && !files.is_empty()
-                && files.iter().all(|file| !file.starts_with('-')))
+                && NO_OPTIONS
+                    .operands(files, worktree)
+                    .is_some_and(|files| !files.is_empty()))
         }
-        "pytest" | "py.test" | "pyright" | "flake8" => true,
-        "pylint" | "shellcheck" | "yamllint" => has_operand && !has(&["-v"]),
-        "mypy" => !has(&["-c", "--command"]),
-        "ruff" => {
-            first == Some("check") || (first == Some("format") && has(&["--check", "--diff"]))
-        }
-        "black" => has(&["--check"]) && !has(&["-c", "--code"]),
-        "prettier" => has(&["--check", "-c"]) && has_operand && !has(&["-v"]),
-        "shfmt" => has(&["-d", "--diff"]) && has_operand,
-        // `-v` prints the version of these tools.
-        "tsc" => !has(&["-v", "-d"]),
-        "eslint" | "bats" => has_operand && !has(&["-v"]),
-        "jest" => !has(&["-v"]),
-        "vitest" => !has(&["-v"]) && !matches!(first, Some("list" | "init" | "bench")),
-        "ctest" => !has(&["-N"]),
-        name if is_python(name) => python_runs_check(args),
+        "ruff" => match args.split_first() {
+            Some((sub, rest)) if sub == "check" => RUFF_CHECK.operands(rest, worktree).is_some(),
+            Some((sub, rest)) if sub == "format" => {
+                has(&["--check", "--diff"]) && RUFF_FORMAT.operands(rest, worktree).is_some()
+            }
+            _ => false,
+        },
+        "pytest" | "py.test" => known(&PYTEST),
+        "pyright" => known(&PYRIGHT),
+        "flake8" => known(&FLAKE8),
+        "mypy" => known(&MYPY),
+        "pylint" => on_files(&PYLINT),
+        "shellcheck" => on_files(&SHELLCHECK),
+        "yamllint" => on_files(&YAMLLINT),
+        "black" => has(&["--check"]) && on_files(&BLACK),
+        "prettier" => has(&["--check", "-c"]) && on_files(&PRETTIER),
+        "shfmt" => has(&["-d", "--diff"]) && on_files(&SHFMT),
+        "eslint" => on_files(&ESLINT),
+        "bats" => on_files(&BATS),
+        "tsc" => known(&TSC),
+        "jest" => known(&JEST),
+        // The first operand can be a subcommand such as `list` or `init`.
+        "vitest" => VITEST.operands(args, worktree).is_some_and(|operands| {
+            operands
+                .first()
+                .is_none_or(|first| *first == "run" || first.contains(['.', '/']))
+        }),
+        "ctest" => known(&CTEST),
+        name if is_python(name) => python_runs_check(args, worktree),
         _ => false,
     }
 }
@@ -695,67 +1289,145 @@ fn is_python(name: &str) -> bool {
     })
 }
 
-fn cargo_runs_check(args: &[String]) -> bool {
+fn cargo_runs_check(args: &[String], worktree: &Path) -> bool {
     let args = match args.split_first() {
         Some((toolchain, rest)) if toolchain.starts_with('+') => rest,
         _ => args,
     };
-    let checks_only = args.iter().any(|arg| arg == "--check");
-    match args.first().map(String::as_str) {
-        Some("test" | "check" | "clippy" | "build") => true,
-        Some("nextest") => args.get(1).is_some_and(|sub| sub == "run"),
-        Some("fmt") => checks_only,
+    let Some((subcommand, rest)) = args.split_first() else {
+        return false;
+    };
+    let mut parts = rest.splitn(2, |arg| arg == "--");
+    let own = parts.next().unwrap_or_default();
+    let passed_on = parts.next();
+    // Test names are the only operands.
+    let plain = |options: &ToolOptions, args: &[String]| {
+        options
+            .operands(args, worktree)
+            .is_some_and(|operands| operands.is_empty())
+    };
+    let tests = |own: &[String]| {
+        // `--doc` and `--no-fail-fast` exist only for test runs.
+        let own = own
+            .iter()
+            .filter(|arg| !matches!(arg.as_str(), "--doc" | "--no-fail-fast"))
+            .cloned()
+            .collect::<Vec<_>>();
+        CARGO.operands(&own, worktree).is_some()
+            && LIBTEST
+                .operands(passed_on.unwrap_or_default(), worktree)
+                .is_some()
+    };
+    match subcommand.as_str() {
+        "test" => tests(own),
+        "nextest" => matches!(own.split_first(), Some((run, own)) if run == "run" && tests(own)),
+        "check" | "build" => passed_on.is_none() && plain(&CARGO, own),
+        "clippy" => {
+            let own = own
+                .iter()
+                .filter(|arg| *arg != "--no-deps")
+                .cloned()
+                .collect::<Vec<_>>();
+            plain(&CARGO, &own) && plain(&CLIPPY_LINTS, passed_on.unwrap_or_default())
+        }
+        "fmt" => {
+            rest.iter().any(|arg| arg == "--check")
+                && plain(&CARGO_FMT, own)
+                && plain(&RUSTFMT, passed_on.unwrap_or_default())
+        }
         _ => false,
     }
 }
 
-fn go_runs_check(args: &[String]) -> bool {
-    matches!(
-        args.first().map(String::as_str),
-        Some("test" | "vet" | "build")
-    ) && !args.iter().skip(1).any(|arg| {
-        let option = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
-        option.starts_with('-')
-            && matches!(
-                option.trim_start_matches('-'),
-                "n" | "list" | "exec" | "toolexec" | "vettool" | "h" | "help"
-            )
-    })
+fn go_runs_check(args: &[String], worktree: &Path) -> bool {
+    let Some((subcommand, rest)) = args.split_first() else {
+        return false;
+    };
+    // `-count=0` runs no test.
+    let runs_none = rest
+        .iter()
+        .zip(rest.iter().skip(1).map(Some).chain([None]))
+        .any(|(arg, next)| {
+            let count = match arg.strip_prefix("-count") {
+                Some("") => next.map(String::as_str),
+                Some(value) => value.strip_prefix('='),
+                None => None,
+            };
+            count.is_some_and(|count| count.parse::<u32>().map_or(true, |count| count == 0))
+        });
+    let options = match subcommand.as_str() {
+        "test" if !runs_none => &GO_TEST,
+        "vet" => &GO_VET,
+        "build" => &GO_BUILD,
+        _ => return false,
+    };
+    options.operands(rest, worktree).is_some()
 }
 
-/// Only options that keep every recipe running and its failure visible.
-fn make_runs_check(args: &[String]) -> bool {
+/// Only options that keep every recipe running and its failure visible. A target
+/// that already exists can be up to date, and then no recipe runs at all.
+fn make_runs_check(args: &[String], worktree: &Path) -> bool {
     let mut found = false;
-    let mut index = 0;
-    while let Some(arg) = args.get(index) {
+    for arg in args {
         match arg.as_str() {
-            "-C" | "-f" => index += 1,
             "-B" | "-k" | "-s" => {}
             jobs if jobs
                 .strip_prefix("-j")
                 .is_some_and(|count| count.bytes().all(|byte| byte.is_ascii_digit())) => {}
             other if other.starts_with('-') || other.contains('=') => return false,
-            target => found |= is_check_task(target),
+            target if is_check_task(target) => {
+                let absent = fs::symlink_metadata(worktree.join(target))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                if !absent {
+                    return false;
+                }
+                found = true;
+            }
+            _ => {}
         }
-        index += 1;
     }
     found
 }
 
-fn package_script_runs_check(tool: &str, args: &[String]) -> bool {
-    // `-v` prints the version of the package manager.
-    if args.iter().any(|arg| arg == "-v") {
-        return false;
-    }
+fn package_script_runs_check(tool: &str, args: &[String], worktree: &Path) -> bool {
     let builds = |task: &str| task == "build" || is_check_task(task);
-    match (args.first().map(String::as_str), args.get(1)) {
-        (Some("test" | "t"), _) => true,
-        (Some("run" | "run-script"), Some(task)) => builds(task),
+    let rest = match args {
+        [run, task, rest @ ..] if matches!(run.as_str(), "run" | "run-script") => {
+            if !builds(task) {
+                return false;
+            }
+            rest
+        }
+        [test, rest @ ..] if matches!(test.as_str(), "test" | "t") => rest,
         // These also run a package script by its bare name.
-        (Some("check"), _) if tool == "yarn" => false,
-        (Some(task), _) if matches!(tool, "pnpm" | "yarn") => builds(task),
-        _ => false,
-    }
+        [task, rest @ ..]
+            if (tool == "pnpm" || (tool == "yarn" && task != "check")) && builds(task) =>
+        {
+            rest
+        }
+        _ => return false,
+    };
+    let rest = rest
+        .iter()
+        .filter(|arg| *arg != "--")
+        .cloned()
+        .collect::<Vec<_>>();
+    PACKAGE_SCRIPT
+        .operands(&rest, worktree)
+        .is_some_and(|operands| operands.into_iter().all(names_a_test))
+}
+
+/// Whether the arguments of a repository test script are only verbosity options
+/// and test names. Its other options and subcommands are unknown.
+fn script_arguments(args: &[String], worktree: &Path) -> bool {
+    REPOSITORY_SCRIPT
+        .operands(args, worktree)
+        .is_some_and(|operands| operands.into_iter().all(names_a_test))
+}
+
+/// A path or qualified test name, not a bare subcommand such as `list`.
+fn names_a_test(operand: &str) -> bool {
+    operand.contains(['.', '/', ':', '_'])
 }
 
 /// A make target or package script whose name says that it checks something.
@@ -769,25 +1441,24 @@ fn is_check_task(task: &str) -> bool {
         })
 }
 
-fn node_runs_check(args: &[String]) -> bool {
+fn node_runs_check(args: &[String], worktree: &Path) -> bool {
     let Some((first, rest)) = args.split_first() else {
         return false;
     };
-    let plain_operands = |args: &[String]| args.iter().all(|arg| !arg.starts_with('-'));
     match first.as_str() {
-        "--test" => rest
-            .iter()
-            .all(|arg| !arg.starts_with('-') || arg.starts_with("--test-")),
-        "--check" | "-c" => !rest.is_empty() && plain_operands(rest),
-        script => is_check_script(script),
+        "--test" => NODE_TEST.operands(rest, worktree).is_some(),
+        "--check" | "-c" => NO_OPTIONS
+            .operands(rest, worktree)
+            .is_some_and(|files| !files.is_empty()),
+        script => is_check_script(script) && script_arguments(rest, worktree),
     }
 }
 
 /// `ruby -c <file>`, `perl -wc <file>`, or a test script.
-fn syntax_or_script_check(args: &[String]) -> bool {
+fn syntax_or_script_check(args: &[String], worktree: &Path) -> bool {
     let options = args.iter().take_while(|arg| arg.starts_with('-')).count();
     let (options, operands) = args.split_at(options);
-    let Some(operand) = operands.first() else {
+    let Some((operand, rest)) = operands.split_first() else {
         return false;
     };
     let mut syntax = false;
@@ -800,10 +1471,14 @@ fn syntax_or_script_check(args: &[String]) -> bool {
         }
         syntax |= known && flags.contains('c');
     }
-    syntax || is_check_script(operand)
+    if syntax {
+        stays_inside(operand, worktree)
+    } else {
+        is_check_script(operand) && script_arguments(rest, worktree)
+    }
 }
 
-fn python_runs_check(args: &[String]) -> bool {
+fn python_runs_check(args: &[String], worktree: &Path) -> bool {
     let mut index = 0;
     while let Some(arg) = args.get(index) {
         match arg.as_str() {
@@ -812,28 +1487,39 @@ fn python_runs_check(args: &[String]) -> bool {
                 else {
                     return false;
                 };
-                let has_operand = rest.iter().any(|arg| !arg.starts_with('-'));
+                let on_files = |options: &ToolOptions| {
+                    options
+                        .operands(rest, worktree)
+                        .is_some_and(|operands| !operands.is_empty())
+                };
                 return match module.as_str() {
-                    "unittest" => true,
-                    "py_compile" | "compileall" => has_operand,
+                    "unittest" => UNITTEST.operands(rest, worktree).is_some(),
+                    "py_compile" => on_files(&PY_COMPILE),
+                    "compileall" => on_files(&COMPILEALL),
                     "pytest" | "mypy" | "ruff" | "flake8" | "pylint" | "black" | "yamllint" => {
-                        tool_runs_check(module, rest)
+                        tool_runs_check(module, rest, worktree)
                     }
                     _ => false,
                 };
             }
             "-W" | "-X" => index += 2,
-            // Switches without a value. Inline code (`-c`, `-Bc`) is not one.
+            // Switches without a value. Inline code (`-c`, `-Bc`) is not one, and
+            // `-O` would remove the assertions that a test makes.
             flags
                 if flags.len() > 1
                     && flags.starts_with('-')
                     && flags[1..]
                         .bytes()
-                        .all(|flag| b"BEIOPSbdqsuv".contains(&flag)) =>
+                        .all(|flag| b"BEIPSbdqsuv".contains(&flag)) =>
             {
                 index += 1;
             }
-            script => return is_check_script(script),
+            script => {
+                return is_check_script(script)
+                    && args
+                        .get(index + 1..)
+                        .is_some_and(|rest| script_arguments(rest, worktree));
+            }
         }
     }
     false
@@ -909,7 +1595,7 @@ fn shell_options(args: &[String], allowed: &[u8]) -> Option<(ShellOptions, usize
     Some((options, index))
 }
 
-fn shell_runs_check(args: &[String], depth: usize) -> bool {
+fn shell_runs_check(args: &[String], worktree: &Path, depth: usize) -> bool {
     let Some((options, index)) = shell_options(args, b"celnoux") else {
         return false;
     };
@@ -918,9 +1604,14 @@ fn shell_runs_check(args: &[String], depth: usize) -> bool {
     };
     match (options.inline, options.noexec) {
         (true, true) => false,
-        (true, false) => script_runs_check(operand, options.errexit, depth),
-        (false, true) => !operand.starts_with("/dev/"),
-        (false, false) => is_check_script(operand) && !has_inert_option("sh", &args[index + 1..]),
+        (true, false) => script_runs_check(operand, options.errexit, worktree, depth),
+        (false, true) => stays_inside(operand, worktree),
+        (false, false) => {
+            is_check_script(operand)
+                && args
+                    .get(index + 1..)
+                    .is_some_and(|rest| script_arguments(rest, worktree))
+        }
     }
 }
 
@@ -929,7 +1620,7 @@ fn shell_runs_check(args: &[String], depth: usize) -> bool {
 /// Only two positions decide that status: every member of the final `&&` list,
 /// and an earlier stand-alone command under errexit. A check anywhere else can
 /// fail unnoticed, so it voids the script, as does any unrecognized command.
-fn script_runs_check(script: &str, mut errexit: bool, depth: usize) -> bool {
+fn script_runs_check(script: &str, mut errexit: bool, worktree: &Path, depth: usize) -> bool {
     let Some(mut lists) = shell_command_lists(script) else {
         return false;
     };
@@ -951,12 +1642,12 @@ fn script_runs_check(script: &str, mut errexit: bool, depth: usize) -> bool {
     for (position, list) in lists.iter().enumerate() {
         let decides_status = position == last || (errexit && list.len() == 1);
         for segment in list {
-            if is_real_check(segment, depth + 1) {
+            if is_real_check(segment, worktree, depth + 1) {
                 if !decides_status {
                     return false;
                 }
                 found = true;
-            } else if !is_neutral(segment) {
+            } else if !is_neutral(segment, worktree) {
                 return false;
             }
         }
@@ -964,7 +1655,7 @@ fn script_runs_check(script: &str, mut errexit: bool, depth: usize) -> bool {
     found
 }
 
-fn is_neutral(segment: &[String]) -> bool {
+fn is_neutral(segment: &[String], worktree: &Path) -> bool {
     match segment.split_first() {
         Some((program, assignments)) if program == "export" => {
             !assignments.is_empty()
@@ -973,13 +1664,25 @@ fn is_neutral(segment: &[String]) -> bool {
                     .all(|word| is_environment_assignment(word))
                 && strip_environment(assignments).is_some()
         }
+        // Any other subcommand could check other content in or put it back.
+        Some((program, args)) if program == "git" => {
+            let Some((subcommand, rest)) = args.split_first() else {
+                return false;
+            };
+            let options = rest.split(|arg| arg == "--").next().unwrap_or_default();
+            matches!(
+                subcommand.as_str(),
+                "diff" | "status" | "log" | "show" | "rev-parse"
+            ) && NEUTRAL_GIT.operands(options, worktree).is_some()
+        }
         Some((program, _)) => NEUTRAL_PROGRAMS.contains(&program.as_str()),
         None => false,
     }
 }
 
 /// Split a script into `;`/newline separated lists of `&&`-joined commands,
-/// without redirections. The result is never empty. Returns `None` for syntax
+/// without redirections, which may write only to `/dev/null` or a descriptor:
+/// a file written before a check could be put back after it. Never empty. Returns `None` for syntax
 /// that can hide or replace an exit status or that expands to other words.
 fn shell_command_lists(script: &str) -> Option<Vec<Vec<Vec<String>>>> {
     let mut lists: Vec<Vec<Vec<String>>> = Vec::new();
@@ -1017,17 +1720,26 @@ fn shell_command_lists(script: &str) -> Option<Vec<Vec<Vec<String>>>> {
             '`' | '$' | '|' | '(' | ')' | '{' | '}' => return None,
             '#' if words.current.is_none() => return None,
             '<' | '>' => {
-                words.start_redirection()?;
+                let mut target = if c == '<' {
+                    Redirection::Input
+                } else {
+                    Redirection::Output
+                };
                 match chars.peek() {
                     Some('<') => return None,
                     Some('>') if c == '<' => return None,
-                    Some('>' | '&') => {
+                    Some('>') => {
                         chars.next();
+                    }
+                    Some('&') => {
+                        chars.next();
+                        target = Redirection::Descriptor;
                     }
                     _ => {}
                 }
+                words.start_redirection(target)?;
             }
-            ' ' | '\t' => words.end_word(),
+            ' ' | '\t' => words.end_word()?,
             '&' => {
                 if chars.next() != Some('&') {
                     return None;
@@ -1067,12 +1779,33 @@ fn shell_command_lists(script: &str) -> Option<Vec<Vec<Vec<String>>>> {
     (!lists.is_empty()).then_some(lists)
 }
 
+/// What the word after a redirection operator may be.
+#[derive(Clone, Copy)]
+enum Redirection {
+    Input,
+    Output,
+    Descriptor,
+}
+
+impl Redirection {
+    fn allows(self, target: &str) -> bool {
+        match self {
+            Self::Input => true,
+            Self::Output => target == "/dev/null",
+            // `>&file` writes to the file.
+            Self::Descriptor => {
+                !target.is_empty() && target.bytes().all(|byte| byte.is_ascii_digit())
+            }
+        }
+    }
+}
+
 /// The words of one simple command while it is read; redirections are dropped.
 #[derive(Default)]
 struct SegmentWords {
     words: Vec<String>,
     current: Option<String>,
-    redirecting: bool,
+    redirecting: Option<Redirection>,
     redirected: bool,
 }
 
@@ -1085,30 +1818,33 @@ impl SegmentWords {
         self.current.get_or_insert_with(String::new).push(c);
     }
 
-    fn end_word(&mut self) {
+    /// `None` if the finished word is a redirection target that is not allowed.
+    fn end_word(&mut self) -> Option<()> {
         if let Some(word) = self.current.take() {
             // A redirection target is not an argument.
-            if !std::mem::take(&mut self.redirecting) {
-                self.words.push(word);
+            match self.redirecting.take() {
+                Some(redirection) => return redirection.allows(&word).then_some(()),
+                None => self.words.push(word),
             }
         }
+        Some(())
     }
 
     /// A number directly before the operator is a file descriptor.
-    fn start_redirection(&mut self) -> Option<()> {
+    fn start_redirection(&mut self, redirection: Redirection) -> Option<()> {
         let descriptor = self
             .current
             .as_deref()
             .is_some_and(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()));
-        if descriptor && !self.redirecting {
+        if descriptor && self.redirecting.is_none() {
             self.current = None;
         }
-        self.end_word();
+        self.end_word()?;
         // `> >file` has no target for the first operator.
-        if self.redirecting {
+        if self.redirecting.is_some() {
             return None;
         }
-        self.redirecting = true;
+        self.redirecting = Some(redirection);
         self.redirected = true;
         Some(())
     }
@@ -1116,10 +1852,10 @@ impl SegmentWords {
     /// The finished command, or `None` if a redirection has no target or no
     /// command. A bare `>file` succeeds and would hide the status before it.
     fn finish(&mut self) -> Option<Vec<String>> {
-        self.end_word();
+        self.end_word()?;
         let redirected = std::mem::take(&mut self.redirected);
         let words = std::mem::take(&mut self.words);
-        if self.redirecting || (redirected && words.is_empty()) {
+        if self.redirecting.is_some() || (redirected && words.is_empty()) {
             return None;
         }
         Some(words)

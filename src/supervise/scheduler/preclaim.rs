@@ -759,8 +759,9 @@ fn requested_post_work_contract(
             .all(|target| mapped_git_visible_readable_regular_file(repo_map, target))
 }
 
-/// Whether a test target, own test module or related test already gives any of
-/// these freshly lowered assignments a verification path. `None` means the
+/// Whether a test target, own test module or related test already gives every one
+/// of these freshly lowered assignments a verification path. One without such a
+/// path would park, so it still needs the contract. `None` means the
 /// semantic evidence could not be acquired. The caller has already excluded
 /// assignments with a typed contract.
 pub(in crate::supervise) fn verification_known_before_launch(
@@ -771,7 +772,7 @@ pub(in crate::supervise) fn verification_known_before_launch(
     let is_regular_file = |path: &Path| {
         std::fs::symlink_metadata(repo.join(path)).is_ok_and(|metadata| metadata.is_file())
     };
-    Some(assignments.iter().any(|assignment| {
+    Some(assignments.iter().all(|assignment| {
         let risk = risk_report_for_paths(&semantic_map, &assignment.assigned_paths);
         test_verification_path(assignment, &is_regular_file, Some(&risk)) == ViabilityFinding::Yes
     }))
@@ -4403,6 +4404,40 @@ mod tests {
             &verified_decision(&alone, 0, &repo_map, &risk),
             "missing planning root",
         );
+    }
+
+    #[test]
+    fn destructive_goal_on_a_rust_file_with_its_own_tests_claims_both_assignments() {
+        const FILE: &str = "src/tested.rs";
+        let (_temp, repo_map) = repository_map_with_test_inventory_for_file(
+            FILE,
+            "pub fn tested() {}\n#[cfg(test)]\nmod tests {}\n",
+            true,
+        );
+        let semantic_map =
+            crate::repo_semantic::scan_repository(&repo_map.root).expect("semantic scan");
+        let risk = risk_report_for_paths(&semantic_map, &[PathBuf::from(FILE)]);
+        let plan = named_file_plan(
+            &repo_map.root,
+            FILE,
+            "Delete the obsolete behavior from src/tested.rs.",
+        );
+        assert_eq!(plan.assignments.len(), 2);
+        assert_eq!(plan.assignments[0].phase, AssignmentPhase::Planning);
+        assert_eq!(plan.assignments[1].role, AgentRole::Worker);
+        assert_eq!(
+            verification_known_before_launch(&repo_map.root, &plan.assignments),
+            Some(false)
+        );
+        for index in 0..2 {
+            let decision = verified_decision(&plan, index, &repo_map, &risk);
+            assert_eq!(
+                decision.disposition,
+                PreclaimDisposition::Claim,
+                "{}",
+                decision.reason
+            );
+        }
     }
 
     #[test]
