@@ -1,5 +1,5 @@
 use super::*;
-use crate::safe_state::BoundedRegularReader;
+use crate::safe_state::{BoundedRegularReader, ReservedDirectory, SafeRoot};
 use std::{
     fs::{self, File, OpenOptions},
     os::{
@@ -70,6 +70,16 @@ fn entry_exists(path: &Path) -> Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+fn sync_stage_entry(root: &SafeRoot, session: &ReservedDirectory) -> Result<()> {
+    session.verify(root)?;
+    root.sync_directory_fenced()
+        .context("failed to flush the helper root for Stage acknowledgement")?;
+    session.verify(root)?;
+    #[cfg(test)]
+    helper_native::observe_stage_root_sync(session.path());
+    Ok(())
 }
 
 fn remove_assignment_files(dir: &Path) -> Result<()> {
@@ -228,8 +238,10 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             }
             super::super::ssh::validate_manifest_launch_spec(&stage.manifest, &stage.launch_spec)?;
             let dir = root.join(stage.key.as_str());
-            if entry_exists(&dir)? {
-                private_dir(&dir)?;
+            let owned_root = SafeRoot::open_existing(root)?.require_owner_private()?;
+            if owned_root.direct_child_exists(stage.key.as_str())? {
+                let existing =
+                    owned_root.bind_existing_direct_child_directory(stage.key.as_str())?;
                 let old: StageState = read(&dir.join("stage.json"))?;
                 if old.request != request {
                     bail!("stage key collision");
@@ -243,10 +255,12 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                         native.verify_workspace(&dir)?;
                     }
                 }
+                // A previous helper may have stopped after freezing, before
+                // the session entry reached the filesystem's durability fence.
+                sync_stage_entry(&owned_root, &existing)?;
                 return Ok(Reply::Stage(old.receipt));
             }
             // Reserve atomically: never acquire ownership of a collided directory.
-            let owned_root = crate::safe_state::SafeRoot::open_existing(root)?;
             let owned = owned_root.reserve_direct_child_directory(stage.key.as_str())?;
             let staged = (|| -> Result<Reply> {
                 let files = dir.join("files");
@@ -370,16 +384,20 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                 // Config/account refusal is still a no-launch effect owned by this reservation.
                 // Freeze before acknowledging staging so partial-stage rollback can remove it.
                 helper_native::prepare(root, &dir, &staged_launch(&state))?;
+                sync_stage_entry(&owned_root, &owned)?;
                 Ok(Reply::Stage(receipt))
             })();
             if staged.is_err() {
                 // Stage has no launch effect. Only this reserved inode is removable.
-                if let Err(cleanup) = crate::safe_state::remove_direct_child_tree(
-                    &owned_root,
-                    stage.key.as_str(),
-                    Some(owned.identity()),
-                    crate::safe_state::TreeLinkPolicy::RejectLinksAndSpecialFiles,
-                ) {
+                if let Err(cleanup) =
+                    crate::safe_state::remove_owned_direct_child_tree_with_max_depth(
+                        &owned_root,
+                        stage.key.as_str(),
+                        owned.identity(),
+                        crate::safe_state::TreeLinkPolicy::RejectLinksAndSpecialFiles,
+                        MAX_STAGE_FILES_DEPTH,
+                    )
+                {
                     return Err(staged
                         .err()
                         .context("stage failure")?

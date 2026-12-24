@@ -1728,6 +1728,31 @@ fn remove_quarantined_direct_child_tree_linux(
     Ok(true)
 }
 
+/// Removes a reserved child at the caller's depth bound. The caller must
+/// hold the namespace coordination lock and stop writers to the tree.
+#[cfg(target_os = "linux")]
+pub(crate) fn remove_owned_direct_child_tree_with_max_depth(
+    root: &SafeRoot,
+    child_name: impl AsRef<OsStr>,
+    expected: &FileIdentity,
+    policy: TreeLinkPolicy,
+    max_depth: usize,
+) -> Result<()> {
+    let child_name = child_name.as_ref();
+    validate_single_component(child_name)?;
+    if !matches!(root.policy, RootPolicy::OwnerPrivate) {
+        bail!("owned tree deletion requires an owner-private root");
+    }
+    root.verify()?;
+    remove_direct_child_tree_unix_with_max_depth(
+        root,
+        child_name,
+        Some(expected),
+        policy,
+        max_depth,
+    )
+}
+
 /// Idempotently removes a child and resumes its interrupted deletion under
 /// an owner-private root. The caller must hold the namespace coordination lock.
 #[cfg(target_os = "linux")]

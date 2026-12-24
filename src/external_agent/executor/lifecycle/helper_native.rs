@@ -267,6 +267,22 @@ fn sync_prepared_tree(root: &SafeRoot, remaining: &mut usize, depth: usize) -> R
 thread_local! {
     static PREPARED_SYNCS: std::cell::RefCell<Option<(PathBuf, Vec<PathBuf>)>> =
         const { std::cell::RefCell::new(None) };
+    static STAGE_ROOT_SYNC: std::cell::RefCell<Option<(PathBuf, bool)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn observe_stage_root_sync(session: &Path) {
+    STAGE_ROOT_SYNC.with(|slot| {
+        if let Some((expected, synced)) = slot.borrow_mut().as_mut() {
+            assert_eq!(session, expected.as_path());
+            assert!(
+                session.join(FROZEN).is_file(),
+                "freeze must precede root sync"
+            );
+            *synced = true;
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1928,6 +1944,101 @@ mod account_admission_tests {
     }
 
     #[test]
+    fn native_stage_flushes_helper_root_before_ack_and_rolls_back_on_failure() -> Result<()> {
+        with_synthetic_peer(
+            "native_stage_flushes_helper_root_before_ack_and_rolls_back_on_failure",
+            |root, _| {
+                struct StageAck(Vec<u8>);
+
+                impl Write for StageAck {
+                    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                        STAGE_ROOT_SYNC.with(|slot| {
+                            assert!(
+                                slot.borrow().as_ref().is_some_and(|(_, synced)| *synced),
+                                "root sync must precede the first Stage ACK byte"
+                            );
+                        });
+                        self.0.write(bytes)
+                    }
+
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        self.0.flush()
+                    }
+                }
+
+                let root = root.join("root-fence");
+                create_dir(&root)?;
+                tests::write_config(&root, &tests::config()?)?;
+                let request = framed_stage_request(&root)?;
+                let session = root.join(request.stage.key().as_str());
+                let unrelated = root.join("unrelated");
+                create_dir(&unrelated)?;
+                fs::write(unrelated.join("kept"), b"foreign state")?;
+                let sibling = SafeRoot::open_existing(&unrelated)?;
+                let alias = root.join("alias");
+                std::os::unix::fs::symlink(&unrelated, &alias)?;
+                let alias_inode = fs::symlink_metadata(&alias)?.ino();
+
+                crate::safe_state::fail_next_directory_sync(&root);
+                let mut reply = Vec::new();
+                let error = serve_request(
+                    &root,
+                    "test-peer",
+                    Request::Stage(request.clone()),
+                    &mut reply,
+                )
+                .err()
+                .context("helper root fsync failure must refuse a fresh Stage")?;
+                let error = format!("{error:#}");
+                assert!(error.contains("failed to flush the helper root for Stage acknowledgement"));
+                assert!(error.contains("injected directory sync failure"));
+                assert!(reply.is_empty());
+                assert!(!entry_exists(&session)?);
+                assert_eq!(
+                    fs::read_dir(&root)?.count(),
+                    4,
+                    "partial Stage must leave no quarantine"
+                );
+                sibling.verify()?;
+                assert_eq!(fs::read(unrelated.join("kept"))?, b"foreign state");
+                assert_eq!(fs::symlink_metadata(&alias)?.ino(), alias_inode);
+                assert_eq!(fs::read_link(&alias)?, unrelated);
+
+                STAGE_ROOT_SYNC.with(|slot| *slot.borrow_mut() = Some((session.clone(), false)));
+                let mut reply = StageAck(Vec::new());
+                let result = serve_request(
+                    &root,
+                    "test-peer",
+                    Request::Stage(request.clone()),
+                    &mut reply,
+                );
+                let (_, synced) = STAGE_ROOT_SYNC
+                    .with(|slot| slot.take())
+                    .context("Stage root sync observation")?;
+                result?;
+                assert!(synced);
+                let receipt: StageTransportReceipt =
+                    read_frame(&mut reply.0.as_slice(), MAX_FRAME)?;
+                assert_eq!(receipt.key(), request.stage.key());
+                assert!(entry_exists(&session.join(FROZEN))?);
+
+                let staged = SafeRoot::open_existing(&session)?;
+                crate::safe_state::fail_next_directory_sync(&root);
+                let mut replay = Vec::new();
+                let error = serve_request(&root, "test-peer", Request::Stage(request), &mut replay)
+                    .err()
+                    .context("exact replay must also fence the session name before ACK")?;
+                assert!(format!("{error:#}").contains("injected directory sync failure"));
+                assert!(replay.is_empty());
+                staged.verify()?;
+                assert!(entry_exists(&session.join(FROZEN))?);
+                assert!(!entry_exists(&session.join("launch-intent.json"))?);
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
     fn native_stage_flush_failure_returns_no_ack_and_rolls_back_owned_session() -> Result<()> {
         with_synthetic_peer(
             "native_stage_flush_failure_returns_no_ack_and_rolls_back_owned_session",
@@ -1960,6 +2071,158 @@ mod account_admission_tests {
                 Ok(())
             },
         )
+    }
+
+    #[test]
+    fn native_deep_stage_flush_failure_removes_owned_session_and_quarantine() -> Result<()> {
+        with_synthetic_peer(
+            "native_deep_stage_flush_failure_removes_owned_session_and_quarantine",
+            |root, _| {
+                let root = root.join("deep-flush-refusal");
+                create_dir(&root)?;
+                tests::write_config(&root, &tests::config()?)?;
+                let mut request = framed_stage_request(&root)?;
+                let deep = LogicalPath::new(format!("workspace/{}leaf.txt", "d/".repeat(150)))?;
+                let mut entries = request.stage.manifest().entries().to_vec();
+                entries.push(ManifestEntry::input_file(
+                    deep.clone(),
+                    ManifestPurpose::WorkspaceInput,
+                    b"deep staged input".to_vec(),
+                )?);
+                request.stage = StageRequest::new(
+                    request.stage.identity().clone(),
+                    InputManifest::new(entries)?,
+                    request.stage.launch_spec().clone(),
+                    request.stage.collection_authority().policy().clone(),
+                )?;
+                let dir = root.join(request.stage.key().as_str());
+                let leaf = dir.join("files").join(deep.as_str());
+                let unrelated = root.join("unrelated");
+                create_dir(&unrelated)?;
+                fs::write(unrelated.join("kept"), b"foreign state")?;
+                let sibling = SafeRoot::open_existing(&unrelated)?;
+                let alias = root.join("alias");
+                std::os::unix::fs::symlink(&unrelated, &alias)?;
+                let alias_inode = fs::symlink_metadata(&alias)?.ino();
+
+                crate::safe_state::fail_next_directory_sync(leaf.parent().context("deep parent")?);
+                PREPARED_SYNCS.with(|slot| *slot.borrow_mut() = Some((dir.clone(), Vec::new())));
+                let mut reply = Vec::new();
+                let result = serve_request(&root, "test-peer", Request::Stage(request), &mut reply);
+                let (_, synced) = PREPARED_SYNCS
+                    .with(|slot| slot.take())
+                    .context("deep Stage syncs")?;
+                let error = result
+                    .err()
+                    .context("deep Stage fsync must fail before ACK")?;
+                assert!(format!("{error:#}").contains("injected directory sync failure"));
+                assert!(
+                    synced.contains(&leaf),
+                    "Stage must materialize and flush the deep input"
+                );
+                assert!(reply.is_empty());
+                assert!(!entry_exists(&dir)?);
+                assert_eq!(
+                    fs::read_dir(&root)?.count(),
+                    4,
+                    "no Stage quarantine or proof may remain"
+                );
+                sibling.verify()?;
+                assert_eq!(fs::read(unrelated.join("kept"))?, b"foreign state");
+                assert_eq!(fs::symlink_metadata(&alias)?.ino(), alias_inode);
+                assert_eq!(fs::read_link(&alias)?, unrelated);
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn owned_stage_rollback_respects_identity_links_and_depth() -> Result<()> {
+        use crate::safe_state::{
+            quarantined_direct_child_cleanup_name, quarantined_payload_root,
+            remove_owned_direct_child_tree_with_max_depth, TreeLinkPolicy,
+        };
+
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let root = SafeRoot::open_existing(temp.path().canonicalize()?)?.require_owner_private()?;
+        let remove = |name: &str, identity: &FileIdentity| {
+            remove_owned_direct_child_tree_with_max_depth(
+                &root,
+                name,
+                identity,
+                TreeLinkPolicy::RejectLinksAndSpecialFiles,
+                MAX_STAGE_FILES_DEPTH,
+            )
+        };
+
+        let original = root.reserve_direct_child_directory("session")?;
+        let retained = root.path().join("retained");
+        fs::rename(original.path(), &retained)?;
+        let replacement = root.reserve_direct_child_directory("session")?;
+        let parent = replacement.path().join("d/".repeat(150));
+        fs::create_dir_all(&parent)?;
+        let leaf = parent.join("leaf");
+        fs::write(&leaf, b"replacement")?;
+        let error = remove("session", original.identity())
+            .err()
+            .context("a replaced session must refuse the old identity")?;
+        assert!(format!("{error:#}").contains("quarantine directory identity changed"));
+        replacement.verify(&root)?;
+        assert_eq!(fs::read(&leaf)?, b"replacement");
+        assert_eq!(fs::read_dir(root.path())?.count(), 2);
+        remove("session", replacement.identity())?;
+        assert!(!entry_exists(replacement.path())?);
+        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+        assert_eq!(
+            &crate::safe_state::identity_for_path(&retained)?,
+            original.identity()
+        );
+
+        let target = retained.join("outside");
+        fs::write(&target, b"preserve outside")?;
+        for (name, message) in [
+            ("symlink", "refusing symbolic link in artifact tree"),
+            ("hardlink", "refusing hard-linked file in artifact tree"),
+        ] {
+            let child = root.reserve_direct_child_directory(name)?;
+            let link = child.path().join("link");
+            if name == "symlink" {
+                std::os::unix::fs::symlink(&target, &link)?;
+            } else {
+                fs::hard_link(&target, &link)?;
+            }
+            let link_inode = fs::symlink_metadata(&link)?.ino();
+            let error = remove(name, child.identity())
+                .err()
+                .context("strict rollback must refuse a link")?;
+            assert!(format!("{error:#}").contains(message));
+            let quarantine = quarantined_direct_child_cleanup_name(name, child.identity())?;
+            let payload = quarantined_payload_root(&root, &quarantine, child.identity())?
+                .context("refused link payload must be retained")?;
+            assert_eq!(
+                fs::symlink_metadata(payload.path().join("link"))?.ino(),
+                link_inode
+            );
+            assert_eq!(fs::read(&target)?, b"preserve outside");
+        }
+
+        let over_limit = root.reserve_direct_child_directory("over-depth")?;
+        let relative = PathBuf::from("d/".repeat(MAX_STAGE_FILES_DEPTH + 1));
+        fs::create_dir_all(over_limit.path().join(&relative))?;
+        let error = remove("over-depth", over_limit.identity())
+            .err()
+            .context("rollback must retain the Stage depth limit")?;
+        assert!(
+            format!("{error:#}").contains("recursive deletion exceeded its maximum depth of 512")
+        );
+        let quarantine =
+            quarantined_direct_child_cleanup_name("over-depth", over_limit.identity())?;
+        let payload = quarantined_payload_root(&root, &quarantine, over_limit.identity())?
+            .context("over-depth payload must be retained")?;
+        assert!(payload.path().join(relative).is_dir());
+        Ok(())
     }
 
     fn assert_stage_sync_order(dir: &Path, synced: Vec<PathBuf>) -> Result<()> {
