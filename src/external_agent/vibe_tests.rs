@@ -2104,3 +2104,93 @@ fn vibe_oidc_session_loader_enforces_owner_only_0600_and_stages_private_files() 
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires delegated Linux systemd user containment"]
+fn vibe_auditor_reads_staged_prompt_with_archived_source_hidden() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir()?;
+    let hidden = temp.path().join("primary");
+    let workspace = temp.path().join("review");
+    let incoming = temp.path().join("incoming");
+    for root in [&hidden, &workspace, &incoming] {
+        fs::create_dir(root)?;
+    }
+    git2::Repository::init(&workspace)?;
+    for control in [".mars", ".mars-cache", ".codex", ".agents"] {
+        fs::create_dir(workspace.join(control))?;
+    }
+    let prompt = hidden.join("archived-prompt.md");
+    fs::write(&prompt, "synthetic auditor prompt\n")?;
+    let program = temp.path().join("vibe-fixture");
+    fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\nset -eu\nwhile [ \"$1\" != '--prompt-file' ]; do shift; done\ntest ! -r {}\ntest \"$(cat \"$2\")\" = 'synthetic auditor prompt'\n",
+            vibe::shell_quote(prompt.to_str().context("UTF-8 fixture path")?),
+        ),
+    )?;
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+    let command = ExternalAgentCommand::codex(
+        program,
+        workspace,
+        prompt,
+        incoming.join("events.jsonl"),
+        incoming.join("report.json"),
+        Duration::from_secs(15),
+    )
+    .with_workspace_access(WorkspaceAccess::ReadOnly)
+    .with_hidden_root(hidden)
+    .with_model_selection(Some("mistral-small-latest".to_string()), None)
+    .with_runtime_adapter(
+        SupervisorRuntime::Vibe,
+        RuntimeAdapterConfig::defaults_for(AdapterId::Vibe).with_vibe_read_only_template(),
+    );
+    let run = run_loopback_vibe_fixture(&command, &ProcessCancellation::new());
+    assert_eq!(run.exit_code, Some(0), "{:?}", run.error);
+    assert!(run.scratch_quiescence_verified());
+    assert!(run
+        .process_tree
+        .is_some_and(ProcessTreeEvidence::is_verified_empty));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn vibe_oidc_selection_requires_fresh_access_and_id_tokens() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("oidc_tokens.json");
+    fs::write(&path, b"")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    for (access_expiry, id_expiry, expected_freshness) in [
+        (1_100, 1_200, true),
+        (990, 1_200, false),
+        (1_100, 990, false),
+        (1_100, 1_030, false),
+    ] {
+        let tokens = serde_json::json!({
+            "access_token": "synthetic-access-token-123456",
+            "id_token": "synthetic-id-token-123456",
+            "refresh_token": "synthetic-refresh-token-123456",
+            "expires_at": access_expiry,
+            "id_token_expires_at": id_expiry,
+        });
+        for document in [
+            tokens.clone(),
+            serde_json::json!({
+                "version": 1,
+                "entries": {"cli-oidc:v1:tokens": tokens.to_string()},
+            }),
+        ] {
+            fs::write(&path, serde_json::to_vec(&document)?)?;
+            let session = vibe::load_oidc_session_from_dir(temp.path())?
+                .context("load synthetic Vibe session")?;
+            assert_eq!(session.is_fresh_at(1_000.0), expected_freshness);
+        }
+    }
+    Ok(())
+}

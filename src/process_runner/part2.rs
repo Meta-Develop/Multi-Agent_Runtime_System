@@ -996,6 +996,20 @@ impl PreparedProcessTree {
                             source.to_string(),
                         )
                         .with_setup_timeout_rollback(child, cleanup))
+                    } else if (unit.observed_owned || unit.launcher_completed)
+                        && child.try_wait().is_ok_and(|status| status.is_some())
+                    {
+                        // The start gate has never opened, the unit is empty and
+                        // the launcher is reaped. Keep that proof even when the
+                        // guardian failed before it could attest the sandbox.
+                        Err(ProcessRunError::EnvironmentFailure {
+                            label: label.to_string(),
+                            command: command.to_string(),
+                            failure: Box::new(EnvironmentFailure::sandbox_unavailable(
+                                source.to_string(),
+                            )),
+                            target_process_started: false,
+                        })
                     } else {
                         Err(process_ownership_error(
                             label.to_string(),
