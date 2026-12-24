@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Generated direct and coordinated goal/spec plans now persist
+  `depth_decision.mode = "applied"` and lowering evidence even with the default
+  Worker bound, where earlier plans recorded `"shadow"`. Consumers should
+  accept the `goal_spec_workstream_capacity_prior` input source and
+  `record.fixed_workstreams = true`. Depth selection preserves packed
+  workstreams through structural rules; its token and quality estimates are
+  uncalibrated. The `split_budget` utility remains test-only, and live Linux
+  qualification is still pending (Refs #830).
 - Standardized application display names as **MARS Desktop** (GUI) and
   **MARS CLI** (command line). The command remains `mars`; package and bundle
   identifiers, state paths, and tooling artifact names remain unchanged.
