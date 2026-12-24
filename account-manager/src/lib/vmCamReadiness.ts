@@ -7,7 +7,6 @@ export function vmExecutionRequirement(providerId: string): string {
     case 'gemini-cli':
     case 'grok-cli':
     case 'cursor':
-    case 'github-copilot':
       return 'VM execution not ready: a separately authenticated, CAM-managed guest account is required.'
     default:
       return 'VM execution is unsupported for this provider.'
