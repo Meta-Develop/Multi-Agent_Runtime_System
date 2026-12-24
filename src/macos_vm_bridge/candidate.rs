@@ -58,7 +58,8 @@ pub(super) fn verify_version_text(
         "macOS bridge version parity requires a clean host build with a recorded revision; rebuild from committed source"
     );
     anyhow::ensure!(
-        guest.len() <= 4096 && guest.lines().eq(host.long_version_text().lines()),
+        guest.len() <= 4096 && guest.strip_prefix("mars ")
+            .is_some_and(|identity| identity.lines().eq(host.long_version_text().lines())),
         "macOS bridge host/guest MARS build mismatch or unknown/dirty guest identity; re-provision the guest from the same committed source before doctor/run"
     );
     Ok(())
@@ -478,19 +479,39 @@ mod tests {
     fn version_parity_rejects_stale_unknown_dirty_and_ambiguous_builds() {
         let revision = "a".repeat(40);
         let host = crate::build_identity::resolve_recorded_identity("1.0", &revision, "clean");
-        let text = host.long_version_text();
+        let text = format!("mars {}", host.long_version_text());
         verify_version_text(&host, &text).unwrap();
         for bad in [
             text.replace(&revision, &"b".repeat(40)),
             text.replace("clean", "dirty"),
             text.replace(&revision, ""),
             format!("{text}\nsource_state=clean"),
+            host.long_version_text(),
+            text.replacen("mars ", "other ", 1),
             "mars 1.0".into(),
         ] {
             assert!(verify_version_text(&host, &bad).is_err(), "{bad}");
         }
         let dirty = crate::build_identity::resolve_recorded_identity("1.0", &revision, "dirty");
         assert!(verify_version_text(&dirty, &text).is_err());
+    }
+
+    #[test]
+    fn version_parity_accepts_the_mars_cli_version_envelope() -> anyhow::Result<()> {
+        use clap::CommandFactory;
+
+        const REVISION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const LONG_VERSION: &str = concat!(
+            "0.4.0\npackage_version=0.4.0\n",
+            "source_revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nsource_state=clean",
+        );
+        let host = crate::build_identity::resolve_recorded_identity("0.4.0", REVISION, "clean");
+        let output = crate::cli::Cli::command()
+            .name("mars")
+            .bin_name("mars")
+            .long_version(LONG_VERSION)
+            .render_long_version();
+        verify_version_text(&host, &output)
     }
 
     #[test]
