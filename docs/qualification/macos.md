@@ -1199,6 +1199,30 @@ binary and stopped before candidate acceptance.
   effort metadata, followed by a fresh goal run through the relay on a
   matching host and guest build.
 
+#### 2026-12-24 native CLI dispatch check for #1221
+
+On the arm64 Mac (macOS 27.3, Lima 2.3.1), the native `mars` and the Linux
+guest `mars` reported identical clean `0.4.0` build identities. The Linux
+binary was cross-compiled on the Mac with Rust 1.94.1 after guest compilation
+ran out of memory. The host binary and the fixture repository were in scratch
+directories. The fixture had a repository-local Git identity and one tracked
+file, `README.md`.
+
+The bridge used a guest wrapper that executed the matching Linux binary with
+a private, process-scoped home and the existing guest CAM data directory.
+This kept Codex's managed account available while excluding other ambient CLI
+logins from automatic selection. Default guest selection in exploratory runs
+also selected Vibe and Antigravity.
+
+| Host command | Observed guest dispatch |
+| --- | --- |
+| `mars run --from-goal "$absolute_goal_path"` | `assignment-001` launched Codex CLI 0.179.0 `app-server` in a delegated systemd user service. The absolute goal filename contained a space. |
+| `mars -- "$scoped_instruction"` | `assignment-001` launched Codex CLI 0.179.0 `app-server` in a separate delegated systemd user service. |
+
+Both instructions scoped writes to `README.md`. Each probe stopped after
+observing the scoped Worker spawn record and live Codex process. Candidate
+review and integration remain open.
+
 Limitations and release rules for script-created VMs:
 
 - Scripted setup and offline unit tests do **not** constitute live physical-Mac
@@ -1235,7 +1259,7 @@ State as of 2026-12-24:
 | Darwin build, doctor, pre-spawn refusal | Configured in `macos-latest` CI; counts only when it passes on the submitted revision |
 | Trusted tool and state primitives | Unit tests configured for `macos-latest` (same condition); no physical-Mac account evidence |
 | Embedded Darwin VM Phase 5v-a through 5v-d host contracts, image firewall wiring, and Swift helper (`0.4.0`) | Host-side Rust contracts implemented (reproducible `mkfs.ext4` + `debugfs` image derivation with `nftables` + `/etc/mars/firewall.nft` + `/etc/mars/firewall-policy.json` + hardened `mars-guest-firewall.service`/`mars-guest-preflight.service`, isolated Ed25519 manifest signer, separated trust roots, monotonic revocation floor, `(dev, ino)` layout-bound launch plan, host-side `AF_VSOCK` frame codec/session tracker, 4 KiB sector-aligned ephemeral seed disk builder & destruction proof, six-class teardown + bounded freeze/thaw state machine, `Helper.swift` `seed_disk` + `max_freeze_secs` + transitional-state-safe stop + `SIGUSR1`/`SIGUSR2` pause/resume + `SIGPIPE`-safe scoped shredding). Still open: live guest `AF_VSOCK` agent daemon, guest seed-disk reader & dynamic `apple_nat` nftables loader, guest-side `GuestCgroupLimits` enforcement, host-side `AF_VSOCK` socket bridge in `Helper.swift`, and Phase 5v-e production Developer ID signing/notarization and signed physical Mac live VM qualification |
-| Scripted Lima route (arm64 Mac) | Live guest setup, tracked source transport and Codex Worker execution observed. Candidate review and integration remain open. |
+| Scripted Lima route (arm64 Mac) | Live guest setup, tracked source transport and native CLI dispatch for both scoped entry points observed. Candidate review and integration remain open. |
 | Manual VM and SSH runbooks | Documented. Live evidence above covers scripted Lima. |
 | Embedded Linux guest containment on a Mac (arm64 or x86_64) | Open (guest `AF_VSOCK` agent + seed reader + cgroup/firewall runtime enforcement, host vsock bridge, and Phase 5v-e live signed guest VM qualification + offline production release policy activation required) |
 | Supervised SSH executor | Candidate-only, not qualified |
@@ -1285,8 +1309,8 @@ State as of 2026-12-24:
   reader/cgroup executor, host vsock socket bridge, live signed guest VM boot,
   and production release activation remain open for Phase 5v-e.
 
-On Apple Silicon the guest is `aarch64-linux`. The flake lists that system, but
-no live MARS containment run on it is recorded here. Distribution restrictions
+On Apple Silicon the guest is `aarch64-linux`. The flake lists that system.
+Live containment for the embedded VM remains open. Distribution restrictions
 on unprivileged user namespaces may block `bubblewrap` in some guests; record
 the refusal and do not weaken guest security settings to pass.
 
