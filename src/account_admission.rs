@@ -99,6 +99,21 @@ impl CoordinatorAccountAdmission {
     ) -> Result<(), crate::peer_quota::PeerQuotaError> {
         self.client.cancel_unclaimed(request)
     }
+
+    /// Recover settlement through a durable SSH attempt binding. Reserves nothing
+    /// and sends no usage amount; see `PeerQuotaClient::settle_attempt`.
+    pub(crate) fn settle_attempt(
+        &self,
+        attempt: crate::peer_quota::authority::QuotaAttempt,
+    ) -> Result<Option<crate::peer_quota::PeerUsageReceipt>, crate::peer_quota::PeerQuotaError>
+    {
+        self.client
+            .settle_attempt(self.account_id, self.host_id, attempt)
+    }
+
+    pub(crate) fn host_id(&self) -> u64 {
+        self.host_id
+    }
 }
 
 /// A durable reservation, with a one-shot dispatch claim. An uncertain claim
