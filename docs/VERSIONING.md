@@ -1,6 +1,6 @@
 # Versioning Policy
 
-Multi-Agent Runtime System (MARS) uses [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MINOR.PATCH`) for the root `multi-agent-runtime-system` package (`mars` CLI) and pairs it with compile-time Git provenance.
+MARS CLI uses [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MINOR.PATCH`) for the root `multi-agent-runtime-system` package (`mars` CLI) and pairs it with compile-time Git provenance.
 
 ## Version Numbers vs. Build Provenance
 
@@ -66,7 +66,7 @@ When bumping `multi-agent-runtime-system`, update all of the following files in 
 
 ## Independent Components and Schemas
 
-- **Account Manager / MARS Workbench (`account-manager/`):** `coding-agent-manager` (`account-manager/core`) and the desktop application (`account-manager/src-tauri`, `account-manager/package.json`) maintain their own version stream independently of `multi-agent-runtime-system`. When bumping `coding-agent-manager`, update its manifests, lockfiles, `account-manager/src-tauri/deny.toml`, `account-manager/src-tauri/tauri.conf.json`, `account-manager/package.json`, `account-manager/package-lock.json`, and `account-manager/nix/package.nix` together.
+- **Account Manager / MARS Desktop (`account-manager/`):** `coding-agent-manager` (`account-manager/core`) and the desktop application (`account-manager/src-tauri`, `account-manager/package.json`) maintain their own version stream independently of `multi-agent-runtime-system`. When bumping `coding-agent-manager`, update its manifests, lockfiles, `account-manager/src-tauri/deny.toml`, `account-manager/src-tauri/tauri.conf.json`, `account-manager/package.json`, `account-manager/package-lock.json`, and `account-manager/nix/package.nix` together.
 - **JSON Schemas (`schemas/`):** Structured report and plan schemas carry explicit `schema_version` integers and evolve only when their wire contract changes, not on every crate bump.
 
 ## When and How to Bump

@@ -48,7 +48,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: Coding Agent Manager version
+      label: MARS Desktop version
     validations:
       required: true
 

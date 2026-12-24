@@ -64,7 +64,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.ref_name }}
-          releaseName: 'Coding Agent Manager ${{ github.ref_name }}'
+          releaseName: 'MARS Desktop ${{ github.ref_name }}'
           releaseBody: 'See CHANGELOG.md for the full list of changes.'
           releaseDraft: true
           prerelease: false

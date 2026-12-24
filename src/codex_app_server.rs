@@ -2126,7 +2126,7 @@ where
             "params": {
                 "clientInfo": {
                     "name": "mars",
-                    "title": "Multi-Agent Runtime System",
+                    "title": "MARS CLI",
                     "version": env!("CARGO_PKG_VERSION")
                 },
                 "capabilities": {

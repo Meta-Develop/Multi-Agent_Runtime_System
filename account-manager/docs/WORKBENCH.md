@@ -25,9 +25,9 @@ uses Orca's default profile. Workbench neither owns nor stops its process tree. 
 such as `C:/code/example`; no workstation or local repository identifiers belong
 in this document.
 
-## MARS Workbench overview
+## MARS Desktop overview
 
-The desktop window and navigation identify **MARS Workbench**. The ordinary
+The desktop window and navigation identify **MARS Desktop**. The ordinary
 start route (`#/`) is **Overview**. Package/binary identifiers, account config
 identities, storage paths and registered IPC names remain unchanged.
 
@@ -628,7 +628,7 @@ real release executable with its embedded production frontend. The disposable
 Windows runner supplies isolated, initially empty application directories at the
 actual Windows Known Folder paths used by core and Tauri. The smoke refuses any
 pre-existing app data; merely changing `APPDATA` would not isolate those APIs.
-It requires the native window title **MARS Workbench**, checks actual WebView
+It requires the native window title **MARS Desktop**, checks actual WebView
 roles/names through Windows UI Automation, and covers these supported views:
 
 | View      | Disposable replay                                                                                                                                                                                                            |

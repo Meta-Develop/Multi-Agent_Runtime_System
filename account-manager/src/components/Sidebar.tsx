@@ -22,7 +22,7 @@ export default function Sidebar() {
         <AppMark />
         <div>
           <p className="text-sm leading-5 font-semibold tracking-tight">
-            MARS Workbench
+            MARS Desktop
           </p>
         </div>
       </div>

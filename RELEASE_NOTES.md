@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- No unreleased user-visible changes yet.
+- Standardized application display names as **MARS Desktop** (GUI) and
+  **MARS CLI** (command line). The command remains `mars`; package and bundle
+  identifiers, state paths, and tooling artifact names remain unchanged.
 
 ## 0.4.0
 

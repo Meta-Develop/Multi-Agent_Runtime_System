@@ -24,7 +24,7 @@ export interface ProviderOnboardingGuide {
 }
 
 export const MANUAL_INSTALL_DISCLOSURE =
-  'MARS Workbench does not silently run privileged system installers from this page. Review and run the commands below in your terminal.'
+  'MARS Desktop does not silently run privileged system installers from this page. Review and run the commands below in your terminal.'
 
 export const CLI_LOGIN_DISCLOSURE =
   'Standalone CLI login configures the tool on disk and does not automatically create a MARS-managed stored account.'

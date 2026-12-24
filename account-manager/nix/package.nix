@@ -54,7 +54,7 @@ let
     '';
 
     meta = {
-      description = "Unwrapped Coding Agent Manager release binary";
+      description = "Unwrapped MARS Desktop release binary";
       license = lib.licenses.gpl3Plus;
     };
   };
@@ -80,8 +80,8 @@ stdenv.mkDerivation {
   desktopItems = [
     (makeDesktopItem {
       name = "coding-agent-manager";
-      desktopName = "Coding Agent Manager";
-      comment = "Account manager for AI coding agents";
+      desktopName = "MARS Desktop";
+      comment = "MARS Desktop account manager for AI coding agents";
       exec = "coding-agent-manager";
       icon = "coding-agent-manager";
       startupWMClass = "dev.metadevelop.coding-agent-manager";
@@ -108,7 +108,7 @@ stdenv.mkDerivation {
   '';
 
   meta = {
-    description = "Unified account, credential, and quota manager for AI coding agents";
+    description = "MARS Desktop — account, credential, and quota manager for AI coding agents";
     homepage = "https://github.com/Meta-Develop/Coding-Agent-Manager";
     license = lib.licenses.gpl3Plus;
     mainProgram = "coding-agent-manager";

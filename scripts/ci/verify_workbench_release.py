@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Release-readiness and checksum verification for MARS Workbench (M7).
+"""Release-readiness and checksum verification for MARS Desktop (M7).
 
 Fail-closed stdlib-only verifier covering:
-- Version parity across all synchronized MARS Workbench / coding-agent-manager files
+- Version parity across all synchronized MARS Desktop / coding-agent-manager files
   (manifests, lockfiles, Tauri config, cargo-deny policy, Nix wrapper, optional tag
   and CHANGELOG release heading).
 - Headless relay container (`account-manager/Dockerfile` and
@@ -173,7 +173,7 @@ def check_versions(
     tag: str | None = None,
     require_changelog: bool = False,
 ) -> dict[str, Any]:
-    """Verify synchronized version parity across all MARS Workbench files."""
+    """Verify synchronized version parity across all MARS Desktop files."""
     am_dir = repo_root / "account-manager"
     pkg_json = _read_json(am_dir / "package.json")
     pkg_lock = _read_json(am_dir / "package-lock.json")
@@ -271,7 +271,7 @@ def check_versions(
     unique_versions = sorted(set(validated.values()))
     if len(unique_versions) != 1:
         detail = ", ".join(f"{k}={v}" for k, v in validated.items())
-        raise VerificationError(f"MARS Workbench version mismatch across synchronized files: {detail}")
+        raise VerificationError(f"MARS Desktop version mismatch across synchronized files: {detail}")
 
     version = unique_versions[0]
     expected_tag = f"workbench-v{version}"
@@ -1279,7 +1279,7 @@ def _default_repo_root() -> pathlib.Path:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Verify MARS Workbench release versions, Dockerfile invariants, workflows, and SHA256SUMS."
+        description="Verify MARS Desktop release versions, Dockerfile invariants, workflows, and SHA256SUMS."
     )
     parser.add_argument(
         "--repo-root",
@@ -1295,7 +1295,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_ver = sub.add_parser("check-versions", help="Verify synchronized MARS Workbench versions.")
+    p_ver = sub.add_parser("check-versions", help="Verify synchronized MARS Desktop versions.")
     p_ver.add_argument("--tag", default=None, help="Optional release tag (workbench-vX.Y.Z).")
     p_ver.add_argument(
         "--require-changelog",

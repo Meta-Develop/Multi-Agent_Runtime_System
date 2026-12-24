@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# Headless MARS Workbench relay (`cam-relay`).
+# Headless MARS Desktop relay (`cam-relay`).
 #
 # The core crate belongs to the repository's Cargo workspace, so the workspace
 # lockfile is the one used for `--locked`. Build from the REPOSITORY ROOT:
