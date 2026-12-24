@@ -1557,12 +1557,15 @@ impl RunBudgetLedger {
         if !self.request_waits_for_live_grants(&state, &request)? {
             return self.reserve_locked(&mut state, request, identity);
         }
+        drop(state);
         loop {
             // Once waiting starts, cancellation wins even if a concurrent
-            // settlement makes capacity available before this wakeup.
+            // settlement makes capacity available before this wakeup. A stop
+            // predicate can itself consult this ledger.
             if cancelled() {
                 return Err(BudgetError::AdmissionCancelled);
             }
+            let mut state = self.lock_state()?;
             if !self.request_waits_for_live_grants(&state, &request)? {
                 return self.reserve_locked(&mut state, request, identity);
             }
@@ -1570,11 +1573,11 @@ impl RunBudgetLedger {
                 .checked_sub(started.elapsed())
                 .filter(|remaining| !remaining.is_zero())
                 .ok_or(BudgetError::AdmissionWaitExpired)?;
-            state = self
-                .changed
-                .wait_timeout(state, remaining.min(Duration::from_millis(50)))
-                .map_err(|_| BudgetError::Poisoned)?
-                .0;
+            drop(
+                self.changed
+                    .wait_timeout(state, remaining.min(Duration::from_millis(50)))
+                    .map_err(|_| BudgetError::Poisoned)?,
+            );
         }
     }
 
@@ -3763,6 +3766,97 @@ mod tests {
         assert_eq!(report.consumed.tokens, 37_000);
         assert_eq!(report.reserved.tokens, 0);
         assert_eq!(report.active_reservations, 0);
+    }
+
+    #[test]
+    fn ssh_inherited_budget_stop_can_poll_during_a_live_grant_wait() {
+        use crate::{external_agent::ExternalAgentCommand, process_runner::ProcessCancellation};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        for case in ["settled", "cancelled", "deadline", "unknown usage"] {
+            let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+            let peer = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+            let sibling = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+            let grant = ledger.live_token_grant(sibling.id).unwrap().unwrap();
+            assert_eq!(grant.tokens(), 50, "{case}");
+
+            let mut command = ExternalAgentCommand::codex(
+                "codex",
+                ".",
+                "prompt",
+                "log",
+                "report",
+                Duration::from_secs(2),
+            );
+            command.live_budget_stop = ledger.live_cost_stop_handle(peer.id);
+            let parent = ProcessCancellation::new();
+            let inherited = command.live_cost_cancellation_scope(&parent).unwrap();
+            let clock = Arc::new(AtomicU64::new(0));
+            let deadline_clock = Arc::clone(&clock);
+            let recapture = inherited
+                .child_scope_with_stop_check(move || deadline_clock.load(Ordering::SeqCst) >= 50);
+            assert!(!recapture.is_cancelled(), "{case}");
+
+            let request = request(40, None);
+            assert!(ledger
+                .request_waits_for_live_grants(&ledger.lock_state().unwrap(), &request)
+                .unwrap());
+            let mut polls = 0;
+            let result =
+                ledger.reserve_waiting_for_live_grants(request, Duration::from_secs(2), || {
+                    // Fail immediately on the original implementation instead of
+                    // deadlocking this test when the real stop handle reenters.
+                    assert!(
+                        ledger.inner.try_lock().is_ok(),
+                        "stop callback held the ledger: {case}"
+                    );
+                    polls += 1;
+                    if polls == 2 {
+                        ledger
+                            .reconcile(
+                                sibling.id,
+                                if case == "unknown usage" {
+                                    UsageMeasurement::Missing
+                                } else {
+                                    UsageMeasurement::Reliable {
+                                        tokens: 20,
+                                        cost_usd: None,
+                                    }
+                                },
+                            )
+                            .unwrap();
+                        match case {
+                            "cancelled" => parent.cancel(),
+                            "deadline" => clock.store(50, Ordering::SeqCst),
+                            _ => {}
+                        }
+                    }
+                    recapture.is_cancelled()
+                });
+            assert_eq!(polls, 2, "{case}");
+            let report = ledger.report().unwrap();
+            if case == "settled" {
+                let local = admitted_reservation(result.unwrap());
+                assert_eq!(local.tokens, 40);
+                assert_eq!(report.active_reservations, 2);
+                assert_eq!(report.reserved.tokens, 60);
+                ledger.release(local.id).unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(BudgetError::AdmissionCancelled)),
+                    "{case}"
+                );
+                assert_eq!(report.active_reservations, 1);
+                assert_eq!(report.reserved.tokens, 20);
+                if case == "unknown usage" {
+                    assert!(inherited.is_cancelled());
+                    assert!(!parent.is_cancelled());
+                    assert!(!report.usage_complete);
+                }
+            }
+            ledger.release(peer.id).unwrap();
+            assert_eq!(ledger.report().unwrap().active_reservations, 0);
+        }
     }
 
     #[test]

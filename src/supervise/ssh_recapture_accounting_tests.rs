@@ -913,7 +913,13 @@ fn input_change_after_new_grant_recording_refuses_before_local_release() {
 #[test]
 fn ungranted_original_ssh_reservation_still_propagates_sibling_budget_stop() {
     let root = tempfile::tempdir().unwrap();
-    git2::Repository::init(root.path()).unwrap();
+    let repo = git2::Repository::init(root.path()).unwrap();
+    let tree = repo
+        .find_tree(repo.treebuilder(None).unwrap().write().unwrap())
+        .unwrap();
+    let signature = git2::Signature::now("Test", "test@example.invalid").unwrap();
+    repo.commit(Some("HEAD"), &signature, &signature, "base", &tree, &[])
+        .unwrap();
     let mut command = admission_command(root.path());
     let ledger = ledger();
     let mut peer = admission_peer(&ledger);

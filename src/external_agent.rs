@@ -2117,10 +2117,7 @@ impl ExternalAgentCommand {
         if self.worktree_writable_confinement != proof.confinement {
             return Err("SSH original local worktree confinement changed after dispatch".into());
         }
-        proof
-            .worktree
-            .verify()
-            .map_err(|error| format!("SSH original admitted worktree binding changed: {error:#}"))
+        proof.verify_worktree()
     }
 
     pub(crate) fn verify_ssh_recapture_inputs(&self) -> Result<(), String> {
@@ -9595,6 +9592,13 @@ fn run_external_agent_runtime_inner(
     };
     let mut target_controls = protected_controls.clone();
     target_controls.writable_artifact_root = Some(staged_artifact_root);
+    #[cfg(target_os = "linux")]
+    {
+        target_controls.ssh_local_admission = spec
+            .ssh_recapture_inputs
+            .as_ref()
+            .and_then(|inputs| inputs.local_admission.clone());
+    }
     // Both Codex paths use a parent-owned home for late auth staging.
     // The app-server driver also starts an ephemeral thread for consult.
     let stage_codex_home = spec.invocation == ExternalAgentInvocation::CodexSupervisor
@@ -13168,6 +13172,46 @@ struct DuplexProcessAttempt {
     gate_denials: Vec<GateDenial>,
 }
 
+/// Recheck the original SSH worktree after app-server setup, at the actual
+/// turn request that carries the prompt to the provider.
+struct SshRecaptureTurnTransport<'a> {
+    inner: &'a mut dyn codex_app_server::JsonLineTransport,
+    admission: Option<&'a SshLocalAdmission>,
+}
+
+impl codex_app_server::JsonLineTransport for SshRecaptureTurnTransport<'_> {
+    fn receive(
+        &mut self,
+        wait: Duration,
+        max_line_bytes: usize,
+        destination: &mut Vec<u8>,
+    ) -> Result<codex_app_server::TransportRead, String> {
+        self.inner.receive(wait, max_line_bytes, destination)
+    }
+
+    fn send(&mut self, line: &[u8]) -> Result<(), String> {
+        if let Some(admission) = self.admission {
+            #[derive(serde::Deserialize)]
+            struct Request {
+                method: Option<String>,
+            }
+
+            let request: Request = serde_json::from_slice(line).map_err(|_| {
+                "SSH recapture could not identify the app-server request".to_string()
+            })?;
+            if request.method.as_deref() == Some("turn/start") {
+                admission.verify_worktree()?;
+            }
+        }
+        self.inner.send(line)
+    }
+
+    #[cfg(test)]
+    fn expected_permission_profile<'a>(&self, requested: &'a str) -> &'a str {
+        self.inner.expected_permission_profile(requested)
+    }
+}
+
 fn run_observed_app_server_turn<T: codex_app_server::JsonLineTransport>(
     transport: &mut T,
     turn: &codex_app_server::AppServerTurn,
@@ -13179,9 +13223,16 @@ fn run_observed_app_server_turn<T: codex_app_server::JsonLineTransport>(
     let grant = spec
         .verified_live_token_grant()
         .inspect_err(|_| cancellation.cancel())?;
+    let mut transport = SshRecaptureTurnTransport {
+        inner: transport,
+        admission: spec
+            .ssh_recapture_inputs
+            .as_ref()
+            .and_then(|inputs| inputs.local_admission.as_deref()),
+    };
     let mut partial = None;
     let result = codex_app_server::run_app_server_turn_with_worker_requests_observed(
-        transport,
+        &mut transport,
         turn,
         codex_app_server::AppServerLimits {
             turn_timeout: spec.timeout,
@@ -13324,6 +13375,9 @@ fn verify_managed_codex_release(
             "selected Codex auth source or CAM identity changed before release".to_string()
         })?;
     }
+    if let Some(admission) = &controls.ssh_local_admission {
+        admission.verify_worktree()?;
+    }
     Ok(())
 }
 
@@ -13336,7 +13390,10 @@ fn run_codex_batch_process(
     controls: &ProtectedWorktreeControls,
 ) -> Result<(ProcessOutput, Option<ReadOnlyFilesystemEvidence>), ProcessRunError> {
     #[cfg(target_os = "linux")]
-    if auth.is_some() || controls.managed_git_view.is_some() {
+    if auth.is_some()
+        || controls.managed_git_view.is_some()
+        || controls.ssh_local_admission.is_some()
+    {
         return run_managed_batch_process(
             spec,
             cancellation,
@@ -13412,7 +13469,10 @@ where
         .as_ref()
         .map(ManagedChildGitView::begin_use);
     #[cfg(target_os = "linux")]
-    if auth.is_some() || controls.managed_git_view.is_some() {
+    if auth.is_some()
+        || controls.managed_git_view.is_some()
+        || controls.ssh_local_admission.is_some()
+    {
         let result = executor::launch_lifecycle::execute(
             auth.and_then(|auth| auth.managed_authority.as_ref())
                 .map(|authority| authority.launch.custody())
@@ -13686,6 +13746,89 @@ fn ssh_native_prompt_and_app_server_schema_use_held_payloads_during_path_aba() -
         captured_schema,
         Some(serde_json::from_slice(original_schema)?)
     );
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn ssh_same_tree_head_drift_refuses_child_release_and_app_server_turn() -> Result<()> {
+    #[derive(Default)]
+    struct RecordingTransport(Vec<Vec<u8>>);
+
+    impl codex_app_server::JsonLineTransport for RecordingTransport {
+        fn receive(
+            &mut self,
+            _: Duration,
+            _: usize,
+            _: &mut Vec<u8>,
+        ) -> Result<codex_app_server::TransportRead, String> {
+            Ok(codex_app_server::TransportRead::Eof)
+        }
+
+        fn send(&mut self, line: &[u8]) -> Result<(), String> {
+            self.0.push(line.to_vec());
+            Ok(())
+        }
+    }
+
+    use codex_app_server::JsonLineTransport;
+
+    let root = tempfile::tempdir()?;
+    let repo = git2::Repository::init(root.path())?;
+    let tree = repo.find_tree(repo.treebuilder(None)?.write()?)?;
+    let signature = git2::Signature::now("Test", "test@example.invalid")?;
+    let original = repo.commit(Some("HEAD"), &signature, &signature, "base", &tree, &[])?;
+    let original = repo.find_commit(original)?;
+    let prompt = root.path().join("prompt");
+    fs::write(&prompt, "original provider instructions")?;
+    let mut command = ExternalAgentCommand::codex(
+        "codex",
+        root.path(),
+        &prompt,
+        root.path().join("log"),
+        root.path().join("result"),
+        Duration::from_secs(1),
+    );
+    command
+        .freeze_ssh_local_admission()
+        .map_err(anyhow::Error::msg)?;
+    let controls = ProtectedWorktreeControls {
+        ssh_local_admission: command
+            .ssh_recapture_inputs
+            .as_ref()
+            .and_then(|inputs| inputs.local_admission.clone()),
+        ..Default::default()
+    };
+    let admission = controls
+        .ssh_local_admission
+        .as_deref()
+        .context("frozen SSH worktree proof")?;
+    verify_managed_codex_release(None, &controls).map_err(anyhow::Error::msg)?;
+
+    let mut recording = RecordingTransport::default();
+    let mut transport = SshRecaptureTurnTransport {
+        inner: &mut recording,
+        admission: Some(admission),
+    };
+    let thread = br#"{"method":"thread/start"}"#;
+    let turn = br#"{"method":"turn/start"}"#;
+    transport.send(turn).map_err(anyhow::Error::msg)?;
+    transport.send(thread).map_err(anyhow::Error::msg)?;
+    let advanced = repo.commit(
+        Some("HEAD"),
+        &signature,
+        &signature,
+        "same tree, different commit",
+        &tree,
+        &[&original],
+    )?;
+    let cause = "SSH HEAD commit differs from the original admitted worktree";
+    assert!(verify_managed_codex_release(None, &controls)
+        .unwrap_err()
+        .contains(cause));
+    assert!(transport.send(turn).unwrap_err().contains(cause));
+    assert_eq!(recording.0, [turn.to_vec(), thread.to_vec()]);
+    assert_eq!(repo.head()?.target(), Some(advanced));
     Ok(())
 }
 
