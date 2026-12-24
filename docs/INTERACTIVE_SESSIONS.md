@@ -28,8 +28,13 @@ operating system, the backend, or MARS's own records.
   Relative `PATH` entries are ignored.
 - A Unix host. Native Windows is refused; use WSL2.
 - `MARS_TMUX_SOCKET` (default `mars`) names the dedicated tmux server socket.
-  MARS never uses your default tmux server or `~/.tmux.conf` (the server starts
-  with `-f /dev/null`), so it cannot disturb your own tmux sessions.
+  It must be MARS-owned: `mars` or a label starting with `mars-`. `default` and
+  any other label are refused, so MARS never uses your default tmux server or
+  `~/.tmux.conf` (the server starts with `-f /dev/null`) and cannot disturb
+  your own tmux sessions.
+- The `mars` executable itself acts as the per-session shim (see
+  [Process model](#process-model-pause-and-stop)); it must be the binary that
+  runs `mars session` (or the supervisor embedding the backend).
 
 `mars doctor` reports tmux readiness as an extra `execution_backend_tmux` row
 only when `MARS_EXECUTION_BACKEND=tmux` is set, so the default doctor output and
@@ -45,6 +50,9 @@ scoped under `mars session` so they do not collide with `mars resume <run-id>`.
 
 ```bash
 mars session start --agent-id worker-1 --run-id run-7 --uncontained -- codex
+mars session start --agent-id w2 --uncontained \
+    --role worker --run-id run-7 --task-id t-42 -- codex    # managed launch
+mars session reattach [--json]                             # supervisor recovery
 mars session list [--all] [--json]
 mars session attach worker-1 [--read-only] [--print-command]
 mars session logs worker-1 [--lines 200]
@@ -64,7 +72,12 @@ mars session stop worker-1 [--grace-seconds 5]
   reach the agent terminal. Provide credentials through the agent CLI's own
   config under `HOME`.
 - `attach` opens a grouped, self-destroying tmux view so several operators can
-  watch different agents of one project without moving each other's windows.
+  watch different agents of one project without moving each other's windows. The
+  client starts from the same minimal environment allowlist and tmux is told
+  not to import `update-environment` variables (`new-session -E`,
+  `attach-session -E`), so `SSH_AUTH_SOCK`, `KRB5CCNAME` and similar never enter
+  the session view. The view selects the agent's verified window id, never a
+  name or index.
   Detach with the tmux prefix then `d` (default `Ctrl-b d`); the agent keeps
   running and MARS supervision is unaffected. Over SSH run
   `ssh -t host mars session attach worker-1 --repo /path/to/checkout`;
@@ -73,20 +86,88 @@ mars session stop worker-1 [--grace-seconds 5]
 - `send` delivers text literally (never as key names); keys are limited to
   `enter, escape, tab, up, down, left, right, ctrl-c, ctrl-d`. Input is capped at
   64 KiB.
-- `pause`/`resume` send `SIGSTOP`/`SIGCONT` to the session's process group.
-  `stop` sends `SIGTERM` (plus `SIGCONT`), escalates to `SIGKILL` after the
-  grace period, and removes the terminal. It is idempotent.
+- `pause`/`resume` send `SIGSTOP`/`SIGCONT` to the workload's process group and
+  verify the stop actually holds (every group member stopped, still stopped
+  after a settle delay) before reporting success. `stop` sends `SIGTERM` (plus
+  `SIGCONT`), escalates to `SIGKILL` after the grace period, and removes the
+  terminal. It is idempotent.
+- `start --role R --run-id RUN --task-id T` is a **managed launch** (below).
 
-`mars session list` is the interactive-session view. These sessions are not entries in the `mars agents list` process
-registry, and they do not take path or semantic claims; they are operator
-tools, not claim-holding supervised workers.
+`mars session list` is the interactive-session view. Unmanaged sessions are not
+entries in the `mars agents list` process registry and take no path or semantic
+claims; they are operator tools. Managed launches (below) do register there.
+
+## Managed launch and supervisor recovery
+
+`mars session start` without `--role` is an operator tool. With `--role`,
+`--run-id` and `--task-id` the launch goes through `ManagedSessions`
+(`src/execution_backend/managed.rs`), the path a supervisor uses:
+
+1. **Admission.** The same role/model admission as every `process_runner`
+   child (`authorize_process_launch_before_spawn`) runs before anything is
+   spawned; the checkout must match the agent registry's and the working
+   directory must be inside it.
+2. **Identity.** The workload PID and its incarnation are registered in the
+   agent registry, so `mars agents list|stop`, stale-PID pruning and run
+   stops see the interactive child like any other agent. This needs the Linux
+   process-incarnation identity; on other hosts the managed launch fails
+   closed and tears the session down again.
+3. **Containment.** Stated explicitly (`Containment::None`) and recorded. A
+   `ProcessSpec` can be launched this way with
+   `process_runner::launch_interactive_session`, which refuses the default
+   `ContainmentPolicy::Required`, shell strings, and inherited environments.
+4. **Audit.** The durable record keeps argv, cwd, containment, run/task/role
+   identity, the registry binding and the session generation.
+5. **Recovery.** `mars session reattach` (or `ManagedSessions::reattach`)
+   rediscovers surviving sessions from the backend after a supervisor restart.
+   Sessions whose registry entry survived are `already_registered`; surviving
+   workloads missing from the registry are re-admitted and `reregistered`;
+   `lost`, `exited`, `unmanaged` and `unrecorded` sessions are only reported. A
+   live session MARS has no record of is never adopted.
+
+Claims: a managed launch does not take path or semantic claims itself. The
+supervisor that owns the assignment holds them and passes the run/task identity
+it already claimed; `mars agents stop --run-id` then stops the interactive
+child with the rest of the run.
+
+## Process model, pause and stop
+
+tmux answers a stopped pane child with `SIGCONT`, so a workload that *is* the
+pane command can never stay paused. Each pane therefore runs the **session
+shim** (`mars __mars_session_shim__ <argv...>`): the shim is the pane child and
+never stops; it runs the workload with `execvp` semantics (no shell, no
+builtins) in its own process group that owns the terminal foreground, forwards
+`SIGTERM`/`SIGHUP`/`SIGQUIT` to that group, and exits with the workload's
+status (`128 + n` for death by signal `n`, 127/126 if it cannot be executed).
+Pausing the workload group is invisible to tmux and persists until resume.
+
+Every operation is bound to what was resolved, not to a name:
+
+- Windows are found by their `@mars_agent` tag and addressed by window id (`@N`)
+  and pane id (`%N`), so agent ids such as `0` or `1` cannot be read as window
+  indexes and renaming a window changes nothing.
+- Signals are sent only after the pane and the shim's OS process incarnation
+  were re-verified, and `stop` re-checks the session generation before removing
+  the pane (pane ids restart at `%0` with each new tmux server).
+- Window creation and tagging run in one tmux command queue; a start that
+  fails after the pane exists removes the pane again, and a start is refused if
+  an unmanaged window already carries the agent's window name.
+- All lifecycle operations on one agent are serialised with an exclusive
+  per-agent lock, and record updates are fenced on the session generation, so
+  a stale `stop` can never mark a newer session stopped. A failed cleanup after
+  a failed record write is reported in the error.
+- The validated `--cwd` and environment values reach tmux literally (tmux's
+  `#{...}` format expansion and `;` separators are neutralised).
 
 ## Topology and recovery
 
 One tmux server (`-L mars`), one tmux session per project
 (`mars-<repo-name>-<path digest>`), one window per agent. Every agent window is
-tagged with tmux user options (`@mars_agent`, `@mars_run`), so a restarted
-supervisor rediscovers surviving sessions from tmux alone: `mars session list`
+tagged with tmux user options (`@mars_agent`, `@mars_run`, `@mars_gen`), so a
+restarted supervisor rediscovers surviving sessions from tmux alone. Discovery
+lists the whole server and filters by exact session name, so a live server that
+has no session for a project yet is an empty project, not an error, and several
+projects share one socket: `mars session list`
 merges that discovery with the durable per-agent JSON records under
 `.mars/sessions/<project>/` (or the selected state root's `sessions/`).
 
@@ -107,8 +188,11 @@ exits; the exit status is reported as `exited(<code>)` until `stop`.
 - Capture is a snapshot of tmux's scrollback, not a transcript, and polling it
   at high frequency across many agents costs CPU/IPC. Do not build completion
   detection on it.
-- `pause` signals the pane process group. Children that moved to another
-  process group are not stopped.
+- `pause` signals the workload's process group. Children that moved to another
+  process group (`setsid`) are not stopped.
+- The session shim stays resident for the life of the session.
+- A managed launch needs the Linux process-incarnation identity; other hosts
+  run unmanaged operator sessions only.
 - Tests for this feature use a real tmux server and skip, with a printed
   reason, when tmux 3.2+ is unavailable.
 

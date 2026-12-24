@@ -1,10 +1,10 @@
 use crate::{
-    agent_lifecycle::AgentRegistry,
+    agent_lifecycle::{AgentLaunchMetadata, AgentRegistry},
     artifacts::discover_repo_root,
     execution_backend::{
-        project_id_for_repo, BackendKind, Containment, SessionInput, SessionKey, SessionListing,
-        SessionManager, SessionSpec, SessionState, SessionStore, TmuxBackend, TmuxConfig,
-        DEFAULT_CAPTURE_LINES,
+        project_id_for_repo, BackendKind, Containment, ManagedLaunch, ManagedSessions,
+        SessionInput, SessionKey, SessionListing, SessionManager, SessionSpec, SessionState,
+        SessionStore, TmuxBackend, TmuxConfig, DEFAULT_CAPTURE_LINES,
     },
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -66,6 +66,18 @@ enum SessionSubcommand {
     Resume(SessionAgentArgs),
     /// Stop a session and release its terminal.
     Stop(SessionStopArgs),
+    /// Supervisor recovery: rediscover surviving sessions from the backend and
+    /// re-register managed ones with the agent registry.
+    Reattach(SessionReattachArgs),
+}
+
+#[derive(Debug, Args)]
+struct SessionReattachArgs {
+    #[command(flatten)]
+    scope: SessionScope,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -84,6 +96,17 @@ struct SessionStartArgs {
     /// Acknowledge that the session has no filesystem, network, or privilege isolation.
     #[arg(long)]
     uncontained: bool,
+    /// Launch as a managed agent: pass role/model admission, register the
+    /// workload in the agent registry (`mars agents list|stop`), and keep the
+    /// identity needed for supervisor reattachment. Requires --run-id and --task-id.
+    #[arg(long, requires_all = ["run_id", "task_id"])]
+    role: Option<String>,
+    /// Task identifier for a managed launch.
+    #[arg(long)]
+    task_id: Option<String>,
+    /// Parent agent identifier for a managed launch.
+    #[arg(long, requires = "role")]
+    parent: Option<String>,
     /// Program and arguments, after `--`. Executed directly, never via a shell.
     #[arg(last = true, required = true)]
     command: Vec<String>,
@@ -165,6 +188,7 @@ impl SessionCommand {
             SessionSubcommand::Start(args) => run_start(args),
             SessionSubcommand::List(args) => run_list(args),
             SessionSubcommand::Attach(args) => run_attach(args),
+            SessionSubcommand::Reattach(args) => run_reattach(args),
             SessionSubcommand::Logs(args) => {
                 let manager = open_manager(&args.agent.scope, None)?.1;
                 let text = manager.logs(&args.agent.agent, args.lines)?;
@@ -186,7 +210,7 @@ impl SessionCommand {
             }
             SessionSubcommand::Stop(args) => {
                 let grace = Duration::from_secs(args.grace_seconds.min(300));
-                open_manager(&args.agent.scope, Some(grace))?
+                open_sessions(&args.agent.scope, Some(grace))?
                     .1
                     .stop(&args.agent.agent)?;
                 println!("stopped agent {}", args.agent.agent);
@@ -201,6 +225,16 @@ fn open_manager(
     scope: &SessionScope,
     terminate_grace: Option<Duration>,
 ) -> Result<(PathBuf, SessionManager)> {
+    let (repo_root, sessions) = open_sessions(scope, terminate_grace)?;
+    Ok((repo_root, sessions.into_manager()))
+}
+
+/// Returns the canonical repository root and the managed-session facade
+/// (backend manager joined to the checkout's agent registry).
+fn open_sessions(
+    scope: &SessionScope,
+    terminate_grace: Option<Duration>,
+) -> Result<(PathBuf, ManagedSessions)> {
     let repo_root = discover_repo_root(&scope.repo)?
         .canonicalize()
         .context("failed to canonicalize the repository root")?;
@@ -217,7 +251,10 @@ fn open_manager(
                 as Box<dyn crate::execution_backend::ExecutionBackend>
         }
     };
-    Ok((repo_root, SessionManager::new(backend, store)))
+    Ok((
+        repo_root,
+        ManagedSessions::new(registry, SessionManager::new(backend, store)),
+    ))
 }
 
 fn run_start(args: SessionStartArgs) -> Result<()> {
@@ -226,7 +263,7 @@ fn run_start(args: SessionStartArgs) -> Result<()> {
         "interactive sessions run without the cgroup containment that `mars run` enforces; \
          pass --uncontained to acknowledge that this session has no filesystem, network, or privilege isolation"
     );
-    let (repo_root, manager) = open_manager(&args.scope, None)?;
+    let (repo_root, sessions) = open_sessions(&args.scope, None)?;
     let cwd = match &args.cwd {
         Some(cwd) => cwd.clone(),
         None => repo_root.clone(),
@@ -240,16 +277,31 @@ fn run_start(args: SessionStartArgs) -> Result<()> {
         cwd.display(),
         repo_root.display()
     );
-    let spec = SessionSpec {
-        project: project_id_for_repo(&repo_root)?,
-        agent_id: args.agent_id,
-        run_id: args.run_id,
-        cwd,
-        argv: args.command,
-        env: BTreeMap::new(),
-        containment: Containment::None,
+    let started = match (args.role, args.run_id.clone(), args.task_id) {
+        (Some(role), Some(run_id), Some(task_id)) => {
+            let mut metadata = AgentLaunchMetadata::new(&repo_root, role, run_id, task_id)?;
+            if let Some(parent) = args.parent {
+                metadata = metadata.with_parent(parent)?;
+            }
+            sessions.launch(&ManagedLaunch {
+                metadata,
+                agent_id: args.agent_id,
+                cwd,
+                argv: args.command,
+                env: BTreeMap::new(),
+                containment: Containment::None,
+            })?
+        }
+        _ => sessions.manager().start(&SessionSpec {
+            project: project_id_for_repo(&repo_root)?,
+            agent_id: args.agent_id,
+            run_id: args.run_id,
+            cwd,
+            argv: args.command,
+            env: BTreeMap::new(),
+            containment: Containment::None,
+        })?,
     };
-    let started = manager.start(&spec)?;
     println!(
         "started agent {} ({}, pid {}); attach with: mars session attach {}",
         started.agent_id,
@@ -330,6 +382,12 @@ fn run_attach(args: SessionAttachArgs) -> Result<()> {
     );
     let mut command = ProcessCommand::new(&plan.program);
     command.args(&plan.args);
+    if plan.clear_env {
+        // Never hand the caller's credentials (SSH_AUTH_SOCK, KRB5CCNAME, ...)
+        // to the tmux client that builds the session view.
+        command.env_clear();
+        command.envs(plan.env.iter().map(|(name, value)| (name, value)));
+    }
     for name in &plan.remove_env {
         command.env_remove(name);
     }
@@ -360,5 +418,32 @@ fn run_send(args: SessionSendArgs) -> Result<()> {
         .1
         .send(&args.agent.agent, &input)?;
     println!("sent to agent {}", args.agent.agent);
+    Ok(())
+}
+
+fn run_reattach(args: SessionReattachArgs) -> Result<()> {
+    let report = open_sessions(&args.scope, None)?.1.reattach()?;
+    if args.json {
+        println!("{}", serde_json::to_string(&report)?);
+    } else if report.sessions.is_empty() {
+        println!("no sessions");
+    } else {
+        for session in &report.sessions {
+            let outcome = serde_json::to_value(&session.outcome)?;
+            println!(
+                "{:<24} {}",
+                session.agent_id,
+                outcome
+                    .get("outcome")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("unknown")
+            );
+        }
+    }
+    let failures = report.failures().count();
+    ensure!(
+        failures == 0,
+        "{failures} session(s) could not be re-registered"
+    );
     Ok(())
 }
