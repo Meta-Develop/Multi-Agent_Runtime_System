@@ -136,20 +136,33 @@ The native route adds the following:
   validated executable and arguments literal, including `$` characters.
 - Every `wsl.exe` process is created directly inside a private kill-on-close
   Windows Job Object (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) and inherits only its
-  three standard handles. If containment fails, the route refuses the launch.
-- The guest wrapper watches a lifetime pipe held only by the launcher. When
-  the launcher exits, `--timeout SECONDS` expires or Ctrl+C or console close
-  cancels it, the wrapper stops the owned scope and confirms through systemd
-  that it stopped, escalating to `SIGKILL`. A release that arrives before the
-  scope exists prevents the start. The launcher then always runs an explicit,
-  confirming `systemctl --user stop` for that unit and terminates the job if
-  `wsl.exe` is still running. If the guest workload cannot be confirmed
-  stopped, `mars wsl exec` fails and names the unit. Unrelated WSL sessions
-  and scopes are left alone.
+  three standard handles. This covers the final launch, every preflight
+  probe and native `mars doctor`'s WSL observations. If containment fails,
+  the route refuses the launch.
+- `--timeout SECONDS` bounds the whole route from its start, including the
+  distribution check, translation and guest probes, so a slow cold boot ends
+  as a timeout rather than a probe error. Ctrl+C and console close also
+  cancel preflight probes. Without `--timeout`, each preflight probe may take
+  up to 120 seconds to allow for a cold boot.
+- The guest wrapper starts nothing until the launcher positively authorizes
+  the launch by writing the unit name to a lifetime pipe held only by the
+  launcher. A pipe that is already closed, or that carries anything else,
+  starts nothing (exit 120). After authorization, when the launcher exits,
+  the timeout expires or Ctrl+C or console close cancels it, the wrapper
+  stops the owned scope, escalating to `SIGKILL`. A stop counts as confirmed
+  only once the scope's cgroup is empty; `ActiveState=failed` alone is not
+  enough, because systemd reports it when processes survive `SIGKILL`. When
+  the scope leader exits by itself, the wrapper still stops any descendants
+  left in the scope before it reports the leader's status. The launcher then
+  always runs an explicit, confirming stop for that unit and terminates the
+  job if `wsl.exe` is still running. If the guest workload cannot be
+  confirmed stopped, `mars wsl exec` fails and names the unit. Unrelated WSL
+  sessions and scopes are left alone.
 
-Timeouts exit with status 124 and cancellations with 130. Exits 121 (root
-guest user), 122 (unreachable guest systemd user manager) and 123 (a
-released scope that the guest could not confirm stopped) are reserved and
+Timeouts exit with status 124 and cancellations with 130. Exits 120 (a
+route released before it was authorized; nothing started), 121 (root guest
+user), 122 (unreachable guest systemd user manager) and 123 (a scope that
+the guest could not confirm stopped with an empty cgroup) are reserved and
 print their remedy. Children never open a new console window: they share an
 attached console window, and otherwise start with `CREATE_NO_WINDOW`, also
 under MSYS/Cygwin pseudoterminals and with redirected output. The native

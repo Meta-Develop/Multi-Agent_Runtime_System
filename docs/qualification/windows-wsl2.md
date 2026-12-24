@@ -109,13 +109,24 @@ cargo test --locked --test setup_cli
 ~~~
 
 On Unix hosts the guest wrapper tests run the real wrapper script against
-recorded `systemctl` and `systemd-run` stand-ins. They cover literal `$`
-handling on systemd 253 and 255, a release before the scope exists, a
-confirmed stop after release and a reported cleanup failure. The
-Windows-only process code is in `src/wsl_route/native.rs`. It covers
-creation inside the Job Object, the inherited handle list, the lifetime
-pipe, console cancellation, console window selection and system-directory
-resolution. The anchored checkpoint storage and ACL checks are in
+recorded `systemctl` and `systemd-run` stand-ins and a stand-in cgroup
+root. They cover literal `$` handling on systemd 253 and 255, a pipe that is
+already closed or carries no valid authorization (nothing starts), a
+release right after authorization and before the scope exists, a confirmed
+stop after release, descendants that outlive the scope leader, a scope
+reported `failed` while its cgroup still holds processes, and a reported
+cleanup failure. Offline route tests also cover the route deadline and
+cancellation during every preflight probe. Setup tests cover a different
+checkout at the selected path (WSL2 and local), a nested local checkout
+that loses its Git metadata, and a selection changed from A to B and back
+to A while doctor runs. On macOS, store tests cover refused ACL grants on
+the checkpoint, the lock and the directory, and refused creation beneath an
+inheritable grant. The Windows-only process code is in
+`src/wsl_route/native.rs`. It covers creation inside the Job Object for the
+launch, every preflight probe and native doctor observations, the inherited
+handle list, the lifetime pipe and its authorization line, console
+cancellation, console window selection and system-directory resolution.
+The anchored checkpoint storage and ACL checks are in
 `src/first_run/store.rs`. These need native validation on a Windows 10 or
 11 host with an ordinary (non-root) default guest user, systemd enabled in
 `/etc/wsl.conf`, lingering enabled, and a release build of the same
@@ -126,6 +137,17 @@ guest reaches as `/mnt/c/fixtures/mars-qualification`.
 Native qualification remains open until every step below passes on the
 reviewed revision. Retain the commands, outputs, exit codes and screenshots
 as evidence.
+
+Qualification must preserve existing state. Leave the default
+`%LOCALAPPDATA%\MARS` and any existing checkpoint untouched, and pass an
+isolated checkpoint to every `mars setup` command. It must name a new
+directory strictly inside `%LOCALAPPDATA%`:
+
+~~~powershell
+$checkpoint = "$env:LOCALAPPDATA\MARS-qualification-$(Get-Date -Format yyyyMMddHHmmss)\first-run.json"
+~~~
+
+Remove only that directory when qualification ends.
 
 1. **Native all-target checks.** From a Developer PowerShell with the pinned
    toolchain (`rust-toolchain.toml`), run:
@@ -155,26 +177,27 @@ as evidence.
    cargo test --locked --test setup_cli windows_wsl2_selection_and_doctor_qualification -- --nocapture
    ~~~
 
-   Repeat by hand with the installed binary: `mars setup --json start`,
-   record the first three steps, then
-   `mars setup --json select-repository --distro $distro $fixture` and
-   `mars setup --json doctor`. Confirm that
-   `%LOCALAPPDATA%\MARS\first-run.json` records `wsl_selection` with the
-   distribution and guest path and a completed `RunDoctorCheck`. Then
-   confirm each refusal. A non-checkout path, a nested directory and a WSL1
-   distribution are refused at selection. Doctor with another `--distro`
-   and doctor after the fixture is moved and replaced by another checkout at
-   the same Windows path are refused and require
-   `select-repository --replace`. A stopped user manager is recorded as an
-   actionable block. Edit a copy of an earlier checkpoint without
-   `wsl_selection` and confirm that doctor requires `--replace`.
-3. **ACL refusal and private creation.** Run `icacls %LOCALAPPDATA%\MARS`,
-   and the same for `first-run.json` and `first-run.json.lock`. Each must
-   show the user as owner and only the user, `SYSTEM` and `Administrators`.
-   The entries must not be inherited (no `(I)` flag). Use a freshly
-   deleted `%LOCALAPPDATA%\MARS` for this check. Add a grant for another
-   account to the file, then to the directory, and confirm that
-   `mars setup status` refuses the checkpoint each time.
+   Repeat by hand with the installed binary and the isolated checkpoint:
+   `mars setup --json --checkpoint $checkpoint start`, record the
+   first three steps, then `select-repository --distro $distro $fixture`
+   and `doctor`. Confirm that the checkpoint records `wsl_selection` with
+   the distribution and guest path, a `checkout_identity` and a completed
+   `RunDoctorCheck`. Then confirm each refusal. A non-checkout path, a
+   nested directory and a WSL1 distribution are refused at selection.
+   Doctor with another `--distro` is refused. Move the fixture aside and
+   place a fresh clone at the same Windows path: doctor is refused as "not
+   the verified selection" and requires `select-repository --replace`.
+   A stopped user manager is recorded as an actionable block. Edit a copy
+   of the checkpoint without `wsl_selection` or without
+   `checkout_identity` and confirm that doctor requires `--replace`.
+3. **ACL refusal and private creation.** Step 2 created the isolated
+   checkpoint directory. Run `icacls` on that directory, `first-run.json`
+   and `first-run.json.lock`. Each must show the user as owner and only the
+   user, `SYSTEM` and `Administrators`. The entries must not be inherited
+   (no `(I)` flag). Add a grant for another account to the file, then to
+   the directory, and confirm that
+   `mars setup --checkpoint $checkpoint status` refuses the checkpoint each
+   time. Remove the grants afterwards.
 4. **Literal arguments.** Run `mars wsl exec --distro $distro --repo
    $fixture -- status --run '$HOME' --json`. The guest refusal must name the
    literal run ID `$HOME`, not an expanded path. On the guest, record
@@ -201,23 +224,51 @@ as evidence.
    confirm that no `wsl.exe` child remains:
    `Get-CimInstance Win32_Process -Filter "Name='wsl.exe'"` shows none
    started after the launch.
-7. **Cleanup during startup and active execution.** Before these runs, open
-   an unrelated session with `wsl.exe -d $distro -- sleep 3600` and keep it
-   running throughout.
-   - **During startup.** Run `wsl.exe --terminate $distro`, then
-     `mars wsl exec --timeout 1 ...` so the timeout fires while the guest
-     boots or the scope registers. The exit status must be 124.
-   - **During active execution.** Repeat with `--timeout 5` on the long
-     command (exit status 124), with Ctrl+C (exit status 130), with console
-     window close, and by ending the launcher from Task Manager.
+7. **Cleanup during a cold start.** Never terminate, shut down or reset a
+   distribution for this step, because that would end unrelated sessions.
+   Run it only while the selected distribution is already stopped: close
+   only sessions you opened for qualification, then wait until
+   `wsl.exe --list --running` no longer lists it (WSL stops an idle
+   distribution on its own). If other sessions keep it running, skip this
+   step on that distribution and record why; it may instead run on a
+   separate distribution created only for qualification.
+   - **Deadline during startup.** From the stopped state, run
+     `mars wsl exec --timeout 1 ...`, so the timeout fires while the guest
+     boots, a preflight probe runs or the scope registers. The exit status
+     must be 124 and the message must report a timeout, not a probe failure.
+   - **Cold start within the deadline.** Wait until the distribution is
+     stopped again, then run the doctor command with `--timeout 900`. It
+     must complete with the guest doctor JSON, not a probe timeout.
+   - **Cancellation during startup.** From the stopped state, press Ctrl+C
+     while the guest boots. The exit status must be 130.
 
-   After each run, check the guest with
+   After each run, apply the checks listed after step 8.
+8. **Cleanup during active execution, preserving existing state.** Leave the
+   selected distribution running and never terminate it here. Open an
+   unrelated session with `wsl.exe -d $distro -- sleep 3600` and keep it
+   running throughout. Run the long command with `--timeout 5` (exit status
+   124), with Ctrl+C (exit status 130), with console window close, and by
+   ending the launcher from Task Manager. Then check a scope leader that
+   exits before its descendant. In the guest, save the wrapper script, which
+   is element 8 of the `argv` printed by `mars wsl plan`, as
+   `~/route.sh`, and run:
+
+   ~~~sh
+   { printf 'mars-wsl-route-manual\n'; sleep 30; } |
+     sh ~/route.sh / mars-wsl-route-manual /bin/sh -c 'sleep 600 & exit 3'
+   ~~~
+
+   It must exit 3, report that it stopped processes left in the scope, and
+   leave no `sleep 600` process.
+
+   After each run in steps 7 and 8, check the guest with
    `systemctl --user list-units --all 'mars-wsl-route-*'`; it must list no
    unit. Confirm that no process from the fixture command remains, using
    `ps -ef` in the guest, and that no `wsl.exe` child of the launcher
-   remains. The unrelated `sleep 3600` session must still be running, as
-   `wsl.exe --list --running` and `ps -ef` show.
-8. **Reported cleanup failure.** Start the long command, then make the
+   remains. In step 8 the unrelated `sleep 3600` session must still be
+   running, as `wsl.exe --list --running` and `ps -ef` show; end it
+   yourself afterwards.
+9. **Reported cleanup failure.** Start the long command, then make the
    guest user manager unreachable with
    `systemctl --user stop dbus.socket dbus.service`. Press Ctrl+C and
    confirm that `mars wsl exec` fails with "could not be confirmed stopped"

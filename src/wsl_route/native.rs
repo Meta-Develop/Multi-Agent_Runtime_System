@@ -6,15 +6,19 @@
 //! creation or assignment failure refuses the launch (fail closed). Only the
 //! three standard handles are inherited (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`).
 //! Launcher exit terminates the Windows side, and the closed lifetime pipe
-//! makes the guest wrapper stop and confirm its owned scope.
+//! makes the guest wrapper stop and confirm its owned scope. Console
+//! cancellation is registered for the host's whole lifetime, so it reaches
+//! the preflight probes as well as the final launch, and every probe ends at
+//! the route deadline it is given. Native `mars doctor` observes WSL through
+//! the same contained probe.
 
 use super::{
     console_creation_flags, distributions::decode_output, supervise, LaunchOutcome, LaunchOutput,
-    LaunchSpec, RunningLaunch, WslHost,
+    LaunchSpec, ProbeFailure, RunningLaunch, WslHost, STOP_LIMIT,
 };
 use std::{
     ffi::{c_void, OsStr, OsString},
-    io::{PipeReader, PipeWriter, Read},
+    io::{PipeReader, PipeWriter, Read, Write},
     mem::size_of,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
@@ -24,7 +28,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Mutex,
+        mpsc, Mutex, MutexGuard,
     },
     time::{Duration, Instant},
 };
@@ -55,12 +59,12 @@ use windows_sys::Win32::{
     },
 };
 
-pub(super) struct NativeHost;
+/// The system WSL host. It owns console cancellation while it exists.
+pub(super) struct NativeHost {
+    _cancel: CancelGuard,
+}
 
 const MAX_OUTPUT: u64 = 256 * 1024;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// The confirming guest stop escalates to SIGKILL within about ten seconds.
-const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Time for the guest wrapper to stop and confirm its scope after release.
 const RELEASE_GRACE: Duration = Duration::from_secs(12);
 /// Windows allows about five seconds after a console close event.
@@ -74,7 +78,7 @@ fn os_error(context: &str) -> String {
 
 /// The OS system directory's `wsl.exe`. Never resolved through a checkout,
 /// `PATH`, or the caller-controlled `SystemRoot` environment variable.
-pub(crate) fn system_wsl() -> Result<PathBuf, String> {
+fn system_wsl() -> Result<PathBuf, String> {
     let mut buffer = vec![0u16; 512];
     // SAFETY: the buffer is writable for its stated length in UTF-16 units.
     let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
@@ -428,6 +432,7 @@ fn spawn_contained(
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 static CLEANED: AtomicBool = AtomicBool::new(false);
+/// One host at a time owns the console handler state.
 static HANDLER: Mutex<()> = Mutex::new(());
 
 unsafe extern "system" fn on_console_event(event: u32) -> windows_sys::core::BOOL {
@@ -449,18 +454,23 @@ unsafe extern "system" fn on_console_event(event: u32) -> windows_sys::core::BOO
     }
 }
 
-/// Registers console cancellation for the duration of one launch.
-struct CancelGuard;
+/// Registers console cancellation for the lifetime of one host.
+struct CancelGuard {
+    _serial: MutexGuard<'static, ()>,
+}
 
 impl CancelGuard {
     fn install() -> Result<Self, String> {
+        let serial = HANDLER
+            .lock()
+            .map_err(|_| "console cancellation state is poisoned")?;
         CANCELLED.store(false, Ordering::SeqCst);
         CLEANED.store(false, Ordering::SeqCst);
         // SAFETY: the handler is a static function valid for the process lifetime.
         if unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) } == 0 {
             return Err("cannot register console cancellation".into());
         }
-        Ok(Self)
+        Ok(Self { _serial: serial })
     }
 }
 
@@ -478,6 +488,17 @@ struct ContainedLaunch {
 }
 
 impl RunningLaunch for ContainedLaunch {
+    fn authorize(&mut self, line: &str) -> Result<(), String> {
+        let lifetime = self
+            .lifetime
+            .as_mut()
+            .ok_or("the lifetime pipe was already released")?;
+        lifetime
+            .write_all(line.as_bytes())
+            .and_then(|()| lifetime.flush())
+            .map_err(|error| format!("cannot authorize the guest launch: {error}"))
+    }
+
     fn try_wait(&mut self) -> Result<Option<i32>, String> {
         self.child.try_wait()
     }
@@ -491,64 +512,79 @@ impl RunningLaunch for ContainedLaunch {
     }
 }
 
-impl NativeHost {
-    fn probe_for(&self, argv: &[String], limit: Duration) -> Result<String, String> {
-        let (reader, writer) = pipe()?;
-        let child = spawn_contained(
-            argv,
-            [
-                null_device()?,
-                inheritable(OwnedHandle::from(writer))?,
-                null_device()?,
-            ],
-            CREATE_NO_WINDOW,
-        )?;
-        let (sender, receiver) = mpsc::sync_channel(1);
-        // Drain concurrently so a full pipe cannot block the child.
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let result = reader.take(MAX_OUTPUT + 1).read_to_end(&mut bytes);
-            let _ = sender.send(result.map(|_| bytes));
-        });
-        let started = Instant::now();
-        let code = loop {
-            match child.try_wait() {
-                Ok(Some(code)) => break code,
-                Ok(None) if started.elapsed() < limit => {
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                result => {
-                    // Only this probe's private job is terminated.
-                    let _ = child.terminate();
-                    return Err(match result {
-                        Err(error) => error,
-                        _ => "WSL probe timed out".into(),
-                    });
-                }
+/// Runs one hidden probe inside its own private job. It ends by `until`,
+/// or with `cancellable` earlier on console cancellation; either way only
+/// this probe's job is terminated.
+pub(crate) fn probe_contained(
+    argv: &[String],
+    until: Instant,
+    cancellable: bool,
+) -> Result<String, ProbeFailure> {
+    let (reader, writer) = pipe()?;
+    let child = spawn_contained(
+        argv,
+        [
+            null_device()?,
+            inheritable(OwnedHandle::from(writer))?,
+            null_device()?,
+        ],
+        CREATE_NO_WINDOW,
+    )?;
+    let (sender, receiver) = mpsc::sync_channel(1);
+    // Drain concurrently so a full pipe cannot block the child.
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = reader.take(MAX_OUTPUT + 1).read_to_end(&mut bytes);
+        let _ = sender.send(result.map(|_| bytes));
+    });
+    let code = loop {
+        let ended = match child.try_wait() {
+            Ok(Some(code)) => break code,
+            Err(error) => ProbeFailure::Failed(error),
+            Ok(None) if cancellable && CANCELLED.load(Ordering::SeqCst) => ProbeFailure::Cancelled,
+            Ok(None) if Instant::now() >= until => ProbeFailure::TimedOut,
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
             }
         };
-        drop(child);
-        if code != 0 {
-            return Err(format!("WSL probe exited with status {code}"));
-        }
-        let bytes = receiver
-            .recv_timeout(Duration::from_millis(250))
-            .map_err(|_| "WSL probe output unavailable")?
-            .map_err(|_| "cannot read WSL probe output")?;
-        if bytes.len() as u64 > MAX_OUTPUT {
-            return Err("WSL probe exceeded the output limit".into());
-        }
-        decode_output(&bytes)
+        // Only this probe's private job is terminated.
+        let _ = child.terminate();
+        return Err(ended);
+    };
+    drop(child);
+    if code != 0 {
+        return Err(format!("WSL probe exited with status {code}").into());
+    }
+    let bytes = receiver
+        .recv_timeout(Duration::from_millis(250))
+        .map_err(|_| "WSL probe output unavailable".to_string())?
+        .map_err(|_| "cannot read WSL probe output".to_string())?;
+    if bytes.len() as u64 > MAX_OUTPUT {
+        return Err("WSL probe exceeded the output limit".to_string().into());
+    }
+    decode_output(&bytes).map_err(ProbeFailure::Failed)
+}
+
+impl NativeHost {
+    /// Registers console cancellation until the host is dropped.
+    pub(super) fn new() -> Result<Self, String> {
+        Ok(Self {
+            _cancel: CancelGuard::install()?,
+        })
     }
 }
 
 impl WslHost for NativeHost {
-    fn probe(&self, argv: &[String]) -> Result<String, String> {
-        self.probe_for(argv, PROBE_TIMEOUT)
+    fn probe(&self, argv: &[String], until: Instant) -> Result<String, ProbeFailure> {
+        probe_contained(argv, until, true)
     }
 
+    /// The confirming stop must run even after cancellation.
     fn stop(&self, argv: &[String]) -> Result<(), String> {
-        self.probe_for(argv, STOP_TIMEOUT).map(drop)
+        probe_contained(argv, Instant::now() + STOP_LIMIT, false)
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 
     fn launch(&self, spec: &LaunchSpec) -> Result<LaunchOutcome, String> {
@@ -560,11 +596,6 @@ impl WslHost for NativeHost {
         // SAFETY: GetConsoleWindow has no preconditions.
         let console_window = !unsafe { GetConsoleWindow() }.is_null();
         let flags = console_creation_flags(console_window);
-        // One supervised launch at a time owns the console handler state.
-        let _serial = HANDLER
-            .lock()
-            .map_err(|_| "console cancellation state is poisoned")?;
-        let _cancel = CancelGuard::install()?;
         let child = spawn_contained(
             &spec.argv,
             [
@@ -581,7 +612,8 @@ impl WslHost for NativeHost {
         let mut stop_guest = || self.stop(&spec.stop_argv);
         supervise(
             &mut running,
-            spec.timeout,
+            &spec.authorization,
+            spec.deadline,
             RELEASE_GRACE,
             &|| CANCELLED.load(Ordering::SeqCst),
             &mut stop_guest,

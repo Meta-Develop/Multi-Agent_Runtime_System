@@ -27,6 +27,12 @@ fn store_in(root: &Path, relative: &str) -> CheckpointStore {
     CheckpointStore::with_boundary(&path, Some(root.to_path_buf())).unwrap()
 }
 
+/// The checkpoint's content without its per-write transition token.
+fn content(mut checkpoint: FirstRunCheckpoint) -> FirstRunCheckpoint {
+    checkpoint.transition = None;
+    checkpoint
+}
+
 fn completed(summary: &str) -> StepStatus {
     StepStatus::Completed {
         summary: summary.into(),
@@ -110,14 +116,16 @@ fn save_and_resume_round_trip_through_private_storage() {
     checkpoint
         .record_step_outcome(SetupStep::DetectPrerequisites, completed("observed"))
         .unwrap();
-    assert_eq!(store.create(&checkpoint).unwrap(), checkpoint);
-    assert_eq!(store.load().unwrap(), Some(checkpoint.clone()));
+    let created = store.create(&checkpoint).unwrap();
+    assert_eq!(content(created.clone()), checkpoint);
+    assert!(created.transition.is_some(), "every write records a token");
+    assert_eq!(store.load().unwrap(), Some(created.clone()));
     // Creating again resumes the stored checkpoint unchanged.
     assert_eq!(
         store
             .create(&FirstRunCheckpoint::new(HostPlatform::Linux))
             .unwrap(),
-        checkpoint
+        created
     );
     let updated = store
         .update(None, |checkpoint| {
@@ -158,8 +166,9 @@ fn save_and_resume_round_trip_through_private_storage() {
 fn rejected_changes_leave_the_checkpoint_unchanged() {
     let root = tempfile::tempdir().unwrap();
     let store = store_in(root.path(), "state/first-run.json");
-    let checkpoint = FirstRunCheckpoint::new(HostPlatform::Linux);
-    store.create(&checkpoint).unwrap();
+    let checkpoint = store
+        .create(&FirstRunCheckpoint::new(HostPlatform::Linux))
+        .unwrap();
     let error = store
         .update(None, |checkpoint| {
             checkpoint.record_step_outcome(
@@ -209,12 +218,45 @@ fn stale_writers_never_overwrite_a_newer_transition() {
         Some(StepStatus::Blocked { .. })
     ));
     // An unchanged snapshot is accepted.
-    store
+    let cleared = store
         .update(Some(&kept), |checkpoint| {
             checkpoint.clear_blocked_step(SetupStep::DetectPrerequisites)?;
             Ok(())
         })
         .unwrap();
+    assert_eq!(store.load().unwrap(), Some(cleared.clone()));
+
+    // A -> B -> A while the observer runs: the content is identical again,
+    // but the transition token is not, so the stale result is refused.
+    let snapshot = cleared;
+    let blocked = store
+        .update(None, |checkpoint| {
+            checkpoint.record_step_outcome(
+                SetupStep::DetectPrerequisites,
+                StepStatus::Blocked {
+                    reason: "restart pending".into(),
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let restored = store
+        .update(None, |checkpoint| {
+            checkpoint.clear_blocked_step(SetupStep::DetectPrerequisites)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(content(restored.clone()), content(snapshot.clone()));
+    assert_ne!(restored.transition, snapshot.transition);
+    assert_ne!(restored.transition, blocked.transition);
+    let error = store
+        .update(Some(&snapshot), |checkpoint| {
+            checkpoint.record_step_outcome(SetupStep::DetectPrerequisites, completed("stale"))?;
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("changed while"), "{error:#}");
+    assert_eq!(store.load().unwrap(), Some(restored));
 }
 
 #[test]
@@ -317,7 +359,7 @@ fn shared_modes_and_links_are_refused() {
     let path = root.path().join("state").join(FILE_NAME);
     let checkpoint = FirstRunCheckpoint::new(HostPlatform::Linux);
     save(&path, &checkpoint).unwrap();
-    assert_eq!(load(&path).unwrap(), Some(checkpoint.clone()));
+    assert_eq!(load(&path).unwrap().map(content), Some(checkpoint.clone()));
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(format!("{:#}", load(&path).unwrap_err()).contains("not accessible"));
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -381,8 +423,9 @@ fn transactions_stay_on_the_verified_directory_when_an_ancestor_is_swapped() {
     std::fs::create_dir_all(ancestor.join("mars")).unwrap();
     let lock = anchored.open_lock(&store.lock_name()).unwrap();
     drop(lock);
-    let checkpoint = FirstRunCheckpoint::new(HostPlatform::Linux);
-    store.write(&anchored, &checkpoint).unwrap();
+    let checkpoint = store
+        .write(&anchored, &FirstRunCheckpoint::new(HostPlatform::Linux))
+        .unwrap();
     let verified = moved.join("mars");
     assert!(verified.join(FILE_NAME).is_file());
     assert!(verified.join("first-run.json.lock").is_file());
@@ -392,4 +435,92 @@ fn transactions_stay_on_the_verified_directory_when_an_ancestor_is_swapped() {
         "nothing reached the swapped-in directory"
     );
     assert_eq!(store.load_file(&anchored).unwrap(), Some(checkpoint));
+}
+
+/// Runs macOS `chmod` with ACL arguments on a test fixture.
+#[cfg(target_os = "macos")]
+fn chmod_acl(arguments: &[&str], path: &Path) {
+    let status = std::process::Command::new("/bin/chmod")
+        .args(arguments)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "chmod {arguments:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_acl_grants_are_refused_on_every_opened_object() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store_in(root.path(), "state/first-run.json");
+    store
+        .create(&FirstRunCheckpoint::new(HostPlatform::Linux))
+        .unwrap();
+    let directory = store.path().parent().unwrap().to_path_buf();
+    // Deny entries grant nothing and remain acceptable.
+    chmod_acl(&["+a", "everyone deny write"], store.path());
+    assert!(store.load().unwrap().is_some());
+    chmod_acl(&["-N"], store.path());
+    // A grant on the checkpoint, its directory or the lock is refused even
+    // though every mode is owner-only.
+    for path in [
+        store.path().to_path_buf(),
+        directory.clone(),
+        store.lock_path(),
+    ] {
+        chmod_acl(&["+a", "everyone allow read"], &path);
+        let error = if path == store.lock_path() {
+            store.update(None, |_| Ok(())).unwrap_err()
+        } else {
+            store.load().unwrap_err()
+        };
+        assert!(
+            format!("{error:#}").contains("extended ACL"),
+            "{}: {error:#}",
+            path.display()
+        );
+        chmod_acl(&["-N"], &path);
+    }
+    // An inheritable grant on the checkpoint directory is refused before any
+    // file can inherit it.
+    chmod_acl(
+        &[
+            "+a",
+            "everyone allow read,file_inherit,directory_inherit,only_inherit",
+        ],
+        &directory,
+    );
+    assert!(format!("{:#}", store.load().unwrap_err()).contains("extended ACL"));
+    chmod_acl(&["-N"], &directory);
+    assert!(store.load().unwrap().is_some());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_storage_is_never_created_under_an_inheritable_grant() {
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("parent");
+    std::fs::create_dir(&parent).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    chmod_acl(
+        &["+a", "everyone allow read,file_inherit,directory_inherit"],
+        &parent,
+    );
+    let store = store_in(root.path(), "parent/mars/first-run.json");
+    let error = store
+        .create(&FirstRunCheckpoint::new(HostPlatform::Linux))
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("inheritable ACL"),
+        "{error:#}"
+    );
+    assert!(!parent.join("mars").exists(), "nothing was created");
+    chmod_acl(&["-N"], &parent);
+    store
+        .create(&FirstRunCheckpoint::new(HostPlatform::Linux))
+        .unwrap();
+    assert!(store.load().unwrap().is_some());
 }

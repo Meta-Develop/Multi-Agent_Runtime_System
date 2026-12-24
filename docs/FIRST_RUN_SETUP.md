@@ -67,7 +67,9 @@ before recording it, and must run on that backend's host. On Linux and macOS
 the path must be the top level of a non-bare local Git checkout. On Windows,
 the route first checks that `--distro` (default `MARS_WSL_DISTRO`) is a single
 installed WSL2 distribution. It then translates the path and requires guest
-`git rev-parse --show-toplevel` to name the same directory. A verified
+`git rev-parse --show-toplevel` to name the same directory. Selection also
+records the checkout's identity: the inode numbers of its top-level
+directory and its `.git` entry, read in the backend. A verified
 selection completes `SelectRepository`; while that step is current, selecting
 again corrects a typo. After completion, `--replace` replaces the selection.
 That resets `RunDoctorCheck` and `FirstReviewedTask` to pending, so doctor
@@ -76,7 +78,15 @@ complete.
 
 `mars setup doctor` runs doctor against the selected repository and records
 `RunDoctorCheck` as completed when no FAIL row remains, or as blocked with the
-FAIL row ids. On Linux and macOS it runs the local doctor. Native macOS doctor
+FAIL row ids. Before doctor runs, the selected path must still be the top
+level of a checkout, without searching enclosing directories, and that
+checkout must still have the recorded identity. A path that no longer
+verifies (for example a nested checkout that lost its Git metadata) is
+recorded as blocked, and doctor never falls back to an enclosing
+repository. A different checkout at the same path, or a selection recorded
+before identities existed, is refused without recording and requires
+`select-repository --replace`. The identity is checked again after doctor;
+if it changed while doctor ran, nothing is recorded. On Linux and macOS it runs the local doctor. Native macOS doctor
 fails the `platform` row, so on the interim macOS route run setup inside the
 Linux coordinator instead. On Windows it runs the guest doctor through the
 `mars wsl exec` route. The guest doctor runs inside the same delegated systemd
@@ -98,6 +108,11 @@ never on paths alone:
 - On Unix, the directory (`0700`), the checkpoint and its lock file (`0600`)
   must be owned by the user, with no group or other access, on every load and
   save.
+- On macOS, mode bits do not bound access, so each opened directory and file
+  must also carry no extended ACL allow entry (deny entries are accepted).
+  Missing directories are created only beneath a parent without inheritable
+  allow entries, so no grant is inherited at creation. Remove a refused ACL
+  with `chmod -N`.
 - On Windows, the checkpoint directory must be strictly inside the per-user
   `%LOCALAPPDATA%`. This is verified through existing ancestors before
   anything is created. The directory, the checkpoint, the lock and each staged
@@ -108,9 +123,12 @@ never on paths alone:
 Symbolic links, junctions, oversized files and invalid checkpoints are refused
 rather than replaced. Each save is fsynced with its directory. Every
 transition holds an exclusive lock on `first-run.json.lock` for its
-load-change-save, so concurrent commands cannot lose a transition. `doctor`
-and `select-repository` observe without the lock. They record only if the
-checkpoint still equals the snapshot they started from. Otherwise they refuse
+load-change-save, so concurrent commands cannot lose a transition. Every
+write stores a fresh random `transition` token. `doctor` and
+`select-repository` observe without the lock. They record only if the
+checkpoint, including its token, still equals the snapshot they started
+from, so a selection changed from A to B and back to an identical A while
+doctor ran is still detected. Otherwise they refuse
 with "changed while this command ran", so a delayed doctor never overwrites a
 newer recorded block. `mars setup start` resumes an existing checkpoint
 unchanged. Library callers use `first_run::store::CheckpointStore` the same
