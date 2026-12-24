@@ -37,38 +37,47 @@ systemd-run --user --scope --quiet -p Delegate=yes --working-directory="$PWD" --
   cargo test --locked --lib vibe_worker_loopback_http_429_retries_once_and_settles_reported_usage -- --ignored
 ```
 
-## Read-only Researcher contract
+## Read-only lane contract and live qualification
 
-Vibe currently admits an execution-phase `Worker` with role category
-`non_delegating_terminal_worker`, an empty nested assignment set, a managed
-child worktree, and the `AssignmentChild` launch grant. The launch uses a
-parent-held journal shell under the Linux writable sandbox. The static
-capability row has unverified side-effect confinement and the external
-runner rejects read-only Vibe. The supervisor Researcher admission and command
-binding also exclude Vibe. The existing Vibe admission and external profile
-tests cover those refusals.
+Vibe is admitted as a writable `non_delegating_terminal_worker` (parent-held
+journal shell under the Linux writable sandbox) and as a read-only role
+(`researcher`, `auditor`, `gate_classifier`, `child_orchestrator`). The
+read-only launch uses the immutable argv template from
+`runtime_adapter::vibe::read_only_argument_template`, whose
+`--enabled-tools read_file` disables `bash`, `write_file`, `edit` and
+subagents. `external_agent` refuses any read-only Vibe launch that does not
+match that template or lacks a read-only lifecycle role
+(`vibe_read_only_profile_and_missing_selection_are_refused`). The credential
+is `MISTRAL_API_KEY` in the child environment only.
 
-A Researcher lane needs its own execution-phase `read_only_researcher`
-admission, with no nested assignments, mechanical duty, licensed breakage,
-or writable worktree exceptions. Its Linux profile must prove that workspace
-and source inputs stay read-only, protect parent and control paths, and keep
-provider access inside the approved runtime boundary. A restricted Vibe tool
-list is useful inside that profile. Its programmatic `--trust` and
-`--auto-approve` flags are approval controls, and the existing writable
-journal shell is tied to Worker authority. [Tool configuration](https://docs.mistral.ai/vibe/code/cli/configuration)
+Offline coverage proves argv, refusals, usage settlement and privacy. It does
+not prove installed-CLI behavior or live provider behavior. The live read-only
+qualification is **not yet run** (#879) and needs `MISTRAL_API_KEY`
+provisioned through the approved credential workflow on an isolated Linux
+qualification host; never copy credential stores or login state into a guest.
 
-The Researcher must return its own `ResearcherReport`, including read-only
-and non-delegation attestations, zero observed diff, and inspection evidence
-that the parent can verify under the Researcher evidence contract. The current
-Vibe adapter extracts final assistant text and aggregates usage but has no
-Researcher-specific proof for inspection actions. A future integration needs
-the explicit capability and profile in `runtime_adapter/capabilities.rs` and
-`external_agent.rs`, plan and launch admission in `supervise/researcher.rs`
-and `supervise/assignment_execution.rs`, and parent verification of the
-Researcher report. Negative coverage should prove refusal of writes, shell or
-other unapproved tools, private-path reads, delegation, and forged inspection
-evidence before any live Researcher run is accepted. The Vibe Researcher lane
-remains refused pending that contract and its Linux verification.
+Host preflight (no provider call):
+
+```bash
+export MARS_VIBE_BIN="/absolute/canonical/path/to/vibe"
+test -f "$MARS_VIBE_BIN" && test ! -L "$MARS_VIBE_BIN" || exit 1
+"$MARS_VIBE_BIN" --version > "$OUT/vibe-version.txt"
+sha256sum "$MARS_VIBE_BIN" > "$OUT/vibe-sha256.txt"
+"$MARS_VIBE_BIN" --help > "$OUT/vibe-help.txt" || exit 1
+grep -e '--enabled-tools' -e '--workdir' -e '--max-turns' "$OUT/vibe-help.txt" || exit 1
+```
+
+Stop on a version or flag mismatch against Vibe 3.2.x. Then run a fresh
+explicit Codex plan with one `read_only_researcher` on runtime `vibe` (exact
+model, assigned source paths, no nested assignments) following the shared
+preparation contract and the Researcher recipe in
+[DeepSeek headless](deepseek-headless.md), substituting
+`--additional-runtime-bin "vibe=$MARS_VIBE_BIN"` and a prior file admitting the
+exact `vibe:<model>` pair. Acceptance requires exit 0, empty `commands_run`,
+zero observed diff, inspection evidence of a successful `read_file` on an
+assigned path, complete usage settlement, and independent review of the
+redacted stream. Record host, account, executable hash, dates and run ids.
+Keep the writable Worker acceptance separate.
 
 ## Public per-effort evidence
 
