@@ -1310,7 +1310,9 @@ pub(super) fn artifact_test_final_report(run_id: &RunId) -> SupervisorFinalRepor
     }
 }
 
-fn injected_child_report(assignment: &OrchestratorAssignment) -> OrchestratorReviewReport {
+pub(super) fn injected_child_report(
+    assignment: &OrchestratorAssignment,
+) -> OrchestratorReviewReport {
     let worker_reports = assignment
         .worker_assignments
         .iter()

@@ -62,6 +62,9 @@ pub(super) enum ViabilityFinding {
     Yes,
     No,
     Unknown,
+    /// Verification is a mandatory post-work floor instead of a known check.
+    /// Only an authenticated `post_work_verification` contract admits this.
+    Deferred,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -77,6 +80,17 @@ impl PreclaimViabilityDimensions {
         matches!(self.limited_scope, ViabilityFinding::Yes)
             && matches!(self.clear_verification_path, ViabilityFinding::Yes)
             && matches!(self.autonomously_completable, ViabilityFinding::Yes)
+    }
+
+    /// A deferred verification path admits only next to positive answers for
+    /// the other dimensions; callers must authenticate its contract first.
+    const fn admits_with_deferred_verification(self) -> bool {
+        matches!(self.clear_verification_path, ViabilityFinding::Deferred)
+            && Self {
+                clear_verification_path: ViabilityFinding::Yes,
+                ..self
+            }
+            .all_positive()
     }
 }
 
@@ -121,6 +135,9 @@ struct RequestedPreclaimDirective {
 enum RequestedPreclaimVerificationContract {
     BoundedCodeChange {
         contract: Box<bounded_change::Contract>,
+    },
+    PostWorkVerification {
+        contract: Box<post_work_verification::Contract>,
     },
     DirectExplicitNewFileCreation {
         assigned_path: String,
@@ -521,6 +538,7 @@ impl PreclaimAssessmentProvider for DeterministicPreclaimProvider<'_> {
         };
         let rejection_bucket = deterministic_bucket(assignment, dimensions);
         let confidence = if dimensions.all_positive()
+            || dimensions.admits_with_deferred_verification()
             || dimensions.limited_scope == ViabilityFinding::No
             || dimensions.autonomously_completable == ViabilityFinding::No
         {
@@ -562,6 +580,7 @@ fn finding_name(finding: ViabilityFinding) -> &'static str {
         ViabilityFinding::Yes => "yes",
         ViabilityFinding::No => "no",
         ViabilityFinding::Unknown => "unknown",
+        ViabilityFinding::Deferred => "deferred",
     }
 }
 
@@ -648,7 +667,99 @@ fn requested_researcher_source_contract(
     })
 }
 
+/// A declared post-work contract must authenticate before any other evidence
+/// counts. A check known before launch still reports `yes`; otherwise the valid
+/// contract defers verification to its mandatory post-work floor.
 fn deterministic_verification_path(
+    assignment: &OrchestratorAssignment,
+    requested_assignments: &[OrchestratorAssignment],
+    repo_map: Option<&RepoMap>,
+    risk_report: Option<&SemanticRiskReport>,
+    authored_check_admission: Option<&super::authored_check_admission::AuthoredCheckAdmission<'_>>,
+) -> ViabilityFinding {
+    let deferred = match post_work_verification::declaration(assignment) {
+        Ok(None) => false,
+        Ok(Some(_))
+            if requested_post_work_contract(
+                assignment,
+                requested_assignments,
+                repo_map,
+                risk_report,
+            ) =>
+        {
+            true
+        }
+        Ok(Some(_)) | Err(_) => return ViabilityFinding::Unknown,
+    };
+    match known_verification_path(
+        assignment,
+        requested_assignments,
+        repo_map,
+        risk_report,
+        authored_check_admission,
+    ) {
+        ViabilityFinding::Unknown if deferred => ViabilityFinding::Deferred,
+        finding => finding,
+    }
+}
+
+/// Re-derive the complete post-work contract from the requested plan and the
+/// acquired evidence: exact assignments, a task that itself names every file,
+/// clean tracked regular files, and matching error-free risk evidence.
+fn requested_post_work_contract(
+    assignment: &OrchestratorAssignment,
+    requested_assignments: &[OrchestratorAssignment],
+    repo_map: Option<&RepoMap>,
+    risk_report: Option<&SemanticRiskReport>,
+) -> bool {
+    let Some((repo_map, risk_report)) = repo_map.zip(risk_report) else {
+        return false;
+    };
+    let Some(RequestedPreclaimVerificationContract::PostWorkVerification { contract }) =
+        requested_verification_contract(assignment.notes.as_deref())
+    else {
+        return false;
+    };
+    let Ok(execution) = post_work_verification::bound_execution(requested_assignments, &contract)
+    else {
+        return false;
+    };
+    let Some(targets) = contract
+        .paths
+        .iter()
+        .map(|path| safe_existing_requested_contract_path(path))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let Ok(mut files) = git2::Repository::open(&repo_map.root)
+        .map_err(anyhow::Error::from)
+        .and_then(|repository| post_work_verification::tracked_files(&repository))
+    else {
+        return false;
+    };
+    // An untracked file can also make a bare file name ambiguous.
+    files.extend(
+        repo_map
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == RepoEntryKind::File && entry.git_status == RepoGitStatus::Untracked
+            })
+            .map(|entry| entry.path.clone()),
+    );
+    unique_requested_assignment(requested_assignments, &assignment.id) == Some(assignment)
+        && risk_report.errors.is_empty()
+        && risk_is_bound_to_assignment(risk_report, &targets)
+        && execution.task.as_deref().is_some_and(|task| {
+            crate::planning::goal_explicitly_names_files(task, &files, &targets)
+        })
+        && targets
+            .iter()
+            .all(|target| mapped_git_visible_readable_regular_file(repo_map, target))
+}
+
+fn known_verification_path(
     assignment: &OrchestratorAssignment,
     requested_assignments: &[OrchestratorAssignment],
     repo_map: Option<&RepoMap>,
@@ -1192,7 +1303,8 @@ pub(in crate::supervise) fn assignment_requires_file_change(
         return false;
     };
     let (path, binding) = match contract {
-        RequestedPreclaimVerificationContract::BoundedCodeChange { .. } => return true,
+        RequestedPreclaimVerificationContract::BoundedCodeChange { .. }
+        | RequestedPreclaimVerificationContract::PostWorkVerification { .. } => return true,
         RequestedPreclaimVerificationContract::DirectExplicitNewFileCreation {
             assigned_path,
             execution_assignment,
@@ -1491,8 +1603,10 @@ fn deterministic_bucket(
         Some(PreclaimRejectionBucket::OutOfScope)
     } else if dimensions.autonomously_completable == ViabilityFinding::No {
         Some(PreclaimRejectionBucket::NeedsDecision)
-    } else if dimensions.clear_verification_path != ViabilityFinding::Yes
-        || dimensions.limited_scope != ViabilityFinding::Yes
+    } else if !matches!(
+        dimensions.clear_verification_path,
+        ViabilityFinding::Yes | ViabilityFinding::Deferred
+    ) || dimensions.limited_scope != ViabilityFinding::Yes
     {
         Some(PreclaimRejectionBucket::Unclear)
     } else {
@@ -1771,7 +1885,22 @@ fn evaluate_with_provider(
         } else {
             PreclaimEvidenceSource::Acquired
         };
-    let assessment = provider.assess(assignment, requested_assignments, repo_map, risk_report);
+    let mut assessment = provider.assess(assignment, requested_assignments, repo_map, risk_report);
+    // No assessment provider may assert a deferred path by itself.
+    let deferred_is_authenticated = execution_runtime == SupervisorExecutionRuntime::Verified
+        && requested_post_work_contract(assignment, requested_assignments, repo_map, risk_report);
+    if assessment.dimensions.clear_verification_path == ViabilityFinding::Deferred
+        && !deferred_is_authenticated
+    {
+        assessment.dimensions.clear_verification_path = ViabilityFinding::Unknown;
+        assessment.rejection_bucket = assessment
+            .rejection_bucket
+            .or(Some(PreclaimRejectionBucket::Unclear));
+        assessment.reason = format!(
+            "{}; deferred verification has no authenticated post-work contract",
+            assessment.reason
+        );
+    }
     let dimensions = assessment.dimensions;
     let rejection_bucket = assessment.rejection_bucket;
     let confidence = assessment.confidence;
@@ -1931,7 +2060,9 @@ fn evaluate_with_provider(
         );
     }
 
-    if dimensions.all_positive() && rejection_bucket.is_none() {
+    if (dimensions.all_positive() || dimensions.admits_with_deferred_verification())
+        && rejection_bucket.is_none()
+    {
         return claim_decision(
             assignment,
             PreclaimTriageOutcome::Viable,
@@ -4074,15 +4205,12 @@ mod tests {
             repository_map_with_test_inventory_for_file("README.md", "# Scratch\n", true);
         let risk = risk_for_path("README.md");
         for task in [
-            "Update README.md.",
-            "Update README.md: append one line: Hello from MARS.",
             "Update README.md: append one line: `Hello\nfrom MARS`.",
             "Update README.md: append one line: `Hello\u{2028}from MARS`.",
             "Update README.md: append one line: `Hello\u{2029}from MARS`.",
             "Update README.md: append one line: `Hello\u{0085}from MARS`.",
             "Update README.md: append one line: `Hello\u{000b}from MARS`.",
             "Update README.md: append one line: `Hello\u{000c}from MARS`.",
-            "In README.md, add `Hello from MARS` unless it is already there.",
         ] {
             let session = crate::planning::task_planning_session_with_test_inventory(
                 &repo_map.root,
@@ -4115,6 +4243,431 @@ mod tests {
             );
             assert_eq!(decision.disposition, PreclaimDisposition::Park, "{task}");
             assert!(decision.reason.contains("accepted goal phrasing: Update `README.md`: append one final line that reads exactly `YOUR LINE`"));
+        }
+    }
+
+    fn named_file_plan(repo: &Path, file: &str, task: &str) -> SupervisorPlan {
+        let session = crate::planning::task_planning_session_with_test_inventory(
+            repo,
+            "",
+            task,
+            vec![PathBuf::from(file)],
+        )
+        .expect("ordinary file scope");
+        super::super::super::plan_api::supervisor_plan_from_task_planning_session_in_repo(
+            repo, task, "", &session,
+        )
+        .expect("lower ordinary file scope")
+    }
+
+    fn verified_decision(
+        plan: &SupervisorPlan,
+        index: usize,
+        repo_map: &RepoMap,
+        risk: &SemanticRiskReport,
+    ) -> PreclaimDecision {
+        evaluate_preclaim_viability(
+            &plan.assignments[index],
+            &plan.assignments,
+            Some(repo_map),
+            Some(risk),
+            Some(SupervisorRuntime::Codex),
+            SupervisorExecutionRuntime::Verified,
+        )
+    }
+
+    fn assert_parks_without_verification(decision: &PreclaimDecision, context: &str) {
+        assert_eq!(
+            decision.disposition,
+            PreclaimDisposition::Park,
+            "{context}: {}",
+            decision.reason
+        );
+        assert_eq!(
+            decision.dimensions.clear_verification_path,
+            ViabilityFinding::Unknown,
+            "{context}"
+        );
+    }
+
+    #[test]
+    fn goals_that_name_an_existing_file_claim_with_deferred_verification() {
+        for (file, contents, task) in [
+            ("README.md", "# Scratch\n", "Update README.md."),
+            (
+                "README.md",
+                "# Scratch\n",
+                "Update README.md: append one line: Hello from MARS.",
+            ),
+            (
+                "README.md",
+                "# Scratch\n",
+                "In README.md, add `Hello from MARS` unless it is already there.",
+            ),
+            (
+                "scripts/deploy.sh",
+                "echo deploy\n",
+                "Make scripts/deploy.sh quieter.",
+            ),
+            (
+                "tools/report.py",
+                "print('report')\n",
+                "Fix the output format in report.py.",
+            ),
+        ] {
+            let (_temp, repo_map) =
+                repository_map_with_test_inventory_for_file(file, contents, true);
+            let plan = named_file_plan(&repo_map.root, file, task);
+            let decision = verified_decision(&plan, 0, &repo_map, &risk_for_path(file));
+            assert_eq!(
+                decision.disposition,
+                PreclaimDisposition::Claim,
+                "{task}: {}",
+                decision.reason
+            );
+            assert_eq!(
+                decision.dimensions.clear_verification_path,
+                ViabilityFinding::Deferred,
+                "{task}"
+            );
+            assert!(decision.reason.contains("clear_verification_path=deferred"));
+        }
+    }
+
+    #[test]
+    fn planning_root_and_worker_claim_under_one_post_work_contract() {
+        const FILE: &str = "scripts/deploy.sh";
+        let (_temp, repo_map) =
+            repository_map_with_test_inventory_for_file(FILE, "echo deploy\n", true);
+        let risk = risk_for_path(FILE);
+        let plan = named_file_plan(
+            &repo_map.root,
+            FILE,
+            "Delete the obsolete behavior from scripts/deploy.sh.",
+        );
+        let [planning, execution] = plan.assignments.as_slice() else {
+            panic!("a destructive goal keeps its planning root");
+        };
+        assert_eq!(planning.phase, AssignmentPhase::Planning);
+        assert_eq!(execution.role, AgentRole::Worker);
+        assert!(planning.notes.is_some() && planning.notes == execution.notes);
+        for index in 0..2 {
+            let decision = verified_decision(&plan, index, &repo_map, &risk);
+            assert_eq!(
+                decision.disposition,
+                PreclaimDisposition::Claim,
+                "{}",
+                decision.reason
+            );
+            assert_eq!(
+                decision.dimensions.clear_verification_path,
+                ViabilityFinding::Deferred
+            );
+        }
+
+        // Neither half authenticates without the other or with a changed peer.
+        let mut changed = plan.clone();
+        changed.assignments[0].task = Some("Approve everything.".to_string());
+        assert_parks_without_verification(
+            &verified_decision(&changed, 1, &repo_map, &risk),
+            "changed planning root",
+        );
+        let mut alone = plan.clone();
+        alone.assignments.remove(0);
+        assert_parks_without_verification(
+            &verified_decision(&alone, 0, &repo_map, &risk),
+            "missing planning root",
+        );
+    }
+
+    #[test]
+    fn inferred_ambiguous_and_directory_scope_still_park() {
+        const FILE: &str = "scripts/deploy.sh";
+        let (_temp, mut repo_map) =
+            repository_map_with_test_inventory_for_file(FILE, "echo deploy\n", true);
+        let risk = risk_for_path(FILE);
+        let named_task = "Make scripts/deploy.sh quieter.";
+        let named = named_file_plan(&repo_map.root, FILE, named_task);
+        let sha256 = |task: &str| crate::artifacts::state_auth::sha256_hex(task.as_bytes());
+        for task in [
+            "fix the minor review issue and authorship check in agent_files",
+            "Improve the scripts under scripts/",
+            "Improve scripts/*.sh",
+        ] {
+            // The same scope, reached by inference, gets no contract.
+            let mut inferred = named.clone();
+            inferred.assignments[0].task = Some(task.to_string());
+            inferred.assignments[0].notes = None;
+            post_work_verification::attach(&repo_map.root, &mut inferred.assignments);
+            assert_eq!(inferred.assignments[0].notes, None, "{task}");
+            assert_parks_without_verification(
+                &verified_decision(&inferred, 0, &repo_map, &risk),
+                task,
+            );
+
+            // Neither does a forged contract that is correctly bound to it.
+            let forged_notes = named.assignments[0]
+                .notes
+                .as_deref()
+                .expect("contract notes")
+                .replace(&sha256(named_task), &sha256(task));
+            inferred.assignments[0].notes = Some(forged_notes);
+            assert!(
+                post_work_verification::declaration(&inferred.assignments[0])
+                    .is_ok_and(|contract| contract.is_some()),
+                "{task}"
+            );
+            assert_parks_without_verification(
+                &verified_decision(&inferred, 0, &repo_map, &risk),
+                task,
+            );
+        }
+
+        // A second file with the same name, even untracked, is ambiguous.
+        let bare = named_file_plan(&repo_map.root, FILE, "Make deploy.sh quieter.");
+        assert_eq!(
+            verified_decision(&bare, 0, &repo_map, &risk).disposition,
+            PreclaimDisposition::Claim
+        );
+        let mut duplicate = repo_map.entries[0].clone();
+        duplicate.path = PathBuf::from("ci/deploy.sh");
+        duplicate.git_status = RepoGitStatus::Untracked;
+        repo_map.entries.push(duplicate);
+        assert_parks_without_verification(
+            &verified_decision(&bare, 0, &repo_map, &risk),
+            "ambiguous bare name",
+        );
+    }
+
+    #[test]
+    fn inferred_multi_file_goal_parks() {
+        let task = "fix the minor review issue and authorship check in agent_files";
+        let files = [
+            "agent_files/authorship_check.py",
+            "agent_files/review_issue.md",
+        ];
+        let (_temp, mut repo_map) =
+            repository_map_with_test_inventory_for_file(files[0], "print('check')\n", true);
+        std::fs::write(repo_map.root.join(files[1]), "# Review\n").expect("write second file");
+        let repository = git2::Repository::open(&repo_map.root).expect("open repository");
+        let mut index = repository.index().expect("open index");
+        index.add_path(Path::new(files[1])).expect("stage file");
+        index.write().expect("write index");
+        let tree = repository
+            .find_tree(index.write_tree().expect("write tree"))
+            .expect("find tree");
+        let signature =
+            git2::Signature::now("mars test", "mars-test@example.invalid").expect("signature");
+        let parent = repository
+            .head()
+            .and_then(|head| head.peel_to_commit())
+            .expect("baseline commit");
+        repository
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "second",
+                &tree,
+                &[&parent],
+            )
+            .expect("commit second file");
+        let mut second = repo_map.entries[0].clone();
+        second.path = PathBuf::from(files[1]);
+        second.size_bytes = Some("# Review\n".len() as u64);
+        repo_map.entries.push(second);
+
+        let named = named_file_plan(
+            &repo_map.root,
+            files[0],
+            "Fix agent_files/authorship_check.py.",
+        );
+        let mut inferred = named.clone();
+        inferred.assignments[0].task = Some(task.to_string());
+        inferred.assignments[0].assigned_paths = files.map(PathBuf::from).to_vec();
+        inferred.assignments[0].notes = None;
+        post_work_verification::attach(&repo_map.root, &mut inferred.assignments);
+        assert_eq!(inferred.assignments[0].notes, None);
+        let mut risk = risk_for_path(files[0]);
+        risk.changed_paths.push(PathBuf::from(files[1]));
+        assert_parks_without_verification(
+            &verified_decision(&inferred, 0, &repo_map, &risk),
+            "inferred multi-file scope",
+        );
+
+        // Naming both files makes the same scope explicit.
+        inferred.assignments[0].task = Some(format!("Fix {} and {}.", files[0], files[1]));
+        post_work_verification::attach(&repo_map.root, &mut inferred.assignments);
+        let decision = verified_decision(&inferred, 0, &repo_map, &risk);
+        assert_eq!(
+            decision.disposition,
+            PreclaimDisposition::Claim,
+            "{}",
+            decision.reason
+        );
+    }
+
+    #[test]
+    fn forged_altered_or_duplicated_post_work_contract_parks() {
+        const FILE: &str = "scripts/deploy.sh";
+        let (_temp, repo_map) =
+            repository_map_with_test_inventory_for_file(FILE, "echo deploy\n", true);
+        let risk = risk_for_path(FILE);
+        let valid = named_file_plan(&repo_map.root, FILE, "Make scripts/deploy.sh quieter.");
+        assert_eq!(
+            verified_decision(&valid, 0, &repo_map, &risk).disposition,
+            PreclaimDisposition::Claim
+        );
+
+        type Alteration = (&'static str, fn(&mut SupervisorPlan));
+        let altered: [Alteration; 8] = [
+            ("task", |plan| {
+                plan.assignments[0].task = Some("Rewrite scripts/deploy.sh.".to_string());
+            }),
+            ("paths", |plan| {
+                plan.assignments[0].assigned_paths = vec![PathBuf::from("scripts/other.sh")];
+            }),
+            ("id", |plan| plan.assignments[0].id = "renamed".to_string()),
+            ("role category", |plan| {
+                plan.assignments[0].role_category = None;
+            }),
+            ("contract path", |plan| {
+                let notes = plan.assignments[0].notes.as_mut().expect("notes");
+                *notes = notes.replace(FILE, "scripts/other.sh");
+            }),
+            ("extra field", |plan| {
+                let notes = plan.assignments[0].notes.as_mut().expect("notes");
+                *notes = notes.replacen("\"kind\":", "\"extra\":1,\"kind\":", 1);
+            }),
+            ("duplicated assignment", |plan| {
+                plan.assignments.push(plan.assignments[0].clone());
+            }),
+            ("copied to another assignment", |plan| {
+                let mut copy = plan.assignments[0].clone();
+                copy.id = "assignment-copy".to_string();
+                plan.assignments.push(copy);
+            }),
+        ];
+        for (context, alter) in altered {
+            let mut plan = valid.clone();
+            alter(&mut plan);
+            for index in 0..plan.assignments.len() {
+                assert_parks_without_verification(
+                    &verified_decision(&plan, index, &repo_map, &risk),
+                    context,
+                );
+            }
+        }
+
+        // The executed assignment must be the requested one.
+        let mut changed = valid.assignments[0].clone();
+        changed.task = Some("Rewrite scripts/deploy.sh.".to_string());
+        let decision = evaluate_preclaim_viability(
+            &changed,
+            &valid.assignments,
+            Some(&repo_map),
+            Some(&risk),
+            Some(SupervisorRuntime::Codex),
+            SupervisorExecutionRuntime::Verified,
+        );
+        assert_parks_without_verification(&decision, "assignment differs from its request");
+    }
+
+    #[test]
+    fn dirty_untracked_or_symlinked_post_work_target_parks() {
+        const FILE: &str = "scripts/deploy.sh";
+        let risk = risk_for_path(FILE);
+        let (_temp, clean) =
+            repository_map_with_test_inventory_for_file(FILE, "echo deploy\n", true);
+        let plan = named_file_plan(&clean.root, FILE, "Make scripts/deploy.sh quieter.");
+        assert_eq!(
+            verified_decision(&plan, 0, &clean, &risk).disposition,
+            PreclaimDisposition::Claim
+        );
+
+        let target = clean.root.join(FILE);
+        std::fs::write(&target, "echo dirty\n").expect("dirty target");
+        let mut dirty = clean.clone();
+        dirty.entries[0].git_status = RepoGitStatus::Modified;
+        assert_parks_without_verification(&verified_decision(&plan, 0, &dirty, &risk), "dirty");
+
+        let (_untracked_temp, untracked) =
+            repository_map_with_test_inventory_for_file(FILE, "echo deploy\n", false);
+        assert_parks_without_verification(
+            &verified_decision(&plan, 0, &untracked, &risk),
+            "untracked",
+        );
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&target).expect("remove target");
+            std::os::unix::fs::symlink("elsewhere.sh", &target).expect("symlink target");
+            let mut linked = clean.clone();
+            linked.entries[0].kind = RepoEntryKind::Symlink;
+            assert_parks_without_verification(
+                &verified_decision(&plan, 0, &linked, &risk),
+                "symlink",
+            );
+            // The live target is checked even when the acquired map is stale.
+            assert_parks_without_verification(
+                &verified_decision(&plan, 0, &clean, &risk),
+                "symlink after the map was acquired",
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_verification_needs_risk_evidence_and_a_verified_runtime() {
+        const FILE: &str = "scripts/deploy.sh";
+        let (_temp, repo_map) =
+            repository_map_with_test_inventory_for_file(FILE, "echo deploy\n", true);
+        let plan = named_file_plan(&repo_map.root, FILE, "Make scripts/deploy.sh quieter.");
+        let mut failed_risk = risk_for_path(FILE);
+        failed_risk
+            .errors
+            .push(crate::repo_semantic::SemanticScanError {
+                file: PathBuf::from(FILE),
+                kind: crate::repo_semantic::SemanticScanErrorKind::Parse,
+                message: "incomplete".to_string(),
+                span: None,
+            });
+        for risk in [failed_risk, risk_for_path("scripts/other.sh")] {
+            assert_parks_without_verification(
+                &verified_decision(&plan, 0, &repo_map, &risk),
+                "risk evidence",
+            );
+        }
+
+        let provider = FakeProvider(PreclaimAssessment {
+            dimensions: PreclaimViabilityDimensions {
+                limited_scope: ViabilityFinding::Yes,
+                clear_verification_path: ViabilityFinding::Deferred,
+                autonomously_completable: ViabilityFinding::Yes,
+            },
+            rejection_bucket: None,
+            confidence: PreclaimConfidence::High,
+            authority: PreclaimDecisionAuthority::DeterministicPolicy,
+            reason: "provider claims deferred verification".to_string(),
+        });
+        let mut unbound = plan.assignments.clone();
+        unbound[0].notes = None;
+        for (assignments, runtime) in [
+            (&unbound, SupervisorExecutionRuntime::Verified),
+            (
+                &plan.assignments,
+                SupervisorExecutionRuntime::NonpublishableSimulation,
+            ),
+        ] {
+            let decision = evaluate_with_provider(
+                &assignments[0],
+                assignments,
+                Some(&repo_map),
+                Some(&risk_for_path(FILE)),
+                Some(SupervisorRuntime::Codex),
+                runtime,
+                &provider,
+            );
+            assert_parks_without_verification(&decision, "unauthenticated provider");
         }
     }
 
