@@ -8400,6 +8400,21 @@ pub fn run_external_agent(spec: &ExternalAgentCommand) -> ExternalAgentRun {
     run_external_agent_cancellable(spec, &ProcessCancellation::new())
 }
 
+/// Start an explicitly uncontained, operator-managed interactive agent.
+///
+/// This is a separate contract from the captured provider runner: it returns a
+/// durable OS session, never an `ExternalAgentRun`, acceptance result, usage
+/// report, or task completion. The operator owns steering and stopping the
+/// session. Required containment and captured-runner capabilities are refused
+/// before backend launch; admission, registry identity and audit remain shared.
+pub fn launch_external_agent_interactive(
+    spec: &ProcessSpec,
+    agent_id: &str,
+    sessions: &crate::execution_backend::ManagedSessions,
+) -> Result<crate::execution_backend::SessionListing> {
+    crate::process_runner::launch_interactive_session(spec, agent_id, sessions)
+}
+
 /// Run one verified external-agent invocation against an isolated CAM Grok registry.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn run_external_agent_with_cam_grok_test_harness(

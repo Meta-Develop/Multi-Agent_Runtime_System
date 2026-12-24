@@ -30,6 +30,7 @@ pub(crate) mod doctor;
 pub mod eval_harness;
 pub mod evaluation;
 pub mod evaluation_gate_policy;
+pub mod execution_backend;
 pub mod execution_capability;
 pub mod execution_replay;
 pub mod executor;
@@ -115,6 +116,9 @@ pub fn maybe_run_pinned_helper_from_args() -> std::io::Result<bool> {
         return Ok(true);
     }
     if process_runner::maybe_run_claude_helper_from_args()? {
+        return Ok(true);
+    }
+    if execution_backend::maybe_run_shim_from_args()? {
         return Ok(true);
     }
     pinned_exec::maybe_run_helper_from_args()

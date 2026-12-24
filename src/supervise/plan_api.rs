@@ -7855,7 +7855,7 @@ fn resume_generated_follow_up_cascade(
         // resume opener authenticates and recovers those under the existing
         // run lock, and still refuses missing state or an unsafe lifecycle.
         SupervisorRunLifecycle::Resumable | SupervisorRunLifecycle::Interrupted => (
-            source_report_from_resume(resume_supervisor_run(&repo, run_id.clone())?)?,
+            source_report_from_resume(super::resume_supervisor_run(&repo, run_id.clone())?)?,
             false,
         ),
         SupervisorRunLifecycle::Active => {
