@@ -19,6 +19,21 @@ fn provider_capacity_rejections_are_typed_and_generic_exit_two_is_not() -> Resul
             None,
         ),
         (
+            r#"API error occurred: Status 429 Content-Type "text/plain; charset=utf-8". Body: Too Many Requests"#,
+            Some(429),
+            None,
+        ),
+        (
+            r#"API error occurred: Status 429. Body: """#,
+            Some(429),
+            None,
+        ),
+        (
+            r#"API error occurred: Status 429 Content-Type "application/json; charset=utf-8". Body: {"code":"3505"}"#,
+            Some(429),
+            Some("3505"),
+        ),
+        (
             r#"{"error":{"type":"backend_out_of_capacity","code":"3505"},"raw_status_code":429}"#,
             Some(429),
             Some("3505"),
@@ -81,6 +96,9 @@ fn provider_capacity_rejections_are_typed_and_generic_exit_two_is_not() -> Resul
         "rate limit configuration must be positive",
         r#"{"rate_limit":3505}"#,
         "Status 429",
+        "API error occurred: Status 429",
+        "API error occurred: Status 503 Content-Type text/plain. Body: Too Many Requests",
+        "test stderr: API error occurred: Status 429 Content-Type text/plain. Body: Too Many Requests",
         "backend_out_of_capacity",
         r#"code: "3505""#,
         "RateLimitError: too many requests",
