@@ -2209,13 +2209,134 @@ fn symlink_leaves_mirror(
     Ok(false)
 }
 
+/// Resolve ignored paths through host Git, then hide those whose effective rule
+/// comes from info/exclude or core.excludesFile. Those sources are not mirrored;
+/// small paths ignored by working-tree .gitignore files keep their sync behavior.
+#[cfg(target_os = "macos")]
+fn host_only_ignored_rsync_patterns(host_repo: &Path) -> anyhow::Result<Vec<OsString>> {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+
+    let listing = host_git_command(host_repo)
+        .args([
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ])
+        .output()?;
+    if !listing.status.success() {
+        anyhow::bail!("failed to list host-ignored paths for mirror sync");
+    }
+    if listing.stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Omitted ignore files may carry negations that keep real changes visible.
+    // Only add these hide rules for clean hosts; dirty hosts retain the existing
+    // filters and ignore files, including for additions staged in the host index.
+    let status = host_git_command(host_repo)
+        .args(["status", "--porcelain=v1", "--untracked-files=normal", "-z"])
+        .output()?;
+    if !status.status.success() {
+        anyhow::bail!("failed to check host cleanliness for mirror sync");
+    }
+    if !status.stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut check = host_git_command(host_repo);
+    // Normalize an explicitly configured global source to an absolute path so
+    // a relative core.excludesFile named .gitignore cannot be mistaken for a
+    // working-tree ignore file in check-ignore's source field.
+    let global = host_git_command(host_repo)
+        .args(["config", "--path", "-z", "--get", "core.excludesFile"])
+        .output()?;
+    if global.status.success() {
+        let path = global.stdout.strip_suffix(b"\0").unwrap_or(&global.stdout);
+        if !path.is_empty() {
+            let mut override_arg = OsString::from("core.excludesFile=");
+            override_arg.push(host_repo.join(OsStr::from_bytes(path)));
+            check.arg("-c").arg(override_arg);
+        }
+    } else if global.status.code() != Some(1) {
+        anyhow::bail!("failed to resolve host core.excludesFile for mirror sync");
+    }
+    let mut child = check
+        .args(["check-ignore", "--verbose", "-z", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("missing check-ignore stdin"))?;
+    // Drain output while feeding input: verbose output can exceed pipe capacity.
+    let output = std::thread::scope(|scope| -> anyhow::Result<_> {
+        let writer = scope.spawn(move || stdin.write_all(&listing.stdout));
+        let output = child.wait_with_output()?;
+        writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("host ignore writer panicked"))??;
+        Ok(output)
+    })?;
+    if !output.status.success() && output.status.code() != Some(1) {
+        anyhow::bail!("failed to classify host-ignored paths for mirror sync");
+    }
+    let mut hidden = std::collections::BTreeSet::new();
+    let mut dependent = Vec::new();
+    let bytes = output.stdout.strip_suffix(b"\0").unwrap_or(&output.stdout);
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fields: Vec<_> = bytes.split(|&b| b == 0).collect();
+    if fields.len() % 4 != 0 {
+        anyhow::bail!("malformed host check-ignore output");
+    }
+    for record in fields.chunks_exact(4) {
+        // A rule changed between the two Git reads may now unignore a path.
+        if record[2].starts_with(b"!") {
+            continue;
+        }
+        let source = Path::new(OsStr::from_bytes(record[0]));
+        let path = record[3].strip_suffix(b"/").unwrap_or(record[3]);
+        let path = Path::new(OsStr::from_bytes(path));
+        if !path.as_os_str().is_empty() && !statically_excluded_dir(path) {
+            if !source.is_absolute() && source.file_name() == Some(OsStr::new(".gitignore")) {
+                dependent.push((source.to_path_buf(), path.to_path_buf()));
+            } else {
+                hidden.insert(path.to_path_buf());
+            }
+        }
+    }
+    // An ignored .gitignore can itself be omitted. Hide its dependent paths
+    // too, including chains of nested ignore files, until the set is stable.
+    loop {
+        let before = hidden.len();
+        for (source, path) in &dependent {
+            if source.ancestors().any(|ancestor| hidden.contains(ancestor)) {
+                hidden.insert(path.clone());
+            }
+        }
+        if hidden.len() == before {
+            break;
+        }
+    }
+    Ok(hidden
+        .iter()
+        .map(|path| anchored_rsync_pattern(path))
+        .collect())
+}
+
 /// Assemble the full rsync filter argument list for one working-tree sync. This
 /// is the only place that decides what the guest mirror receives:
 ///
 /// - excludes (host copy skipped, guest copy protected from `--delete`): the
 ///   base patterns, nested worktree roots and oversized gitignored paths;
-/// - hide rules (host copy skipped, stale guest copy deleted): `.agents/external`
-///   and every untracked symlink whose target the guest cannot provide.
+/// - hide rules (host copy skipped, stale guest copy deleted): `.agents/external`,
+///   host-only ignored paths, and every untracked symlink whose target the guest
+///   cannot provide.
 ///
 /// Tracked paths are never hidden by the symlink rule, because the guest checkout
 /// materializes them and deleting one would leave the guest primary dirty.
@@ -2245,12 +2366,22 @@ fn rsync_exclude_args(host_repo: &Path) -> anyhow::Result<Vec<OsString>> {
     let mut excluded = std::collections::BTreeSet::<OsString>::new();
     let nested =
         nested_worktree_rsync_excludes(host_repo, &canonical_host, &untracked.foreign_worktrees)?;
-    let oversized = gitignored_rsync_excludes(host_repo, MAX_SYNCED_GITIGNORED_BYTES)?;
+    let host_only: std::collections::BTreeSet<_> = host_only_ignored_rsync_patterns(host_repo)?
+        .into_iter()
+        .collect();
+    // Host-only ignores must also remove stale oversized copies. Static and
+    // nested-worktree protections remain ahead of these sender-only hide rules.
+    let oversized = gitignored_rsync_excludes(host_repo, MAX_SYNCED_GITIGNORED_BYTES)?
+        .into_iter()
+        .filter(|pattern| !host_only.contains(pattern));
     for pattern in nested.into_iter().chain(oversized) {
         if !excluded.contains(&pattern) {
             args.push(rule("--exclude=", &pattern));
             excluded.insert(pattern);
         }
+    }
+    for pattern in host_only {
+        args.push(rule("--filter=H ", &pattern));
     }
     for link in &untracked.symlinks {
         // Everything beneath an excluded path is already skipped.
@@ -3148,6 +3279,378 @@ mod tests {
         }
         let status = child.wait().expect("wait for sh");
         assert!(status.success(), "guest fetch script failed: {script}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rsync_omits_host_only_ignores_without_hiding_real_changes_or_mutating_guest_git() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        let guest = temp.path().join("guest");
+        for dir in ["private", "small", ".claude", ".agents"] {
+            std::fs::create_dir_all(repo.join(dir)).expect("host dirs");
+        }
+        std::fs::create_dir_all(&guest).expect("guest dir");
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join(".gitignore"), "/small/\n!/info-negated\n").expect("gitignore");
+        // A relative global source named .gitignore must not be confused with
+        // a working-tree ignore source. Its root anchors apply globally.
+        std::fs::write(repo.join("private/.gitignore"), "/global-only\n*.local\n")
+            .expect("global ignores");
+        std::fs::write(repo.join("tracked.local"), "tracked\n").expect("tracked");
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+        run_git(
+            &repo,
+            &["config", "core.excludesFile", "private/.gitignore"],
+        );
+        run_git(&repo, &["config", "core.ignoreCase", "true"]);
+        std::fs::write(
+            repo.join(".git/info/exclude"),
+            "/agents.md\n/.claude/skills\n/.agents\n/info-negated\n",
+        )
+        .expect("info excludes");
+        for file in [
+            "AGENTS.md",
+            "global-only",
+            "odd[1].local",
+            "line\nbreak.local",
+            "small/note.txt",
+            ".agents/settings",
+        ] {
+            std::fs::write(repo.join(file), "ignored\n").expect("ignored file");
+        }
+        std::os::unix::fs::symlink("../tracked.local", repo.join(".claude/skills")).expect("link");
+        std::fs::File::create(repo.join("oversized.local"))
+            .expect("sparse ignored file")
+            .set_len(MAX_SYNCED_GITIGNORED_BYTES + 1)
+            .expect("set sparse file length");
+        run_git(&guest, &["init", "-q"]);
+        let head = resolve_host_head_oid(&repo).expect("head").expect("commit");
+        run_guest_fetch_script(
+            &guest_fetch_script(
+                guest.to_str().expect("utf8"),
+                temp.path().join("host.bundle").to_str().expect("utf8"),
+                &head,
+            ),
+            &create_host_bundle(&repo).expect("bundle"),
+        );
+        run_git(&guest, &["config", "core.ignoreCase", "false"]);
+        std::fs::write(
+            guest.join(".git/info/exclude"),
+            "# guest-owned\n/.agents/storage\n",
+        )
+        .expect("guest excludes");
+        let config = std::fs::read(guest.join(".git/config")).expect("config");
+        let info = std::fs::read(guest.join(".git/info/exclude")).expect("info");
+        // Seed stale content from an older mirror, alongside protected state.
+        std::fs::create_dir_all(guest.join(".agents/storage")).expect("guest state dir");
+        std::fs::write(guest.join(".agents/storage/state"), "guest state").expect("guest state");
+        for file in [
+            "AGENTS.md",
+            "global-only",
+            "odd[1].local",
+            "line\nbreak.local",
+            "oversized.local",
+            ".agents/settings",
+        ] {
+            std::fs::write(guest.join(file), "stale\n").expect("stale mirror file");
+        }
+        let sync = || {
+            let status = std::process::Command::new("rsync")
+                .args(["-a", "--delete", "--chmod=go-w"])
+                .args(rsync_exclude_args(&repo).expect("exclude args"))
+                .arg("--")
+                .arg(rsync_source_arg(&repo))
+                .arg(&guest)
+                .status()
+                .expect("rsync");
+            assert!(status.success());
+        };
+        let status = |path: &Path| {
+            run_git(path, &["status", "--porcelain=v1", "--untracked-files=all"]).stdout
+        };
+        assert!(status(&repo).is_empty());
+        assert!(!status(&guest).is_empty(), "reproduce stale dirty mirror");
+        for _ in 0..2 {
+            sync();
+            assert!(status(&guest).is_empty());
+            for omitted in [
+                "AGENTS.md",
+                "global-only",
+                "odd[1].local",
+                "line\nbreak.local",
+                "oversized.local",
+                ".claude/skills",
+                ".agents/settings",
+            ] {
+                assert!(guest.join(omitted).symlink_metadata().is_err(), "{omitted}");
+            }
+            assert!(
+                guest.join("small/note.txt").is_file(),
+                "small .gitignore files still sync"
+            );
+            assert!(
+                guest.join("tracked.local").is_file(),
+                "tracked files are never hidden"
+            );
+            assert!(
+                guest.join(".agents/storage/state").is_file(),
+                "guest state stays protected"
+            );
+            assert_eq!(
+                std::fs::read(guest.join(".git/config")).expect("config"),
+                config
+            );
+            assert_eq!(
+                std::fs::read(guest.join(".git/info/exclude")).expect("info"),
+                info
+            );
+        }
+        for file in ["real [1].txt", "info-negated"] {
+            std::fs::write(repo.join(file), "untracked\n").expect("untracked");
+        }
+        std::fs::write(repo.join("tracked.local"), "modified\n").expect("modified");
+        sync();
+        assert!(!status(&repo).is_empty());
+        assert!(!status(&guest).is_empty());
+        let dirty = String::from_utf8(status(&guest)).expect("utf8");
+        assert!(dirty.contains(" M tracked.local"));
+        assert!(dirty.contains("real [1].txt"));
+        assert!(dirty.contains("info-negated"));
+        // Changed host rules take effect without guest metadata updates.
+        for file in ["real [1].txt", "info-negated"] {
+            std::fs::remove_file(repo.join(file)).expect("remove fixture untracked file");
+        }
+        std::fs::write(repo.join("tracked.local"), "tracked\n")
+            .expect("restore fixture tracked file");
+        sync();
+        assert!(status(&repo).is_empty());
+        assert!(status(&guest).is_empty());
+        std::fs::write(repo.join(".git/info/exclude"), "").expect("clear info excludes");
+        sync();
+        assert!(guest.join("AGENTS.md").is_file());
+        assert!(String::from_utf8(status(&guest))
+            .expect("utf8")
+            .contains("AGENTS.md"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rsync_omits_dependencies_of_hidden_untracked_gitignore_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        for dir in ["cache", "nested"] {
+            std::fs::create_dir_all(repo.join(dir)).expect("host dirs");
+        }
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["config", "core.excludesFile", "/dev/null"]);
+        run_git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        std::fs::write(repo.join(".git/info/exclude"), "/.gitignore\n").expect("host exclude");
+        std::fs::write(repo.join(".gitignore"), "/cache/\n/nested/.gitignore\n")
+            .expect("ignored root ignore");
+        std::fs::write(repo.join("nested/.gitignore"), "/note.txt\n").expect("dependent ignore");
+        for file in ["cache/note.txt", "nested/note.txt"] {
+            std::fs::write(repo.join(file), "ignored\n").expect("ignored file");
+        }
+        assert!(run_git(&repo, &["status", "--porcelain"]).stdout.is_empty());
+        for name in ["stale", "fresh"] {
+            let guest = temp.path().join(name);
+            run_git(
+                temp.path(),
+                &[
+                    "clone",
+                    "-q",
+                    "--",
+                    repo.to_str().expect("utf8"),
+                    guest.to_str().expect("utf8"),
+                ],
+            );
+            if name == "stale" {
+                for dir in ["cache", "nested"] {
+                    std::fs::create_dir_all(guest.join(dir)).expect("stale dirs");
+                }
+                for file in [
+                    ".gitignore",
+                    "nested/.gitignore",
+                    "cache/note.txt",
+                    "nested/note.txt",
+                ] {
+                    std::fs::write(guest.join(file), "stale\n").expect("stale file");
+                }
+                assert!(!run_git(&guest, &["status", "--porcelain"])
+                    .stdout
+                    .is_empty());
+            }
+            let status = std::process::Command::new("rsync")
+                .args(["-a", "--delete", "--chmod=go-w"])
+                .args(rsync_exclude_args(&repo).expect("exclude args"))
+                .arg("--")
+                .arg(rsync_source_arg(&repo))
+                .arg(&guest)
+                .status()
+                .expect("rsync");
+            assert!(status.success());
+            assert!(run_git(&guest, &["status", "--porcelain"])
+                .stdout
+                .is_empty());
+            for file in [
+                ".gitignore",
+                "nested/.gitignore",
+                "cache/note.txt",
+                "nested/note.txt",
+            ] {
+                assert!(
+                    !guest.join(file).exists(),
+                    "dependent {file} must be omitted"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rsync_retains_negated_real_untracked_files_when_the_ignore_source_is_host_ignored() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        let guest = temp.path().join("guest");
+        std::fs::create_dir_all(repo.join("nested")).expect("host dir");
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["config", "core.excludesFile", "/dev/null"]);
+        std::fs::write(repo.join(".gitignore"), "*.tmp\n").expect("tracked ignore");
+        run_git(&repo, &["add", ".gitignore"]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+        run_git(
+            temp.path(),
+            &[
+                "clone",
+                "-q",
+                "--",
+                repo.to_str().expect("utf8"),
+                guest.to_str().expect("utf8"),
+            ],
+        );
+        std::fs::write(repo.join(".git/info/exclude"), "/nested/.gitignore\n")
+            .expect("host exclude");
+        std::fs::write(repo.join("nested/.gitignore"), "!real.tmp\n").expect("negation");
+        std::fs::write(repo.join("nested/real.tmp"), "real untracked\n").expect("real file");
+        assert_eq!(
+            run_git(&repo, &["status", "--porcelain", "--untracked-files=all"]).stdout,
+            b"?? nested/real.tmp\n"
+        );
+        assert!(host_only_ignored_rsync_patterns(&repo)
+            .expect("patterns")
+            .is_empty());
+        let status = std::process::Command::new("rsync")
+            .args(["-a", "--delete", "--chmod=go-w"])
+            .args(rsync_exclude_args(&repo).expect("exclude args"))
+            .arg("--")
+            .arg(rsync_source_arg(&repo))
+            .arg(&guest)
+            .status()
+            .expect("rsync");
+        assert!(status.success());
+        let dirty = run_git(&guest, &["status", "--porcelain", "--untracked-files=all"]);
+        assert!(String::from_utf8(dirty.stdout)
+            .expect("utf8")
+            .contains("?? nested/real.tmp"));
+        assert!(
+            guest.join("nested/.gitignore").is_file(),
+            "preserve the negation source"
+        );
+        // Host-index additions are absent from the guest's HEAD/index. They
+        // must not lose their negation source simply because --others is empty.
+        run_git(&repo, &["add", "-f", "nested/real.tmp"]);
+        assert!(host_only_ignored_rsync_patterns(&repo)
+            .expect("patterns")
+            .is_empty());
+        let status = std::process::Command::new("rsync")
+            .args(["-a", "--delete", "--chmod=go-w"])
+            .args(rsync_exclude_args(&repo).expect("exclude args"))
+            .arg("--")
+            .arg(rsync_source_arg(&repo))
+            .arg(&guest)
+            .status()
+            .expect("rsync after staging");
+        assert!(status.success());
+        assert!(String::from_utf8(
+            run_git(&guest, &["status", "--porcelain", "--untracked-files=all"]).stdout
+        )
+        .expect("utf8")
+        .contains("?? nested/real.tmp"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn host_only_ignored_paths_honor_linked_worktrees_global_includes_and_xdg_defaults() {
+        const CHILD: &str = "MARS_TEST_HOST_IGNORED_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary"));
+            sanitize_git_env(&mut cmd);
+            let status = cmd.args(["--exact", "macos_vm_bridge::tests::host_only_ignored_paths_honor_linked_worktrees_global_includes_and_xdg_defaults"])
+                .env(CHILD, "1").env("HOME", temp.path())
+                .env("GIT_CONFIG_GLOBAL", temp.path().join(".gitconfig"))
+                .env("XDG_CONFIG_HOME", temp.path().join("xdg"))
+                .env("GIT_CONFIG_NOSYSTEM", "1").status().expect("isolated child");
+            assert!(status.success());
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").expect("fixture home"));
+        let repo = home.join("repo");
+        let linked = home.join("linked");
+        std::fs::create_dir_all(&repo).expect("repo");
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "linked",
+                linked.to_str().expect("utf8"),
+            ],
+        );
+        std::fs::write(repo.join(".git/info/exclude"), "/AGENTS.md\n").expect("info");
+        let xdg = home.join("xdg/git");
+        std::fs::create_dir_all(&xdg).expect("XDG dir");
+        std::fs::write(xdg.join("ignore"), "/xdg-only\n").expect("XDG ignores");
+        for root in [&repo, &linked] {
+            for file in ["AGENTS.md", "xdg-only"] {
+                std::fs::write(root.join(file), "content\n").expect("file");
+            }
+            assert_eq!(
+                host_only_ignored_rsync_patterns(root).expect("patterns"),
+                ["/AGENTS.md", "/xdg-only"].map(OsString::from)
+            );
+        }
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[include]\npath = included.config\n",
+        )
+        .expect("global config");
+        std::fs::write(
+            home.join("included.config"),
+            "[core]\nexcludesFile = ~/custom-ignore\n",
+        )
+        .expect("include");
+        std::fs::write(home.join("custom-ignore"), "/custom-only\n").expect("custom ignores");
+        for root in [&repo, &linked] {
+            std::fs::remove_file(root.join("xdg-only")).expect("remove old fixture ignore");
+            std::fs::write(root.join("custom-only"), "content\n").expect("custom ignored file");
+        }
+        assert_eq!(
+            host_only_ignored_rsync_patterns(&linked).expect("patterns"),
+            ["/AGENTS.md", "/custom-only"].map(OsString::from)
+        );
+        run_git(&repo, &["config", "core.excludesFile", ""]);
+        std::fs::remove_file(linked.join("custom-only")).expect("remove custom ignored fixture");
+        assert_eq!(
+            host_only_ignored_rsync_patterns(&linked).expect("patterns"),
+            [OsString::from("/AGENTS.md")]
+        );
     }
 
     #[cfg(target_os = "macos")]
