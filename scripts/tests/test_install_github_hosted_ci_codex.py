@@ -17,6 +17,8 @@ WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 PINNED_CODEX_VERSION = "0.179.0"
 PINNED_CODEX_ASSET_ID = 898230667
 PINNED_BWRAP_ASSET_ID = 898230268
+PINNED_CODEX_BYTES = 125_716_598
+PINNED_BWRAP_BYTES = 251_445
 PINNED_CODEX_SHA256 = (
     "8b465d21c85547983e2b4c789f5c05075b746fcff7cd67455b65481c78c93e74"
 )
@@ -70,8 +72,8 @@ class InstallGithubHostedCiCodexGuardTests(unittest.TestCase):
             'rm -f -- "${codex_archive}" "${bwrap_archive}"', self.source
         )
         self.assertNotIn("rm -rf", self.source)
-        self.assertIn("readonly CODEX_EXPECTED_BYTES=125716598", self.source)
-        self.assertIn("readonly BWRAP_EXPECTED_BYTES=251445", self.source)
+        self.assertIn(f"readonly CODEX_EXPECTED_BYTES={PINNED_CODEX_BYTES}", self.source)
+        self.assertIn(f"readonly BWRAP_EXPECTED_BYTES={PINNED_BWRAP_BYTES}", self.source)
         self.assertIn('validate-tar "${archive}" "${archive_member}"', self.source)
         self.assertNotIn("--wildcards", self.source)
         self.assertNotIn("--strip-components", self.source)
