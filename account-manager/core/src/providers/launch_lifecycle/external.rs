@@ -15,6 +15,48 @@ pub struct ExternalLaunchCustody {
 }
 
 impl LaunchLifecycle {
+    /// Start custody for a VM synthetic child grant whose real credential and
+    /// selected-use lease are held by the host relay.
+    pub fn prepare_vm_claude<T, E: From<Error>>(
+        self,
+        catalog: &crate::account_authority::vm_bridge::VmCamCatalog,
+        construct: impl FnOnce() -> std::result::Result<(T, Vec<CredentialEnvironmentInput>), E>,
+    ) -> std::result::Result<(ExternalLaunchCustody, T), E> {
+        {
+            let mut view = self
+                .handle
+                .0
+                .lock()
+                .map_err(|_| refused("launch custody unavailable"))?;
+            self.check_admission(&view)?;
+            if view.binding.provider_id != "claude-code"
+                || catalog
+                    .validate(&catalog.authority_id, &view.binding)
+                    .is_err()
+            {
+                return Err(refused("VM Claude launch binding does not match its catalog").into());
+            }
+            view.phase = LaunchPhase::Constructing;
+        }
+        let (material, environment) = construct()?;
+        {
+            let mut view = self
+                .handle
+                .0
+                .lock()
+                .map_err(|_| refused("launch custody unavailable"))?;
+            self.check_admission(&view)?;
+            view.environment = environment;
+        }
+        Ok((
+            ExternalLaunchCustody {
+                lifecycle: self,
+                lease: None,
+            },
+            material,
+        ))
+    }
+
     /// Guard a provider-specific credential handoff without a CLI declaration.
     /// Only the exact selected incarnation can supply material; the callback
     /// returns reference-only environment provenance alongside its private value.

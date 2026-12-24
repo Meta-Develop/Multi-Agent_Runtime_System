@@ -57,9 +57,12 @@ Arguments are directory, authority ID, authority generation, authenticated host
 ID, and authorized account ID. They come from the trusted wrapper, never SSH
 request JSON or `SSH_ORIGINAL_COMMAND`. The helper handles one length-prefixed
 closed-schema frame and exits. It has a bounded input/reply deadline and a bounded
-two-second lock acquisition. It exposes reserve, claim, unclaimed cancellation
-and settlement. The settlement operation takes the original reservation under
-the same host and account binding and accepts no caller-supplied usage amount.
+two-second lock acquisition. It exposes reserve, claim, unclaimed cancellation,
+settlement and settlement by attempt. The settlement operation takes the original
+reservation under the same host and account binding and accepts no
+caller-supplied usage amount. `SettleAttempt` takes only the account and the
+coordinator's attempt digest. The authenticated host comes from the wrapper, so
+it resolves only that host's own claim and never reserves, claims or cancels.
 No daemon or additional network listener is needed.
 SSH authentication remains host-local; the ledger stores numeric references,
 allowance units and timestamps only.
@@ -93,6 +96,25 @@ final allowance observation. An authority-side observer can resolve the exact
 reservation with `PeerQuotaStore::claimed_attempt` before recording externally
 verified usage. Settlement records overruns in full and takes
 allowance units rather than token counters or elapsed time.
+
+The coordinator recovers final SSH settlement from its durable journal. The
+authenticated intent records the attempt
+digest (hash of the dispatch identity and durable nonce). After every SSH
+dispatch that attempted a claim, and when recovery re-enters a journal that may
+have launched, the coordinator calls `PeerQuotaClient::settle_attempt`. It
+survives a coordinator restart or lost reply and reuses the existing hold.
+
+- An unknown digest has no bound claim for that host and account.
+- A bound claim retains its hold while the authority awaits a trusted
+  observation. The next authenticated recovery or reserve retries reconciliation.
+- A trusted observation settles the hold and returns the original receipt on
+  every replay.
+- An unreachable, revoked or mismatched authority leaves the hold in place.
+  Observation freshness gates new admission. An already recorded final
+  observation can still settle an existing claim.
+
+Settlement applies only to the authenticated requesting host and account. Stage
+verified final units using the authority-local observer. See [the SSH qualification procedure](qualification/supervised-ssh.md#authority-local-allowance-observer).
 `reconcile_account` refreshes trusted observations while preserving
 holds and using the larger of accounted/observed usage and the smaller ceiling;
 it cannot replenish an unreset window. This may overcount ambiguous external
@@ -118,4 +140,9 @@ cargo test --lib peer_quota
 cargo test --lib account_quota
 cargo test --lib account_admission
 cargo test --test peer_quota_authority
+cargo test --lib settle_attempt
+cargo test --lib two_requesters_share_limits
+cargo test --lib ssh_dispatch_recovers_authenticated_custody_with_exhausted_shared_quota
 ```
+
+The last filter is Linux-only. The other settlement tests run on any Unix host.

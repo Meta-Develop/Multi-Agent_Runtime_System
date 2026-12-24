@@ -34,9 +34,28 @@
   the selection returns to identical content. On macOS, extended ACL grants
   are refused and never inherited at creation. It validates uninstall plans without removing anything.
 
+- Fixed macOS Lima candidate creation from linked Git worktrees without
+  `extensions.worktreeConfig`. Repository-local identity remains available,
+  while enabled worktree overrides retain precedence, including explicitly
+  empty values (Refs #1221).
+- Generated direct and coordinated goal/spec plans now persist
+  `depth_decision.mode = "applied"` and lowering evidence even with the default
+  Worker bound, where earlier plans recorded `"shadow"`. Consumers should
+  accept the `goal_spec_workstream_capacity_prior` input source and
+  `record.fixed_workstreams = true`. Depth selection preserves packed
+  workstreams through structural rules; its token and quality estimates are
+  uncalibrated. The `split_budget` utility remains test-only, and live Linux
+  qualification is still pending (Refs #830).
 - Standardized application display names as **MARS Desktop** (GUI) and
   **MARS CLI** (command line). The command remains `mars`; package and bundle
   identifiers, state paths, and tooling artifact names remain unchanged.
+- Added the `ExecutionBackend` abstraction and a tmux-backed `mars session`
+  command group for persistent interactive terminals. Sessions use private
+  MARS endpoints and require explicit acknowledgement of uncontained execution.
+  Managed sessions on Linux use external-agent admission, register in the agent
+  registry, and can be rediscovered during supervisor recovery. Contained
+  automated launches continue to use the existing subprocess runner. See
+  [Interactive sessions](docs/INTERACTIVE_SESSIONS.md).
 
 ## 0.4.0
 

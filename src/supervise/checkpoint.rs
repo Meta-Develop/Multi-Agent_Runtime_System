@@ -7,6 +7,8 @@ use crate::{
 };
 
 const SUPERVISE_CHECKPOINT_VERSION: u32 = 1;
+const PHASE_DEPTH_BUDGET_ADMITTED: &str = "depth_budget_admitted";
+const PHASE_DEPTH_BUDGET_SETTLED: &str = "depth_budget_settled";
 const PHASE_LIVE_BUDGET_ADMITTED: &str = "live_budget_admitted";
 const PHASE_LIVE_BUDGET_SETTLED: &str = "live_budget_settled";
 const PHASE_LIVE_BUDGET_RECOVERED: &str = "live_budget_recovered";
@@ -107,6 +109,55 @@ struct LiveBudgetCheckpoint {
     binding: BudgetDispatchBinding,
     budget: RunBudgetReport,
     reservation: BudgetReservation,
+}
+
+// Accounting evidence for every depth-scoped adapter and role. This carries
+// no executable grant or provider verification claim.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DepthDispatchAdmission {
+    reservation: BudgetReservation,
+    held_tokens: usize,
+    subject: String,
+    attempt: usize,
+    runtime: String,
+    scope: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DepthBudgetCheckpoint {
+    version: u32,
+    admission: DepthDispatchAdmission,
+    budget: RunBudgetReport,
+}
+
+fn recover_checkpoint_budget(
+    budget: &RunBudgetReport,
+    live: &BTreeMap<u64, BudgetReservation>,
+    depth: &BTreeMap<u64, DepthDispatchAdmission>,
+) -> Result<RunBudgetReport> {
+    let legacy = if budget
+        .dispatch_bindings
+        .iter()
+        .any(|binding| binding.state == crate::supervise_budget::BudgetDispatchState::Admitted)
+    {
+        budget.reconcile_interrupted_dispatches(live)?
+    } else {
+        budget.clone()
+    };
+    Ok(legacy.reconcile_interrupted_depth_dispatches(
+        &depth
+            .values()
+            .map(|admission| {
+                (
+                    admission.reservation.clone(),
+                    admission.held_tokens,
+                    admission.runtime.clone(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    )?)
 }
 
 // Accept the first implementation's binding-only records without granting
@@ -257,6 +308,7 @@ pub(super) struct SupervisorCheckpointSnapshot {
     scheduler_closed: bool,
     pub(super) run_budget: RunBudgetReport,
     live_reservations: BTreeMap<u64, BudgetReservation>,
+    depth_reservations: BTreeMap<u64, DepthDispatchAdmission>,
     primary_base: Oid,
     pub(super) inbox_pr_source_head_oid: Option<Oid>,
     worktrees: BTreeMap<String, CheckpointWorktreeBinding>,
@@ -268,17 +320,14 @@ impl SupervisorCheckpointSnapshot {
         &mut self,
         checkpoint: &mut SupervisorCheckpointWriter,
     ) -> Result<bool> {
-        if !self
-            .run_budget
-            .dispatch_bindings
-            .iter()
-            .any(|binding| binding.state == crate::supervise_budget::BudgetDispatchState::Admitted)
-        {
+        let recovered = recover_checkpoint_budget(
+            &self.run_budget,
+            &self.live_reservations,
+            &self.depth_reservations,
+        )?;
+        if recovered == self.run_budget {
             return Ok(false);
         }
-        let recovered = self
-            .run_budget
-            .reconcile_interrupted_dispatches(&self.live_reservations)?;
         checkpoint.append(PHASE_LIVE_BUDGET_RECOVERED, None, &recovered)?;
         self.run_budget = recovered;
         Ok(true)
@@ -978,6 +1027,8 @@ pub(super) fn record_dispatch_checkpoint(
     completed: bool,
     subject: &str,
     attempt: usize,
+    reservation: &DispatchBudgetReservation<'_>,
+    runtime: SupervisorRuntime,
 ) -> Result<()> {
     let mut guard = artifacts
         .lock()
@@ -986,10 +1037,194 @@ pub(super) fn record_dispatch_checkpoint(
         return Ok(());
     };
     if completed {
-        checkpoint.dispatch_completed(auditor, subject, attempt)
+        checkpoint.dispatch_completed(auditor, subject, attempt)?;
     } else {
-        checkpoint.dispatch_started(auditor, subject, attempt)
+        checkpoint.dispatch_started(auditor, subject, attempt)?;
     }
+    record_depth_budget_checkpoint_locked(
+        checkpoint,
+        reservation,
+        subject,
+        attempt,
+        runtime,
+        completed,
+    )
+}
+
+pub(super) fn record_depth_budget_checkpoint(
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    reservation: &DispatchBudgetReservation<'_>,
+    subject: &str,
+    attempt: usize,
+    runtime: SupervisorRuntime,
+    settled: bool,
+) -> Result<()> {
+    let mut guard = artifacts
+        .lock()
+        .map_err(|_| anyhow!("supervisor artifacts poisoned"))?;
+    let Some(checkpoint) = guard.checkpoint.as_deref_mut() else {
+        return Ok(());
+    };
+    record_depth_budget_checkpoint_locked(
+        checkpoint,
+        reservation,
+        subject,
+        attempt,
+        runtime,
+        settled,
+    )
+}
+
+pub(super) fn settle_unstarted_dispatch(
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    reservation: &mut DispatchBudgetReservation<'_>,
+    subject: &str,
+    attempt: usize,
+    runtime: SupervisorRuntime,
+) -> Result<()> {
+    // Keep the release and its receipt under the same lock used to snapshot
+    // other dispatches. A concurrent snapshot cannot lose the active hold.
+    let mut guard = artifacts
+        .lock()
+        .map_err(|_| anyhow!("supervisor artifacts poisoned"))?;
+    reservation.settle_not_started()?;
+    let Some(checkpoint) = guard.checkpoint.as_deref_mut() else {
+        return Ok(());
+    };
+    if depth_admission_record(checkpoint, reservation.reservation.id.get()).is_some() {
+        let prior_records = checkpoint.journal.records().len();
+        let record_release = |checkpoint: &mut SupervisorCheckpointWriter| {
+            record_depth_budget_checkpoint_locked(
+                checkpoint,
+                reservation,
+                subject,
+                attempt,
+                runtime,
+                true,
+            )
+        };
+        if record_release(checkpoint).is_err()
+            && checkpoint.journal.records().len() == prior_records
+        {
+            // The in-memory hold is already gone. Recover a transient write
+            // failure or prevent later snapshots from contradicting the journal.
+            if let Err(error) = record_release(checkpoint) {
+                if checkpoint.journal.records().len() == prior_records {
+                    checkpoint.append_recovery_failed = true;
+                    return Err(error.context("depth budget release requires checkpoint recovery"));
+                }
+            }
+        }
+    }
+    // A start marker can be durable even when admission itself was refused.
+    let dispatch = checkpoint.journal.records().iter().rev().find(|record| {
+        record.subject.as_deref() == Some(subject)
+            && record.payload.get("attempt").and_then(Value::as_u64) == u64::try_from(attempt).ok()
+            && matches!(
+                record.phase.as_str(),
+                PHASE_CHILD_DISPATCH_STARTED
+                    | PHASE_CHILD_DISPATCH_COMPLETED
+                    | PHASE_AUDITOR_DISPATCH_STARTED
+                    | PHASE_AUDITOR_DISPATCH_COMPLETED
+            )
+    });
+    match dispatch.map(|record| record.phase.as_str()) {
+        Some(PHASE_CHILD_DISPATCH_STARTED) => {
+            checkpoint.dispatch_completed(false, subject, attempt)?
+        }
+        Some(PHASE_AUDITOR_DISPATCH_STARTED) => {
+            checkpoint.dispatch_completed(true, subject, attempt)?
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn depth_admission_record(
+    checkpoint: &SupervisorCheckpointWriter,
+    id: u64,
+) -> Option<&JournalRecord> {
+    checkpoint.journal.records().iter().rev().find(|record| {
+        record.phase == PHASE_DEPTH_BUDGET_ADMITTED
+            && record
+                .payload
+                .pointer("/admission/reservation/id")
+                .and_then(Value::as_u64)
+                == Some(id)
+    })
+}
+
+fn record_depth_budget_checkpoint_locked(
+    checkpoint: &mut SupervisorCheckpointWriter,
+    reservation: &DispatchBudgetReservation<'_>,
+    subject: &str,
+    attempt: usize,
+    runtime: SupervisorRuntime,
+    settled: bool,
+) -> Result<()> {
+    let budget = reservation.ledger.report()?;
+    let Some(depth) = budget.depth_budget.as_ref() else {
+        return Ok(());
+    };
+    let id = reservation.reservation.id.get();
+    let admission = if settled {
+        if reservation.state != DispatchBudgetReservationState::Settled {
+            return Ok(());
+        }
+        // Reuse the exact admission, including its held grant, after settlement
+        // has removed the active reservation from the in-memory ledger.
+        let record = depth_admission_record(checkpoint, id)
+            .context("depth settlement has no authenticated admission")?;
+        decode_payload::<DepthBudgetCheckpoint>(record)?.admission
+    } else {
+        let (held_reservation, held_tokens) = reservation
+            .ledger
+            .depth_checkpoint_reservation(reservation.reservation.id)?
+            .context("depth dispatch has no active reservation")?;
+        if held_reservation != reservation.reservation {
+            bail!("depth reservation changed before dispatch");
+        }
+        DepthDispatchAdmission {
+            reservation: held_reservation,
+            held_tokens,
+            subject: subject.to_owned(),
+            attempt,
+            runtime: runtime_name(runtime).to_owned(),
+            scope: *depth
+                .reservations
+                .get(&id)
+                .context("depth dispatch has no scope")?,
+        }
+    };
+    if admission.subject != subject
+        || admission.attempt != attempt
+        || admission.runtime != runtime_name(runtime)
+    {
+        bail!("depth settlement changed its dispatch identity");
+    }
+    let result = checkpoint.append(
+        if settled {
+            PHASE_DEPTH_BUDGET_SETTLED
+        } else {
+            PHASE_DEPTH_BUDGET_ADMITTED
+        },
+        Some(subject),
+        &DepthBudgetCheckpoint {
+            version: SUPERVISE_CHECKPOINT_VERSION,
+            admission,
+            budget,
+        },
+    );
+    if result.is_err() {
+        checkpoint
+            .journal
+            .recover_failed_append()
+            .map_err(|error| {
+                checkpoint.append_recovery_failed = true;
+                error.context("could not authenticate failed depth-budget checkpoint append")
+            })?;
+    }
+    result
 }
 
 pub(super) fn record_live_budget_admission(
@@ -1112,6 +1347,109 @@ fn persist_live_budget_binding_locked(
         reservation
             .ledger
             .confirm_dispatch_admission(reservation.reservation.id)?;
+    }
+    Ok(())
+}
+
+fn validate_depth_budget_quiescent(
+    budget: &RunBudgetReport,
+    admitted: &BTreeMap<u64, DepthDispatchAdmission>,
+    settled: &BTreeSet<u64>,
+) -> Result<()> {
+    if admitted.keys().any(|id| {
+        !settled.contains(id)
+            && !budget
+                .charges
+                .iter()
+                .any(|charge| charge.reservation_id == *id)
+            && !budget.dispatch_bindings.iter().any(|binding| {
+                binding.reservation_id == *id
+                    && binding.state == crate::supervise_budget::BudgetDispatchState::NotStarted
+            })
+    }) {
+        bail!("quiescent budget has an unsettled depth admission");
+    }
+    Ok(())
+}
+
+fn accept_depth_budget_snapshot(
+    before: &RunBudgetReport,
+    after: &RunBudgetReport,
+    admitted: &BTreeMap<u64, DepthDispatchAdmission>,
+    settled: &BTreeSet<u64>,
+) -> Result<()> {
+    if admitted.is_empty() {
+        return Ok(());
+    }
+    let depth = after
+        .depth_budget
+        .as_ref()
+        .context("budget lost authenticated depth allocation")?;
+    if let Some(previous) = &before.depth_budget {
+        if previous.split != depth.split || previous.scopes != depth.scopes {
+            bail!("budget changed authenticated depth allocation");
+        }
+    }
+    for charge in &before.charges {
+        if before
+            .depth_budget
+            .as_ref()
+            .is_some_and(|depth| depth.reservations.contains_key(&charge.reservation_id))
+            && !after.charges.contains(charge)
+        {
+            bail!("budget lost or changed a settled depth charge");
+        }
+    }
+    let mut outstanding = BTreeMap::<AgentRole, (usize, usize)>::new();
+    for (id, admission) in admitted {
+        if depth.reservations.get(id) != Some(&admission.scope) {
+            bail!("budget lost authenticated depth reservation membership");
+        }
+        let charges = after
+            .charges
+            .iter()
+            .filter(|charge| charge.reservation_id == *id)
+            .collect::<Vec<_>>();
+        if charges.len() > 1
+            || charges
+                .first()
+                .is_some_and(|charge| charge.role != admission.reservation.role)
+        {
+            bail!("depth reservation has inconsistent charges");
+        }
+        if !settled.contains(id)
+            && charges.is_empty()
+            && !after.dispatch_bindings.iter().any(|binding| {
+                binding.reservation_id == *id
+                    && binding.state == crate::supervise_budget::BudgetDispatchState::NotStarted
+            })
+        {
+            let entry = outstanding.entry(admission.reservation.role).or_default();
+            entry.0 = entry
+                .0
+                .checked_add(admission.held_tokens)
+                .context("depth held-token overflow")?;
+            entry.1 += 1;
+        }
+    }
+    let mut total = (0usize, 0usize);
+    for (role, (tokens, count)) in outstanding {
+        let report = after
+            .roles
+            .iter()
+            .find(|report| report.role == role)
+            .context("budget lost depth role")?;
+        if report.reserved.tokens < tokens || report.active_reservations < count {
+            bail!("budget lost an unsettled depth reservation");
+        }
+        total.0 = total
+            .0
+            .checked_add(tokens)
+            .context("depth held-token overflow")?;
+        total.1 += count;
+    }
+    if after.reserved.tokens < total.0 || after.active_reservations < total.1 {
+        bail!("budget lost active depth reservations");
     }
     Ok(())
 }
@@ -1455,6 +1793,8 @@ fn analyze_checkpoint_records(
     let mut scheduler_budget = None;
     let mut run_budget = prepared.budget.clone();
     let mut live_reservations = BTreeMap::new();
+    let mut depth_reservations = BTreeMap::<u64, DepthDispatchAdmission>::new();
+    let mut depth_settled = BTreeSet::new();
     let mut dispatches = BTreeSet::new();
     let mut live_bindings = BTreeMap::new();
     let mut final_report = None;
@@ -1547,6 +1887,17 @@ fn analyze_checkpoint_records(
                     }
                 }
                 validate_live_budget_report(&payload.budget, &live_bindings)?;
+                accept_depth_budget_snapshot(
+                    &run_budget,
+                    &payload.budget,
+                    &depth_reservations,
+                    &depth_settled,
+                )?;
+                validate_depth_budget_quiescent(
+                    &payload.budget,
+                    &depth_reservations,
+                    &depth_settled,
+                )?;
                 run_budget = payload.budget;
                 awaiting_human_pause = Some(AwaitingHumanPauseSnapshot {
                     artifact: payload.artifact,
@@ -1601,6 +1952,12 @@ fn analyze_checkpoint_records(
                 let subject = required_subject(record)?;
                 let payload: AssignmentCheckpoint = decode_payload(record)?;
                 validate_assignment_payload(&prepared, subject, &payload)?;
+                accept_depth_budget_snapshot(
+                    &run_budget,
+                    &payload.budget,
+                    &depth_reservations,
+                    &depth_settled,
+                )?;
                 run_budget = payload.budget.clone();
                 let state = assignments
                     .get_mut(subject)
@@ -1614,6 +1971,12 @@ fn analyze_checkpoint_records(
                 let subject = required_subject(record)?;
                 let payload: AssignmentCheckpoint = decode_payload(record)?;
                 validate_assignment_payload(&prepared, subject, &payload)?;
+                accept_depth_budget_snapshot(
+                    &run_budget,
+                    &payload.budget,
+                    &depth_reservations,
+                    &depth_settled,
+                )?;
                 run_budget = payload.budget.clone();
                 let state = assignments
                     .get_mut(subject)
@@ -1654,6 +2017,76 @@ fn analyze_checkpoint_records(
                 if let Some(worktree) = payload.worktree {
                     worktrees.insert(subject.to_string(), worktree);
                 }
+            }
+            PHASE_DEPTH_BUDGET_ADMITTED | PHASE_DEPTH_BUDGET_SETTLED => {
+                if scheduler_closed {
+                    bail!("depth budget checkpoint followed scheduler closure");
+                }
+                let payload: DepthBudgetCheckpoint = decode_payload(record)?;
+                validate_version(payload.version)?;
+                let admission = &payload.admission;
+                let id = admission.reservation.id.get();
+                if record.subject.as_deref() != Some(&admission.subject)
+                    || id == 0
+                    || admission.attempt == 0
+                    || admission.runtime.is_empty()
+                    || admission.reservation.tokens == 0
+                    || admission.held_tokens < admission.reservation.tokens
+                {
+                    bail!("invalid depth budget admission identity");
+                }
+                let depth = payload
+                    .budget
+                    .depth_budget
+                    .as_ref()
+                    .context("depth admission lost its allocation")?;
+                let scope = depth
+                    .scopes
+                    .get(admission.scope)
+                    .context("invalid depth admission scope")?;
+                if depth.reservations.get(&id) != Some(&admission.scope)
+                    || scope.role != admission.reservation.role
+                    || !scope.task_ids.contains(&admission.subject)
+                    || admission.held_tokens > scope.tokens
+                {
+                    bail!("depth admission changed its reservation scope");
+                }
+                let owner = if scope.role != AgentRole::Auditor
+                    && assignments.contains_key(&admission.subject)
+                {
+                    admission.subject.as_str()
+                } else {
+                    scope
+                        .parent_id
+                        .as_deref()
+                        .context("nested depth dispatch has no owning assignment")?
+                };
+                if assignments.get(owner) != Some(&AssignmentResumeState::Started) {
+                    bail!("depth admission has no active owning assignment");
+                }
+                if record.phase == PHASE_DEPTH_BUDGET_ADMITTED {
+                    if payload
+                        .budget
+                        .charges
+                        .iter()
+                        .any(|charge| charge.reservation_id == id)
+                        || depth_reservations.insert(id, admission.clone()).is_some()
+                    {
+                        bail!("duplicate or already settled depth admission");
+                    }
+                } else if depth_reservations.get(&id) != Some(admission)
+                    || !depth_settled.insert(id)
+                {
+                    bail!("depth settlement changed or repeated its admission");
+                }
+                validate_live_budget_report(&payload.budget, &live_bindings)?;
+                accept_depth_budget_snapshot(
+                    &run_budget,
+                    &payload.budget,
+                    &depth_reservations,
+                    &depth_settled,
+                )?;
+                run_budget = payload.budget;
             }
             PHASE_CHILD_DISPATCH_STARTED | PHASE_AUDITOR_DISPATCH_STARTED => {
                 let subject = required_subject(record)?;
@@ -1740,6 +2173,12 @@ fn analyze_checkpoint_records(
                 }
                 if let Some(budget) = budget {
                     validate_live_budget_report(&budget, &live_bindings)?;
+                    accept_depth_budget_snapshot(
+                        &run_budget,
+                        &budget,
+                        &depth_reservations,
+                        &depth_settled,
+                    )?;
                     run_budget = budget;
                 } else {
                     merge_legacy_budget_binding(&mut run_budget, binding)?;
@@ -1753,13 +2192,27 @@ fn analyze_checkpoint_records(
                 let recovered: RunBudgetReport = decode_payload(record)?;
                 if recovered == run_budget
                     || recovered
-                        != run_budget.reconcile_interrupted_dispatches(&live_reservations)?
+                        != recover_checkpoint_budget(
+                            &run_budget,
+                            &live_reservations,
+                            &depth_reservations
+                                .iter()
+                                .filter(|(id, _)| !depth_settled.contains(id))
+                                .map(|(id, admission)| (*id, admission.clone()))
+                                .collect(),
+                        )?
                 {
                     bail!("live budget recovery changed or repeated its conservative disposition");
                 }
                 for binding in &recovered.dispatch_bindings {
                     live_bindings.insert(binding.reservation_id, binding.clone());
                 }
+                accept_depth_budget_snapshot(
+                    &run_budget,
+                    &recovered,
+                    &depth_reservations,
+                    &depth_settled,
+                )?;
                 run_budget = recovered;
             }
             PHASE_SCHEDULER_CLOSED => {
@@ -1807,6 +2260,17 @@ fn analyze_checkpoint_records(
                         }
                     }
                 }
+                accept_depth_budget_snapshot(
+                    &run_budget,
+                    &payload.budget,
+                    &depth_reservations,
+                    &depth_settled,
+                )?;
+                validate_depth_budget_quiescent(
+                    &payload.budget,
+                    &depth_reservations,
+                    &depth_settled,
+                )?;
                 run_budget = payload.budget.clone();
                 scheduler_budget = Some(payload.budget);
                 scheduler_closed = true;
@@ -1953,6 +2417,10 @@ fn analyze_checkpoint_records(
         scheduler_closed,
         run_budget,
         live_reservations,
+        depth_reservations: depth_reservations
+            .into_iter()
+            .filter(|(id, _)| !depth_settled.contains(id))
+            .collect(),
         primary_base,
         inbox_pr_source_head_oid,
         worktrees,
@@ -2733,3 +3201,7 @@ mod auditor_failure_probes {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "checkpoint_depth_tests.rs"]
+mod depth_reservation_recovery_tests;
