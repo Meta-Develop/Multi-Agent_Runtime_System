@@ -14,11 +14,16 @@ HELPER = ROOT / ".github" / "scripts" / "install-github-hosted-ci-codex.sh"
 LIB = ROOT / ".github" / "scripts" / "install-github-hosted-ci-codex.lib.sh"
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
+PINNED_CODEX_VERSION = "0.179.0"
+PINNED_CODEX_ASSET_ID = 898230667
+PINNED_BWRAP_ASSET_ID = 898230268
+PINNED_CODEX_BYTES = 125_716_598
+PINNED_BWRAP_BYTES = 251_445
 PINNED_CODEX_SHA256 = (
-    "37c985be9d89e8c4f43b3aa0594c1213eac212d30ae2b95221f08fec807515d1"
+    "8b465d21c85547983e2b4c789f5c05075b746fcff7cd67455b65481c78c93e74"
 )
 PINNED_BWRAP_SHA256 = (
-    "bf821348773e12a8c10b901759679824d0bb96482c9fcf2cc1eb6f866ec614d7"
+    "447fe1c0f86ea4de760c14f1eb05c7c0b085b844e70fc4d6c19bdaef7dfbaab5"
 )
 CODEX_ARCHIVE_MEMBER = "codex-x86_64-unknown-linux-musl"
 BWRAP_ARCHIVE_MEMBER = "bwrap-x86_64-unknown-linux-musl"
@@ -51,12 +56,12 @@ class InstallGithubHostedCiCodexGuardTests(unittest.TestCase):
     def test_pinned_provenance_constants(self) -> None:
         self.assertIn(f"readonly CODEX_EXPECTED_SHA256={PINNED_CODEX_SHA256}", self.source)
         self.assertIn(f"readonly BWRAP_EXPECTED_SHA256={PINNED_BWRAP_SHA256}", self.source)
-        self.assertIn("readonly RELEASE_TAG=rust-v0.144.4", self.source)
+        self.assertIn(f"readonly RELEASE_TAG=rust-v{PINNED_CODEX_VERSION}", self.source)
         self.assertIn(f"readonly CODEX_ARCHIVE_MEMBER={CODEX_ARCHIVE_MEMBER}", self.source)
         self.assertIn(f"readonly BWRAP_ARCHIVE_MEMBER={BWRAP_ARCHIVE_MEMBER}", self.source)
         self.assertIn("readonly BWRAP_INSTALL_PATH=/usr/bin/codex-resources/bwrap", self.source)
         self.assertIn("readonly CODEX_RESOURCES_DIR=/usr/bin/codex-resources", self.source)
-        self.assertIn("readonly CODEX_VERSION=0.144.4", self.source)
+        self.assertIn(f"readonly CODEX_VERSION={PINNED_CODEX_VERSION}", self.source)
         lib = LIB.read_text(encoding="utf-8")
         self.assertIn(
             'version_output="$("${INSTALL_PATH}" --version 2>&1 | tr -d \'\\r\')"',
@@ -67,18 +72,19 @@ class InstallGithubHostedCiCodexGuardTests(unittest.TestCase):
             'rm -f -- "${codex_archive}" "${bwrap_archive}"', self.source
         )
         self.assertNotIn("rm -rf", self.source)
-        self.assertIn("readonly BWRAP_EXPECTED_BYTES=261563", self.source)
+        self.assertIn(f"readonly CODEX_EXPECTED_BYTES={PINNED_CODEX_BYTES}", self.source)
+        self.assertIn(f"readonly BWRAP_EXPECTED_BYTES={PINNED_BWRAP_BYTES}", self.source)
         self.assertIn('validate-tar "${archive}" "${archive_member}"', self.source)
         self.assertNotIn("--wildcards", self.source)
         self.assertNotIn("--strip-components", self.source)
         self.assertIn(
             "readonly CODEX_ASSET_API_URL=https://api.github.com/repos/"
-            "openai/codex/releases/assets/476296992",
+            f"openai/codex/releases/assets/{PINNED_CODEX_ASSET_ID}",
             self.source,
         )
         self.assertIn(
             "readonly BWRAP_ASSET_API_URL=https://api.github.com/repos/"
-            "openai/codex/releases/assets/476297033",
+            f"openai/codex/releases/assets/{PINNED_BWRAP_ASSET_ID}",
             self.source,
         )
         self.assertIn('"${CODEX_EXPECTED_SHA256}" "${CODEX_ASSET_API_URL}"', self.source)
@@ -128,7 +134,7 @@ class InstallGithubHostedCiCodexGuardTests(unittest.TestCase):
     def _run_lib(self, env: dict[str, str], snippet: str) -> subprocess.CompletedProcess[str]:
         script = f"""
 set -euo pipefail
-CODEX_VERSION=0.144.4
+CODEX_VERSION={PINNED_CODEX_VERSION}
 source "{LIB}"
 {snippet}
 """
@@ -206,7 +212,7 @@ class ArchiveTransportTests(unittest.TestCase):
         primary_payload: str = "fixture-archive",
         fallback_payload: str = "fixture-archive",
         cached_payload: str | None = None,
-        asset_id: int = 476296992,
+        asset_id: int = PINNED_CODEX_ASSET_ID,
         archive_name: str = "codex-x86_64-unknown-linux-musl.tar.gz",
     ) -> tuple[subprocess.CompletedProcess[str], list[list[str]], bytes]:
         with tempfile.TemporaryDirectory() as tmp:
@@ -234,7 +240,7 @@ class ArchiveTransportTests(unittest.TestCase):
             api_url = f"https://api.github.com/repos/openai/codex/releases/assets/{asset_id}"
             download_url = (
                 "https://github.com/openai/codex/releases/download/"
-                f"rust-v0.144.4/{archive_name}"
+                f"rust-v{PINNED_CODEX_VERSION}/{archive_name}"
             )
             script = f'''set -euo pipefail
 source "{LIB}"
@@ -281,8 +287,8 @@ printf '%s\n' AUTHENTICATED
 
     def test_failed_release_route_replaces_partial_with_pinned_api_asset(self) -> None:
         for asset_id, name in [
-            (476296992, "codex-x86_64-unknown-linux-musl.tar.gz"),
-            (476297033, "bwrap-x86_64-unknown-linux-musl.tar.gz"),
+            (PINNED_CODEX_ASSET_ID, f"{CODEX_ARCHIVE_MEMBER}.tar.gz"),
+            (PINNED_BWRAP_ASSET_ID, f"{BWRAP_ARCHIVE_MEMBER}.tar.gz"),
         ]:
             with self.subTest(asset_id=asset_id):
                 result, calls, content = self._transport(
