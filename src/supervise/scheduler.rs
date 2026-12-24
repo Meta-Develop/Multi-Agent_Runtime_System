@@ -467,6 +467,40 @@ struct AssignmentSchedulerContext<'context, 'writer> {
     release_per_assignment: bool,
 }
 
+impl AssignmentSchedulerContext<'_, '_> {
+    fn prepare_dispatch_selection(
+        &self,
+        controller: &mut BudgetDegradationController,
+        assignment: &OrchestratorAssignment,
+        report: &RunBudgetReport,
+    ) -> Result<Option<AssignmentBudgetPolicy>> {
+        let policy = controller.assignment_policy(AssignmentBudgetPolicyRequest {
+            assignment,
+            requested_reasoning_effort: self.assignment_metadata.reasoning_effort(&assignment.id),
+            report,
+            plan: self.plan,
+            requested_plan: self.requested_plan,
+            assignment_metadata: self.assignment_metadata,
+            catalog: self.runtime_model_catalog,
+            runtime: self.options.runtime,
+        });
+        let relative = PathBuf::from("selection-decisions/assignments")
+            .join(normalize_agent_id(&assignment.id)?)
+            .join("initial.json");
+        super::selection_bridge::write_launch_selection_receipt(
+            self.artifacts,
+            &relative,
+            policy.as_ref().map(|policy| {
+                policy
+                    .as_ref()
+                    .map(|policy| policy.selector_decisions.as_slice())
+                    .unwrap_or_default()
+            }),
+        )?;
+        policy
+    }
+}
+
 fn is_managed_execution_coordinator(assignment: &OrchestratorAssignment) -> bool {
     assignment.role == AgentRole::ChildOrchestrator
         && assignment.phase == AssignmentPhase::Execution
@@ -3014,21 +3048,11 @@ fn run_serial_assignment_schedule_with_gate(
             progress.commit_completed_selection_prefix(context.options.runtime, context.run_dir)?;
             continue;
         }
-        let Some(budget_policy) =
-            progress
-                .budget_degradation
-                .assignment_policy(AssignmentBudgetPolicyRequest {
-                    assignment,
-                    requested_reasoning_effort: context
-                        .assignment_metadata
-                        .reasoning_effort(&assignment.id),
-                    report: &budget_report,
-                    plan: context.plan,
-                    requested_plan: context.requested_plan,
-                    assignment_metadata: context.assignment_metadata,
-                    catalog: context.runtime_model_catalog,
-                    runtime: context.options.runtime,
-                })?
+        let Some(budget_policy) = context.prepare_dispatch_selection(
+            &mut progress.budget_degradation,
+            assignment,
+            &budget_report,
+        )?
         else {
             progress.budget_prevented_dispatch = true;
             progress
@@ -3635,19 +3659,10 @@ fn run_concurrent_assignment_schedule_for_pending(
                         )?;
                         continue;
                     }
-                    let Some(budget_policy) = progress.budget_degradation.assignment_policy(
-                        AssignmentBudgetPolicyRequest {
-                            assignment,
-                            requested_reasoning_effort: context
-                                .assignment_metadata
-                                .reasoning_effort(&assignment.id),
-                            report: &budget_report,
-                            plan: context.plan,
-                            requested_plan: context.requested_plan,
-                            assignment_metadata: context.assignment_metadata,
-                            catalog: context.runtime_model_catalog,
-                            runtime: context.options.runtime,
-                        },
+                    let Some(budget_policy) = context.prepare_dispatch_selection(
+                        &mut progress.budget_degradation,
+                        assignment,
+                        &budget_report,
                     )?
                     else {
                         progress.budget_prevented_dispatch |= !pending.is_empty();
@@ -5960,6 +5975,13 @@ fn prepare_supervisor_run(
         options.budget_max_duration_seconds,
     )
     .context("failed to initialize the supervise run budget ledger")?;
+    super::depth_budget::configure_and_record(
+        &mut artifact_writer,
+        &budget_ledger,
+        &plan,
+        &plan_metadata,
+    )
+    .context("failed to apply or record the trusted goal/spec depth budget")?;
     budget_ledger.operator_pricing = plan_metadata
         .operator_pricing
         .as_ref()
