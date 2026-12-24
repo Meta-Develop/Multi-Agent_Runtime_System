@@ -292,6 +292,15 @@ impl DispatchBudgetReservation<'_> {
         // The SSH transport records a textual no-start receipt. Retain the typed
         // fence refusal for checkpoint handling once custody confirms no launch.
         let weekly_refusal = std::cell::Cell::new(None);
+        // Settlement recovery reuses each attempt's durable binding, so recovery
+        // never reserves again. Only configured routes can hold shared allowance.
+        let _settlement = self
+            .ledger
+            .shared_account
+            .is_configured()
+            .then(|| {
+                remote_execution::install_settlement_sink(self.ledger.shared_account.clone())
+            });
         dispatch(
             &|attempt| match self.claim_before_ssh_launch(attempt, placed_runtime) {
                 Err(error) if error.is::<account_quota::WeeklyReleaseRefused>() => {
