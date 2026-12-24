@@ -48,12 +48,17 @@ read-only launch uses the immutable argv template from
 subagents. `external_agent` refuses any read-only Vibe launch that does not
 match that template or lacks a read-only lifecycle role
 (`vibe_read_only_profile_and_missing_selection_are_refused`). The credential
-is `MISTRAL_API_KEY` in the child environment only.
+is read by the adapter only from `MARS_VIBE_CREDENTIAL_FILE`: an absolute path
+to a current-user-owned, mode-0600 regular dotenv file containing
+`MISTRAL_API_KEY=...`. The adapter never consumes an ambient `MISTRAL_API_KEY`
+and injects the value into the child environment only. Alternatively a staged
+OIDC session from the operator's `~/.vibe/` (`oidc_tokens.json`, owner-only
+0600) is supported; absent both, the launch is unauthenticated.
 
 Offline coverage proves argv, refusals, usage settlement and privacy. It does
 not prove installed-CLI behavior or live provider behavior. The live read-only
-qualification is **not yet run** (#879) and needs `MISTRAL_API_KEY`
-provisioned through the approved credential workflow on an isolated Linux
+qualification is **not yet run** (#879) and needs a Vibe credential
+(`MARS_VIBE_CREDENTIAL_FILE` dotenv or staged OIDC) provisioned through the approved credential workflow on an isolated Linux
 qualification host; never copy credential stores or login state into a guest.
 
 Host preflight (no provider call):
@@ -64,14 +69,19 @@ test -f "$MARS_VIBE_BIN" && test ! -L "$MARS_VIBE_BIN" || exit 1
 "$MARS_VIBE_BIN" --version > "$OUT/vibe-version.txt"
 sha256sum "$MARS_VIBE_BIN" > "$OUT/vibe-sha256.txt"
 "$MARS_VIBE_BIN" --help > "$OUT/vibe-help.txt" || exit 1
-grep -e '--enabled-tools' -e '--workdir' -e '--max-turns' "$OUT/vibe-help.txt" || exit 1
+for flag in --enabled-tools --workdir --max-turns; do
+  grep -q -e "$flag" "$OUT/vibe-help.txt" || { echo "missing $flag" >&2; exit 1; }
+done
 ```
 
 Stop on a version or flag mismatch against Vibe 3.2.x. Then run a fresh
 explicit Codex plan with one `read_only_researcher` on runtime `vibe` (exact
 model, assigned source paths, no nested assignments) following the shared
 preparation contract and the Researcher recipe in
-[DeepSeek headless](deepseek-headless.md), substituting
+[DeepSeek headless](deepseek-headless.md), but **replacing its DeepSeek
+credential check** with a Vibe one (`MARS_VIBE_CREDENTIAL_FILE` points to an
+absolute 0600 dotenv file owned by you, or a staged OIDC session exists; never
+echo its contents), and substituting
 `--additional-runtime-bin "vibe=$MARS_VIBE_BIN"` and a prior file admitting the
 exact `vibe:<model>` pair. Acceptance requires exit 0, empty `commands_run`,
 zero observed diff, inspection evidence of a successful `read_file` on an
