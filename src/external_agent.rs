@@ -5899,6 +5899,22 @@ impl ExternalAgentRun {
         self.stdout.run_metadata.ssh_candidate_remote_usage_unknown
     }
 
+    pub(crate) fn retain_ssh_local_recapture(
+        &mut self,
+        command: ExternalAgentCommand,
+        reservation_id: u64,
+    ) {
+        self.stdout.run_metadata.ssh_local_recapture = Some(Box::new((command, reservation_id)));
+    }
+
+    pub(crate) fn ssh_local_recapture(&self) -> Option<(&ExternalAgentCommand, u64)> {
+        self.stdout
+            .run_metadata
+            .ssh_local_recapture
+            .as_deref()
+            .map(|(command, id)| (command, *id))
+    }
+
     pub(crate) fn live_budget_invocation(
         &self,
     ) -> Option<&crate::supervise_budget::BudgetDispatchInvocation> {
@@ -7105,6 +7121,8 @@ struct ExternalAgentRunMetadata {
     /// Local recapture cannot settle the preceding SSH invocation's unknown spend.
     /// Restrictive accounting provenance only; never serialized or acceptance authority.
     ssh_candidate_remote_usage_unknown: bool,
+    /// Supervisor-admitted command and reservation, never restored from wire.
+    ssh_local_recapture: Option<Box<(ExternalAgentCommand, u64)>>,
     /// Live snapshot custody; public launch descriptions never restore this evidence.
     deepseek_launch_patch: Option<deepseek_capture::LaunchPatch>,
     /// Parent-held Vibe launch evidence; never serialized or restored from reports.

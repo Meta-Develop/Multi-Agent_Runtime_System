@@ -238,6 +238,15 @@ pub trait SupervisedSshCoordinator: Send + Sync {
         Ok(())
     }
 
+    fn validate_recapture_from_inputs(
+        &self,
+        command: &ExternalAgentCommand,
+        result: &CollectedResult,
+        _manifest: &InputManifest,
+    ) -> Result<()> {
+        self.validate_recapture(command, result)
+    }
+
     fn recapture_cancellable(
         &self,
         command: &ExternalAgentCommand,
@@ -258,6 +267,17 @@ pub trait SupervisedSshCoordinator: Send + Sync {
     }
 }
 
+/// Supervisor-owned admission of a second physical invocation. The operation
+/// must receive a separately reserved command and its bounded cancellation scope.
+/// No serialized candidate/report can install this callback.
+pub(super) type LocalRecaptureAdmission<'a> = dyn Fn(
+        &ExternalAgentCommand,
+        &ProcessCancellation,
+        Duration,
+        &mut dyn FnMut(&ExternalAgentCommand, &ProcessCancellation) -> Result<ExternalAgentRun>,
+    ) -> Result<ExternalAgentRun>
+    + 'a;
+
 trait HostDispatch: Send + Sync {
     fn validate_trust(&self) -> Result<()>;
     #[allow(clippy::too_many_arguments)]
@@ -272,6 +292,31 @@ trait HostDispatch: Send + Sync {
         before_launch: &dyn Fn(QuotaAttempt) -> Result<()>,
         custody: &std::cell::Cell<LaunchCustody>,
     ) -> Result<ExternalAgentRun>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_with_recapture_admission(
+        &self,
+        repo: &Path,
+        identity: SshDispatchIdentity,
+        scopes: &[PathBuf],
+        command: &ExternalAgentCommand,
+        cancellation: &ProcessCancellation,
+        admit_new_launch: &dyn Fn() -> Result<()>,
+        before_launch: &dyn Fn(QuotaAttempt) -> Result<()>,
+        custody: &std::cell::Cell<LaunchCustody>,
+        _recapture_admission: Option<&LocalRecaptureAdmission<'_>>,
+    ) -> Result<ExternalAgentRun> {
+        self.dispatch(
+            repo,
+            identity,
+            scopes,
+            command,
+            cancellation,
+            admit_new_launch,
+            before_launch,
+            custody,
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -502,6 +547,28 @@ impl SupervisedSshHost {
         cancellation: &ProcessCancellation,
         before_launch: &dyn Fn(QuotaAttempt) -> Result<()>,
     ) -> Result<ExternalAgentRun> {
+        self.dispatch_with_recapture_admission(
+            repo,
+            identity,
+            scopes,
+            command,
+            cancellation,
+            before_launch,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_with_recapture_admission(
+        &self,
+        repo: &Path,
+        identity: SshDispatchIdentity,
+        scopes: &[PathBuf],
+        command: &ExternalAgentCommand,
+        cancellation: &ProcessCancellation,
+        before_launch: &dyn Fn(QuotaAttempt) -> Result<()>,
+        recapture_admission: Option<&LocalRecaptureAdmission<'_>>,
+    ) -> Result<ExternalAgentRun> {
         let custody = std::cell::Cell::new(LaunchCustody::NotStarted);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if self.peer_assignment.as_ref().is_some_and(|request| {
@@ -521,7 +588,7 @@ impl SupervisedSshHost {
             let attempt_cancellation = command
                 .live_cost_cancellation_scope(cancellation)
                 .unwrap_or_else(|| cancellation.child_scope());
-            self.dispatch.dispatch(
+            self.dispatch.dispatch_with_recapture_admission(
                 repo,
                 identity,
                 scopes,
@@ -534,6 +601,7 @@ impl SupervisedSshHost {
                 },
                 before_launch,
                 &custody,
+                recapture_admission,
             )
         }))
         .unwrap_or_else(|_| Err(anyhow!("SSH coordinator panicked")));
@@ -1111,6 +1179,7 @@ fn replay_ssh_history<'a>(
                 }
                 collecting = false;
                 let commit = CollectionCommit::deserialize(payload)?;
+                replay.cancelled |= commit.cancelled;
                 let chunks = std::mem::take(&mut chunks);
                 if commit.chunks != chunk_count
                     || commit.digest != crate::artifacts::state_auth::sha256_hex(&chunks)
@@ -1182,6 +1251,7 @@ fn replay_ssh_history<'a>(
                 None
             }
             "before_import"
+            | "collection_cancelled"
             | "candidate_imported"
             | "candidate_rejected"
             | "candidate_cancelled"
@@ -1227,6 +1297,7 @@ fn replay_ssh_history<'a>(
                 }
                 match phase {
                     "before_import" => {}
+                    "collection_cancelled" => replay.cancelled = true,
                     "candidate_imported" => {
                         if replay.rejected && replay.collection_binding.is_some() {
                             bail!("SSH candidate import follows a bound rejection");
@@ -1424,6 +1495,7 @@ pub(crate) fn seed_migration_test_history(repo: &Path) -> Result<PathBuf> {
             checkpoint: serde_json::from_value(checkpoint)?,
             collection_binding: None,
             staged_manifest_digest: None,
+            cancelled: false,
         },
     )?;
     let barrier = json!({"collection_digest": digest});
@@ -1568,6 +1640,8 @@ struct CollectionCommit {
     // a separate digest over the execution identity and output receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     staged_manifest_digest: Option<Digest>,
+    #[serde(default)]
+    cancelled: bool,
 }
 
 fn journal_launch_custody(journal: &RemoteJournal) -> Result<LaunchCustody> {
@@ -1638,6 +1712,32 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
         admit_new_launch: &dyn Fn() -> Result<()>,
         before_launch: &dyn Fn(QuotaAttempt) -> Result<()>,
         custody: &std::cell::Cell<LaunchCustody>,
+    ) -> Result<ExternalAgentRun> {
+        self.dispatch_with_recapture_admission(
+            repo,
+            identity,
+            scopes,
+            command,
+            cancellation,
+            admit_new_launch,
+            before_launch,
+            custody,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_with_recapture_admission(
+        &self,
+        repo: &Path,
+        identity: SshDispatchIdentity,
+        scopes: &[PathBuf],
+        command: &ExternalAgentCommand,
+        cancellation: &ProcessCancellation,
+        admit_new_launch: &dyn Fn() -> Result<()>,
+        before_launch: &dyn Fn(QuotaAttempt) -> Result<()>,
+        custody: &std::cell::Cell<LaunchCustody>,
+        recapture_admission: Option<&LocalRecaptureAdmission<'_>>,
     ) -> Result<ExternalAgentRun> {
         custody.set(LaunchCustody::Submitted);
         let journal_id = identity.journal_id()?;
@@ -1849,7 +1949,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             cleanup_ready,
             before_cleanup: _,
             cleaned,
-            cancelled,
+            mut cancelled,
             mut last_receipt,
             mut prelaunch_refusal,
             stage_discarded,
@@ -2098,6 +2198,9 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                         chunks += 1;
                     }
                     let digest = crate::artifacts::state_auth::sha256_hex(&bytes);
+                    if deadline_expired() {
+                        cancellation.cancel();
+                    }
                     append_remote(
                         &mut journal,
                         "collection_committed",
@@ -2114,6 +2217,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                                 .then(|| result.identity().collection_authority().clone()),
                             staged_manifest_digest: (!used_legacy_recovery)
                                 .then(|| result.identity().staged_digest().clone()),
+                            cancelled: cancellation.is_cancelled(),
                         },
                     )?;
                     collection_digest = Some(digest);
@@ -2195,6 +2299,15 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             }
         };
         let barrier = json!({"collection_digest": collection_digest.context("SSH collection has no persistence receipt")?});
+        if deadline_expired() {
+            cancellation.cancel();
+        }
+        if cancellation.is_cancelled() && !cancelled {
+            // Persist this before any fallible revalidation or import. A fresh
+            // cancellation token must not reopen native release after restart.
+            append_remote(&mut journal, "collection_cancelled", None, &barrier)?;
+            cancelled = true;
+        }
         if frozen_manifest.digest() != result.identity().staged_digest() {
             bail!("SSH collection differs from its frozen staging manifest");
         }
@@ -2385,6 +2498,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             // Persist that observation before returning or a fresh token on
             // restart could incorrectly turn it into a new local invocation.
             append_remote(&mut journal, "candidate_cancelled", None, &barrier)?;
+            cancelled = true;
         }
         let native_intent_written = std::cell::Cell::new(false);
         let replayed_native_recapture = one_shot_recapture && (recapture_started || recaptured);
@@ -2401,22 +2515,65 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
         {
             Err(anyhow!("SSH candidate lacks an identity-bound successful remote terminal outcome; native acceptance refused"))
         } else {
-            self.coordinator
-                .validate_recapture(command, &result)
-                .and_then(|()| {
-                    if one_shot_recapture {
-                        append_remote(&mut journal, "before_native_recapture", None, &barrier)?;
-                        native_intent_written.set(true);
+            match self.coordinator.validate_recapture_from_inputs(
+                command,
+                &result,
+                &frozen_manifest,
+            ) {
+                Err(error) => Err(error),
+                Ok(()) => {
+                    let mut recapture =
+                        |local_command: &ExternalAgentCommand,
+                         local_cancellation: &ProcessCancellation| {
+                            if one_shot_recapture
+                                && (local_cancellation.is_cancelled() || deadline_expired())
+                            {
+                                bail!("SSH local recapture cancelled before native intent");
+                            }
+                            if one_shot_recapture {
+                                append_remote(
+                                    &mut journal,
+                                    "before_native_recapture",
+                                    None,
+                                    &barrier,
+                                )?;
+                                native_intent_written.set(true);
+                            }
+                            self.coordinator.recapture_cancellable(
+                                local_command,
+                                &result,
+                                &frozen_manifest,
+                                local_cancellation,
+                                deadline.saturating_duration_since(now()),
+                            )
+                        };
+                    match (one_shot_recapture, recapture_admission) {
+                        (true, Some(admit)) => {
+                            admit(
+                                command,
+                                cancellation,
+                                deadline.saturating_duration_since(now()),
+                                &mut recapture,
+                            )
+                        }
+                        (true, None) => {
+                            Err(anyhow!(
+                                "SSH native recapture requires separate supervisor budget and account admission"
+                            ))
+                        }
+                        (false, _) => recapture(command, cancellation),
                     }
-                    self.coordinator.recapture_cancellable(
-                        command,
-                        &result,
-                        &frozen_manifest,
-                        cancellation,
-                        deadline.saturating_duration_since(now()),
-                    )
-                })
+                }
+            }
         };
+        if recapture.is_err() && one_shot_recapture {
+            if deadline_expired() {
+                cancellation.cancel();
+            }
+            if cancellation.is_cancelled() && !cancelled {
+                append_remote(&mut journal, "collection_cancelled", None, &barrier)?;
+            }
+        }
         let mut run = match recapture {
             Ok(run) => run,
             Err(refusal) if self.coordinator.cleanup_after_candidate_import() => {
@@ -2506,8 +2663,10 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
 }
 
 #[cfg(test)]
-#[path = "remote_execution_tests.rs"]
-mod tests;
+mod tests {
+    include!("remote_execution_tests.rs");
+    include!("remote_collection_cancel_tests.rs");
+}
 
 fn discard_cancelled_stage<T: SshTransport>(
     attempt: &SupervisedSshAttempt<'_, T>,

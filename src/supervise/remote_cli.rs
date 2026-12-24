@@ -571,6 +571,15 @@ impl remote_execution::SupervisedSshCoordinator for CandidateCoordinator {
         recapture::validate(command, result)
     }
 
+    fn validate_recapture_from_inputs(
+        &self,
+        command: &ExternalAgentCommand,
+        result: &CollectedResult,
+        manifest: &InputManifest,
+    ) -> Result<()> {
+        recapture::validate_from_inputs(command, result, manifest)
+    }
+
     fn recapture_cancellable(
         &self,
         command: &ExternalAgentCommand,

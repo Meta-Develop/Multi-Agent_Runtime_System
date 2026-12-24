@@ -125,7 +125,8 @@ fn selected_account(config: &NativeConfig) -> Result<FrozenCodexSelectedBinding>
     Ok(account)
 }
 
-/// Persist the operator decision before launch intent. A retry uses the original decision.
+/// Freeze only within the owned new-stage reservation, before acknowledging Stage.
+/// Existing stages and Launch must load their decision without consulting operator config.
 pub(super) fn prepare(root: &Path, dir: &Path, request: &LaunchTransportRequest) -> Result<()> {
     prepare_with_account(root, dir, request, selected_account)
 }
@@ -705,6 +706,187 @@ mod tests {
         let mut changed = request.clone();
         changed.deadline = BoundedMillis::new(1001)?;
         assert!(load(&dir, &changed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn crash_window_stage_replay_cannot_attach_a_changed_operator_profile() -> Result<()> {
+        // fixture retains stage.json but removes the initial frozen decision, reproducing
+        // interruption between those writes without entering a provider or account service.
+        let (_temp, dir, request) = fixture()?;
+        let root = dir.parent().context("root")?;
+        let state: StageState = read(&dir.join("stage.json"))?;
+        let stage_bytes = fs::read(dir.join("stage.json"))?;
+        let input_bytes = fs::read(dir.join("files/input/prompt"))?;
+        let mut changed = config()?;
+        changed.account_id = "new-account".into();
+        changed.model = "new-model".into();
+        changed.effort = "low".into();
+        write_config(root, &changed)?;
+        let _socket =
+            crate::account_authority::authority_socket_config::CamAuthoritySocketTestGuard::install(
+                Some(std::ffi::OsStr::new("/missing-replay-test-authority.sock")),
+            );
+        let error = dispatch(root, Request::Stage(state.request.clone()))
+            .err()
+            .context("unfrozen stage replay must refuse")?;
+        assert!(error
+            .to_string()
+            .contains("stage replay requires its matching frozen runtime decision"));
+        let error = dispatch(root, Request::Launch(request))
+            .err()
+            .context("unfrozen launch must refuse")?;
+        assert!(error
+            .to_string()
+            .contains("launch requires its matching frozen runtime decision"));
+        for name in [
+            FROZEN,
+            "launch-intent.json",
+            "launch.json",
+            "native-observation.json",
+        ] {
+            assert!(
+                !entry_exists(&dir.join(name))?,
+                "replay must not create {name}"
+            );
+        }
+        assert_eq!(fs::read(dir.join("stage.json"))?, stage_bytes);
+        assert_eq!(fs::read(dir.join("files/input/prompt"))?, input_bytes);
+        let Reply::DiscardStage(receipt) = dispatch(root, Request::DiscardStage(state.request))?
+        else {
+            bail!("exact unfrozen-stage discard must remain available");
+        };
+        assert!(receipt.workspace_removed);
+        assert!(!entry_exists(&dir.join("files"))?);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_stage_replay_keeps_frozen_native_and_default_offline_decisions() -> Result<()> {
+        for native in [false, true] {
+            let (_temp, seed, request) = fixture()?;
+            let seed_state: StageState = read(&seed.join("stage.json"))?;
+            let (dir, state) = if native {
+                let root = seed.parent().context("root")?;
+                write_config(root, &config()?)?;
+                prepare_with_account(root, &seed, &request, |_| Ok(account()))?;
+                (seed, seed_state)
+            } else {
+                // Exercise fresh production Stage's default-offline freeze as well as replay.
+                let root = seed.parent().context("root")?.join("offline-root");
+                create_dir(&root)?;
+                let mut staged = seed_state.request;
+                let mut target = serde_json::to_value(&staged.target)?;
+                target["root"] = serde_json::to_value(&root)?;
+                staged.target = serde_json::from_value(target)?;
+                dispatch(&root, Request::Stage(staged.clone()))?;
+                let dir = root.join(staged.stage.key().as_str());
+                let state: StageState = read(&dir.join("stage.json"))?;
+                (dir, state)
+            };
+            let root = dir.parent().context("root")?;
+            let frozen = fs::read(dir.join(FROZEN))?;
+            let mut changed = config()?;
+            changed.account_id = "different-account".into();
+            changed.model = "different-model".into();
+            write_config(root, &changed)?;
+            let _socket = crate::account_authority::authority_socket_config::CamAuthoritySocketTestGuard::install(
+                Some(std::ffi::OsStr::new("/missing-stable-replay-test-authority.sock")),
+            );
+            let Reply::Stage(receipt) = dispatch(root, Request::Stage(state.request.clone()))?
+            else {
+                bail!("exact frozen stage must replay");
+            };
+            assert_eq!(receipt, state.receipt);
+            assert_eq!(fs::read(dir.join(FROZEN))?, frozen);
+            let selected = load(&dir, &staged_launch(&state))?;
+            assert_eq!(
+                selected.map(|selection| selection.account),
+                native.then(account)
+            );
+            assert!(!entry_exists(&dir.join("launch-intent.json"))?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn absent_corrupt_or_mismatched_predecessor_decisions_refuse_without_repair() -> Result<()> {
+        for predecessor in ["absent", "corrupt", "mismatched"] {
+            let (_temp, dir, request) = fixture()?;
+            let root = dir.parent().context("root")?;
+            let state: StageState = read(&dir.join("stage.json"))?;
+            // No current operator config: absence still cannot prove a predecessor was offline.
+            match predecessor {
+                "corrupt" => fs::write(dir.join(FROZEN), b"{}")?,
+                "mismatched" => {
+                    let mut changed = request.clone();
+                    changed.deadline = BoundedMillis::new(1001)?;
+                    atomic(
+                        &dir.join(FROZEN),
+                        &FrozenLaunch {
+                            request: changed,
+                            native: None,
+                        },
+                    )?;
+                }
+                _ => (),
+            }
+            let before = if entry_exists(&dir.join(FROZEN))? {
+                Some(fs::read(dir.join(FROZEN))?)
+            } else {
+                None
+            };
+            assert!(dispatch(root, Request::Stage(state.request.clone())).is_err());
+            assert!(dispatch(root, Request::Launch(request)).is_err());
+            let after = if entry_exists(&dir.join(FROZEN))? {
+                Some(fs::read(dir.join(FROZEN))?)
+            } else {
+                None
+            };
+            assert_eq!(
+                after, before,
+                "must not replace {predecessor} predecessor decision"
+            );
+            assert!(!entry_exists(&dir.join("launch-intent.json"))?);
+            assert!(entry_exists(&dir.join("files/workspace/a.txt"))?);
+            assert!(matches!(
+                dispatch(root, Request::DiscardStage(state.request))?,
+                Reply::DiscardStage(_)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn submitted_launch_replay_requires_its_decision_and_never_relaunches() -> Result<()> {
+        for native in [false, true] {
+            let (_temp, dir, request) = fixture()?;
+            let root = dir.parent().context("root")?;
+            if native {
+                write_config(root, &config()?)?;
+            }
+            prepare_with_account(root, &dir, &request, |_| {
+                if native {
+                    Ok(account())
+                } else {
+                    bail!("offline must not select an account")
+                }
+            })?;
+            install_launch(&dir, &request)?;
+            let before = fs::read(dir.join("launch-intent.json"))?;
+            let receipt: LaunchReceipt = read(&dir.join("launch.json"))?;
+            let Reply::Launch(replayed) = dispatch(root, Request::Launch(request.clone()))? else {
+                bail!("submitted launch must replay its original receipt");
+            };
+            assert_eq!(replayed, receipt);
+            fs::remove_file(dir.join(FROZEN))?;
+            assert!(dispatch(root, Request::Launch(request)).is_err());
+            assert_eq!(fs::read(dir.join("launch-intent.json"))?, before);
+            assert_eq!(read::<LaunchReceipt>(&dir.join("launch.json"))?, receipt);
+            let state: StageState = read(&dir.join("stage.json"))?;
+            assert!(dispatch(root, Request::DiscardStage(state.request)).is_err());
+            assert!(entry_exists(&dir.join("files/workspace/a.txt"))?);
+        }
         Ok(())
     }
 

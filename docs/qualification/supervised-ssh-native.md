@@ -30,9 +30,17 @@ The capability applies to new assignments under this root. Without the file,
 new assignments retain the existing strict offline sandbox and private runtime
 home. An invalid file refuses execution. The decision is frozen before launch
 intent in helper-owned `native-launch.json`, before acknowledging a new stage.
-A known configuration/account refusal rolls back that owned partial stage. Removing/changing the operator
-file does not change an already admitted assignment. Use the ordinary typed
-control operation to stop an admitted assignment. A frozen decision is not
+A known configuration/account refusal rolls back that owned partial stage.
+Replaying Stage or Launch requires the existing frozen decision to match the
+exact staged launch. Neither operation selects from current operator config.
+A crash after `stage.json` but before `native-launch.json`, or a predecessor
+stage with a missing/corrupt/mismatched decision, is explicitly refused even
+when the current operator config is absent. Its prior offline/native status
+cannot be inferred. The helper preserves that state for exact-stage discard
+(if unlaunched) or submitted-work reconciliation; it never overwrites the old
+decision, repairs a collided session, or relaunches submitted work.
+Removing/changing the operator file does not change an already admitted
+assignment. Use the ordinary typed control operation to stop an admitted assignment. A frozen decision is not
 permission to relaunch: the existing write-ahead intent and runner tombstone
 still prohibit duplicate launch after a lost reply or restart.
 
@@ -77,9 +85,10 @@ not trusted shared-account settlement on the coordinator. The ordinary result
 file and bounded event collection remain candidate evidence.
 
 Deterministic tests cover capability/default selection, strict schema/path and
-metadata validation, selected-account refusal, frozen replay, genuine hardened
-command/account admission, command/input/identity mutation, cancellation handoff,
-and output/terminal retention. These tests use synthetic account data and do
+metadata validation, selected-account refusal, crash-window/predecessor refusal,
+exact frozen native/offline replay, genuine hardened command/account admission,
+command/input/identity mutation, cancellation handoff, and output/terminal
+retention. These tests use synthetic account data and do
 not prove provider execution.
 
 Live qualification remains opt-in and requires existing authorized peer account

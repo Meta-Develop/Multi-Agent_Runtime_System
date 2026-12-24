@@ -233,6 +233,8 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                 if old.request != request {
                     bail!("stage key collision");
                 }
+                helper_native::load(&dir, &staged_launch(&old))
+                    .context("stage replay requires its matching frozen runtime decision")?;
                 return Ok(Reply::Stage(old.receipt));
             }
             // Reserve atomically: never acquire ownership of a collided directory.
@@ -351,17 +353,7 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                 atomic(&dir.join("stage.json"), &state)?;
                 // Config/account refusal is still a no-launch effect owned by this reservation.
                 // Freeze before acknowledging staging so partial-stage rollback can remove it.
-                helper_native::prepare(
-                    root,
-                    &dir,
-                    &LaunchTransportRequest {
-                        target: request.target.clone(),
-                        submitted: submitted(&state),
-                        argv: stage.launch_spec.argv().clone(),
-                        stdin: stage.launch_spec.stdin().clone(),
-                        deadline: stage.launch_spec.deadline(),
-                    },
-                )?;
+                helper_native::prepare(root, &dir, &staged_launch(&state))?;
                 Ok(Reply::Stage(receipt))
             })();
             if staged.is_err() {
@@ -441,9 +433,12 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             {
                 bail!("launch does not match staged authority");
             }
+            // Only the new-stage reservation may select an operator profile. Missing or
+            // corrupt predecessor decisions require explicit reconciliation, never reselection.
+            helper_native::load(&dir, &request)
+                .context("launch requires its matching frozen runtime decision")?;
             let intent = dir.join("launch-intent.json");
             if !intent.exists() {
-                helper_native::prepare(root, &dir, &request)?;
                 atomic(&intent, &request)?;
                 let mut command = Command::new(std::env::current_exe()?);
                 command
@@ -689,6 +684,16 @@ fn discard_unlaunched_stage(dir: &Path, receipt: DiscardStageReceipt) -> Result<
     atomic(&dir.join("discard-stage.json"), &receipt)?;
     remove_assignment_files(dir)?;
     Ok(Reply::DiscardStage(receipt))
+}
+
+fn staged_launch(state: &StageState) -> LaunchTransportRequest {
+    LaunchTransportRequest {
+        target: state.request.target.clone(),
+        submitted: submitted(state),
+        argv: state.request.stage.launch_spec.argv().clone(),
+        stdin: state.request.stage.launch_spec.stdin().clone(),
+        deadline: state.request.stage.launch_spec.deadline(),
+    }
 }
 
 fn submitted(state: &StageState) -> SubmittedLaunchIdentity {
