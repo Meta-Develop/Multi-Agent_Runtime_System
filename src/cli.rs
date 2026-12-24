@@ -9335,6 +9335,8 @@ mod cli_integration_tests {
             vec!["--runtime", "claude-code"],
             vec!["--additional-runtime-bin", "claude-code=/tmp/claude"],
             vec!["--cam-authority-socket", "/tmp/cam.sock"],
+            vec!["--shared-account-trust", "trust.json"],
+            vec!["--ssh-trust", "ssh.json"],
         ] {
             let mut conflicting = argv.clone();
             conflicting.extend(extra);

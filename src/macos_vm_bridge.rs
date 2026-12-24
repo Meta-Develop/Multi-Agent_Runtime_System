@@ -21,6 +21,7 @@
 //!    systemd containment. Sessions retain candidate and evidence for explicit
 //!    follow-up via `MARS_LIMA_SESSION`; no guest changes are applied to the host.
 
+#[cfg(target_os = "macos")]
 use crate::artifacts::state_auth::sha256_hex;
 use crate::cli::route_literal_instruction_args;
 use std::ffi::{OsStr, OsString};
@@ -415,6 +416,22 @@ pub fn rewrite_bridge_args(
     staged_files: &[(PathBuf, String)],
     default_machine_global: Option<(&str, &str)>,
 ) -> Vec<OsString> {
+    rewrite_bridge_args_with_attachment(
+        normalized_args,
+        guest_repo,
+        staged_files,
+        default_machine_global,
+        None,
+    )
+}
+
+fn rewrite_bridge_args_with_attachment(
+    normalized_args: &[OsString],
+    guest_repo: Option<&str>,
+    staged_files: &[(PathBuf, String)],
+    default_machine_global: Option<(&str, &str)>,
+    attachment_flag: Option<&str>,
+) -> Vec<OsString> {
     let subcommand = first_subcommand(normalized_args);
     let mut out = Vec::with_capacity(normalized_args.len() + 4);
     let mut has_machine_global_config = false;
@@ -504,6 +521,7 @@ pub fn rewrite_bridge_args(
             defaults.push(OsString::from(root_id));
         }
     }
+    defaults.extend(attachment_flag.map(OsString::from));
     let insert_at = option_end.unwrap_or(out.len());
     out.splice(insert_at..insert_at, defaults);
     out
@@ -632,7 +650,12 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
                 preview,
             )?;
             let wd = guest_workdir_for_host_cwd(&session.repo, repo, host_cwd.as_deref());
-            if !session.preview {
+            if session.preview {
+                eprintln!(
+                    "Lima preview session {} (temporary checkout: {})",
+                    session.session, session.repo
+                );
+            } else {
                 eprintln!(
                     "macOS bridge session: {} (committed source {}); candidate/evidence: {}. \
                      Follow up with MARS_LIMA_SESSION={}; guest changes require reviewed host integration.",
@@ -654,7 +677,13 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
         resolve_host_inputs(normalized_args, host_repo.as_deref(), host_cwd.as_deref())?;
     let staged_pairs = candidate::stage_files(&limactl, &vm_name, session.as_ref(), &host_inputs)?;
     let default_mg_ref = default_mg.as_ref().map(|cfg| (cfg.as_str(), "runtime"));
-    let rewritten = rewrite_bridge_args(normalized_args, guest_repo, &staged_pairs, default_mg_ref);
+    let rewritten = rewrite_bridge_args_with_attachment(
+        normalized_args,
+        guest_repo,
+        &staged_pairs,
+        default_mg_ref,
+        cam.as_ref().map(|attachment| attachment.flag),
+    );
 
     let lease_id = lease
         .lease_file
@@ -663,6 +692,7 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
         .ok_or_else(|| anyhow::anyhow!("Lima bridge lease has no unit identifier"))?;
     let mut cmd = std::process::Command::new(&limactl);
     cmd.arg("shell")
+        .arg("--tty=false")
         .arg("--workdir")
         .arg(&workdir)
         .arg(&vm_name)
@@ -690,9 +720,6 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
         include_str!("macos_vm_bridge/guest_command.py"),
     ]);
     cmd.arg(&guest_mars_bin).args(&rewritten);
-    if let Some(attachment) = &cam {
-        cmd.arg(attachment.flag);
-    }
     if matches!(
         subcommand,
         "run" | "resume" | "re-audit" | "steer" | "feedback"
@@ -703,11 +730,15 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
         .as_ref()
         .map_or(&[][..], |attachment| attachment.packet.as_slice());
     let code = run_child_preserving_drop(cmd, true, packet)?;
-    if let Some(session) = session
-        .as_ref()
-        .filter(|session| session.preview && code == 0)
-    {
-        if let Err(error) = candidate::retire_preview(&limactl, &vm_name, guest_home, session) {
+    if let Some(session) = session.as_ref().filter(|session| session.preview) {
+        if code != 0 {
+            eprintln!(
+                "Lima preview session {} retained at {}",
+                session.session, session.repo
+            );
+        } else if let Err(error) =
+            candidate::retire_preview(&limactl, &vm_name, guest_home, session)
+        {
             eprintln!("Lima preview session {} retained: {error}", session.session);
         }
     }
@@ -2237,6 +2268,22 @@ mod tests {
                 "--repo",
                 "/guest/repo"
             ])
+        );
+    }
+
+    #[test]
+    fn cam_attachment_inserts_the_private_flag_before_the_option_terminator() {
+        let args = vec!["mars".into(), "run".into(), "--".into(), "plan.json".into()];
+        let rewritten = rewrite_bridge_args_with_attachment(
+            &args,
+            None,
+            &[],
+            None,
+            Some("--lima-cam-run-stdin"),
+        );
+        assert_eq!(
+            rewritten,
+            ["run", "--lima-cam-run-stdin", "--", "plan.json"]
         );
     }
 

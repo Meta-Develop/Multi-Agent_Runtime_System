@@ -1485,7 +1485,7 @@ async fn handle_request(State(state): State<Arc<ServerState>>, request: Request)
             (&Method::GET, Some("/mars-vm/ready")) => {
                 return StatusCode::NO_CONTENT.into_response();
             }
-            (&Method::POST, Some("/v1/messages")) => {}
+            (&Method::POST, Some("/v1/messages" | "/v1/messages?beta=true")) => {}
             _ => return json_error(StatusCode::NOT_FOUND, "VM relay path is not allowed"),
         }
     }
@@ -1583,7 +1583,7 @@ async fn handle_fixed_request(
         Ok(translated) => translated,
         Err(error) => return translation_error(error),
     };
-    let endpoint = match upstream_endpoint(
+    let mut endpoint = match upstream_endpoint(
         target,
         translated.target_model.as_deref(),
         translated.stream,
@@ -1591,6 +1591,13 @@ async fn handle_fixed_request(
         Ok(endpoint) => endpoint,
         Err(error) => return translation_error(error),
     };
+    if matches!(
+        (inbound.dialect, target.dialect),
+        (WireFormat::AnthropicMessages, WireFormat::AnthropicMessages)
+    ) && parts.uri.query() == Some("beta=true")
+    {
+        endpoint.set_query(Some("beta=true"));
+    }
     let mut outbound = state
         .upstream_client(&endpoint)
         .request(parts.method, endpoint)

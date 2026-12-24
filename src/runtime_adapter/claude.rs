@@ -1073,6 +1073,8 @@ impl Drop for ClaudeRequestAuthorization {
 struct ParsedClaudeBrokerRequest {
     request: ClaudeBrokerRequest,
     authorization: Option<ClaudeRequestAuthorization>,
+    anthropic_headers: Vec<(&'static str, String)>,
+    beta_query: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1156,8 +1158,13 @@ impl ClaudeParentBroker {
         let ParsedClaudeBrokerRequest {
             request,
             authorization,
+            anthropic_headers,
+            beta_query,
         } = parsed;
-        if request.method == "HEAD" && request.path == "/" && request.body.is_empty() {
+        if request.method == "HEAD"
+            && matches!(request.path.as_str(), "/" | "/api/hello")
+            && request.body.is_empty()
+        {
             self.captures.push(ClaudeBrokerCapture {
                 request,
                 forwarded: false,
@@ -1205,6 +1212,8 @@ impl ClaudeParentBroker {
         }
         let upstream_request = ClaudeBrokerUpstreamRequest {
             request: &request,
+            anthropic_headers: &anthropic_headers,
+            beta_query,
             #[cfg(test)]
             grant: &self.grant,
         };
@@ -2114,10 +2123,17 @@ fn forward_to_cam_relay(
         .and_then(|()| stream.set_write_timeout(Some(Duration::from_millis(200))))
         .map_err(|error| format!("Claude upstream relay timeout failed: {error}"))?;
     let body = request.request_body();
-    let head = format!(
-        "POST /v1/messages HTTP/1.1\r\nHost: {rear_address}\r\nAuthorization: Bearer {local_relay_token}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    let query = if request.beta_query { "?beta=true" } else { "" };
+    let mut head = format!(
+        "POST /v1/messages{query} HTTP/1.1\r\nHost: {rear_address}\r\nAuthorization: Bearer {local_relay_token}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
+    for (name, value) in request.anthropic_headers {
+        use std::fmt::Write as _;
+        write!(head, "{name}: {value}\r\n")
+            .map_err(|_| "Claude upstream header formatting failed".to_string())?;
+    }
+    head.push_str("\r\n");
     write_with_shutdown(
         &mut stream,
         head.as_bytes(),
@@ -2343,6 +2359,8 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
 #[cfg(any(target_os = "linux", test))]
 pub(crate) struct ClaudeBrokerUpstreamRequest<'a> {
     request: &'a ClaudeBrokerRequest,
+    anthropic_headers: &'a [(&'static str, String)],
+    beta_query: bool,
     #[cfg(test)]
     grant: &'a ClaudeTransportCredentialGrant,
 }
@@ -2440,6 +2458,8 @@ fn parse_broker_http_request(bytes: &[u8]) -> Result<ParsedClaudeBrokerRequest, 
         .split_whitespace();
     let method = request_line.next().unwrap_or_default();
     let path = request_line.next().unwrap_or_default();
+    let beta_query = method == "POST" && path == "/v1/messages?beta=true";
+    let path = if beta_query { "/v1/messages" } else { path };
     let version = request_line.next().unwrap_or_default();
     if request_line.next().is_some()
         || !matches!(method, "HEAD" | "POST")
@@ -2453,6 +2473,7 @@ fn parse_broker_http_request(bytes: &[u8]) -> Result<ParsedClaudeBrokerRequest, 
     let mut content_type = None;
     let mut authorization = None;
     let mut api_key = None;
+    let mut anthropic_headers = Vec::new();
     let mut seen = BTreeSet::new();
     for line in lines {
         let (name, value) = line
@@ -2476,6 +2497,22 @@ fn parse_broker_http_request(bytes: &[u8]) -> Result<ParsedClaudeBrokerRequest, 
                 authorization = Some(ClaudeRequestAuthorization(value.as_bytes().to_vec()))
             }
             "x-api-key" => api_key = Some(ClaudeRequestAuthorization(value.as_bytes().to_vec())),
+            "anthropic-version" | "anthropic-beta" => {
+                if value.is_empty()
+                    || value.len() > 2048
+                    || !value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_graphic() || matches!(byte, b' ' | b'\t'))
+                {
+                    return Err("Claude broker version or capability header is invalid".to_string());
+                }
+                let header = if name == "anthropic-beta" {
+                    "anthropic-beta"
+                } else {
+                    "anthropic-version"
+                };
+                anthropic_headers.push((header, value.to_string()));
+            }
             "transfer-encoding" => {
                 return Err("Claude broker transfer encoding is unsupported".to_string());
             }
@@ -2539,6 +2576,8 @@ fn parse_broker_http_request(bytes: &[u8]) -> Result<ParsedClaudeBrokerRequest, 
             declared_tools,
         },
         authorization: authorization.or(api_key),
+        anthropic_headers,
+        beta_query,
     })
 }
 
@@ -2565,7 +2604,7 @@ impl ClaudeWholeCallWitness {
         let mut primary_seen = false;
         for capture in &self.captures {
             if capture.request.method == "HEAD"
-                && capture.request.path == "/"
+                && matches!(capture.request.path.as_str(), "/" | "/api/hello")
                 && capture.request.body.is_empty()
             {
                 if capture.forwarded || capture.response.is_some() || local_head_seen {
@@ -4152,6 +4191,41 @@ mod tests {
             line(stop)
         )
         .into_bytes()
+    }
+
+    #[test]
+    fn parent_broker_preserves_native_message_capability_headers_and_beta_query() {
+        let binding = broker_binding();
+        let grant = ClaudeTransportCredentialGrant::new(binding, b"fake-key".to_vec()).unwrap();
+        let mut broker = ClaudeParentBroker::new(grant);
+        let request = String::from_utf8(broker_request(CLAUDE_MANAGED_PRIMARY_MODEL, &[])).unwrap();
+        let request = request.replacen(
+            "POST /v1/messages HTTP/1.1\r\n",
+            "POST /v1/messages?beta=true HTTP/1.1\r\nanthropic-version: 2023-06-01\r\nanthropic-beta: fixture-a,fixture-b\r\n",
+            1,
+        );
+        broker
+            .handle_http(request.as_bytes(), |upstream| {
+                assert!(upstream.beta_query);
+                assert_eq!(
+                    upstream.anthropic_headers,
+                    &[
+                        ("anthropic-version", "2023-06-01".to_string()),
+                        ("anthropic-beta", "fixture-a,fixture-b".to_string()),
+                    ]
+                );
+                Ok(ClaudeBrokerUpstreamResponse {
+                    status: 200,
+                    content_type: "text/event-stream".into(),
+                    body: broker_sse("msg-fixture", CLAUDE_MANAGED_PRIMARY_MODEL),
+                    truncated: false,
+                })
+            })
+            .unwrap();
+        assert!(
+            parse_broker_http_request(request.replace("beta=true", "beta=false").as_bytes())
+                .is_err()
+        );
     }
 
     #[test]

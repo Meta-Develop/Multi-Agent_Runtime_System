@@ -12,6 +12,7 @@ pub(super) struct RunPacket {
     pub(super) catalog: VmCamCatalog,
     pub(super) relay_port: u16,
     pub(super) relay_token: String,
+    pub(super) relay_deadline_unix_millis: u64,
 }
 
 #[cfg(target_os = "macos")]
@@ -228,10 +229,16 @@ mod guest {
         pub(crate) catalog: VmCamCatalog,
         pub(crate) address: SocketAddr,
         pub(crate) token: Secret,
+        pub(crate) deadline_unix_millis: u64,
     }
 
     impl GuestRelay {
         pub(crate) fn verify_ready(&self) -> Result<()> {
+            ensure!(
+                crate::account_authority::claude_credential::now_unix_millis()?
+                    < self.deadline_unix_millis,
+                "Lima host CAM broker has expired"
+            );
             let timeout = Duration::from_secs(2);
             let mut stream = TcpStream::connect_timeout(&self.address, timeout)
                 .context("Lima host CAM broker is unreachable")?;
@@ -301,6 +308,7 @@ mod guest {
             catalog: packet.catalog,
             address,
             token: Secret::new(packet.relay_token.into_bytes()),
+            deadline_unix_millis: packet.relay_deadline_unix_millis,
         };
         relay.verify_ready()?;
         let mut binding = RUN_BINDING
