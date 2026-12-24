@@ -1156,10 +1156,13 @@ fn read_link_file(file: &Path, prefix: &str) -> io::Result<LinkObservation> {
     }
     Ok(link(file, target))
 }
-fn interop(root: &Path) -> (Interop, PathBuf, PathBuf) {
+fn interop(root: &Path, bound: Option<(&Path, &Path)>) -> (Interop, PathBuf, PathBuf) {
     let dotgit = root.join(".git");
     let mut report = Interop::default();
-    let mut gitdir = dotgit.clone();
+    let (mut gitdir, bound_common) = match bound {
+        Some((gitdir, common)) => (resolve(gitdir), Some(resolve(common))),
+        None => (dotgit.clone(), None),
+    };
     match fs::symlink_metadata(&dotgit) {
         Ok(m) if m.is_dir() => (),
         Ok(m) if m.is_file() => {
@@ -1167,7 +1170,13 @@ fn interop(root: &Path) -> (Interop, PathBuf, PathBuf) {
             match read_link_file(&dotgit, "gitdir:") {
                 Ok(l) => {
                     if let Some(p) = &l.resolved {
-                        gitdir = p.clone();
+                        if bound.is_none() {
+                            gitdir = p.clone();
+                        } else if p != &gitdir {
+                            report
+                                .errors
+                                .push(".git target changed during doctor".to_owned());
+                        }
                     }
                     report.links.push(l);
                 }
@@ -1179,12 +1188,18 @@ fn interop(root: &Path) -> (Interop, PathBuf, PathBuf) {
             .push(".git is not a regular file or directory".to_owned()),
         Err(e) => report.errors.push(e.to_string()),
     }
-    let mut common = gitdir.clone();
+    let mut common = bound_common.unwrap_or_else(|| gitdir.clone());
     if report.linked && report.links.first().is_some_and(|l| l.exists) {
         match read_link_file(&gitdir.join("commondir"), "") {
             Ok(l) => {
                 if let Some(p) = &l.resolved {
-                    common = p.clone();
+                    if bound.is_none() {
+                        common = p.clone();
+                    } else if p != &common {
+                        report
+                            .errors
+                            .push("Git common directory changed during doctor".to_owned());
+                    }
                 }
                 report.links.push(l);
             }
@@ -1222,12 +1237,12 @@ fn interop_status(i: &Interop) -> Status {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn collect(_repo: &Path) -> StorageReport {
+pub(crate) fn collect(_repo: &Path, _bound: Option<&git2::Repository>) -> StorageReport {
     not_checked()
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn collect(repo: &Path) -> StorageReport {
+pub(crate) fn collect(repo: &Path, bound: Option<&git2::Repository>) -> StorageReport {
     let version = bounded_read(Path::new("/proc/version"), 64 * 1024);
     let wsl = version.as_ref().is_ok_and(|v| {
         String::from_utf8_lossy(v)
@@ -1249,7 +1264,7 @@ pub(crate) fn collect(repo: &Path) -> StorageReport {
     // SAFETY: geteuid has no preconditions.
     let runtime = PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }));
     inspect(
-        repo,
+        (repo, bound),
         mount_result,
         wsl,
         root_budget,
@@ -1269,7 +1284,12 @@ fn posix_mode(_metadata: &fs::Metadata) -> Option<u32> {
     None
 }
 
-fn inspect_state_location(repo: &Path, common: &Path, mounts: &[Mount]) -> StateLocation {
+fn inspect_state_location(
+    repo: &Path,
+    bound: Option<&git2::Repository>,
+    common: &Path,
+    mounts: &[Mount],
+) -> StateLocation {
     let legacy_state = location(&common.join("maco/state"), mounts);
     let mut state = StateLocation {
         location: legacy_state.clone(),
@@ -1290,11 +1310,18 @@ fn inspect_state_location(repo: &Path, common: &Path, mounts: &[Mount]) -> State
         state.selection = "external";
         state.external_state_path = Some(external_root.to_path_buf());
         state.location = location(external_root, mounts);
-        let repo = crate::git_repository::open(repo)?;
+        let opened;
+        let repo = match bound {
+            Some(bound) => bound,
+            None => {
+                opened = crate::git_repository::open(repo)?;
+                &opened
+            }
+        };
         // Existing-only inspection also validates registration/key/epoch and
         // mount identities. Never establish a domain or repair missing state.
         match crate::repository_state::RepositoryStateContext::open_existing(
-            &repo,
+            repo,
             Some(&selection),
         )? {
             Some(context) => {
@@ -1320,7 +1347,7 @@ fn inspect_state_location(repo: &Path, common: &Path, mounts: &[Mount]) -> State
 }
 
 fn inspect(
-    repo: &Path,
+    (repo, bound): (&Path, Option<&git2::Repository>),
     mount_result: io::Result<Vec<Mount>>,
     wsl: bool,
     root_budget: RootBudget,
@@ -1340,8 +1367,13 @@ fn inspect(
         "verify separately",
     ));
     let mounts = mount_result.as_ref().map(Vec::as_slice).unwrap_or(&[]);
-    let root = crate::artifacts::discover_repo_root(repo).unwrap_or_else(|_| resolve(repo));
-    let (interop, common, gitdir) = interop(&root);
+    let root = if let Some(bound) = bound {
+        resolve(bound.workdir().unwrap_or(repo))
+    } else {
+        crate::artifacts::discover_repo_root(repo).unwrap_or_else(|_| resolve(repo))
+    };
+    let (interop, common, gitdir) =
+        interop(&root, bound.map(|repo| (repo.path(), repo.commondir())));
     let repository = location(&root, mounts);
     let common_dir = location(&common, mounts);
     let gitdir_location = location(&gitdir, mounts);
@@ -1446,7 +1478,7 @@ fn inspect(
         observed_permissions
     };
     checks.push(check(STORAGE_IDS[3], p_status, &if permissions.mounts.is_empty() && p_status == Status::Pass { "not applicable: repository and worktree are on native Linux filesystem (non-DrvFs)".to_owned() } else { format!("DrvFs requires metadata and no group/other write bits; restrictive defaults require umask=077 or fmask/dmask=077; observations={permissions:?}") }, "enable DrvFs metadata, remove unsafe write bits and set restrictive mount defaults"));
-    let state = inspect_state_location(&root, &common, mounts);
+    let state = inspect_state_location(&root, bound, &common, mounts);
     let state_status = if state.binding_error.is_some()
         || state.authoritative_on_drvfs == Some(true)
         || (state.legacy_state.exists == Some(true)
@@ -1663,7 +1695,7 @@ mod tests {
             with_test_repository_state_selection(selection.clone(), || {
                 let observe = || {
                     inspect(
-                        &path,
+                        (&path, None),
                         Ok(vec![mount("ext4", "rw")]),
                         false,
                         budget(1, 0, 0, 1),
@@ -1774,7 +1806,7 @@ mod tests {
                     let shared = context.shared_state_path();
                     let observe = || {
                         inspect(
-                            &path,
+                            (&path, None),
                             Ok(vec![mount("ext4", "rw")]),
                             false,
                             budget(1, 0, 0, 1),
@@ -1826,7 +1858,7 @@ mod tests {
         let runtime = resolve(temp.path()).join("runtime");
         fs::create_dir(&runtime).unwrap();
         let report = inspect(
-            &entry,
+            (&entry, None),
             Ok(vec![mount("ext4", "rw")]),
             false,
             budget(1, 0, 0, 1),
@@ -2283,7 +2315,7 @@ mod tests {
         for suffix in ["build-link", "build-link/child", "build-link/../outside"] {
             let target = root.join(suffix);
             let report = inspect(
-                &root,
+                (&root, None),
                 Ok(vec![mount("ext4", "rw")]),
                 false,
                 budget(1, 0, 0, 1),
@@ -2371,7 +2403,7 @@ mod tests {
         fs::write(root.join(".git"), "gitdir: ../common/worktrees/linked\n").unwrap();
         fs::write(gitdir.join("commondir"), "../..\n").unwrap();
         fs::write(gitdir.join("gitdir"), "../../../checkout/.git\n").unwrap();
-        let (i, c, _) = interop(&root);
+        let (i, c, _) = interop(&root, None);
         assert_eq!(interop_status(&i), Status::Pass);
         assert_eq!(c, resolve(&common));
         assert!(matches!(i.links[0].kind, LinkKind::Relative));
@@ -2383,11 +2415,11 @@ mod tests {
                 format!("{}\n", root.join(".git").display()),
             )
             .unwrap();
-            let (absolute, _, _) = interop(&root);
+            let (absolute, _, _) = interop(&root, None);
             assert_eq!(interop_status(&absolute), Status::Pass);
             assert!(matches!(absolute.links[0].kind, LinkKind::AbsoluteLinux));
             fs::write(gitdir.join("gitdir"), format!("{}\n", common.display())).unwrap();
-            assert_eq!(interop_status(&interop(&root).0), Status::Warn);
+            assert_eq!(interop_status(&interop(&root, None).0), Status::Warn);
         }
         let absolute = link(&root.join(".git"), "/absolute/linux/path");
         assert!(matches!(absolute.kind, LinkKind::AbsoluteLinux));
@@ -2398,16 +2430,16 @@ mod tests {
             "//server/share/repo",
         ] {
             fs::write(root.join(".git"), format!("gitdir: {path}\n")).unwrap();
-            let (i, _, _) = interop(&root);
+            let (i, _, _) = interop(&root, None);
             assert!(matches!(i.links[0].kind, LinkKind::ForeignPlatform));
             assert_eq!(interop_status(&i), Status::Warn);
             assert!(i.links[0].resolved.is_none());
         }
         fs::write(root.join(".git"), "gitdir: ../missing\n").unwrap();
-        assert_eq!(interop_status(&interop(&root).0), Status::Warn);
+        assert_eq!(interop_status(&interop(&root, None).0), Status::Warn);
         fs::remove_file(root.join(".git")).unwrap();
         fs::create_dir(root.join(".git")).unwrap();
-        assert_eq!(interop_status(&interop(&root).0), Status::Pass);
+        assert_eq!(interop_status(&interop(&root, None).0), Status::Pass);
     }
     #[cfg(target_os = "linux")]
     #[test]
@@ -2439,7 +2471,7 @@ mod tests {
             for (mode, status) in [(0o700, Status::Pass), (0o777, Status::Fail)] {
                 fs::set_permissions(&gitdir, fs::Permissions::from_mode(mode)).unwrap();
                 let report = inspect(
-                    &root,
+                    (&root, None),
                     Ok(vec![mount("ext4", "rw"), drvfs.clone()]),
                     false,
                     budget(1, 0, 0, 1),
@@ -2480,7 +2512,7 @@ mod tests {
         };
         let observe = |mounts: io::Result<Vec<Mount>>, wsl, target| {
             inspect(
-                &root,
+                (&root, None),
                 mounts,
                 wsl,
                 budget(BUDGET_BYTES, 0, 0, 1),

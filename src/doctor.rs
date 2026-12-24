@@ -33,8 +33,12 @@ struct Snapshot {
     execution_backend: Option<Check>,
 }
 
-fn collect(repo: &Path) -> Snapshot {
-    let repository = crate::artifacts::discover_repo_root(repo).map_err(first_line_reason);
+fn collect(repo: &Path, bound: Option<&git2::Repository>) -> Snapshot {
+    let repository = match bound {
+        Some(open) => crate::artifacts::open_repo_root(open),
+        None => crate::artifacts::discover_repo_root(repo),
+    }
+    .map_err(first_line_reason);
     let runtime_executable =
         crate::external_agent::resolve_trusted_system_codex_executable_for_catalog(repo)
             .map_err(first_line_reason);
@@ -62,7 +66,7 @@ fn collect(repo: &Path) -> Snapshot {
         helpers_available,
         delegated_cgroup,
         runtime_directory,
-        storage: crate::host_storage::collect(repo),
+        storage: crate::host_storage::collect(repo, bound),
         windows_wsl: {
             #[cfg(target_os = "windows")]
             {
@@ -576,14 +580,77 @@ fn write_evaluated_report(report: &Report, json: bool, output: &mut impl Write) 
     Ok(())
 }
 
-pub(crate) fn run(repo: &Path, json: bool) -> Result<()> {
-    write_report(&collect(repo), json, &mut std::io::stdout())
+/// Guest exit reserved for an identity mismatch during setup doctor.
+pub(crate) const EXIT_CHECKOUT_CHANGED: i32 = 119;
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the checkout opened for doctor does not match the verified selection; nothing was recorded"
+)]
+struct CheckoutChanged;
+
+fn open_bound_checkout(repo: &Path, expected: &str) -> Result<git2::Repository> {
+    use anyhow::Context;
+
+    let checkout = crate::first_run::checkout::open_exact(repo).context(CheckoutChanged)?;
+    let actual = crate::first_run::checkout::identity(&checkout).context(CheckoutChanged)?;
+    ensure!(actual == expected, CheckoutChanged);
+    Ok(checkout)
+}
+
+pub(crate) fn run(repo: &Path, json: bool, expected: Option<&str>) -> Result<()> {
+    let bound = bound_checkout_or_exit(repo, expected)?;
+    write_report(&collect(repo, bound.as_ref()), json, &mut std::io::stdout())
+}
+
+fn bound_checkout_or_exit(repo: &Path, expected: Option<&str>) -> Result<Option<git2::Repository>> {
+    match expected
+        .map(|identity| open_bound_checkout(repo, identity))
+        .transpose()
+    {
+        Ok(bound) => Ok(bound),
+        Err(error) if error.is::<CheckoutChanged>() => {
+            eprintln!("mars doctor: {error:#}");
+            std::process::exit(EXIT_CHECKOUT_CHANGED);
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Renders the report for the verified checkout and returns the FAIL row IDs
+/// so first-run setup can record an observed outcome.
+pub(crate) fn report_bound_failures(
+    repo: &Path,
+    expected: &str,
+    json: bool,
+    output: &mut impl Write,
+) -> Result<Vec<&'static str>> {
+    let bound = open_bound_checkout(repo, expected)?;
+    let report = evaluate(&collect(repo, Some(&bound)));
+    render(&report, json, output)?;
+    output.flush()?;
+    Ok(failing_ids(&report))
+}
+
+fn failing_ids(report: &Report) -> Vec<&'static str> {
+    report
+        .checks
+        .iter()
+        .chain(&report.storage.checks)
+        .filter(|row| row.status == Status::Fail)
+        .map(|row| row.id)
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn run_with_lima_cam_observation(repo: &Path, json: bool) -> Result<()> {
+pub(crate) fn run_with_lima_cam_observation(
+    repo: &Path,
+    json: bool,
+    expected: Option<&str>,
+) -> Result<()> {
+    let bound = bound_checkout_or_exit(repo, expected)?;
     let observation = crate::macos_vm_cam::read_doctor_observation(std::io::stdin().lock())?;
-    let mut report = evaluate(&collect(repo));
+    let mut report = evaluate(&collect(repo, bound.as_ref()));
     report.lima_cam = Some(observation);
     write_evaluated_report(&report, json, &mut std::io::stdout())
 }
@@ -634,6 +701,25 @@ pub(crate) mod tests {
         "catalogs",
         "launch_configuration",
     ];
+
+    #[test]
+    fn failing_ids_cover_every_fail_row_for_setup_outcomes() {
+        let mut snapshot = healthy_doctor_snapshot();
+        snapshot.repository = Err("not a Git checkout".into());
+        snapshot.linux = false;
+        let report = evaluate(&snapshot);
+        let ids = failing_ids(&report);
+        assert!(ids.contains(&"repository"), "{ids:?}");
+        assert!(ids.contains(&"platform"), "{ids:?}");
+        assert_eq!(report.has_failures, !ids.is_empty());
+        let expected = report
+            .checks
+            .iter()
+            .chain(&report.storage.checks)
+            .filter(|row| row.status == Status::Fail)
+            .count();
+        assert_eq!(ids.len(), expected);
+    }
 
     pub(super) fn healthy_doctor_snapshot() -> Snapshot {
         Snapshot {
@@ -1076,8 +1162,8 @@ pub(crate) mod tests {
         let mut before = Tree::new();
         tree(root, root, &mut before);
         // Both output modes run even when host prerequisites fail.
-        let _ = run(root, true);
-        let _ = run(root, false);
+        let _ = run(root, true, None);
+        let _ = run(root, false, None);
         let mut after = Tree::new();
         tree(root, root, &mut after);
         assert_eq!(
