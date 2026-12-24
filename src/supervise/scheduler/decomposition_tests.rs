@@ -6022,39 +6022,29 @@ fn preparation_archives_the_live_plan_and_keeps_its_charge() {
     let (_temp, repo) = test_repository();
     let options = test_options(&repo, "planned-preparation");
     let goal = "fix the defect and add a regression test";
-    let mut provider = crate::llm::FakeProvider::new("scripted", "configured-default");
-    provider
-        .push_json_response(
-            "planned-preparation-planner-proposal",
-            &serde_json::json!({"assignments": [{
-                "id": "fix",
-                "task": "Fix the defect.",
-                "fragment_ids": ["fragment-001"],
-                "assigned_paths": ["README.md"],
-                "new_files": ["tests/added.rs"],
-                "semantic_symbols": [],
-                "semantic_modules": [],
-            }]}),
-        )
-        .expect("script reply");
-    let ledger = RunBudgetLedger::new_composed(
+    let reply = serde_json::json!({"assignments": [{
+        "id": "fix",
+        "task": "Fix the defect.",
+        "fragment_ids": ["fragment-001"],
+        "assigned_paths": ["README.md"],
+        "new_files": ["tests/added.rs"],
+        "semantic_symbols": [],
+        "semantic_modules": [],
+    }]})
+    .to_string();
+    let turns = std::cell::Cell::new(0);
+    let (planned, charged) = crate::supervise::live_planner::tests::launch_goal(
+        &repo,
+        &options.run_id,
+        goal,
         RunBudgetLimits::default(),
-        RunBudgetLimits::default(),
-        None,
-        None,
-    )
-    .expect("ledger");
-    let guard = crate::planning::with_index_inventory_for_test(|| {
-        crate::supervise::live_planner::bind_with_provider(
-            &repo,
-            &options.run_id,
-            "",
-            goal,
-            &mut provider,
-            &ledger,
-        )
-    })
-    .expect("valid plan");
+        &|command| {
+            turns.set(turns.get() + 1);
+            crate::supervise::live_planner::tests::completed(command, &reply)
+        },
+    );
+    let guard = planned.expect("valid plan");
+    assert!(charged.consumed.tokens > 0, "{charged:?}");
     let loaded = crate::supervise::plan_api::supervisor_plan_and_consultant_from_goal_spec(
         &repo, "", goal, None,
     )
@@ -6069,12 +6059,15 @@ fn preparation_archives_the_live_plan_and_keeps_its_charge() {
     )
     .expect("prepare planned run");
     assert!(prepared.run_dir.join("planner/plan.json").is_file());
+    // The run ledger starts from the settled charge of the planner turn.
+    let ledger = prepared.budget_ledger.report().expect("run budget");
+    assert_eq!(ledger.consumed, charged.consumed);
     drop(guard);
     let resumed = crate::supervise::live_planner::archived_plan(&repo, &options.run_id, "", goal)
         .expect("archived plan")
         .expect("planner run");
     assert_eq!(resumed.plan.assignments, loaded.plan.assignments);
-    assert_eq!(provider.calls().len(), 1);
+    assert_eq!(turns.get(), 1);
 
     // The same plan without its binding cannot start another run.
     let other = test_options(&repo, "planned-elsewhere");

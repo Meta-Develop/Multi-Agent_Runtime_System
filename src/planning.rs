@@ -2044,7 +2044,7 @@ struct ProviderTreeValidationState {
     ids: BTreeSet<String>,
     leaf_fragment_ids: BTreeSet<String>,
     leaf_assignments: Vec<TaskAssignmentProposal>,
-    /// New files by case-folded path, so two spellings cannot name one file.
+    /// New files by portable key, so two spellings cannot name one file.
     new_files: BTreeMap<String, PathBuf>,
     scoped_nodes: Vec<(Vec<usize>, TaskAssignmentProposal)>,
     total_nodes: usize,
@@ -2065,6 +2065,51 @@ impl ProviderTreeValidationState {
             total_task_bytes: 0,
         }
     }
+}
+
+/// Whether a provider's new-file path has no control or glob character and no
+/// component with surrounding whitespace.
+fn is_plain_new_file_name(target: &str) -> bool {
+    !target
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '*' | '?' | '[' | ']'))
+        && target
+            .split('/')
+            .all(|component| component.trim() == component)
+}
+
+/// A comparison key that is equal for paths that differ only in letter case or
+/// in Unicode composition (NFC or NFD), which some filesystems treat as one.
+///
+/// Each run that contains non-ASCII text goes through the UTS #46 mapping of the
+/// `url` crate, which case-folds and normalizes to NFC. It also merges
+/// compatibility forms, so it can only find more collisions. `None` means that
+/// the mapping refuses the name.
+fn portable_path_key(path: &Path) -> Option<String> {
+    /// Keeps a numeric run from being read as an IPv4 address.
+    const SUFFIX: &str = ".x";
+    let mut key = String::new();
+    let mut rest = path.to_str()?;
+    while let Some(first) = rest.chars().next() {
+        let in_run = |ch: char| ch.is_ascii_alphanumeric() || !ch.is_ascii();
+        if !in_run(first) {
+            key.push(first);
+            rest = &rest[first.len_utf8()..];
+            continue;
+        }
+        let (run, after) = rest.split_at(rest.find(|ch| !in_run(ch)).unwrap_or(rest.len()));
+        if run.is_ascii() {
+            key.push_str(&run.to_ascii_lowercase());
+        } else {
+            let url::Host::Domain(mapped) = url::Host::parse(&format!("{run}{SUFFIX}")).ok()?
+            else {
+                return None;
+            };
+            key.push_str(mapped.strip_suffix(SUFFIX)?);
+        }
+        rest = after;
+    }
+    Some(key)
 }
 
 /// Repository evidence for validating files a provider wants to create.
@@ -2236,9 +2281,9 @@ fn normalize_provider_assignment_tree(
     }
     let mut new_files = BTreeSet::new();
     for path in &node.new_files {
-        let target = path
+        let (key, target) = path
             .to_str()
-            .filter(|target| !target.chars().any(char::is_control))
+            .filter(|target| is_plain_new_file_name(target))
             .and_then(|target| {
                 safe_missing_new_file_target(
                     new_file_scope.repo,
@@ -2247,23 +2292,35 @@ fn normalize_provider_assignment_tree(
                     new_file_scope.nested_repository_boundaries,
                 )
             })
+            .and_then(|target| Some((portable_path_key(&target)?, target)))
             // A planner never adds private agent context.
-            .filter(|target| {
-                target.components().next().is_none_or(|root| {
-                    let root = root.as_os_str().to_ascii_lowercase();
-                    root != ".agent" && root != ".agents"
+            .filter(|(key, _)| {
+                !key.split('/').any(|component| {
+                    matches!(component, ".agent" | ".agents" | ".git" | ".mars" | ".maco")
                 })
             })
             .with_context(|| {
                 format!(
-                    "{operation} assignment '{id}' cannot create new file '{}': it must be an absent, unprotected repository-relative file below an existing directory",
+                    "{operation} assignment '{id}' cannot create new file '{}': it must be an absent, unprotected repository-relative file with a plain portable name below an existing directory",
                     path.display()
                 )
             })?;
-        let folded = target.to_string_lossy().to_lowercase();
+        if let Some(existing) = file_set.iter().find(|existing| {
+            portable_path_key(existing).is_some_and(|existing| {
+                existing
+                    .strip_prefix(&key)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        }) {
+            anyhow::bail!(
+                "{operation} assignment '{id}' new file '{}' differs only in letter case or Unicode form from '{}'",
+                path.display(),
+                existing.display()
+            );
+        }
         if state
             .new_files
-            .insert(folded, target.clone())
+            .insert(key, target.clone())
             .is_some_and(|earlier| earlier != target)
             || !new_files.insert(target)
         {
@@ -5398,6 +5455,44 @@ mod tests {
                 session.provider_usage().total_tokens
             );
         });
+    }
+
+    #[test]
+    fn new_file_names_are_plain_and_compared_portably() {
+        for name in [
+            "tests/*.py",
+            "tests/[ab]?.py",
+            "tests/ new.py ",
+            " tests/new.py",
+            "tests /new.py",
+            "tests/new\n.py",
+        ] {
+            assert!(!is_plain_new_file_name(name), "{name:?}");
+        }
+        assert!(is_plain_new_file_name("tests/new file-1.py"));
+
+        let key = |path: &str| portable_path_key(Path::new(path));
+        for (left, right) in [
+            ("tests/HELPER.py", "tests/helper.py"),
+            ("tests/\u{e9}.py", "tests/e\u{301}.py"),
+            ("tests/\u{c9}.py", "tests/e\u{301}.py"),
+            ("tests/\u{30ac}.py", "tests/\u{30ab}\u{3099}.py"),
+        ] {
+            assert!(key(left).is_some(), "{left}");
+            assert_eq!(key(left), key(right), "{left} {right}");
+        }
+        for (left, right) in [
+            ("tests/\u{e9}.py", "tests/e.py"),
+            ("tests/a_b.py", "tests/a-b.py"),
+            ("tests/\u{30ab}.py", "tests/\u{30ac}.py"),
+            ("tests/1\u{e9}2.py", "tests/12.py"),
+        ] {
+            assert!(key(left).is_some() && key(right).is_some());
+            assert_ne!(key(left), key(right), "{left} {right}");
+        }
+        assert_eq!(key("Tests/007 A.py").as_deref(), Some("tests/007 a.py"));
+        // A mark with no base letter has no portable form.
+        assert_eq!(key("tests/\u{301}.py"), None);
     }
 
     #[test]

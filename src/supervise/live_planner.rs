@@ -640,4 +640,4 @@ fn planner_reply(
 
 #[cfg(test)]
 #[path = "live_planner/tests.rs"]
-mod tests;
+pub(super) mod tests;

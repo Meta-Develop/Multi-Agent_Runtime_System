@@ -1269,3 +1269,99 @@ fn a_planned_new_test_file_passes_only_the_full_floor() {
     }
     assert!(authenticate(&fixture.repo, &forged).is_err());
 }
+
+/// One planner Worker that edits `tools/report.py` and creates a test. The tag
+/// is empty because the floor does not authenticate; `check_candidate` does.
+fn planned_scope(repo: &Path) -> (Vec<OrchestratorAssignment>, Contract) {
+    let plan = lower(repo, "tools/report.py", "Fix tools/report.py.");
+    let mut execution = plan
+        .assignments
+        .into_iter()
+        .find(|assignment| assignment.phase == AssignmentPhase::Execution)
+        .expect("execution Worker");
+    execution.assigned_paths = paths(&["tools/report.py", "tools/test_report.py"]);
+    execution.notes = None;
+    let contract = Contract {
+        paths: words(&["tools/report.py", "tools/test_report.py"]),
+        execution_assignment: AssignmentBinding::from_assignment(&execution).expect("binding"),
+        planning_assignment: None,
+        planner: Some(PlannerBinding {
+            run_id: "planned-floor".to_string(),
+            new_files: words(&["tools/test_report.py"]),
+            assignment_set_sha256: assignment_set_sha256(std::slice::from_ref(&execution))
+                .expect("assignment set"),
+            tag: String::new(),
+        }),
+    };
+    execution.notes = Some(format!(
+        "{PREFIX}{}",
+        json!({"verification_contract": {"kind": KIND, "contract": contract}})
+    ));
+    (vec![execution], contract)
+}
+
+#[test]
+fn a_planned_new_file_must_exist_as_a_regular_file() {
+    const SOURCE: &str = "tools/report.py";
+    const NEW_TEST: &str = "tools/test_report.py";
+    const COMPILE: [&str; 4] = ["python3", "-m", "py_compile", SOURCE];
+    let check = |journal: &Journal, changed: &[&str]| {
+        let (assignments, contract) = planned_scope(&journal.repo);
+        verify_candidate(
+            &contract,
+            &assignments,
+            &assignments[0],
+            &journal.repo,
+            &paths(changed),
+            Some(&journal.evidence()),
+            &passed(&COMPILE),
+        )
+    };
+    let edited = |repo: &Path| {
+        let mut journal = Journal::new(repo);
+        journal.edit(SOURCE, "print('fixed')\n");
+        journal
+    };
+
+    // The journal never mentions the missing file, and every other rule holds.
+    let missing = fixture();
+    let mut journal = edited(&missing.repo);
+    journal.run(&COMPILE, 0);
+    floor(&journal, &[SOURCE, NEW_TEST], &[SOURCE], &passed(&COMPILE))
+        .expect("only the planned new file is missing");
+    let message = error(check(&journal, &[SOURCE]));
+    assert!(
+        message.contains("does not create the planned new file 'tools/test_report.py'"),
+        "{message}"
+    );
+    // A path reported as changed but absent from the candidate is not created.
+    let message = error(check(&journal, &[SOURCE, NEW_TEST]));
+    assert!(
+        message.contains("'tools/test_report.py' is not a regular file"),
+        "{message}"
+    );
+
+    // Neither a directory nor a link replaces the file after its journal record.
+    let mut journal = edited(&missing.repo);
+    journal.edit(NEW_TEST, "def test_report():\n    pass\n");
+    journal.run(&COMPILE, 0);
+    let created = missing.repo.join(NEW_TEST);
+    check(&journal, &[SOURCE, NEW_TEST]).expect("edited source and created test");
+    fs::remove_file(&created).expect("remove test");
+    fs::create_dir(&created).expect("directory in place of the test");
+    let message = error(check(&journal, &[SOURCE, NEW_TEST]));
+    assert!(
+        message.contains("'tools/test_report.py' is not a regular file"),
+        "{message}"
+    );
+    #[cfg(unix)]
+    {
+        fs::remove_dir(&created).expect("remove directory");
+        std::os::unix::fs::symlink("report.py", &created).expect("link in place of the test");
+        let message = error(check(&journal, &[SOURCE, NEW_TEST]));
+        assert!(
+            message.contains("'tools/test_report.py' is not a regular file"),
+            "{message}"
+        );
+    }
+}

@@ -531,6 +531,9 @@ fn verify_candidate(
         "executed assignment differs from its post-work verification contract"
     );
     let binding = crate::safe_state::DirectoryBindingGuard::bind(worktree)?;
+    if let Some(planner) = &contract.planner {
+        verify_new_files(&planner.new_files, worktree, changed)?;
+    }
     verify_floor(
         &contract.paths,
         worktree,
@@ -539,6 +542,22 @@ fn verify_candidate(
         journal,
         |path| Ok(observed_path_digest(&binding, path)?.0),
     )
+}
+
+/// A Worker must create every file that its planner scope adds. The floor below
+/// also reads each changed path without following links in its parents.
+fn verify_new_files(new_files: &[String], worktree: &Path, changed: &[PathBuf]) -> Result<()> {
+    for new_file in new_files {
+        ensure!(
+            changed.iter().any(|path| path == Path::new(new_file)),
+            "the candidate does not create the planned new file '{new_file}'"
+        );
+        ensure!(
+            fs::symlink_metadata(worktree.join(new_file)).is_ok_and(|metadata| metadata.is_file()),
+            "the planned new file '{new_file}' is not a regular file in the candidate"
+        );
+    }
+    Ok(())
 }
 
 fn enforce(result: Result<()>, paths: &[PathBuf], report: &mut OrchestratorReviewReport) -> bool {
