@@ -127,9 +127,8 @@ cancellation, console window selection and system-directory resolution.
 The anchored checkpoint storage and ACL checks are in
 `src/first_run/store.rs`. These need native validation on a Windows 10 or
 11 host with an ordinary (non-root) default guest user, systemd enabled in
-`/etc/wsl.conf`, lingering enabled, Git with `rev-parse --path-format`,
-`/usr/bin/python3`, and a release build of the same revision installed in
-the guest. Use a dedicated fixture checkout on a
+`/etc/wsl.conf`, lingering enabled, Git, `/usr/bin/python3`, and a release
+build of the same revision installed in the guest. Use a dedicated fixture checkout on a
 Windows drive, for example `C:\fixtures\mars-qualification`, that the
 guest reaches as `/mnt/c/fixtures/mars-qualification`.
 

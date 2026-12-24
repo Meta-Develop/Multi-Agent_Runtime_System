@@ -9,8 +9,7 @@ for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
     os.environ.pop(name, None)
 
 output = subprocess.check_output(
-    ["/usr/bin/git", "rev-parse", "--path-format=absolute", "--show-toplevel",
-     "--absolute-git-dir", "--git-common-dir"],
+    ["/usr/bin/git", "rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir"],
 )
 top, gitdir, common = output[:-1].split(b"\n")
 if top != os.fsencode(sys.argv[1]):
