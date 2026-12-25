@@ -1344,6 +1344,27 @@ print(json.dumps(body))
     }
 
     #[test]
+    fn parse_vm_network_profile_defaults_to_egress_and_refuses_duplicates() {
+        // Missing network_profile keeps Lima's user-mode network (egress).
+        assert_eq!(
+            parse_vm_network_profile("created_by=mars-macos-setup\n").unwrap(),
+            "egress"
+        );
+        assert_eq!(parse_vm_network_profile("").unwrap(), "egress");
+        // Explicit none and unknown values are preserved verbatim.
+        assert_eq!(
+            parse_vm_network_profile("network_profile=none\n").unwrap(),
+            "none"
+        );
+        assert_eq!(
+            parse_vm_network_profile("network_profile = custom \n").unwrap(),
+            "custom"
+        );
+        // A duplicate network_profile key is refused.
+        assert!(parse_vm_network_profile("network_profile=none\nnetwork_profile=egress\n").is_err());
+    }
+
+    #[test]
     fn validate_lima_guest_isolation_rejects_shared_fstypes_host_paths_and_agent_sock() {
         let mid = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
         let ok = serde_json::json!({
