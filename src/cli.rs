@@ -3310,7 +3310,10 @@ fn run_supervise_command(
                         }
                         #[cfg(not(target_os = "linux"))]
                         {
-                            None
+                            Err(anyhow::anyhow!(
+                                "primary '{}' executable qualification is unavailable on this platform",
+                                options.runtime.as_str()
+                            ))
                         }
                     },
                 )?;
@@ -4545,18 +4548,18 @@ fn resolve_resume_primary_runtime_bin_with<F>(
     qualify: F,
 ) -> Result<Option<PathBuf>>
 where
-    F: FnOnce(&Path) -> Option<PathBuf>,
+    F: FnOnce(&Path) -> Result<PathBuf>,
 {
     let Some(supplied) = supplied_runtime_bin else {
         return Ok(None);
     };
     if ordinary_resume && runtime != supervise::SupervisorRuntime::Fake {
-        let Some(qualified) = qualify(supplied) else {
-            bail!(
+        let qualified = qualify(supplied).with_context(|| {
+            format!(
                 "failed to qualify primary '{}' executable for runtime binding",
                 runtime.as_str()
-            );
-        };
+            )
+        })?;
         if supplied.is_absolute() && qualified.as_os_str() != supplied.as_os_str() {
             bail!(
                 "runtime executable must be an absolute canonical path without symlinks: {}",
@@ -4620,7 +4623,7 @@ fn plan_explicit_runtime_executable_binding(
     normal_intake_selected: bool,
     raw_runtime_bin: Option<&Path>,
     additional_runtime_bins: &[(supervise::SupervisorRuntime, PathBuf)],
-    resolve_non_codex_primary: impl FnOnce() -> Option<PathBuf>,
+    resolve_non_codex_primary: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<DiscoveredRuntimeBindingPlan> {
     let mut seen = Vec::with_capacity(additional_runtime_bins.len());
     for (runtime, _) in additional_runtime_bins {
@@ -4670,7 +4673,7 @@ fn plan_explicit_runtime_executable_binding(
 #[cfg(any(target_os = "linux", test))]
 fn plan_discovered_runtime_executable_binding(
     primary_runtime: supervise::SupervisorRuntime,
-    qualified_primary: Option<PathBuf>,
+    qualified_primary: Result<PathBuf>,
     mut discovered: Vec<(supervise::SupervisorRuntime, PathBuf)>,
     normal_intake_selected: bool,
     explicit_adapter_runtime_bin: bool,
@@ -4680,17 +4683,18 @@ fn plan_discovered_runtime_executable_binding(
         discovered.retain(|(runtime, _)| allowed.contains(runtime.as_str()));
     }
     match qualified_primary {
-        Some(primary) => Ok(Some((primary, discovered))),
-        None if normal_intake_selected
-            || explicit_adapter_runtime_bin
-            || !discovered.is_empty() =>
+        Ok(primary) => Ok(Some((primary, discovered))),
+        Err(error)
+            if normal_intake_selected || explicit_adapter_runtime_bin || !discovered.is_empty() =>
         {
-            bail!(
-                "failed to qualify primary '{}' executable for runtime binding",
-                primary_runtime.as_str()
-            )
+            Err(error).with_context(|| {
+                format!(
+                    "failed to qualify primary '{}' executable for runtime binding",
+                    primary_runtime.as_str()
+                )
+            })
         }
-        None => Ok(None),
+        Err(_) => Ok(None),
     }
 }
 
@@ -4991,54 +4995,52 @@ fn resolve_primary_runtime_executable(
     runtime: supervise::SupervisorRuntime,
     supplied_runtime_bin: Option<&Path>,
     default_codex_bin: &Path,
-) -> Option<PathBuf> {
+) -> Result<PathBuf> {
     use supervise::SupervisorRuntime;
     if let Some(supplied) = supplied_runtime_bin {
         return match runtime {
             SupervisorRuntime::DeepSeek => {
-                crate::runtime_adapter::deepseek::resolve_configured_executable(Some(
+                let path = crate::runtime_adapter::deepseek::resolve_configured_executable(Some(
                     supplied.as_os_str(),
-                ))
-                .ok()
-                .and_then(|path| qualified_external_executable(&path))
+                ))?;
+                qualified_external_executable(&path).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "configured '{}' executable is not a qualified external program",
+                        runtime.as_str()
+                    )
+                })
             }
             SupervisorRuntime::Grok => {
-                crate::runtime_adapter::grok::resolve_configured_grok_executable(Some(
+                let path = crate::runtime_adapter::grok::resolve_configured_grok_executable(Some(
                     supplied.as_os_str(),
-                ))
-                .ok()
-                .and_then(|path| {
-                    crate::external_agent::qualify_runtime_executable_for_selection(
-                        runtime, &path, repo,
-                    )
-                    .ok()
-                })
+                ))?;
+                crate::external_agent::qualify_runtime_executable_for_selection(
+                    runtime, &path, repo,
+                )
             }
             SupervisorRuntime::ClaudeCode => {
-                crate::runtime_adapter::claude::resolve_configured_claude_executable(Some(
-                    supplied.as_os_str(),
-                ))
-                .ok()
-                .and_then(|path| {
-                    crate::external_agent::qualify_runtime_executable_for_selection(
-                        runtime, &path, repo,
-                    )
-                    .ok()
-                })
+                let path = crate::runtime_adapter::claude::resolve_configured_claude_executable(
+                    Some(supplied.as_os_str()),
+                )?;
+                crate::external_agent::qualify_runtime_executable_for_selection(
+                    runtime, &path, repo,
+                )
             }
             SupervisorRuntime::Cursor | SupervisorRuntime::GeminiCli => {
                 if supplied.is_absolute() {
                     crate::external_agent::qualify_runtime_executable_for_selection(
                         runtime, supplied, repo,
                     )
-                    .ok()
                 } else {
-                    resolve_executable_in_standard_paths(supplied).and_then(|path| {
-                        crate::external_agent::qualify_runtime_executable_for_selection(
-                            runtime, &path, repo,
+                    let path = resolve_executable_in_standard_paths(supplied).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "no qualified '{}' executable found in standard search paths",
+                            runtime.as_str()
                         )
-                        .ok()
-                    })
+                    })?;
+                    crate::external_agent::qualify_runtime_executable_for_selection(
+                        runtime, &path, repo,
+                    )
                 }
             }
             SupervisorRuntime::Codex => {
@@ -5047,19 +5049,34 @@ fn resolve_primary_runtime_executable(
                     supplied,
                     repo,
                 )
-                .ok()
             }
             SupervisorRuntime::Antigravity | SupervisorRuntime::Vibe => {
-                resolve_executable_in_standard_paths(supplied)
+                resolve_executable_in_standard_paths(supplied).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no qualified '{}' executable found in standard search paths",
+                        runtime.as_str()
+                    )
+                })
             }
-            SupervisorRuntime::Fake => None,
+            SupervisorRuntime::Fake => bail!("fake runtime has no external executable"),
         };
     }
     match runtime {
         SupervisorRuntime::Codex => {
-            qualify_ambient_cam_runtime_executable(repo, runtime, Some(default_codex_bin)).ok()
+            qualify_ambient_cam_runtime_executable(repo, runtime, Some(default_codex_bin))
         }
-        _ => resolve_secondary_runtime_executable(repo, runtime),
+        SupervisorRuntime::Grok
+        | SupervisorRuntime::ClaudeCode
+        | SupervisorRuntime::Cursor
+        | SupervisorRuntime::GeminiCli => {
+            qualify_ambient_cam_runtime_executable(repo, runtime, None)
+        }
+        _ => resolve_secondary_runtime_executable(repo, runtime).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no qualified '{}' executable found in configured or standard search paths",
+                runtime.as_str()
+            )
+        }),
     }
 }
 
@@ -9632,7 +9649,7 @@ mod cli_integration_tests {
             true,
             Some(&codex),
             &[(SupervisorRuntime::Antigravity, agy.clone())],
-            || Some(claude.clone()),
+            || Ok(claude.clone()),
         )?;
         assert_eq!(primary, claude);
         assert_eq!(
@@ -9676,19 +9693,32 @@ mod cli_integration_tests {
             vec![(SupervisorRuntime::Antigravity, agy.clone())]
         );
 
-        // Failing to qualify the winning non-Codex primary fails closed.
+        // Failing to qualify the winning non-Codex primary fails closed and
+        // preserves the underlying qualification refusal reason.
         let qualify_err = plan_explicit_runtime_executable_binding(
             None,
-            SupervisorRuntime::ClaudeCode,
+            SupervisorRuntime::GeminiCli,
             true,
             Some(&codex),
             &[(SupervisorRuntime::Antigravity, agy.clone())],
-            || None,
+            || {
+                Err(
+                    anyhow::anyhow!("Gemini bootstrap requires pinned MARS_GEMINI_NODE_BIN")
+                        .context("runtime adapter executable qualification refused"),
+                )
+            },
         )
         .expect_err("unqualified non-Codex primary must fail closed");
-        assert!(qualify_err
-            .to_string()
-            .contains("failed to qualify primary 'claude-code'"));
+        let rendered = format!("{qualify_err:#}");
+        assert!(rendered.contains("failed to qualify primary 'gemini-cli'"));
+        assert!(
+            rendered.contains("runtime adapter executable qualification refused"),
+            "missing qualification refusal context: {rendered}"
+        );
+        assert!(
+            rendered.contains("Gemini bootstrap requires pinned MARS_GEMINI_NODE_BIN"),
+            "missing underlying qualification cause: {rendered}"
+        );
 
         // Explicit `--runtime` without `--runtime-bin` still refuses
         // `--additional-runtime-bin` with the original contract error.
@@ -9698,7 +9728,7 @@ mod cli_integration_tests {
             false,
             None,
             &[(SupervisorRuntime::Antigravity, agy.clone())],
-            || Some(claude.clone()),
+            || Ok(claude.clone()),
         )
         .expect_err("explicit --runtime without --runtime-bin must fail");
         assert!(missing_bin_err
@@ -9714,7 +9744,7 @@ mod cli_integration_tests {
             true,
             None,
             &[(SupervisorRuntime::ClaudeCode, claude.clone())],
-            || Some(claude.clone()),
+            || Ok(claude.clone()),
         )
         .expect_err("automatic intake without --runtime-bin must refuse --additional-runtime-bin");
         assert!(intake_missing_bin_err
@@ -9731,7 +9761,7 @@ mod cli_integration_tests {
                 (SupervisorRuntime::ClaudeCode, claude.clone()),
                 (SupervisorRuntime::ClaudeCode, agy),
             ],
-            || None,
+            || Err(anyhow::anyhow!("duplicate check runs first")),
         )
         .expect_err("duplicate additional runtime entries must fail closed");
         assert!(dup_err.to_string().contains("is duplicated"));
@@ -10248,7 +10278,7 @@ mod cli_integration_tests {
         assert_eq!(
             plan_discovered_runtime_executable_binding(
                 supervise::SupervisorRuntime::Codex,
-                Some(codex_primary.clone()),
+                Ok(codex_primary.clone()),
                 Vec::new(),
                 false,
                 false,
@@ -10274,7 +10304,7 @@ mod cli_integration_tests {
         assert_eq!(
             plan_discovered_runtime_executable_binding(
                 supervise::SupervisorRuntime::Codex,
-                Some(codex_primary.clone()),
+                Ok(codex_primary.clone()),
                 discovered_mix.clone(),
                 false,
                 false,
@@ -10288,7 +10318,7 @@ mod cli_integration_tests {
         assert_eq!(
             plan_discovered_runtime_executable_binding(
                 supervise::SupervisorRuntime::Codex,
-                Some(codex_primary.clone()),
+                Ok(codex_primary.clone()),
                 discovered_mix.clone(),
                 false,
                 false,
@@ -10304,20 +10334,27 @@ mod cli_integration_tests {
             ))
         );
         // Missing/unqualified primary fails closed for normal intake, explicit
-        // adapter --runtime-bin, or non-empty discovered secondaries, and defers
-        // to downstream qualification only when none of those require binding.
-        assert!(plan_discovered_runtime_executable_binding(
-            supervise::SupervisorRuntime::Codex,
-            None,
+        // adapter --runtime-bin, or non-empty discovered secondaries (preserving
+        // the underlying qualification refusal reason), and defers to downstream
+        // qualification only when none of those require binding.
+        let gemini_refusal = plan_discovered_runtime_executable_binding(
+            supervise::SupervisorRuntime::GeminiCli,
+            Err(anyhow::anyhow!("missing Gemini pin env vars")
+                .context("runtime adapter executable qualification refused")),
             Vec::new(),
             true,
             false,
             None,
         )
-        .is_err());
+        .expect_err("normal intake primary qualification refusal must fail closed");
+        let gemini_refusal_text = format!("{gemini_refusal:#}");
+        assert!(gemini_refusal_text
+            .contains("failed to qualify primary 'gemini-cli' executable for runtime binding"));
+        assert!(gemini_refusal_text.contains("runtime adapter executable qualification refused"));
+        assert!(gemini_refusal_text.contains("missing Gemini pin env vars"));
         assert!(plan_discovered_runtime_executable_binding(
             supervise::SupervisorRuntime::ClaudeCode,
-            None,
+            Err(anyhow::anyhow!("claude qualification refused")),
             Vec::new(),
             false,
             true,
@@ -10326,7 +10363,7 @@ mod cli_integration_tests {
         .is_err());
         assert!(plan_discovered_runtime_executable_binding(
             supervise::SupervisorRuntime::Codex,
-            None,
+            Err(anyhow::anyhow!("codex qualification refused")),
             discovered_mix,
             false,
             false,
@@ -10336,7 +10373,7 @@ mod cli_integration_tests {
         assert_eq!(
             plan_discovered_runtime_executable_binding(
                 supervise::SupervisorRuntime::Codex,
-                None,
+                Err(anyhow::anyhow!("deferred primary qualification")),
                 Vec::new(),
                 false,
                 false,
@@ -10386,11 +10423,15 @@ mod cli_integration_tests {
             let search_dirs = vec![canonical_dir.clone()];
 
             // Ordinary resume normalizes a resolvable bare override to its canonical path.
+            let qualify_in_dirs = |supplied: &Path| {
+                resolve_executable_in_dirs(supplied, &search_dirs)
+                    .ok_or_else(|| anyhow::anyhow!("executable did not pass qualification"))
+            };
             let normalized = resolve_resume_primary_runtime_bin_with(
                 supervise::SupervisorRuntime::ClaudeCode,
                 Some(Path::new("claude")),
                 true,
-                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+                qualify_in_dirs,
             )
             .expect("ordinary resume normalizes qualified bare executable");
             assert_eq!(normalized, Some(claude_bin.clone()));
@@ -10402,7 +10443,7 @@ mod cli_integration_tests {
                 supervise::SupervisorRuntime::Vibe,
                 Some(&claude_bin),
                 true,
-                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+                qualify_in_dirs,
             )
             .expect("ordinary resume accepts canonical absolute path");
             assert_eq!(canonical_resume, Some(claude_bin.clone()));
@@ -10413,7 +10454,7 @@ mod cli_integration_tests {
                 supervise::SupervisorRuntime::Vibe,
                 Some(&alias),
                 true,
-                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+                qualify_in_dirs,
             )
             .expect_err("ordinary resume must reject symlinked absolute primary alias");
             assert!(
@@ -10427,7 +10468,7 @@ mod cli_integration_tests {
                 supervise::SupervisorRuntime::Vibe,
                 Some(&dot_path),
                 true,
-                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+                qualify_in_dirs,
             )
             .expect_err("ordinary resume must reject noncanonical dot-segment primary path");
             assert!(
@@ -10442,7 +10483,7 @@ mod cli_integration_tests {
                 supervise::SupervisorRuntime::ClaudeCode,
                 Some(Path::new("claude")),
                 false,
-                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+                qualify_in_dirs,
             )
             .expect("explicit resume preserves raw override");
             assert_eq!(explicit, Some(PathBuf::from("claude")));
@@ -10455,18 +10496,22 @@ mod cli_integration_tests {
                 supervise::SupervisorRuntime::ClaudeCode,
                 Some(Path::new("claude")),
                 true,
-                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+                qualify_in_dirs,
             )
             .expect_err("group-writable bare override must fail qualification on resume");
             assert!(
                 bare_err.to_string().contains("failed to qualify primary"),
                 "unexpected error: {bare_err:#}"
             );
+            assert!(
+                format!("{bare_err:#}").contains("executable did not pass qualification"),
+                "missing qualification cause: {bare_err:#}"
+            );
             let abs_err = resolve_resume_primary_runtime_bin_with(
                 supervise::SupervisorRuntime::ClaudeCode,
                 Some(&claude_bin),
                 true,
-                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+                qualify_in_dirs,
             )
             .expect_err("group-writable canonical path must fail qualification on resume");
             assert!(
@@ -10479,7 +10524,11 @@ mod cli_integration_tests {
                 supervise::SupervisorRuntime::Fake,
                 Some(Path::new("fake-bin")),
                 true,
-                |_| None,
+                |_| {
+                    Err(anyhow::anyhow!(
+                        "fake runtime must not invoke qualification"
+                    ))
+                },
             )
             .expect("Fake runtime skips external qualification");
             assert_eq!(fake, Some(PathBuf::from("fake-bin")));
