@@ -46,6 +46,15 @@ No real prices ship with that template.
 
 ## Host
 
+Start with `mars setup detect` (or `mars setup --json detect`) for an automatic,
+read-only prerequisite check on Linux, macOS and Windows. It inspects the
+systemd user session, cgroup v2 delegation, Git and provider CLIs on Linux;
+Git, `limactl` and the `mars-linux` Lima record on macOS without starting the
+VM or the VM bridge; and the system `wsl.exe` and WSL2 distribution on Windows
+without starting a distribution. It records `DetectPrerequisites` in the
+first-run checkpoint with numbered remedies, including any required OS
+approval or restart; see [first-run setup](FIRST_RUN_SETUP.md#automatic-prerequisite-detection).
+
 Run `mars doctor --repo PATH` (or add `--json`) for read-only host and storage
 diagnostics. The original eleven host prerequisite rows are followed by ten
 storage and WSL rows covering mounts, DrvFs metadata and POSIX modes, control
@@ -229,10 +238,13 @@ Pass goals to the wrapper through `run --from-goal` to enter this scope.
 A `/mnt/<drive>` repository emits a structured **DrvFs/9p Git overhead** warning.
 Follow the Option A layout in the [storage policy](#stateless-wsl2-storage-policy--5-gib):
 canonical repositories and retained payloads on Windows NVMe, with private
-Linux control roots. Managed worktrees on private Linux storage are an
-**interim** layout: [#1144](https://github.com/Meta-Develop/Multi-Agent_Runtime_System/issues/1144)
-requires guarded managed worktrees on Windows NVMe, which the route currently
-refuses. [Option A'](#optional-option-a-disposable-cargo-scratch-vhd)
+Linux control roots. Managed worktrees may live either on a **guarded Windows
+drive** (`--worktree-root /mnt/<drive>/...`, the #1144 primary layout) or on an
+explicit **Linux ext4** root; see
+[supervised child worktree placement](#supervised-child-worktree-placement).
+A Windows-drive worktree root emits a `drvfs_worktree_root` warning and is
+admitted only by `mars wsl exec` after its read-only guest probe; the Python
+launcher refuses it. [Option A'](#optional-option-a-disposable-cargo-scratch-vhd)
 adds a separate disposable ext4 VHD for Cargo targets. Review the performance warning
 alongside `mars doctor` storage/permission results before a writable run.
 
@@ -284,11 +296,12 @@ That exception still counts toward the root budget, needs the retention policy
 below, and must pass the same Linux filesystem/UID/mode checks; it is not a
 license for repository copies, build trees, or bulk logs. Prefer separately
 mounted persistent state so its growth cannot consume the OS budget.
-Keep canonical repositories, bulk temporary files/logs, and retained payload
-artifacts on Windows NVMe through `/mnt/<drive>`. Writable supervision uses
-private Linux child checkouts. Put those checkouts on a separate Linux mount to
-keep them outside the distro root budget. Place ordinary Cargo targets on Windows
-NVMe for the Option A measurement. Monitor both root usage
+Keep canonical repositories, managed worktrees, bulk temporary files/logs, and
+retained payload artifacts on Windows NVMe through `/mnt/<drive>`. Managed
+worktrees use a guarded Windows-drive `--worktree-root`; an explicit Linux ext4
+root remains supported and belongs on a separate Linux mount, outside the distro
+root budget. Place ordinary Cargo targets on Windows NVMe for the Option A
+measurement. Monitor both root usage
 and the host VHD's allocated size: deleting guest files does not automatically
 shrink a previously grown host VHD. `mars doctor` only reports the guest used-byte
 budget; it never compacts, discards, or repairs storage.
@@ -302,8 +315,20 @@ options = "metadata,umask=077,uid=1000,gid=1000"
 ```
 
 Verify `id -u` and `id -g` match the configured UID/GID; 1000 is an example.
-Arrange any required WSL configuration restart separately after stopping work.
-These options do not establish the required systemd user session.
+`metadata` makes `chmod` and ownership take effect on DrvFs, and `umask=077`
+removes group and other permissions; `fmask=077,dmask=077` is an accepted
+equivalent. A Windows-drive `--worktree-root` is refused without `metadata`,
+with a read-only mount, with repeated or unparsable masks, or when either
+effective mask exposes group or other permissions. Arrange any required WSL
+configuration restart (`wsl.exe --terminate <distro>`) separately after stopping
+work. These options do not establish the required systemd user session.
+
+| Data | Location | Retention |
+| --- | --- | --- |
+| Canonical repositories and managed worktrees | Windows NVMe via `/mnt/<drive>` (worktrees: guarded `--worktree-root`), or an explicit Linux ext4 worktree root | Repositories are user data; worktrees follow their recorded lifecycle (`mars worktree` GC/sweep) |
+| `state_root` and `repository_state_root` (`--state-dir`) | Owner-private persistent **Linux** filesystem, never DrvFs | Resolved run evidence at least 30 days after resolution; unresolved runs, claims, WAL, keys and bindings indefinitely |
+| Machine-global runtime root (`--machine-global-runtime-root-id`) | `/run/user/<uid>` (Linux tmpfs), never DrvFs | Transient; lost with the runtime session |
+| `CARGO_TARGET_DIR` | Windows NVMe, or the Option A' scratch VHD | Disposable |
 
 Persistent Linux repository control state is a separate storage scope. Put
 `state_root` (machine-global claims/retention) and `repository_state_root`
@@ -322,6 +347,34 @@ Windows payload artifacts have their own project retention policy and must not
 be mistaken for the Linux control state that tracks them.
 
 ### Supervised child worktree placement
+
+Two placements are supported in WSL2:
+
+- **Guarded Windows-drive worktrees** (#1144 primary layout):
+  `--worktree-root /mnt/i/mars-worktrees/project`. The canonical repository and
+  its managed worktrees stay on Windows NVMe while `--state-dir`
+  (`repository_state_root`), `state_root` and the machine-global runtime root
+  stay on Linux filesystems. Create the root inside WSL with
+  `install -d -m 0700 /mnt/i/mars-worktrees/project` after enabling the
+  `metadata,umask=077` automount options above. The route requires the global
+  `--state-dir`, the forwarded machine-global config and runtime root ID for
+  `run`, the lowercase guest `/mnt/<drive>/...` spelling below the drive root,
+  and separation from the repository and `--state-dir`. Before launch,
+  `mars wsl exec` runs a read-only guest probe and refuses a root that is
+  missing, reached through a symlink, not owned by the WSL user with mode
+  `0700`, on a bind-mount alias, or on a DrvFs mount without `metadata` or with
+  group/other permissions. The guest MARS verifies the same mount options,
+  owner, mode and bind-mount aliases again for every managed worktree. Control
+  state and the invocation runtime are never admitted on DrvFs.
+  `renameat2(RENAME_NOREPLACE/RENAME_EXCHANGE)` and `O_TMPFILE` remain
+  unsupported on DrvFs; operations that need them fail closed rather than fall
+  back. Git and test throughput over 9p is slower; complete the live
+  Windows-drive qualification in
+  [docs/qualification/windows-wsl2.md](qualification/windows-wsl2.md) before
+  relying on it.
+- **Linux ext4 worktrees**: `--worktree-root /srv/fast/worktrees/project` on a
+  native Linux filesystem, preferably a separate mount outside the distro root
+  budget. This placement needs no DrvFs options and is faster for Git and Cargo.
 
 Pass `--worktree-root /srv/fast/worktrees/project` to `mars run --dry-run` and
 `run`, or set `MARS_SUPERVISE_WORKTREE_ROOT` in their environment.

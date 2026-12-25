@@ -131,6 +131,10 @@ impl Mount {
                     .flat_map(|v| v.split(';'))
                     .any(|v| v == "aname=drvfs"))
     }
+    /// See [`guarded_drvfs_worktree_options`].
+    pub(crate) fn guarded_drvfs_worktree_options(&self) -> Result<(), String> {
+        guarded_drvfs_worktree_options(self.options())
+    }
 }
 #[derive(Debug, Clone, Serialize)]
 struct RepositoryMount {
@@ -511,6 +515,66 @@ fn options(m: &Mount) -> DrvfsOptions {
         dmask: value("dmask="),
     }
 }
+/// Why DrvFs mount options cannot hold managed worktrees, or `Ok` when they
+/// keep owner-only POSIX metadata. `options` are raw mount and superblock
+/// option strings; WSL nests 9p superblock options with `;`.
+///
+/// Requires exactly one `metadata` (so `chmod` and owners take effect), no
+/// `nometadata`, a writable mount, and restrictive effective file and
+/// directory masks: `fmask`/`dmask` override `umask`, and both effective
+/// masks must clear every group and other permission bit. Repeated or
+/// unparsable masks are ambiguous and refused. This is the fail-closed form
+/// of doctor's `drvfs_permissions` mount criteria; owner and mode of the
+/// directory itself are verified separately.
+pub(crate) fn guarded_drvfs_worktree_options<'a>(
+    options: impl IntoIterator<Item = &'a str>,
+) -> Result<(), String> {
+    let tokens: Vec<&str> = options
+        .into_iter()
+        .flat_map(|option| option.split([',', ';']))
+        .collect();
+    let metadata = tokens.iter().filter(|token| **token == "metadata").count();
+    if metadata != 1 || tokens.contains(&"nometadata") {
+        return Err(
+            "the DrvFs mount must enable the metadata option exactly once so owner and mode bits take effect"
+                .into(),
+        );
+    }
+    if tokens.contains(&"ro") {
+        return Err("the DrvFs mount is read-only".into());
+    }
+    let mask = |key: &str| -> Result<Option<u32>, String> {
+        let values: Vec<&str> = tokens
+            .iter()
+            .filter_map(|token| token.strip_prefix(key))
+            .collect();
+        match values.as_slice() {
+            [] => Ok(None),
+            [value]
+                if !value.is_empty()
+                    && value.len() <= 4
+                    && value.bytes().all(|byte| matches!(byte, b'0'..=b'7')) =>
+            {
+                u32::from_str_radix(value, 8)
+                    .map(Some)
+                    .map_err(|_| format!("the DrvFs {key} value is invalid"))
+            }
+            [_] => Err(format!("the DrvFs {key} value is invalid")),
+            _ => Err(format!("the DrvFs {key} option is repeated")),
+        }
+    };
+    let umask = mask("umask=")?;
+    let fmask = mask("fmask=")?.or(umask);
+    let dmask = mask("dmask=")?.or(umask);
+    match (fmask, dmask) {
+        (Some(fmask), Some(dmask)) if fmask & 0o077 == 0o077 && dmask & 0o077 == 0o077 => Ok(()),
+        _ => Err(
+            "the DrvFs mount exposes group or other permissions; mount it with umask=077 (or fmask=077,dmask=077)"
+                .into(),
+        ),
+    }
+}
+
 fn permission_status(p: &DrvfsPermissions) -> Status {
     if p.mounts.is_empty() {
         return Status::Pass;
@@ -1986,6 +2050,46 @@ mod tests {
             }],
         }
     }
+    #[test]
+    fn host_storage_guarded_drvfs_worktree_options_fail_closed() {
+        for safe in [
+            "rw,metadata,umask=077",
+            "rw,aname=drvfs;path=I:;metadata;uid=1000;gid=1000;umask=077",
+            "rw,metadata,umask=0077",
+            "rw,metadata,fmask=077,dmask=077",
+            "rw,metadata,umask=022,fmask=177,dmask=077",
+        ] {
+            assert_eq!(
+                mount("9p", safe).guarded_drvfs_worktree_options(),
+                Ok(()),
+                "{safe}"
+            );
+        }
+        for (unsafe_options, expected) in [
+            ("rw,umask=077", "metadata"),
+            ("rw,metadata,metadata,umask=077", "metadata"),
+            ("rw,metadata,nometadata,umask=077", "metadata"),
+            ("ro,metadata,umask=077", "read-only"),
+            ("rw,metadata", "group or other"),
+            ("rw,metadata,umask=022", "group or other"),
+            ("rw,metadata,umask=077,fmask=000", "group or other"),
+            ("rw,metadata,umask=077,dmask=070", "group or other"),
+            ("rw,metadata,fmask=077", "group or other"),
+            ("rw,metadata,umask=077,umask=077", "repeated"),
+            ("rw,metadata,umask=bad", "invalid"),
+            ("rw,metadata,umask=", "invalid"),
+            ("rw,metadata,umask=000077", "invalid"),
+        ] {
+            let refusal = mount("drvfs", unsafe_options)
+                .guarded_drvfs_worktree_options()
+                .expect_err(unsafe_options);
+            assert!(refusal.contains(expected), "{unsafe_options}: {refusal}");
+        }
+        // Mount and superblock options are evaluated together.
+        assert!(guarded_drvfs_worktree_options(["rw", "metadata;umask=077"]).is_ok());
+        assert!(guarded_drvfs_worktree_options(["rw,metadata", "metadata;umask=077"]).is_err());
+    }
+
     #[test]
     fn host_storage_drvfs_options_and_safe_index_permissions() {
         let p = permissions(
