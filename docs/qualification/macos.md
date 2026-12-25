@@ -1049,8 +1049,14 @@ MARS_LIMA_CAM_PROVIDER=claude-code MARS_LIMA_CAM_NETWORK_PROFILE=egress \
 
 The `lima_cam` observation reports the provider, a binding digest, selection
 revision and the catalog digest when available. `doctor` observes the catalog
-once and checks the metadata channel. Execution separately checks the relay
-at admission and again before releasing a child.
+once and checks the metadata channel. For Claude it also reports
+`host_broker_state` (host sign-in custody: `host-ready`,
+`host-sign-in-required`, `catalog-unobserved` or `offline`), the relay
+deadline and whether the guest resolves exactly one private IPv4
+`host.lima.internal` relay route. `vm_execution_ready` is true only when all
+three hold. `doctor` opens no relay listener and issues no capability, and it
+never reports account identifiers, paths or tokens. Execution separately checks
+the relay at admission and again before releasing a child.
 
 To run from the host Claude account, select a complete managed Claude OAuth
 vendor home with a current CAM model and effort observation. Install the

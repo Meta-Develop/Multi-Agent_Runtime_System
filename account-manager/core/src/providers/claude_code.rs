@@ -81,6 +81,10 @@ use claude_switch::SwitchFault;
 /// therefore always produces this id.
 const ON_DISK_ACCOUNT_ID: &str = "claude-code-on-disk";
 
+/// Auxiliary model the pinned native Claude client may request beside the
+/// selected primary. Single source for the guest broker and the host VM relay.
+pub const CLAUDE_MANAGED_AUXILIARY_MODEL: &str = "claude-haiku-4-5-20251001";
+
 #[cfg(test)]
 #[derive(Clone)]
 struct TestPathHook(std::sync::Arc<dyn Fn(&Path) + Send + Sync>);

@@ -66,7 +66,7 @@ const MAX_BROKER_EXCHANGES: usize = 4_096;
 const MAX_BROKER_SSE_EVENTS: usize = 100_000;
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) const CLAUDE_MANAGED_PRIMARY_MODEL: &str = "claude-sonnet-4-6";
-pub(crate) const CLAUDE_MANAGED_AUXILIARY_MODEL: &str = "claude-haiku-4-5-20251001";
+pub(crate) use coding_agent_manager_lib::providers::claude_code::CLAUDE_MANAGED_AUXILIARY_MODEL;
 #[cfg(any(target_os = "linux", test))]
 const LOCAL_HEAD_RESPONSE: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";

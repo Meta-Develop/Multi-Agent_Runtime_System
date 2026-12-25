@@ -175,8 +175,8 @@ fn validate_catalog_models(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VmCamExecutionSupport {
-    /// Claude has a scoped native broker, but its Linux custody/launch plumbing
-    /// has not been connected to a host-owned VM execution session.
+    /// Claude runs only through a host-owned relay (`vm_relay`) attached to one
+    /// fresh guest run; this metadata session alone never grants execution.
     HostBrokerRequired,
     /// These CLIs currently require local managed session material.
     GuestLoginRequired,
