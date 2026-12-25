@@ -86,6 +86,29 @@ fn absent_server_is_distinguished_from_transport_and_permission_failures() {
 }
 
 #[test]
+fn transient_server_teardown_is_distinguished_from_absent_and_real_failures() {
+    for transient in [
+        "server exited unexpectedly",
+        "error connecting to /tmp/tmux-501/mars (Connection refused)",
+    ] {
+        assert!(server_teardown_transient(transient), "{transient}");
+        // Teardown transients must stay fail-closed for ordinary listing.
+        assert!(!server_absent(transient), "{transient}");
+    }
+    for failure in [
+        "error connecting to /tmp/tmux-501/mars (Permission denied)",
+        "error connecting to /tmp/tmux-501/mars (No such file or directory)",
+        "no server running on /tmp/tmux-501/mars",
+        "no sessions",
+        "can't find pane: %9",
+        "protocol version mismatch (client 8, server 7)",
+        "some arbitrary error",
+    ] {
+        assert!(!server_teardown_transient(failure), "{failure}");
+    }
+}
+
+#[test]
 fn only_mars_owned_sockets_are_accepted() {
     for good in ["mars", "mars-test-1", "mars-cli-x"] {
         assert!(validate_socket(good).is_ok(), "{good}");
@@ -351,6 +374,109 @@ exit 1
     assert!(rollback.contains("mars-missingpid-g-missing"));
 }
 
+#[cfg(unix)]
+fn fake_tmux_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix("mt-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn fake_tmux_backend(directory: &Path, script: &str) -> TmuxBackend {
+    use std::os::unix::fs::PermissionsExt;
+    let binary = directory.join("fake-tmux");
+    std::fs::write(&binary, script).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = TmuxConfig::new(binary, "mars-fake")
+        .unwrap()
+        .with_runtime_dir(directory)
+        .unwrap();
+    TmuxBackend::new(config, "proj").unwrap()
+}
+
+#[cfg(unix)]
+fn solo_row() -> PaneRow {
+    parse_pane_row("mars-proj|@1|%1|4242|0|||agent-1|run-1|g1", "mars-proj").unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn kill_pane_retries_post_kill_listing_through_the_server_teardown_window() {
+    let directory = fake_tmux_dir();
+    // The kill-pane client itself, then the first post-kill list-panes, both
+    // observe the server shutting down; the next listing confirms it is gone.
+    let script = format!(
+        r#"#!/bin/sh
+dir='{}'
+case "$*" in
+  *list-panes*)
+    if [ -f "$dir/killed" ]; then
+      if [ -f "$dir/teardown" ]; then
+        rm -f "$dir/teardown"
+        printf 'server exited unexpectedly\n' >&2
+        exit 1
+      fi
+      printf 'no server running on $dir/mars\n' >&2
+      exit 1
+    fi
+    printf 'mars-proj|@1|%%1|4242|0|||agent-1|run-1|g1\n'
+    exit 0
+    ;;
+  *kill-pane*)
+    : > "$dir/killed"
+    : > "$dir/teardown"
+    printf 'server exited unexpectedly\n' >&2
+    exit 1
+    ;;
+esac
+exit 0
+"#,
+        directory.path().display()
+    );
+    let backend = fake_tmux_backend(directory.path(), &script);
+    backend.kill_pane(&solo_row()).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn kill_pane_fails_closed_when_teardown_never_settles_or_error_is_not_transient() {
+    // Persistent teardown transient: the retry budget expires with a real error.
+    let directory = fake_tmux_dir();
+    let script = r#"#!/bin/sh
+case "$*" in
+  *list-panes*)
+    printf 'server exited unexpectedly\n' >&2
+    exit 1
+    ;;
+esac
+exit 0
+"#;
+    let backend = fake_tmux_backend(directory.path(), script);
+    let error = backend.kill_pane(&solo_row()).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("tearing down"), "{message}");
+
+    // A non-transient listing failure fails immediately, not after retries.
+    let directory = fake_tmux_dir();
+    let script = r#"#!/bin/sh
+case "$*" in
+  *list-panes*)
+    printf 'error connecting to /tmp/x/mars (Permission denied)\n' >&2
+    exit 1
+    ;;
+esac
+exit 0
+"#;
+    let backend = fake_tmux_backend(directory.path(), script);
+    let error = backend.kill_pane(&solo_row()).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("tmux list-panes failed"), "{message}");
+    assert!(message.contains("Permission denied"), "{message}");
+}
+
 // ---- Real tmux, private-API tests ------------------------------------------
 
 #[cfg(unix)]
@@ -492,6 +618,23 @@ mod real_tmux {
             }
             Err(_) => assert!(backend.list().unwrap().is_empty()),
         }
+        assert!(backend.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn killing_the_last_pane_confirms_removal_despite_server_teardown() {
+        let Some(harness) = ScriptShimHarness::start() else {
+            eprintln!("skipping real-tmux test: tmux >= 3.2 is not available");
+            return;
+        };
+        let backend = &harness.backend;
+        backend
+            .spawn(&harness.spec("solo", &["sleep", "118"]))
+            .unwrap();
+        // No keeper pane: killing this pane makes the whole server exit, so
+        // the post-kill confirmation must tolerate the teardown window instead
+        // of failing with `server exited unexpectedly`.
+        backend.terminate("solo").unwrap();
         assert!(backend.list().unwrap().is_empty());
     }
 
