@@ -335,3 +335,90 @@ blocked on Defect 4.
 - End-to-end live multi-workstream variable-depth execution under `depth_decision.mode == "applied"` (`#829`, `#830`, `#1093`) — blocked on Defect 4 for Claude Code.
 - End-to-end live macOS host -> `mars-linux` bridge Claude Code qualification (`#1222`, `#1117`, `#693`) — blocked on Defect 4.
 - End-to-end live managed writable Gemini CLI execution (`#693`) — still requires explicit pinned Node/Gemini bootstrap operator environment variables.
+
+## 2026-12-25 Live Qualification (`43599a23`)
+
+Follow-up bounded live Linux qualification executed against a clean `mars 0.4.0`
+build at commit `43599a23` (`43599a23976292dc193229d31d33cc9a24779266`,
+`source_state=clean`) on the Linux guest `/usr/local/bin/mars` binary,
+verifying the Defect 4 fix (`MAX_EXECUTABLE_BYTES = 512 MiB` admitting Claude
+Code `2.1.352`'s `343,139,912`-byte native binary) alongside Defects 1, 2, and
+3 (`#693`, `#1222`, `#1117`, `#829`, `#830`, `#1093`).
+
+### Build and Environment Parity
+
+| Field | Observed Value |
+| --- | --- |
+| Date | `2026-12-25` |
+| MARS version (guest) | `mars 0.4.0` (`package_version=0.4.0`, `source_revision=43599a23976292dc193229d31d33cc9a24779266`, `source_state=clean`) |
+| Guest Claude Code CLI | `2.1.352 (Claude Code)`, canonical `/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe` (`343,139,912` bytes / ~327.2 MiB, mode `0755`, `0:0`) |
+| Guest ambient `umask` | `0002` (kept unmodified during `mars run`) |
+| Isolation | Disposable Git repository created under `umask 022` (`calc.py`, `test_calc.py`, `.gitignore`) and dedicated `0700` state/runtime directories with `0600` `machine-global.json` under `/run/user/<uid>/`; zero pre-existing or residual `mars-process-*` systemd user units |
+
+### Probe 1: Single-Workstream Claude Code Managed Writable Run (`#693`, `#1117`, `#1222`)
+
+Target repository: clean two-file Python repository (`calc.py`, `test_calc.py`,
+`.gitignore`) with a single-workstream goal asking to add
+`clamp(value, low, high)` (raising `ValueError` if `low > high`), unit tests in
+`test_calc.py`, and validation via
+`python3 -m unittest discover -s . -p 'test_*.py'`.
+
+#### Offline Plan Check (`mars plan --from-goal`)
+
+- Exit code: `0`
+- `coverage_gaps`: `null`
+- `coordination_topology`: `caller_selected_coordination_depth: false`, `derived_coordination_depth: 1`, `planned_max_depth: 2`
+- `depth_decision`: `mode: "applied"`, `input_source: "goal_spec_workstream_capacity_prior"`, `decision: { kind: "selected", depth: 1, coordinators: 0, workers: 1, cost_tokens: 460000 }`
+- `task_routing_assessment.features`: `independent_groups: 1`, `scope_paths: 2`, `scope_modules: 0`, `risk: 580`, `complexity: 2300`, `horizon: 2110`, `context_tokens: 2218`
+
+#### Live Run (`qual-claude-4359-single`)
+
+- Command: `systemd-run --user --scope --quiet -p Delegate=yes /usr/local/bin/mars run --runtime claude-code --only-runtime claude-code --runtime-bin /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe --repo <scratch-repo> --run-id qual-claude-4359-single --from-goal <goal-single.md> --machine-global-config <machine-global.json> --machine-global-runtime-root-id runtime --json` under ambient `umask 0002`
+- `mars run` exit code: `1` (`Error: supervise run failed`)
+- `mars collect` exit code: `1` (`Error: supervise run failed`)
+- `run_lifecycle`: `"finalized"`, `status`: `"failed"`, `success`: `false`, `accepted`: `false`, `rejected`: `true`, `publishable`: `false`, `follow_up_cascade_success`: `false`, `usage_complete`: `true`
+- Assignment traceability: 1 assignment (`assignment-001`, `depth: 2`, `spec_fragment_ids: ["fragment-001", "fragment-002"]`, `assigned_paths: ["calc.py", "test_calc.py"]`, `produced_changed_paths: []`, `report_status: "failed"`); command attempt duration: `9657 ms`
+- Resolved role models and efforts (`role_economics_profile.execution.role_bindings`):
+  - `supervisor`, `gate_classifier`, `auditor`: `claude-sonnet-5-6` / `high` (`runtime_catalog_resolved`)
+  - `worker`: `claude-haiku-5-5` / `low` (`assignment_specific`)
+  - `child_orchestrator`: `runtime_default_resolved` (`resolved_model: null`, `resolved_reasoning_effort: null`)
+- Usage, review, and patch evidence:
+  - `supervisor_own_usage`: `0` input / `0` output / `0` total tokens (`process_observed`)
+  - `files_changed: []`, `validation_results: []`, no candidate patch produced (`patch_sha256: none`), no parent auditor launched (`target never launched`, zero provider tokens consumed)
+  - `machine-global status` after run: `claims: []`, `retention_operations`: 1 quarantined external output staging file (removed with scratch cleanup)
+- Gate denial:
+  - `gate_denials[0]`: `reason.family = "containment_failure"`, `retryability = "not_retryable"`, `correction_correlation_id = "assignment-001-gate-1"`, `route = "child_controller"`, `next_safe_operation = "restore_containment"`
+  - Exact error: `failed to spawn external agent (<pinned direct executable; 17 arguments redacted>) in <scratch-repo>/.mars/worktrees/repo-single/assignment-001: Claude parent relay directory is not private to the launch owner`
+
+#### Regressions Verified Fixed on `43599a23`
+
+1. **Defect 1 & Defect 2 remain fixed**: Ambient `umask 0002` passed `git_metadata_projection` validation, and managed writable Claude Code passed staged-output confinement proof verification.
+2. **Defect 3 & Defect 4 verified fixed**: `PinnedDirectExecutable::capture` successfully captured the `343,139,912`-byte (`~327.2 MiB`) Claude Code `2.1.352` native binary into a pinned direct executable, `ClaudeManagedRelay::start(...)` succeeded, and `process_runner` accepted the pinned direct executable for `ExternalClaude` (`<pinned direct executable; 17 arguments redacted>`).
+
+#### New Production Defect Identified in Probe 1
+
+5. **Managed Claude parent relay tempdir is created without explicit `0700` permissions and fails owner-private validation under ambient `umask` (`src/external_agent.rs:10192-10214`, `src/process_runner.rs:5016-5029`)**:
+   - `run_external_agent_process` (`src/external_agent.rs:10193-10197`) creates `claude_relay_directory` via `tempfile::Builder::new().prefix("mars-claude-parent-relay-").tempdir()` without setting `.permissions(fs::Permissions::from_mode(0o700))`.
+   - Unlike `tempfile`'s file helper (which defaults to `0o600`), `tempfile 3.27.0`'s Unix `dir::imp::unix::create` only sets `DirBuilder::mode(...)` when explicit permissions are provided, otherwise falling back to `0o777 & !umask` (producing `0775` under Ubuntu's default `umask 0002` and `0755` under standard `umask 0022`).
+   - `validate_process_spec` (`src/process_runner.rs:5016-5029`) checks `ExternalClaudeProfile`'s `parent_relay_socket().parent()` and rejects any directory with `metadata.permissions().mode() & 0o077 != 0`, returning `PermissionDenied("Claude parent relay directory is not private to the launch owner")`.
+   - Consequently, every live Linux managed Claude Code launch under any standard non-`0077` umask fails closed at `process_runner` spawn validation before target execution. (Existing unit tests manually called `fs::set_permissions(&relay_dir, fs::Permissions::from_mode(0o700))` on test fixtures, masking the production tempdir creation path.)
+
+### Probe 2: Multi-Workstream Variable-Depth Execution (`#829`, `#830`, `#1093`, `#693`)
+
+Skipped on `43599a23`: Probe 1 established that **Defect 5** deterministically
+blocks all Linux managed Claude Code launches under standard ambient umasks
+before target execution, so live multi-workstream execution requires fixing
+Defect 5 first.
+
+### Probe 3: macOS Host -> `mars-linux` Bridge End-to-End (`#1222`, `#1117`, `#693`)
+
+Skipped on `43599a23`: Probe 1 failed before target execution on **Defect 5**
+in the guest Linux runner, so end-to-end macOS bridge Claude execution remains
+blocked on Defect 5.
+
+### Updated Open Gates After `43599a23`
+
+- End-to-end live managed writable Claude Code single-workstream execution, diff acceptance, independent audit, and usage settlement (`#693`, `#1222`, `#1117`) — Defects 1, 2, 3, and 4 are resolved; now blocked on **Defect 5** (`tempfile::Builder::new().prefix("mars-claude-parent-relay-").tempdir()` missing explicit `0700` permissions in `src/external_agent.rs:10193-10197`, rejected by `src/process_runner.rs:5016-5029`).
+- End-to-end live multi-workstream variable-depth execution under `depth_decision.mode == "applied"` (`#829`, `#830`, `#1093`) — blocked on Defect 5 for Claude Code.
+- End-to-end live macOS host -> `mars-linux` bridge Claude Code qualification (`#1222`, `#1117`, `#693`) — blocked on Defect 5.
+- End-to-end live managed writable Gemini CLI execution (`#693`) — still requires explicit pinned Node/Gemini bootstrap operator environment variables.
