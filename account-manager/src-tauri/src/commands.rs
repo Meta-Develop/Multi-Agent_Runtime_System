@@ -1475,6 +1475,7 @@ pub fn invoke_handler<R: tauri::Runtime>(
         crate::session_routes::session_routes,
         crate::session_prepared::session_setup,
         crate::session_prepared::session_wsl_readiness,
+        crate::vm_cam::vm_cam_readiness,
         workbench_commands::workbench_runtimes,
         workbench_commands::workbench_connect,
         workbench_commands::workbench_projects,

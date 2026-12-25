@@ -1,7 +1,16 @@
 import { invoke } from '@tauri-apps/api/core'
+import {
+  type HostBrokerSelection,
+  validHostBrokerSelection,
+} from '@/lib/vmCamReadiness'
 
 export type Issue = { owner: string; repo: string; number: number }
-export type StartRequest = { command: 'start'; request_id: string } & (
+export type StartRequest = {
+  command: 'start'
+  request_id: string
+  /** Explicit host-brokered Lima account; never combined with a scoped plan. */
+  host_broker?: HostBrokerSelection
+} & (
   | { task: string; issue?: never }
   | { issue: Issue; task?: never; scope?: PlanningAnswer }
 )
@@ -678,12 +687,26 @@ export function readPending(): StartRequest | null {
     (!p.issue || !validAnswer(p.scope as PlanningAnswer))
   )
     throw new Error('invalid pending scope')
+  // A replay must keep its explicit broker selection: dropping it could start
+  // the same request on an ambient guest login instead of failing closed.
+  if (
+    p.host_broker !== undefined &&
+    (!validHostBrokerSelection(p.host_broker) || p.scope !== undefined)
+  )
+    throw new Error('invalid pending host broker')
+  const broker = p.host_broker as HostBrokerSelection | undefined
+  const brokered = broker ? { host_broker: broker } : {}
   if (
     typeof p.task === 'string' &&
     p.issue === undefined &&
     validTask(p.task)
   ) {
-    return { command: 'start', request_id: p.request_id, task: p.task }
+    return {
+      command: 'start',
+      request_id: p.request_id,
+      task: p.task,
+      ...brokered,
+    }
   }
   if (p.task === undefined && typeof p.issue === 'object' && p.issue !== null) {
     const i = p.issue as Record<string, unknown>
@@ -699,6 +722,7 @@ export function readPending(): StartRequest | null {
           request_id: p.request_id,
           issue,
           ...(p.scope ? { scope: p.scope as PlanningAnswer } : {}),
+          ...brokered,
         }
     }
   }

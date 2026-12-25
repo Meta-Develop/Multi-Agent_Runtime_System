@@ -1,0 +1,287 @@
+//! Synthetic custody fixtures only: no vendor home, keychain, network provider
+//! or live authority is consulted.
+
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{Ipv4Addr, TcpStream};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+use super::*;
+use crate::account_authority::{
+    AccountObserveResult, CategoryObservation, ModelAccessOutcome, ModelCatalogProvenance,
+    ModelCatalogSourceKind, ModelsObservation, ObservedModel,
+};
+use crate::{paths, providers};
+
+const ACCOUNT: &str = "test-account";
+const SYNTHETIC_GRANT: &str = "synthetic-test-grant";
+
+fn registry_with_selected_account(data: &Path) -> StoredAccountRegistry {
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(data));
+    registry
+        .begin_add(
+            CLAUDE_CODE,
+            ACCOUNT,
+            "Test account",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )
+        .unwrap();
+    registry.complete_add(CLAUDE_CODE, ACCOUNT).unwrap();
+    registry
+        .select_complete_revision(CLAUDE_CODE, ACCOUNT, None)
+        .unwrap();
+    registry
+}
+
+fn private_home(data: &Path) -> std::path::PathBuf {
+    let home = providers::managed_account_dir(data, CLAUDE_CODE, ACCOUNT);
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    home
+}
+
+fn write_private(path: &Path, value: &serde_json::Value) {
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    serde_json::to_writer(file, value).unwrap();
+}
+
+fn grant(expires_at: u64) -> serde_json::Value {
+    serde_json::json!({"claudeAiOauth": {
+        "accessToken": SYNTHETIC_GRANT,
+        "refreshToken": "synthetic-refresh-must-stay-on-host",
+        "expiresAt": expires_at,
+    }})
+}
+
+fn catalog(registry: &StoredAccountRegistry, binding: &SelectedAccountBinding) -> VmCamCatalog {
+    VmCamCatalog::from_observation(
+        &authority_id_for(registry.metadata_path()),
+        binding,
+        &AccountObserveResult {
+            binding: binding.clone(),
+            observed_at: "2026-12-24T00:00:00Z".into(),
+            auth: None,
+            models: Some(CategoryObservation::observed(ModelsObservation {
+                models: vec![ObservedModel {
+                    model_id: "claude-fixture".into(),
+                    supported_efforts: Some(vec!["high".into()]),
+                    default_effort: Some("high".into()),
+                    access: ModelAccessOutcome::UnknownAccess,
+                }],
+                provenance: Some(ModelCatalogProvenance {
+                    source_kind: ModelCatalogSourceKind::ManagedHomeCache,
+                    fetched_at: Some("2026-12-24T00:00:00Z".into()),
+                    client_version: Some("fixture".into()),
+                    stale: false,
+                    principal_binding: None,
+                    access_basis: None,
+                }),
+            })),
+            quota: None,
+        },
+    )
+    .unwrap()
+}
+
+fn readiness_status(packet: &VmRunPacket) -> String {
+    let timeout = Duration::from_secs(5);
+    let mut stream =
+        TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, packet.relay_port).into(), timeout)
+            .unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    stream.set_write_timeout(Some(timeout)).unwrap();
+    write!(
+        stream,
+        "GET /mars-vm/ready HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        packet.relay_token
+    )
+    .unwrap();
+    let mut status = String::new();
+    BufReader::new(stream).read_line(&mut status).unwrap();
+    status
+}
+
+#[test]
+fn replacing_managed_credentials_revokes_host_relay_admission() {
+    let data = tempfile::tempdir().unwrap();
+    let registry = registry_with_selected_account(data.path());
+    let (session, binding) = open_host_session(&registry, CLAUDE_CODE, "egress").unwrap();
+    let home = private_home(data.path());
+    let credentials = home.join(".credentials.json");
+    let replacement = home.join("replacement.json");
+    let value = grant(now_unix_millis().unwrap() + MAX_RELAY_LIFETIME_MILLIS);
+    write_private(&credentials, &value);
+    write_private(&replacement, &value);
+
+    let (relay, packet) =
+        VmHostRelay::start(&session, &registry, catalog(&registry, &binding)).unwrap();
+    assert!(relay.is_live());
+    assert_eq!(relay.binding(), &binding);
+    assert_eq!(packet.relay_token.len(), 64);
+    assert!(packet.relay_deadline_unix_millis <= relay.deadline_unix_millis());
+    let encoded = serde_json::to_string(&packet).unwrap();
+    assert!(!encoded.contains(SYNTHETIC_GRANT));
+    assert!(!encoded.contains("synthetic-refresh"));
+    assert!(!format!("{packet:?}").contains(&packet.relay_token));
+    assert_eq!(readiness_status(&packet), "HTTP/1.1 204 No Content\r\n");
+    // Atomic replacement uses identical contents, so only file identity changes.
+    fs::rename(replacement, credentials).unwrap();
+    session.verify_active().unwrap();
+    assert_eq!(
+        readiness_status(&packet),
+        "HTTP/1.1 503 Service Unavailable\r\n"
+    );
+    drop(relay);
+    assert!(session.verify_active().is_err());
+}
+
+#[test]
+fn relay_refuses_expiring_grants_other_providers_and_foreign_catalogs() {
+    let data = tempfile::tempdir().unwrap();
+    let registry = registry_with_selected_account(data.path());
+    let (session, binding) = open_host_session(&registry, CLAUDE_CODE, "egress").unwrap();
+    let home = private_home(data.path());
+    write_private(
+        &home.join(".credentials.json"),
+        &grant(now_unix_millis().unwrap() + 1_000),
+    );
+    let good = catalog(&registry, &binding);
+    assert_eq!(
+        preflight_relay(&session, &registry, &good),
+        Err(VmRelayError::HostCredentialUnavailable)
+    );
+    let mut foreign = good.clone();
+    foreign.authority_id = "other-authority".into();
+    assert!(matches!(
+        VmHostRelay::start(&session, &registry, foreign),
+        Err(VmRelayError::Cam(VmCamError::CatalogBinding))
+    ));
+    assert!(matches!(
+        open_host_session(&registry, "codex-cli", "egress"),
+        Err(VmRelayError::Cam(VmCamError::AuthorityUnavailable))
+    ));
+    assert!(matches!(
+        open_host_session(&registry, "unknown-provider", "egress"),
+        Err(VmRelayError::Cam(VmCamError::UnsupportedProvider))
+    ));
+}
+
+#[test]
+fn offline_profile_refuses_before_registry_access() {
+    let data = tempfile::tempdir().unwrap();
+    let metadata = data.path().join("must-not-exist/stored-accounts.json");
+    let registry = StoredAccountRegistry::new(&metadata);
+    for profile in ["none", "unknown"] {
+        let assessment = assess_host_broker(&registry, CLAUDE_CODE, profile);
+        assert_eq!(assessment.state, VmHostBrokerState::Offline);
+        assert_eq!(assessment.execution_state(true), VmExecutionState::Offline);
+        assert!(assessment.binding_sha256.is_none());
+    }
+    assert!(!metadata.parent().unwrap().exists());
+}
+
+#[test]
+fn assessment_classifies_providers_without_touching_host_state() {
+    let data = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(data.path().join("missing/stored-accounts.json"));
+    for provider in ["codex-cli", "gemini-cli", "grok-cli", "cursor"] {
+        let assessment = assess_host_broker(&registry, provider, "egress");
+        assert_eq!(assessment.state, VmHostBrokerState::GuestLoginRequired);
+        assert_eq!(
+            assessment.execution_state(true),
+            VmExecutionState::GuestLoginRequired
+        );
+    }
+    let assessment = assess_host_broker(&registry, "github-copilot", "egress");
+    assert_eq!(
+        assessment.execution_state(true),
+        VmExecutionState::Unsupported
+    );
+    assert!(!data.path().join("missing").exists());
+}
+
+#[test]
+fn assessment_requires_host_selection_and_custody_before_catalog() {
+    let data = tempfile::tempdir().unwrap();
+    let empty = StoredAccountRegistry::new(paths::stored_accounts_path(data.path()));
+    let unselected = assess_host_broker(&empty, CLAUDE_CODE, "egress");
+    assert_eq!(unselected.state, VmHostBrokerState::HostSignInRequired);
+    assert!(unselected.reason.contains("ambient guest login is refused"));
+
+    let registry = registry_with_selected_account(data.path());
+    let missing_credential = assess_host_broker(&registry, CLAUDE_CODE, "egress");
+    assert_eq!(
+        missing_credential.state,
+        VmHostBrokerState::HostSignInRequired
+    );
+    assert!(missing_credential.binding_sha256.is_some());
+    assert!(missing_credential.catalog_sha256.is_none());
+
+    // A signed-in account without an observed catalog is a distinct state.
+    let home = private_home(data.path());
+    write_private(
+        &home.join(".credentials.json"),
+        &grant(now_unix_millis().unwrap() + MAX_RELAY_LIFETIME_MILLIS),
+    );
+    let unobserved = assess_host_broker(&registry, CLAUDE_CODE, "egress");
+    assert_eq!(unobserved.state, VmHostBrokerState::CatalogUnobserved);
+    assert_eq!(
+        unobserved.execution_state(true),
+        VmExecutionState::CatalogUnobserved
+    );
+    let report = serde_json::to_string(&unobserved).unwrap();
+    for secret in [
+        ACCOUNT,
+        SYNTHETIC_GRANT,
+        "synthetic-refresh",
+        ".credentials",
+    ] {
+        assert!(!report.contains(secret), "assessment leaked {secret}");
+    }
+    let (session, _) = open_host_session(&registry, CLAUDE_CODE, "egress").unwrap();
+    session.verify_active().unwrap();
+}
+
+#[test]
+fn host_ready_needs_a_broker_route_to_become_vm_ready() {
+    let mut assessment =
+        VmHostBrokerAssessment::new(CLAUDE_CODE, VmHostBrokerState::HostReady, "fixture");
+    assert_eq!(
+        assessment.execution_state(false),
+        VmExecutionState::HostSignedIn
+    );
+    assert_eq!(
+        assessment.execution_state(true),
+        VmExecutionState::VmExecutionReady
+    );
+    assessment.state = VmHostBrokerState::CatalogUnobserved;
+    assert_eq!(
+        assessment.execution_state(true),
+        VmExecutionState::CatalogUnobserved
+    );
+}
+
+#[test]
+fn binding_digest_matches_the_doctor_contract() {
+    let binding = SelectedAccountBinding {
+        provider_id: CLAUDE_CODE.into(),
+        account_id: "fixture-private-account".into(),
+        account_incarnation: "fixture-incarnation".into(),
+        selection_revision: 1,
+    };
+    let expected = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&("mars-lima-cam-doctor-binding-v1", "authority", &binding))
+                .unwrap()
+        )
+    );
+    assert_eq!(vm_binding_sha256("authority", &binding), expected);
+}

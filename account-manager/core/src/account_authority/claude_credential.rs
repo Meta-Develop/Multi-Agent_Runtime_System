@@ -1,22 +1,60 @@
-//! Bounded selected Claude credential reads shared by the Linux launcher and macOS relay.
+//! Bounded selected Claude credential reads shared by the Linux launcher and the
+//! host-owned VM relay (CLI bridge and MARS Desktop).
+//!
+//! Errors are closed and secret-free: they never carry credential bytes, paths,
+//! or upstream detail. Nothing here refreshes, copies, or writes a login.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, Context, Result};
-use coding_agent_manager_lib::storage::Secret;
 use serde::de::{Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
-use crate::artifacts::state_auth::sha256_hex;
+use crate::storage::Secret;
 
 const MAX_CLAUDE_CREDENTIAL_BYTES: usize = 1024 * 1024;
 
+/// Closed credential-custody failure. Messages are fixed operator diagnostics.
+#[derive(Debug, thiserror::Error)]
+pub enum CredentialError {
+    #[error("{0}")]
+    Refused(&'static str),
+    #[error("managed Claude credential source I/O failed")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, CredentialError>;
+
+fn refused<T>(message: &'static str) -> Result<T> {
+    Err(CredentialError::Refused(message))
+}
+
+trait Refuse<T> {
+    fn refuse(self, message: &'static str) -> Result<T>;
+}
+
+impl<T, E> Refuse<T> for std::result::Result<T, E> {
+    fn refuse(self, message: &'static str) -> Result<T> {
+        self.map_err(|_| CredentialError::Refused(message))
+    }
+}
+
+impl<T> Refuse<T> for Option<T> {
+    fn refuse(self, message: &'static str) -> Result<T> {
+        self.ok_or(CredentialError::Refused(message))
+    }
+}
+
+fn sha256_hex(input: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(input))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CredentialIdentity {
+pub struct CredentialIdentity {
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
@@ -26,7 +64,7 @@ pub(crate) struct CredentialIdentity {
     digest: String,
 }
 
-pub(crate) fn safe_account_component(value: &str) -> bool {
+pub fn safe_account_component(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && !value.contains("..")
@@ -35,25 +73,21 @@ pub(crate) fn safe_account_component(value: &str) -> bool {
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
 }
 
-pub(crate) fn require_private_managed_home(data_dir: &Path, path: &Path) -> Result<()> {
+pub fn require_private_managed_home(data_dir: &Path, path: &Path) -> Result<()> {
     let relative = path
         .strip_prefix(data_dir)
-        .context("managed Claude home is outside the Coding Agent Manager data directory")?;
+        .refuse("managed Claude home is outside the Coding Agent Manager data directory")?;
     let canonical_data_dir = fs::canonicalize(data_dir)
-        .context("failed to canonicalize the Coding Agent Manager data directory")?;
-    let canonical_home = fs::canonicalize(path).with_context(|| {
-        format!(
-            "failed to canonicalize managed Claude home {}",
-            path.display()
-        )
-    })?;
+        .refuse("failed to canonicalize the Coding Agent Manager data directory")?;
+    let canonical_home =
+        fs::canonicalize(path).refuse("failed to canonicalize the managed Claude home")?;
     if canonical_home != canonical_data_dir.join(relative) {
-        bail!("managed Claude home traverses a symbolic-link alias");
+        return refused("managed Claude home traverses a symbolic-link alias");
     }
-    let metadata = fs::symlink_metadata(path)
-        .with_context(|| format!("failed to inspect managed Claude home {}", path.display()))?;
+    let metadata =
+        fs::symlink_metadata(path).refuse("failed to inspect the managed Claude home")?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        bail!("managed Claude home is not a non-symlink directory");
+        return refused("managed Claude home is not a non-symlink directory");
     }
     #[cfg(unix)]
     {
@@ -61,13 +95,13 @@ pub(crate) fn require_private_managed_home(data_dir: &Path, path: &Path) -> Resu
         if metadata.uid() != unsafe { libc::geteuid() }
             || metadata.permissions().mode() & 0o077 != 0
         {
-            bail!("managed Claude home is not private to the launch owner");
+            return refused("managed Claude home is not private to the launch owner");
         }
     }
     Ok(())
 }
 
-pub(crate) fn open_credential_file(path: &Path) -> Result<File> {
+pub fn open_credential_file(path: &Path) -> Result<File> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -78,12 +112,12 @@ pub(crate) fn open_credential_file(path: &Path) -> Result<File> {
     };
     #[cfg(not(unix))]
     let file = OpenOptions::new().read(true).open(path);
-    let file = file.context("failed to open managed Claude credential source")?;
+    let file = file.refuse("failed to open managed Claude credential source")?;
     let metadata = file
         .metadata()
-        .context("failed to inspect managed Claude credential source")?;
+        .refuse("failed to inspect managed Claude credential source")?;
     if !metadata.is_file() || metadata.len() > MAX_CLAUDE_CREDENTIAL_BYTES as u64 {
-        bail!("managed Claude credential source is not a bounded regular file");
+        return refused("managed Claude credential source is not a bounded regular file");
     }
     #[cfg(unix)]
     {
@@ -92,13 +126,13 @@ pub(crate) fn open_credential_file(path: &Path) -> Result<File> {
             || metadata.nlink() != 1
             || metadata.permissions().mode() & 0o077 != 0
         {
-            bail!("managed Claude credential source is not private to the launch owner");
+            return refused("managed Claude credential source is not private to the launch owner");
         }
     }
     Ok(file)
 }
 
-pub(crate) fn read_oauth_grant(
+pub fn read_oauth_grant(
     file: &mut File,
     deadline_unix_millis: u64,
 ) -> Result<(Secret, CredentialIdentity, u64)> {
@@ -107,27 +141,27 @@ pub(crate) fn read_oauth_grant(
     file.take((MAX_CLAUDE_CREDENTIAL_BYTES + 1) as u64)
         .read_to_end(&mut bytes.0)?;
     if bytes.len() > MAX_CLAUDE_CREDENTIAL_BYTES {
-        bail!("managed Claude credential source exceeds the bounded size");
+        return refused("managed Claude credential source exceeds the bounded size");
     }
     let digest = sha256_hex(&bytes);
     let value = serde_json::from_slice::<UniqueJson>(&bytes)
-        .context("managed Claude credential source is not unique-key JSON")?;
+        .refuse("managed Claude credential source is not unique-key JSON")?;
     let extracted = (|| -> Result<(Vec<u8>, u64)> {
         let oauth = value
             .0
             .as_object()
             .and_then(|root| root.get("claudeAiOauth"))
             .and_then(Value::as_object)
-            .context("managed Claude credential source has no OAuth object")?;
+            .refuse("managed Claude credential source has no OAuth object")?;
         let expires_at = oauth
             .get("expiresAt")
             .and_then(Value::as_u64)
-            .context("managed Claude OAuth access expiry is unavailable")?;
+            .refuse("managed Claude OAuth access expiry is unavailable")?;
         let token = oauth
             .get("accessToken")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty() && !value.contains(['\r', '\n', '\0']))
-            .context("managed Claude OAuth access token is unavailable")?
+            .refuse("managed Claude OAuth access token is unavailable")?
             .as_bytes()
             .to_vec();
         Ok((token, expires_at))
@@ -142,7 +176,7 @@ pub(crate) fn read_oauth_grant(
     };
     if expires_at <= deadline_unix_millis || deadline_unix_millis <= now {
         token.fill(0);
-        bail!("managed Claude OAuth access token does not cover the launch deadline");
+        return refused("managed Claude OAuth access token does not cover the launch deadline");
     }
     let metadata = match file.metadata() {
         Ok(metadata) => metadata,
@@ -200,7 +234,7 @@ fn zero_json_string_values(value: &mut Value) {
     }
 }
 
-pub(crate) fn verify_credential_source(
+pub fn verify_credential_source(
     mut held: &File,
     path: &Path,
     expected: &CredentialIdentity,
@@ -209,7 +243,7 @@ pub(crate) fn verify_credential_source(
     if credential_identity(&observed.metadata()?, String::new())
         != credential_identity_without_digest(expected)
     {
-        bail!("managed Claude credential source identity changed");
+        return refused("managed Claude credential source identity changed");
     }
     held.seek(SeekFrom::Start(0))?;
     let mut bytes = SensitiveBytes::default();
@@ -218,7 +252,7 @@ pub(crate) fn verify_credential_source(
     let unchanged =
         bytes.len() <= MAX_CLAUDE_CREDENTIAL_BYTES && sha256_hex(&bytes) == expected.digest;
     if !unchanged {
-        bail!("managed Claude credential source changed");
+        return refused("managed Claude credential source changed");
     }
     Ok(())
 }
@@ -249,9 +283,12 @@ fn credential_identity_without_digest(identity: &CredentialIdentity) -> Credenti
     }
 }
 
-pub(crate) fn now_unix_millis() -> Result<u64> {
-    u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())
-        .context("current time does not fit Claude deadline representation")
+pub fn now_unix_millis() -> Result<u64> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .refuse("system clock is before the Unix epoch")?;
+    u64::try_from(elapsed.as_millis())
+        .refuse("current time does not fit Claude deadline representation")
 }
 
 struct UniqueJson(Value);

@@ -5,6 +5,7 @@ mod binding;
 #[cfg(target_os = "linux")]
 pub(crate) mod catalog_fence;
 mod catalog_lease;
+pub mod claude_credential;
 mod document;
 mod incarnation;
 mod launch_operation;
@@ -17,6 +18,7 @@ mod server;
 mod socket_path;
 mod use_lease;
 pub mod vm_bridge;
+pub mod vm_relay;
 
 #[cfg(unix)]
 mod peer;

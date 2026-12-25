@@ -239,11 +239,11 @@ class ServiceTests(unittest.TestCase):
         ready = threading.Barrier(2)
         launch = SESSION.Service.launch
 
-        def synchronized_launch(service, request, payload):
+        def synchronized_launch(service, request, payload, *rest):
             # Rendezvous before registry initialization/fsync and every lock.
             # This proves concurrent input without imposing a disk-speed limit.
             ready.wait()
-            return launch(service, request, payload)
+            return launch(service, request, payload, *rest)
 
         with patch.object(SESSION.Service, "launch", synchronized_launch):
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -1116,6 +1116,73 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.request("retry", run_id=run["run_id"], request_id="retry")[0], 0)
         self.assertEqual(len(self.host.submissions), 2)
 
+    def lima_cam_run(self, token="a" * 64):
+        return {"catalog": {"schemaVersion": 1}, "relay_port": 40123, "relay_token": token,
+                "relay_deadline_unix_millis": int(time.time() * 1000) + 600_000}
+
+    def test_host_broker_start_uses_private_stdin_and_never_persists_the_capability(self):
+        runtime = self.base / "runtime"
+        runtime.mkdir(mode=0o700)
+        seen = []
+        respond = self.host.respond
+
+        def capture(argv):
+            if argv[0] == SESSION.SYSTEMD_RUN and "--scope" not in argv:
+                stdin = next(a for a in argv if a.startswith("--property=StandardInput="))
+                path = Path(stdin.split("file:", 1)[1])
+                seen.append((path, path.stat().st_mode & 0o777, json.loads(path.read_text())))
+            return respond(argv)
+
+        token = "b" * 64
+        with patch.object(SESSION, "private_runtime_dir", lambda: str(runtime)), \
+                patch.object(self.host, "respond", capture):
+            run = self.start(lima_cam_run=self.lima_cam_run(token))
+            replay = self.start(lima_cam_run=self.lima_cam_run("c" * 64))
+        self.assertEqual(run["run_id"], replay["run_id"])
+        self.assertEqual(len(self.host.submissions), 1, "a replay never re-submits a relay")
+        argv = self.host.submissions[0]
+        self.assertIn("--lima-cam-run-stdin", argv)
+        self.assertNotIn("--property=StandardInput=null", argv)
+        self.assertEqual(argv[argv.index(str(self.mars)) + 1:][:3], ["supervise", "run", "--from-goal"])
+        [(path, mode, packet)] = seen
+        self.assertEqual(path.parent, runtime)
+        self.assertEqual(mode, 0o600)
+        self.assertEqual(packet["relay_token"], token)
+        self.assertFalse(path.exists(), "capability file must be unlinked after submission")
+        self.assertEqual(list(runtime.iterdir()), [])
+        for state_file in self.state.rglob("*"):
+            if state_file.is_file():
+                self.assertNotIn(token, state_file.read_text(errors="replace"), state_file.name)
+        self.assertTrue(self.db()["runs"][run["run_id"]]["host_broker"])
+
+    def test_host_broker_refuses_scope_invalid_packets_resume_and_reaudit(self):
+        runtime = self.base / "runtime"
+        runtime.mkdir(mode=0o700)
+        with patch.object(SESSION, "private_runtime_dir", lambda: str(runtime)):
+            for packet, code in ((dict(self.lima_cam_run(), relay_token="A" * 64), "invalid_host_broker"),
+                                 (dict(self.lima_cam_run(), relay_deadline_unix_millis=1), "invalid_host_broker"),
+                                 (dict(self.lima_cam_run(), extra=True), "invalid_host_broker")):
+                status, response = self.request("start", request_id="bad", task="Fix parser", lima_cam_run=packet)
+                self.assertEqual((status, response["error"]["code"]), (1, code))
+            self.assertEqual(self.host.submissions, [])
+            run = self.start(lima_cam_run=self.lima_cam_run())
+        self.host.units[run["unit"]].update(ActiveState="failed", SubState="failed", Result="exit-code")
+        self.host.statuses[run["run_id"]] = {"lifecycle": "resumable", "final_report_exists": False}
+        for command, fields in (("retry", {"request_id": "retry"}),
+                                ("review", {"request_id": "review", "assignment_id": "worker-1"})):
+            status, response = self.request(command, run_id=run["run_id"], **fields)
+            self.assertEqual((status, response["error"]["code"]), (1, "host_broker_required"))
+        self.assertEqual(len(self.host.submissions), 1)
+        self.assertEqual(list(runtime.iterdir()), [])
+
+    def test_host_broker_runtime_failure_submits_and_reserves_nothing(self):
+        missing = self.base / "missing-runtime"
+        with patch.object(SESSION, "private_runtime_dir", lambda: str(missing)):
+            status, response = self.request("start", request_id="broker", task="Fix parser",
+                                            lima_cam_run=self.lima_cam_run())
+        self.assertEqual((status, response["error"]["code"]), (1, "runtime_unavailable"))
+        self.assertEqual(self.host.submissions, [])
+
     PUBLIC_HELP = ("Commands:\n  run  start\n  plan  plan\n  status  status\n  collect  collect\n"
                    "  resume  resume\n  re-audit  audit\n  machine-global  config\n")
 
@@ -1247,6 +1314,42 @@ class InvokeTests(unittest.TestCase):
         with self.assertRaises(SESSION.Refusal) as error:
             self.child("import os; os.write(1,b'\\xff')")
         self.assertEqual(error.exception.code, "invalid_command_output")
+
+
+class HostBrokerPacketTests(unittest.TestCase):
+    """Platform-neutral checks for the Desktop relay packet boundary."""
+
+    def packet(self, **overrides):
+        value = {"catalog": {}, "relay_port": 1, "relay_token": "0" * 64,
+                 "relay_deadline_unix_millis": 2_000}
+        value.update(overrides)
+        return value
+
+    def test_packet_shape_is_exact_and_unexpired(self):
+        self.assertEqual(SESSION.validate_lima_cam_run(self.packet(), now_millis=1_000), self.packet())
+        for bad in (self.packet(relay_port=0), self.packet(relay_port=65536), self.packet(relay_port=True),
+                    self.packet(relay_token="0" * 63), self.packet(relay_token="G" * 64),
+                    self.packet(relay_deadline_unix_millis=1_000), self.packet(catalog=[]),
+                    self.packet(extra=1), "not-an-object"):
+            with self.subTest(bad=bad), self.assertRaises(SESSION.Refusal) as error:
+                SESSION.validate_lima_cam_run(bad, now_millis=1_000)
+            self.assertEqual(error.exception.code, "invalid_host_broker")
+            self.assertNotIn("0" * 64, error.exception.message)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions")
+    def test_private_packet_file_is_exclusive_and_refuses_shared_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp) / "private"
+            private.mkdir(mode=0o700)
+            path = Path(SESSION.write_private_packet(str(private), self.packet()))
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(path.read_text()), self.packet())
+            shared = Path(tmp) / "shared"
+            shared.mkdir()
+            shared.chmod(0o755)
+            with self.assertRaises(SESSION.Refusal):
+                SESSION.write_private_packet(str(shared), self.packet())
+            self.assertEqual(list(shared.iterdir()), [])
 
 
 if __name__ == "__main__":
