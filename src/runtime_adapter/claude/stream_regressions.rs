@@ -246,7 +246,7 @@ fn subagent_attribution_cannot_be_laundered_through_the_parent_session() {
 
 #[test]
 fn forbidden_tool_use_is_rejected_in_raw_and_complete_messages() {
-    for tool in ["Agent", "Task", "Bash", "mcp__external__run"] {
+    for tool in ["Agent", "Task", "mcp__external__run"] {
         let block = json!({"type":"tool_use","id":"tool-1","name":tool,"input":{}});
         let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
         events.insert(
@@ -270,6 +270,11 @@ fn forbidden_tool_use_is_rejected_in_raw_and_complete_messages() {
     let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
     events[3]["message"]["content"] = json!([{
         "type":"tool_use","id":"tool-1","name":"Read","input":{"file_path":"bounded.txt"}
+    }]);
+    assert!(witnessed(events).complete());
+    let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+    events[3]["message"]["content"] = json!([{
+        "type":"tool_use","id":"tool-1","name":"Bash","input":{"command":"echo ok"}
     }]);
     assert!(witnessed(events).complete());
     for kind in ["server_tool_use", "mcp_tool_use"] {
@@ -573,7 +578,12 @@ fn system_telemetry_events_enforce_event_ordering() {
 
 #[test]
 fn unknown_system_subtypes_still_fail_closed() {
-    for subtype in ["hook_started", "hook_response", "task_started", "unknown_telemetry"] {
+    for subtype in [
+        "hook_started",
+        "hook_response",
+        "task_started",
+        "unknown_telemetry",
+    ] {
         let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
         events.insert(
             0,
@@ -609,4 +619,141 @@ fn unknown_system_subtypes_still_fail_closed() {
         .failures
         .contains(&ClaudeCoverageFailure::UnknownStreamEvent));
     assert!(evidence.complete_usage().is_none());
+}
+
+#[test]
+fn message_delta_usage_with_all_live_cumulative_fields_passes_coverage() {
+    let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+    events[1]["event"]["usage"] = serde_json::json!({
+        "input_tokens": 10,
+        "cache_creation_input_tokens": 5,
+        "cache_read_input_tokens": 3,
+        "output_tokens": 7,
+        "output_tokens_details": {"thinking_tokens": 3}
+    });
+    let evidence = witnessed(events);
+    assert!(evidence.complete(), "{:?}", evidence.failures);
+    let usage = evidence.complete_usage().unwrap();
+    assert_eq!(usage.output_tokens, 7);
+    assert_eq!(usage.input_tokens, 18);
+}
+
+#[test]
+fn message_delta_conflicting_echoed_input_tokens_fails_closed() {
+    for (field, value) in [
+        ("input_tokens", serde_json::json!(99u64)),
+        ("cache_creation_input_tokens", serde_json::json!(99u64)),
+        ("cache_read_input_tokens", serde_json::json!(99u64)),
+    ] {
+        let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+        events[1]["event"]["usage"][field] = value;
+        let evidence = witnessed(events);
+        assert!(
+            evidence
+                .failures
+                .contains(&ClaudeCoverageFailure::AggregateCounterConflict),
+            "field {field} with conflict must fail"
+        );
+        assert!(evidence.complete_usage().is_none());
+    }
+}
+
+#[test]
+fn message_delta_unstarted_input_token_in_delta_fails_closed() {
+    let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+    events[0]["event"]["message"]["usage"] = serde_json::json!({
+        "input_tokens": 10,
+        "cache_read_input_tokens": 0,
+        "output_tokens": 0,
+        "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}
+    });
+    events[1]["event"]["usage"] = serde_json::json!({
+        "cache_creation_input_tokens": 5,
+        "output_tokens": 7
+    });
+    let evidence = witnessed(events);
+    assert!(
+        evidence
+            .failures
+            .contains(&ClaudeCoverageFailure::DuplicateCounter),
+        "unstarted cache_creation_input_tokens in delta must fail: {:?}",
+        evidence.failures
+    );
+}
+
+#[test]
+fn message_delta_thinking_tokens_exceeding_output_tokens_fails_closed() {
+    let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+    events[1]["event"]["usage"] = serde_json::json!({
+        "output_tokens": 7,
+        "output_tokens_details": {"thinking_tokens": 100}
+    });
+    let evidence = witnessed(events);
+    assert!(
+        evidence
+            .failures
+            .contains(&ClaudeCoverageFailure::AggregateCounterConflict),
+        "thinking_tokens > output_tokens must fail: {:?}",
+        evidence.failures
+    );
+    assert!(evidence.complete_usage().is_none());
+}
+
+#[test]
+fn message_delta_malformed_output_tokens_details_fails_closed() {
+    for malformed in [
+        serde_json::json!("not-an-object"),
+        serde_json::json!(42),
+        serde_json::json!(true),
+    ] {
+        let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+        events[1]["event"]["usage"]["output_tokens_details"] = malformed;
+        let evidence = witnessed(events);
+        assert!(
+            evidence
+                .failures
+                .contains(&ClaudeCoverageFailure::InvalidCounter),
+            "non-object output_tokens_details must fail"
+        );
+    }
+
+    let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+    events[1]["event"]["usage"]["output_tokens_details"] =
+        serde_json::json!({"thinking_tokens": "not-a-number"});
+    let evidence = witnessed(events);
+    assert!(
+        evidence
+            .failures
+            .contains(&ClaudeCoverageFailure::InvalidCounter),
+        "non-u64 thinking_tokens must fail"
+    );
+
+    let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+    events[1]["event"]["usage"]["output_tokens_details"] =
+        serde_json::json!({"thinking_tokens": 3, "unknown_field": 0});
+    let evidence = witnessed(events);
+    assert!(
+        evidence
+            .failures
+            .contains(&ClaudeCoverageFailure::DuplicateCounter),
+        "unknown key in output_tokens_details must fail"
+    );
+
+    let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+    events[1]["event"]["usage"]["unknown_top_level_key"] = serde_json::json!(0);
+    let evidence = witnessed(events);
+    assert!(
+        evidence
+            .failures
+            .contains(&ClaudeCoverageFailure::DuplicateCounter),
+        "unknown top-level key in delta usage must fail"
+    );
+}
+
+#[test]
+fn message_delta_null_output_tokens_details_passes() {
+    let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+    events[1]["event"]["usage"]["output_tokens_details"] = serde_json::json!(null);
+    let evidence = witnessed(events);
+    assert!(evidence.complete(), "{:?}", evidence.failures);
 }
