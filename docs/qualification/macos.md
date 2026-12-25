@@ -1093,6 +1093,30 @@ session without opening a relay. Host-backed execution is scoped to a fresh
 Claude run. For guest-local authentication with Codex and the other supported
 providers, leave `MARS_LIMA_CAM_PROVIDER` unset.
 
+#### Start host-brokered runs from MARS Desktop
+
+MARS Desktop uses the same core relay for Lima workbench sessions. Select a
+complete managed Claude Code OAuth account in the Desktop, connect a verified
+Lima route in Sessions, enable the host broker option, and check host broker
+readiness. Start is available only after the check reports `VM execution
+ready`. The Start carries only the reviewed binding digest, and the Desktop
+re-verifies the route, selection, custody and catalog before it opens a relay.
+
+The guest workbench receives the relay packet for one fresh task or issue run.
+It writes the packet to an exclusive `0600` file under `/run/user/<uid>`,
+starts the unit with `StandardInput=file:` and `--lima-cam-run-stdin`, and
+removes the file when `systemd-run` returns. The durable run state records only
+that the run is host-brokered. Scoped issue plans, retries, re-audits and
+planning answers on brokered runs are refused instead of using a guest login.
+The Desktop keeps the relay until the run is terminal or the relay expires.
+Quitting the Desktop stops its relays, so active brokered runs fail closed.
+An optional `network_profile=` line in the Lima VM record is honoured. `none`
+refuses the broker before any account access, and the default is Lima's
+user-mode `egress` network.
+
+Existing prepared guests need the updated workbench and guest `mars` before
+brokered starts work. Repeat project setup after updating them.
+
 #### Retire retained guest sessions and boot state conservatively
 
 Fresh diagnostics and planning use temporary sessions and retire them after a
