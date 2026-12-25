@@ -1476,23 +1476,28 @@ fn supervise_plan_then_run_with_cli_token_ceiling_completes_without_plan_edit() 
     let input_plan_bytes = serde_json::to_vec_pretty(&plan)?;
     fs::write(&plan_path, &input_plan_bytes).context("write generated plan")?;
 
-    // The run receipt includes parsed Worker defaults and the effective CLI ceiling.
+    // The authored goal/spec plan reports the depth decision used in lowering.
+    assert_eq!(plan["depth_decision"]["mode"], "applied");
+    assert_eq!(
+        plan["depth_decision"]["input_source"],
+        "goal_spec_workstream_capacity_prior"
+    );
+    assert_eq!(plan["depth_decision"]["record"]["fixed_workstreams"], true);
+    assert_eq!(plan["depth_decision"]["record"]["decision"]["depth"], 2);
+
+    // A saved plan carries no live lowering receipt. Its run snapshot projects
+    // the parsed graph in shadow mode and includes the effective CLI ceiling.
     let mut expected_executed_plan = plan.clone();
-    // A saved plan has no live lowering receipt. Depth still uses the same
-    // unbounded plan shape, which produces a shadow decision.
-    assert_eq!(plan["depth_decision"]["mode"], "shadow");
-    assert!(expected_executed_plan
+    let expected_fields = expected_executed_plan
         .as_object_mut()
-        .context("generated plan object")?
-        .remove("fanout_decision")
-        .is_some());
-    for worker in expected_executed_plan["assignments"][0]["worker_assignments"]
-        .as_array_mut()
+        .context("generated plan object")?;
+    assert!(expected_fields.remove("fanout_decision").is_some());
+    expected_fields.remove("depth_decision");
+    for worker in plan["assignments"][0]["worker_assignments"]
+        .as_array()
         .context("generated Worker assignments")?
     {
-        // Canonical plan JSON now emits default AssignmentKind::Ordinary as "ordinary".
         assert_eq!(worker["kind"], "ordinary");
-        worker["kind"] = Value::String("ordinary".to_string());
     }
     assert!(expected_executed_plan["run_budget"]
         .get("hard_tokens")
@@ -1538,6 +1543,8 @@ fn supervise_plan_then_run_with_cli_token_ceiling_completes_without_plan_edit() 
         .with_context(|| format!("parse max-tokens run JSON: stdout={stdout} stderr={stderr}"))?;
     assert_eq!(report["success"], true);
     assert_eq!(report["publishable"], false);
+    assert_eq!(report["run_budget"]["limits"]["hard_tokens"], 100000);
+    assert!(report["run_budget"]["depth_budget"].is_null());
     assert!(
         report["role_economics_profile"]["execution"]["started_assignment_count"]
             .as_u64()
@@ -1545,13 +1552,20 @@ fn supervise_plan_then_run_with_cli_token_ceiling_completes_without_plan_edit() 
             >= 1,
         "CLI token ceiling must not block the first fake-backed dispatch: {report}"
     );
-    let executed_plan: Value = serde_json::from_slice(&fs::read(
+    let mut executed_plan: Value = serde_json::from_slice(&fs::read(
         repo_path.join(".mars/o2/runs/goal-plan-max-tokens/assignments/supervisor-plan.json"),
     )?)?;
-    assert_eq!(executed_plan["depth_decision"]["mode"], "shadow");
+    let executed_depth = executed_plan
+        .as_object_mut()
+        .context("executed plan object")?
+        .remove("depth_decision")
+        .context("executed plan depth decision")?;
+    assert_eq!(executed_depth["mode"], "shadow");
+    assert_eq!(executed_depth["input_source"], "plan_shape_prior");
+    assert_eq!(executed_depth["record"]["input"]["work_units"], 2);
     assert_eq!(
-        executed_plan["run_budget"]["role_token_reservations"],
-        plan["run_budget"]["role_token_reservations"]
+        executed_depth["plan_coordination_depth"],
+        plan["depth_decision"]["plan_coordination_depth"]
     );
     assert_eq!(executed_plan, expected_executed_plan);
     assert_eq!(Repository::open(&repo_path)?.head()?.target(), head_before);
