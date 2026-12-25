@@ -3703,6 +3703,7 @@ fn run_concurrent_assignment_schedule_for_pending(
                     let (admission_commit, admission_receiver) = AdmissionCommitSignal::new();
                     let prior_binding = super::prior_input::captured_binding();
                     let quota_binding = super::current_operator_quota_config_binding();
+                    let owner_checks = super::owner_checks::captured_binding();
                     let routing_policy = crate::selection::routing_policy::current_routing_policy();
                     let selected_authorizations =
                         crate::selection::routing_policy::captured_selected_authorizations();
@@ -3726,6 +3727,8 @@ fn run_concurrent_assignment_schedule_for_pending(
                             super::prior_input::install_captured(prior_binding);
                         let _quota_binding_guard =
                             super::install_operator_quota_config_binding(quota_binding);
+                        let _owner_checks_guard =
+                            super::owner_checks::install_captured(owner_checks);
                         let _routing_policy_guard =
                             crate::selection::routing_policy::bind_routing_policy(routing_policy)
                                 .expect("already validated frozen routing policy");
@@ -5902,6 +5905,12 @@ fn prepare_supervisor_run(
     super::prior_input::require_binding_repo(&repo)?;
     super::runtime_executables::require_binding_repo_run(&repo, &options.run_id)?;
     super::runtime_executables::validate_plan(&plan, options)?;
+    super::owner_checks::require_supported_run(
+        &repo,
+        runtime,
+        plan_metadata.execution_target.is_some(),
+        options.allow_dirty_primary,
+    )?;
     let requested_plan = plan.clone();
     let collision = crate::run_ops::refuse_live_run_collision(
         &repo,
@@ -5978,6 +5987,7 @@ fn prepare_supervisor_run(
     super::prior_input::archive_current(&mut artifact_writer, &repo)?;
     super::runtime_executables::archive_current(&mut artifact_writer, &repo, &options.run_id)?;
     super::live_planner::archive(&mut artifact_writer, planner_record.as_deref())?;
+    super::owner_checks::archive_current(&mut artifact_writer, &repo, &options.run_id)?;
     let mut budget_ledger = match super::live_planner::bound_budget(&repo, &options.run_id) {
         // Live planning already spent from this run's budget.
         Some(planner) => RunBudgetLedger::from_paused_report(
@@ -11442,6 +11452,13 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         }
         None => None,
     };
+    super::owner_checks::require_continued_from_writer(&artifact_writer, &repo, &run_id)?;
+    super::owner_checks::require_supported_run(
+        &repo,
+        options.runtime,
+        false,
+        options.allow_dirty_primary,
+    )?;
     // Re-establish the full run-start guard chain (cancellation scope, repository state,
     // runtime binding, catalog exclusion, writable static repository conditions, executable
     // & prior bindings, live collision check, process registration, and qualification gates)

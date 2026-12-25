@@ -105,6 +105,19 @@ pub(crate) mod state_journal;
 pub(crate) mod state_migration;
 mod supervise_budget;
 
+/// Refuse to bridge a macOS invocation whose host-side owner checks would be lost.
+/// Package binaries call this before `macos_vm_bridge::maybe_bridge_current_process`.
+#[doc(hidden)]
+pub fn require_bridgeable_owner_checks() -> anyhow::Result<()> {
+    if cfg!(target_os = "macos") {
+        supervise::owner_checks::require_bridgeable_source(
+            &cli::route_literal_instruction_args(std::env::args_os()),
+            &|name| std::env::var_os(name),
+        )?;
+    }
+    Ok(())
+}
+
 #[doc(hidden)]
 pub use git_repository::configure_libgit2_repository_extensions;
 

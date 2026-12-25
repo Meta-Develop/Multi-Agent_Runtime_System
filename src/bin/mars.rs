@@ -9,6 +9,7 @@ fn main() -> Result<()> {
     if multi_agent_runtime_system::maybe_run_pinned_helper_from_args()? {
         return Ok(());
     }
+    multi_agent_runtime_system::require_bridgeable_owner_checks()?;
     if let Some(code) = multi_agent_runtime_system::macos_vm_bridge::maybe_bridge_current_process()?
     {
         std::process::exit(code);
