@@ -231,6 +231,13 @@ impl SetupCommand {
                 Some(checkpoint)
             }
             SetupSubcommand::Record(args) => Some(store.update(None, |checkpoint| {
+                let claims_detection = [&args.completed, &args.blocked, &args.instructions]
+                    .into_iter()
+                    .flatten()
+                    .any(|text| text.starts_with(detect::DETECTION_PREFIX));
+                if claims_detection {
+                    bail!("the detection provenance prefix is reserved for mars setup detect");
+                }
                 let outcome = match (args.completed, args.needs_user_action, args.blocked) {
                     (Some(summary), None, None) => StepStatus::Completed { summary },
                     (None, Some(action), None) => StepStatus::NeedsUserAction {
@@ -244,6 +251,11 @@ impl SetupCommand {
                 Ok(())
             })?),
             SetupSubcommand::Confirm(args) => Some(store.update(None, |checkpoint| {
+                if detection_pause_blocks_confirm(checkpoint, args.step.into()) {
+                    bail!(
+                        "this pause was recorded by prerequisite detection; perform the action and rerun mars setup detect, which confirms it once every required prerequisite is observed"
+                    );
+                }
                 checkpoint.complete_user_action(
                     args.step.into(),
                     args.action.into(),
@@ -313,6 +325,21 @@ fn record_detection(
     Ok((recording, Some(written)))
 }
 
+/// A pause recorded by prerequisite detection is confirmed only by a fresh
+/// `mars setup detect` that observes every required prerequisite; an operator
+/// `confirm` must never complete it while prerequisites may still be missing.
+fn detection_pause_blocks_confirm(checkpoint: &FirstRunCheckpoint, step: SetupStep) -> bool {
+    step == SetupStep::DetectPrerequisites
+        && checkpoint.steps.iter().any(|entry| {
+            entry.step == SetupStep::DetectPrerequisites
+                && matches!(
+                    &entry.outcome,
+                    StepStatus::NeedsUserAction { instructions, .. }
+                        if instructions.starts_with(detect::DETECTION_PREFIX)
+                )
+        })
+}
+
 fn recording_note(recording: DetectionRecording, platform: HostPlatform) -> String {
     match recording {
         DetectionRecording::Recorded => "recorded on DetectPrerequisites".into(),
@@ -320,7 +347,7 @@ fn recording_note(recording: DetectionRecording, platform: HostPlatform) -> Stri
             "DetectPrerequisites is already completed; report only".into()
         }
         DetectionRecording::AwaitingUserAction => {
-            "DetectPrerequisites awaits its recorded user action; perform it, then rerun detect or confirm it with mars setup confirm".into()
+            "DetectPrerequisites awaits its recorded user action; perform it, then rerun mars setup detect, which confirms it once every required prerequisite is observed (an operator-recorded action can be confirmed with mars setup confirm)".into()
         }
         DetectionRecording::OperatorBlocked => {
             "DetectPrerequisites has an operator-recorded block; resolve it and run mars setup clear detect-prerequisites before detecting again".into()
@@ -1750,6 +1777,44 @@ mod tests {
         assert!(lines[2].starts_with("[ ] PrepareExecutionBackend (pending)"));
         assert_eq!(lines[7], "next: DetectPrerequisites");
         assert!(render_status(Path::new("/x"), None).contains("not started"));
+    }
+
+    #[test]
+    fn confirm_never_completes_a_detection_recorded_pause() {
+        let mut detected = FirstRunCheckpoint::new(HostPlatform::WindowsWsl2);
+        detected
+            .record_step_outcome(
+                SetupStep::DetectPrerequisites,
+                StepStatus::NeedsUserAction {
+                    action_kind: UserActionKind::OsApproval,
+                    instructions: format!("{}approve WSL", detect::DETECTION_PREFIX),
+                },
+            )
+            .unwrap();
+        assert!(detection_pause_blocks_confirm(
+            &detected,
+            SetupStep::DetectPrerequisites
+        ));
+        // Other steps are unaffected by the guard.
+        assert!(!detection_pause_blocks_confirm(
+            &detected,
+            SetupStep::PrepareExecutionBackend
+        ));
+        // An operator-recorded pause keeps the ordinary confirm path.
+        let mut operator = FirstRunCheckpoint::new(HostPlatform::WindowsWsl2);
+        operator
+            .record_step_outcome(
+                SetupStep::DetectPrerequisites,
+                StepStatus::NeedsUserAction {
+                    action_kind: UserActionKind::OsApproval,
+                    instructions: "approve WSL manually".into(),
+                },
+            )
+            .unwrap();
+        assert!(!detection_pause_blocks_confirm(
+            &operator,
+            SetupStep::DetectPrerequisites
+        ));
     }
 
     #[test]

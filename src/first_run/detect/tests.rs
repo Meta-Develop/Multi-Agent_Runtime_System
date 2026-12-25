@@ -223,11 +223,45 @@ fn windows_detection_explains_os_approval_restart_and_install_actions() {
         "{instructions}"
     );
 
-    let mut pending_restart = healthy_windows();
-    pending_restart.distributions = Some(Err("WSL probe exited with status 1".into()));
-    let (kind, instructions) = needs(evaluate(&Observations::Windows(pending_restart)).outcome());
-    assert_eq!(kind, UserActionKind::SystemRestart);
-    assert!(instructions.contains("restart Windows"), "{instructions}");
+    // A failed listing is classified, never assumed to be a restart.
+    let mut not_enabled = healthy_windows();
+    not_enabled.distributions = Some(Err(
+        "The Windows Subsystem for Linux optional component is not enabled".into(),
+    ));
+    let report = evaluate(&Observations::Windows(not_enabled));
+    assert_eq!(
+        status(&report, "wsl2_distribution").status,
+        DetectionStatus::Missing
+    );
+    let (kind, instructions) = needs(report.outcome());
+    assert_eq!(kind, UserActionKind::OsApproval);
+    assert!(instructions.contains("1. wsl2_distribution [OS approval]"));
+
+    let mut no_distros = healthy_windows();
+    no_distros.distributions = Some(Err(
+        "Windows Subsystem for Linux has no installed distributions".into(),
+    ));
+    let report = evaluate(&Observations::Windows(no_distros));
+    let reason = blocked(report.outcome());
+    assert!(
+        reason.contains("1. wsl2_distribution [install]"),
+        "{reason}"
+    );
+    assert!(reason.contains("mars-wsl-setup.ps1"), "{reason}");
+
+    let mut unknown = healthy_windows();
+    unknown.distributions = Some(Err("WSL probe exited with status 1".into()));
+    let report = evaluate(&Observations::Windows(unknown));
+    assert_eq!(
+        status(&report, "wsl2_distribution").status,
+        DetectionStatus::Unknown
+    );
+    let reason = blocked(report.outcome());
+    assert!(
+        reason.contains("1. wsl2_distribution [configure]"),
+        "{reason}"
+    );
+    assert!(!reason.contains("restart Windows"), "{reason}");
 
     for (requested, expected) in [
         (Some("Legacy"), "uses WSL1"),

@@ -556,7 +556,29 @@ pub(crate) fn probe_contained(
     };
     drop(child);
     if code != 0 {
-        return Err(format!("WSL probe exited with status {code}").into());
+        // Keep the probe's own diagnostic text: a failed listing's output
+        // (for example "no installed distributions" or the optional-component
+        // error) is how read-only detection tells failure classes apart. The
+        // child has exited, so the drain thread has already sent its bytes.
+        let detail = receiver
+            .recv_timeout(POLL)
+            .ok()
+            .and_then(|read| read.ok())
+            .and_then(|bytes| decode_output(&bytes).ok())
+            .map(|text| {
+                text.chars()
+                    .filter(|c| !c.is_control())
+                    .take(256)
+                    .collect::<String>()
+            })
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+            .unwrap_or_default();
+        return Err(if detail.is_empty() {
+            format!("WSL probe exited with status {code}").into()
+        } else {
+            format!("WSL probe exited with status {code}: {detail}").into()
+        });
     }
     let output_until = until.min(Instant::now() + Duration::from_millis(250));
     loop {
