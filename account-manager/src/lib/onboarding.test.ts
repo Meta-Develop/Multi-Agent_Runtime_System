@@ -28,44 +28,72 @@ describe('onboarding helpers', () => {
 
   it('publishes exact, verified setup commands and operational disclosures per OS', () => {
     const mac = HOST_SETUP_GUIDES.macos
+    expect(mac.steps.map((s) => s.id)).toEqual([
+      'macos-setup-detect',
+      'macos-lima-install',
+      'macos-lima-setup',
+      'macos-guest-repo',
+      'macos-doctor',
+      'macos-guest-cli-login',
+    ])
     expect(mac.steps.map((s) => s.command)).toEqual([
+      'mars setup detect --no-record',
       'brew install lima',
       'python3 scripts/macos/mars-macos-setup.py --plan',
       null,
       'python3 scripts/macos/mars-macos-run.py --execute --repo /home/<linux-user>/repo -- doctor --repo .',
       'limactl shell --workdir / mars-linux -- codex login',
     ])
-    expect(mac.steps[1]?.detail).toMatch(/--apply/)
-    expect(mac.steps[1]?.detail).toMatch(
+    expect(mac.steps[0]?.detail).toMatch(/read-only prerequisite detection/i)
+    expect(mac.steps[0]?.detail).toMatch(/mars setup/)
+    expect(mac.steps[2]?.detail).toMatch(/--apply/)
+    expect(mac.steps[2]?.detail).toMatch(
       /--check` reports VM and provisioning state only, not runtime readiness/i,
     )
-    expect(mac.steps[2]?.detail).toMatch(
+    expect(mac.steps[3]?.detail).toMatch(
       /Prepare or clone your repository inside a guest-private Linux path/i,
     )
-    expect(mac.steps[2]?.detail).toMatch(
+    expect(mac.steps[3]?.detail).toMatch(
       /verifies or installs a compatible guest MARS binary automatically during `--apply`/i,
     )
 
     const win = HOST_SETUP_GUIDES.windows
+    expect(win.steps.map((s) => s.id)).toEqual([
+      'windows-setup-detect',
+      'windows-wsl-setup',
+      'windows-guest-binary',
+      'windows-doctor',
+    ])
     expect(win.steps.map((s) => s.command)).toEqual([
+      'mars setup detect --no-record',
       String.raw`.\scripts\wsl\mars-wsl-setup.ps1 -Apply -Distro Ubuntu`,
       null,
       'wsl -d Ubuntu -- mars doctor --repo <linux-repo>',
     ])
-    expect(win.steps[0]?.detail).toMatch(/existing WSL2 Ubuntu distribution/i)
-    expect(win.steps[0]?.detail).toMatch(/may restart the distro/i)
-    expect(win.steps[0]?.detail).toMatch(/does not install MARS itself/i)
-    expect(win.steps[1]?.detail).toMatch(/compatible Linux `mars` binary/i)
-    expect(win.steps[2]?.detail).toMatch(
+    expect(win.steps[0]?.detail).toMatch(/read-only prerequisite detection/i)
+    expect(win.steps[0]?.detail).toMatch(/mars setup/)
+    expect(win.steps[1]?.detail).toMatch(/existing WSL2 Ubuntu distribution/i)
+    expect(win.steps[1]?.detail).toMatch(/may restart the distro/i)
+    expect(win.steps[1]?.detail).toMatch(/does not install MARS itself/i)
+    expect(win.steps[2]?.detail).toMatch(/compatible Linux `mars` binary/i)
+    expect(win.steps[3]?.detail).toMatch(
       /Native Windows host diagnostics are separate/i,
     )
 
     const linux = HOST_SETUP_GUIDES.linux
+    expect(linux.steps.map((s) => s.id)).toEqual([
+      'linux-build',
+      'linux-setup-detect',
+      'linux-doctor',
+    ])
     expect(linux.steps.map((s) => s.command)).toEqual([
       'cargo build --release --locked',
+      './target/release/mars setup detect --no-record',
       './target/release/mars doctor --repo .',
     ])
-    expect(linux.steps[1]?.detail).toMatch(/systemd-run --user/)
+    expect(linux.steps[1]?.detail).toMatch(/read-only prerequisite detection/i)
+    expect(linux.steps[1]?.detail).toMatch(/mars setup/)
+    expect(linux.steps[2]?.detail).toMatch(/systemd-run --user/)
     expect(MANUAL_INSTALL_DISCLOSURE).toMatch(
       /does not silently run privileged/i,
     )
