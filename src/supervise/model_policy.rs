@@ -628,7 +628,7 @@ fn authority_role_for(role: AgentRole) -> crate::selection::AuthorityRole {
     }
 }
 
-fn reject_static_tier_override_of_measured(role: AgentRole, model: &str) -> Result<()> {
+pub(super) fn reject_static_tier_override_of_measured(role: AgentRole, model: &str) -> Result<()> {
     let eligibility = super::prior_input::current_measured_authority_eligibility(model, authority_role_for(role))
         .map_err(|error| {
             anyhow!(
