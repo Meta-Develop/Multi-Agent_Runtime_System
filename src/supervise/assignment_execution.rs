@@ -11983,6 +11983,12 @@ mod decomposition_tests {
         let worker_schema_path = dirs.schemas.join("worker-report.schema.json");
         let auditor_schema_path = dirs.schemas.join("auditor-report.schema.json");
         with_supervisor_artifacts(&artifacts, |writer, _| {
+            if ssh_dispatch {
+                // SSH dispatch seals every local input of the prepared command
+                // before launch. Materialize the production schema set it binds.
+                ensure_phase_child_review_schemas(writer);
+                return super::super::schema_artifacts::write_researcher_schemas(writer);
+            }
             let schema = json!({"type": "object"});
             writer.write_json(
                 dirs.relative(&auditor_schema_path)?,
@@ -12089,10 +12095,15 @@ mod decomposition_tests {
                     .err()
                     .context("SSH fixture unexpectedly completed")?;
                 let launched = ssh_cleaned;
-                assert_eq!(remote_execution::launch_may_have_started(&error), launched);
+                assert_eq!(
+                    remote_execution::launch_may_have_started(&error),
+                    launched,
+                    "{error:#}"
+                );
                 assert_eq!(
                     remote_execution::terminal_cleanup_confirmed(&error),
-                    launched
+                    launched,
+                    "{error:#}"
                 );
                 assert_eq!(runner_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
                 assert!(!outcome.external_containment_failed);
@@ -12105,15 +12116,15 @@ mod decomposition_tests {
                 );
                 assert_eq!(report.usage_complete, !launched);
                 if launched {
-                    assert_eq!(report.dispatch_bindings.len(), 1);
-                    let binding = &report.dispatch_bindings[0];
-                    assert_eq!(binding.invocation.assignment_id, assignment.id);
-                    assert_eq!(
-                        binding.state,
-                        crate::supervise_budget::BudgetDispatchState::Settled
-                    );
-                    assert_eq!(binding.charged_tokens, Some(reserved_tokens));
-                    assert_eq!(binding.usage_complete, Some(false));
+                    // SSH peer commands never carry a local provider live grant,
+                    // so the peer attempt has no local dispatch binding. Its
+                    // Missing settlement still charges the full reservation.
+                    assert!(report.dispatch_bindings.is_empty());
+                    assert_eq!(report.charges.len(), 1);
+                    let charge = &report.charges[0];
+                    assert_eq!(charge.role, AgentRole::Worker);
+                    assert_eq!(charge.tokens, reserved_tokens);
+                    assert!(!charge.usage_complete);
                     assert!(format!("{error:#}")
                         .contains("remote candidate bytes cannot create native runtime evidence"));
                 }
@@ -12128,7 +12139,7 @@ mod decomposition_tests {
                 }
                 let endpoint = SSH_DISPATCH_ENDPOINT
                     .with(|slot| slot.borrow_mut().take())
-                    .context("SSH fixture did not bind messaging")?;
+                    .with_context(|| format!("SSH fixture did not bind messaging: {error:#}"))?;
                 assert!(
                     std::net::TcpStream::connect_timeout(
                         &endpoint.parse()?,
