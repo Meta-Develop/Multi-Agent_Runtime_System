@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, parse, relative, resolve, sep, toNamespacedPath } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -23,7 +23,7 @@ const script = fileURLToPath(new URL("../scripts/collect-usage.mjs", import.meta
 const directoryLinkType = process.platform === "win32" ? "junction" : "dir";
 
 function tempDir(t) {
-  const root = mkdtempSync(join(tmpdir(), "mars-collect-usage-test-"));
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "mars-collect-usage-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return root;
 }
