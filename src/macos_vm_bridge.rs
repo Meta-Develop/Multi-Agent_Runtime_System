@@ -20,6 +20,9 @@
 //!    clean host/guest executable version parity, and runs under delegated Linux
 //!    systemd containment. Sessions retain candidate and evidence for explicit
 //!    follow-up via `MARS_LIMA_SESSION`; no guest changes are applied to the host.
+//!    Each new session first runs bounded guest hygiene: abandoned previews and
+//!    incomplete creations older than 24 hours are pruned, retained candidate
+//!    sessions are never removed, and their footprint is reported.
 
 #[cfg(target_os = "macos")]
 use crate::artifacts::state_auth::sha256_hex;
@@ -650,6 +653,9 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
                 preview,
             )?;
             let wd = guest_workdir_for_host_cwd(&session.repo, repo, host_cwd.as_deref());
+            if let Some(notice) = session.hygiene.as_ref().and_then(candidate::hygiene_notice) {
+                eprintln!("{notice}");
+            }
             if session.preview {
                 eprintln!(
                     "Lima preview session {} (temporary checkout: {})",

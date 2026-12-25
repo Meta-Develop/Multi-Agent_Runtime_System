@@ -7,6 +7,7 @@ import select
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -286,6 +287,144 @@ class CandidateTests(unittest.TestCase):
             os.fchdir(previous_cwd)
             os.close(previous_cwd)
             os.close(root_fd)
+
+    def sessions_root(self):
+        sessions = self.root / 'mars-bridge-sessions'
+        sessions.mkdir(mode=0o700)
+        return sessions
+
+    def age(self, path, seconds):
+        old = time.time() - seconds
+        os.utime(path, (old, old), follow_symlinks=False)
+
+    def test_prune_removes_only_stale_previews_and_incomplete_creations(self):
+        (self.host / 'README.md').write_text('fixture')
+        head = self.commit()
+        sessions = self.sessions_root()
+        host_id = 'a' * 64
+        week = 7 * 24 * 3600
+        root_fd = os.open(sessions, bridge.DIRECTORY_FLAGS)
+        previous_cwd = os.open('.', bridge.DIRECTORY_FLAGS)
+        try:
+            stale_preview = bridge.create(root_fd, str(self.root), host_id, head, 'sha1', self.pack(head), preview=True)
+            fresh_preview = bridge.create(root_fd, str(self.root), host_id, head, 'sha1', self.pack(head), preview=True)
+            candidate = bridge.create(root_fd, str(self.root), host_id, head, 'sha1', self.pack(head))
+            (sessions / candidate['session'] / 'repo' / 'evidence').write_text('uncollected candidate evidence')
+            self.age(sessions / stale_preview['session'] / 'session.json', week)
+            self.age(sessions / candidate['session'] / 'session.json', week)
+            # An interrupted creation leaves a private directory without a manifest.
+            stale_orphan = '1' * 32
+            fresh_orphan = '2' * 32
+            for name in (stale_orphan, fresh_orphan):
+                (sessions / name).mkdir(mode=0o700)
+                (sessions / name / 'repo').mkdir(mode=0o700)
+            self.age(sessions / stale_orphan, week)
+            # Foreign, unsafe or unreadable entries are kept untouched.
+            (sessions / 'not-a-session').mkdir()
+            wide = '3' * 32
+            (sessions / wide).mkdir(mode=0o755)
+            (sessions / wide).chmod(0o755)
+            outside = self.root / 'outside-target'
+            outside.mkdir()
+            (outside / 'keep').write_text('must survive')
+            os.symlink(outside, sessions / ('4' * 32))
+            garbled = '5' * 32
+            (sessions / garbled).mkdir(mode=0o700)
+            (sessions / garbled / 'session.json').write_text('{not json')
+            (sessions / garbled / 'session.json').chmod(0o600)
+            self.age(sessions / garbled / 'session.json', week)
+            self.age(sessions / garbled, week)
+
+            cwd_before = os.getcwd()
+            report = bridge.prune(root_fd)
+
+            self.assertEqual(report['pruned'], 2, report)
+            self.assertFalse((sessions / stale_preview['session']).exists())
+            self.assertFalse((sessions / stale_orphan).exists())
+            self.assertTrue((sessions / fresh_preview['session']).exists())
+            self.assertTrue((sessions / fresh_orphan).exists())
+            self.assertEqual((sessions / candidate['session'] / 'repo' / 'evidence').read_text(),
+                             'uncollected candidate evidence')
+            self.assertTrue((sessions / 'not-a-session').exists())
+            self.assertTrue((sessions / wide).exists())
+            self.assertEqual((outside / 'keep').read_text(), 'must survive')
+            self.assertTrue((sessions / garbled).exists())
+            # candidate + fresh preview + fresh orphan are counted; unsafe entries are reported.
+            self.assertEqual(report['retained'], 3, report)
+            self.assertGreater(report['retained_bytes'], 0)
+            self.assertTrue(report['bytes_complete'])
+            self.assertEqual(len(report['errors']), 3, report)
+            self.assertEqual(bridge.prune(root_fd)['pruned'], 0)
+            self.assertEqual(os.getcwd(), cwd_before)
+        finally:
+            os.fchdir(previous_cwd)
+            os.close(previous_cwd)
+            os.close(root_fd)
+
+    def test_prune_is_bounded_and_never_removes_a_candidate_however_old(self):
+        sessions = self.sessions_root()
+        root_fd = os.open(sessions, bridge.DIRECTORY_FLAGS)
+        previous_cwd = os.open('.', bridge.DIRECTORY_FLAGS)
+        try:
+            (self.host / 'README.md').write_text('fixture')
+            head = self.commit()
+            candidates = [bridge.create(root_fd, str(self.root), 'a' * 64, head, 'sha1', self.pack(head))
+                          for _ in range(2)]
+            for record in candidates:
+                self.age(sessions / record['session'] / 'session.json', 365 * 24 * 3600)
+                self.age(sessions / record['session'], 365 * 24 * 3600)
+            orphans = [f'{index:032x}' for index in range(1, 8)]
+            for name in orphans:
+                (sessions / name).mkdir(mode=0o700)
+                self.age(sessions / name, 3 * 24 * 3600)
+            report = bridge.prune(root_fd, limit=3)
+            self.assertEqual(report['pruned'], 3)
+            self.assertEqual(sum((sessions / name).exists() for name in orphans), 4)
+            self.assertEqual(report['retained'], 2 + 4)
+            self.assertEqual(bridge.prune(root_fd, limit=100)['pruned'], 4)
+            for record in candidates:
+                self.assertTrue((sessions / record['session'] / 'repo' / '.git').is_dir())
+            # A footprint budget exhausted mid-walk is reported as a lower bound.
+            with mock.patch.object(bridge, 'FOOTPRINT_ENTRY_BUDGET', 3):
+                report = bridge.prune(root_fd)
+            self.assertFalse(report['bytes_complete'])
+        finally:
+            os.fchdir(previous_cwd)
+            os.close(previous_cwd)
+            os.close(root_fd)
+
+    def test_create_prunes_before_creating_and_reports_hygiene_without_blocking(self):
+        sessions = self.sessions_root()
+        stale = '6' * 32
+        (sessions / stale).mkdir(mode=0o700)
+        self.age(sessions / stale, 3 * 24 * 3600)
+        (self.host / 'README.md').write_text('fixture')
+        head = self.commit()
+        root_fd = os.open(sessions, bridge.DIRECTORY_FLAGS)
+        previous_cwd = os.open('.', bridge.DIRECTORY_FLAGS)
+        try:
+            with mock.patch.object(bridge.subprocess, 'check_output', return_value='ext2/ext3\n'), \
+                    mock.patch.object(bridge, 'open_root', return_value=root_fd), \
+                    mock.patch.object(sys, 'stdin', mock.Mock(buffer=self.pack(head))), \
+                    mock.patch('builtins.print') as printed:
+                bridge.main(['create', str(self.root), 'b' * 64, head, 'sha1'])
+            result = json.loads(printed.call_args.args[0])
+            self.assertEqual(result['hygiene']['pruned'], 1)
+            self.assertFalse((sessions / stale).exists())
+            self.assertTrue((sessions / result['session'] / 'repo').is_dir())
+            # The persisted manifest does not carry transient hygiene output.
+            self.assertNotIn('hygiene', json.loads((sessions / result['session'] / 'session.json').read_text()))
+            with mock.patch.object(bridge, 'prune', side_effect=RuntimeError('boom')):
+                failed = bridge.prune_safely(root_fd)
+            self.assertEqual(failed['pruned'], 0)
+            self.assertIn('prune failed: boom', failed['errors'][0])
+        finally:
+            os.fchdir(previous_cwd)
+            os.close(previous_cwd)
+            try:
+                os.close(root_fd)
+            except OSError:
+                pass
 
     def test_failed_creation_removes_only_new_owned_session(self):
         fd = os.open(self.root, bridge.DIRECTORY_FLAGS)
