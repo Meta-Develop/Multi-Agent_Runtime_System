@@ -3629,6 +3629,23 @@ impl WorktreeConfinementSnapshot {
     ) -> bool {
         self == &Self::from_command(command, bind_assignment_process_launch)
     }
+
+    fn matches_command_with_staged_output(
+        &self,
+        command: &ExternalAgentCommand,
+        original: &ExternalAgentCommand,
+        staged_output: &Path,
+        bind_assignment_process_launch: bool,
+    ) -> bool {
+        if command.output_last_message != staged_output
+            || self.output_last_message != original.output_last_message
+        {
+            return false;
+        }
+        let mut expected = Self::from_command(command, bind_assignment_process_launch);
+        expected.output_last_message = original.output_last_message.clone();
+        self == &expected && self.matches_command(original, bind_assignment_process_launch)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5184,6 +5201,23 @@ impl ExternalAgentCommand {
         &self,
         runtime: RuntimeId,
     ) -> Result<crate::runtime_adapter::RuntimeCapabilities> {
+        self.verified_writable_capabilities_inner(runtime, None)
+    }
+
+    fn verified_writable_capabilities_for_staged_output(
+        &self,
+        runtime: RuntimeId,
+        original: &ExternalAgentCommand,
+        staged_output: &Path,
+    ) -> Result<crate::runtime_adapter::RuntimeCapabilities> {
+        self.verified_writable_capabilities_inner(runtime, Some((original, staged_output)))
+    }
+
+    fn verified_writable_capabilities_inner(
+        &self,
+        runtime: RuntimeId,
+        staged_output: Option<(&ExternalAgentCommand, &Path)>,
+    ) -> Result<crate::runtime_adapter::RuntimeCapabilities> {
         if runtime == RuntimeId::DeepSeek {
             return deepseek_writable::verified_capabilities(self);
         }
@@ -5232,11 +5266,18 @@ impl ExternalAgentCommand {
             &proof.authority,
             WorktreeWritableConfinementAuthority::Nested(_)
         );
-        if proof.selected_launch.as_ref() != Some(selected)
-            || !proof
+        let command_matches = match staged_output {
+            Some((original, staged_output)) => proof.command.matches_command_with_staged_output(
+                self,
+                original,
+                staged_output,
+                bind_assignment_process_launch,
+            ),
+            None => proof
                 .command
-                .matches_command(self, bind_assignment_process_launch)
-        {
+                .matches_command(self, bind_assignment_process_launch),
+        };
+        if proof.selected_launch.as_ref() != Some(selected) || !command_matches {
             let reason = if runtime == RuntimeId::ClaudeCode {
                 WRITABLE_CLAUDE_CONFINEMENT_PROOF_STALE
             } else if runtime == RuntimeId::GeminiCli {
@@ -11644,7 +11685,24 @@ fn run_external_agent_runtime_inner(
     }
 
     if target_spec.uses_live_claude_managed_worker_budget() {
-        if let Err(error) = target_spec.verified_writable_capabilities(RuntimeId::ClaudeCode) {
+        let staged_output = match output_staging.path() {
+            Ok(path) => path,
+            Err(error) => {
+                report.duration_ms = duration_millis(started.elapsed());
+                record_external_error(
+                    &mut report,
+                    format!(
+                        "Claude managed-Worker output staging became unavailable before target release: {error:#}"
+                    ),
+                );
+                return report;
+            }
+        };
+        if let Err(error) = target_spec.verified_writable_capabilities_for_staged_output(
+            RuntimeId::ClaudeCode,
+            spec,
+            staged_output,
+        ) {
             report.duration_ms = duration_millis(started.elapsed());
             record_external_error(
                 &mut report,
