@@ -6,10 +6,18 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import uuid
 
 MAX_INPUT_BYTES = 16 * 1024 * 1024
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+# Previews are never reopened. One kept longer than this has been abandoned.
+PREVIEW_RETENTION_SECONDS = 24 * 60 * 60
+# A single guest invocation removes at most this many stale entries.
+PRUNE_LIMIT = 32
+# Footprint accounting stops after this many directory entries (reported as a lower bound).
+FOOTPRINT_ENTRY_BUDGET = 100_000
+SESSION_NAME = re.compile('[0-9a-f]{32}')
 
 
 def require(condition, message):
@@ -136,6 +144,122 @@ def read_session(root_fd, session, host_id):
         raise
 
 
+def tree_footprint(session_fd, budget):
+    """Allocated bytes below a held directory, never following symlinks.
+    `budget` is a one-element list of remaining entries; returns (bytes, complete)."""
+    total, complete = 0, True
+    stack = [os.dup(session_fd)]
+    try:
+        while stack:
+            fd = stack.pop()
+            try:
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        if budget[0] <= 0:
+                            complete = False
+                            break
+                        budget[0] -= 1
+                        info = entry.stat(follow_symlinks=False)
+                        total += info.st_blocks * 512
+                        if stat.S_ISDIR(info.st_mode):
+                            try:
+                                stack.append(os.open(entry.name, DIRECTORY_FLAGS, dir_fd=fd))
+                            except OSError:
+                                complete = False
+            finally:
+                os.close(fd)
+            if not complete and budget[0] <= 0:
+                break
+    finally:
+        for fd in stack:
+            os.close(fd)
+    return total, complete
+
+
+def read_manifest(session_fd, session):
+    """The exact-name manifest, or None when absent. Anything unsafe or
+    unreadable raises so the caller retains the entry untouched."""
+    try:
+        fd = os.open('session.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                     dir_fd=session_fd)
+    except FileNotFoundError:
+        return None, None
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
+                and stat.S_IMODE(info.st_mode) == 0o600, 'unsafe session manifest')
+        raw = stream.read(65537)
+    require(len(raw) <= 65536, 'oversized session manifest')
+    record = json.loads(raw)
+    require(record.get('schema') == 1 and record.get('session') == session, 'foreign session manifest')
+    return record, info.st_mtime
+
+
+def prune(root_fd, now=None, retention=PREVIEW_RETENTION_SECONDS, limit=PRUNE_LIMIT):
+    """Bounded hygiene for the sessions root.
+
+    Removes only (a) preview sessions whose manifest is older than `retention`
+    (previews are never reopened) and (b) incomplete creations with no
+    manifest older than `retention`. Retained candidate sessions, anything
+    foreign, unsafe or unreadable, and every entry younger than `retention`
+    are never touched; they are only counted for the footprint report."""
+    require(shutil.rmtree.avoids_symlink_attacks, 'safe guest directory cleanup is unavailable')
+    now = time.time() if now is None else now
+    report = dict(pruned=0, retained=0, retained_bytes=0, bytes_complete=True, errors=[])
+    budget = [FOOTPRINT_ENTRY_BUDGET]
+    previous = os.open('.', DIRECTORY_FLAGS)
+    try:
+        os.fchdir(root_fd)
+        with os.scandir(root_fd) as listing:
+            names = sorted(entry.name for entry in listing)
+        for name in names:
+            if SESSION_NAME.fullmatch(name) is None:
+                continue
+            session_fd = None
+            try:
+                info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+                if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                        or stat.S_IMODE(info.st_mode) != 0o700):
+                    report['errors'].append(f'{name}: not a private session directory; kept')
+                    continue
+                session_fd = os.open(name, DIRECTORY_FLAGS, dir_fd=root_fd)
+                held = os.fstat(session_fd)
+                record, manifest_mtime = read_manifest(session_fd, name)
+                if record is None:
+                    stale = now - held.st_mtime > retention
+                else:
+                    stale = record.get('preview') is True and now - manifest_mtime > retention
+                if stale and report['pruned'] < limit:
+                    live = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+                    require((live.st_dev, live.st_ino) == (held.st_dev, held.st_ino),
+                            'session identity changed')
+                    shutil.rmtree(name)
+                    report['pruned'] += 1
+                    continue
+                report['retained'] += 1
+                size, complete = tree_footprint(session_fd, budget)
+                report['retained_bytes'] += size
+                report['bytes_complete'] = report['bytes_complete'] and complete
+            except Exception as error:
+                report['errors'].append(f'{name}: {error}; kept')
+            finally:
+                if session_fd is not None:
+                    os.close(session_fd)
+    finally:
+        os.fchdir(previous)
+        os.close(previous)
+    return report
+
+
+def prune_safely(root_fd):
+    """Hygiene must never block session creation."""
+    try:
+        return prune(root_fd)
+    except Exception as error:
+        return dict(pruned=0, retained=0, retained_bytes=0, bytes_complete=False,
+                    errors=[f'prune failed: {error}'])
+
+
 def create(root_fd, home, host_id, head, object_format, pack, author=(), preview=False):
     session = uuid.uuid4().hex
     os.mkdir(session, 0o700, dir_fd=root_fd)
@@ -213,8 +337,10 @@ def main(argv):
         if action in ('create', 'create-preview'):
             head, object_format, *author = args
             require(len(author) in (0, 2), 'invalid source author identity arguments')
+            hygiene = prune_safely(root_fd)
             result = create(root_fd, home, host_id, head, object_format, sys.stdin.buffer,
                             author, preview=action == 'create-preview')
+            result = dict(result, hygiene=hygiene)
         else:
             session_fd, record = read_session(root_fd, args[0], host_id)
             try:

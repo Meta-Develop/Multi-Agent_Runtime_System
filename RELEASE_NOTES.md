@@ -5,6 +5,15 @@
 - Validate tmux socket labels before executable discovery so refusals are
   deterministic without tmux; include tmux in the default Nix dev shell (Refs #1210).
 
+- The macOS Lima bridge now runs bounded guest session hygiene before each new
+  session. It removes only abandoned preview sessions and incomplete creations
+  older than 24 hours (at most 32 per invocation), never removes a retained
+  candidate session, and prints a notice when 16 retained sessions or 4 GiB
+  are reached. `docs/qualification/macos.md` records the measured comparison of the
+  committed-source session against a full rsync mirror and a read-only VirtioFS
+  lowerdir with an ext4 overlay, including filesystem semantics and the
+  security trade-off (Refs #1217).
+
 - Added `mars wsl plan|exec` so a native Windows `mars` launches Linux-only
   commands, including delegated-scope `run`, in an explicit WSL2 distribution
   without Python. It translates Windows-drive repositories with `wslpath`,
