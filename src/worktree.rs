@@ -2796,6 +2796,9 @@ impl WorktreeManager {
         let Some(root) = root else {
             return Ok(None);
         };
+        // A Windows-drive (DrvFs) root is admitted only with owner-only
+        // POSIX metadata, with or without external repository state.
+        crate::repository_state::verify_drvfs_supervisor_worktree_guard(&root)?;
         let workdir = repo
             .workdir()
             .context("supervised worktrees require a non-bare repository")?

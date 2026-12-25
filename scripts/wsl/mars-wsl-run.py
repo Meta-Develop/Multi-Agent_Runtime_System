@@ -311,7 +311,8 @@ def check_arguments(arguments, repo, state_dir, windows_drive):
     options = ('--repo', '--machine-global-config', '--machine-global-runtime-root-id')
     plan = is_plan_command(arguments)
     live_run = is_run_command(arguments)
-    if (live_run or plan) and (state_dir is not None or windows_drive):
+    # Every supervised run and plan validates its worktree placement.
+    if live_run or plan:
         options += (worktree_option,)
     index = 0
     while index < len(arguments):
@@ -333,6 +334,12 @@ def check_arguments(arguments, repo, state_dir, windows_drive):
             if name == '--repo':
                 require(operand in ('.', repo),
                         'Forwarded --repo must be . or the declared Linux repository')
+            elif name == worktree_option and re.match(r'^/mnt/[a-zA-Z](?:/|$)', operand):
+                # Only the native route probes the guarded DrvFs mount, owner
+                # and mode in the guest before launch.
+                raise Refusal('A Windows-drive --worktree-root requires the native '
+                              'mars wsl exec route, which verifies the guarded DrvFs mount '
+                              'in the guest; see docs/OPERATOR_QUICKSTART.md')
             elif name in ('--machine-global-config', worktree_option):
                 linux_private_path(operand, 'Forwarded ' + name)
             else:

@@ -13,7 +13,8 @@
 //! the same contained probe.
 
 use super::{
-    check_interruption, checked_probe_step, console_creation_flags, distributions::decode_output,
+    check_interruption, checked_probe_step, console_creation_flags,
+    distributions::{decode_output, format_probe_failure_detail},
     supervise, LaunchOutcome, LaunchOutput, LaunchSpec, ProbeFailure, RunningLaunch, WslHost, POLL,
     STOP_LIMIT,
 };
@@ -29,7 +30,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Mutex, MutexGuard,
+        Mutex, MutexGuard,
     },
     time::{Duration, Instant},
 };
@@ -79,7 +80,7 @@ fn os_error(context: &str) -> String {
 
 /// The OS system directory's `wsl.exe`. Never resolved through a checkout,
 /// `PATH`, or the caller-controlled `SystemRoot` environment variable.
-fn system_wsl() -> Result<PathBuf, String> {
+pub(crate) fn system_wsl() -> Result<PathBuf, String> {
     let mut buffer = vec![0u16; 512];
     // SAFETY: the buffer is writable for its stated length in UTF-16 units.
     let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
@@ -513,6 +514,30 @@ impl RunningLaunch for ContainedLaunch {
     }
 }
 
+/// Drains one bounded pipe on a dedicated thread so a full pipe cannot
+/// block the child. The thread ends at pipe EOF and returns what it read.
+fn spawn_drain(reader: PipeReader) -> std::thread::JoinHandle<std::io::Result<Vec<u8>>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        reader
+            .take(MAX_OUTPUT + 1)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+    })
+}
+
+/// Waits for a drain thread to finish and returns its bounded read. Only
+/// called after the child process and its Job Object are closed, so every
+/// pipe writer is gone, EOF has arrived, and the blocking join cannot hang.
+fn join_drain(
+    thread: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
+) -> std::io::Result<Vec<u8>> {
+    match thread.join() {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::other("the WSL probe drain thread failed")),
+    }
+}
+
 /// Runs one hidden probe inside its own private job. It ends by `until`,
 /// or with `cancellable` earlier on console cancellation; either way only
 /// this probe's job is terminated.
@@ -523,22 +548,24 @@ pub(crate) fn probe_contained(
 ) -> Result<String, ProbeFailure> {
     let cancelled = || cancellable && CANCELLED.load(Ordering::SeqCst);
     check_interruption(Some(until), &cancelled)?;
-    let (reader, writer) = pipe()?;
+    let (stdout_reader, stdout_writer) = pipe()?;
+    let (stderr_reader, stderr_writer) = pipe()?;
+    // stdout and stderr stay separate pipes: the success path parses stdout
+    // alone, and a failure diagnostic on stderr (where wsl.exe writes its
+    // error codes) can never interleave with a legacy UTF-16LE stdout.
+    // spawn_contained puts all three handles into the child's explicit
+    // PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
     let handles = [
         null_device()?,
-        inheritable(OwnedHandle::from(writer))?,
-        null_device()?,
+        inheritable(OwnedHandle::from(stdout_writer))?,
+        inheritable(OwnedHandle::from(stderr_writer))?,
     ];
     let child = checked_probe_step(until, &cancelled, || {
         spawn_contained(argv, handles, CREATE_NO_WINDOW).map_err(ProbeFailure::Failed)
     })?;
-    let (sender, receiver) = mpsc::sync_channel(1);
-    // Drain concurrently so a full pipe cannot block the child.
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = reader.take(MAX_OUTPUT + 1).read_to_end(&mut bytes);
-        let _ = sender.send(result.map(|_| bytes));
-    });
+    // Drain both pipes concurrently so a full pipe cannot block the child.
+    let stdout_drain = spawn_drain(stdout_reader);
+    let stderr_drain = spawn_drain(stderr_reader);
     let code = loop {
         match checked_probe_step(until, &cancelled, || {
             child.try_wait().map_err(ProbeFailure::Failed)
@@ -550,34 +577,40 @@ pub(crate) fn probe_contained(
             Err(error) => {
                 // Only this probe's private job is terminated.
                 let _ = child.terminate();
+                // Closing the Job Object handle kills any survivor, so both
+                // pipes reach EOF and the drain threads can be reaped.
+                drop(child);
+                let _ = join_drain(stdout_drain);
+                let _ = join_drain(stderr_drain);
                 return Err(error);
             }
         }
     };
+    // Close the process and Job Object handles before waiting on the drains:
+    // kill-on-close then ends any descendant, no pipe writer can stay open,
+    // and the blocking joins below can neither hang nor race a fixed timeout.
     drop(child);
+    let stdout = join_drain(stdout_drain);
+    let stderr = join_drain(stderr_drain);
     if code != 0 {
-        return Err(format!("WSL probe exited with status {code}").into());
+        // Keep the probe's own diagnostic text: a failed listing's stderr
+        // (for example "no installed distributions" or the optional-component
+        // error) is how read-only detection tells failure classes apart.
+        let stdout = stdout.unwrap_or_default();
+        let stderr = stderr.unwrap_or_default();
+        return Err(format_probe_failure_detail(code as u32, &stdout, &stderr).into());
     }
-    let output_until = until.min(Instant::now() + Duration::from_millis(250));
-    loop {
-        let result = checked_probe_step(until, &cancelled, || {
-            let remaining = output_until.saturating_duration_since(Instant::now());
-            Ok(receiver.recv_timeout(POLL.min(remaining)))
-        })?;
-        match result {
-            Ok(bytes) => {
-                let bytes = bytes.map_err(|_| "cannot read WSL probe output".to_string())?;
-                if bytes.len() as u64 > MAX_OUTPUT {
-                    return Err("WSL probe exceeded the output limit".to_string().into());
-                }
-                return checked_probe_step(until, &cancelled, || {
-                    decode_output(&bytes).map_err(ProbeFailure::Failed)
-                });
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < output_until => {}
-            Err(_) => return Err("WSL probe output unavailable".to_string().into()),
-        }
+    check_interruption(Some(until), &cancelled)?;
+    let stdout =
+        stdout.map_err(|_| ProbeFailure::Failed("cannot read WSL probe output".to_string()))?;
+    if stdout.len() as u64 > MAX_OUTPUT {
+        return Err(ProbeFailure::Failed(
+            "WSL probe exceeded the output limit".to_string(),
+        ));
     }
+    checked_probe_step(until, &cancelled, || {
+        decode_output(&stdout).map_err(ProbeFailure::Failed)
+    })
 }
 
 impl NativeHost {

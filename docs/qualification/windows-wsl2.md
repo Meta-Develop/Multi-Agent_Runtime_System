@@ -6,9 +6,10 @@ This procedure covers [Windows route readiness][route] and the
 for installation, account setup, and launcher arguments.
 
 Writable supervision with external repository state requires an explicitly
-selected Linux worktree root. The coordinator can import a validated candidate
-into the canonical repository. Live writable execution, payload recovery and
-the storage budget still require qualification on the intended DrvFs mount.
+selected worktree root: a guarded Windows-drive root under `/mnt/<drive>` or a
+Linux ext4 root. The coordinator can import a validated candidate into the
+canonical repository. Live writable execution, payload recovery and the storage
+budget still require qualification on the intended DrvFs mount.
 
 ## Readiness checks
 
@@ -60,16 +61,23 @@ systemd-run --user --scope --quiet -p Delegate=yes -- \
 Start with Option A. Keep canonical repositories, bulk temporary files and
 retained artifacts on Windows NVMe, accessed in WSL through `/mnt/<drive>`.
 
-**Interim managed-worktree layout (not the #1144 target).** Until guarded
-Windows-side managed worktrees exist, use a separate owner-owned `0700` Linux
-directory for writable managed worktrees. [Storage issue #1144][storage]
-requires managed worktrees on Windows NVMe. The route currently refuses a
-`--worktree-root` under `/mnt/<drive>`. #1144 stays open until guarded
-Windows-side worktree support, a stateless root VHDX under 5 GiB, and live
-DrvFs versus ext4 timing evidence meet its acceptance criteria.
-Qualify DrvFs with writable `metadata,umask=077`, with
-no `fmask`/`dmask` override, and verify the actual UID, modes and Git paths
-in the selected guest. The quickstart documents the
+**Managed worktree placement.** [Storage issue #1144][storage] places managed
+worktrees on Windows NVMe. Two placements are supported:
+
+| Placement | `--worktree-root` | Requirements |
+| --- | --- | --- |
+| Guarded Windows drive (#1144 primary) | `/mnt/i/mars-worktrees/<repo>` | `mars wsl exec` only (the Python launcher refuses it); global `--state-dir` on Linux; forwarded machine-global config and runtime root ID for `run`; separate from the repository and `--state-dir`; the DrvFs mount has writable `metadata` and `umask=077` (or `fmask=077,dmask=077`); the root exists, is reached without symlinks, and is owned by the WSL user with mode `0700` |
+| Linux ext4 | `/srv/mars-worktrees/<repo>` | Owner-owned `0700` directory on a native Linux filesystem, preferably a separate persistent mount outside the distro root |
+
+For a Windows-drive root, the native route runs a read-only guest probe before
+launch, and the guest MARS rechecks mount options, owner, mode and bind-mount
+aliases before it creates or reuses a managed worktree. `--state-dir`,
+`state_root` and the machine-global runtime root are never admitted on DrvFs.
+`renameat2` and `O_TMPFILE` remain unsupported on DrvFs, and operations that
+need them fail closed. #1144 stays open until live Windows-drive worktree
+qualification, a stateless root VHDX under 5 GiB, and live DrvFs versus ext4
+timing evidence meet its acceptance criteria. Verify the actual UID, modes and
+Git paths in the selected guest. The quickstart documents the
 [configuration for a prepared guest](../OPERATOR_QUICKSTART.md#stateless-wsl2-storage-policy--5-gib).
 
 Keep machine-global `state_root` and `repository_state_root` in separate
@@ -352,7 +360,12 @@ Record the Windows launcher and Linux build identities, translated checkout
 and worktree paths, verified state/run-root mounts, delegated process
 containment, run and collection receipts, and evidence of zero visible
 console windows. Require writable external-state admission and a completed,
-reviewed fixture on the intended DrvFs layout. If an existing gate refuses
+reviewed fixture on the intended DrvFs layout, once with a guarded
+Windows-drive `--worktree-root` and once with a Linux ext4 root. For the
+Windows-drive run, also record the guest mount options, the root's owner and
+mode, the `drvfs_worktree_root` warning, any fail-closed `renameat2` or
+`O_TMPFILE` refusal, and refusals for a root without `metadata` and a root with
+mode `0770`. If an existing gate refuses
 the run, retain the exact refusal. Current source diagnostics and the
 historical small-file figures leave live Windows-to-WSL execution, current
 Cargo timings, and a qualified under-budget root VHDX open.

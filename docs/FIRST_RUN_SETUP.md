@@ -31,7 +31,8 @@ Keep credentials in the provider's supported sign-in storage, never in setup JSO
 `linux` or `macos-interim` overrides detection); the library entry point is
 `first_run::FirstRunCheckpoint::new(platform)`. The steps are:
 
-1. `DetectPrerequisites`: identify missing prerequisites and required approvals.
+1. `DetectPrerequisites`: identify missing prerequisites and required approvals
+   (`mars setup detect` records this step automatically).
 2. `PrepareExecutionBackend`: prepare and verify the selected Linux backend.
 3. `ConnectProvider`: verify the CLI and complete provider sign-in.
 4. `SelectRepository`: verify and record the top level of a Git checkout by
@@ -41,14 +42,15 @@ Keep credentials in the provider's supported sign-in storage, never in setup JSO
    for a bounded task and record its independently reviewed result.
 
 `mars setup` records observed outcomes; it is not an installer. Apart from the
-read-only checkout verification of `select-repository` and from `mars setup
-doctor`, it performs no OS changes, process launches, network access or
-deletion. The operator (or GUI) performs each operation and records it. Options
+read-only observations of `detect`, the read-only checkout verification of
+`select-repository` and `mars setup doctor`, it performs no OS changes,
+process launches, network access or deletion. The operator (or GUI) performs each operation and records it. Options
 of `setup` itself (`--json`, `--checkpoint FILE`) come before the subcommand:
 
 ```text
 mars setup [--json] [--checkpoint FILE] start [--platform PLATFORM]
 mars setup [--json] status
+mars setup [--json] detect [--no-record]
 mars setup record STEP --completed SUMMARY
 mars setup record STEP --needs-user-action os-approval|system-restart|provider-sign-in|repository-selection --instructions TEXT
 mars setup record STEP --blocked REASON
@@ -61,6 +63,37 @@ mars setup check-uninstall-plan PLAN.json
 
 `STEP` is the kebab-case step name, for example `detect-prerequisites` or
 `run-doctor-check`.
+
+### Automatic prerequisite detection
+
+`mars setup detect` inspects this host's prerequisites read-only and records
+`DetectPrerequisites`. It installs nothing, never elevates or opens a window,
+never starts or boots a VM or WSL distribution, does not execute provider CLIs
+or `limactl`, and never invokes the macOS VM bridge. Each check is `required`
+or `advisory`, has the status `satisfied`, `missing` or `unknown`, and, when
+unsatisfied, a structured remedy of kind `Install`, `Configure`, `OsApproval`
+or `SystemRestart`. `--json` prints the report, the derived outcome and the
+recording decision next to the usual status fields.
+
+| Platform | Required checks | Advisory checks |
+| --- | --- | --- |
+| Linux | `systemd_user_session` (systemd init, owner-private `/run/user/<uid>`, user manager socket or bus), `cgroup_v2_delegation` (the user manager's delegated cgroup v2 kill/verification controls), `containment_helpers` (trusted root-owned fixed paths), `git` (trusted fixed path) | `provider_cli` (Codex or Claude Code at standard locations, presence only), `filesystem_readiness` (runtime root; DrvFs and state placement hints inside WSL) |
+| macOS (interim) | `git` (trusted macOS executable policy), `linux_vm_tool` (`limactl` at fixed Homebrew paths, presence only) | `linux_vm_record` (stats `<LIMA_HOME or ~/.lima>/<MARS_LIMA_VM or mars-linux>/lima.yaml` and its host-agent PID file; status is never queried), `provider_cli` (CLIs and desktop apps) |
+| Windows + WSL2 | `wsl_executable` (the OS system directory's `wsl.exe`, never `PATH`), `wsl2_distribution` (a hidden, contained `wsl.exe --list --verbose`; `MARS_WSL_DISTRO` or the WSL default must be WSL2; nothing is started) | `git` (Git for Windows; checkouts are verified with the guest's Git) |
+
+Detection maps the report to the step outcome. When every required check is
+satisfied it records `Completed`. A required OS approval (for example enabling
+WSL through UAC) or a restart records `NeedsUserAction` with numbered steps.
+Other unmet required checks record `Blocked` with numbered remediation steps.
+Outcomes written by detection start with `read-only prerequisite detection:`.
+Rerunning `mars setup detect` after resolving the cause supersedes its own
+block, and confirms its own pending OS approval or restart once every required
+prerequisite is observed. It never overrides an operator-recorded block or user
+action (use `mars setup clear` or `mars setup confirm`), and never changes a
+completed step. Without a checkpoint, with `--no-record`, or for a checkpoint
+that plans another host's backend, it reports without writing. The observation
+runs without the lock and is recorded only if the checkpoint did not change
+meanwhile.
 
 `mars setup select-repository` verifies the path in the checkpoint's backend
 before recording it, and must run on that backend's host. On Linux and macOS

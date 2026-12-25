@@ -9,6 +9,35 @@
   refuses the reservation, and later changes to the launch or the proof still
   fail verification at the process boundary (Refs #693).
 
+- Added `mars setup detect [--no-record]` for automatic, read-only first-run
+  prerequisite detection (Refs #1119). Linux checks the systemd user session,
+  delegated cgroup v2, trusted containment helpers, Git, provider CLIs and the
+  runtime root. macOS checks trusted Git, `limactl`, the `mars-linux` Lima
+  record and provider CLIs or desktop apps by stat only, without running
+  `limactl`, starting the VM or invoking the VM bridge. Windows checks the OS
+  system directory's `wsl.exe`, a WSL2 distribution through a hidden contained
+  list probe that starts nothing, and Git for Windows. Each check carries a
+  structured remedy (install, configure, OS approval or restart). Detection
+  records `DetectPrerequisites` as completed, paused for an OS approval or
+  restart, or blocked with numbered steps; a later detection supersedes only
+  its own outcome, so interrupted setup resumes without overriding operator
+  records or completed steps. `--json` prints the report and recording decision.
+
+- Admitted guarded Windows-drive managed worktrees for the WSL2 route
+  (Refs #1144). `mars wsl plan|exec` now accepts a forwarded
+  `--worktree-root /mnt/<drive>/...` only with a Linux `--state-dir`, the
+  machine-global config and runtime root ID for `run`, and separation from the
+  repository and `--state-dir`. Before launch, a read-only guest probe requires
+  a symlink-free, owner-only `0700` root on a whole-drive DrvFs mount with
+  `metadata` and restrictive `umask=077` (or `fmask=077,dmask=077`). The guest
+  MARS applies the same mount admission to supervisor worktree roots on DrvFs,
+  with or without external state. Repository control state and the invocation
+  runtime remain refused on DrvFs, and `renameat2`/`O_TMPFILE` paths still fail
+  closed. Every supervised run and plan now validates its `--worktree-root`.
+  The Python launcher refuses Windows-drive worktree roots and points to the
+  native route. Explicit Linux ext4 worktree roots are unchanged. Live
+  Windows-drive qualification remains open.
+
 - Validate tmux socket labels before executable discovery so refusals are
   deterministic without tmux; include tmux in the default Nix dev shell (Refs #1210).
 
