@@ -4351,8 +4351,12 @@ mod tests {
     fn parse_private_users_overflow_owner_accepts_only_exact_single_uid_shape() {
         // Host full identity map and root-mapped containers must keep requiring owner == 0.
         assert_eq!(
-            parse_private_users_overflow_owner("         0          0 4294967295\n", "65534\n", 1000)
-                .expect("host full identity map"),
+            parse_private_users_overflow_owner(
+                "         0          0 4294967295\n",
+                "65534\n",
+                1000
+            )
+            .expect("host full identity map"),
             None
         );
         assert_eq!(
@@ -4368,27 +4372,56 @@ mod tests {
 
         // Exact systemd PrivateUsers=yes single-UID unmapped-root shape resolves overflowuid.
         assert_eq!(
-            parse_private_users_overflow_owner("      1000       1000          1\n", "65534\n", 1000)
-                .expect("systemd PrivateUsers=yes single-UID shape"),
+            parse_private_users_overflow_owner(
+                "      1000       1000          1\n",
+                "65534\n",
+                1000
+            )
+            .expect("systemd PrivateUsers=yes single-UID shape"),
             Some(65534)
         );
 
         // Any other unmapped-root shape or malformed input must fail closed with PermissionDenied.
         for (uid_map, overflow_uid, effective_uid, label) in [
             ("1000 1000 2\n", "65534\n", 1000, "multi-uid single line"),
-            ("1000 1000 1\n2000 2000 1\n", "65534\n", 1000, "multi-line unmapped root"),
+            (
+                "1000 1000 1\n2000 2000 1\n",
+                "65534\n",
+                1000,
+                "multi-line unmapped root",
+            ),
             ("1000 1000 1\n", "65534\n", 1001, "euid mismatch"),
             ("65534 65534 1\n", "65534\n", 65534, "overflow equals euid"),
-            ("1000 1000 1\n", "65534\n", 0, "zero euid with unmapped root"),
+            (
+                "1000 1000 1\n",
+                "65534\n",
+                0,
+                "zero euid with unmapped root",
+            ),
             ("", "65534\n", 1000, "empty uid_map"),
             ("\n", "65534\n", 1000, "blank line uid_map"),
-            ("0 0 1\n\n", "65534\n", 1000, "trailing blank line after root map"),
+            (
+                "0 0 1\n\n",
+                "65534\n",
+                1000,
+                "trailing blank line after root map",
+            ),
             ("1000 1000 1 extra\n", "65534\n", 1000, "extra token"),
             ("1000 1000 0\n", "65534\n", 1000, "zero count"),
             ("4294967295 0 2\n", "65534\n", 1000, "inside range overflow"),
-            ("1000 4294967295 2\n", "65534\n", 1000, "outside range overflow"),
+            (
+                "1000 4294967295 2\n",
+                "65534\n",
+                1000,
+                "outside range overflow",
+            ),
             ("abc 1000 1\n", "65534\n", 1000, "non-numeric uid"),
-            ("1000 1000 1\n", "not-a-uid\n", 1000, "malformed overflowuid"),
+            (
+                "1000 1000 1\n",
+                "not-a-uid\n",
+                1000,
+                "malformed overflowuid",
+            ),
         ] {
             let error = parse_private_users_overflow_owner(uid_map, overflow_uid, effective_uid)
                 .expect_err(label);

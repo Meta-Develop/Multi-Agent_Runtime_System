@@ -1916,6 +1916,11 @@ impl ExternalClaudeProfile {
         self
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn visible_read_only_files(&self) -> &[PathBuf] {
+        &self.config.visible_read_only_files
+    }
+
     #[cfg(target_os = "linux")]
     fn parent_relay_socket(&self) -> &Path {
         &self.parent_relay_socket
