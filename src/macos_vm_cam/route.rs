@@ -2,24 +2,18 @@ use super::{VmCamCatalog, VmCamReadiness};
 #[cfg(target_os = "macos")]
 use anyhow::Context;
 use anyhow::{ensure, Result};
+#[cfg(target_os = "linux")]
+use coding_agent_manager_lib::account_authority::vm_relay::VmRunPacket as RunPacket;
+use coding_agent_manager_lib::account_authority::vm_relay::{vm_binding_sha256, VmHostBrokerState};
 use serde::{Deserialize, Serialize};
 
 const MAX_PACKET_BYTES: usize = coding_agent_manager_lib::account_authority::MAX_RESPONSE_BYTES;
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RunPacket {
-    pub(super) catalog: VmCamCatalog,
-    pub(super) relay_port: u16,
-    pub(super) relay_token: String,
-    pub(super) relay_deadline_unix_millis: u64,
-}
 
 #[cfg(target_os = "macos")]
 pub(crate) struct BridgeAttachment {
     pub(crate) flag: &'static str,
     pub(crate) packet: Vec<u8>,
-    _relay: Option<super::host_relay::HostRelay>,
+    _relay: Option<coding_agent_manager_lib::account_authority::vm_relay::VmHostRelay>,
     _session: std::sync::Arc<super::VmCamSession>,
 }
 
@@ -30,11 +24,21 @@ impl Drop for BridgeAttachment {
     }
 }
 
+/// Secret-free host relay custody result. No relay listener or capability is
+/// created for diagnostics; each run re-verifies custody at admission.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostBrokerDoctor {
+    state: VmHostBrokerState,
+    relay_deadline_unix_millis: Option<u64>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DoctorPacket {
     readiness: VmCamReadiness,
     catalog: Option<VmCamCatalog>,
+    host_broker: Option<HostBrokerDoctor>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -45,11 +49,18 @@ pub(crate) struct DoctorObservation {
     pub(crate) catalog_sha256: Option<String>,
     pub(crate) metadata_bridge_ready: bool,
     pub(crate) execution_support: super::VmCamExecutionSupport,
+    /// Host sign-in custody for the relay (brokered providers only).
+    pub(crate) host_broker_state: Option<VmHostBrokerState>,
+    pub(crate) relay_deadline_unix_millis: Option<u64>,
+    /// The guest resolves `host.lima.internal` to one private IPv4 relay route.
+    pub(crate) relay_route_ready: bool,
+    /// Host custody, catalog and guest relay route are verified. Each run still
+    /// starts its own expiring relay and re-verifies custody at admission.
     pub(crate) vm_execution_ready: bool,
 }
 
 impl DoctorPacket {
-    fn observation(&self) -> Result<DoctorObservation> {
+    fn observation(&self, relay_route_ready: bool) -> Result<DoctorObservation> {
         use super::VmCamExecutionSupport;
         let ready = &self.readiness;
         let support = super::execution_support(&ready.binding.provider_id);
@@ -65,25 +76,55 @@ impl DoctorPacket {
         if let Some(catalog) = &self.catalog {
             catalog.validate(&ready.authority_id, &ready.binding)?;
         }
+        let brokered = support == VmCamExecutionSupport::HostBrokerRequired;
+        ensure!(
+            self.host_broker.is_some() == brokered,
+            "invalid Lima CAM host broker diagnostic"
+        );
+        let host_ready = match &self.host_broker {
+            Some(broker) => {
+                let ready = broker.state == VmHostBrokerState::HostReady;
+                ensure!(
+                    ready == broker.relay_deadline_unix_millis.is_some()
+                        && (!ready || self.catalog.is_some()),
+                    "invalid Lima CAM host broker diagnostic"
+                );
+                ready
+            }
+            None => false,
+        };
+        let relay_route_ready = brokered && relay_route_ready;
         Ok(DoctorObservation {
             provider_id: ready.binding.provider_id.clone(),
             selection_revision: ready.binding.selection_revision,
-            binding_sha256: crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&(
-                "mars-lima-cam-doctor-binding-v1",
-                &ready.authority_id,
-                &ready.binding,
-            ))?),
+            binding_sha256: vm_binding_sha256(&ready.authority_id, &ready.binding),
             catalog_sha256: self.catalog.as_ref().map(|catalog| catalog.sha256.clone()),
             metadata_bridge_ready: true,
             execution_support: support,
-            vm_execution_ready: false,
+            host_broker_state: self.host_broker.as_ref().map(|broker| broker.state),
+            relay_deadline_unix_millis: self
+                .host_broker
+                .as_ref()
+                .and_then(|broker| broker.relay_deadline_unix_millis),
+            relay_route_ready,
+            vm_execution_ready: host_ready && relay_route_ready,
         })
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 pub(crate) fn read_doctor_observation(input: impl std::io::Read) -> Result<DoctorObservation> {
-    read_packet::<DoctorPacket>(input)?.observation()
+    read_doctor_observation_with_route(input, || guest::host_relay_route(0).is_ok())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_doctor_observation_with_route(
+    input: impl std::io::Read,
+    relay_route_ready: impl FnOnce() -> bool,
+) -> Result<DoctorObservation> {
+    let packet = read_packet::<DoctorPacket>(input)?;
+    let brokered = packet.host_broker.is_some();
+    packet.observation(brokered && relay_route_ready())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -138,11 +179,7 @@ fn open_host_session(
     std::sync::Arc<super::VmCamSession>,
     coding_agent_manager_lib::account_authority::StoredAccountRegistry,
 )> {
-    use coding_agent_manager_lib::{
-        account_authority::{AuthorityContext, StoredAccountRegistry},
-        paths,
-    };
-    use std::sync::Arc;
+    use coding_agent_manager_lib::{account_authority::StoredAccountRegistry, paths};
 
     let network_profile = std::env::var("MARS_LIMA_CAM_NETWORK_PROFILE")
         .context("set MARS_LIMA_CAM_NETWORK_PROFILE=egress to attach host CAM")?;
@@ -162,26 +199,47 @@ fn open_host_session(
         "host Desktop CAM has no local account metadata"
     );
     let registry = StoredAccountRegistry::new(metadata);
-    let binding = registry
-        .selected_binding(provider_id)
-        .map_err(|_| anyhow::anyhow!("host Desktop CAM could not verify its selected account"))?
-        .context("select an account for this provider in host MARS Desktop")?;
-    let session = super::prepare_session(
+    ensure!(
+        registry
+            .selected_binding(provider_id)
+            .map_err(|_| anyhow::anyhow!("host Desktop CAM could not verify its selected account"))?
+            .is_some(),
+        "select an account for this provider in host MARS Desktop"
+    );
+    let (session, _) = coding_agent_manager_lib::account_authority::vm_relay::open_host_session(
+        &registry,
+        provider_id,
         &network_profile,
-        Arc::new(AuthorityContext::new(StoredAccountRegistry::new(
-            registry.metadata_path(),
-        ))),
-        binding,
     )?;
-    Ok((Arc::new(session), registry))
+    Ok((session, registry))
 }
 
 #[cfg(target_os = "macos")]
 fn prepare_doctor_packet(provider_id: &str) -> Result<BridgeAttachment> {
-    let (session, _) = open_host_session(provider_id)?;
+    use coding_agent_manager_lib::account_authority::vm_relay::assess_session;
+
+    let (session, registry) = open_host_session(provider_id)?;
     let (readiness, catalog) = session.observe_readiness()?;
-    let packet = DoctorPacket { readiness, catalog };
-    packet.observation()?;
+    let host_broker = (readiness.execution_support
+        == super::VmCamExecutionSupport::HostBrokerRequired)
+        .then(|| {
+            let mut assessment = assess_session(&session, &registry);
+            // The packet's own catalog observation is authoritative for the guest.
+            if catalog.is_none() && assessment.state == VmHostBrokerState::HostReady {
+                assessment.state = VmHostBrokerState::CatalogUnobserved;
+                assessment.relay_deadline_unix_millis = None;
+            }
+            HostBrokerDoctor {
+                state: assessment.state,
+                relay_deadline_unix_millis: assessment.relay_deadline_unix_millis,
+            }
+        });
+    let packet = DoctorPacket {
+        readiness,
+        catalog,
+        host_broker,
+    };
+    packet.observation(false)?;
     Ok(BridgeAttachment {
         flag: "--lima-cam-observation-stdin",
         packet: encode_packet(&packet)?,
@@ -194,7 +252,10 @@ fn prepare_doctor_packet(provider_id: &str) -> Result<BridgeAttachment> {
 fn prepare_run_packet(provider_id: &str) -> Result<BridgeAttachment> {
     let (session, registry) = open_host_session(provider_id)?;
     let catalog = session.catalog()?;
-    let (relay, packet) = super::host_relay::HostRelay::start(&session, &registry, catalog)?;
+    let (relay, packet) =
+        coding_agent_manager_lib::account_authority::vm_relay::VmHostRelay::start(
+            &session, &registry, catalog,
+        )?;
     Ok(BridgeAttachment {
         flag: "--lima-cam-run-stdin",
         packet: encode_packet(&packet)?,
@@ -256,6 +317,22 @@ mod guest {
         }
     }
 
+    /// Resolve the only private IPv4 Lima host route. Never falls back to a
+    /// public or loopback address.
+    pub(super) fn host_relay_route(port: u16) -> Result<SocketAddr> {
+        let mut addresses = ("host.lima.internal", port)
+            .to_socket_addrs()?
+            .filter(|address| matches!(address, SocketAddr::V4(v4) if v4.ip().is_private()));
+        let address = addresses
+            .next()
+            .context("Lima host CAM broker requires a private IPv4 host route")?;
+        ensure!(
+            addresses.all(|candidate| candidate == address),
+            "Lima host route is ambiguous"
+        );
+        Ok(address)
+    }
+
     static RUN_BINDING: Mutex<Option<Arc<GuestRelay>>> = Mutex::new(None);
 
     pub(crate) struct RunBindingGuard;
@@ -294,16 +371,7 @@ mod guest {
                     .all(|byte| byte.is_ascii_hexdigit()),
             "Lima host CAM run has an invalid relay capability"
         );
-        let mut addresses = ("host.lima.internal", packet.relay_port)
-            .to_socket_addrs()?
-            .filter(|address| matches!(address, SocketAddr::V4(v4) if v4.ip().is_private()));
-        let address = addresses
-            .next()
-            .context("Lima host CAM broker requires a private IPv4 host route")?;
-        ensure!(
-            addresses.all(|candidate| candidate == address),
-            "Lima host route is ambiguous"
-        );
+        let address = host_relay_route(packet.relay_port)?;
         let relay = GuestRelay {
             catalog: packet.catalog,
             address,
@@ -355,19 +423,32 @@ mod tests {
                 vm_execution_ready: false,
             },
             catalog: None,
+            host_broker: Some(HostBrokerDoctor {
+                state: VmHostBrokerState::CatalogUnobserved,
+                relay_deadline_unix_millis: None,
+            }),
         }
+    }
+
+    fn observe(packet: &DoctorPacket, route_ready: bool) -> Result<DoctorObservation> {
+        read_doctor_observation_with_route(serde_json::to_vec(packet)?.as_slice(), || route_ready)
     }
 
     #[test]
     fn lima_cam_doctor_reports_binding_without_account_identifiers() -> Result<()> {
         let packet = diagnostic_packet();
         let serialized = serde_json::to_vec(&packet)?;
-        let observation = read_doctor_observation(serialized.as_slice())?;
+        let observation = read_doctor_observation_with_route(serialized.as_slice(), || true)?;
         let report = serde_json::to_string(&observation)?;
         assert_eq!(observation.provider_id, "claude-code");
         assert!(observation.metadata_bridge_ready);
         assert!(!observation.vm_execution_ready);
         assert!(observation.catalog_sha256.is_none());
+        assert_eq!(
+            observation.host_broker_state,
+            Some(VmHostBrokerState::CatalogUnobserved)
+        );
+        assert!(observation.relay_route_ready);
         assert!(!report.contains("fixture-private-account"));
         assert!(!report.contains("fixture-incarnation"));
         Ok(())
@@ -377,10 +458,43 @@ mod tests {
     fn lima_cam_doctor_refuses_unsubstantiated_catalog_or_execution() -> Result<()> {
         let mut packet = diagnostic_packet();
         packet.readiness.catalog_observed = true;
-        assert!(read_doctor_observation(serde_json::to_vec(&packet)?.as_slice()).is_err());
+        assert!(observe(&packet, true).is_err());
         packet.readiness.catalog_observed = false;
         packet.readiness.vm_execution_ready = true;
-        assert!(read_doctor_observation(serde_json::to_vec(&packet)?.as_slice()).is_err());
+        assert!(observe(&packet, true).is_err());
+        packet.readiness.vm_execution_ready = false;
+        // A host-ready claim needs a catalog and a relay deadline.
+        packet.host_broker = Some(HostBrokerDoctor {
+            state: VmHostBrokerState::HostReady,
+            relay_deadline_unix_millis: Some(1),
+        });
+        assert!(observe(&packet, true).is_err());
+        packet.host_broker = Some(HostBrokerDoctor {
+            state: VmHostBrokerState::HostSignInRequired,
+            relay_deadline_unix_millis: Some(1),
+        });
+        assert!(observe(&packet, true).is_err());
+        // Brokered providers must carry host custody evidence.
+        packet.host_broker = None;
+        assert!(observe(&packet, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lima_cam_doctor_requires_host_custody_and_guest_route_for_execution() -> Result<()> {
+        let mut packet = diagnostic_packet();
+        packet.host_broker = Some(HostBrokerDoctor {
+            state: VmHostBrokerState::HostSignInRequired,
+            relay_deadline_unix_millis: None,
+        });
+        let signed_out = observe(&packet, true)?;
+        assert_eq!(
+            signed_out.host_broker_state,
+            Some(VmHostBrokerState::HostSignInRequired)
+        );
+        assert!(!signed_out.vm_execution_ready);
+        let unrouted = observe(&diagnostic_packet(), false)?;
+        assert!(!unrouted.relay_route_ready && !unrouted.vm_execution_ready);
         Ok(())
     }
 }
