@@ -29,6 +29,7 @@ except ImportError:  # pragma: no cover - non-POSIX hosts running offline tests
 
 
 CREATED_BY = 'mars-macos-setup'
+BUNDLE_TRANSFER_TIMEOUT_SECONDS = 300
 GUEST_LOCAL_PERSISTENT_FSTYPES = frozenset(('ext4', 'xfs', 'btrfs'))
 FORBIDDEN_MACOS_SHARE_PREFIXES = ('/Users', '/mnt/mac', '/Volumes')
 TRANSIENT_ROOT_SEGMENTS = frozenset(('run', 'tmp', 'dev', 'proc', 'sys'))
@@ -1115,11 +1116,17 @@ def existing_guest_mars_matches(vm, expected_revision, run):
     return True
 
 
+TARGET_CLEANUP_SCRIPT = (
+    'set -eu; '
+    'if [ -d "$1" ] && [ ! -L "$1" ]; then /bin/rm -rf -- "$1"; fi'
+)
+
+
 def build_and_install_guest_mars(vm, mars_source, expected_revision, channel,
                                  guest_home, guest_uid, mars_src, run):
     """Stream named-ref HEAD bundle, verify clean exact checkout, build via rustup run, install."""
     bundle_res = run(['git', '-C', mars_source, 'bundle', 'create', '-', 'HEAD'],
-                     capture=True, timeout=120, input_bytes=b'')
+                     capture=True, timeout=BUNDLE_TRANSFER_TIMEOUT_SECONDS, input_bytes=b'')
     require(bundle_res.returncode == 0 and isinstance(bundle_res.stdout, (bytes, bytearray))
             and len(bundle_res.stdout) > 0,
             'Failed to create named-ref HEAD git bundle from --mars-source')
@@ -1130,36 +1137,46 @@ def build_and_install_guest_mars(vm, mars_source, expected_revision, channel,
     write_bundle_res = run(
         lima_shell_prefix(vm, '/') +
         ['/bin/sh', '-c', 'set -eu; umask 077; cat > "$1"', 'mars-bundle-write', bundle_path],
-        capture=True, timeout=120, input_bytes=bundle_bytes)
+        capture=True, timeout=BUNDLE_TRANSFER_TIMEOUT_SECONDS, input_bytes=bundle_bytes)
     require(write_bundle_res.returncode == 0, 'Failed to stream git bundle into guest')
 
-    heads_out = probe_output(
-        run, lima_shell_prefix(vm, '/') + ['/usr/bin/git', 'bundle', 'list-heads', bundle_path])
-    bundled_head = None
-    for line in heads_out.splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[1] == 'HEAD':
-            bundled_head = parts[0]
-            break
-    require(bundled_head == expected_revision,
-            f'Bundled HEAD {bundled_head!r} does not match expected_revision {expected_revision!r}')
+    bundle_staged = True
+    try:
+        heads_out = probe_output(
+            run, lima_shell_prefix(vm, '/') + ['/usr/bin/git', 'bundle', 'list-heads', bundle_path])
+        bundled_head = None
+        for line in heads_out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == 'HEAD':
+                bundled_head = parts[0]
+                break
+        require(bundled_head == expected_revision,
+                f'Bundled HEAD {bundled_head!r} does not match expected_revision {expected_revision!r}')
 
-    checkout_dir = f'{mars_src}/build-{nonce}'
-    unbundle_script = (
-        'set -eu; '
-        'umask 077; '
-        'if [ -e "$2" ] || [ -L "$2" ]; then printf "existing_checkout_refused\\n" >&2; exit 1; fi; '
-        '/usr/bin/git clone --quiet "$1" "$2"; '
-        'rm -f -- "$1"; '
-        '/usr/bin/git -C "$2" checkout --quiet --detach "$3"'
-    )
-    unbundle_res = run(
-        lima_shell_prefix(vm, '/') +
-        ['/bin/sh', '-c', unbundle_script, 'mars-unbundle',
-         bundle_path, checkout_dir, expected_revision],
-        capture=True, timeout=120)
-    require(unbundle_res.returncode == 0,
-            'Failed to unbundle and checkout expected_revision in guest')
+        checkout_dir = f'{mars_src}/build-{nonce}'
+        unbundle_script = (
+            'set -eu; '
+            'umask 077; '
+            'if [ -e "$2" ] || [ -L "$2" ]; then printf "existing_checkout_refused\\n" >&2; exit 1; fi; '
+            '/usr/bin/git clone --quiet "$1" "$2"; '
+            'rm -f -- "$1"; '
+            '/usr/bin/git -C "$2" checkout --quiet --detach "$3"'
+        )
+        unbundle_res = run(
+            lima_shell_prefix(vm, '/') +
+            ['/bin/sh', '-c', unbundle_script, 'mars-unbundle',
+             bundle_path, checkout_dir, expected_revision],
+            capture=True, timeout=BUNDLE_TRANSFER_TIMEOUT_SECONDS)
+        require(unbundle_res.returncode == 0,
+                'Failed to unbundle and checkout expected_revision in guest')
+        bundle_staged = False
+    finally:
+        if bundle_staged:
+            try:
+                run(lima_shell_prefix(vm, '/') + ['/bin/rm', '-f', '--', bundle_path],
+                    capture=True, timeout=30)
+            except Exception:
+                pass
 
     guest_head = probe_output(
         run, lima_shell_prefix(vm, checkout_dir) + ['/usr/bin/git', '-C', checkout_dir, 'rev-parse', 'HEAD']).strip()
@@ -1185,6 +1202,7 @@ def build_and_install_guest_mars(vm, mars_source, expected_revision, channel,
         'exec /usr/bin/systemd-run --user --scope --expand-environment=no --unit="$2" '
         '--quiet -p Delegate=yes --working-directory="$3" -- '
         '/usr/bin/env -u MARS_SOURCE_STATE -u MARS_SOURCE_REVISION '
+        'CARGO_INCREMENTAL=0 '
         'CARGO_PROFILE_RELEASE_OPT_LEVEL=1 '
         '"$4" run "$5" cargo build --locked --release --bin mars --jobs 1'
     )
@@ -1196,12 +1214,32 @@ def build_and_install_guest_mars(vm, mars_source, expected_revision, channel,
     require(build_res.returncode == 0,
             'Guest cargo build failed: ' + (build_res.stderr or '').strip())
 
-    install_res = run(
-        lima_shell_prefix(vm, checkout_dir) +
-        ['sudo', '-n', '/usr/bin/install', '-m', '0755',
-         f'{checkout_dir}/target/release/mars', '/usr/local/bin/mars'],
-        capture=True, timeout=30)
-    require(install_res.returncode == 0, 'Failed to install /usr/local/bin/mars')
+    staged_bin = f'/usr/local/bin/.mars.tmp.{nonce}'
+    staged_needs_cleanup = True
+    try:
+        install_res = run(
+            lima_shell_prefix(vm, checkout_dir) +
+            ['sudo', '-n', '/usr/bin/install', '-o', 'root', '-g', 'root', '-m', '0755',
+             f'{checkout_dir}/target/release/mars', staged_bin],
+            capture=True, timeout=30)
+        require(install_res.returncode == 0,
+                f'Failed to stage {staged_bin} for /usr/local/bin/mars')
+
+        mv_res = run(
+            lima_shell_prefix(vm, checkout_dir) +
+            ['sudo', '-n', '/usr/bin/mv', '-f', '--', staged_bin, '/usr/local/bin/mars'],
+            capture=True, timeout=30)
+        require(mv_res.returncode == 0,
+                'Failed to atomically install /usr/local/bin/mars')
+        staged_needs_cleanup = False
+    finally:
+        if staged_needs_cleanup:
+            try:
+                run(lima_shell_prefix(vm, '/') +
+                    ['sudo', '-n', '/bin/rm', '-f', '--', staged_bin],
+                    capture=True, timeout=30)
+            except Exception:
+                pass
 
     ver_out = probe_output(
         run, lima_shell_prefix(vm, '/') + ['/usr/local/bin/mars', '--version'])
@@ -1211,6 +1249,15 @@ def build_and_install_guest_mars(vm, mars_source, expected_revision, channel,
     help_out = probe_output(
         run, lima_shell_prefix(vm, '/') + ['/usr/local/bin/mars', '--help'])
     verify_mars_help_commands(help_out)
+
+    target_dir = f'{checkout_dir}/target'
+    cleanup_res = run(
+        lima_shell_prefix(vm, '/') +
+        ['/bin/sh', '-c', TARGET_CLEANUP_SCRIPT, 'mars-target-cleanup', target_dir],
+        capture=True, timeout=120)
+    require(cleanup_res.returncode == 0,
+            f'Failed to clean up Cargo build artifacts at {target_dir}: '
+            + (cleanup_res.stderr or '').strip())
     return {
         'rustup_bin': rustup_bin,
         'rustup_units': rustup_units,
