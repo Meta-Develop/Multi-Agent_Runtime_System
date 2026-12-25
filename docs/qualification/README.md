@@ -6,6 +6,10 @@ For single-flight ChatGPT credential refresh, see the
 For macOS hosts, see [macOS host qualification](macos.md), which documents an
 interim Linux route that has not been run on a physical Mac.
 
+For bounded live Linux probe results against `1ed85593` (Claude Code managed
+writable run, multi-workstream variable-depth planning, and Gemini CLI
+admission), see [live Linux runtime qualification evidence](live-runtime-evidence.md).
+
 These fixtures prepare separate acceptance gates for [nested token control](nested-codex-budget.md),
 [read-only source inspection](researcher-source-input.md), a
 [lower-effort writable lane](grok-lower-effort.md),
