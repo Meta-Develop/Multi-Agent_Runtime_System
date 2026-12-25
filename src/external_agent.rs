@@ -334,7 +334,6 @@ impl CodexRuntimeModelCatalog {
         self.slugs.contains(slug)
     }
 
-    #[cfg(test)]
     pub(crate) fn effort_metadata(&self, slug: &str) -> Option<&CodexModelEffortMetadata> {
         self.effort_metadata.get(slug)
     }
@@ -9138,6 +9137,20 @@ fn validate_role_execution_evidence_before_launch(
     }
 }
 
+impl ExternalAgentCommand {
+    /// Apply the role execution evidence requirements of the active routing
+    /// policy to this command. The launch path runs this check itself; a caller
+    /// that reserves budget first can run it before the reservation.
+    pub(crate) fn validate_role_execution_evidence(&self) -> std::result::Result<(), &'static str> {
+        validate_role_execution_evidence_before_launch(
+            crate::selection::routing_policy::current_routing_policy().as_ref(),
+            self.agent_lifecycle
+                .as_ref()
+                .map(|identity| identity.role.as_str()),
+        )
+    }
+}
+
 fn run_external_agent_runtime(
     spec: &ExternalAgentCommand,
     runtime: ExternalExecutionRuntime,
@@ -9216,13 +9229,7 @@ fn run_external_agent_runtime_inner(
             );
         }
     }
-    let active_policy = crate::selection::routing_policy::current_routing_policy();
-    if let Err(error) = validate_role_execution_evidence_before_launch(
-        active_policy.as_ref(),
-        spec.agent_lifecycle
-            .as_ref()
-            .map(|identity| identity.role.as_str()),
-    ) {
+    if let Err(error) = spec.validate_role_execution_evidence() {
         return failed_external_environment_run(
             spec,
             started,

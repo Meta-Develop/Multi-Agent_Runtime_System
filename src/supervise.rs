@@ -1588,22 +1588,12 @@ pub(crate) fn admit_production_supervisor_catalog_preflight_grant(
     resolver_search_base: &Path,
 ) -> Result<Option<SupervisorCatalogCodexPreflightGrant>, Box<EnvironmentFailure>> {
     match options.runtime {
-        SupervisorRuntime::Codex => {
-            let canonical = independently_verified_supervisor_catalog_codex_executable(
-                &options.codex_bin,
-                resolver_search_base,
-            )?;
-            let grant = SupervisorCatalogCodexPreflightGrant::admit_from_supervisor_catalog_intent(
-                options.run_id.as_str(),
-                resolver_search_base,
-                Path::new(TRUSTED_SUPERVISOR_CATALOG_CODEX_PROGRAM),
-            )
-            .map_err(supervisor_catalog_preflight_grant_admit_failure)?;
-            grant
-                .seal_independently_verified_canonical_binding(&canonical)
-                .map(Some)
-                .map_err(supervisor_catalog_preflight_grant_admit_failure)
-        }
+        SupervisorRuntime::Codex => admit_supervisor_codex_catalog_preflight_grant(
+            options.run_id.as_str(),
+            &options.codex_bin,
+            resolver_search_base,
+        )
+        .map(Some),
         SupervisorRuntime::Fake
         | SupervisorRuntime::Grok
         | SupervisorRuntime::Cursor
@@ -1613,6 +1603,49 @@ pub(crate) fn admit_production_supervisor_catalog_preflight_grant(
         | SupervisorRuntime::Vibe
         | SupervisorRuntime::Antigravity => Ok(None),
     }
+}
+
+/// Admit one Supervisor-origin Codex catalog grant, sealed to the independently
+/// verified canonical executable.
+fn admit_supervisor_codex_catalog_preflight_grant(
+    run_id: &str,
+    codex_bin: &Path,
+    resolver_search_base: &Path,
+) -> Result<SupervisorCatalogCodexPreflightGrant, Box<EnvironmentFailure>> {
+    let canonical = independently_verified_supervisor_catalog_codex_executable(
+        codex_bin,
+        resolver_search_base,
+    )?;
+    SupervisorCatalogCodexPreflightGrant::admit_from_supervisor_catalog_intent(
+        run_id,
+        resolver_search_base,
+        Path::new(TRUSTED_SUPERVISOR_CATALOG_CODEX_PROGRAM),
+    )
+    .and_then(|grant| grant.seal_independently_verified_canonical_binding(&canonical))
+    .map_err(supervisor_catalog_preflight_grant_admit_failure)
+}
+
+/// Live Codex catalog for the planner turn that runs before any supervisor run
+/// exists. The grant is admitted here, outside the authorized loader.
+fn load_live_planner_codex_catalog(
+    run_id: &RunId,
+    codex_bin: &Path,
+    repo: &Path,
+) -> Result<CodexRuntimeModelCatalog, Box<EnvironmentFailure>> {
+    let grant = admit_supervisor_codex_catalog_preflight_grant(run_id.as_str(), codex_bin, repo)?;
+    let mut catalog = load_codex_runtime_model_catalog_authorized(
+        Path::new(TRUSTED_SUPERVISOR_CATALOG_CODEX_PROGRAM),
+        repo,
+        CODEX_MODEL_CATALOG_TIMEOUT,
+        grant,
+        CatalogPreflightOrigin::Supervisor,
+    )?;
+    // No run-scoped catalog guard exists yet, so observe the version that the
+    // minimum-CLI gates need directly from the trusted executable.
+    if let Some(trusted) = crate::codex_catalog::trusted_version(repo) {
+        catalog.client_version = Some(trusted);
+    }
+    Ok(catalog)
 }
 
 fn independently_verified_supervisor_catalog_codex_executable(

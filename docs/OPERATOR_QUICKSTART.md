@@ -1214,7 +1214,13 @@ A goal that does not name its files, or that needs a new file, can use the opt-i
 `mars run --from-goal <FILE> --live-planner`. If deterministic planning already gives a
 complete plan with a check known before launch or the contract above, nothing changes.
 Otherwise one read-only, contained Codex turn (at most 10 minutes, charged to the run
-budget) proposes exact existing files and files to create. The parent validates every
+budget) proposes exact existing files and files to create. MARS selects an exact model
+for this turn from the live Codex catalog. The effort comes from the selector and the
+repository routing policy; if the catalog lists efforts for the model, the effort must be
+one of them. MARS refuses the launch, without a charge, if no candidate is eligible or if
+the policy sets `execution_evidence_requirements` for the `researcher` role, directly or
+through `default_role`. The catalog does not prove that the account may use the model, so
+the provider can still reject a launched turn. The parent validates every
 path against the repository and refuses unknown, protected, linked, overlapping or
 already existing new files. The accepted plan is signed with the repository key, gets the
 same `post_work_verification` contract and floor, and is archived as `planner/plan.json`
@@ -1227,7 +1233,7 @@ account. Two more limits fail closed:
 - Evidence-only re-audit does not support live-planner runs. The re-audit copies the
   signed contract under a new run id, and MARS refuses a contract from another run.
 - A run with a cost ceiling, such as `--max-cost-usd`, refuses the live planner before
-  launch with `MissingCostEstimate`, because the planner command has no model price. Use
+  launch with `MissingCostEstimate`, because no operator model price is bound yet. Use
   a token or duration limit instead.
 
 If the goal leaves a decision to the owner that the repository cannot answer, the planner

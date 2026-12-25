@@ -941,23 +941,18 @@ impl CodexRuntimeModelCatalog {
     }
 }
 
-/// Select one executable `ReviewAuditor` across one or more live runtime catalogs.
-///
-/// This is deliberately independent of supervisor-plan authority and runtime
-/// vendor: it admits a single read-only auditor across any supplied runtime
-/// catalogs, requests only `ReviewAuditor` authority, and never constructs a
-/// supervisor or delegating role binding. Empty or duplicate runtime sets,
-/// unknown, unavailable, measured-ineligible, below-`CriticalJudgment`, and
-/// below-xhigh candidates all fail closed before an executable selection is
-/// returned.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn select_executable_review_auditor_from_catalogs(
+/// Selection input for one read-only launch that has no supervisor plan, built
+/// only from the supplied live runtime catalogs.
+fn live_catalog_selection_input(
+    role: AgentRole,
+    selector: &str,
     catalogs: &[(SupervisorRuntime, RuntimeModelCatalog)],
-) -> Result<ExecutableReviewAuditorSelection> {
+    admission_provenance: &str,
+) -> Result<SelectionInput> {
     if catalogs.is_empty() {
-        bail!("critical ReviewAuditor selector requires at least one live runtime catalog");
+        bail!("{selector} selector requires at least one live runtime catalog");
     }
-    let task = task_profile_for_role(AgentRole::Auditor);
+    let task = task_profile_for_role(role);
     let priors = selector_priors_with_terminal_worker_economics()?;
     let mut runtime_catalogs = Vec::with_capacity(catalogs.len());
     let mut pools = Vec::with_capacity(catalogs.len());
@@ -965,9 +960,7 @@ pub(crate) fn select_executable_review_auditor_from_catalogs(
     for (runtime, catalog) in catalogs {
         let runtime_id = runtime_name(*runtime);
         if !allowed_runtimes.insert(runtime_id.to_string()) {
-            bail!(
-                "critical ReviewAuditor selector received duplicate runtime catalog '{runtime_id}'"
-            );
+            bail!("{selector} selector received duplicate runtime catalog '{runtime_id}'");
         }
         let runtime_catalog = runtime_catalog_from_priors(runtime_id, catalog, &task, &priors)?;
         let catalog_revision = runtime_catalog.revision.clone();
@@ -989,9 +982,7 @@ pub(crate) fn select_executable_review_auditor_from_catalogs(
             authorized_alternatives: Vec::new(),
             observation_revision: catalog_revision,
             observation_source: None,
-            admission_provenance:
-                "crate-internal launch adapter admits one non-delegating read-only review auditor"
-                    .to_string(),
+            admission_provenance: admission_provenance.to_string(),
             failover_provenance: None,
         });
     }
@@ -1021,7 +1012,7 @@ pub(crate) fn select_executable_review_auditor_from_catalogs(
             expected_digest: None,
         },
         resolved_objective_profile: crate::objective_profile::default_resolved_objective_profile()
-            .context("resolve review-auditor objective profile")?,
+            .with_context(|| format!("resolve {selector} objective profile"))?,
         outcomes: Vec::new(),
         signals: DynamicSignals {
             retry_count: 0,
@@ -1038,6 +1029,28 @@ pub(crate) fn select_executable_review_auditor_from_catalogs(
         operational_observations: None,
     };
     input.operational_observations = Some(live_operational_observations(&input));
+    Ok(input)
+}
+
+/// Select one executable `ReviewAuditor` across one or more live runtime catalogs.
+///
+/// This is deliberately independent of supervisor-plan authority and runtime
+/// vendor: it admits a single read-only auditor across any supplied runtime
+/// catalogs, requests only `ReviewAuditor` authority, and never constructs a
+/// supervisor or delegating role binding. Empty or duplicate runtime sets,
+/// unknown, unavailable, measured-ineligible, below-`CriticalJudgment`, and
+/// below-xhigh candidates all fail closed before an executable selection is
+/// returned.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn select_executable_review_auditor_from_catalogs(
+    catalogs: &[(SupervisorRuntime, RuntimeModelCatalog)],
+) -> Result<ExecutableReviewAuditorSelection> {
+    let input = live_catalog_selection_input(
+        AgentRole::Auditor,
+        "critical ReviewAuditor",
+        catalogs,
+        "crate-internal launch adapter admits one non-delegating read-only review auditor",
+    )?;
 
     let provenance = select_with_live_switch_cost(&input)
         .map_err(|error| anyhow!("critical ReviewAuditor selector rejected its input: {error}"))?;
@@ -1112,6 +1125,121 @@ pub(crate) fn select_executable_review_auditor_from_catalogs(
         candidate,
         authority,
         provenance,
+    })
+}
+
+/// Exact model and effort that one read-only Codex `Researcher` may launch with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ExecutableResearcherSelection {
+    pub(super) model: String,
+    pub(super) effort: String,
+}
+
+/// Select one executable `Researcher` from a live Codex catalog under the
+/// repository routing policy.
+///
+/// This serves the planner turn that runs before a plan exists, so the routing
+/// features stay unassessed lower bounds. Unknown, unavailable, prohibited and
+/// below-`GeneralJudgment` candidates all fail closed. So do efforts that the
+/// catalog does not list for a model whose efforts it lists.
+///
+/// The caller must bind `routing_policy` first and keep that guard alive through
+/// launch: the selected candidate is sealed under it as the only `Researcher`
+/// launch authorization.
+pub(super) fn select_executable_researcher_codex(
+    catalog: &CodexRuntimeModelCatalog,
+    routing_policy: &crate::selection::routing_policy::FrozenRoutingPolicy,
+) -> Result<ExecutableResearcherSelection> {
+    if crate::selection::routing_policy::current_routing_policy().as_ref() != Some(routing_policy) {
+        bail!("Codex Researcher selection requires the caller's matching frozen routing policy");
+    }
+    let role = AgentRole::Researcher;
+    let runtime = SupervisorRuntime::Codex;
+    let runtime_catalog = RuntimeModelCatalog::Codex(catalog.clone());
+    let mut input = live_catalog_selection_input(
+        role,
+        "Codex Researcher",
+        &[(runtime, runtime_catalog.clone())],
+        "crate-internal launch adapter admits one non-delegating read-only researcher",
+    )?;
+    let unlisted_efforts = input
+        .catalogs
+        .iter()
+        .flat_map(|entry| entry.models.iter().map(move |model| (entry, model)))
+        .filter_map(|(entry, model)| {
+            let listed = catalog.effort_metadata(&model.model)?.supported.as_ref()?;
+            Some(
+                model
+                    .supported_efforts
+                    .iter()
+                    .filter(|effort| !listed.contains(selector_effort_as_str(**effort)))
+                    .map(|effort| CandidateKey {
+                        runtime: entry.runtime.clone(),
+                        model: model.model.clone(),
+                        effort: *effort,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    input
+        .constraints
+        .forbidden_candidates
+        .extend(unlisted_efforts);
+    let receipt = crate::selection::routing_policy::RoutingPolicyReceipt {
+        frozen: routing_policy.clone(),
+        role: role.as_str().to_string(),
+        features: crate::selection::routing_policy::TaskRoutingFeatures {
+            scope_paths: 0,
+            scope_modules: 0,
+            complexity: 0,
+            risk: 0,
+            horizon: 0,
+            context_tokens: 0,
+            dependency_edges: 0,
+            independent_groups: 1,
+            evidence: vec![
+                "One planning turn before any decomposition exists; every dimension is an unassessed lower bound"
+                    .to_string(),
+            ],
+        },
+    };
+    let provenance = select_with_live_switch_cost_for_policy(&input, Some(&receipt))
+        .map_err(|error| anyhow!("Codex Researcher selector rejected its input: {error}"))?;
+    if provenance.status != DecisionStatus::Selected {
+        bail!(
+            "Codex Researcher selector failed closed against the live catalog: {}",
+            selection_refusal_message(&provenance, role)
+        );
+    }
+    let candidate = &provenance
+        .choice
+        .as_ref()
+        .context("Codex Researcher selector reported selected status without a choice")?
+        .candidate;
+    let model = candidate.model.as_str();
+    if runtime_from_name(&candidate.runtime)? != runtime
+        || runtime_catalog.availability(Some(model), runtime)? != RoleModelAvailability::Available
+    {
+        bail!(
+            "Codex Researcher selector returned '{}'/'{model}', which the live Codex catalog does not offer",
+            candidate.runtime
+        );
+    }
+    crate::selection::routing_policy::seal_selected_candidate(role.as_str(), &provenance)?;
+    validate_known_judgment_role_model(role, Some(model))
+        .with_context(|| format!("selected model '{model}' cannot receive Researcher authority"))?;
+    let capability = trusted_model_capability(model).with_context(|| {
+        format!("selected Researcher model '{model}' lost its trusted capability evidence")
+    })?;
+    validate_phase_model_binding(role, OrchestrationPhase::Planning, None, capability)
+        .with_context(|| {
+            format!("selected model '{model}' is below the Researcher planning floor")
+        })?;
+    Ok(ExecutableResearcherSelection {
+        model: model.to_string(),
+        effort: selector_effort_as_str(candidate.effort).to_string(),
     })
 }
 
@@ -9640,6 +9768,138 @@ pub(super) mod tests {
                             .contains(&AuthorityRole::ReviewAuditor)
                 })
         }));
+        Ok(())
+    }
+
+    fn select_researcher(
+        slugs: &[&str],
+        cli_version: Option<&str>,
+        policy: &crate::selection::routing_policy::FrozenRoutingPolicy,
+    ) -> Result<ExecutableResearcherSelection> {
+        let mut catalog = CodexRuntimeModelCatalog::from_slugs(slugs.iter().copied())?;
+        catalog.client_version = cli_version.map(str::to_string);
+        let _policy = crate::selection::routing_policy::bind_routing_policy(Some(policy.clone()))?;
+        select_executable_researcher_codex(&catalog, policy)
+    }
+
+    fn default_routing_policy() -> Result<crate::selection::routing_policy::FrozenRoutingPolicy> {
+        let repo = tempfile::tempdir()?;
+        crate::selection::routing_policy::load_routing_policy(repo.path())
+    }
+
+    #[test]
+    fn select_executable_researcher_codex_binds_an_authorized_live_model() -> Result<()> {
+        let policy = default_routing_policy()?;
+        for (model, cli_version) in [
+            ("gpt-6.3-astra", Some("0.179.0")),
+            ("gpt-6.2-sol", Some("0.179.0")),
+            ("gpt-5.6-sol", None),
+        ] {
+            let selected = select_researcher(&[model], cli_version, &policy)?;
+            assert_eq!(selected.model, model);
+            selector_effort_from_str(&selected.effort).context("known effort")?;
+        }
+        // Prohibited models in the same catalog never win.
+        let selected = select_researcher(
+            &[
+                "gpt-5.6-terra",
+                "gpt-6-astra",
+                "gpt-6.2-astra",
+                "gpt-6.2-sol",
+            ],
+            Some("0.179.0"),
+            &policy,
+        )?;
+        assert_eq!(selected.model, "gpt-6.2-sol");
+        Ok(())
+    }
+
+    #[test]
+    fn select_executable_researcher_codex_fails_closed_without_an_eligible_model() -> Result<()> {
+        let policy = default_routing_policy()?;
+        for (slugs, cli_version) in [
+            (&["provider-unknown-model"][..], Some("0.179.0")),
+            (&["gpt-6-astra"][..], Some("0.179.0")),
+            (&["gpt-5.6-terra"][..], Some("0.179.0")),
+            (&["gpt-6.2-astra"][..], Some("0.179.0")),
+            // Below, or without evidence of, the minimum CLI version.
+            (&["gpt-6.3-astra"][..], Some("0.176.0")),
+            (&["gpt-6.3-astra"][..], None),
+        ] {
+            let error = select_researcher(slugs, cli_version, &policy)
+                .expect_err("an ineligible catalog must fail closed");
+            assert!(
+                error.to_string().contains("failed closed"),
+                "{slugs:?} {cli_version:?}: {error:#}"
+            );
+        }
+        assert!(select_researcher(&[], Some("0.179.0"), &policy).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn select_executable_researcher_codex_seals_its_choice_under_the_bound_policy() -> Result<()> {
+        use crate::selection::routing_policy::{
+            bind_routing_policy, captured_selected_authorizations, validate_selected_launch,
+        };
+        let policy = default_routing_policy()?;
+        let mut catalog = CodexRuntimeModelCatalog::from_slugs(["gpt-6.3-astra"])?;
+        catalog.client_version = Some("0.179.0".to_string());
+        let unbound = select_executable_researcher_codex(&catalog, &policy)
+            .expect_err("selection needs the bound policy");
+        assert!(unbound.to_string().contains("matching frozen"), "{unbound}");
+        {
+            let _policy = bind_routing_policy(Some(policy.clone()))?;
+            let selected = select_executable_researcher_codex(&catalog, &policy)?;
+            validate_selected_launch("researcher", "codex", &selected.model, &selected.effort)?;
+            assert_eq!(captured_selected_authorizations().len(), 1);
+        }
+        assert!(captured_selected_authorizations().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn select_executable_researcher_codex_uses_only_efforts_the_catalog_lists() -> Result<()> {
+        let policy = default_routing_policy()?;
+        let _policy = crate::selection::routing_policy::bind_routing_policy(Some(policy.clone()))?;
+        let select = |efforts: &[&str]| {
+            let catalog = crate::external_agent::parse_codex_runtime_model_catalog(
+                &serde_json::to_vec(&json!({
+                    "client_version": "0.179.0",
+                    "models": [{
+                        "slug": "gpt-6.3-astra",
+                        "supported_reasoning_levels": efforts,
+                    }],
+                }))?,
+            )?;
+            select_executable_researcher_codex(&catalog, &policy)
+        };
+        assert_eq!(select(&["low", "high"])?.effort, "low");
+        assert_eq!(select(&["high"])?.effort, "high");
+        let error = select(&["none"]).expect_err("no listed effort is eligible");
+        assert!(error.to_string().contains("failed closed"), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn select_executable_researcher_codex_applies_the_repository_routing_policy() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let mut document: Value =
+            serde_json::from_str(include_str!("../selection/data/routing-policy.json"))?;
+        let mut researcher = document["default_role"].clone();
+        researcher["minimum_effort"] = json!("high");
+        document["role_preferences"]["researcher"] = researcher;
+        std::fs::write(
+            repo.path().join("mars-routing-policy.json"),
+            serde_json::to_vec(&document)?,
+        )?;
+        let policy = crate::selection::routing_policy::load_routing_policy(repo.path())?;
+        let effort =
+            |policy: &crate::selection::routing_policy::FrozenRoutingPolicy| -> Result<String> {
+                Ok(select_researcher(&["gpt-6.3-astra"], Some("0.179.0"), policy)?.effort)
+            };
+        assert_eq!(effort(&default_routing_policy()?)?, "low");
+        assert_eq!(effort(&policy)?, "high");
         Ok(())
     }
 
