@@ -120,7 +120,7 @@ describe('selected account observation', () => {
   })
 
   it.each([
-    ['claude-code', 'host broker integration required'],
+    ['claude-code', 'check VM readiness to verify the selected account'],
     ['github-copilot', 'unsupported for this provider'],
     ['future-runtime', 'unsupported for this provider'],
   ])(
@@ -272,5 +272,83 @@ describe('selected account observation', () => {
     await screen.findByText(/Selected account access could not be confirmed/)
     expect(screen.queryByText(/FAKE-secret-error/)).not.toBeInTheDocument()
     expect(invoke).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    [
+      'vm-execution-ready',
+      true,
+      'VM execution ready. Host account, catalog and relay custody are verified.',
+    ],
+    ['host-signed-in', false, 'Host signed in.'],
+    ['catalog-unobserved', false, 'Catalog unobserved.'],
+    ['host-sign-in-required', false, 'Host sign-in required.'],
+  ] as const)(
+    'shows Desktop VM readiness %s only after an explicit check',
+    async (state, routeReady, label) => {
+      vi.mocked(invoke).mockImplementation(async (command, args) => {
+        if (command !== 'vm_cam_readiness') throw new Error('Unexpected IPC')
+        expect(args).toEqual({ providerId: 'claude-code' })
+        return {
+          providerId: 'claude-code',
+          state,
+          executionSupport: 'host-broker-required',
+          reason: 'Host account, catalog and relay custody are verified.',
+          routeKind: 'lima',
+          brokerRouteReady: routeReady,
+          routeReason: routeReady ? null : 'Choose a Lima route.',
+          selectionRevision: 3,
+          bindingSha256: 'a'.repeat(64),
+          catalogSha256: 'b'.repeat(64),
+          catalogObservedAt: '2026-12-24T00:00:00Z',
+          relayDeadlineUnixMillis: 0,
+          activeRelays: 1,
+          activeRelayDeadlineUnixMillis: 0,
+        }
+      })
+      render(
+        <SelectedAccountObservation
+          providerId="claude-code"
+          accountId="private-account"
+          disabled={false}
+        />,
+      )
+      expect(invoke).not.toHaveBeenCalled()
+      fireEvent.click(
+        screen.getByRole('button', {
+          name: 'Check VM execution readiness for claude-code',
+        }),
+      )
+      const line = screen.getByTestId('vm-execution-readiness')
+      await vi.waitFor(() =>
+        expect(line).toHaveTextContent('Binding aaaaaaaaaaaa…'),
+      )
+      expect(line.textContent?.startsWith(label)).toBe(true)
+      expect(line).toHaveTextContent('Active host relays: 1')
+      expect(line).not.toHaveTextContent('private-account')
+      expect(line.textContent).not.toContain('a'.repeat(64))
+    },
+  )
+
+  it('reports a failed VM readiness check without starting anything', async () => {
+    vi.mocked(invoke).mockRejectedValue({ code: 'readiness_unavailable' })
+    render(
+      <SelectedAccountObservation
+        providerId="claude-code"
+        accountId="work"
+        disabled={false}
+      />,
+    )
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'Check VM execution readiness for claude-code',
+      }),
+    )
+    await screen.findByText(
+      'VM readiness could not be checked. Nothing was started.',
+    )
+    expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([
+      'vm_cam_readiness',
+    ])
   })
 })
