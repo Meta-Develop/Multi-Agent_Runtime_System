@@ -62,6 +62,7 @@ fn create_private_file(path: &Path) -> io::Result<()> {
     fs::OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(true)
         .mode(0o600)
         .open(path)?;
     Ok(())
