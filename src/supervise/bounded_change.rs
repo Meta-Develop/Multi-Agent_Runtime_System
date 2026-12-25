@@ -553,7 +553,8 @@ pub(super) fn author(repo: &Path, request: Request) -> Result<LoadedSupervisorPl
         &loaded.plan,
         loaded.plan_metadata.bounded_code_change.as_ref(),
     )?;
-    Ok(loaded)
+    // The typed verification notes are part of the assignment shape input.
+    super::plan_api::bind_generated_assignment_shapes(loaded)
 }
 
 impl CheckReceipt {
@@ -827,7 +828,15 @@ print('bounded fixture assertion executed; source read-only; private state writa
         let sig = git2::Signature::now("bounded fixture", "fixture@example.invalid")?;
         repository.commit(Some("HEAD"), &sig, &sig, "benign fixture base", &tree, &[])?;
         let policy_path = temp.path().join("policy.json");
-        let command = "/usr/bin/python3 -I -B tests/check.py";
+        #[cfg(not(target_os = "macos"))]
+        let python = PathBuf::from("/usr/bin/python3");
+        // The macOS system Python shim has multiple hard links.
+        #[cfg(target_os = "macos")]
+        let python = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|directory| directory.join("python3"))
+            .find(|path| path.starts_with("/nix/store") && path.is_file())
+            .context("bounded change fixture requires Python 3 in the pinned Nix shell")?;
+        let command = format!("{} -I -B tests/check.py", python.display());
         std::fs::write(
             &policy_path,
             serde_json::to_vec(&json!({"version":1,"commands":[command]}))?,
@@ -966,6 +975,12 @@ print('bounded fixture assertion executed; source read-only; private state writa
                 let mut ordinary = loaded.clone();
                 ordinary.plan = plan.clone();
                 ordinary.plan_metadata.bounded_code_change = None;
+                assert!(assignment_shape::validate_assignment_shapes(
+                    &ordinary.plan,
+                    &ordinary.plan_metadata
+                )
+                .is_err());
+                let ordinary = super::super::plan_api::bind_generated_assignment_shapes(ordinary)?;
                 let document = super::super::plan_api::supervisor_plan_value(
                     &ordinary.plan, &ordinary.consultant, &ordinary.assignment_metadata, &ordinary.plan_metadata,
                 )?;
