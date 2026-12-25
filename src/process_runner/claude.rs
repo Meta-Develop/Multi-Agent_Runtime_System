@@ -43,7 +43,7 @@ struct ParentEndpointIdentity {
     pid: u32,
     uid: u32,
     start_ticks: u64,
-    program: PathBuf,
+    program: Option<PathBuf>,
     socket_device: u64,
     socket_inode: u64,
 }
@@ -134,7 +134,7 @@ fn parse_u64(value: OsString, name: &str) -> io::Result<u64> {
 }
 
 fn run_helper(request: HelperRequest) -> io::Result<i32> {
-    let helper = pinned_exec::validated_current_helper_path()?;
+    let helper = pinned_exec::validated_current_helper_path_in_helper_mode()?;
     let (cgroup, start_ticks) = validate_owner_and_cgroup(&request)?;
     let socket_identity = validate_parent_socket(&request.parent_socket, request.expected_uid)?;
     require_before_deadline(request.deadline_unix_millis)?;
@@ -158,6 +158,7 @@ fn run_helper(request: HelperRequest) -> io::Result<i32> {
         listener,
         &request.parent_socket,
         &parent_identity,
+        &helper,
         request.deadline_unix_millis,
     );
     if result.is_err() {
@@ -174,6 +175,7 @@ fn supervise_child_relay(
     listener: TcpListener,
     parent_socket: &Path,
     parent_identity: &ParentEndpointIdentity,
+    expected_program: &Path,
     deadline_unix_millis: u64,
 ) -> io::Result<()> {
     let expected_cgroup = read_single_cgroup(Path::new("/proc/self/cgroup"))?;
@@ -210,9 +212,16 @@ fn supervise_child_relay(
                 }
                 let socket = parent_socket.to_path_buf();
                 let parent_identity = parent_identity.clone();
+                let expected_program = expected_program.to_path_buf();
                 let sender = result_tx.clone();
                 handlers.push(thread::spawn(move || {
-                    let result = relay_one(stream, &socket, &parent_identity, deadline_unix_millis);
+                    let result = relay_one(
+                        stream,
+                        &socket,
+                        &parent_identity,
+                        &expected_program,
+                        deadline_unix_millis,
+                    );
                     let mirrored = result
                         .as_ref()
                         .map(|_| ())
@@ -250,6 +259,7 @@ fn relay_one(
     mut child_stream: TcpStream,
     parent_socket: &Path,
     expected_parent: &ParentEndpointIdentity,
+    expected_program: &Path,
     deadline_unix_millis: u64,
 ) -> io::Result<()> {
     child_stream.set_read_timeout(Some(IO_POLL))?;
@@ -261,7 +271,7 @@ fn relay_one(
         parent_socket,
         socket_identity,
         expected_parent.uid,
-        &expected_parent.program,
+        expected_program,
     )?;
     if &observed_parent != expected_parent {
         return Err(io::Error::new(
@@ -599,6 +609,26 @@ fn validate_parent_socket(path: &Path, expected_uid: u32) -> io::Result<ParentSo
     })
 }
 
+fn resolve_parent_peer_program(
+    read_result: io::Result<PathBuf>,
+    expected_program: &Path,
+    private_users_child_namespace: bool,
+) -> io::Result<Option<PathBuf>> {
+    match read_result {
+        Ok(program) if program == expected_program => Ok(Some(program)),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Claude parent relay peer executable is not the pinned owner program",
+        )),
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied && private_users_child_namespace =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn authenticate_parent_endpoint(
     stream: &UnixStream,
     path: &Path,
@@ -645,13 +675,13 @@ fn authenticate_parent_endpoint(
         ));
     }
     let start_ticks = process_start_ticks(pid)?;
-    let program = fs::read_link(format!("/proc/{pid}/exe"))?;
-    if program != expected_program {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Claude parent relay peer executable is not the pinned owner program",
-        ));
-    }
+    let private_users_child_namespace =
+        pinned_exec::private_users_single_uid_overflow_owner()?.is_some();
+    let program = resolve_parent_peer_program(
+        fs::read_link(format!("/proc/{pid}/exe")),
+        expected_program,
+        private_users_child_namespace,
+    )?;
     Ok(ParentEndpointIdentity {
         pid,
         uid: credentials.uid,
@@ -797,7 +827,7 @@ mod tests {
             identity.start_ticks,
             process_start_ticks(identity.pid).unwrap()
         );
-        assert_eq!(identity.program, program);
+        assert_eq!(identity.program, Some(program.clone()));
 
         assert!(authenticate_parent_endpoint(
             &client,
@@ -816,5 +846,56 @@ mod tests {
                 .is_err()
         );
         drop(replacement);
+    }
+
+    #[test]
+    fn resolve_parent_peer_program_handles_private_users_eacces_without_weakening_other_cases() {
+        let expected = Path::new("/usr/local/bin/mars");
+        assert_eq!(
+            resolve_parent_peer_program(Ok(expected.to_path_buf()), expected, false)
+                .expect("matching program outside PrivateUsers"),
+            Some(expected.to_path_buf())
+        );
+        assert_eq!(
+            resolve_parent_peer_program(Ok(expected.to_path_buf()), expected, true)
+                .expect("matching program inside PrivateUsers"),
+            Some(expected.to_path_buf())
+        );
+
+        for private_users in [false, true] {
+            let mismatch = resolve_parent_peer_program(
+                Ok(PathBuf::from("/foreign-parent-program")),
+                expected,
+                private_users,
+            )
+            .expect_err("mismatched program must fail closed");
+            assert_eq!(mismatch.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        assert_eq!(
+            resolve_parent_peer_program(
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "EACCES")),
+                expected,
+                true,
+            )
+            .expect("EACCES inside PrivateUsers=yes child namespace"),
+            None
+        );
+
+        let denied_outside = resolve_parent_peer_program(
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "EACCES")),
+            expected,
+            false,
+        )
+        .expect_err("EACCES outside PrivateUsers=yes must fail closed");
+        assert_eq!(denied_outside.kind(), io::ErrorKind::PermissionDenied);
+
+        let missing_inside = resolve_parent_peer_program(
+            Err(io::Error::new(io::ErrorKind::NotFound, "ENOENT")),
+            expected,
+            true,
+        )
+        .expect_err("NotFound inside PrivateUsers=yes must fail closed");
+        assert_eq!(missing_inside.kind(), io::ErrorKind::NotFound);
     }
 }
