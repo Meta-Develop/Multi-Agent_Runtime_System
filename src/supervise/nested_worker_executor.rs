@@ -1468,13 +1468,17 @@ mod tests {
             autonomy_kpis: &mut kpis,
             checkpoint: Some(&mut checkpoint),
         });
+        const WORKER_TOKEN_RESERVATION: usize = 2;
         let budget_config = SupervisorBudgetConfig {
             worker_live_token_limits: if case == "packaged-preflight" {
                 BTreeMap::from([("worker".into(), 240_000)])
             } else {
                 BTreeMap::new()
             },
-            role_token_reservations: BTreeMap::from([(AgentRole::Worker, 2)]),
+            role_token_reservations: BTreeMap::from([(
+                AgentRole::Worker,
+                WORKER_TOKEN_RESERVATION,
+            )]),
             ..Default::default()
         };
         let limits = if case == "packaged-preflight" {
@@ -2061,25 +2065,18 @@ mod tests {
                 assert!(!outcome.nested_quiescence_unknown);
                 let budget = ledger.report()?;
                 assert!(!budget.usage_complete);
-                assert_eq!(budget.dispatch_bindings.len(), 1);
-                let binding = &budget.dispatch_bindings[0];
-                assert_eq!(binding.invocation.assignment_id, subject.id);
-                assert_eq!(
-                    binding.invocation.parent_id.as_deref(),
-                    Some(parent.id.as_str())
-                );
-                assert_eq!(
-                    binding.state,
-                    crate::supervise_budget::BudgetDispatchState::Settled
-                );
-                assert_eq!(binding.charged_tokens, Some(binding.estimate_tokens));
-                assert_eq!(binding.usage_complete, Some(false));
-                assert_eq!(budget.consumed.tokens, binding.estimate_tokens);
+                // SSH peer commands never carry a local provider live grant, so
+                // the peer attempt has no local dispatch binding or settled
+                // binding receipt. Its Missing settlement still charges in full.
+                assert!(budget.dispatch_bindings.is_empty());
+                assert!(!run_dir.join("budget/dispatch-1.settled.json").exists());
                 assert_eq!(budget.charges.len(), 1);
-                let receipt: Value = serde_json::from_slice(&fs::read(
-                    run_dir.join("budget/dispatch-1.settled.json"),
-                )?)?;
-                assert_eq!(receipt["binding"], serde_json::to_value(binding)?);
+                let charge = &budget.charges[0];
+                assert_eq!(charge.reservation_id, 1);
+                assert_eq!(charge.role, AgentRole::Worker);
+                assert_eq!(charge.tokens, WORKER_TOKEN_RESERVATION);
+                assert!(!charge.usage_complete);
+                assert_eq!(budget.consumed.tokens, WORKER_TOKEN_RESERVATION);
             }
             if matches!(case, "foreign-permit" | "wrong-permit-attempt") {
                 assert!(result

@@ -809,7 +809,7 @@ fn assert_weekly_continuation_checkpoint(
                 .shared_account
                 .constrain_weekly_selection(&mut input, "codex", crate::budget_ledger::unix_now()?);
             assert!(input.pools.iter().all(|pool| !pool.admission_open));
-            (1, "weekly allowance exhaustion stopped")
+            (1, "weekly allowance fence stopped")
         }
         WeeklyContinuationFixture::StalePreparation => {
             assert_eq!(
@@ -857,7 +857,7 @@ fn assert_weekly_continuation_checkpoint(
             )
         }
         WeeklyContinuationFixture::Returned | WeeklyContinuationFixture::ReturnedWithDrift => {
-            (2, "weekly allowance exhaustion stopped")
+            (2, "weekly allowance fence stopped")
         }
         WeeklyContinuationFixture::ReturnedCompleted
         | WeeklyContinuationFixture::StaleCoordinator => {
