@@ -3251,3 +3251,28 @@ fn supervise_feedback_parses_fake_and_rejects_git_forge() {
         "{rendered}"
     );
 }
+
+#[test]
+fn a_question_for_the_owner_fails_the_run_with_the_exact_question() {
+    let run_id = RunId::new("asks-owner").expect("run id");
+    let question = crate::planning::OwnerQuestion {
+        question: "Which output should become better?".to_string(),
+        reason: Some("Two modules print output.".to_string()),
+        options: vec!["foo.py".to_string(), "bar.py".to_string()],
+    };
+    for json in [true, false] {
+        let error = report_needs_owner(&run_id, &question, json)
+            .expect_err("a question never counts as success")
+            .to_string();
+        for part in [
+            "needs an owner decision; no Worker was started",
+            "Question: Which output should become better?",
+            "Reason: Two modules print output.",
+            "1. foo.py",
+            "2. bar.py",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        assert!(!error.contains("supervise run failed"), "{error}");
+    }
+}

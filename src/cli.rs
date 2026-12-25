@@ -2997,7 +2997,8 @@ fn run_supervise_command(
                 bail!("--additional-runtime-bin requires an explicit --runtime-bin");
             }
             // Both launch routes below lower the goal to this bound plan.
-            let _live_planner = match goal_spec
+            use supervise::live_planner::LivePlannerOutcome;
+            let live_planner = match goal_spec
                 .as_deref()
                 .filter(|_| args.live_planner && !resume_existing)
             {
@@ -3019,7 +3020,14 @@ fn run_supervise_command(
                         },
                     },
                 )?,
-                None => None,
+                None => LivePlannerOutcome::Deterministic,
+            };
+            let _live_planner = match live_planner {
+                LivePlannerOutcome::Deterministic => None,
+                LivePlannerOutcome::Planned(guard) => Some(guard),
+                LivePlannerOutcome::NeedsOwner(question) => {
+                    return report_needs_owner(&resolved_run_id, &question, args.json);
+                }
             };
             let mut normal_document = None;
             let runtime = match args.runtime {
@@ -3535,6 +3543,20 @@ fn run_supervise_command(
         }
         SuperviseSubcommand::Artifacts(command) => command.run(RunArtifactFamily::Supervise),
     }
+}
+
+/// End a run whose goal needs an owner decision. This always fails, because no
+/// work was done; `--json` also prints the question as one JSON object.
+fn report_needs_owner(
+    run_id: &RunId,
+    question: &crate::planning::OwnerQuestion,
+    json: bool,
+) -> Result<()> {
+    if json {
+        let report = supervise::live_planner::NeedsOwnerReport::new(run_id, question);
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    }
+    bail!(supervise::live_planner::needs_owner_message(question))
 }
 
 fn read_supervise_goal_file(goal_file: &Path) -> Result<String> {

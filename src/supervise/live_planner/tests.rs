@@ -697,6 +697,197 @@ fn failed_turns_and_an_exhausted_budget_leave_no_plan() {
     );
 }
 
+const AMBIGUOUS_GOAL: &str = "Make the frobnicator output better.";
+
+fn owner_question() -> Value {
+    json!({"needs_owner": {
+        "question": "Which output should become better?",
+        "reason": "Two modules print output, and they need opposite changes.",
+        "options": ["The report of foo.py", "The log of bar.py"],
+    }})
+}
+
+/// No run, no worktree and no path claim exists for a question.
+fn assert_nothing_started(repo: &Path) {
+    assert!(bound().is_none());
+    assert!(!repo.join(".mars").exists());
+    let repository = Repository::open(repo).expect("open repository");
+    assert_eq!(repository.worktrees().expect("list worktrees").len(), 0);
+    assert_eq!(
+        repository
+            .branches(None)
+            .expect("list branches")
+            .filter_map(Result::ok)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn an_ambiguous_goal_asks_the_owner_and_starts_nothing() {
+    let fixture = fixture(&[]);
+    let message = owner_question().to_string();
+    let turns = std::cell::Cell::new(0);
+    let (planned, budget) = launch_goal(
+        &fixture.repo,
+        &run_id(),
+        AMBIGUOUS_GOAL,
+        RunBudgetLimits::default(),
+        &|command| {
+            turns.set(turns.get() + 1);
+            completed(command, &message)
+        },
+    );
+    // The turn is settled: its use is charged and nothing stays reserved.
+    assert_eq!(turns.get(), 1);
+    assert!(budget.consumed.tokens > 0, "{budget:?}");
+    assert_eq!(budget.reserved.tokens, 0, "{budget:?}");
+    assert_nothing_started(&fixture.repo);
+
+    let Ok(LivePlannerOutcome::NeedsOwner(question)) = planner_outcome(planned) else {
+        panic!("a valid question must be a typed outcome");
+    };
+    assert_eq!(
+        serde_json::to_value(NeedsOwnerReport::new(&run_id(), &question)).expect("report"),
+        json!({
+            "schema_version": 1,
+            "status": "needs_owner",
+            "run_id": RUN,
+            "question": "Which output should become better?",
+            "reason": "Two modules print output, and they need opposite changes.",
+            "options": ["The report of foo.py", "The log of bar.py"],
+            "workers_launched": 0,
+        })
+    );
+    assert_eq!(
+        needs_owner_message(&question),
+        "the goal needs an owner decision; no Worker was started\n\
+         Question: Which output should become better?\n\
+         Reason: Two modules print output, and they need opposite changes.\n\
+         Options:\n  1. The report of foo.py\n  2. The log of bar.py\n\
+         State the answer in the goal and run it again."
+    );
+}
+
+#[test]
+fn a_question_at_the_limits_is_valid_and_its_details_are_optional() {
+    let fixture = fixture(&[]);
+    let options = (0..5)
+        .map(|index| format!("{index}{}", "o".repeat(255)))
+        .collect::<Vec<_>>();
+    for needs_owner in [
+        json!({"question": "q".repeat(512), "reason": "r".repeat(512), "options": options}),
+        json!({"question": "Which one?"}),
+        json!({"question": "Which one?", "reason": null, "options": []}),
+    ] {
+        for reply in [
+            json!({"needs_owner": needs_owner}),
+            json!({"needs_owner": needs_owner, "assignments": []}),
+        ] {
+            let planned = bind(&fixture.repo, AMBIGUOUS_GOAL, &mut scripted(&reply));
+            assert!(
+                matches!(
+                    planner_outcome(planned),
+                    Ok(LivePlannerOutcome::NeedsOwner(_))
+                ),
+                "{reply}"
+            );
+        }
+    }
+    assert_nothing_started(&fixture.repo);
+}
+
+#[test]
+fn malformed_questions_are_refused_as_planner_failures() {
+    let fixture = fixture(&[]);
+    let ask = |needs_owner: Value| json!({"needs_owner": needs_owner});
+    let mut both = reply(&["foo.py"], &["tests/new.py"]);
+    both["needs_owner"] = owner_question()["needs_owner"].clone();
+    let mut unknown_beside = owner_question();
+    unknown_beside["note"] = json!("extra");
+    let six = (0..6).map(|index| index.to_string()).collect::<Vec<_>>();
+    let cases = [
+        ("no question", ask(json!({"reason": "Unclear."}))),
+        ("empty question", ask(json!({"question": ""}))),
+        ("blank question", ask(json!({"question": "   "}))),
+        ("newline", ask(json!({"question": "Which\none?"}))),
+        ("trailing newline", ask(json!({"question": "Which one?\n"}))),
+        ("carriage return", ask(json!({"question": "Which\rone?"}))),
+        ("tab", ask(json!({"question": "Which\tone?"}))),
+        ("NUL", ask(json!({"question": "Which\u{0}one?"}))),
+        ("escape", ask(json!({"question": "Which\u{1b}[2Jone?"}))),
+        ("long question", ask(json!({"question": "q".repeat(513)}))),
+        (
+            "blank reason",
+            ask(json!({"question": "Which?", "reason": " "})),
+        ),
+        (
+            "long reason",
+            ask(json!({"question": "Which?", "reason": "r".repeat(513)})),
+        ),
+        (
+            "control character in reason",
+            ask(json!({"question": "Which?", "reason": "a\nb"})),
+        ),
+        (
+            "six options",
+            ask(json!({"question": "Which?", "options": six})),
+        ),
+        (
+            "duplicate options",
+            ask(json!({"question": "Which?", "options": ["a", " a"]})),
+        ),
+        (
+            "blank option",
+            ask(json!({"question": "Which?", "options": ["a", ""]})),
+        ),
+        (
+            "long option",
+            ask(json!({"question": "Which?", "options": ["o".repeat(257)]})),
+        ),
+        (
+            "control character in option",
+            ask(json!({"question": "Which?", "options": ["a\tb"]})),
+        ),
+        (
+            "unknown field",
+            ask(json!({"question": "Which?", "severity": "high"})),
+        ),
+        ("unknown field beside the question", unknown_beside),
+        ("question with assignments", both),
+        ("not an object", ask(json!("Which one?"))),
+        ("null without assignments", ask(Value::Null)),
+    ];
+    for (context, reply) in cases {
+        assert_refused(&fixture.repo, AMBIGUOUS_GOAL, scripted(&reply), context);
+        let planned = bind(&fixture.repo, AMBIGUOUS_GOAL, &mut scripted(&reply));
+        assert!(planner_outcome(planned).is_err(), "{context}");
+    }
+    // JSON permits a repeated key, but a reply must be unambiguous.
+    let repeated = r#"{"needs_owner":{"question":"A?"},"needs_owner":null,"assignments":[]}"#;
+    let mut provider = FakeProvider::new("scripted", CONFIGURED_MODEL);
+    provider.push_response(REQUEST, WorkProposal::summary(repeated));
+    assert_refused(&fixture.repo, AMBIGUOUS_GOAL, provider, "repeated key");
+    assert_nothing_started(&fixture.repo);
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn a_null_question_does_not_change_a_plan() {
+    let fixture = fixture(&[]);
+    let mut planned = reply(&["foo.py"], &["tests/test_foo.py"]);
+    planned["needs_owner"] = Value::Null;
+    let _guard = bind(&fixture.repo, BUG_GOAL, &mut scripted(&planned)).expect("valid plan");
+    let plan = lower(&fixture.repo, BUG_GOAL).expect("bound plan").plan;
+    assert_eq!(
+        plan.assignments[0].assigned_paths,
+        paths(&["foo.py", "tests/test_foo.py"])
+    );
+}
+
 #[test]
 fn another_runtime_cannot_use_the_planner() {
     assert!(require_available(Some(SupervisorRuntime::Grok)).is_err());
