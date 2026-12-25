@@ -1,4 +1,5 @@
 """Private guest-native committed candidates; invoked only by the macOS bridge."""
+import fcntl
 import json
 import os
 import re
@@ -17,7 +18,11 @@ PREVIEW_RETENTION_SECONDS = 24 * 60 * 60
 PRUNE_LIMIT = 32
 # Footprint accounting stops after this many directory entries (reported as a lower bound).
 FOOTPRINT_ENTRY_BUDGET = 100_000
+MAX_PACKED_REFS_BYTES = 1024 * 1024
 SESSION_NAME = re.compile('[0-9a-f]{32}')
+LOCK_NAME = '.lock'
+CREATING_NAME = '.creating'
+MANIFEST_TEMP_NAME = 'session.json.tmp'
 
 
 def require(condition, message):
@@ -176,9 +181,111 @@ def tree_footprint(session_fd, budget):
     return total, complete
 
 
+def open_session_lock(session_fd, exclusive=False, nonblocking=False, create=False):
+    """Open and lock the private per-session `.lock` file without following symlinks.
+
+    When `create` is False and `.lock` does not exist, returns None.
+    Raises BlockingIOError if `nonblocking` is True and another process holds a
+    conflicting flock. Raises OSError/RuntimeError on unsafe metadata."""
+    if create:
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+        fd = os.open(LOCK_NAME, flags, 0o600, dir_fd=session_fd)
+    else:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        try:
+            fd = os.open(LOCK_NAME, flags, dir_fd=session_fd)
+        except FileNotFoundError:
+            return None
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600,
+                'unsafe session lock')
+        op = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        if nonblocking:
+            op |= fcntl.LOCK_NB
+        fcntl.flock(fd, op)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def creating_marker_mtime(session_fd):
+    """Return `.creating` mtime when present, or None when absent.
+    Unsafe marker metadata fails closed."""
+    try:
+        info = os.stat(CREATING_NAME, dir_fd=session_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600,
+            'unsafe .creating marker')
+    return info.st_mtime
+
+
+def _open_optional_dir(parent_fd, name):
+    try:
+        return os.open(name, DIRECTORY_FLAGS, dir_fd=parent_fd)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def has_candidate_ref(session_fd):
+    """Check whether `repo/.git` has `refs/heads/candidate` (loose or packed)
+    without following symlinks. Suspicious metadata fails closed by raising."""
+    repo_fd = _open_optional_dir(session_fd, 'repo')
+    if repo_fd is None:
+        return False
+    git_fd = None
+    try:
+        git_fd = _open_optional_dir(repo_fd, '.git')
+        if git_fd is None:
+            return False
+        refs_fd = _open_optional_dir(git_fd, 'refs')
+        if refs_fd is not None:
+            heads_fd = None
+            try:
+                heads_fd = _open_optional_dir(refs_fd, 'heads')
+                if heads_fd is not None:
+                    try:
+                        info = os.stat('candidate', dir_fd=heads_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        info = None
+                    if info is not None:
+                        require(stat.S_ISREG(info.st_mode), 'unsafe candidate ref')
+                        return True
+            finally:
+                if heads_fd is not None:
+                    os.close(heads_fd)
+                os.close(refs_fd)
+        try:
+            packed_fd = os.open('packed-refs', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                                dir_fd=git_fd)
+        except FileNotFoundError:
+            return False
+        with os.fdopen(packed_fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            require(stat.S_ISREG(info.st_mode), 'unsafe packed-refs')
+            data = stream.read(MAX_PACKED_REFS_BYTES + 1)
+        require(len(data) <= MAX_PACKED_REFS_BYTES, 'oversized packed-refs')
+        for line in data.splitlines():
+            if not line or line.startswith((b'#', b'^')):
+                continue
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == b'refs/heads/candidate':
+                return True
+        return False
+    finally:
+        if git_fd is not None:
+            os.close(git_fd)
+        os.close(repo_fd)
+
+
 def read_manifest(session_fd, session):
-    """The exact-name manifest, or None when absent. Anything unsafe or
-    unreadable raises so the caller retains the entry untouched."""
+    """Return `(record, mtime)` for the exact-name manifest, or `(None, mtime_or_none)`
+    when absent or 0-byte (interrupted write). Anything unsafe or unreadable raises
+    so the caller retains the entry untouched."""
     try:
         fd = os.open('session.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
                      dir_fd=session_fd)
@@ -190,6 +297,8 @@ def read_manifest(session_fd, session):
                 and stat.S_IMODE(info.st_mode) == 0o600, 'unsafe session manifest')
         raw = stream.read(65537)
     require(len(raw) <= 65536, 'oversized session manifest')
+    if len(raw) == 0:
+        return None, info.st_mtime
     record = json.loads(raw)
     require(record.get('schema') == 1 and record.get('session') == session, 'foreign session manifest')
     return record, info.st_mtime
@@ -199,10 +308,12 @@ def prune(root_fd, now=None, retention=PREVIEW_RETENTION_SECONDS, limit=PRUNE_LI
     """Bounded hygiene for the sessions root.
 
     Removes only (a) preview sessions whose manifest is older than `retention`
-    (previews are never reopened) and (b) incomplete creations with no
-    manifest older than `retention`. Retained candidate sessions, anything
-    foreign, unsafe or unreadable, and every entry younger than `retention`
-    are never touched; they are only counted for the footprint report."""
+    (previews are never reopened) and (b) incomplete creations older than
+    `retention` that carry `.creating` or lack both a valid manifest and
+    `refs/heads/candidate`. Active sessions holding `.lock` are never pruned
+    and are skipped cleanly. Retained candidate sessions, finished candidates
+    missing a manifest, anything foreign, unsafe or unreadable, and every entry
+    younger than `retention` are never removed."""
     require(shutil.rmtree.avoids_symlink_attacks, 'safe guest directory cleanup is unavailable')
     now = time.time() if now is None else now
     report = dict(pruned=0, retained=0, retained_bytes=0, bytes_complete=True, errors=[])
@@ -216,6 +327,7 @@ def prune(root_fd, now=None, retention=PREVIEW_RETENTION_SECONDS, limit=PRUNE_LI
             if SESSION_NAME.fullmatch(name) is None:
                 continue
             session_fd = None
+            lock_fd = None
             try:
                 info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
                 if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
@@ -224,16 +336,42 @@ def prune(root_fd, now=None, retention=PREVIEW_RETENTION_SECONDS, limit=PRUNE_LI
                     continue
                 session_fd = os.open(name, DIRECTORY_FLAGS, dir_fd=root_fd)
                 held = os.fstat(session_fd)
+                require(held.st_uid == os.getuid() and stat.S_IMODE(held.st_mode) == 0o700,
+                        'not a private session directory')
+                creating_mtime = creating_marker_mtime(session_fd)
                 record, manifest_mtime = read_manifest(session_fd, name)
                 if record is None:
-                    stale = now - held.st_mtime > retention
+                    if creating_mtime is None and has_candidate_ref(session_fd):
+                        report['errors'].append(
+                            f'{name}: missing or empty session manifest with existing candidate ref; kept'
+                        )
+                        continue
+                    latest_mtime = max(
+                        mtime for mtime in (held.st_mtime, creating_mtime, manifest_mtime)
+                        if mtime is not None
+                    )
+                    stale = now - latest_mtime > retention
+                elif record.get('preview') is True:
+                    latest_mtime = (manifest_mtime if creating_mtime is None
+                                    else max(manifest_mtime, creating_mtime))
+                    stale = now - latest_mtime > retention
                 else:
-                    stale = record.get('preview') is True and now - manifest_mtime > retention
+                    stale = False
+                if stale and report['pruned'] < limit:
+                    try:
+                        lock_fd = open_session_lock(session_fd, exclusive=True, nonblocking=True, create=False)
+                    except BlockingIOError:
+                        # Actively in use; never prune across VM suspend or clock jumps.
+                        stale = False
                 if stale and report['pruned'] < limit:
                     live = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
                     require((live.st_dev, live.st_ino) == (held.st_dev, held.st_ino),
                             'session identity changed')
-                    shutil.rmtree(name)
+                    try:
+                        shutil.rmtree(name)
+                    except Exception as error:
+                        report['errors'].append(f'{name}: remove failed ({error}); inspect entry')
+                        continue
                     report['pruned'] += 1
                     continue
                 report['retained'] += 1
@@ -243,6 +381,8 @@ def prune(root_fd, now=None, retention=PREVIEW_RETENTION_SECONDS, limit=PRUNE_LI
             except Exception as error:
                 report['errors'].append(f'{name}: {error}; kept')
             finally:
+                if lock_fd is not None:
+                    os.close(lock_fd)
                 if session_fd is not None:
                     os.close(session_fd)
     finally:
@@ -266,7 +406,18 @@ def create(root_fd, home, host_id, head, object_format, pack, author=(), preview
     # Work relative to the held root so parent path substitution cannot redirect
     # creation, cleanup, Git subprocesses, or the manifest write.
     os.fchdir(root_fd)
+    session_fd = None
+    lock_fd = None
     try:
+        session_fd = os.open(session, DIRECTORY_FLAGS, dir_fd=root_fd)
+        lock_fd = open_session_lock(session_fd, exclusive=True, nonblocking=True, create=True)
+        creating_fd = os.open(
+            CREATING_NAME,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=session_fd,
+        )
+        os.close(creating_fd)
         record = dict(schema=1, session=session, host_repo_id=host_id, head=head,
                       repo=f'{home.rstrip("/")}/mars-bridge-sessions/{session}/repo')
         if preview:
@@ -277,14 +428,28 @@ def create(root_fd, home, host_id, head, object_format, pack, author=(), preview
             name, email = author
             git(repo, 'config', '--local', '--', 'user.name', name)
             git(repo, 'config', '--local', '--', 'user.email', email)
-        fd = os.open(f'{session}/session.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                     0o600)
+        fd = os.open(
+            MANIFEST_TEMP_NAME,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=session_fd,
+        )
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
             json.dump(record, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(MANIFEST_TEMP_NAME, 'session.json', src_dir_fd=session_fd, dst_dir_fd=session_fd)
+        os.fsync(session_fd)
+        os.unlink(CREATING_NAME, dir_fd=session_fd)
         return record
     except BaseException:
         shutil.rmtree(session)
         raise
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+        if session_fd is not None:
+            os.close(session_fd)
 
 
 def stage(session_fd, record, name, stream):
@@ -316,15 +481,24 @@ def retire_preview(root_fd, session_fd, record, head):
     require(record.get('preview') is True and record.get('head') == head,
             'only the exact preview session can be retired')
     require(shutil.rmtree.avoids_symlink_attacks, 'safe guest directory cleanup is unavailable')
-    os.fchdir(root_fd)
+    lock_fd = None
     try:
-        live = os.stat(record['session'], follow_symlinks=False)
-        held = os.fstat(session_fd)
-        require((live.st_dev, live.st_ino) == (held.st_dev, held.st_ino),
-                'preview session identity changed')
-        shutil.rmtree(record['session'])
+        try:
+            lock_fd = open_session_lock(session_fd, exclusive=True, nonblocking=True, create=False)
+        except BlockingIOError as error:
+            raise RuntimeError('preview session is actively in use') from error
+        os.fchdir(root_fd)
+        try:
+            live = os.stat(record['session'], follow_symlinks=False)
+            held = os.fstat(session_fd)
+            require((live.st_dev, live.st_ino) == (held.st_dev, held.st_ino),
+                    'preview session identity changed')
+            shutil.rmtree(record['session'])
+        finally:
+            os.chdir('/')
     finally:
-        os.chdir('/')
+        if lock_fd is not None:
+            os.close(lock_fd)
     return dict(retired=True)
 
 
@@ -343,14 +517,17 @@ def main(argv):
             result = dict(result, hygiene=hygiene)
         else:
             session_fd, record = read_session(root_fd, args[0], host_id)
+            lock_fd = None
             try:
                 expected_repo = f'{home.rstrip("/")}/mars-bridge-sessions/{args[0]}/repo'
                 require(record['repo'] == expected_repo, 'session repository path changed')
                 if action == 'open':
                     require(len(args) == 1, 'unexpected session arguments')
                     require(record.get('preview') is not True, 'preview sessions cannot be reopened')
+                    lock_fd = open_session_lock(session_fd, exclusive=False, nonblocking=False, create=True)
                     result = record
                 elif action == 'stage':
+                    lock_fd = open_session_lock(session_fd, exclusive=False, nonblocking=False, create=True)
                     result = stage(session_fd, record, args[1], sys.stdin.buffer)
                 elif action == 'retire-preview':
                     require(len(args) == 2, 'unexpected preview retirement arguments')
@@ -358,6 +535,8 @@ def main(argv):
                 else:
                     raise RuntimeError('unknown bridge operation')
             finally:
+                if lock_fd is not None:
+                    os.close(lock_fd)
                 os.close(session_fd)
         print(json.dumps(result))
     finally:

@@ -1126,16 +1126,26 @@ inspect it with `limactl shell` and a read-only command such as
 `git --no-optional-locks -C <guest-checkout> status --short`.
 
 Every new session first runs bounded guest hygiene (at most 32 removals per
-invocation). It removes only (a) preview sessions whose manifest is older than
-24 hours, because previews are never reopened, and (b) incomplete creations
-that have no manifest and are older than 24 hours. It never removes a
-non-preview session, however old, and it keeps (and reports) any entry that is
-not a 32-hex private directory owned by the guest user with an intact manifest.
-It also counts the retained candidate sessions and their allocated bytes (a
-lower bound if the 100,000-entry walk budget is reached). At 16 sessions or
-4 GiB the bridge prints a notice on stderr. Nothing is deleted on that basis.
-Pruning failures never block session creation. There is no automatic
-age-based deletion of candidate sessions or boot state. Keep retained
+invocation). Session creation and delegated guest commands hold a private
+`0600` `flock` (`.lock`) inside the session directory; hygiene probes with a
+non-blocking exclusive `flock` before pruning and skips any actively locked
+session cleanly (so VM suspend or clock jumps never prune a live preview or
+in-progress creation). It removes only unlocked entries older than 24 hours
+that are either (a) preview sessions with an intact preview manifest, because
+previews are never reopened, or (b) incomplete creations carrying a private
+`.creating` marker, or with a missing or 0-byte `session.json` and no
+`refs/heads/candidate` ref. It never removes a non-preview candidate session,
+however old, nor a finished candidate repository whose `session.json` was lost.
+Non-32-hex entries are silently skipped and kept untouched; 32-hex entries that
+fail private-directory, ownership, mode, symlink, lock, or manifest validation
+(or a candidate repository missing its manifest without `.creating`) are kept
+untouched and reported, and any mid-way `rmtree` failure is reported as a
+removal error to inspect rather than claimed kept. It also counts the remaining
+guest sessions and their allocated bytes (a lower bound if the 100,000-entry
+walk budget is reached). At 16 sessions or 4 GiB the bridge prints a notice on
+stderr. Nothing is deleted on that basis. Pruning failures never block session
+creation. There is no automatic age-based deletion of candidate sessions or
+boot state. Keep retained
 `~/mars-bridge-sessions/<session-id>/session.json`, its `repo` (including
 candidate worktrees, staged inputs and `.mars` evidence), and any related state
 until the owner has finished review, integration, collection and follow-up.
