@@ -26,6 +26,41 @@ pub(crate) fn decode_output(bytes: &[u8]) -> Result<String, String> {
     Ok(text.trim_start_matches('\u{feff}').to_owned())
 }
 
+/// Formats the bounded failure detail of a probe that exited with `code`.
+/// `wsl.exe` writes its failure diagnostics (for example "no installed
+/// distributions" or the optional-component error code) to stderr, so that
+/// stream is preferred; stdout is the fallback, and both are combined when
+/// both carry text. Each stream is decoded with [`decode_output`] rules
+/// (UTF-8 or legacy UTF-16LE), stripped of control characters, and the
+/// combined detail is capped at 256 chars.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn format_probe_failure_detail(code: u32, stdout: &[u8], stderr: &[u8]) -> String {
+    let sanitize = |bytes: &[u8]| -> Option<String> {
+        let text = decode_output(bytes).ok()?;
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        let text = text.trim();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text.to_owned())
+        }
+    };
+    let mut parts = Vec::with_capacity(2);
+    if let Some(error) = sanitize(stderr) {
+        parts.push(error);
+    }
+    if let Some(output) = sanitize(stdout) {
+        parts.push(output);
+    }
+    let detail: String = parts.join(" ").chars().take(256).collect();
+    let detail = detail.trim();
+    if detail.is_empty() {
+        format!("WSL probe exited with status {code}")
+    } else {
+        format!("WSL probe exited with status {code}: {detail}")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Distribution {
     pub(crate) name: String,

@@ -2008,3 +2008,82 @@ fn guest_worktree_probe_reports_the_evaluated_schema_without_following_links() {
         "{message}"
     );
 }
+
+/// A failed probe's detail prefers stderr (where wsl.exe writes its error
+/// codes), falls back to stdout, decodes UTF-8 and legacy UTF-16LE, strips
+/// control characters, and stays bounded.
+#[test]
+fn probe_failure_detail_prefers_decoded_stderr_and_falls_back_to_stdout() {
+    let detail = distributions::format_probe_failure_detail;
+    // wsl.exe writes failure diagnostics to stderr, with CRLF endings.
+    let stderr = b"Windows Subsystem for Linux has no installed distributions.\r\nError code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND\r\n";
+    let text = detail(1, b"", stderr);
+    assert!(
+        text.starts_with("WSL probe exited with status 1: "),
+        "{text}"
+    );
+    assert!(
+        text.contains("Windows Subsystem for Linux has no installed distributions."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Error code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND"),
+        "{text}"
+    );
+    assert!(
+        !text.chars().any(char::is_control),
+        "control characters are stripped: {text:?}"
+    );
+    // stderr is preferred but a non-empty stdout is kept alongside it.
+    assert_eq!(
+        detail(2, b"partial stdout", b"diagnostic"),
+        "WSL probe exited with status 2: diagnostic partial stdout"
+    );
+    // stdout alone still produces a detail.
+    assert_eq!(
+        detail(3, b"only stdout\n", b""),
+        "WSL probe exited with status 3: only stdout"
+    );
+    // Legacy UTF-16LE streams decode with or without a BOM.
+    let message = "Error code: Wsl/WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED";
+    for bom in [true, false] {
+        let mut bytes = Vec::new();
+        if bom {
+            bytes.extend([0xff, 0xfe]);
+        }
+        bytes.extend(message.encode_utf16().flat_map(u16::to_le_bytes));
+        let text = detail(4, b"", &bytes);
+        assert!(text.contains(message), "bom={bom}: {text}");
+    }
+    let stdout: Vec<u8> = "out".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    assert_eq!(
+        detail(5, &stdout, b""),
+        "WSL probe exited with status 5: out"
+    );
+    // Empty or undecodable streams fall back to the bare status.
+    assert_eq!(detail(6, b"", b""), "WSL probe exited with status 6");
+    assert_eq!(
+        detail(7, &[0xff], &[0xff, 0xfe, 0]),
+        "WSL probe exited with status 7"
+    );
+    // A whitespace-only stream counts as empty.
+    assert_eq!(detail(8, b" \r\n\t", b""), "WSL probe exited with status 8");
+}
+
+#[test]
+fn probe_failure_detail_is_bounded_at_256_chars() {
+    let long = "x".repeat(1000);
+    let prefix = "WSL probe exited with status 1: ";
+    let text = distributions::format_probe_failure_detail(1, b"", long.as_bytes());
+    let detail = text.strip_prefix(prefix).expect("prefix");
+    assert_eq!(detail.chars().count(), 256, "{text}");
+    // Both streams combined are bounded together, not per stream.
+    let text = distributions::format_probe_failure_detail(1, long.as_bytes(), long.as_bytes());
+    let detail = text.strip_prefix(prefix).expect("prefix");
+    assert_eq!(detail.chars().count(), 256, "{text}");
+    // A multibyte-char stream is cut on a char boundary.
+    let wide = "あ".repeat(500);
+    let text = distributions::format_probe_failure_detail(1, b"", wide.as_bytes());
+    let detail = text.strip_prefix(prefix).expect("prefix");
+    assert_eq!(detail.chars().count(), 256, "{text}");
+}
