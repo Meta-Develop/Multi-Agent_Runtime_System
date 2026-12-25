@@ -248,3 +248,90 @@ runner, so end-to-end macOS bridge Claude execution remains blocked on Defect 3.
 - End-to-end live multi-workstream variable-depth execution under `depth_decision.mode == "applied"` (`#829`, `#830`, `#1093`) — blocked on Defect 3 for Claude Code.
 - End-to-end live macOS host -> `mars-linux` bridge Claude Code qualification (`#1222`, `#1117`, `#693`) — blocked on Defect 3.
 - End-to-end live managed writable Gemini CLI execution (`#693`) — still requires explicit pinned Node/Gemini bootstrap operator environment variables.
+
+## 2026-12-25 Live Qualification (`c3741368`)
+
+Follow-up bounded live Linux qualification executed against a clean `mars 0.4.0`
+build at commit `c3741368` (`c37413685699d83be4d1b9594c133f92cc264977`,
+`source_state=clean`) on both the macOS host binary and the Linux guest
+`/usr/local/bin/mars` binary, verifying the Defect 3 fix (verified
+`PinnedDirectExecutable` delivery for managed `ExternalClaude` relay launches)
+alongside Defects 1 and 2 (`#693`, `#1222`, `#1117`, `#829`, `#830`, `#1093`).
+
+### Build and Environment Parity
+
+| Field | Observed Value |
+| --- | --- |
+| Date | `2026-12-25` |
+| MARS version (host & guest) | `mars 0.4.0` (`package_version=0.4.0`, `source_revision=c37413685699d83be4d1b9594c133f92cc264977`, `source_state=clean`) |
+| Guest Claude Code CLI | `2.1.352 (Claude Code)`, canonical `/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe` (`343,139,912` bytes / ~327.2 MiB, mode `0755`, `0:0`) |
+| Guest ambient `umask` | `0002` (kept unmodified during `mars run`) |
+| Isolation | Disposable Git repository created under `umask 022` (`calc.py`, `test_calc.py`, `.gitignore`) and dedicated `0700` state/runtime directories with `0600` `machine-global.json` under `/run/user/<uid>/`; zero pre-existing or residual `mars-process-*` systemd user units |
+
+### Probe 1: Single-Workstream Claude Code Managed Writable Run (`#693`, `#1117`, `#1222`)
+
+Target repository: clean two-file Python repository (`calc.py`, `test_calc.py`,
+`.gitignore`) with a single-workstream goal asking to add
+`clamp(value, low, high)` (raising `ValueError` if `low > high`), unit tests in
+`test_calc.py`, and validation via
+`python3 -m unittest discover -s . -p 'test_*.py'`.
+
+#### Offline Plan Check (`mars plan --from-goal`)
+
+- Exit code: `0`
+- `coverage_gaps`: `null`
+- `max_depth`: `2`
+- `max_gate_corrections`: `2`
+- `depth_decision`: `mode: "applied"`, `input_source: "goal_spec_workstream_capacity_prior"`, `decision: { kind: "selected", depth: 1, coordinators: 0, workers: 1, cost_tokens: 460000 }`
+
+#### Live Run (`qual-claude-c374-single`)
+
+- Command: `systemd-run --user --scope --quiet -p Delegate=yes /usr/local/bin/mars run --runtime claude-code --runtime-bin /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe --repo <scratch-repo> --run-id qual-claude-c374-single --from-goal <goal-single.md> --machine-global-config <machine-global.json> --machine-global-runtime-root-id runtime --json` under ambient `umask 0002`
+- `mars run` exit code: `1` (`Error: supervise run failed`)
+- `mars collect` exit code: `1` (`Error: supervise run failed`)
+- `run_lifecycle`: `"finalized"`, `status`: `"failed"`, `success`: `false`, `accepted`: `false`, `rejected`: `true`, `publishable`: `false`, `follow_up_cascade_success`: `false`, `usage_complete`: `true`
+- Assignment traceability: 1 assignment (`assignment-001`, `spec_fragment_ids: ["fragment-001"]`, `assigned_paths: ["calc.py", "test_calc.py"]`, `produced_changed_paths: []`, `report_status: "failed"`); command attempt duration: `6713 ms`
+- Resolved role models and efforts (`role_economics_profile.execution.role_bindings`):
+  - `supervisor`, `gate_classifier`, `auditor`: `claude-sonnet-5-6` / `high` (`runtime_catalog_resolved`)
+  - `worker`: `claude-haiku-5-5` / `low` (`assignment_specific`)
+  - `child_orchestrator`: `runtime_default_resolved` (`resolved_model: null`, `resolved_reasoning_effort: null`)
+- Usage and review evidence:
+  - `supervisor_own_usage`: `0` input / `0` output / `0` total tokens (`process_observed`)
+  - `files_changed: []`, `validation_results: []`, no candidate patch produced, no parent auditor launched (`target never launched`, zero provider tokens consumed)
+  - `machine-global status` after run: `claims: []`, `retention_operations: []`
+- Gate denial:
+  - `gate_denials[0]`: `reason.family = "containment_failure"`, `retryability = "not_retryable"`, `correction_correlation_id = "assignment-001-gate-1"`, `route = "child_controller"`, `next_safe_operation = "restore_containment"`
+  - Exact error: `managed Claude pinned executable preparation refused: failed to capture pinned direct executable for managed Claude /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe: pinned executable source exceeded its bound`
+
+#### Regressions Verified on `c3741368`
+
+1. **Defect 1 & Defect 2 remain fixed**: Ambient `umask 0002` passed `git_metadata_projection` validation, and managed writable Claude Code passed staged-output confinement proof verification.
+2. **Defect 3 wiring reached**: `run_external_agent_process` (`src/external_agent.rs:11223-11241`) now invokes `capture_claude_managed_executable_pin` (`src/external_agent/part2.rs:2520-2565`) before `ClaudeManagedRelay::start(...)` instead of reaching `process_runner` with `pinned_direct == None`.
+
+#### New Production Defect Identified in Probe 1
+
+4. **`PinnedDirectExecutable` enforces a 256 MiB `MAX_EXECUTABLE_BYTES` ceiling that rejects real Claude Code binaries (`src/pinned_exec.rs:57`, `src/pinned_exec.rs:1649`, `src/pinned_exec.rs:1945`, `src/pinned_exec.rs:2009-2013`, `src/pinned_exec.rs:2323`, `src/pinned_exec.rs:2770-2773`, `src/pinned_exec.rs:2825`, `src/external_agent/part2.rs:2551-2556`, `src/external_agent.rs:11223-11241`)**:
+   - `capture_claude_managed_executable_pin` calls `PinnedDirectExecutable::capture` on `/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe`.
+   - `validate_executable_metadata` (`src/pinned_exec.rs:2009-2013`) and the associated hash, binding, and sealed-`memfd` copy checks (`src/pinned_exec.rs:1649`, `1945`, `2323`, `2770-2773`, `2825`) enforce `const MAX_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024` (`268,435,456` bytes, `src/pinned_exec.rs:57`).
+   - The installed Claude Code `2.1.352` standalone native binary is `343,139,912` bytes (~327.2 MiB), exceeding `256 MiB`, so every live Linux managed Claude Code launch deterministically fails closed during pinned executable capture before relay startup and target spawn with `pinned executable source exceeded its bound`.
+
+### Probe 2: Multi-Workstream Variable-Depth Execution (`#829`, `#830`, `#1093`, `#693`)
+
+Skipped on `c3741368`: Probe 1 established that **Defect 4** deterministically
+blocks all Linux managed Claude Code launches during pinned executable capture
+before target spawn, so live multi-workstream execution requires fixing Defect 4
+first.
+
+### Probe 3: macOS Host -> `mars-linux` Bridge End-to-End (`#1222`, `#1117`, `#693`)
+
+Skipped on `c3741368`: Host and guest binaries matched cleanly at `c3741368`,
+but Probe 1 failed before target spawn on **Defect 4** in the guest Linux
+pinned-executable loader, so end-to-end macOS bridge Claude execution remains
+blocked on Defect 4.
+
+### Updated Open Gates After `c3741368`
+
+- End-to-end live managed writable Claude Code single-workstream execution, diff acceptance, independent audit, and usage settlement (`#693`, `#1222`, `#1117`) — Defects 1, 2, and 3 wiring are resolved; now blocked on **Defect 4** (`MAX_EXECUTABLE_BYTES = 256 MiB` in `src/pinned_exec.rs:57` vs. `343,139,912`-byte Claude Code binary).
+- End-to-end live multi-workstream variable-depth execution under `depth_decision.mode == "applied"` (`#829`, `#830`, `#1093`) — blocked on Defect 4 for Claude Code.
+- End-to-end live macOS host -> `mars-linux` bridge Claude Code qualification (`#1222`, `#1117`, `#693`) — blocked on Defect 4.
+- End-to-end live managed writable Gemini CLI execution (`#693`) — still requires explicit pinned Node/Gemini bootstrap operator environment variables.
