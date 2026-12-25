@@ -1766,16 +1766,20 @@ impl TrustSnapshot {
                     error.to_string(),
                 )
             })?;
-        let directory = tempfile::Builder::new()
-            .prefix("mars-ssh-trust-")
-            .tempdir()
-            .map_err(|error| {
-                TransportFailure::new(
-                    TransportStage::Preflight,
-                    TransportFailureKind::Io,
-                    format!("could not create a private SSH trust directory: {error}"),
-                )
-            })?;
+        let mut trust_builder = tempfile::Builder::new();
+        trust_builder.prefix("mars-ssh-trust-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            trust_builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let directory = trust_builder.tempdir().map_err(|error| {
+            TransportFailure::new(
+                TransportStage::Preflight,
+                TransportFailureKind::Io,
+                format!("could not create a private SSH trust directory: {error}"),
+            )
+        })?;
         let identity_file = directory.path().join("identity");
         let known_hosts_file = directory.path().join("known_hosts");
         validate_trust_path_tokens("identity snapshot", &identity_file).map_err(|error| {

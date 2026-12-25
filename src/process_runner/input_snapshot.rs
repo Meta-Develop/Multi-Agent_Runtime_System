@@ -109,6 +109,7 @@ impl ReadOnlyInputSnapshot {
         // exact file is mounted. Close its only writable descriptor before launch.
         let root = tempfile::Builder::new()
             .prefix("mars-source-input-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()?;
         let source = root.path().join("input");
         {
@@ -302,5 +303,30 @@ fn writable_ssh_schema_mount_uses_original_bytes_and_exact_read_only_destination
         ReadOnlyInputSnapshot::from_ssh_held(&command, &inside)?,
     );
     assert!(resolve_systemd_sandbox(&overlap).is_err());
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn input_snapshot_root_directory_is_private() -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let path = std::path::PathBuf::from("/dev/null");
+    let content = b"";
+    let snap = ReadOnlyInputSnapshot {
+        path,
+        sha256: crate::artifacts::state_auth::sha256_hex(content),
+        bytes: Arc::from(content.as_slice()),
+        kind: InputSnapshotKind::Source,
+    };
+    let mounted = snap.materialize()?;
+    let meta = std::fs::symlink_metadata(mounted.root.path())?;
+    // SAFETY: geteuid has no prerequisites or side effects.
+    assert_eq!(meta.uid(), unsafe { libc::geteuid() }, "owner mismatch");
+    assert_eq!(
+        meta.permissions().mode() & 0o777,
+        0o700,
+        "snapshot root mode must be 0700, not {:o}",
+        meta.permissions().mode() & 0o777
+    );
     Ok(())
 }

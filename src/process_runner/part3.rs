@@ -1893,6 +1893,7 @@ fn create_gemini_isolated_root(client_runtime: &Path) -> std::io::Result<tempfil
 
     let root = tempfile::Builder::new()
         .prefix("mars-gemini-root-")
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(client_runtime)?;
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
     let metadata = fs::symlink_metadata(root.path())?;
