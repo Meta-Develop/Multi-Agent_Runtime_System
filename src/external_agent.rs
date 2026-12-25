@@ -15163,16 +15163,23 @@ fn record_completed_target(
         };
         report.error = append_external_error(report.error.take(), Some(status_error));
     }
-    if claude_native_evidence
-        .as_ref()
-        .is_some_and(|evidence| !evidence.complete())
-    {
+    if let Some(evidence) = claude_native_evidence.as_ref().filter(|e| !e.complete()) {
+        let failure_names = if evidence.failures.is_empty() {
+            String::new()
+        } else {
+            let names = evidence
+                .failures
+                .iter()
+                .map(|f| format!("{f:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(" ({names})")
+        };
         report.error = append_external_error(
             report.error.take(),
-            Some(
-                "Claude native identity and usage coverage is incomplete for this invocation"
-                    .to_string(),
-            ),
+            Some(format!(
+                "Claude native identity and usage coverage is incomplete for this invocation{failure_names}"
+            )),
         );
     }
     report.stdout.run_metadata.grok_read_only_completion_facts = None;

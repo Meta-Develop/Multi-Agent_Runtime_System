@@ -17,9 +17,11 @@ const CHILD_ORCHESTRATOR_PROMPT_FIXTURE_CEILING_BYTES: usize = 23 * 1024;
 // Cost decision: 4 KiB permits the advisory child-side audit contract and a small fixed margin;
 // raising it is a deliberate prompt-cost decision, never an automatic fixture update.
 const REVIEW_AUDITOR_PROMPT_FIXTURE_CEILING_BYTES: usize = 4 * 1024;
-// Cost decision: 8 KiB bounds the distinct parent acceptance-gate contract and its fixed margin;
+// Cost decision: 9 KiB bounds the distinct parent acceptance-gate contract and its fixed margin;
 // raising it is a deliberate prompt-cost decision independent of the child-side auditor ceiling.
-const PARENT_REVIEW_AUDITOR_PROMPT_FIXTURE_CEILING_BYTES: usize = 8 * 1024;
+// Raised from 8 KiB when the AuditorReport JSON schema clarity bullet (required keys and types)
+// was added to surface remaining_risk/validation_results type constraints.
+const PARENT_REVIEW_AUDITOR_PROMPT_FIXTURE_CEILING_BYTES: usize = 9 * 1024;
 pub(super) const PROMPT_MEASUREMENTS_SCHEMA_VERSION: u32 = 1;
 const WORKER_TEMPLATE_EMBEDDING_LEVELS: usize = 2;
 const TOOL_CALL_BATCHING_GUIDANCE: &str = "\
@@ -371,6 +373,7 @@ Rules:
 - Copy assigned_paths, semantic_symbols, and semantic_modules byte-for-byte from the assignment JSON; do not widen or reinterpret scope.
 - Include no_further_delegation=true to attest that this direct terminal worker did not delegate.
 - Include environment_failures=[] when no typed environment failure occurred. When it is nonempty, do not report an accepted or succeeded outcome, and never include credential or secret values.
+- In every commands_run entry, timeout_seconds and duration_ms must be non-negative integers (use 0 when unobserved; never null), timed_out must be a boolean, stdout and stderr must be strings (default ""), and environment_preflight_results and environment_failures must be arrays (default []).
 - field_guide_entries is optional: each item has exactly finding and context, no date, source_run, role text, policy, or provenance. Only the trusted supervisor may append accepted audited suggestions.
 - bloated_file_flags contains at most {max_bloated_file_flags} unique {{"path":"repo/relative/file"}} objects, all within assigned_paths.
 - Do not write a report file with tools. Return the WorkerReport only through the configured output-last-message channel.
@@ -438,6 +441,7 @@ Review requirements:
 - Include reviewed_worker_ids, reviewed_paths, commands_run, validation_results, findings, remaining_risk, and next_safe_action.
 - validation_results must contain at least one entry in every review scope, including the diff-only and output-only scopes: name each check you actually performed on the material in your scope (for example, a review of the supplied diff against REQUIRED_COVERAGE_JSON), set its status to the outcome of that check, and set its command to [] when you ran no command. Never report a command that you did not run. MARS treats an empty validation_results list as a procedural failure of the review.
 - The warning `report required lenient JSON extraction` means MARS recovered a contract-valid report from surrounding prose, fences or formatting. That formatting alone is not a defect: do not reject for it and do not request a correction for it. Every other evidence check still applies.
+- Required AuditorReport JSON keys and types: id (exact string id for this auditor), role ("auditor"), reviewed_worker_ids (array of strings), reviewed_paths (array of strings), commands_run (array, [] when read-only), environment_failures (array, []), validation_results (non-empty array of {{name, status, command, message}}), findings (array of {{severity, message, paths}}), rejection_kind (null when accepted, or "implementation_defect" | "evidence_quality"), no_further_delegation (true), read_only (true), accepted (boolean), rejected (boolean), status ("succeeded" | "rejected" | "failed"), remaining_risk (string, never an array), and next_safe_action (string).
 - Include environment_failures as [] when no typed environment failure occurred. When it is nonempty, do not report an accepted or succeeded outcome, and never include credential or secret values.
 "#,
         tool_call_batching_guidance = TOOL_CALL_BATCHING_GUIDANCE,
