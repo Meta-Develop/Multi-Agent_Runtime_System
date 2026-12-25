@@ -83,7 +83,8 @@ impl VmRelayRegistry {
         drop(released);
     }
 
-    #[cfg(test)]
+    // Only called from the #[cfg(unix)] exchange test in session_routes.rs.
+    #[cfg(all(test, unix))]
     pub(crate) fn is_empty_for_test(&self) -> bool {
         self.with(|relays| relays.is_empty()).unwrap_or(false)
     }
