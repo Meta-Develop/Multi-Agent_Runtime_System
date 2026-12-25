@@ -1219,8 +1219,10 @@ for this turn from the live Codex catalog. The effort comes from the selector an
 repository routing policy; if the catalog lists efforts for the model, the effort must be
 one of them. MARS refuses the launch, without a charge, if no candidate is eligible or if
 the policy sets `execution_evidence_requirements` for the `researcher` role, directly or
-through `default_role`. The catalog does not prove that the account may use the model, so
-the provider can still reject a launched turn. The parent validates every
+through `default_role`. Because the live planner's prior-backed catalog does not carry
+account-observed access, `unknown_access_policy` does not apply here and the catalog does
+not prove that the account may use the model, so the provider can still reject a launched
+turn. The parent validates every
 path against the repository and refuses unknown, protected, linked, overlapping or
 already existing new files. The accepted plan is signed with the repository key, gets the
 same `post_work_verification` contract and floor, and is archived as `planner/plan.json`

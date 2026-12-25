@@ -380,4 +380,88 @@ mod linux_catalog_preflight {
             Err(SupervisorCatalogCodexPreflightGrantError::AlreadyConsumed)
         );
     }
+
+    #[test]
+    fn live_planner_catalog_loads_models_and_trusted_version_via_single_use_grant() {
+        skip_without_containment!();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let trusted = temp.path().join("trusted-codex");
+        std::fs::write(
+            &trusted,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf 'codex-cli 0.179.0\\n'\n  exit 0\nfi\nif [ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ]; then\n  printf '{\"models\":[{\"slug\":\"gpt-6.3-astra\",\"supported_reasoning_levels\":[\"low\",\"high\"]},{\"slug\":\"gpt-5.6-terra\"}]}\\n'\n  exit 0\nfi\nexit 1\n",
+        )
+        .expect("write trusted codex fixture");
+        std::fs::set_permissions(&trusted, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod trusted codex fixture");
+        let _inject = InjectedCodexResolution::install(trusted.clone());
+        let _cam_socket =
+            crate::account_authority::authority_socket_config::CamAuthoritySocketTestGuard::install(
+                Some(temp.path().join("cam.sock").as_os_str()),
+            );
+        let canonical = std::fs::canonicalize(&trusted).expect("canonicalize trusted fixture");
+        let run_id = RunId::new("live-planner-catalog-success").expect("valid run id");
+
+        // Prove the Supervisor-origin preflight grant admitted for this path is single-use.
+        let grant = admit_supervisor_codex_catalog_preflight_grant(
+            run_id.as_str(),
+            &canonical,
+            temp.path(),
+        )
+        .expect("admit supervisor catalog grant");
+        assert_eq!(grant.origin(), CatalogPreflightOrigin::Supervisor);
+        assert_eq!(
+            grant.independently_verified_canonical_program(),
+            Some(canonical.as_path())
+        );
+        let parent = canonical.parent().expect("parent");
+        let argv = [String::from("debug"), String::from("models")];
+        grant
+            .clone()
+            .consume_for_process_binding(
+                &canonical,
+                parent,
+                &argv,
+                CatalogPreflightOrigin::Supervisor,
+            )
+            .expect("Supervisor-origin grant must consume once");
+        assert_eq!(
+            grant.consume_for_process_binding(
+                &canonical,
+                parent,
+                &argv,
+                CatalogPreflightOrigin::Supervisor,
+            ),
+            Err(SupervisorCatalogCodexPreflightGrantError::AlreadyConsumed)
+        );
+
+        reset_codex_runtime_model_catalog_process_launch_attempts_for_test();
+        let catalog = load_live_planner_codex_catalog(&run_id, &canonical, temp.path())
+            .expect("trusted codex executable must load the live planner catalog");
+        assert_eq!(
+            codex_runtime_model_catalog_process_launch_attempts_for_test(),
+            1,
+            "live planner catalog must admit and consume one catalog preflight launch"
+        );
+        assert!(
+            catalog.probe_receipt.is_some(),
+            "authorized catalog launch must attach its probe receipt"
+        );
+        assert!(catalog.contains("gpt-6.3-astra"));
+        assert!(catalog.contains("gpt-5.6-terra"));
+        assert!(!catalog.contains("gpt-6.2-sol"));
+        assert!(catalog.supports_effort("gpt-6.3-astra", "low"));
+        assert!(catalog.supports_effort("gpt-6.3-astra", "high"));
+        assert_eq!(catalog.client_version.as_deref(), Some("0.179.0"));
+
+        // Verify the observed trusted client_version satisfies minimum-CLI gates
+        // (gpt-6.3-astra >= 0.177.0) end-to-end.
+        let policy = crate::selection::routing_policy::load_routing_policy(temp.path())
+            .expect("default routing policy");
+        let _policy = crate::selection::routing_policy::bind_routing_policy(Some(policy.clone()))
+            .expect("bind routing policy");
+        let selected = selection_bridge::select_executable_researcher_codex(&catalog, &policy)
+            .expect("gpt-6.3-astra must satisfy its minimum-CLI gate with trusted client_version");
+        assert_eq!(selected.model, "gpt-6.3-astra");
+        assert_eq!(selected.effort, "low");
+    }
 }
