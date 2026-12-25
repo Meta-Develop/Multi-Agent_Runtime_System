@@ -3595,6 +3595,19 @@ pub(crate) fn collect_native_stream_with_tools(
         }
         match event_type {
             Some("system") if subtype == Some("init") => collector.collect_init(root),
+            Some("system") if subtype == Some("status") => {
+                if root
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|status| status.contains("compact"))
+                {
+                    collector.fail(ClaudeCoverageFailure::CompactionObserved);
+                }
+                collector.bind_session(root.get("session_id"));
+            }
+            Some("system") if subtype == Some("thinking_tokens") => {
+                collector.bind_session(root.get("session_id"));
+            }
             Some("assistant") => collector.collect_assistant(root),
             Some("result") => collector.collect_result(root),
             Some("stream_event") => {
