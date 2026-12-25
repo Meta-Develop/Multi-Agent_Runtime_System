@@ -8452,8 +8452,14 @@ struct ParentAuditorLensExecution<'a> {
 /// no caller selects or adopts this path. Keep the operator inventory in the
 /// README in sync if this ownership or cleanup mechanism changes.
 pub(super) fn create_review_lens_scope_workspace() -> Result<tempfile::TempDir> {
-    let workspace = tempfile::Builder::new()
-        .prefix("mars-review-lens-")
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("mars-review-lens-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let workspace = builder
         .tempdir()
         .context("failed to create isolated review-lens workspace")?;
     Repository::init(workspace.path())
@@ -24542,4 +24548,19 @@ fn merge_isolated_worker_outcome_propagates_only_eligible_incarnations() {
     merge_isolated_worker_outcome(&mut parent, child_ok);
     merge_isolated_worker_outcome(&mut parent, child_failed);
     assert_eq!(parent.created_worktree_incarnations, vec![eligible_binding]);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn review_lens_scope_workspace_is_private() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let workspace = create_review_lens_scope_workspace()?;
+    let meta = std::fs::symlink_metadata(workspace.path())?;
+    assert_eq!(
+        meta.permissions().mode() & 0o777,
+        0o700,
+        "review-lens workspace mode must be 0700, not {:o}",
+        meta.permissions().mode() & 0o777
+    );
+    Ok(())
 }
