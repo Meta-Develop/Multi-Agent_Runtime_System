@@ -403,6 +403,31 @@ def write_private_packet(directory, packet):
     return path
 
 
+@contextlib.contextmanager
+def scoped_sigterm_teardown(cleanup):
+    """Ensure SIGTERM deterministically unlinks ephemeral files before exit."""
+    previous = None
+    installed = False
+    if hasattr(signal, "SIGTERM"):
+        def handle_sigterm(_signum, _frame):
+            cleanup()
+            raise SystemExit(128 + signal.SIGTERM)
+
+        try:
+            previous = signal.signal(signal.SIGTERM, handle_sigterm)
+            installed = True
+        except ValueError:
+            installed = False
+    try:
+        yield
+    finally:
+        try:
+            cleanup()
+        finally:
+            if installed:
+                signal.signal(signal.SIGTERM, previous)
+
+
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=True).encode()).hexdigest()
@@ -2623,20 +2648,23 @@ class Service:
 
     def submit(self, run, argv, native_run_id=None, stdin_packet=None):
         argv = self.mars_argv(argv)
+        if stdin_packet is None:
+            return self.submit_attempt(run, argv, native_run_id, None)
         packet_path = None
-        if stdin_packet is not None:
+
+        def unlink_packet():
+            if packet_path is not None:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(packet_path)
+
+        with scoped_sigterm_teardown(unlink_packet):
             # Before any durable reservation: a failure here submits nothing.
             try:
                 packet_path = write_private_packet(private_runtime_dir(), stdin_packet)
             except (Refusal, OSError):
                 raise Refusal("runtime_unavailable",
                               "The private runtime directory is unavailable; no run was submitted.") from None
-        try:
             return self.submit_attempt(run, argv, native_run_id, packet_path)
-        finally:
-            if packet_path is not None:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(packet_path)
 
     def submit_attempt(self, run, argv, native_run_id, packet_path):
         number = self.attempt_number(run) + 1

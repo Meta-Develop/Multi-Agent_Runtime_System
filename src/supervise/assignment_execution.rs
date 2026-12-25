@@ -6470,9 +6470,12 @@ fn dispatch_and_capture_attached_parent_attempt<'budget, 'turn>(
         abandon_unstarted_attached_parent(context.artifacts, prepared)?;
         return Err(error);
     }
-    if let Err(error) =
-        bind_final_dispatch_live_budget(&mut prepared.command, &prepared.budget_reservation)
-    {
+    if let Err(error) = bind_direct_dispatch_confinement_and_live_budget(
+        &mut prepared.command,
+        &prepared.budget_reservation,
+        prepared.worktree_writable_admission.take(),
+        true,
+    ) {
         abandon_unstarted_attached_parent(context.artifacts, prepared)?;
         return Err(error);
     }

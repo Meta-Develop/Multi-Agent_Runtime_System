@@ -55,6 +55,13 @@ export const HOST_SETUP_GUIDES: Record<HostPlatform, HostSetupGuide> = {
       'Run MARS inside an isolated, mount-free Lima Linux VM on Apple Silicon or Intel macOS.',
     steps: [
       {
+        id: 'macos-setup-detect',
+        title: 'Detect host prerequisites (read-only)',
+        command: 'mars setup detect --no-record',
+        detail:
+          'Read-only prerequisite detection that inspects host tooling without installing packages or writing a checkpoint. Omit `--no-record` to record progress in the resumable `mars setup` checkpoint.',
+      },
+      {
         id: 'macos-lima-install',
         title: 'Install Lima via Homebrew',
         command: 'brew install lima',
@@ -99,6 +106,13 @@ export const HOST_SETUP_GUIDES: Record<HostPlatform, HostSetupGuide> = {
       'Prepare an existing WSL2 Ubuntu distribution for MARS execution while keeping native Windows host diagnostics separate from WSL2 guest auth.',
     steps: [
       {
+        id: 'windows-setup-detect',
+        title: 'Detect host prerequisites (read-only)',
+        command: 'mars setup detect --no-record',
+        detail:
+          'Read-only prerequisite detection that checks Windows and WSL2 prerequisites without installing packages or writing a checkpoint. Omit `--no-record` to record progress in the resumable `mars setup` checkpoint.',
+      },
+      {
         id: 'windows-wsl-setup',
         title: 'Prepare prerequisites in an existing WSL2 Ubuntu distro',
         command: String.raw`.\scripts\wsl\mars-wsl-setup.ps1 -Apply -Distro Ubuntu`,
@@ -133,6 +147,13 @@ export const HOST_SETUP_GUIDES: Record<HostPlatform, HostSetupGuide> = {
         command: 'cargo build --release --locked',
         detail:
           'Compiles `./target/release/mars` from the repository root without modifying your `PATH`.',
+      },
+      {
+        id: 'linux-setup-detect',
+        title: 'Detect host prerequisites (read-only)',
+        command: './target/release/mars setup detect --no-record',
+        detail:
+          'Read-only prerequisite detection that checks native Linux tooling without installing packages or writing a checkpoint. Omit `--no-record` to record progress in the resumable `mars setup` checkpoint.',
       },
       {
         id: 'linux-doctor',
