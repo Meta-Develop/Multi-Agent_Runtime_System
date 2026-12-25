@@ -3276,3 +3276,44 @@ fn a_question_for_the_owner_fails_the_run_with_the_exact_question() {
         assert!(!error.contains("supervise run failed"), "{error}");
     }
 }
+
+#[test]
+fn owner_checks_are_an_explicit_option_of_every_model_bearing_supervise_command() {
+    let checks = Path::new("/owner/checks.json");
+    let owner_checks = |arguments: &[&str]| {
+        let arguments = ["mars", "supervise"]
+            .iter()
+            .chain(arguments)
+            .chain(&["--owner-checks", "/owner/checks.json"]);
+        Cli::try_parse_from(arguments).map(|parsed| {
+            match expect_supervise_command(parsed.command).command {
+                SuperviseSubcommand::Run(run) => run.owner_checks,
+                SuperviseSubcommand::Reaudit(reaudit) => reaudit.owner_checks,
+                SuperviseSubcommand::Resume(resume) => resume.owner_checks,
+                _ => panic!("expected a model-bearing supervise command"),
+            }
+        })
+    };
+    let cleanup = [
+        "--machine-global-config",
+        "/tmp/mars-machine-global.json",
+        "--machine-global-runtime-root-id",
+        "runtime",
+    ];
+    for command in [
+        &["run", "plan.json"][..],
+        &["re-audit", "source-run", "child-a"],
+        &["resume", "paused-run", "--continue-approved"],
+    ] {
+        let arguments = [command, &cleanup].concat();
+        assert_eq!(
+            owner_checks(&arguments)
+                .expect("owner checks should parse")
+                .as_deref(),
+            Some(checks),
+            "{command:?}"
+        );
+    }
+    // A resume that only reads the status starts no check.
+    assert!(owner_checks(&["resume", "paused-run"]).is_err());
+}
