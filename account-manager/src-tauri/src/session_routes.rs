@@ -1361,7 +1361,9 @@ print(json.dumps(body))
             "custom"
         );
         // A duplicate network_profile key is refused.
-        assert!(parse_vm_network_profile("network_profile=none\nnetwork_profile=egress\n").is_err());
+        assert!(
+            parse_vm_network_profile("network_profile=none\nnetwork_profile=egress\n").is_err()
+        );
     }
 
     #[test]
