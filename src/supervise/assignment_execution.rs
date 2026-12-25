@@ -5345,14 +5345,12 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                 &mut command,
             )?
         };
-        if assignment_metadata.executor(&assignment.id, None) == ExecutorSelection::Local {
-            bind_final_dispatch_live_budget(&mut command, &budget_reservation)?;
-        }
-        if let Some(admission) = worktree_writable_admission.take() {
-            command = command
-                .clone()
-                .with_worktree_writable_confinement(admission);
-        }
+        bind_direct_dispatch_confinement_and_live_budget(
+            &mut command,
+            &budget_reservation,
+            worktree_writable_admission.take(),
+            assignment_metadata.executor(&assignment.id, None) == ExecutorSelection::Local,
+        )?;
         if assignment_metadata.executor(&assignment.id, None) != ExecutorSelection::Local {
             budget_reservation.bind_ssh_dispatch_context(&mut command, context.budget_config)?;
         }
@@ -9066,6 +9064,29 @@ pub(super) fn bind_final_dispatch_live_budget(
     command.live_budget_stop = reservation
         .ledger
         .live_cost_stop_handle(reservation.reservation.id);
+    Ok(())
+}
+
+/// Seal a direct assignment launch in dependency order. The parent-authenticated
+/// managed-worktree confinement proof binds the immutable launch snapshot, and a
+/// Claude managed-Worker reservation binds that exact proof, so the proof must be
+/// attached before the final live budget. Neither binding is relaxed: a missing
+/// proof still refuses the Claude reservation, and any later mutation of the
+/// command or proof invalidates both verifications at the process boundary.
+pub(super) fn bind_direct_dispatch_confinement_and_live_budget(
+    command: &mut ExternalAgentCommand,
+    reservation: &DispatchBudgetReservation<'_>,
+    worktree_writable_admission: Option<crate::external_agent::WorktreeWritableAdmission>,
+    local_executor: bool,
+) -> Result<()> {
+    if let Some(admission) = worktree_writable_admission {
+        *command = command
+            .clone()
+            .with_worktree_writable_confinement(admission);
+    }
+    if local_executor {
+        bind_final_dispatch_live_budget(command, reservation)?;
+    }
     Ok(())
 }
 

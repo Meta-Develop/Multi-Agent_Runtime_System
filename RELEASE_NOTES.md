@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fixed direct Claude Code managed-Worker launches aborting with
+  `Claude managed-Worker confinement binding is missing`. The supervisor now
+  attaches the managed-worktree confinement proof before binding the live
+  Claude reservation, which records that exact proof. A missing proof still
+  refuses the reservation, and later changes to the launch or the proof still
+  fail verification at the process boundary (Refs #693).
+
 - Validate tmux socket labels before executable discovery so refusals are
   deterministic without tmux; include tmux in the default Nix dev shell (Refs #1210).
 
