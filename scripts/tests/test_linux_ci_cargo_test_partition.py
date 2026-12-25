@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 from collections import Counter
 import pathlib
 import subprocess
@@ -135,6 +137,26 @@ class LinuxCiCargoTestPartitionTests(unittest.TestCase):
         self.assertEqual(result["doctests"], [doc])
         self.assertIn(["cargo", "test", "--locked", "--doc", "--", "--list"], [call.args[0] for call in run.call_args_list])
         self.assertIn(["cargo", "test", "--locked", "--lib", "--", "--list", "--exact", "--", "unit"], [call.args[0] for call in run.call_args_list])
+
+    def test_full_inventory_listing_failure_reports_cargo_diagnostics(self) -> None:
+        stdout = "".join(f"line-{index}\n" for index in range(60))
+
+        def failing(command, **kwargs):
+            return subprocess.CompletedProcess(command, 101, stdout, "thread 'main' panicked: boom\n")
+
+        spec = importlib.util.spec_from_file_location("inventory_library", PARTITION_PY.with_name("linux_ci_library_shards.py"))
+        library = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(library)
+        stderr = io.StringIO()
+        with mock.patch.dict(sys.modules, {"linux_ci_library_shards": library}), mock.patch.object(partition.subprocess, "run", side_effect=failing), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(subprocess.CalledProcessError) as raised:
+                partition.verify_full_inventory(partition.collect_testable_targets(sample_package()), ROOT)
+        self.assertEqual(raised.exception.returncode, 101)
+        report = stderr.getvalue()
+        self.assertIn("thread 'main' panicked: boom", report)
+        self.assertIn("line-59", report)
+        self.assertIn("line-20", report)
+        self.assertNotIn("line-19\n", report)
 
     def test_doctests_and_full_inventory_are_required_after_source_bound_build(self) -> None:
         source = WORKFLOW.read_text(encoding="utf-8")

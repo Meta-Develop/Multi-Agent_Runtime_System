@@ -55,6 +55,14 @@ fn criterion_cli_test_mode() -> bool {
     }
 }
 
+/// `cargo test -- --list` (used by the CI inventory check) must only enumerate
+/// benchmark ids. Criterion still calls every group function in list mode, so
+/// each envelope function registers no-op ids and returns before any fixture,
+/// probe or contained Git/worktree workload runs.
+fn criterion_list_mode() -> bool {
+    std::env::args().skip(1).any(|arg| arg == "--list")
+}
+
 fn lifecycle_worker_counts() -> impl Iterator<Item = usize> {
     let skip_eight_way_stampede = criterion_cli_test_mode();
     [1_usize, 4, 8]
@@ -67,6 +75,14 @@ pub fn worktree_lifecycle_s(criterion: &mut Criterion) {
     bound_group(&mut group);
 
     for worker_count in lifecycle_worker_counts() {
+        if criterion_list_mode() {
+            group.bench_with_input(
+                BenchmarkId::new("create_list_force_remove", worker_count),
+                &worker_count,
+                |_, _| {},
+            );
+            continue;
+        }
         let repo = EnvelopeRepo::small();
         eprint_identity_once(repo.repo_path());
         let agents = (0..worker_count)
@@ -307,10 +323,24 @@ pub fn merge_preview(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("merge_preview");
     bound_group(&mut group);
 
-    for (label, repo, claim) in [
-        ("S", EnvelopeRepo::small(), SMALL_CLAIM_PATH),
-        ("M", EnvelopeRepo::medium(), MEDIUM_CLAIM_PATH),
-    ] {
+    let cells = [
+        (
+            "S",
+            EnvelopeRepo::small as fn() -> EnvelopeRepo,
+            SMALL_CLAIM_PATH,
+        ),
+        ("M", EnvelopeRepo::medium, MEDIUM_CLAIM_PATH),
+    ];
+    for (label, build_repo, claim) in cells {
+        if criterion_list_mode() {
+            group.bench_with_input(
+                BenchmarkId::new("preview_validation_off", label),
+                &(),
+                |_, _| {},
+            );
+            continue;
+        }
+        let repo = build_repo();
         eprint_identity_once(repo.repo_path());
         let lane = prepare_merge_lane(repo, claim);
         assert!(
@@ -342,6 +372,12 @@ pub fn merge_preview(criterion: &mut Criterion) {
 pub fn merge_review_apply_s(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("merge_review_apply_s");
     bound_group(&mut group);
+
+    if criterion_list_mode() {
+        group.bench_function("preview_watermark_cli_apply", |_| {});
+        group.finish();
+        return;
+    }
 
     let lane = prepare_merge_lane(EnvelopeRepo::small(), SMALL_CLAIM_PATH);
     eprint_identity_once(lane.repo.repo_path());
@@ -409,6 +445,14 @@ pub fn worktree_list_quiescent_s(criterion: &mut Criterion) {
     bound_group(&mut group);
 
     for count in [1_usize, 4] {
+        if criterion_list_mode() {
+            group.bench_with_input(
+                BenchmarkId::new("list_managed_verified", count),
+                &count,
+                |_, _| {},
+            );
+            continue;
+        }
         let repo = EnvelopeRepo::small();
         eprint_identity_once(repo.repo_path());
         let agents = (0..count)
@@ -460,6 +504,13 @@ pub fn worktree_list_quiescent_s(criterion: &mut Criterion) {
 pub fn envelope_probes(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("envelope_probes");
     bound_group(&mut group);
+
+    if criterion_list_mode() {
+        group.bench_function("same_path_claim_threads_8", |_| {});
+        group.bench_function("fifth_create_with_four_retained", |_| {});
+        group.finish();
+        return;
+    }
 
     {
         let fixture = RepositoryFixture::claims();
