@@ -3,7 +3,10 @@
 
 use super::{check, Check, Status};
 use crate::build_identity::{ExecutableBuildIdentity, SourceState};
-use crate::wsl_route::distributions::{decode_output, distributions, select_wsl2, Distribution};
+use crate::wsl_route::distributions::{distributions, select_wsl2, Distribution};
+// Only the test module decodes probe output; the native transport keeps raw bytes.
+#[cfg(test)]
+use crate::wsl_route::distributions::decode_output;
 use serde::Deserialize;
 
 const SETUP: &str = "run scripts/wsl/mars-wsl-setup.ps1 -Check -Distro <name>; use its explicit setup mode or mars-wsl-bootstrap.py to repair prerequisites";
