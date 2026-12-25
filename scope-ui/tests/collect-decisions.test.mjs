@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -11,7 +11,7 @@ import { buildReport, main, parseDecisionRecord, renderSummary, scanDecisionReco
 const script = fileURLToPath(new URL("../scripts/collect-decisions.mjs", import.meta.url));
 
 function tempDir(t) {
-  const root = mkdtempSync(join(tmpdir(), "mars-collect-decisions-test-"));
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "mars-collect-decisions-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return root;
 }

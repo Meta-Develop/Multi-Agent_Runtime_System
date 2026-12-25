@@ -3168,9 +3168,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn grok_inner_sandbox_off_cannot_use_uncontained_transport() {
+    fn grok_inner_sandbox_off_cannot_use_uncontained_transport() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("runtime");
+        fs::write(&script, "#!/bin/sh\nexit 0\n")?;
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
         let config = RuntimeAdapterConfig {
-            binary: Some(PathBuf::from("/bin/true")),
+            binary: Some(script),
             ..RuntimeAdapterConfig::defaults(RuntimeId::Grok)
         };
         let error = config
@@ -3178,13 +3183,17 @@ mod tests {
                 prompt: Path::new("prompt"),
                 model: Some("grok-4.6"),
                 effort: Some("xhigh"),
-                cwd: Path::new("/tmp"),
-                output: Path::new("output"),
+                cwd: dir.path(),
+                output: &dir.path().join("output"),
             })
             .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("uncontained adapter execution refused"));
+        assert!(
+            error
+                .to_string()
+                .contains("uncontained adapter execution refused"),
+            "unexpected error: {error}"
+        );
+        Ok(())
     }
 
     #[cfg(unix)]
