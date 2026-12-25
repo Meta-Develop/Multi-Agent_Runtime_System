@@ -89,6 +89,36 @@ fn supervisor_catalog_intent_admits_logical_codex_without_trusted_resolution() {
     assert!(grant.independently_verified_canonical_program().is_none());
 }
 
+#[test]
+fn live_planner_catalog_refuses_an_untrusted_runtime_bin() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let other = temp.path().join("other-codex");
+    std::fs::write(&other, "#!/bin/sh\nexit 0\n").expect("write fixture executable");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fixture executable");
+    }
+    let run_id = RunId::new("live-planner-catalog").expect("valid run id");
+    for runtime_bin in [other.as_path(), Path::new("other-codex")] {
+        let failure = load_live_planner_codex_catalog(&run_id, runtime_bin, temp.path())
+            .expect_err("an untrusted executable must fail closed");
+        assert_eq!(
+            failure.category,
+            EnvironmentFailureCategory::RuntimeModelCatalogUnavailable
+        );
+        assert!(
+            failure
+                .summary
+                .contains("cause=untrusted_custom_executable"),
+            "{}: {}",
+            runtime_bin.display(),
+            failure.summary
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux_catalog_preflight {
     use super::*;
@@ -172,6 +202,30 @@ mod linux_catalog_preflight {
                 .contains("cause=untrusted_custom_executable"),
             "must refuse custom explicit executable: {}",
             failure.summary
+        );
+    }
+
+    #[test]
+    fn live_planner_catalog_refuses_a_different_explicit_executable_before_catalog_launch() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let trusted = write_injected_codex_fixture(temp.path(), "trusted-codex");
+        let other = write_injected_codex_fixture(temp.path(), "other-codex");
+        let _inject = InjectedCodexResolution::install(trusted);
+        reset_codex_runtime_model_catalog_process_launch_attempts_for_test();
+        let run_id = RunId::new("live-planner-catalog").expect("valid run id");
+        let failure = load_live_planner_codex_catalog(&run_id, &other, temp.path())
+            .expect_err("a different explicit executable must fail closed");
+        assert!(
+            failure
+                .summary
+                .contains("cause=untrusted_custom_executable"),
+            "{}",
+            failure.summary
+        );
+        assert_eq!(
+            codex_runtime_model_catalog_process_launch_attempts_for_test(),
+            0,
+            "no catalog process may start"
         );
     }
 

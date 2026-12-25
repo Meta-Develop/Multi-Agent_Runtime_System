@@ -1140,20 +1140,53 @@ pub(super) struct ExecutableResearcherSelection {
 ///
 /// This serves the planner turn that runs before a plan exists, so the routing
 /// features stay unassessed lower bounds. Unknown, unavailable, prohibited and
-/// below-`GeneralJudgment` candidates all fail closed.
+/// below-`GeneralJudgment` candidates all fail closed. So do efforts that the
+/// catalog does not list for a model whose efforts it lists.
+///
+/// The caller must bind `routing_policy` first and keep that guard alive through
+/// launch: the selected candidate is sealed under it as the only `Researcher`
+/// launch authorization.
 pub(super) fn select_executable_researcher_codex(
     catalog: &CodexRuntimeModelCatalog,
     routing_policy: &crate::selection::routing_policy::FrozenRoutingPolicy,
 ) -> Result<ExecutableResearcherSelection> {
+    if crate::selection::routing_policy::current_routing_policy().as_ref() != Some(routing_policy) {
+        bail!("Codex Researcher selection requires the caller's matching frozen routing policy");
+    }
     let role = AgentRole::Researcher;
     let runtime = SupervisorRuntime::Codex;
-    let catalog = RuntimeModelCatalog::Codex(catalog.clone());
-    let input = live_catalog_selection_input(
+    let runtime_catalog = RuntimeModelCatalog::Codex(catalog.clone());
+    let mut input = live_catalog_selection_input(
         role,
         "Codex Researcher",
-        &[(runtime, catalog.clone())],
+        &[(runtime, runtime_catalog.clone())],
         "crate-internal launch adapter admits one non-delegating read-only researcher",
     )?;
+    let unlisted_efforts = input
+        .catalogs
+        .iter()
+        .flat_map(|entry| entry.models.iter().map(move |model| (entry, model)))
+        .filter_map(|(entry, model)| {
+            let listed = catalog.effort_metadata(&model.model)?.supported.as_ref()?;
+            Some(
+                model
+                    .supported_efforts
+                    .iter()
+                    .filter(|effort| !listed.contains(selector_effort_as_str(**effort)))
+                    .map(|effort| CandidateKey {
+                        runtime: entry.runtime.clone(),
+                        model: model.model.clone(),
+                        effort: *effort,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    input
+        .constraints
+        .forbidden_candidates
+        .extend(unlisted_efforts);
     let receipt = crate::selection::routing_policy::RoutingPolicyReceipt {
         frozen: routing_policy.clone(),
         role: role.as_str().to_string(),
@@ -1187,13 +1220,14 @@ pub(super) fn select_executable_researcher_codex(
         .candidate;
     let model = candidate.model.as_str();
     if runtime_from_name(&candidate.runtime)? != runtime
-        || catalog.availability(Some(model), runtime)? != RoleModelAvailability::Available
+        || runtime_catalog.availability(Some(model), runtime)? != RoleModelAvailability::Available
     {
         bail!(
             "Codex Researcher selector returned '{}'/'{model}', which the live Codex catalog does not offer",
             candidate.runtime
         );
     }
+    crate::selection::routing_policy::seal_selected_candidate(role.as_str(), &provenance)?;
     validate_known_judgment_role_model(role, Some(model))
         .with_context(|| format!("selected model '{model}' cannot receive Researcher authority"))?;
     let capability = trusted_model_capability(model).with_context(|| {
@@ -9744,6 +9778,7 @@ pub(super) mod tests {
     ) -> Result<ExecutableResearcherSelection> {
         let mut catalog = CodexRuntimeModelCatalog::from_slugs(slugs.iter().copied())?;
         catalog.client_version = cli_version.map(str::to_string);
+        let _policy = crate::selection::routing_policy::bind_routing_policy(Some(policy.clone()))?;
         select_executable_researcher_codex(&catalog, policy)
     }
 
@@ -9799,6 +9834,50 @@ pub(super) mod tests {
             );
         }
         assert!(select_researcher(&[], Some("0.179.0"), &policy).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn select_executable_researcher_codex_seals_its_choice_under_the_bound_policy() -> Result<()> {
+        use crate::selection::routing_policy::{
+            bind_routing_policy, captured_selected_authorizations, validate_selected_launch,
+        };
+        let policy = default_routing_policy()?;
+        let mut catalog = CodexRuntimeModelCatalog::from_slugs(["gpt-6.3-astra"])?;
+        catalog.client_version = Some("0.179.0".to_string());
+        let unbound = select_executable_researcher_codex(&catalog, &policy)
+            .expect_err("selection needs the bound policy");
+        assert!(unbound.to_string().contains("matching frozen"), "{unbound}");
+        {
+            let _policy = bind_routing_policy(Some(policy.clone()))?;
+            let selected = select_executable_researcher_codex(&catalog, &policy)?;
+            validate_selected_launch("researcher", "codex", &selected.model, &selected.effort)?;
+            assert_eq!(captured_selected_authorizations().len(), 1);
+        }
+        assert!(captured_selected_authorizations().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn select_executable_researcher_codex_uses_only_efforts_the_catalog_lists() -> Result<()> {
+        let policy = default_routing_policy()?;
+        let _policy = crate::selection::routing_policy::bind_routing_policy(Some(policy.clone()))?;
+        let select = |efforts: &[&str]| {
+            let catalog = crate::external_agent::parse_codex_runtime_model_catalog(
+                &serde_json::to_vec(&json!({
+                    "client_version": "0.179.0",
+                    "models": [{
+                        "slug": "gpt-6.3-astra",
+                        "supported_reasoning_levels": efforts,
+                    }],
+                }))?,
+            )?;
+            select_executable_researcher_codex(&catalog, &policy)
+        };
+        assert_eq!(select(&["low", "high"])?.effort, "low");
+        assert_eq!(select(&["high"])?.effort, "high");
+        let error = select(&["none"]).expect_err("no listed effort is eligible");
+        assert!(error.to_string().contains("failed closed"), "{error:#}");
         Ok(())
     }
 
