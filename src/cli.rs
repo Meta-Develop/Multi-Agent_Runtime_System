@@ -2967,6 +2967,8 @@ fn run_supervise_command(
                 host_disk_per_child_mib: args.host_disk_per_child_mib,
                 host_fallback_children: args.host_fallback_children,
             };
+            let _owner_checks =
+                supervise::owner_checks::bind(&resolved_repo, args.owner_checks.as_deref())?;
             let _quota_config_guard = quota_config
                 .as_deref()
                 .map(|path| supervise::bind_operator_quota_config(&resolved_repo, path))
@@ -2997,7 +2999,8 @@ fn run_supervise_command(
                 bail!("--additional-runtime-bin requires an explicit --runtime-bin");
             }
             // Both launch routes below lower the goal to this bound plan.
-            let _live_planner = match goal_spec
+            use supervise::live_planner::LivePlannerOutcome;
+            let live_planner = match goal_spec
                 .as_deref()
                 .filter(|_| args.live_planner && !resume_existing)
             {
@@ -3019,7 +3022,14 @@ fn run_supervise_command(
                         },
                     },
                 )?,
-                None => None,
+                None => LivePlannerOutcome::Deterministic,
+            };
+            let _live_planner = match live_planner {
+                LivePlannerOutcome::Deterministic => None,
+                LivePlannerOutcome::Planned(guard) => Some(guard),
+                LivePlannerOutcome::NeedsOwner(question) => {
+                    return report_needs_owner(&resolved_run_id, &question, args.json);
+                }
             };
             let mut normal_document = None;
             let runtime = match args.runtime {
@@ -3399,6 +3409,8 @@ fn run_supervise_command(
                 args.run_id.as_deref(),
                 args.json,
             )?;
+            let _owner_checks =
+                supervise::owner_checks::bind(&resolved.repo, args.owner_checks.as_deref())?;
             let report = supervise::reaudit_supervisor_assignment(
                 supervise::SupervisorEvidenceOnlyReauditOptions {
                     repo: resolved.repo,
@@ -3447,6 +3459,8 @@ fn run_supervise_command(
                     "supervise resume --continue-approved requires --machine-global-runtime-root-id"
                 })?;
                 let resolved_repo = crate::artifacts::discover_repo_root(&args.repo)?;
+                let _owner_checks =
+                    supervise::owner_checks::bind(&resolved_repo, args.owner_checks.as_deref())?;
                 let _rolling_guard = args
                     .budget
                     .rolling_quota()
@@ -3535,6 +3549,20 @@ fn run_supervise_command(
         }
         SuperviseSubcommand::Artifacts(command) => command.run(RunArtifactFamily::Supervise),
     }
+}
+
+/// End a run whose goal needs an owner decision. This always fails, because no
+/// work was done; `--json` also prints the question as one JSON object.
+fn report_needs_owner(
+    run_id: &RunId,
+    question: &crate::planning::OwnerQuestion,
+    json: bool,
+) -> Result<()> {
+    if json {
+        let report = supervise::live_planner::NeedsOwnerReport::new(run_id, question);
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    }
+    bail!(supervise::live_planner::needs_owner_message(question))
 }
 
 fn read_supervise_goal_file(goal_file: &Path) -> Result<String> {
@@ -4087,6 +4115,12 @@ struct RunSuperviseArgs {
     /// Configured provider quota for simultaneous in-flight child requests (no live probing).
     #[arg(long, value_parser = parse_positive_usize)]
     provider_inflight_limit: Option<usize>,
+    /// Owner-private JSON file with approved check commands that the parent runs on every
+    /// candidate before acceptance. An absolute canonical path outside the repository.
+    /// Default: `MARS_OWNER_CHECKS_CONFIG`, then `mars/owner-checks.json` in the user
+    /// configuration directory. Files inside the repository are never used.
+    #[arg(long, value_name = "FILE")]
+    owner_checks: Option<PathBuf>,
     /// Repository-relative strict versioned quota entitlement config. No provider is probed.
     #[arg(long, value_name = "REPO_RELATIVE_FILE")]
     quota_config: Option<PathBuf>,
@@ -4167,6 +4201,9 @@ struct ReauditSuperviseArgs {
     /// Allow the primary worktree to be dirty while preserving its exact captured state.
     #[arg(long)]
     allow_dirty_primary: bool,
+    /// The same owner-private approved checks that the source run started with.
+    #[arg(long, value_name = "FILE")]
+    owner_checks: Option<PathBuf>,
     /// Exact reviewed config used to gate private runtime output-staging cleanup.
     #[arg(long, required = true)]
     machine_global_config: PathBuf,
@@ -4204,6 +4241,9 @@ struct ResumeSuperviseArgs {
     /// Owner-controlled shared allowance trust file for model-bearing continuation.
     #[arg(long, value_name = "FILE", requires = "continue_approved")]
     shared_account_trust: Option<PathBuf>,
+    /// The same owner-private approved checks that the paused run started with.
+    #[arg(long, value_name = "FILE", requires = "continue_approved")]
+    owner_checks: Option<PathBuf>,
     /// Runtime (must match the paused run's runtime when --continue-approved is set).
     #[arg(long, value_enum)]
     runtime: Option<supervise::SupervisorRuntime>,

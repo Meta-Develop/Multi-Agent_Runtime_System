@@ -4,7 +4,8 @@
 //! against the real repository, binds the lowered plan to the run with the
 //! repository key, and archives it with the run artifacts. Later lowering of the
 //! same goal, on either launch route or on resume, reuses that plan. Any failure
-//! ends the launch before a run exists, so no Worker starts.
+//! ends the launch before a run exists, so no Worker starts. The same holds when
+//! the planner asks the owner one question instead of guessing.
 use super::*;
 use crate::{
     artifacts::{
@@ -20,7 +21,7 @@ use crate::{
     mutation_taxonomy::{
         admit_consult_codex_process_intent, AssignmentProcessLaunchKind, CONSULTANT_PROCESS_DUTY,
     },
-    planning::{ProviderInventoryMode, ProviderPlanningConfig},
+    planning::{OwnerQuestion, ProviderInventoryMode, ProviderNeedsOwner, ProviderPlanningConfig},
     safe_state::BoundedRegularReader,
 };
 use anyhow::ensure;
@@ -90,18 +91,28 @@ fn bound() -> Option<Arc<BoundPlan>> {
     BOUND.with(|slot| slot.borrow().clone())
 }
 
+/// What the live planner decided for one goal.
+pub(crate) enum LivePlannerOutcome {
+    /// Deterministic planning is enough, and no planner ran.
+    Deterministic,
+    /// The guard keeps the validated plan bound for the run.
+    Planned(LivePlannerGuard),
+    /// The goal needs an owner decision. Nothing was bound or created.
+    NeedsOwner(OwnerQuestion),
+}
+
 /// Plan `launch.goal` with the live planner if deterministic planning is not
-/// enough. `None` keeps the deterministic plan. Every failure is an error.
-pub(crate) fn plan_and_bind(launch: &LivePlannerLaunch<'_>) -> Result<Option<LivePlannerGuard>> {
+/// enough. Every failure is an error.
+pub(crate) fn plan_and_bind(launch: &LivePlannerLaunch<'_>) -> Result<LivePlannerOutcome> {
     plan_and_bind_with_runner(launch, &run_external_agent)
 }
 
 fn plan_and_bind_with_runner(
     launch: &LivePlannerLaunch<'_>,
     runner: &dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
-) -> Result<Option<LivePlannerGuard>> {
+) -> Result<LivePlannerOutcome> {
     let Some(reason) = planning_need(launch.repo, "", launch.goal) else {
-        return Ok(None);
+        return Ok(LivePlannerOutcome::Deterministic);
     };
     require_available(launch.runtime)
         .with_context(|| format!("this goal needs the live planner ({reason})"))?;
@@ -125,16 +136,74 @@ fn plan_and_bind_with_runner(
         ledger: &ledger,
         runner,
     };
-    bind_with_provider(
+    let planned = bind_with_provider(
         launch.repo,
         launch.run_id,
         "",
         launch.goal,
         &mut provider,
         &ledger,
-    )
-    .with_context(|| format!("live planning failed before any Worker launch ({reason})"))
-    .map(Some)
+    );
+    planner_outcome(planned)
+        .with_context(|| format!("live planning failed before any Worker launch ({reason})"))
+}
+
+/// Separate a valid question for the owner from every other planning failure.
+fn planner_outcome(planned: Result<LivePlannerGuard>) -> Result<LivePlannerOutcome> {
+    match planned {
+        Ok(guard) => Ok(LivePlannerOutcome::Planned(guard)),
+        Err(error) => match error.downcast::<ProviderNeedsOwner>() {
+            Ok(ProviderNeedsOwner(question)) => Ok(LivePlannerOutcome::NeedsOwner(question)),
+            Err(error) => Err(error),
+        },
+    }
+}
+
+const NEEDS_OWNER_SCHEMA_VERSION: u32 = 1;
+
+/// The `--json` output of a run that ends with a question for the owner.
+#[derive(Debug, Serialize)]
+pub(crate) struct NeedsOwnerReport<'a> {
+    schema_version: u32,
+    status: &'static str,
+    run_id: &'a str,
+    question: &'a str,
+    reason: Option<&'a str>,
+    options: &'a [String],
+    workers_launched: u32,
+}
+
+impl<'a> NeedsOwnerReport<'a> {
+    pub(crate) fn new(run_id: &'a RunId, question: &'a OwnerQuestion) -> Self {
+        Self {
+            schema_version: NEEDS_OWNER_SCHEMA_VERSION,
+            status: "needs_owner",
+            run_id: run_id.as_str(),
+            question: &question.question,
+            reason: question.reason.as_deref(),
+            options: &question.options,
+            workers_launched: 0,
+        }
+    }
+}
+
+/// The owner-facing text of the same question.
+pub(crate) fn needs_owner_message(question: &OwnerQuestion) -> String {
+    let mut message = format!(
+        "the goal needs an owner decision; no Worker was started\nQuestion: {}",
+        question.question
+    );
+    if let Some(reason) = &question.reason {
+        message.push_str(&format!("\nReason: {reason}"));
+    }
+    if !question.options.is_empty() {
+        message.push_str("\nOptions:");
+        for (index, option) in question.options.iter().enumerate() {
+            message.push_str(&format!("\n  {}. {option}", index + 1));
+        }
+    }
+    message.push_str("\nState the answer in the goal and run it again.");
+    message
 }
 
 pub(super) fn bind_with_provider(

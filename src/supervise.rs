@@ -270,6 +270,7 @@ mod assignment_executor;
 pub mod authored_checks;
 mod bounded_change;
 pub(crate) mod live_planner;
+pub(crate) mod owner_checks;
 mod post_work_verification;
 #[cfg(target_os = "linux")]
 pub mod remote_cli;

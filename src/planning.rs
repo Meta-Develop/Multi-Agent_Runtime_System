@@ -185,6 +185,97 @@ pub struct ProviderRecursiveTaskPlan {
     pub assignments: Vec<ProviderTaskAssignmentTree>,
 }
 
+const OWNER_QUESTION_MAX_TEXT_BYTES: usize = 512;
+const OWNER_QUESTION_MAX_OPTIONS: usize = 5;
+const OWNER_QUESTION_MAX_OPTION_BYTES: usize = 256;
+
+/// One question that only the owner can answer. A self-exploring provider
+/// returns it instead of assignments when it would otherwise have to guess.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerQuestion {
+    pub question: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+impl OwnerQuestion {
+    /// Bound the text and refuse control and invisible characters, since it is
+    /// shown to the owner as it is.
+    fn validated(self) -> Result<Self> {
+        let options = self
+            .options
+            .iter()
+            .map(|option| owner_text("option", option, OWNER_QUESTION_MAX_OPTION_BYTES))
+            .collect::<Result<Vec<_>>>()?;
+        if options.len() > OWNER_QUESTION_MAX_OPTIONS {
+            bail!("needs_owner has more than {OWNER_QUESTION_MAX_OPTIONS} options");
+        }
+        if options.iter().collect::<BTreeSet<_>>().len() != options.len() {
+            bail!("needs_owner repeats an option");
+        }
+        Ok(Self {
+            question: owner_text("question", &self.question, OWNER_QUESTION_MAX_TEXT_BYTES)?,
+            reason: self
+                .reason
+                .as_deref()
+                .map(|reason| owner_text("reason", reason, OWNER_QUESTION_MAX_TEXT_BYTES))
+                .transpose()?,
+            options,
+        })
+    }
+}
+
+fn owner_text(field: &str, text: &str, max_bytes: usize) -> Result<String> {
+    if text.len() > max_bytes {
+        bail!("needs_owner {field} exceeds {max_bytes} bytes");
+    }
+    if text.chars().any(char::is_control) {
+        bail!("needs_owner {field} contains a control character");
+    }
+    if text.chars().any(is_invisible_format) {
+        bail!("needs_owner {field} contains an invisible or text direction character");
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("needs_owner {field} is empty");
+    }
+    Ok(text.to_string())
+}
+
+/// Line and paragraph separators, zero-width characters and direction controls.
+/// They can split a line, hide a difference or reorder what the owner reads.
+fn is_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2028}'
+            | '\u{2029}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{061c}'
+            | '\u{feff}'
+    )
+}
+
+/// The typed error of a provider that asked the owner instead of planning.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the planner needs an owner decision: {}", .0.question)]
+pub struct ProviderNeedsOwner(pub OwnerQuestion);
+
+/// A self-exploring provider's reply: assignments or a question, never both.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelfExploreReply {
+    #[serde(default)]
+    assignments: Vec<ProviderTaskAssignmentTree>,
+    #[serde(default)]
+    needs_owner: Option<OwnerQuestion>,
+}
+
 impl ProviderTaskAssignmentTree {
     /// Existing and new files, in path order.
     pub fn owned_paths(&self) -> Vec<PathBuf> {
@@ -1633,7 +1724,11 @@ pub fn propose_task_decomposition_with_provider<P: LlmProvider + ?Sized>(
         "provider task decomposition",
         payload,
     )?;
-    let provider_plan = parse_provider_task_plan(&response, "provider task decomposition")?;
+    let provider_plan = if self_explore {
+        parse_self_explore_reply(&response, "provider task decomposition")?
+    } else {
+        parse_provider_task_plan(&response, "provider task decomposition")?
+    };
     let (mut proposal, provider_assignment_tree) = validated_provider_proposal(
         fragments,
         provider_plan,
@@ -1714,6 +1809,13 @@ fn self_explore_payload(
                 "child_assignments": []
             }]
         },
+        "needs_owner_response_schema": {
+            "needs_owner": {
+                "question": "one concrete question for the owner",
+                "reason": "the ambiguity or the missing owner choice",
+                "options": ["a possible answer", "another possible answer"]
+            }
+        },
         "bounds": {
             "max_child_assignments": config.max_child_assignments,
             "max_depth": config.max_depth,
@@ -1722,6 +1824,9 @@ fn self_explore_payload(
         "requirements": [
             "Read the repository in the working directory to find the files each fragment really needs. Do not edit anything.",
             "Reply with only the JSON object: no prose and no code fence.",
+            "Reply in response_schema, or in needs_owner_response_schema when the goal has materially different interpretations or needs a choice that only the owner can make. Never guess such a choice and never combine the two forms.",
+            "Read the repository before you ask. Do not ask about anything that the repository, the goal or a reasonable default answers.",
+            "needs_owner has exactly one single-line question of at most 512 bytes, an optional single-line reason of at most 512 bytes, and at most 5 different options of at most 256 bytes each.",
             "Use only supplied fragment ids. Leave semantic_symbols and semantic_modules empty.",
             "assigned_paths lists existing files to edit. new_files lists files to create; each must not exist yet and its parent directory must exist.",
             "Every assignment must own at least one file. List exact files, never directories or patterns, and no file that needs no change.",
@@ -2103,6 +2208,34 @@ fn complete_provider_planning_request<P: LlmProvider + ?Sized>(
     Ok(response)
 }
 
+/// Read a self-exploring provider's reply. A question for the owner becomes a
+/// typed [`ProviderNeedsOwner`] error, so no caller can mistake it for a plan.
+fn parse_self_explore_reply(
+    response: &LlmResponse,
+    operation: &str,
+) -> Result<ProviderRecursiveTaskPlan> {
+    let summary = &response.proposal.summary;
+    let mentions_owner = serde_json::from_str::<serde_json::Value>(summary)
+        .is_ok_and(|reply| reply.get("needs_owner").is_some());
+    if !mentions_owner {
+        return parse_provider_task_plan(response, operation);
+    }
+    let reply: SelfExploreReply = serde_json::from_str(summary)
+        .with_context(|| format!("{operation} response has a malformed needs_owner reply"))?;
+    let Some(question) = reply.needs_owner else {
+        return Ok(ProviderRecursiveTaskPlan {
+            assignments: reply.assignments,
+        });
+    };
+    if !reply.assignments.is_empty() {
+        bail!("{operation} response combines needs_owner with assignments");
+    }
+    let question = question
+        .validated()
+        .with_context(|| format!("{operation} response has a malformed needs_owner reply"))?;
+    Err(ProviderNeedsOwner(question).into())
+}
+
 fn parse_provider_task_plan(
     response: &LlmResponse,
     operation: &str,
@@ -2203,10 +2336,12 @@ fn is_plain_new_file_name(target: &str) -> bool {
 /// A comparison key that is equal for paths that differ only in letter case or
 /// in Unicode composition (NFC or NFD), which some filesystems treat as one.
 ///
-/// Each run that contains non-ASCII text goes through the UTS #46 mapping of the
-/// `url` crate, which case-folds and normalizes to NFC. It also merges
-/// compatibility forms, so it can only find more collisions. `None` means that
-/// the mapping refuses the name.
+/// Each run that contains non-ASCII text is lowercased, and `ß` and the final
+/// `ς` are folded to `ss` and `σ`, because the UTS #46 mapping of the `url` crate
+/// keeps both although case-insensitive filesystems fold them. That mapping then
+/// folds the remaining case and normalizes to NFC. It also merges compatibility
+/// forms, so it can only find more collisions. `None` means that the mapping
+/// refuses the name.
 fn portable_path_key(path: &Path) -> Option<String> {
     /// Keeps a numeric run from being read as an IPv4 address.
     const SUFFIX: &str = ".x";
@@ -2223,7 +2358,8 @@ fn portable_path_key(path: &Path) -> Option<String> {
         if run.is_ascii() {
             key.push_str(&run.to_ascii_lowercase());
         } else {
-            let url::Host::Domain(mapped) = url::Host::parse(&format!("{run}{SUFFIX}")).ok()?
+            let folded = run.to_lowercase().replace('ß', "ss").replace('ς', "σ");
+            let url::Host::Domain(mapped) = url::Host::parse(&format!("{folded}{SUFFIX}")).ok()?
             else {
                 return None;
             };
@@ -5599,6 +5735,16 @@ mod tests {
             ("tests/\u{e9}.py", "tests/e\u{301}.py"),
             ("tests/\u{c9}.py", "tests/e\u{301}.py"),
             ("tests/\u{30ac}.py", "tests/\u{30ab}\u{3099}.py"),
+            ("tests/stra\u{df}e.py", "tests/strasse.py"),
+            ("tests/STRA\u{1e9e}E.py", "tests/strasse.py"),
+            (
+                "tests/\u{3bb}\u{3cc}\u{3b3}\u{3bf}\u{3c2}.py",
+                "tests/\u{3bb}\u{3cc}\u{3b3}\u{3bf}\u{3c3}.py",
+            ),
+            (
+                "tests/\u{39b}\u{38c}\u{393}\u{39f}\u{3a3}.py",
+                "tests/\u{3bb}\u{3cc}\u{3b3}\u{3bf}\u{3c2}.py",
+            ),
         ] {
             assert!(key(left).is_some(), "{left}");
             assert_eq!(key(left), key(right), "{left} {right}");
@@ -5615,6 +5761,145 @@ mod tests {
         assert_eq!(key("Tests/007 A.py").as_deref(), Some("tests/007 a.py"));
         // A mark with no base letter has no portable form.
         assert_eq!(key("tests/\u{301}.py"), None);
+    }
+
+    /// `ß`/`ss` and `ς`/`σ` name one file on a case-insensitive filesystem, both
+    /// between two planned files and against a tracked file.
+    #[test]
+    fn case_folded_new_file_names_collide_in_a_provider_plan() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+        let repository = git2::Repository::init(repo).expect("init repo");
+        write_file(repo, "src/alpha.rs", "pub fn alpha_task() {}\n");
+        write_file(repo, "src/gasse.py", "X = 1\n");
+        let mut index = repository.index().expect("index");
+        for path in ["src/alpha.rs", "src/gasse.py"] {
+            index.add_path(Path::new(path)).expect("stage");
+        }
+        index.write().expect("write index");
+        for (new_files, expected) in [
+            (
+                vec!["src/stra\u{df}e.py", "src/strasse.py"],
+                "repeats new file",
+            ),
+            (
+                vec!["src/\u{3bf}\u{3c2}.py", "src/\u{3bf}\u{3c3}.py"],
+                "repeats new file",
+            ),
+            (
+                vec!["src/ga\u{df}e.py"],
+                // A case-insensitive filesystem already finds the tracked file.
+                if cfg!(target_os = "macos") {
+                    "cannot create new file"
+                } else {
+                    "differs only in letter case or Unicode form"
+                },
+            ),
+        ] {
+            let config = ProviderPlanningConfig::new("folded", "planner-model")
+                .with_inventory_mode(ProviderInventoryMode::SelfExplore);
+            let mut provider = FakeProvider::new("fake-planner", "planner-model");
+            provider
+                .push_json_response(
+                    "folded-proposal",
+                    &serde_json::json!({"assignments": [{
+                        "id": "alpha", "task": "Update alpha",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": ["src/alpha.rs"], "new_files": new_files,
+                        "semantic_symbols": [], "semantic_modules": []
+                    }]}),
+                )
+                .expect("script reply");
+            let error = with_index_inventory_for_test(|| {
+                propose_task_decomposition_with_provider(
+                    repo,
+                    "",
+                    "Update alpha behavior.",
+                    &mut provider,
+                    &config,
+                )
+            })
+            .expect_err("colliding new files");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn only_a_self_exploring_provider_may_ask_the_owner() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+        let repository = git2::Repository::init(repo).expect("init repo");
+        write_file(repo, "src/alpha.rs", "pub fn alpha_task() {}\n");
+        let mut index = repository.index().expect("index");
+        index.add_path(Path::new("src/alpha.rs")).expect("stage");
+        index.write().expect("write index");
+        let embedded = ProviderPlanningConfig::new("owner", "planner-model");
+        let explore = embedded
+            .clone()
+            .with_inventory_mode(ProviderInventoryMode::SelfExplore);
+        for (config, may_ask) in [(embedded, false), (explore, true)] {
+            let mut provider = FakeProvider::new("fake-planner", "planner-model");
+            provider
+                .push_json_response(
+                    "owner-proposal",
+                    &serde_json::json!({"needs_owner": {"question": " Which alpha? "}}),
+                )
+                .expect("script reply");
+            let error = with_index_inventory_for_test(|| {
+                propose_task_decomposition_with_provider(
+                    repo,
+                    "",
+                    "Update alpha behavior.",
+                    &mut provider,
+                    &config,
+                )
+            })
+            .expect_err("a question is not a plan");
+            assert_eq!(
+                error.downcast_ref::<ProviderNeedsOwner>(),
+                may_ask
+                    .then(|| ProviderNeedsOwner(OwnerQuestion {
+                        question: "Which alpha?".to_string(),
+                        reason: None,
+                        options: Vec::new(),
+                    }))
+                    .as_ref()
+            );
+            let prompt = provider.calls()[0].prompt.render();
+            assert_eq!(prompt.contains("needs_owner"), may_ask);
+        }
+    }
+
+    #[test]
+    fn an_owner_question_has_no_invisible_characters() {
+        let question = |question: &str, reason: &str, option: &str| {
+            OwnerQuestion {
+                question: question.to_string(),
+                reason: Some(reason.to_string()),
+                options: vec!["alpha".to_string(), option.to_string()],
+            }
+            .validated()
+        };
+        question("Which \u{3b1}?", "Zwei M\u{f6}glichkeiten.", "\u{30ac}").expect("plain text");
+        for ch in [
+            '\u{2028}', '\u{2029}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{200e}',
+            '\u{200f}', '\u{61c}', '\u{200b}', '\u{200d}', '\u{feff}', '\u{2060}', '\u{85}',
+        ] {
+            // At the edges as well, where trimming must not hide it.
+            for text in [format!("al{ch}pha"), format!("alpha{ch}"), ch.to_string()] {
+                for (field, result) in [
+                    ("question", question(&text, "reason", "beta")),
+                    ("reason", question("Which?", &text, "beta")),
+                    ("option", question("Which?", "reason", &text)),
+                ] {
+                    let error = result.expect_err("refused").to_string();
+                    assert!(
+                        error.starts_with(&format!("needs_owner {field} contains")),
+                        "{text:?}: {error}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

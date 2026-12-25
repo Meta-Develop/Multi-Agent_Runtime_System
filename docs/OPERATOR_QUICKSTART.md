@@ -1177,6 +1177,106 @@ account. Two more limits fail closed:
   launch with `MissingCostEstimate`, because the planner command has no model price. Use
   a token or duration limit instead.
 
+If the goal leaves a decision to the owner that the repository cannot answer, the planner
+returns one question instead of a plan. MARS then starts no Worker, creates no worktree,
+claim or run directory, and exits with an error that shows the question, the reason and
+the numbered options. Add the answer to the goal and run the command again. With `--json`,
+the command also prints one object and still exits non-zero:
+
+```json
+{
+  "schema_version": 1,
+  "status": "needs_owner",
+  "run_id": "planned-run",
+  "question": "Which output should become better?",
+  "reason": "Two modules print output.",
+  "options": ["foo.py", "bar.py"],
+  "workers_launched": 0
+}
+```
+
+`reason` is `null` and `options` is empty if the planner gave none.
+
+### Owner-approved checks
+
+The owner can approve exact check commands for a repository. The parent then runs every
+command itself on each Execution candidate, after the Worker succeeds and before review.
+A failed Worker is already rejected and keeps its own failure.
+The commands run in the same offline Linux containment as held-out checks, on a copy of the
+candidate. If a check fails, times out or gives no result, the candidate is rejected before
+review, even if the Worker reported success.
+
+MARS uses the first of these sources. Without one, nothing changes:
+
+1. `--owner-checks <FILE>`, which must cover the repository.
+2. `MARS_OWNER_CHECKS_CONFIG`. If it is set, the file must exist and be valid.
+3. `$XDG_CONFIG_HOME/mars/owner-checks.json`, then `$HOME/.config/mars/owner-checks.json`.
+
+Sources 2 and 3 have no effect on a repository that the file does not list.
+
+Sources 2 and 3 do not cross the macOS VM bridge, which sends only the command line to the
+Linux guest. On that route only `--owner-checks <FILE>` works, with a path that exists in
+the guest. If `MARS_OWNER_CHECKS_CONFIG` or a default file exists on the Mac and the option
+is missing, `mars run`, `mars re-audit` and `mars resume --continue-approved` stop before
+the VM is used, even if the file does not list the repository.
+
+```json
+{
+  "version": 1,
+  "repositories": [
+    {
+      "repo_root": "/srv/work/example",
+      "commands": [
+        {"id": "unit", "argv": ["/usr/bin/python3", "-I", "-B", "tests/check.py"]}
+      ]
+    }
+  ]
+}
+```
+
+A file for `--owner-checks` or `MARS_OWNER_CHECKS_CONFIG` may instead have `commands` at the
+top level, which then apply to whichever repository the run uses.
+
+- **File:** an absolute path without symbolic links, outside every worktree and the Git
+  directory of the repository. You must own the file and its directory, and neither may
+  give any access to group or others (modes `0600` and `0700`). MARS never reads a check
+  list from the repository.
+- **Repository:** `repo_root` is the canonical path of the worktree that `--repo` names.
+  Another linked worktree needs its own entry.
+- **Commands:** 1 to 8 per repository, each with a unique `id` and at most 32 arguments.
+  `argv[0]` is an absolute path to a program outside the repository and the home directory
+  that group and others cannot write. Name the program directly, without a launcher.
+- **Refused programs:** `env`, `timeout`, `nice`, `xargs`, `stdbuf`, `setsid`, `busybox`,
+  `toybox` and `coreutils`, because they run another program. MARS knows only these names.
+  Other launchers are not detected, and only the launcher itself would be pinned.
+- **Shells and interpreters:** these must run a script file, never inline code or standard
+  input. `python3 -I -B check.py` and `python3 -m pytest` are allowed; `python3 -c ...` is
+  refused. Only these options may come before the script, and all others are refused:
+  - `sh`, `bash`, `zsh`, `dash`, `fish`, `ksh`, `ash`, `csh`, `tcsh`, `mksh`: `-n`, `-e`,
+    `-u`, `-x`
+  - `pwsh`: none
+  - `python`: `-b`, `-B`, `-E`, `-I`, `-O`, `-P`, `-q`, `-s`, `-S`, `-u`, `-v`, `-W <arg>`,
+    `-X <arg>`, or `-m <module>` instead of a script
+  - `perl`: `-c`, `-t`, `-T`, `-w`, `-W`, `-X`, `-I <dir>`
+  - `ruby`: `-c`, `-w`, `-I <dir>`
+  - `node`: `-c`, `--check`, `--enable-source-maps`, `--no-warnings`, `--test`
+- **Cargo tests:** set `require_libtest_result` to `true` and add the pinned
+  `cargo_dependencies` next to `commands`. The command must then be
+  `cargo test --offline --locked --lib <filter>`.
+- **Pinning:** MARS records hashes of the file, the commands and the programs when the run
+  starts, and compares them before and after the checks. Do not edit the file during a run:
+  any change to it rejects the candidate.
+
+Each result is an `owner check: <id>` validation in the report, with a private receipt in
+`reports/<assignment-id>-owner-checks.json`. Re-audit and `resume --continue-approved` need
+the same unchanged checks as the original run. A Fake run, a run in the primary worktree and
+a run with `--allow-dirty-primary` are refused while checks apply. On the macOS VM bridge,
+only `--owner-checks <guest-path>` works, and other host sources stop the command. On the WSL
+route, use a path that exists in the Linux guest.
+
+A check that runs a script from the repository uses the candidate's version, which the
+Worker can edit. Keep such scripts outside the assigned paths, or review their changes.
+
 The verification path is to preserve the original README bytes, append the
 single literal line with a terminating newline, run `git diff --check`, and
 confirm the diff and changed-path list contain only that append to `README.md`.
