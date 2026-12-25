@@ -58,6 +58,10 @@ const ENV_BINARY: &str = "MARS_TMUX_BIN";
 const ENV_SOCKET: &str = "MARS_TMUX_SOCKET";
 const DEFAULT_TERMINATE_GRACE: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Bounded retry budget for confirming pane removal while the server may still
+/// be tearing down after its last pane was killed (~500 ms total).
+const TEARDOWN_CONFIRM_ATTEMPTS: usize = 20;
+const TEARDOWN_CONFIRM_DELAY: Duration = Duration::from_millis(25);
 const STARTUP_SLEEP: [&str; 3] = [
     "/bin/sleep",
     "/usr/bin/sleep",
@@ -411,6 +415,18 @@ fn server_absent(stderr: &str) -> bool {
         || (stderr.contains("error connecting to") && stderr.contains("No such file or directory"))
 }
 
+/// Transient stderr observed while a tmux server is tearing down after its
+/// last pane was killed: a client can connect during the shutdown window and
+/// see `server exited unexpectedly`, or reach the socket after the listener
+/// closed but before the file is unlinked (`Connection refused`). Neither
+/// means the killed pane survived. Deliberately **not** part of
+/// [`server_absent`]: an unexpected exit during ordinary listing must stay a
+/// hard error until the server is confirmed absent.
+fn server_teardown_transient(stderr: &str) -> bool {
+    stderr.contains("server exited unexpectedly")
+        || (stderr.contains("error connecting to") && stderr.contains("Connection refused"))
+}
+
 fn session_absent(stderr: &str) -> bool {
     server_absent(stderr) || stderr.contains("can't find session")
 }
@@ -713,6 +729,69 @@ impl TmuxBackend {
             .lines()
             .filter_map(|line| parse_pane_row(line, &self.session))
             .collect())
+    }
+
+    /// `list-panes -a` for post-kill confirmation only. Killing the last pane
+    /// starts the server's shutdown, so the next listing can observe
+    /// [`server_teardown_transient`] while the socket is being closed and
+    /// unlinked. Retry briefly until the listing succeeds or reports
+    /// [`server_absent`] (the server finished exiting and the pane is gone).
+    /// Returns `Ok(None)` when the server is confirmed absent, `Ok(Some(rows))`
+    /// on a successful listing, and the real error for anything non-transient
+    /// or when the retry budget expires (fail closed).
+    fn list_panes_confirming_removal(&self) -> Result<Option<Vec<PaneRow>>> {
+        let mut last_transient = String::new();
+        for attempt in 0..TEARDOWN_CONFIRM_ATTEMPTS {
+            let output = self.run(&[
+                "list-panes".to_owned(),
+                "-a".to_owned(),
+                "-F".to_owned(),
+                PANE_FORMAT.to_owned(),
+            ])?;
+            if output.status.success() {
+                return Ok(Some(
+                    String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .filter_map(|line| parse_pane_row(line, &self.session))
+                        .collect(),
+                ));
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if server_absent(&stderr) {
+                return Ok(None);
+            }
+            if server_teardown_transient(&stderr) {
+                last_transient = stderr.trim().to_owned();
+                if attempt + 1 < TEARDOWN_CONFIRM_ATTEMPTS {
+                    thread::sleep(TEARDOWN_CONFIRM_DELAY);
+                }
+                continue;
+            }
+            bail!("tmux list-panes failed: {}", stderr.trim());
+        }
+        bail!(
+            "tmux server was still tearing down after {TEARDOWN_CONFIRM_ATTEMPTS} attempts: {last_transient}"
+        )
+    }
+
+    /// Confirm that `row`'s exact pane is gone, tolerating the server-teardown
+    /// window that follows killing the server's last pane.
+    fn confirm_pane_removed(&self, row: &PaneRow) -> Result<()> {
+        let present = self
+            .list_panes_confirming_removal()?
+            .unwrap_or_default()
+            .iter()
+            .any(|current| {
+                current.pane_id == row.pane_id
+                    && current.window_id == row.window_id
+                    && current.generation == row.generation
+                    && current.agent == row.agent
+            });
+        ensure!(
+            !present,
+            "tmux refused to remove the expected session generation; retaining its pane"
+        );
+        Ok(())
     }
 
     fn row_for_pane(&self, pane_id: &str) -> Result<Option<PaneRow>> {
@@ -1105,6 +1184,11 @@ impl TmuxBackend {
             String::new(),
         ])?;
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() && server_teardown_transient(&stderr) {
+            // The server can exit as its last pane is killed during rollback;
+            // confirm the pane is gone despite the teardown window.
+            return self.confirm_pane_removed(receipt);
+        }
         ensure!(
             output.status.success() || pane_absent(&stderr),
             "tmux creation rollback failed: {}",
@@ -1119,22 +1203,16 @@ impl TmuxBackend {
             &["kill-pane".to_owned(), "-t".to_owned(), row.pane_id.clone()],
         )?)?;
         let stderr = String::from_utf8_lossy(&output.stderr);
-        ensure!(
-            output.status.success() || pane_absent(&stderr),
-            "tmux kill-pane failed: {}",
-            stderr.trim()
-        );
-        ensure!(
-            !self
-                .rows()?
-                .iter()
-                .any(|current| current.pane_id == row.pane_id
-                    && current.window_id == row.window_id
-                    && current.generation == row.generation
-                    && current.agent == row.agent),
-            "tmux refused to remove the expected session generation; retaining its pane"
-        );
-        Ok(())
+        if !(output.status.success() || pane_absent(&stderr)) {
+            // Killing the last pane can make the server exit before it answers
+            // the client; confirm removal below instead of failing here.
+            ensure!(
+                server_teardown_transient(&stderr),
+                "tmux kill-pane failed: {}",
+                stderr.trim()
+            );
+        }
+        self.confirm_pane_removed(row)
     }
 
     /// Keep the shim and its unreaped group leader as anchors until every live
