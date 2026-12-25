@@ -181,7 +181,8 @@ impl Pty {
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut size,
+                // Darwin takes *mut winsize; Linux takes *const winsize.
+                &raw mut size,
             )
         };
         ensure!(rc == 0, "openpty failed");
