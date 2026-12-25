@@ -725,6 +725,14 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
         "-c",
         include_str!("macos_vm_bridge/guest_command.py"),
     ]);
+    if let Some(session) = session.as_ref() {
+        let session_dir = format!(
+            "{}/mars-bridge-sessions/{}",
+            guest_home.trim_end_matches('/'),
+            session.session
+        );
+        cmd.args(["--session-lock", &session_dir, "--"]);
+    }
     cmd.arg(&guest_mars_bin).args(&rewritten);
     if matches!(
         subcommand,
