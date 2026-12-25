@@ -9101,6 +9101,18 @@ fn consume_assignment_process_launch_grant(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn create_claude_parent_relay_directory() -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::Builder::new()
+        .prefix("mars-claude-parent-relay-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+    Ok(directory)
+}
+
 fn validate_role_execution_evidence_before_launch(
     policy: Option<&crate::selection::routing_policy::FrozenRoutingPolicy>,
     role: Option<&str>,
@@ -10191,10 +10203,7 @@ fn run_external_agent_runtime_inner(
 
     #[cfg(target_os = "linux")]
     let claude_relay_directory = if claude_session.is_some() {
-        match tempfile::Builder::new()
-            .prefix("mars-claude-parent-relay-")
-            .tempdir()
-        {
+        match create_claude_parent_relay_directory() {
             Ok(directory) => Some(directory),
             Err(error) => {
                 report.duration_ms = duration_millis(started.elapsed());

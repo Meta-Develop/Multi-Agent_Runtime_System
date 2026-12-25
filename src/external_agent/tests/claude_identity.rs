@@ -717,3 +717,12 @@ fn managed_claude_pinned_direct_executable_satisfies_external_claude_relay_valid
     .is_err());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn claude_parent_relay_directory_enforces_owner_private_0700_mode() -> Result<()> {
+    let dir = create_claude_parent_relay_directory()?;
+    let mode = fs::symlink_metadata(dir.path())?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "relay dir must be owner-private 0700");
+    Ok(())
+}
