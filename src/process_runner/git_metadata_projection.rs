@@ -149,6 +149,10 @@ pub(super) fn prepare(
             // Ambient TMPDIR may be inside the writable repository. Keep the
             // carrier in the trusted containment runtime, outside that input.
             .tempdir_in(projection_runtime_root()?)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(backing.path(), fs::Permissions::from_mode(0o700))?;
+        }
         if backing.path().starts_with(workspace)
             || writable.iter().any(|path| backing.path().starts_with(path))
         {
