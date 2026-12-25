@@ -1468,13 +1468,17 @@ mod tests {
             autonomy_kpis: &mut kpis,
             checkpoint: Some(&mut checkpoint),
         });
+        const WORKER_TOKEN_RESERVATION: usize = 2;
         let budget_config = SupervisorBudgetConfig {
             worker_live_token_limits: if case == "packaged-preflight" {
                 BTreeMap::from([("worker".into(), 240_000)])
             } else {
                 BTreeMap::new()
             },
-            role_token_reservations: BTreeMap::from([(AgentRole::Worker, 2)]),
+            role_token_reservations: BTreeMap::from([(
+                AgentRole::Worker,
+                WORKER_TOKEN_RESERVATION,
+            )]),
             ..Default::default()
         };
         let limits = if case == "packaged-preflight" {
@@ -2070,9 +2074,9 @@ mod tests {
                 let charge = &budget.charges[0];
                 assert_eq!(charge.reservation_id, 1);
                 assert_eq!(charge.role, AgentRole::Worker);
-                assert!(charge.tokens > 0);
+                assert_eq!(charge.tokens, WORKER_TOKEN_RESERVATION);
                 assert!(!charge.usage_complete);
-                assert_eq!(budget.consumed.tokens, charge.tokens);
+                assert_eq!(budget.consumed.tokens, WORKER_TOKEN_RESERVATION);
             }
             if matches!(case, "foreign-permit" | "wrong-permit-attempt") {
                 assert!(result
