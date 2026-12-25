@@ -53,8 +53,10 @@ const REQUEST_MAGIC: &[u8] = b"MARS-PINNED-EXEC\0";
 const SHA256_BYTES: usize = 32;
 #[cfg(target_os = "linux")]
 const SHA256_HEX_BYTES: usize = SHA256_BYTES * 2;
+// Official native single-binary provider CLIs (such as Claude Code 2.1.352 at
+// ~327 MiB) exceed 256 MiB; 512 MiB remains a strict finite bound above them.
 #[cfg(target_os = "linux")]
-const MAX_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const MAX_EXECUTABLE_PATH_BYTES: usize = 4096;
 #[cfg(target_os = "linux")]
@@ -4085,6 +4087,52 @@ mod tests {
         )
         .expect_err("oversized descriptor must fail");
         assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn binding_with_length(length: u64) -> ExecutableBinding {
+        ExecutableBinding {
+            path: b"/fixture/program".to_vec(),
+            argv0: b"/fixture/program".to_vec(),
+            device: 1,
+            inode: 1,
+            mode: 0o755,
+            length,
+            sha256: [0u8; SHA256_BYTES],
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn executable_size_bound_admits_native_provider_binaries() {
+        // Sparse files created with set_len report their logical length without
+        // allocating real disk blocks.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("claude.exe");
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .expect("create sparse executable fixture");
+        file.set_permissions(fs::Permissions::from_mode(0o755))
+            .expect("chmod sparse executable fixture");
+        // Official Linux Claude Code 2.1.352 native single-binary CLI size.
+        const CLAUDE_CODE_2_1_352_BYTES: u64 = 343_139_912;
+        for length in [CLAUDE_CODE_2_1_352_BYTES, MAX_EXECUTABLE_BYTES] {
+            file.set_len(length).expect("sparse-extend fixture");
+            let metadata = file.metadata().expect("sparse fixture metadata");
+            validate_executable_metadata(&metadata).expect("in-bound executable size");
+            validate_binding(&binding_with_length(length)).expect("in-bound binding length");
+        }
+        file.set_len(MAX_EXECUTABLE_BYTES + 1)
+            .expect("sparse-extend fixture past bound");
+        let metadata = file.metadata().expect("sparse fixture metadata");
+        let error = validate_executable_metadata(&metadata)
+            .expect_err("over-bound executable size must fail");
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        let error = validate_binding(&binding_with_length(MAX_EXECUTABLE_BYTES + 1))
+            .expect_err("over-bound binding length must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[cfg(target_os = "linux")]
