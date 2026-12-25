@@ -407,11 +407,12 @@ fn create_child_oauth_home(
     deadline_unix_millis: u64,
     parent: &Path,
 ) -> Result<(tempfile::TempDir, Secret)> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let home = tempfile::Builder::new()
         .prefix("mars-claude-child-config-")
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)
         .context("failed to create the private Claude child config home")?;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700))?;
     let mut random = [0u8; 32];
     OpenOptions::new()

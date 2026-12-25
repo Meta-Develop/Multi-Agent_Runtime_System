@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Fixed private `TempDir` creations for the source-input snapshot root, SSH
+  trust snapshot, Gemini isolated root, Claude child OAuth home, and
+  review-lens workspace to pass `0o700` to `tempfile::Builder` at creation
+  time, closing the `0775` group-writable race window on Linux with
+  `umask 0002` (Refs #693, #1222).
+
 - Raised the pinned-executable size bound from 256 MiB to 512 MiB so official
   native single-binary provider CLIs such as Claude Code 2.1.352 (~327 MiB) are
   admitted to pinned managed launches; 512 MiB remains a strict finite bound
