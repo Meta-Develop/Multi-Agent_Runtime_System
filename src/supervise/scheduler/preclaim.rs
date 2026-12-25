@@ -4526,7 +4526,7 @@ mod tests {
         let named = named_file_plan(&repo_map.root, FILE, named_task);
         let sha256 = |task: &str| crate::artifacts::state_auth::sha256_hex(task.as_bytes());
         for task in [
-            "fix the minor review issue and authorship check in agent_files",
+            "fix the minor review issue and authorship check in policy_tools",
             "Improve the scripts under scripts/",
             "Improve scripts/*.sh",
         ] {
@@ -4577,10 +4577,10 @@ mod tests {
 
     #[test]
     fn inferred_multi_file_goal_parks() {
-        let task = "fix the minor review issue and authorship check in agent_files";
+        let task = "fix the minor review issue and authorship check in policy_tools";
         let files = [
-            "agent_files/authorship_check.py",
-            "agent_files/review_issue.md",
+            "policy_tools/authorship_check.py",
+            "policy_tools/review_issue.md",
         ];
         let (_temp, mut repo_map) =
             repository_map_with_test_inventory_for_file(files[0], "print('check')\n", true);
@@ -4616,7 +4616,7 @@ mod tests {
         let named = named_file_plan(
             &repo_map.root,
             files[0],
-            "Fix agent_files/authorship_check.py.",
+            "Fix policy_tools/authorship_check.py.",
         );
         let mut inferred = named.clone();
         inferred.assignments[0].task = Some(task.to_string());

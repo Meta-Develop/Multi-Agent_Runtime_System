@@ -5,7 +5,7 @@ use crate::planning::with_index_inventory_for_test;
 const RUN: &str = "planned-run";
 const REQUEST: &str = "planned-run-planner-proposal";
 const BUG_GOAL: &str = "fix the bug in foo.py and add a regression test";
-const REVIEW_GOAL: &str = "fix the minor review issue and authorship check in agent_files";
+const REVIEW_GOAL: &str = "fix the minor review issue and authorship check in policy_tools";
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -174,15 +174,15 @@ fn bug_fix_with_a_new_regression_test_claims_with_deferred_verification() {
 )]
 fn only_the_planner_scope_admits_an_inferred_goal() {
     let mut extra = vec![
-        ("agent_files/review.py", "print('review')\n"),
-        ("agent_files/authorship.py", "print('authorship')\n"),
+        ("policy_tools/review.py", "print('review')\n"),
+        ("policy_tools/authorship.py", "print('authorship')\n"),
     ];
     let configs = (0..6)
-        .map(|index| format!("pkg{index}/agent_files.config"))
+        .map(|index| format!("pkg{index}/policy_tools.config"))
         .collect::<Vec<_>>();
     extra.extend(configs.iter().map(|path| (path.as_str(), "[agent]\n")));
     let fixture = fixture(&extra);
-    let real = ["agent_files/authorship.py", "agent_files/review.py"];
+    let real = ["policy_tools/authorship.py", "policy_tools/review.py"];
 
     // Without a planner result the inferred scope has no contract and parks.
     assert!(
