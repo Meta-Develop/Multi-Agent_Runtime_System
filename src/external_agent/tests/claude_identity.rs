@@ -463,3 +463,257 @@ fn encode_fixture(events: &[serde_json::Value]) -> Vec<u8> {
         .join("\n")
         .into_bytes()
 }
+
+fn managed_claude_command_for_pin_test(
+    root: &Path,
+    program: &Path,
+    access: WorkspaceAccess,
+) -> Result<ExternalAgentCommand> {
+    let workspace = root.join(if access == WorkspaceAccess::ReadWrite {
+        "claude-worker"
+    } else {
+        "claude-readonly"
+    });
+    let incoming = root.join("incoming");
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&incoming)?;
+    let prompt = root.join("prompt.md");
+    fs::write(&prompt, b"bounded Claude task\n")?;
+    let mut adapter = RuntimeAdapterConfig::defaults(RuntimeId::ClaudeCode);
+    if access == WorkspaceAccess::ReadOnly {
+        adapter.argument_template = crate::runtime_adapter::claude::read_only_argument_template();
+    }
+    let command = ExternalAgentCommand::codex(
+        program,
+        &workspace,
+        &prompt,
+        root.join("events.jsonl"),
+        incoming.join("report.json"),
+        Duration::from_secs(30),
+    )
+    .with_runtime_adapter(RuntimeId::ClaudeCode, adapter)
+    .with_workspace_access(access)
+    .with_model_selection(
+        Some(CLAUDE_MANAGED_PRIMARY_MODEL.to_string()),
+        Some("high".to_string()),
+    );
+    if access == WorkspaceAccess::ReadWrite {
+        command
+            .with_writable_launch_target(WritableLaunchTarget::ManagedChildWorktree)
+            .with_writable_runtime_selection("claude-worker", RuntimeId::ClaudeCode, true)
+    } else {
+        Ok(command)
+    }
+}
+
+#[test]
+fn managed_claude_executable_pin_validation_accepts_writable_worker_and_read_only_roles(
+) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = fs::canonicalize(temp.path())?;
+    let executable = root.join("claude.exe");
+    fs::write(&executable, b"#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
+    let identity = external_program_identity(&executable)?;
+
+    for access in [WorkspaceAccess::ReadWrite, WorkspaceAccess::ReadOnly] {
+        let command = managed_claude_command_for_pin_test(&root, &executable, access)?;
+        assert!(
+            command.uses_live_claude_managed_oauth(),
+            "expected managed OAuth for {access:?}"
+        );
+        let expected_sha256 = expected_claude_managed_executable_sha256(&command, &identity)?;
+        assert_eq!(expected_sha256, identity.sha256);
+        validate_claude_managed_executable_pin_inputs(&executable, expected_sha256)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn managed_claude_executable_pin_validation_refuses_symlink_noncanonical_and_altered_sha256(
+) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = fs::canonicalize(temp.path())?;
+    let executable = root.join("claude.exe");
+    fs::write(&executable, b"#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
+    let identity = external_program_identity(&executable)?;
+    let command =
+        managed_claude_command_for_pin_test(&root, &executable, WorkspaceAccess::ReadWrite)?;
+
+    // Symlink must fail closed.
+    let symlink_path = root.join("claude-link");
+    std::os::unix::fs::symlink(&executable, &symlink_path)?;
+    assert!(
+        validate_claude_managed_executable_pin_inputs(&symlink_path, &identity.sha256).is_err()
+    );
+
+    // Non-canonical path must fail closed.
+    let non_canonical = root.join(".").join("claude.exe");
+    assert!(
+        validate_claude_managed_executable_pin_inputs(&non_canonical, &identity.sha256).is_err()
+    );
+
+    // Mismatched SHA-256 against verified writable selection must fail closed.
+    let mut mismatched_identity = identity.clone();
+    mismatched_identity.sha256 = "0".repeat(64);
+    assert!(expected_claude_managed_executable_sha256(&command, &mismatched_identity).is_err());
+
+    // Mutating executable bytes after identity capture must fail closed.
+    fs::write(&executable, b"#!/bin/sh\nexit 1\n")?;
+    assert!(validate_claude_managed_executable_pin_inputs(&executable, &identity.sha256).is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_claude_pinned_direct_executable_satisfies_external_claude_relay_validation() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let root = fs::canonicalize(temp.path())?;
+    let source = [Path::new("/usr/bin/true"), Path::new("/bin/sh")]
+        .into_iter()
+        .find(|candidate| {
+            let Ok(metadata) = fs::metadata(candidate) else {
+                return false;
+            };
+            if !metadata.is_file() || metadata.len() > 4 * 1024 * 1024 {
+                return false;
+            }
+            let Ok(mut file) = fs::File::open(candidate) else {
+                return false;
+            };
+            let mut magic = [0u8; 4];
+            std::io::Read::read_exact(&mut file, &mut magic).is_ok() && magic == *b"\x7fELF"
+        })
+        .expect("a readable native ELF at /usr/bin/true or /bin/sh");
+    let executable = root.join("claude.exe");
+    fs::copy(source, &executable)?;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
+    let identity = external_program_identity(&executable)?;
+
+    let relay_dir = root.join("relay");
+    fs::create_dir(&relay_dir)?;
+    fs::set_permissions(&relay_dir, fs::Permissions::from_mode(0o700))?;
+    let relay_socket = relay_dir.join("relay.sock");
+    let nonce = "a".repeat(64);
+
+    for access in [WorkspaceAccess::ReadWrite, WorkspaceAccess::ReadOnly] {
+        let command = managed_claude_command_for_pin_test(&root, &executable, access)?;
+        let pin = capture_claude_managed_executable_pin_with(
+            &command,
+            ExternalExecutionRuntime::Verified,
+            &executable,
+            &identity,
+            crate::pinned_exec::PinnedDirectExecutable::capture_for_test,
+        )?;
+        assert!(pin.matches_program(&executable)?);
+        assert!(pin.matches_canonical_path(&executable));
+        assert!(pin.matches_sha256_hex(&identity.sha256)?);
+
+        let profile = if access == WorkspaceAccess::ReadWrite {
+            ExternalClaudeProfile::read_write(
+                &command.cwd,
+                &relay_socket,
+                9_999_999_999_999,
+                nonce.clone(),
+                ClaudeContainmentOwnerBinding::new(),
+            )
+        } else {
+            ExternalClaudeProfile::read_only(
+                &command.cwd,
+                &relay_socket,
+                9_999_999_999_999,
+                nonce.clone(),
+                ClaudeContainmentOwnerBinding::new(),
+            )
+        }
+        .with_visible_read_only_root(&relay_dir);
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "ANTHROPIC_BASE_URL".to_string(),
+            "http://127.0.0.1:38473".to_string(),
+        );
+        let base_spec = ProcessSpec::direct(
+            "external agent",
+            &executable,
+            ["-p"],
+            &command.cwd,
+            OUTPUT_TEE_LIMIT_BYTES,
+        )
+        .with_containment(crate::process_runner::ContainmentPolicy::Required)
+        .with_private_runtime_home(true)
+        .with_environment(EnvironmentMode::ClearAndSet(env))
+        .with_side_effect_confinement(SideEffectConfinementProfile::ExternalClaude(profile));
+
+        // Missing pin with ANTHROPIC_BASE_URL must still fail closed.
+        let missing_pin_err =
+            crate::process_runner::validate_process_spec_bounds_for_test(&base_spec)
+                .expect_err("ExternalClaude relay without pinned_direct must fail closed");
+        assert!(missing_pin_err
+            .to_string()
+            .contains("ExternalClaude provider relay requires a pinned direct executable"));
+
+        // Attaching the verified pin satisfies ExternalClaude relay validation.
+        // Under a user-owned `cargo test` binary, `validate_process_spec_bounds`
+        // passes the ExternalClaude relay check (lines 4984-5025) and only stops
+        // at `validated_current_helper_path()` because `current_exe()` is inside
+        // `target/debug/deps` rather than a root-owned fixed install path.
+        let pinned_spec = base_spec.with_pinned_direct_executable(pin.clone())?;
+        let _encoded = pin.encode_descriptor(
+            &[OsString::from("-p")],
+            &[(
+                OsString::from("ANTHROPIC_BASE_URL"),
+                OsString::from("http://127.0.0.1:38473"),
+            )],
+        )?;
+        match crate::process_runner::validate_process_spec_bounds_for_test(&pinned_spec) {
+            Ok(()) => {}
+            Err(error)
+                if crate::pinned_exec::validated_current_helper_path().is_err()
+                    && error
+                        .to_string()
+                        .contains("fixed helper path was not owner-controlled and immutable") => {}
+            Err(error) => return Err(error.into()),
+        }
+
+        // Mismatched executable path must fail closed.
+        let other_executable = root.join("other-claude.exe");
+        fs::copy(source, &other_executable)?;
+        fs::set_permissions(&other_executable, fs::Permissions::from_mode(0o755))?;
+        let wrong_path_spec = ProcessSpec::direct(
+            "external agent",
+            &other_executable,
+            ["-p"],
+            &command.cwd,
+            OUTPUT_TEE_LIMIT_BYTES,
+        );
+        assert!(wrong_path_spec.with_pinned_direct_executable(pin).is_err());
+    }
+
+    // Symlink and altered SHA-256 must fail closed during pin capture.
+    let symlink_path = root.join("claude-symlink");
+    std::os::unix::fs::symlink(&executable, &symlink_path)?;
+    let ro_command =
+        managed_claude_command_for_pin_test(&root, &executable, WorkspaceAccess::ReadOnly)?;
+    assert!(capture_claude_managed_executable_pin_with(
+        &ro_command,
+        ExternalExecutionRuntime::Verified,
+        &symlink_path,
+        &identity,
+        crate::pinned_exec::PinnedDirectExecutable::capture_for_test,
+    )
+    .is_err());
+    let mut wrong_identity = identity.clone();
+    wrong_identity.sha256 = "f".repeat(64);
+    assert!(capture_claude_managed_executable_pin_with(
+        &ro_command,
+        ExternalExecutionRuntime::Verified,
+        &executable,
+        &wrong_identity,
+        crate::pinned_exec::PinnedDirectExecutable::capture_for_test,
+    )
+    .is_err());
+    Ok(())
+}

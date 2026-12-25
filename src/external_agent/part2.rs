@@ -2462,6 +2462,110 @@ fn capture_read_only_target_executable_pin(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn expected_claude_managed_executable_sha256<'a>(
+    spec: &'a ExternalAgentCommand,
+    program_identity: &'a ExternalProgramIdentity,
+) -> Result<&'a str> {
+    let expected = program_identity.sha256.as_str();
+    if let Some(selected) = spec.writable_runtime_selection.as_ref() {
+        if selected.runtime == RuntimeId::ClaudeCode {
+            let Some(selected_sha256) = selected.program_sha256.as_deref() else {
+                bail!("managed Claude writable selection is missing its executable SHA-256 binding");
+            };
+            if selected_sha256 != expected {
+                bail!(
+                    "managed Claude executable SHA-256 diverged from the verified writable selection"
+                );
+            }
+        }
+    }
+    Ok(expected)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn validate_claude_managed_executable_pin_inputs(
+    resolved_program: &Path,
+    expected_sha256: &str,
+) -> Result<()> {
+    if !claude::admitted_native_executable(resolved_program, expected_sha256) {
+        bail!("managed Claude executable pin requires an admitted canonical path and SHA-256");
+    }
+    let metadata = fs::symlink_metadata(resolved_program).with_context(|| {
+        format!(
+            "failed to inspect managed Claude executable {}",
+            resolved_program.display()
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        bail!("managed Claude executable must be a regular non-symlink file");
+    }
+    let canonical = fs::canonicalize(resolved_program).with_context(|| {
+        format!(
+            "failed to canonicalize managed Claude executable {}",
+            resolved_program.display()
+        )
+    })?;
+    if canonical.as_os_str() != resolved_program.as_os_str() {
+        bail!("managed Claude executable path is not canonical");
+    }
+    let observed_sha256 = external_program_sha256(resolved_program)?;
+    if observed_sha256 != expected_sha256 {
+        bail!("managed Claude executable bytes changed before pinned executable capture");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn capture_claude_managed_executable_pin(
+    spec: &ExternalAgentCommand,
+    runtime: ExternalExecutionRuntime,
+    resolved_program: &Path,
+    program_identity: &ExternalProgramIdentity,
+) -> Result<crate::pinned_exec::PinnedDirectExecutable> {
+    capture_claude_managed_executable_pin_with(
+        spec,
+        runtime,
+        resolved_program,
+        program_identity,
+        crate::pinned_exec::PinnedDirectExecutable::capture,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn capture_claude_managed_executable_pin_with(
+    spec: &ExternalAgentCommand,
+    runtime: ExternalExecutionRuntime,
+    resolved_program: &Path,
+    program_identity: &ExternalProgramIdentity,
+    capture: impl FnOnce(&Path) -> std::io::Result<crate::pinned_exec::PinnedDirectExecutable>,
+) -> Result<crate::pinned_exec::PinnedDirectExecutable> {
+    if runtime != ExternalExecutionRuntime::Verified {
+        bail!("managed Claude executable pin requires verified delivery");
+    }
+    if !spec.uses_live_claude_managed_oauth() {
+        bail!("managed Claude executable pin requires a managed OAuth Claude launch");
+    }
+    let expected_sha256 = expected_claude_managed_executable_sha256(spec, program_identity)?;
+    validate_claude_managed_executable_pin_inputs(resolved_program, expected_sha256)?;
+    let pin = capture(resolved_program).with_context(|| {
+        format!(
+            "failed to capture pinned direct executable for managed Claude {}",
+            resolved_program.display()
+        )
+    })?;
+    if !pin.matches_program(resolved_program)? {
+        bail!("managed Claude pinned executable argv0 did not match the verified executable");
+    }
+    if !pin.matches_canonical_path(resolved_program) {
+        bail!("managed Claude pinned executable canonical path did not match the verified executable");
+    }
+    if !pin.matches_sha256_hex(expected_sha256)? {
+        bail!("managed Claude pinned executable SHA-256 did not match the verified executable");
+    }
+    Ok(pin)
+}
+
 fn external_program_identity(path: &Path) -> Result<ExternalProgramIdentity> {
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("failed to inspect executable identity {}", path.display()))?;
