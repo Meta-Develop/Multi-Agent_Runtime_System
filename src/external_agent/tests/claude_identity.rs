@@ -655,9 +655,28 @@ fn managed_claude_pinned_direct_executable_satisfies_external_claude_relay_valid
             .to_string()
             .contains("ExternalClaude provider relay requires a pinned direct executable"));
 
-        // Attaching the verified pin satisfies ExternalClaude validation.
+        // Attaching the verified pin satisfies ExternalClaude relay validation.
+        // Under a user-owned `cargo test` binary, `validate_process_spec_bounds`
+        // passes the ExternalClaude relay check (lines 4984-5025) and only stops
+        // at `validated_current_helper_path()` because `current_exe()` is inside
+        // `target/debug/deps` rather than a root-owned fixed install path.
         let pinned_spec = base_spec.with_pinned_direct_executable(pin.clone())?;
-        crate::process_runner::validate_process_spec_bounds_for_test(&pinned_spec)?;
+        let _encoded = pin.encode_descriptor(
+            &[OsString::from("-p")],
+            &[(
+                OsString::from("ANTHROPIC_BASE_URL"),
+                OsString::from("http://127.0.0.1:38473"),
+            )],
+        )?;
+        match crate::process_runner::validate_process_spec_bounds_for_test(&pinned_spec) {
+            Ok(()) => {}
+            Err(error)
+                if crate::pinned_exec::validated_current_helper_path().is_err()
+                    && error
+                        .to_string()
+                        .contains("fixed helper path was not owner-controlled and immutable") => {}
+            Err(error) => return Err(error.into()),
+        }
 
         // Mismatched executable path must fail closed.
         let other_executable = root.join("other-claude.exe");
