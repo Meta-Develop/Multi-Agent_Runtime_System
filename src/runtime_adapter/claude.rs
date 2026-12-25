@@ -48,6 +48,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const CLAUDE_NATIVE_TOOLS: [&str; 5] = ["Read", "Glob", "Grep", "Edit", "Write"];
 pub(crate) const CLAUDE_READ_ONLY_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
+#[cfg(any(target_os = "linux", test))]
+const CLAUDE_DEFERRED_TOOL_PLACEHOLDER_NAME: &str = "DeferredToolPlaceholder";
 #[cfg(all(test, not(windows)))]
 pub(crate) const CLAUDE_NATIVE_EXECUTABLE: &str =
     "/nix/store/00000000000000000000000000000000-claude-code-2.1.137/bin/.claude-wrapped";
@@ -2443,6 +2445,30 @@ fn broker_child_response(response: &ClaudeBrokerUpstreamResponse) -> Result<Vec<
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn is_deferred_tool_placeholder_declaration(tool: &Map<String, Value>) -> bool {
+    if tool.get("name").and_then(Value::as_str) != Some(CLAUDE_DEFERRED_TOOL_PLACEHOLDER_NAME) {
+        return false;
+    }
+    if tool.get("type").is_some() {
+        return false;
+    }
+    if tool.get("defer_loading").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    let Some(schema) = tool.get("input_schema").and_then(Value::as_object) else {
+        return false;
+    };
+    schema.get("type").and_then(Value::as_str) == Some("object")
+        && schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(Map::is_empty)
+        && schema
+            .get("required")
+            .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn parse_broker_http_request(bytes: &[u8]) -> Result<ParsedClaudeBrokerRequest, String> {
     if bytes.len() > MAX_BROKER_HTTP_BYTES {
         return Err("Claude broker HTTP request exceeds the bounded capture".to_string());
@@ -2557,16 +2583,23 @@ fn parse_broker_http_request(bytes: &[u8]) -> Result<ParsedClaudeBrokerRequest, 
             let tools = tools
                 .as_array()
                 .ok_or_else(|| "Claude broker tools value is not an array".to_string())?;
+            let mut seen_tool_names = BTreeSet::new();
             for tool in tools {
-                let name = tool
+                let tool_object = tool
                     .as_object()
-                    .and_then(|tool| tool.get("name"))
+                    .ok_or_else(|| "Claude broker tool has no name".to_string())?;
+                let name = tool_object
+                    .get("name")
                     .and_then(Value::as_str)
                     .filter(|name| !name.is_empty())
                     .ok_or_else(|| "Claude broker tool has no name".to_string())?;
-                if !declared_tools.insert(name.to_string()) {
+                if !seen_tool_names.insert(name.to_string()) {
                     return Err("Claude broker tool name is duplicated".to_string());
                 }
+                if is_deferred_tool_placeholder_declaration(tool_object) {
+                    continue;
+                }
+                declared_tools.insert(name.to_string());
             }
         }
     }
@@ -5002,6 +5035,277 @@ mod tests {
             .contains(&ClaudeCoverageFailure::EffectiveToolsConflict));
         let ro_binding = broker_binding().with_read_only_tools();
         assert_eq!(ro_binding.allowed_tools(), &CLAUDE_READ_ONLY_TOOLS);
+    }
+
+    fn broker_request_with_tool_objects(model: &str, tools: Vec<Value>) -> Vec<u8> {
+        let body = serde_json::to_vec(&json!({
+            "model": model,
+            "max_tokens": 256,
+            "stream": true,
+            "messages": [{"role": "user", "content": "synthetic"}],
+            "tools": tools
+        }))
+        .unwrap();
+        let mut request = format!(
+            "POST /v1/messages?beta=true HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: fake-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(&body);
+        request
+    }
+
+    fn deferred_tool_placeholder_declaration() -> Value {
+        json!({
+            "name": "DeferredToolPlaceholder",
+            "description": "Reserved placeholder that keeps deferred tool loading active; never call this tool.",
+            "input_schema": {"type": "object", "properties": {}},
+            "defer_loading": true
+        })
+    }
+
+    #[test]
+    fn parent_broker_admits_verified_deferred_tool_placeholder_for_writable_and_read_only_bindings()
+    {
+        for (label, binding, allowed) in [
+            ("writable", broker_binding(), CLAUDE_NATIVE_TOOLS.as_slice()),
+            (
+                "read-only",
+                broker_binding().with_read_only_tools(),
+                CLAUDE_READ_ONLY_TOOLS.as_slice(),
+            ),
+        ] {
+            let grant =
+                ClaudeTransportCredentialGrant::new(binding.clone(), b"fake-key".to_vec()).unwrap();
+            let mut broker = ClaudeParentBroker::new(grant);
+            broker
+                .handle_http(
+                    b"HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                    |_| -> Result<ClaudeBrokerUpstreamResponse, String> {
+                        panic!("HEAD must terminate locally")
+                    },
+                )
+                .unwrap();
+
+            let mut tools = allowed
+                .iter()
+                .map(|name| json!({"name": name, "input_schema": {"type": "object"}}))
+                .collect::<Vec<_>>();
+            tools.push(deferred_tool_placeholder_declaration());
+            let request = broker_request_with_tool_objects(CLAUDE_MANAGED_PRIMARY_MODEL, tools);
+            let parsed = parse_broker_http_request(&request).unwrap();
+            assert!(
+                !parsed
+                    .request
+                    .declared_tools
+                    .contains(CLAUDE_DEFERRED_TOOL_PLACEHOLDER_NAME),
+                "{label}: placeholder must not enter declared_tools"
+            );
+            assert_eq!(
+                parsed.request.declared_tools,
+                allowed
+                    .iter()
+                    .map(|name| (*name).to_string())
+                    .collect::<BTreeSet<_>>(),
+                "{label}: allowed tools must remain exact"
+            );
+
+            let response = broker
+                .handle_http(&request, |_| {
+                    Ok(ClaudeBrokerUpstreamResponse {
+                        status: 200,
+                        content_type: "text/event-stream".to_string(),
+                        body: broker_sse("msg-placeholder-ok", CLAUDE_MANAGED_PRIMARY_MODEL),
+                        truncated: false,
+                    })
+                })
+                .unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"), "{label}");
+
+            let witness = broker.seal(ClaudeBrokerTerminalSeal {
+                child_exit_observed: true,
+                listener_closed: true,
+                upstream_quiescent: true,
+                interrupted: false,
+            });
+            let summary = witness.summarize(&binding);
+            assert!(
+                summary.failures.is_empty(),
+                "{label}: unexpected witness failures: {:?}",
+                summary.failures
+            );
+            assert_eq!(summary.messages.len(), 1, "{label}");
+        }
+    }
+
+    #[test]
+    fn parent_broker_rejects_spoofed_or_duplicate_deferred_tool_placeholder_declarations() {
+        let spoofed_cases = [
+            (
+                "missing defer_loading",
+                json!({
+                    "name": "DeferredToolPlaceholder",
+                    "description": "spoof",
+                    "input_schema": {"type": "object", "properties": {}}
+                }),
+            ),
+            (
+                "defer_loading false",
+                json!({
+                    "name": "DeferredToolPlaceholder",
+                    "description": "spoof",
+                    "input_schema": {"type": "object", "properties": {}},
+                    "defer_loading": false
+                }),
+            ),
+            (
+                "non-empty input_schema.properties",
+                json!({
+                    "name": "DeferredToolPlaceholder",
+                    "description": "spoof",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"cmd": {"type": "string"}}
+                    },
+                    "defer_loading": true
+                }),
+            ),
+            (
+                "non-empty required",
+                json!({
+                    "name": "DeferredToolPlaceholder",
+                    "description": "spoof",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {},
+                        "required": ["cmd"]
+                    },
+                    "defer_loading": true
+                }),
+            ),
+            (
+                "non-object schema",
+                json!({
+                    "name": "DeferredToolPlaceholder",
+                    "description": "spoof",
+                    "input_schema": {"type": "string", "properties": {}},
+                    "defer_loading": true
+                }),
+            ),
+            (
+                "server-side built-in tool type",
+                json!({
+                    "name": "DeferredToolPlaceholder",
+                    "type": "bash_20250124",
+                    "description": "spoof",
+                    "input_schema": {"type": "object", "properties": {}},
+                    "defer_loading": true
+                }),
+            ),
+        ];
+
+        for (case, spoofed_tool) in spoofed_cases {
+            let binding = broker_binding();
+            let grant =
+                ClaudeTransportCredentialGrant::new(binding, b"fake-key".to_vec()).unwrap();
+            let mut broker = ClaudeParentBroker::new(grant);
+            let request = broker_request_with_tool_objects(
+                CLAUDE_MANAGED_PRIMARY_MODEL,
+                vec![
+                    json!({"name": "Read", "input_schema": {"type": "object"}}),
+                    spoofed_tool,
+                ],
+            );
+            let error = broker
+                .handle_http(&request, |_| {
+                    panic!("{case}: spoofed placeholder must never be forwarded")
+                })
+                .unwrap_err();
+            assert_eq!(
+                error, "Claude broker refused an unqualified model or tool set",
+                "{case}"
+            );
+        }
+
+        // Duplicate DeferredToolPlaceholder must still be rejected as a duplicated tool name.
+        let duplicate_request = broker_request_with_tool_objects(
+            CLAUDE_MANAGED_PRIMARY_MODEL,
+            vec![
+                json!({"name": "Read", "input_schema": {"type": "object"}}),
+                deferred_tool_placeholder_declaration(),
+                deferred_tool_placeholder_declaration(),
+            ],
+        );
+        assert_eq!(
+            parse_broker_http_request(&duplicate_request).err().as_deref(),
+            Some("Claude broker tool name is duplicated")
+        );
+    }
+
+    #[test]
+    fn broker_sse_and_witness_still_reject_tool_use_for_deferred_tool_placeholder() {
+        let placeholder_sse = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_placeholder_call\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":0,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":0}}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_placeholder\",\"name\":\"DeferredToolPlaceholder\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+
+        for allowed in [
+            CLAUDE_NATIVE_TOOLS.as_slice(),
+            CLAUDE_READ_ONLY_TOOLS.as_slice(),
+        ] {
+            assert!(!allowed.contains(&CLAUDE_DEFERRED_TOOL_PLACEHOLDER_NAME));
+        }
+
+        let parsed_writable =
+            parse_broker_sse_with_tools(placeholder_sse.as_bytes(), &CLAUDE_NATIVE_TOOLS);
+        assert!(parsed_writable
+            .failures
+            .contains(&ClaudeCoverageFailure::EffectiveToolsConflict));
+        let parsed_read_only =
+            parse_broker_sse_with_tools(placeholder_sse.as_bytes(), &CLAUDE_READ_ONLY_TOOLS);
+        assert!(parsed_read_only
+            .failures
+            .contains(&ClaudeCoverageFailure::EffectiveToolsConflict));
+
+        let binding = broker_binding();
+        let grant =
+            ClaudeTransportCredentialGrant::new(binding.clone(), b"fake-key".to_vec()).unwrap();
+        let mut broker = ClaudeParentBroker::new(grant);
+        broker
+            .handle_http(
+                b"HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                |_| -> Result<ClaudeBrokerUpstreamResponse, String> { unreachable!() },
+            )
+            .unwrap();
+        let request = broker_request_with_tool_objects(
+            CLAUDE_MANAGED_PRIMARY_MODEL,
+            vec![
+                json!({"name": "Read", "input_schema": {"type": "object"}}),
+                deferred_tool_placeholder_declaration(),
+            ],
+        );
+        broker
+            .handle_http(&request, |_| {
+                Ok(ClaudeBrokerUpstreamResponse {
+                    status: 200,
+                    content_type: "text/event-stream".to_string(),
+                    body: placeholder_sse.as_bytes().to_vec(),
+                    truncated: false,
+                })
+            })
+            .unwrap();
+        let witness = broker.seal(ClaudeBrokerTerminalSeal {
+            child_exit_observed: true,
+            listener_closed: true,
+            upstream_quiescent: true,
+            interrupted: false,
+        });
+        let summary = witness.summarize(&binding);
+        assert!(summary
+            .failures
+            .contains(&ClaudeCoverageFailure::EffectiveToolsConflict));
     }
 
     #[test]
