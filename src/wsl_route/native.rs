@@ -79,7 +79,7 @@ fn os_error(context: &str) -> String {
 
 /// The OS system directory's `wsl.exe`. Never resolved through a checkout,
 /// `PATH`, or the caller-controlled `SystemRoot` environment variable.
-fn system_wsl() -> Result<PathBuf, String> {
+pub(crate) fn system_wsl() -> Result<PathBuf, String> {
     let mut buffer = vec![0u16; 512];
     // SAFETY: the buffer is writable for its stated length in UTF-16 units.
     let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };

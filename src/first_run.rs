@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub(crate) mod checkout;
+pub mod detect;
 pub mod store;
 
 pub const SCHEMA_VERSION: u32 = 1;

@@ -25,13 +25,21 @@ cargo test --locked --test setup_cli
 
 `setup_cli` drives the `mars setup` binary through separate processes: a pause
 for OS approval, a blocked backend step, an explicit clear, repository
-selection and resume at `RunDoctorCheck`. It also verifies that a corrupt
+selection and resume at `RunDoctorCheck`. It also runs the native read-only
+`mars setup detect`: without a checkpoint it creates nothing, `--no-record`
+leaves the checkpoint byte-for-byte unchanged, recording changes only
+`DetectPrerequisites`, a repeated detection never changes a completed step, and
+a checkpoint for another backend is never written. It also verifies that a corrupt
 checkpoint is refused rather than recreated and that uninstall plans overlapping
 a repository or user distribution are refused.
 
 The lifecycle tests feed missing-prerequisite observations into the checkpoint,
 serialize a blocked or waiting step, and verify explicit recovery and forward
-progress. A fixed version 1 checkpoint resumes after repository selection and
+progress. A detection-driven Windows run pauses for OS approval, survives a
+checkpoint reload, stays paused while WSL is unobserved, and resumes at
+`PrepareExecutionBackend` once a later detection observes WSL2. The
+`first_run::detect` unit tests cover the Linux, macOS and Windows observation
+mappings, including OS approval, restart and install remedies. A fixed version 1 checkpoint resumes after repository selection and
 retains the completed steps and backend namespace path. An unsupported schema
 is refused. Uninstall plans detect overlaps with a repository, its WSL path,
 unrelated distro or VM storage, configuration and retained control state. The
@@ -80,7 +88,8 @@ npm test -- src/pages/Workbench.test.tsx src/pages/AuthorityRecovery.test.tsx
 
 For each clean-host run, start with a committed Git fixture and unrelated
 environment sentinels. Record the release version, architecture, entrypoint,
-backend, first doctor outcome and recovery actions. Record each step with `mars setup`. Stop during a required
+backend, first doctor outcome and recovery actions. Start with `mars setup
+detect --json` and retain its report. Record each step with `mars setup`. Stop during a required
 restart, sign-in or other setup step. Reopen the original setup (`mars setup
 status`) after observing the prerequisite and verify that completed steps and any selected repository
 survive and prerequisite checks are repeated as needed. Repeat through an

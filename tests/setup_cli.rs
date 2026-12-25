@@ -524,3 +524,119 @@ fn windows_wsl2_selection_and_doctor_qualification() {
         );
     }
 }
+
+#[test]
+fn setup_detect_is_read_only_and_records_only_the_detect_step() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let checkpoint = root.path().join("state").join("first-run.json");
+
+    // Without a checkpoint, detection reports and creates nothing.
+    let (success, report, stderr) = setup(&checkpoint, &["detect"]);
+    assert!(success, "{stderr}");
+    assert_eq!(report["recording"], "not_started");
+    assert_eq!(report["started"], false);
+    assert_eq!(report["detection"]["schema"], 1);
+    let checks = report["detection"]["checks"].as_array().expect("checks");
+    assert!(!checks.is_empty());
+    for check in checks {
+        assert!(check["id"].is_string());
+        assert!(["required", "advisory"].contains(&check["requirement"].as_str().unwrap_or("")));
+        assert!(
+            ["satisfied", "missing", "unknown"].contains(&check["status"].as_str().unwrap_or(""))
+        );
+        // Every unsatisfied check carries a structured remedy.
+        assert_eq!(
+            check["status"] != "satisfied",
+            check["remediation"]["instructions"].is_string(),
+            "{check}"
+        );
+    }
+    assert!(
+        !checkpoint.exists(),
+        "detection must not create a checkpoint"
+    );
+
+    assert!(setup(&checkpoint, &["start"]).0);
+    let platform = report["detection"]["platform"].clone();
+    let (success, before, _) = setup(&checkpoint, &["status"]);
+    assert!(success);
+    assert_eq!(before["checkpoint"]["platform"], platform);
+
+    // --no-record leaves the checkpoint byte-for-byte unchanged.
+    let bytes = std::fs::read(&checkpoint).expect("checkpoint");
+    let (success, report, stderr) = setup(&checkpoint, &["detect", "--no-record"]);
+    assert!(success, "{stderr}");
+    assert_eq!(report["recording"], "not_requested");
+    assert_eq!(std::fs::read(&checkpoint).expect("checkpoint"), bytes);
+
+    // Recording sets only DetectPrerequisites from Pending.
+    let (success, recorded, stderr) = setup(&checkpoint, &["detect"]);
+    assert!(success, "{stderr}");
+    assert_eq!(recorded["recording"], "recorded");
+    let steps = recorded["checkpoint"]["steps"].as_array().expect("steps");
+    let outcome = &steps[0]["outcome"];
+    assert_eq!(steps[0]["step"], "DetectPrerequisites");
+    assert_eq!(outcome, &recorded["outcome"]);
+    let text = outcome["summary"]
+        .as_str()
+        .or(outcome["reason"].as_str())
+        .or(outcome["instructions"].as_str())
+        .expect("recorded text");
+    assert!(
+        text.starts_with("read-only prerequisite detection: "),
+        "{text}"
+    );
+    assert!(steps[1..]
+        .iter()
+        .all(|step| step["outcome"]["status"] == "Pending"));
+
+    // A second detection supersedes only its own outcome; a completed step
+    // stays unchanged.
+    let (success, again, stderr) = setup(&checkpoint, &["detect"]);
+    assert!(success, "{stderr}");
+    match outcome["status"].as_str() {
+        Some("Completed") => {
+            assert_eq!(again["recording"], "already_completed");
+            assert_eq!(again["checkpoint"], recorded["checkpoint"]);
+        }
+        Some("Blocked") => assert_eq!(again["recording"], "recorded"),
+        Some("NeedsUserAction") => assert_eq!(again["recording"], "awaiting_user_action"),
+        other => panic!("unexpected outcome {other:?}"),
+    }
+
+    // A checkpoint planning another backend is never written from here.
+    let other_root = tempfile::tempdir().expect("tempdir");
+    let other = other_root.path().join("state").join("first-run.json");
+    let other_platform = if cfg!(target_os = "linux") {
+        "windows-wsl2"
+    } else {
+        "linux"
+    };
+    assert!(setup(&other, &["start", "--platform", other_platform]).0);
+    let bytes = std::fs::read(&other).expect("checkpoint");
+    let (success, report, stderr) = setup(&other, &["detect"]);
+    assert!(success, "{stderr}");
+    assert_eq!(report["recording"], "other_backend");
+    assert_eq!(std::fs::read(&other).expect("checkpoint"), bytes);
+
+    // The text form names every check and the recording decision.
+    let (success, text, stderr) = mars_in(
+        Some(boundary(&checkpoint)),
+        &[
+            "setup",
+            "--checkpoint",
+            checkpoint.to_str().expect("UTF-8 path"),
+            "detect",
+            "--no-record",
+        ],
+    );
+    assert!(success, "{stderr}");
+    assert!(
+        text.contains("read-only prerequisite detection for"),
+        "{text}"
+    );
+    assert!(
+        text.contains("detection: not recorded (--no-record)"),
+        "{text}"
+    );
+}

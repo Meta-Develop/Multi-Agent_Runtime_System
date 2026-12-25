@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Added `mars setup detect [--no-record]` for automatic, read-only first-run
+  prerequisite detection (Refs #1119). Linux checks the systemd user session,
+  delegated cgroup v2, trusted containment helpers, Git, provider CLIs and the
+  runtime root. macOS checks trusted Git, `limactl`, the `mars-linux` Lima
+  record and provider CLIs or desktop apps by stat only, without running
+  `limactl`, starting the VM or invoking the VM bridge. Windows checks the OS
+  system directory's `wsl.exe`, a WSL2 distribution through a hidden contained
+  list probe that starts nothing, and Git for Windows. Each check carries a
+  structured remedy (install, configure, OS approval or restart). Detection
+  records `DetectPrerequisites` as completed, paused for an OS approval or
+  restart, or blocked with numbered steps; a later detection supersedes only
+  its own outcome, so interrupted setup resumes without overriding operator
+  records or completed steps. `--json` prints the report and recording decision.
+
 - Admitted guarded Windows-drive managed worktrees for the WSL2 route
   (Refs #1144). `mars wsl plan|exec` now accepts a forwarded
   `--worktree-root /mnt/<drive>/...` only with a Linux `--state-dir`, the

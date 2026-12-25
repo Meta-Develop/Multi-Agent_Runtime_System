@@ -46,6 +46,15 @@ No real prices ship with that template.
 
 ## Host
 
+Start with `mars setup detect` (or `mars setup --json detect`) for an automatic,
+read-only prerequisite check on Linux, macOS and Windows. It inspects the
+systemd user session, cgroup v2 delegation, Git and provider CLIs on Linux;
+Git, `limactl` and the `mars-linux` Lima record on macOS without starting the
+VM or the VM bridge; and the system `wsl.exe` and WSL2 distribution on Windows
+without starting a distribution. It records `DetectPrerequisites` in the
+first-run checkpoint with numbered remedies, including any required OS
+approval or restart; see [first-run setup](FIRST_RUN_SETUP.md#automatic-prerequisite-detection).
+
 Run `mars doctor --repo PATH` (or add `--json`) for read-only host and storage
 diagnostics. The original eleven host prerequisite rows are followed by ten
 storage and WSL rows covering mounts, DrvFs metadata and POSIX modes, control

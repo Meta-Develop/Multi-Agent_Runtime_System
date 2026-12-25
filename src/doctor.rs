@@ -184,7 +184,7 @@ pub(crate) fn with_catalog_data_dir<T>(data_dir: &Path, body: impl FnOnce() -> T
 }
 
 #[cfg(target_os = "linux")]
-fn collect_delegated_cgroup() -> std::io::Result<PathBuf> {
+pub(crate) fn collect_delegated_cgroup() -> std::io::Result<PathBuf> {
     use std::io::Read;
 
     const MAX_CGROUP_BYTES: u64 = 64 * 1024;
