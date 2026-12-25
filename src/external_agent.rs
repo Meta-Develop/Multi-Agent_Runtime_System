@@ -1629,8 +1629,9 @@ fn bind_worker_journal_append_operation(
     let grok = spec.invocation == ExternalAgentInvocation::Grok;
     let vibe = spec.invocation == ExternalAgentInvocation::Vibe;
     let deepseek = spec.invocation == ExternalAgentInvocation::DeepSeek;
+    let claude = spec.invocation == ExternalAgentInvocation::ClaudeCode;
     if runtime != ExternalExecutionRuntime::Verified
-        || (!codex && !grok && !vibe && !deepseek)
+        || (!codex && !grok && !vibe && !deepseek && !claude)
         || spec.workspace_access != WorkspaceAccess::ReadWrite
         || spec.writable_launch_target != WritableLaunchTarget::ManagedChildWorktree
         || spec
@@ -1701,6 +1702,18 @@ fn bind_worker_journal_append_operation(
             || &*argv != runtime_adapter_argv(spec)?.as_slice()
         {
             bail!("Grok worker journal appender requires the exact qualified native argv/profile");
+        }
+        None
+    } else if claude {
+        spec.verified_writable_capabilities(RuntimeId::ClaudeCode)?;
+        if !matches!(
+            profile,
+            Some(SideEffectConfinementProfile::ExternalClaude(_))
+        ) || &*argv != runtime_adapter_argv(spec)?.as_slice()
+        {
+            bail!(
+                "Claude worker journal appender requires the exact qualified native argv/profile"
+            );
         }
         None
     } else {
@@ -1841,6 +1854,16 @@ fn bind_worker_journal_append_operation(
             // running image is exposed; no sibling executable or directory grant.
             SideEffectConfinementProfile::ExternalGrok(
                 grok_profile
+                    .clone()
+                    .with_visible_read_only_file(&binding.helper_path),
+            )
+        }
+        Some(SideEffectConfinementProfile::ExternalClaude(claude_profile)) if claude => {
+            // Claude Code receives the effective prompt on stdin. Expose only
+            // this exact running journal appender image read-only; required
+            // ExternalClaude outer containment stays unchanged.
+            SideEffectConfinementProfile::ExternalClaude(
+                claude_profile
                     .clone()
                     .with_visible_read_only_file(&binding.helper_path),
             )
@@ -3211,6 +3234,151 @@ mod worker_journal_append_binding_tests {
             assert_eq!(mounted, original_profile);
             assert_eq!(argv, original_argv);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod claude_worker_journal_binding_tests {
+    use super::*;
+
+    fn fixture() -> Result<(
+        InjectedAdmittedClaudeIdentityGuard,
+        tempfile::TempDir,
+        ExternalAgentCommand,
+        ProtectedWorktreeControls,
+    )> {
+        let (temp, mut spec, controls) = worker_journal_append_binding_tests::fixture();
+        let identity = inject_admitted_claude_identity_for_test();
+        let run = format!(
+            "claude-journal-{}",
+            temp.path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .trim_start_matches('.')
+        );
+        let account = FrozenClaudeSelectedBinding {
+            authority_socket: None,
+            authority_id: Some("fixture-authority".into()),
+            provider_id: crate::account_authority::CLAUDE_CODE_PROVIDER_ID.to_string(),
+            account_id: "fixture-account".into(),
+            account_incarnation: "fixture-incarnation".into(),
+            selection_revision: 1,
+        };
+        spec.program = PathBuf::from(crate::runtime_adapter::claude::CLAUDE_NATIVE_EXECUTABLE);
+        let adapter = RuntimeAdapterConfig::defaults(RuntimeId::ClaudeCode);
+        spec = spec
+            .with_runtime_adapter(RuntimeId::ClaudeCode, adapter)
+            .with_model_selection(Some("claude-sonnet-4-6".into()), Some("high".into()))
+            .with_agent_lifecycle(temp.path(), "worker", &run, "worker")
+            .with_agent_parent("parent")
+            .with_claude_run_account_binding(Some(account));
+        fs::write(&spec.prompt, b"original bounded Claude Worker prompt")?;
+        spec = spec
+            .with_writable_runtime_selection("worker", RuntimeId::ClaudeCode, true)?
+            .with_worktree_writable_confinement(WorktreeWritableAdmission {
+                version: WORKTREE_WRITABLE_ADMISSION_SCHEMA_VERSION,
+                assignment_id: "worker".into(),
+                attempt: 1,
+                target: WritableLaunchTarget::ManagedChildWorktree,
+                worktree: ManagedWorktreeAdmission {
+                    kind: ManagedWorktreeAdmissionKind::ManagedDisposable,
+                    worktree_id: "worker".into(),
+                },
+                claims: HeldPathClaimsAdmission {
+                    state: HeldPathClaimsAdmissionState::Held,
+                    token: 51,
+                    paths: vec![PathBuf::from("src")],
+                },
+                native_sandbox: NativeSandboxAdmission {
+                    runtime: RuntimeId::ClaudeCode,
+                    workspace_access: WorkspaceAccess::ReadWrite,
+                    side_effect_confinement: SideEffectConfinement::Verified,
+                },
+            });
+        let grant = crate::mutation_taxonomy::admit_assignment_child_process_intent(
+            &run,
+            "worker",
+            1,
+            Path::new("codex"),
+            spec.model.as_deref(),
+            "claude-worker-duty",
+        )?;
+        spec = spec
+            .with_assignment_process_launch(AssignmentProcessLaunchKind::AssignmentChild, grant);
+        Ok((identity, temp, spec, controls))
+    }
+
+    fn profile(spec: &ExternalAgentCommand) -> Option<SideEffectConfinementProfile> {
+        Some(SideEffectConfinementProfile::ExternalClaude(
+            ExternalClaudeProfile::read_write(
+                &spec.cwd,
+                "/run/mars/relay.sock",
+                9_999_999u64,
+                "fixture-nonce",
+                ClaudeContainmentOwnerBinding::new(),
+            ),
+        ))
+    }
+
+    #[test]
+    fn claude_journal_binding_binds_helper_and_augments_read_only_profile() -> Result<()> {
+        let (_identity, _temp, spec, controls) = fixture()?;
+        let mut prompt = fs::read(&spec.prompt)?;
+        let original_prompt_len = prompt.len();
+        let mut mounted = profile(&spec);
+        let original_profile = mounted.clone();
+        let mut argv = runtime_adapter_argv(&spec)?;
+        let original_argv = argv.clone();
+        let binding = bind_worker_journal_append_operation(
+            &spec,
+            &controls,
+            ExternalExecutionRuntime::Verified,
+            ExternalProgramTrust::TrustedSystemCodex,
+            &mut prompt,
+            &mut mounted,
+            &mut argv,
+        )?
+        .unwrap();
+        assert_eq!(argv, original_argv);
+        let Some(SideEffectConfinementProfile::ExternalClaude(ref claude)) = mounted else {
+            panic!("ExternalClaude profile expected");
+        };
+        assert!(claude
+            .visible_read_only_files()
+            .contains(&binding.helper_path));
+        assert!(prompt.len() > original_prompt_len);
+        let rendered = String::from_utf8_lossy(&prompt);
+        assert!(rendered.contains(
+            "If this operation fails, stop and report WorkerExecutionJournalRecordError"
+        ));
+        assert_ne!(mounted, original_profile);
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_claude_journal_binding_returns_none() {
+        let (_identity, _temp, mut spec, controls) = fixture().unwrap();
+        spec.workspace_access = WorkspaceAccess::ReadOnly;
+        let mut prompt = b"original".to_vec();
+        let mut mounted = profile(&spec);
+        let original_profile = mounted.clone();
+        let mut argv = runtime_adapter_argv(&spec).unwrap();
+        let original_argv = argv.clone();
+        assert!(bind_worker_journal_append_operation(
+            &spec,
+            &controls,
+            ExternalExecutionRuntime::Verified,
+            ExternalProgramTrust::TrustedSystemCodex,
+            &mut prompt,
+            &mut mounted,
+            &mut argv,
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(prompt.as_slice(), b"original");
+        assert_eq!(mounted, original_profile);
+        assert_eq!(argv, original_argv);
     }
 }
 
@@ -10956,7 +11124,9 @@ fn run_external_agent_runtime_inner(
             Ok(None)
         } else if matches!(
             spec.invocation,
-            ExternalAgentInvocation::Vibe | ExternalAgentInvocation::DeepSeek
+            ExternalAgentInvocation::Vibe
+                | ExternalAgentInvocation::DeepSeek
+                | ExternalAgentInvocation::ClaudeCode
         ) {
             // Output staging changes the pathname output argument. Authenticate
             // the original selected command, then deliver the held effective

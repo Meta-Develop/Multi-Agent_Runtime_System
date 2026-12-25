@@ -46,7 +46,7 @@ use std::thread::JoinHandle;
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub(crate) const CLAUDE_NATIVE_TOOLS: [&str; 5] = ["Read", "Glob", "Grep", "Edit", "Write"];
+pub(crate) const CLAUDE_NATIVE_TOOLS: [&str; 6] = ["Read", "Glob", "Grep", "Edit", "Write", "Bash"];
 pub(crate) const CLAUDE_READ_ONLY_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 #[cfg(any(target_os = "linux", test))]
 const CLAUDE_DEFERRED_TOOL_PLACEHOLDER_NAME: &str = "DeferredToolPlaceholder";
@@ -3878,11 +3878,80 @@ fn update_output_usage(
 ) -> bool {
     let output = counter(usage, "output_tokens", failures, true);
     check_usage_iterations(usage, failures);
-    if usage
-        .keys()
-        .any(|key| key != "output_tokens" && key != "server_tool_use")
-    {
-        failures.insert(ClaudeCoverageFailure::DuplicateCounter);
+    for key in usage.keys() {
+        if !matches!(
+            key.as_str(),
+            "output_tokens"
+                | "server_tool_use"
+                | "input_tokens"
+                | "cache_creation_input_tokens"
+                | "cache_read_input_tokens"
+                | "output_tokens_details"
+        ) {
+            failures.insert(ClaudeCoverageFailure::DuplicateCounter);
+        }
+    }
+    for (field, retained_val, retained_presence) in [
+        (
+            "input_tokens",
+            retained.input_tokens,
+            retained.presence.input_tokens,
+        ),
+        (
+            "cache_creation_input_tokens",
+            retained.cache_creation_input_tokens,
+            retained.presence.cache_creation_input_tokens,
+        ),
+        (
+            "cache_read_input_tokens",
+            retained.cache_read_input_tokens,
+            retained.presence.cache_read_input_tokens,
+        ),
+    ] {
+        if let Some(value) = usage.get(field) {
+            match value.as_u64() {
+                Some(delta_val) => {
+                    if !retained_presence {
+                        failures.insert(ClaudeCoverageFailure::DuplicateCounter);
+                    } else if delta_val != retained_val {
+                        failures.insert(ClaudeCoverageFailure::AggregateCounterConflict);
+                    }
+                }
+                None => {
+                    failures.insert(ClaudeCoverageFailure::InvalidCounter);
+                }
+            }
+        }
+    }
+    if let Some(details) = usage.get("output_tokens_details") {
+        match details {
+            Value::Null => {}
+            Value::Object(map) => {
+                for key in map.keys() {
+                    if key != "thinking_tokens" {
+                        failures.insert(ClaudeCoverageFailure::DuplicateCounter);
+                    }
+                }
+                if let Some(thinking) = map.get("thinking_tokens") {
+                    match thinking.as_u64() {
+                        Some(thinking_val) => {
+                            if let Some(out) = output {
+                                if thinking_val > out {
+                                    failures
+                                        .insert(ClaudeCoverageFailure::AggregateCounterConflict);
+                                }
+                            }
+                        }
+                        None => {
+                            failures.insert(ClaudeCoverageFailure::InvalidCounter);
+                        }
+                    }
+                }
+            }
+            _ => {
+                failures.insert(ClaudeCoverageFailure::InvalidCounter);
+            }
+        }
     }
     let Some(output) = output else {
         return false;
@@ -3972,7 +4041,7 @@ mod tests {
     pub(super) fn exact_stream(extra: impl IntoIterator<Item = Value>) -> Vec<u8> {
         let mut events = vec![json!({
             "type":"system","subtype":"init","session_id":"session-1",
-            "tools":["Read","Glob","Grep","Edit","Write"],"mcp_servers":[]
+            "tools":["Read","Glob","Grep","Edit","Write","Bash"],"mcp_servers":[]
         })];
         events.extend(extra);
         events
@@ -5219,8 +5288,7 @@ mod tests {
 
         for (case, spoofed_tool) in spoofed_cases {
             let binding = broker_binding();
-            let grant =
-                ClaudeTransportCredentialGrant::new(binding, b"fake-key".to_vec()).unwrap();
+            let grant = ClaudeTransportCredentialGrant::new(binding, b"fake-key".to_vec()).unwrap();
             let mut broker = ClaudeParentBroker::new(grant);
             let request = broker_request_with_tool_objects(
                 CLAUDE_MANAGED_PRIMARY_MODEL,
@@ -5250,7 +5318,9 @@ mod tests {
             ],
         );
         assert_eq!(
-            parse_broker_http_request(&duplicate_request).err().as_deref(),
+            parse_broker_http_request(&duplicate_request)
+                .err()
+                .as_deref(),
             Some("Claude broker tool name is duplicated")
         );
     }
