@@ -329,6 +329,125 @@ fn selected_claude_worktree_rejects_parent_sibling_and_extra_directory_grants() 
     Ok(())
 }
 
+#[test]
+fn managed_writable_claude_output_staging_passes_boundary_and_rejects_tampering() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let _identity = inject_admitted_claude_identity_for_test();
+    let mut spec = selected_writable_claude_command(root.path())?
+        .with_worktree_writable_confinement(writable_claude_confinement());
+    spec.bind_claude_managed_reservation(42, None)
+        .map_err(anyhow::Error::msg)?;
+    assert!(spec.uses_live_claude_managed_worker_budget());
+
+    // Pre-staging boundary checks on the original sealed spec pass.
+    spec.verified_claude_managed_reservation()
+        .map_err(anyhow::Error::msg)?;
+    assert!(spec
+        .verified_writable_capabilities(RuntimeId::ClaudeCode)?
+        .admits_worktree_writable());
+
+    // Simulate output staging as in run_external_agent_process.
+    let staged_dir = root.path().join("staged-incoming");
+    fs::create_dir(&staged_dir)?;
+    fs::set_permissions(&staged_dir, fs::Permissions::from_mode(0o700))?;
+    let staged_output = staged_dir.join("last-message.json");
+    let mut target_spec = spec.clone();
+    target_spec.output_last_message = staged_output.clone();
+
+    // Unstaged check on target_spec still fails closed because output_last_message changed.
+    let unstaged_err = target_spec
+        .verified_writable_capabilities(RuntimeId::ClaudeCode)
+        .expect_err("unstaged check must reject mutated output_last_message");
+    assert!(unstaged_err
+        .to_string()
+        .contains(WRITABLE_CLAUDE_CONFINEMENT_PROOF_STALE));
+
+    // Target-release boundary checks with the exact authorized staged output path pass.
+    assert!(target_spec
+        .verified_writable_capabilities_for_staged_output(
+            RuntimeId::ClaudeCode,
+            &spec,
+            &staged_output,
+        )?
+        .admits_worktree_writable());
+    target_spec
+        .verified_claude_managed_reservation()
+        .map_err(anyhow::Error::msg)?;
+
+    // Tampering with target_spec.output_last_message to an unauthorized path fails closed.
+    let mut tampered_output = target_spec.clone();
+    tampered_output.output_last_message = root.path().join("unauthorized-report.json");
+    let output_err = tampered_output
+        .verified_writable_capabilities_for_staged_output(
+            RuntimeId::ClaudeCode,
+            &spec,
+            &staged_output,
+        )
+        .expect_err("unauthorized output_last_message swap must fail closed");
+    assert!(output_err
+        .to_string()
+        .contains(WRITABLE_CLAUDE_CONFINEMENT_PROOF_STALE));
+
+    // Tampering with any other target_spec field still fails closed.
+    let mut tampered_prompt = target_spec.clone();
+    tampered_prompt.prompt = root.path().join("tampered-prompt.md");
+    assert!(tampered_prompt
+        .verified_writable_capabilities_for_staged_output(
+            RuntimeId::ClaudeCode,
+            &spec,
+            &staged_output,
+        )
+        .is_err());
+
+    let mut tampered_cwd = target_spec.clone();
+    tampered_cwd.cwd = root.path().join("other-worktree");
+    assert!(tampered_cwd
+        .verified_writable_capabilities_for_staged_output(
+            RuntimeId::ClaudeCode,
+            &spec,
+            &staged_output,
+        )
+        .is_err());
+
+    let mut tampered_model = target_spec.clone();
+    tampered_model.model = Some("claude-other-model".to_string());
+    assert!(tampered_model
+        .verified_writable_capabilities_for_staged_output(
+            RuntimeId::ClaudeCode,
+            &spec,
+            &staged_output,
+        )
+        .is_err());
+
+    let mut tampered_timeout = target_spec.clone();
+    tampered_timeout.timeout = Duration::from_secs(999);
+    assert!(tampered_timeout
+        .verified_writable_capabilities_for_staged_output(
+            RuntimeId::ClaudeCode,
+            &spec,
+            &staged_output,
+        )
+        .is_err());
+
+    let mut altered_admission = writable_claude_confinement();
+    altered_admission.attempt = 2;
+    let tampered_confinement = target_spec
+        .clone()
+        .with_worktree_writable_confinement(altered_admission);
+    assert!(tampered_confinement
+        .verified_writable_capabilities_for_staged_output(
+            RuntimeId::ClaudeCode,
+            &spec,
+            &staged_output,
+        )
+        .is_err());
+    assert!(tampered_confinement
+        .verified_claude_managed_reservation()
+        .is_err());
+
+    Ok(())
+}
+
 fn fixture_events(stream: &[u8]) -> Result<Vec<serde_json::Value>> {
     std::str::from_utf8(stream)?
         .lines()

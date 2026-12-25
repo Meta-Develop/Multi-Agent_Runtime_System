@@ -39,6 +39,35 @@ fn projection_runtime_root() -> io::Result<PathBuf> {
     trusted_linux_runtime_root()
 }
 
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    fs::DirBuilder::new().mode(0o700).create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+fn create_private_file(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    Ok(())
+}
+
 pub(super) fn prepare(
     workspace: &Path,
     hidden: &[PathBuf],
@@ -120,6 +149,10 @@ pub(super) fn prepare(
             // Ambient TMPDIR may be inside the writable repository. Keep the
             // carrier in the trusted containment runtime, outside that input.
             .tempdir_in(projection_runtime_root()?)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(backing.path(), fs::Permissions::from_mode(0o700))?;
+        }
         if backing.path().starts_with(workspace)
             || writable.iter().any(|path| backing.path().starts_with(path))
         {
@@ -129,7 +162,7 @@ pub(super) fn prepare(
         }
         let source = backing.path().join("git");
         validate_systemd_path_syntax(&source, "private Git metadata carrier")?;
-        fs::create_dir(&source)?;
+        create_private_dir(&source)?;
         let broad_visibility = target.starts_with(workspace)
             || read_only_inputs.iter().any(|root| target.starts_with(root));
         if broad_visibility {
@@ -202,14 +235,14 @@ pub(super) fn prepare(
             }
             let placeholder = source.join(relative);
             if fs::symlink_metadata(path)?.is_dir() {
-                fs::create_dir_all(&placeholder)?;
+                create_private_dir_all(&placeholder)?;
             } else {
-                fs::create_dir_all(
+                create_private_dir_all(
                     placeholder
                         .parent()
                         .ok_or_else(|| io::Error::other("missing projection parent"))?,
                 )?;
-                File::create(&placeholder)?;
+                create_private_file(&placeholder)?;
             }
         }
         // Retain alias checks for an existing host-backed capability at this
@@ -522,6 +555,60 @@ mod tests {
         assert!(command.get_args().any(|argument| argument == binding));
         assert!(!common.join("maco").exists());
         assert!(!common.join("maco-state-migration-v1").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn projection_directories_enforce_owner_private_0700_mode() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _runtime = TestRuntimeRoot::new()?;
+        let temp = tempfile::tempdir()?;
+        let workspace = fs::canonicalize(temp.path())?.join("workspace");
+        let repository = git2::Repository::init(&workspace).map_err(io::Error::other)?;
+        let common = fs::canonicalize(repository.commondir())?;
+        let nested_private = common.join("worktrees/child/private");
+        fs::create_dir_all(&nested_private)?;
+        let hidden = vec![common.join("maco"), common.join("maco-state-migration-v1")];
+        let mut roots = vec![common.join("objects")];
+        let mut files = vec![common.join("HEAD")];
+        let projections = prepare(
+            &workspace,
+            &hidden,
+            &mut roots,
+            &mut files,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            std::iter::once(nested_private),
+        )?;
+        assert_eq!(projections.len(), 1);
+        let projection = &projections[0];
+        let source = projection.source();
+        for dir in [
+            projection.backing.path().to_path_buf(),
+            source.clone(),
+            source.join("objects"),
+            source.join("worktrees"),
+            source.join("worktrees/child"),
+            source.join("worktrees/child/private"),
+        ] {
+            let mode = fs::symlink_metadata(&dir)?.permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o700,
+                "projection directory {} must be owner-private 0700 (observed {mode:04o})",
+                dir.display()
+            );
+        }
+        let head_mode = fs::symlink_metadata(source.join("HEAD"))?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            head_mode & 0o077,
+            0,
+            "projection placeholder file must not grant group/world bits (observed {head_mode:04o})"
+        );
         Ok(())
     }
 }
