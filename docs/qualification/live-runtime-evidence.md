@@ -398,9 +398,9 @@ Target repository: clean two-file Python repository (`calc.py`, `test_calc.py`,
 #### New Production Defect Identified in Probe 1
 
 5. **Managed Claude parent relay tempdir is created without explicit `0700` permissions and fails owner-private validation under ambient `umask` (`src/external_agent.rs:10192-10214`, `src/process_runner.rs:5016-5029`)**:
-   - `run_external_agent_process` (`src/external_agent.rs:10193-10197`) creates `claude_relay_directory` via `tempfile::Builder::new().prefix("mars-claude-parent-relay-").tempdir()` without setting `.permissions(fs::Permissions::from_mode(0o700))`.
+   - `run_external_agent_runtime_inner` (`src/external_agent.rs:10193-10197`) creates `claude_relay_directory` via `tempfile::Builder::new().prefix("mars-claude-parent-relay-").tempdir()` without setting `.permissions(fs::Permissions::from_mode(0o700))`.
    - Unlike `tempfile`'s file helper (which defaults to `0o600`), `tempfile 3.27.0`'s Unix `dir::imp::unix::create` only sets `DirBuilder::mode(...)` when explicit permissions are provided, otherwise falling back to `0o777 & !umask` (producing `0775` under Ubuntu's default `umask 0002` and `0755` under standard `umask 0022`).
-   - `validate_process_spec` (`src/process_runner.rs:5016-5029`) checks `ExternalClaudeProfile`'s `parent_relay_socket().parent()` and rejects any directory with `metadata.permissions().mode() & 0o077 != 0`, returning `PermissionDenied("Claude parent relay directory is not private to the launch owner")`.
+   - `validate_process_spec_bounds` (`src/process_runner.rs:5016-5029`) checks `ExternalClaudeProfile`'s `parent_relay_socket().parent()` and rejects any directory with `metadata.permissions().mode() & 0o077 != 0`, returning `PermissionDenied("Claude parent relay directory is not private to the launch owner")`.
    - Consequently, every live Linux managed Claude Code launch under any standard non-`0077` umask fails closed at `process_runner` spawn validation before target execution. (Existing unit tests manually called `fs::set_permissions(&relay_dir, fs::Permissions::from_mode(0o700))` on test fixtures, masking the production tempdir creation path.)
 
 ### Probe 2: Multi-Workstream Variable-Depth Execution (`#829`, `#830`, `#1093`, `#693`)
