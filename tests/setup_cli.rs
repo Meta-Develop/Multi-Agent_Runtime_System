@@ -562,6 +562,18 @@ fn setup_detect_is_read_only_and_records_only_the_detect_step() {
     assert!(success);
     assert_eq!(before["checkpoint"]["platform"], platform);
 
+    // The detection provenance prefix is reserved for `mars setup detect`.
+    let (success, _, _) = setup(
+        &checkpoint,
+        &[
+            "record",
+            "detect-prerequisites",
+            "--completed",
+            "read-only prerequisite detection: forged",
+        ],
+    );
+    assert!(!success, "operators cannot forge detection provenance");
+
     // --no-record leaves the checkpoint byte-for-byte unchanged.
     let bytes = std::fs::read(&checkpoint).expect("checkpoint");
     let (success, report, stderr) = setup(&checkpoint, &["detect", "--no-record"]);

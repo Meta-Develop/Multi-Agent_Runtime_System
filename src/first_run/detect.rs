@@ -372,6 +372,39 @@ fn macos(observations: &MacOsObservations) -> Vec<PrerequisiteCheck> {
     ]
 }
 
+/// Why `wsl.exe --list --verbose` failed, from whatever text the probe kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListFailure {
+    /// The WSL feature is off: needs OS approval (and possibly a restart).
+    NotEnabled,
+    /// WSL answers but no distribution is installed.
+    NoDistributions,
+    /// Not distinguishable: a block, never an inferred restart.
+    Unknown,
+}
+
+fn classify_list_failure(text: &str) -> ListFailure {
+    let lowered = text.to_ascii_lowercase();
+    let any = |needles: &[&str]| needles.iter().any(|needle| lowered.contains(needle));
+    if any(&[
+        "no installed distributions",
+        "has no installed distribution",
+        "wsl_e_default_distro_not_found",
+    ]) {
+        ListFailure::NoDistributions
+    } else if any(&[
+        "not enabled",
+        "optional component",
+        "wsl_e_wsl_optional_component_required",
+        "0x8007019e",
+        "virtual machine platform",
+    ]) {
+        ListFailure::NotEnabled
+    } else {
+        ListFailure::Unknown
+    }
+}
+
 fn windows(observations: &WindowsObservations) -> Vec<PrerequisiteCheck> {
     const ENABLE_WSL: &str = "from an elevated terminal, approve wsl.exe --install --no-distribution (UAC), restart Windows when prompted, then rerun mars setup detect";
     const PREPARE_DISTRO: &str = "prepare a headless WSL2 distribution with scripts/wsl/mars-wsl-setup.ps1 (or convert one with wsl.exe --set-version <distro> 2) and select it with MARS_WSL_DISTRO; existing distributions are preserved";
@@ -393,19 +426,35 @@ fn windows(observations: &WindowsObservations) -> Vec<PrerequisiteCheck> {
             "not checked: the system wsl.exe is unavailable".into(),
             (RemediationKind::Install, PREPARE_DISTRO),
         ),
-        Some(Err(error)) => row(
-            "wsl2_distribution",
-            Requirement::Required,
-            DetectionStatus::Unknown,
-            format!(
-                "wsl.exe --list --verbose did not answer: {}",
-                bounded(error)
+        Some(Err(error)) => match classify_list_failure(error) {
+            ListFailure::NotEnabled => row(
+                "wsl2_distribution",
+                Requirement::Required,
+                DetectionStatus::Missing,
+                format!("WSL is not enabled: {}", bounded(error)),
+                (RemediationKind::OsApproval, ENABLE_WSL),
             ),
-            (
-                RemediationKind::SystemRestart,
-                "if WSL was just enabled, restart Windows; otherwise run wsl.exe --status and wsl.exe --update from your own terminal, then rerun mars setup detect",
+            ListFailure::NoDistributions => row(
+                "wsl2_distribution",
+                Requirement::Required,
+                DetectionStatus::Missing,
+                format!("no WSL distribution is installed: {}", bounded(error)),
+                (RemediationKind::Install, PREPARE_DISTRO),
             ),
-        ),
+            ListFailure::Unknown => row(
+                "wsl2_distribution",
+                Requirement::Required,
+                DetectionStatus::Unknown,
+                format!(
+                    "wsl.exe --list --verbose failed for an unclassified reason: {}",
+                    bounded(error)
+                ),
+                (
+                    RemediationKind::Configure,
+                    "run wsl.exe --status and wsl.exe --update from your own terminal to see why listing failed; approve wsl.exe --install --no-distribution if WSL is not enabled, or prepare a distribution if none is installed, then rerun mars setup detect",
+                ),
+            ),
+        },
         Some(Ok(table)) => {
             let selection = crate::wsl_route::distributions::distributions(table).and_then(
                 |installed| {
