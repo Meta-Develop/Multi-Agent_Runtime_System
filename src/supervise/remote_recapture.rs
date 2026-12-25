@@ -332,7 +332,7 @@ fn materialize_candidate(
     if observed? != bundle {
         bail!("SSH recapture local HEAD differs from the frozen source");
     }
-    let temporary = tempfile::tempdir()?;
+    let temporary = create_recapture_snapshot_tempdir()?;
     let snapshot = Repository::init_bare(temporary.path())?;
     fence()?;
     let base_commit = repository::fetch_bundle(&snapshot, bundle)?;
@@ -729,6 +729,31 @@ fn verify_paths(
         root.verify()?;
     }
     Ok(())
+}
+
+/// Creates the recapture snapshot root with `0o700` at creation time on Unix.
+fn create_recapture_snapshot_tempdir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("mars-ssh-recapture-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
+#[cfg(all(test, unix))]
+mod recapture_tempdir_mode_tests {
+    use super::*;
+
+    #[test]
+    fn recapture_snapshot_tempdir_is_mode_0700() -> std::io::Result<()> {
+        let dir = create_recapture_snapshot_tempdir()?;
+        let mode = std::fs::symlink_metadata(dir.path())?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
