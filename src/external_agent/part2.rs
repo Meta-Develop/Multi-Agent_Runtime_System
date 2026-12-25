@@ -4122,6 +4122,11 @@ fn protected_worktree_controls(spec: &ExternalAgentCommand) -> Result<ProtectedW
 }
 
 #[cfg(test)]
+pub(crate) fn protected_worktree_controls_for_test(spec: &ExternalAgentCommand) -> Result<()> {
+    protected_worktree_controls(spec).map(|_| ())
+}
+
+#[cfg(test)]
 #[cfg(unix)]
 fn protected_worktree_controls_with_worker_roots(
     spec: &ExternalAgentCommand,
@@ -4136,8 +4141,11 @@ fn protected_worktree_controls_with_worker_settings(
     worker_memory_max_bytes: Option<&OsStr>,
     worker_tasks_max: Option<&OsStr>,
 ) -> Result<ProtectedWorktreeControls> {
-    let mut controls =
-        protected_worktree_controls_for(&spec.cwd, &spec.worktree_control_exceptions)?;
+    let mut controls = protected_worktree_controls_for(
+        &spec.cwd,
+        &spec.worktree_control_exceptions,
+        spec.workspace_access,
+    )?;
     #[cfg(target_os = "linux")]
     {
         controls.peer_native_codex_binding = spec.peer_native_codex_binding.clone();
@@ -6388,15 +6396,25 @@ fn reject_git_read_only_tree_aliases(_root: &Path, _label: &str) -> Result<()> {
     bail!("managed child Git metadata alias validation is unsupported on this platform")
 }
 
+/// Validates the protected worktree controls of `workspace`.
+///
+/// In a `ReadWrite` worktree the permanent and policy control roots must exist,
+/// so the sandbox can bind-mount them read-only before the writable Worker could
+/// create them. In a `ReadOnly` workspace the whole tree is already mounted
+/// read-only, so the child cannot create an absent control directory and an
+/// ordinary clean Git repository (only `.git`) must not fail preflight. Any
+/// control that does exist is still validated either way.
 fn protected_worktree_controls_for(
     workspace: &Path,
     declared_exceptions: &[PathBuf],
+    workspace_access: WorkspaceAccess,
 ) -> Result<ProtectedWorktreeControls> {
     if declared_exceptions.len() > MAX_WORKTREE_CONTROL_EXCEPTIONS {
         bail!(
             "worktree control exception count exceeds the fail-closed limit of {MAX_WORKTREE_CONTROL_EXCEPTIONS}"
         );
     }
+    let control_roots_required = workspace_access == WorkspaceAccess::ReadWrite;
     let mut controls = ProtectedWorktreeControls::default();
     collect_protected_control(
         workspace,
@@ -6410,7 +6428,7 @@ fn protected_worktree_controls_for(
             workspace,
             Path::new(relative),
             SandboxDenialRetryability::NotRetryable,
-            true,
+            control_roots_required,
             &mut controls,
         )?;
     }
@@ -6428,7 +6446,7 @@ fn protected_worktree_controls_for(
             workspace,
             Path::new(relative),
             SandboxDenialRetryability::RequiresDeclaredException,
-            true,
+            control_roots_required,
             &mut controls,
         )?;
     }
