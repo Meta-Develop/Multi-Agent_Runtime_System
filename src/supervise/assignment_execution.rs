@@ -8445,6 +8445,63 @@ struct ParentAuditorLensExecution<'a> {
     required_coverage: &'a ReviewCoverageRequirement,
 }
 
+#[cfg(unix)]
+fn tighten_owner_private_tree(root: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = fs::symlink_metadata(&path).with_context(|| {
+            format!(
+                "failed to inspect isolated review-lens path {}",
+                path.display()
+            )
+        })?;
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            anyhow::bail!(
+                "refusing symbolic link inside isolated review-lens tree: {}",
+                path.display()
+            );
+        }
+        if file_type.is_dir() {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).with_context(|| {
+                format!(
+                    "failed to tighten isolated review-lens directory {}",
+                    path.display()
+                )
+            })?;
+            for entry in fs::read_dir(&path).with_context(|| {
+                format!(
+                    "failed to read isolated review-lens directory {}",
+                    path.display()
+                )
+            })? {
+                let entry = entry.with_context(|| {
+                    format!(
+                        "failed to iterate isolated review-lens directory {}",
+                        path.display()
+                    )
+                })?;
+                pending.push(entry.path());
+            }
+        } else if file_type.is_file() {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).with_context(|| {
+                format!(
+                    "failed to tighten isolated review-lens file {}",
+                    path.display()
+                )
+            })?;
+        } else {
+            anyhow::bail!(
+                "refusing non-regular entry inside isolated review-lens tree: {}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Creates a process-owned, uniquely named workspace for one review-lens run.
 ///
 /// `TempDir::drop` recursively removes this workspace. That machine-global
@@ -8462,12 +8519,39 @@ pub(super) fn create_review_lens_scope_workspace() -> Result<tempfile::TempDir> 
     let workspace = builder
         .tempdir()
         .context("failed to create isolated review-lens workspace")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(workspace.path(), fs::Permissions::from_mode(0o700))
+            .context("failed to tighten isolated review-lens workspace permissions")?;
+    }
     Repository::init(workspace.path())
         .context("failed to initialize isolated review-lens workspace")?;
+    #[cfg(unix)]
+    tighten_owner_private_tree(&workspace.path().join(".git"))?;
     for protected_root in [".mars", ".mars-cache", ".codex", ".agents"] {
-        fs::create_dir(workspace.path().join(protected_root)).with_context(|| {
-            format!("failed to create isolated review-lens protected root '{protected_root}'")
-        })?;
+        let path = workspace.path().join(protected_root);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .with_context(|| {
+                    format!(
+                        "failed to create isolated review-lens protected root '{protected_root}'"
+                    )
+                })?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).with_context(|| {
+                format!("failed to tighten isolated review-lens protected root '{protected_root}'")
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir(&path).with_context(|| {
+                format!("failed to create isolated review-lens protected root '{protected_root}'")
+            })?;
+        }
     }
     Ok(workspace)
 }
@@ -24554,13 +24638,77 @@ fn merge_isolated_worker_outcome_propagates_only_eligible_incarnations() {
 #[test]
 fn review_lens_scope_workspace_is_private() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    static UMASK_LOCK: Mutex<()> = Mutex::new(());
+    struct UmaskGuard(libc::mode_t);
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            // SAFETY: umask takes a plain mode_t value and has no memory preconditions.
+            unsafe {
+                libc::umask(self.0);
+            }
+        }
+    }
+
+    let _lock = UMASK_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // SAFETY: umask takes a plain mode_t value and returns the previous mask.
+    let previous_umask = unsafe { libc::umask(0o002) };
+    let _umask_guard = UmaskGuard(previous_umask);
+
     let workspace = create_review_lens_scope_workspace()?;
-    let meta = std::fs::symlink_metadata(workspace.path())?;
-    assert_eq!(
-        meta.permissions().mode() & 0o777,
-        0o700,
-        "review-lens workspace mode must be 0700, not {:o}",
-        meta.permissions().mode() & 0o777
-    );
+    for path in [
+        workspace.path().to_path_buf(),
+        workspace.path().join(".git"),
+        workspace.path().join(".mars"),
+        workspace.path().join(".mars-cache"),
+        workspace.path().join(".codex"),
+        workspace.path().join(".agents"),
+    ] {
+        let meta = std::fs::symlink_metadata(&path)?;
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o700,
+            "review-lens path {} mode must be 0700 under umask 0002, not {:o}",
+            path.display(),
+            meta.permissions().mode() & 0o777
+        );
+    }
+
+    let mut pending = vec![workspace.path().join(".git")];
+    while let Some(path) = pending.pop() {
+        let meta = std::fs::symlink_metadata(&path)?;
+        assert!(
+            !meta.file_type().is_symlink(),
+            "unexpected symlink inside review-lens .git: {}",
+            path.display()
+        );
+        let mode = meta.permissions().mode() & 0o777;
+        if meta.file_type().is_dir() {
+            assert_eq!(
+                mode,
+                0o700,
+                "review-lens .git directory {} mode must be 0700, not {:o}",
+                path.display(),
+                mode
+            );
+            for entry in std::fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+        } else {
+            assert_eq!(
+                mode,
+                0o600,
+                "review-lens .git file {} mode must be 0600, not {:o}",
+                path.display(),
+                mode
+            );
+        }
+    }
+
+    crate::safe_state::inspect_managed_directory_mode(workspace.path())?;
+    crate::safe_state::inspect_managed_directory_mode(&workspace.path().join(".git"))?;
     Ok(())
 }
