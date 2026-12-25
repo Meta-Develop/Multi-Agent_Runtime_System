@@ -691,7 +691,9 @@ export function readPending(): StartRequest | null {
   // the same request on an ambient guest login instead of failing closed.
   if (
     p.host_broker !== undefined &&
-    (!validHostBrokerSelection(p.host_broker) || p.scope !== undefined)
+    (!validHostBrokerSelection(p.host_broker) ||
+      p.scope !== undefined ||
+      p.binding.route.kind !== 'lima')
   )
     throw new Error('invalid pending host broker')
   const broker = p.host_broker as HostBrokerSelection | undefined
@@ -742,6 +744,13 @@ export function savePending(
   binding: SessionBinding,
 ): void {
   if (!validSessionBinding(binding)) throw new Error('unbound pending request')
+  if (
+    request.host_broker !== undefined &&
+    (!validHostBrokerSelection(request.host_broker) ||
+      binding.route.kind !== 'lima' ||
+      ('scope' in request && request.scope !== undefined))
+  )
+    throw new Error('invalid pending host broker')
   localStorage.setItem(PENDING, JSON.stringify({ ...request, binding }))
 }
 export function acknowledgeStart(runId: string): void {
