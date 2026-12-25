@@ -641,6 +641,7 @@ fn compact_review_transcript(transcript: &str) -> (String, Option<ReviewTranscri
     }
     let mut completed = BTreeMap::new();
     let mut delta_groups = BTreeMap::<_, Vec<usize>>::new();
+    let mut completed_assistant = BTreeMap::<String, BTreeSet<String>>::new();
     let mut removed = vec![None; lines.len()];
     for (index, record) in records.iter().enumerate().rev() {
         let Some(record) = record else {
@@ -698,7 +699,60 @@ fn compact_review_transcript(transcript: &str) -> (String, Option<ReviewTranscri
                         .push(index);
                 }
             }
-            _ => {}
+            _ => match record["type"].as_str().unwrap_or_default() {
+                "system"
+                    if matches!(
+                        record["subtype"].as_str(),
+                        Some("status") | Some("thinking_tokens")
+                    ) =>
+                {
+                    removed[index] = Some("provider_telemetry");
+                }
+                "rate_limit_event" => {
+                    removed[index] = Some("provider_telemetry");
+                }
+                "stream_event" => match record["event"]["type"].as_str().unwrap_or_default() {
+                    "ping" => {
+                        removed[index] = Some("provider_telemetry");
+                    }
+                    "content_block_delta" => {
+                        let api_id = record["api_message_id"].as_str();
+                        let block_type = match record["event"]["delta"]["type"].as_str() {
+                            Some("text_delta") => Some("text"),
+                            Some("thinking_delta") | Some("signature_delta") => Some("thinking"),
+                            Some("input_json_delta") => Some("tool_use"),
+                            _ => None,
+                        };
+                        if let (Some(api_id), Some(block_type)) = (api_id, block_type) {
+                            if completed_assistant
+                                .get(api_id)
+                                .is_some_and(|types| types.contains(block_type))
+                            {
+                                removed[index] = Some("aggregated_item_delta");
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                "assistant" => {
+                    if let Some(id) = record["message"]["id"].as_str().filter(|id| !id.is_empty()) {
+                        if let Some(content) = record["message"]["content"].as_array() {
+                            let block_types: BTreeSet<String> = content
+                                .iter()
+                                .filter_map(|block| block["type"].as_str())
+                                .map(str::to_string)
+                                .collect();
+                            if !block_types.is_empty() {
+                                completed_assistant
+                                    .entry(id.to_string())
+                                    .or_default()
+                                    .extend(block_types);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
         }
     }
     for ((completion, method, part), indices) in delta_groups {
@@ -4530,6 +4584,138 @@ mod transcript_compaction_tests {
         let raw = format!("{}{}", jsonl(&[json!({"method": "account/updated"})]), kept);
         let (text, _) = compact_review_transcript(&raw);
         assert_eq!(text.as_bytes(), kept.as_bytes());
+    }
+
+    fn stream_event(event_type: &str, api_id: &str, delta_type: &str) -> serde_json::Value {
+        json!({
+            "type": "stream_event",
+            "api_message_id": api_id,
+            "event": {"type": event_type, "delta": {"type": delta_type}}
+        })
+    }
+
+    fn assistant_wrapper(api_id: &str, block_types: &[&str]) -> serde_json::Value {
+        let content: Vec<serde_json::Value> =
+            block_types.iter().map(|t| json!({"type": t})).collect();
+        json!({"type": "assistant", "message": {"id": api_id, "content": content}})
+    }
+
+    #[test]
+    fn compaction_removes_claude_provider_telemetry_and_preserves_all_other_records() {
+        let system_status = json!({"type": "system", "subtype": "status", "message": "ok"});
+        let system_thinking = json!({"type": "system", "subtype": "thinking_tokens", "data": {}});
+        let rate_limit = json!({"type": "rate_limit_event", "session_id": "sess-1"});
+        let ping = stream_event("ping", "id-0", "");
+
+        let system_init = json!({"type": "system", "subtype": "init"});
+        let message_start = json!({"type": "message_start", "message": {"id": "m-1"}});
+        let message_delta = json!({"type": "message_delta", "usage": {"output_tokens": 5}});
+        let message_stop = json!({"type": "message_stop"});
+        let cbs =
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text"}});
+        let cbe = json!({"type": "content_block_stop", "index": 0});
+        let assistant_rec = assistant_wrapper("m-1", &["text"]);
+        let user_rec = json!({"type": "user", "message": {"content": "hi"}});
+        let result_rec = json!({"type": "result", "result": "ok"});
+
+        let raw = format!(
+            "{}not json\n",
+            jsonl(&[
+                system_status,
+                system_thinking,
+                rate_limit,
+                ping,
+                system_init.clone(),
+                message_start.clone(),
+                message_delta.clone(),
+                message_stop.clone(),
+                cbs.clone(),
+                cbe.clone(),
+                assistant_rec.clone(),
+                user_rec.clone(),
+                result_rec.clone(),
+            ])
+        );
+        let (text, metadata) = compact_review_transcript(&raw);
+        assert_eq!(
+            text,
+            format!(
+                "{}not json\n",
+                jsonl(&[
+                    system_init,
+                    message_start,
+                    message_delta,
+                    message_stop,
+                    cbs,
+                    cbe,
+                    assistant_rec,
+                    user_rec,
+                    result_rec,
+                ])
+            )
+        );
+        assert_eq!(
+            metadata.unwrap().removed_records,
+            BTreeMap::from([("provider_telemetry".into(), 4)])
+        );
+    }
+
+    #[test]
+    fn compaction_removes_claude_content_block_deltas_covered_by_assistant_wrapper() {
+        let text_delta = stream_event("content_block_delta", "msg-1", "text_delta");
+        let thinking_delta = stream_event("content_block_delta", "msg-1", "thinking_delta");
+        let signature_delta = stream_event("content_block_delta", "msg-1", "signature_delta");
+        let input_json_delta = stream_event("content_block_delta", "msg-1", "input_json_delta");
+        let wrapper = assistant_wrapper("msg-1", &["text", "thinking", "tool_use"]);
+
+        let raw = jsonl(&[
+            text_delta,
+            thinking_delta,
+            signature_delta,
+            input_json_delta,
+            wrapper,
+        ]);
+        let (text, metadata) = compact_review_transcript(&raw);
+        assert_eq!(
+            text,
+            jsonl(&[assistant_wrapper(
+                "msg-1",
+                &["text", "thinking", "tool_use"]
+            )])
+        );
+        assert_eq!(
+            metadata.unwrap().removed_records,
+            BTreeMap::from([("aggregated_item_delta".into(), 4)])
+        );
+
+        // Two separate assistant wrappers for the same api_message_id: union of block types
+        let thinking_delta2 = stream_event("content_block_delta", "msg-2", "thinking_delta");
+        let input_json_delta2 = stream_event("content_block_delta", "msg-2", "input_json_delta");
+        let wrapper_thinking = assistant_wrapper("msg-2", &["thinking"]);
+        let wrapper_tool = assistant_wrapper("msg-2", &["tool_use"]);
+        let raw2 = jsonl(&[
+            thinking_delta2,
+            input_json_delta2,
+            wrapper_thinking.clone(),
+            wrapper_tool.clone(),
+        ]);
+        let (text2, metadata2) = compact_review_transcript(&raw2);
+        assert_eq!(text2, jsonl(&[wrapper_thinking, wrapper_tool]));
+        assert_eq!(
+            metadata2.unwrap().removed_records,
+            BTreeMap::from([("aggregated_item_delta".into(), 2)])
+        );
+
+        // Preserved when no completed assistant wrapper covers the api_message_id
+        let orphan = stream_event("content_block_delta", "msg-3", "text_delta");
+        let raw3 = jsonl(std::slice::from_ref(&orphan));
+        assert_eq!(compact_review_transcript(&raw3), (raw3, None));
+
+        // Preserved when the assistant wrapper for that id lacks the matching block type
+        let text_delta3 = stream_event("content_block_delta", "msg-4", "text_delta");
+        let wrapper_no_text = assistant_wrapper("msg-4", &["tool_use"]);
+        let raw4 = jsonl(&[text_delta3.clone(), wrapper_no_text.clone()]);
+        assert_eq!(compact_review_transcript(&raw4), (raw4, None));
     }
 
     fn request_fixture(
