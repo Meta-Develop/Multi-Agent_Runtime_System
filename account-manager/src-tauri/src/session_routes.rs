@@ -368,8 +368,39 @@ pub(crate) fn parse_vm_record(text: &str, expected_instance: &str) -> Result<Str
     Ok(mid.to_owned())
 }
 
+/// Optional `network_profile` in the setup-owned VM record. Lima's built-in
+/// user-mode network (which `host.lima.internal` relies on) is egress; an
+/// explicit `none` or any unknown value keeps the host broker refused.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_vm_network_profile(text: &str) -> Result<String, SessionError> {
+    let mut profile: Option<&str> = None;
+    for line in text.lines() {
+        if let Some(("network_profile", value)) = line
+            .split_once('=')
+            .map(|(key, value)| (key.trim(), value.trim()))
+        {
+            if profile.replace(value).is_some() {
+                return Err(unavailable());
+            }
+        }
+    }
+    Ok(profile.unwrap_or("egress").to_owned())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn lima_network_profile(instance: &str) -> Result<String, SessionError> {
+    let text = read_vm_record_text(instance)?;
+    parse_vm_record(&text, instance)?;
+    parse_vm_network_profile(&text)
+}
+
 #[cfg(target_os = "macos")]
 fn read_vm_record(instance: &str) -> Result<String, SessionError> {
+    parse_vm_record(&read_vm_record_text(instance)?, instance)
+}
+
+#[cfg(target_os = "macos")]
+fn read_vm_record_text(instance: &str) -> Result<String, SessionError> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     if !valid_lima_instance(instance) {
         return Err(unavailable());
@@ -392,8 +423,7 @@ fn read_vm_record(instance: &str) -> Result<String, SessionError> {
         return Err(unavailable());
     }
     let bytes = crate::session_client::read_capped(file, MAX_LIST).map_err(|_| unavailable())?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| unavailable())?;
-    parse_vm_record(text, instance)
+    String::from_utf8(bytes).map_err(|_| unavailable())
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -577,6 +607,8 @@ pub struct SessionState {
     registry: Arc<Mutex<Registry>>,
     discovery: Arc<dyn Discovery>,
     preference: Option<PathBuf>,
+    /// Desktop-owned host relays for brokered Lima runs (one per run).
+    pub(crate) vm_relays: crate::vm_cam::VmRelayRegistry,
 }
 impl Default for SessionState {
     fn default() -> Self {
@@ -611,6 +643,7 @@ impl SessionState {
             })),
             discovery,
             preference,
+            vm_relays: crate::vm_cam::VmRelayRegistry::default(),
         }
     }
 }
@@ -892,8 +925,10 @@ print(json.dumps(body))
         )
         .unwrap();
         let binding = list.binding.unwrap();
+        let brokered_binding = binding.clone();
         let request = || SessionRequest::Start {
             request_id: "uncertain".into(),
+            host_broker: None,
             task: Some("exact goal".into()),
             scope: None,
             issue: None,
@@ -915,13 +950,34 @@ print(json.dumps(body))
             "route_mismatch"
         );
         assert_eq!(
-            exchange(request(), route, None, &state).unwrap_err().code,
+            exchange(request(), route.clone(), None, &state)
+                .unwrap_err()
+                .code,
             "unbound_request"
         );
+        // A host-brokered Start is refused on a non-Lima route before any
+        // account access, relay or guest process; it never falls back.
+        let brokered = SessionRequest::Start {
+            request_id: "brokered".into(),
+            host_broker: Some(crate::vm_cam::HostBrokerSelection {
+                provider_id: "claude-code".into(),
+                binding_sha256: "a".repeat(64),
+            }),
+            task: Some("exact goal".into()),
+            scope: None,
+            issue: None,
+        };
+        assert_eq!(
+            exchange(brokered, route, Some(brokered_binding), &state)
+                .unwrap_err()
+                .code,
+            "host_broker_route"
+        );
+        assert!(state.vm_relays.is_empty_for_test());
         assert_eq!(
             std::fs::read(marker).unwrap(),
             before,
-            "no client spawned for an unbound or different route replay"
+            "no client spawned for an unbound, brokered or different route replay"
         );
     }
 
