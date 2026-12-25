@@ -468,13 +468,19 @@ class MarsMacosSetupTests(unittest.TestCase):
             if '--porcelain' in argv:
                 return FakeResult(0, '')
             if 'cargo build --locked --release --bin mars' in ' '.join(argv):
+                self.assertIn('CARGO_INCREMENTAL=0', ' '.join(argv))
                 self.assertIn('CARGO_PROFILE_RELEASE_OPT_LEVEL=1', ' '.join(argv))
                 self.assertIn('--bin mars --jobs 1', ' '.join(argv))
                 self.assertIn('env -u MARS_SOURCE_STATE -u MARS_SOURCE_REVISION', ' '.join(argv))
                 self.assertIn('run "$5" cargo build', ' '.join(argv))
                 return FakeResult(0, '')
             if '/usr/bin/install' in argv:
+                self.assertTrue(argv[-1].startswith('/usr/local/bin/.mars.tmp.'))
+                return FakeResult(0, '')
+            if '/usr/bin/mv' in argv:
                 mars_installed['done'] = True
+                return FakeResult(0, '')
+            if 'mars-target-cleanup' in argv:
                 return FakeResult(0, '')
             raise AssertionError(f'unexpected argv: {argv}')
 
@@ -545,10 +551,14 @@ class MarsMacosSetupTests(unittest.TestCase):
                 return FakeResult(0, '')
             if '/usr/bin/install' in argv:
                 return FakeResult(0, '')
+            if '/usr/bin/mv' in argv:
+                return FakeResult(0, '')
             if argv[-2:] == ['/usr/local/bin/mars', '--version']:
                 return FakeResult(0, CLEAN_VERSION_EXPECTED)
             if argv[-2:] == ['/usr/local/bin/mars', '--help']:
                 return FakeResult(0, ROOT_HELP)
+            if 'mars-target-cleanup' in argv:
+                return FakeResult(0, '')
             raise AssertionError(f'unexpected argv: {argv}')
 
         info = MOD.build_and_install_guest_mars(
@@ -562,6 +572,8 @@ class MarsMacosSetupTests(unittest.TestCase):
 
     def test_build_refuses_bundle_mismatch_checkout_race_and_dirty_guest_checkout(self):
         # 1. Bundled HEAD mismatch
+        cleaned_bundles = []
+
         def bad_bundle_run(argv, capture=False, timeout=None, input_bytes=None):
             if 'bundle' in argv and 'create' in argv:
                 return FakeResult(0, b'BUNDLE')
@@ -569,6 +581,9 @@ class MarsMacosSetupTests(unittest.TestCase):
                 return FakeResult(0, '')
             if 'list-heads' in argv:
                 return FakeResult(0, f'{STALE_REV} HEAD\n')
+            if '/bin/rm' in argv and '-f' in argv:
+                cleaned_bundles.append(argv[-1])
+                return FakeResult(0, '')
             raise AssertionError(f'should stop on bundle head mismatch: {argv}')
 
         with self.assertRaises(MOD.Refusal) as ctx:
@@ -577,6 +592,8 @@ class MarsMacosSetupTests(unittest.TestCase):
                 '/home/alice', 501, '/home/alice/mars-src', bad_bundle_run,
             )
         self.assertIn('Bundled HEAD', str(ctx.exception))
+        self.assertEqual(len(cleaned_bundles), 1)
+        self.assertTrue(cleaned_bundles[0].startswith('/home/alice/mars-src/.mars-transfer-'))
 
         # 2. Dirty guest checkout refused before build
         def dirty_checkout_run(argv, capture=False, timeout=None, input_bytes=None):
@@ -903,6 +920,259 @@ class MarsMacosSetupTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout, '1.94.1')
         self.assertIn('--default-toolchain "$1"', MOD.RUSTUP_BOOTSTRAP_INNER)
+
+    def test_atomic_install_stages_moves_and_cleans_up_on_mv_failure(self):
+        # 1. Happy path: stages with -o root -g root -m 0755 to sibling temp path, then mv -f
+        install_calls = []
+        mv_calls = []
+        rm_calls = []
+
+        def make_runner(mv_rc=0, rm_raises=False):
+            def fake_run(argv, capture=False, timeout=None, input_bytes=None):
+                if argv == ['git', '-C', '/repo', 'bundle', 'create', '-', 'HEAD']:
+                    return FakeResult(0, b'BUNDLE')
+                if 'cat > "$1"' in ' '.join(argv):
+                    return FakeResult(0, '')
+                if 'list-heads' in argv:
+                    return FakeResult(0, f'{EXPECTED_REV} HEAD\n')
+                if 'checkout --quiet --detach' in ' '.join(argv):
+                    return FakeResult(0, '')
+                if 'rev-parse' in argv:
+                    return FakeResult(0, EXPECTED_REV + '\n')
+                if '--porcelain' in argv:
+                    return FakeResult(0, '')
+                if argv[-3:] == ['/usr/bin/test', '-x', '/home/alice/.cargo/bin/rustup']:
+                    return FakeResult(0)
+                if 'toolchain install' in ' '.join(argv):
+                    return FakeResult(0, '')
+                if 'cargo build --locked --release --bin mars' in ' '.join(argv):
+                    return FakeResult(0, '')
+                if '/usr/bin/install' in argv:
+                    install_calls.append(argv)
+                    return FakeResult(0, '')
+                if '/usr/bin/mv' in argv:
+                    mv_calls.append(argv)
+                    return FakeResult(mv_rc, '', 'mv failed' if mv_rc else '')
+                if '/bin/rm' in argv:
+                    rm_calls.append(argv)
+                    if rm_raises:
+                        raise OSError('cleanup transport error')
+                    return FakeResult(0, '')
+                if argv[-2:] == ['/usr/local/bin/mars', '--version']:
+                    return FakeResult(0, CLEAN_VERSION_EXPECTED)
+                if argv[-2:] == ['/usr/local/bin/mars', '--help']:
+                    return FakeResult(0, ROOT_HELP)
+                if 'mars-target-cleanup' in argv:
+                    return FakeResult(0, '')
+                raise AssertionError(f'unexpected argv: {argv}')
+            return fake_run
+
+        info = MOD.build_and_install_guest_mars(
+            'mars-linux', '/repo', EXPECTED_REV, '1.94.1',
+            '/home/alice', 501, '/home/alice/mars-src', make_runner(mv_rc=0),
+        )
+        self.assertEqual(len(install_calls), 1)
+        self.assertEqual(len(mv_calls), 1)
+        self.assertEqual(rm_calls, [])
+        checkout_dir = info['checkout_dir']
+        inst_tail = install_calls[0][install_calls[0].index('sudo'):]
+        staged_bin = inst_tail[-1]
+        self.assertTrue(staged_bin.startswith('/usr/local/bin/.mars.tmp.'))
+        self.assertEqual(
+            inst_tail,
+            ['sudo', '-n', '/usr/bin/install', '-o', 'root', '-g', 'root', '-m', '0755',
+             f'{checkout_dir}/target/release/mars', staged_bin],
+        )
+        mv_tail = mv_calls[0][mv_calls[0].index('sudo'):]
+        self.assertEqual(
+            mv_tail,
+            ['sudo', '-n', '/usr/bin/mv', '-f', '--', staged_bin, '/usr/local/bin/mars'],
+        )
+
+        # 2. mv failure cleans up staged_bin without masking Refusal (even if cleanup raises)
+        install_calls.clear()
+        mv_calls.clear()
+        rm_calls.clear()
+        with self.assertRaises(MOD.Refusal) as ctx:
+            MOD.build_and_install_guest_mars(
+                'mars-linux', '/repo', EXPECTED_REV, '1.94.1',
+                '/home/alice', 501, '/home/alice/mars-src', make_runner(mv_rc=1, rm_raises=True),
+            )
+        self.assertIn('atomically install /usr/local/bin/mars', str(ctx.exception))
+        self.assertEqual(len(rm_calls), 1)
+        failed_staged = install_calls[0][-1]
+        rm_tail = rm_calls[0][rm_calls[0].index('sudo'):]
+        self.assertEqual(rm_tail, ['sudo', '-n', '/bin/rm', '-f', '--', failed_staged])
+
+    def test_post_install_target_cleanup_removes_only_target_and_guards_symlinks(self):
+        cleanup_calls = []
+        order = []
+
+        def make_runner(cleanup_rc=0):
+            def fake_run(argv, capture=False, timeout=None, input_bytes=None):
+                if argv == ['git', '-C', '/repo', 'bundle', 'create', '-', 'HEAD']:
+                    return FakeResult(0, b'BUNDLE')
+                if 'cat > "$1"' in ' '.join(argv):
+                    return FakeResult(0, '')
+                if 'list-heads' in argv:
+                    return FakeResult(0, f'{EXPECTED_REV} HEAD\n')
+                if 'checkout --quiet --detach' in ' '.join(argv):
+                    return FakeResult(0, '')
+                if 'rev-parse' in argv:
+                    return FakeResult(0, EXPECTED_REV + '\n')
+                if '--porcelain' in argv:
+                    return FakeResult(0, '')
+                if argv[-3:] == ['/usr/bin/test', '-x', '/home/alice/.cargo/bin/rustup']:
+                    return FakeResult(0)
+                if 'toolchain install' in ' '.join(argv):
+                    return FakeResult(0, '')
+                if 'cargo build --locked --release --bin mars' in ' '.join(argv):
+                    return FakeResult(0, '')
+                if '/usr/bin/install' in argv:
+                    return FakeResult(0, '')
+                if '/usr/bin/mv' in argv:
+                    return FakeResult(0, '')
+                if argv[-2:] == ['/usr/local/bin/mars', '--version']:
+                    order.append('version')
+                    return FakeResult(0, CLEAN_VERSION_EXPECTED)
+                if argv[-2:] == ['/usr/local/bin/mars', '--help']:
+                    order.append('help')
+                    return FakeResult(0, ROOT_HELP)
+                if 'mars-target-cleanup' in argv:
+                    order.append('cleanup')
+                    cleanup_calls.append(argv)
+                    return FakeResult(cleanup_rc, '', 'rm failed' if cleanup_rc else '')
+                raise AssertionError(f'unexpected argv: {argv}')
+            return fake_run
+
+        info = MOD.build_and_install_guest_mars(
+            'mars-linux', '/repo', EXPECTED_REV, '1.94.1',
+            '/home/alice', 501, '/home/alice/mars-src', make_runner(cleanup_rc=0),
+        )
+        self.assertEqual(order, ['version', 'help', 'cleanup'])
+        self.assertEqual(len(cleanup_calls), 1)
+        cleanup_argv = cleanup_calls[0]
+        self.assertEqual(cleanup_argv[-1], f"{info['checkout_dir']}/target")
+        self.assertNotEqual(cleanup_argv[-1], info['checkout_dir'])
+        self.assertIn('[ ! -L "$1" ]', cleanup_argv[cleanup_argv.index('-c') + 1])
+
+        # Cleanup failure fails closed
+        with self.assertRaises(MOD.Refusal) as ctx:
+            MOD.build_and_install_guest_mars(
+                'mars-linux', '/repo', EXPECTED_REV, '1.94.1',
+                '/home/alice', 501, '/home/alice/mars-src', make_runner(cleanup_rc=1),
+            )
+        self.assertIn('Failed to clean up Cargo build artifacts', str(ctx.exception))
+
+        # Execute TARGET_CLEANUP_SCRIPT directly on POSIX to verify real directory vs symlink behavior
+        if os.name == 'posix':
+            checkout = Path(self.home_dir) / 'checkout'
+            target = checkout / 'target'
+            (target / 'release').mkdir(parents=True)
+            (target / 'release' / 'mars').write_text('bin')
+            (checkout / 'Cargo.toml').write_text('[package]\n')
+            res = subprocess.run(
+                ['/bin/sh', '-c', MOD.TARGET_CLEANUP_SCRIPT, 'mars-target-cleanup', str(target)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(target.exists())
+            self.assertTrue((checkout / 'Cargo.toml').exists())
+
+            outside = Path(self.home_dir) / 'outside-precious'
+            outside.mkdir()
+            (outside / 'keep.txt').write_text('keep')
+            os.symlink(outside, target)
+            res = subprocess.run(
+                ['/bin/sh', '-c', MOD.TARGET_CLEANUP_SCRIPT, 'mars-target-cleanup', str(target)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue((outside / 'keep.txt').exists())
+
+    def test_bundle_cleanup_on_unbundle_failure_without_masking_refusal(self):
+        staged_bundles = []
+        cleaned_bundles = []
+
+        def unbundle_fail_run(argv, capture=False, timeout=None, input_bytes=None):
+            if argv == ['git', '-C', '/repo', 'bundle', 'create', '-', 'HEAD']:
+                return FakeResult(0, b'BUNDLE')
+            if 'cat > "$1"' in ' '.join(argv):
+                staged_bundles.append(argv[-1])
+                return FakeResult(0, '')
+            if 'list-heads' in argv:
+                return FakeResult(0, f'{EXPECTED_REV} HEAD\n')
+            if 'checkout --quiet --detach' in ' '.join(argv):
+                return FakeResult(1, '', 'unbundle failed')
+            if '/bin/rm' in argv and '-f' in argv:
+                cleaned_bundles.append(argv[-1])
+                raise subprocess.TimeoutExpired(argv, 30)
+            raise AssertionError(f'unexpected argv: {argv}')
+
+        with self.assertRaises(MOD.Refusal) as ctx:
+            MOD.build_and_install_guest_mars(
+                'mars-linux', '/repo', EXPECTED_REV, '1.94.1',
+                '/home/alice', 501, '/home/alice/mars-src', unbundle_fail_run,
+            )
+        self.assertIn('Failed to unbundle and checkout expected_revision', str(ctx.exception))
+        self.assertEqual(len(staged_bundles), 1)
+        self.assertEqual(cleaned_bundles, staged_bundles)
+
+    def test_build_passes_cargo_incremental_zero_and_bundle_transfer_timeouts(self):
+        self.assertEqual(MOD.BUNDLE_TRANSFER_TIMEOUT_SECONDS, 300)
+        recorded_timeouts = {}
+        build_cmds = []
+
+        def fake_run(argv, capture=False, timeout=None, input_bytes=None):
+            if argv == ['git', '-C', '/repo', 'bundle', 'create', '-', 'HEAD']:
+                recorded_timeouts['bundle_create'] = timeout
+                return FakeResult(0, b'BUNDLE')
+            if 'cat > "$1"' in ' '.join(argv):
+                recorded_timeouts['bundle_write'] = timeout
+                return FakeResult(0, '')
+            if 'list-heads' in argv:
+                return FakeResult(0, f'{EXPECTED_REV} HEAD\n')
+            if 'checkout --quiet --detach' in ' '.join(argv):
+                recorded_timeouts['unbundle'] = timeout
+                return FakeResult(0, '')
+            if 'rev-parse' in argv:
+                return FakeResult(0, EXPECTED_REV + '\n')
+            if '--porcelain' in argv:
+                return FakeResult(0, '')
+            if argv[-3:] == ['/usr/bin/test', '-x', '/home/alice/.cargo/bin/rustup']:
+                return FakeResult(0)
+            if 'toolchain install' in ' '.join(argv):
+                return FakeResult(0, '')
+            if 'cargo build --locked --release --bin mars' in ' '.join(argv):
+                build_cmds.append(' '.join(argv))
+                return FakeResult(0, '')
+            if '/usr/bin/install' in argv:
+                return FakeResult(0, '')
+            if '/usr/bin/mv' in argv:
+                return FakeResult(0, '')
+            if argv[-2:] == ['/usr/local/bin/mars', '--version']:
+                return FakeResult(0, CLEAN_VERSION_EXPECTED)
+            if argv[-2:] == ['/usr/local/bin/mars', '--help']:
+                return FakeResult(0, ROOT_HELP)
+            if 'mars-target-cleanup' in argv:
+                return FakeResult(0, '')
+            raise AssertionError(f'unexpected argv: {argv}')
+
+        MOD.build_and_install_guest_mars(
+            'mars-linux', '/repo', EXPECTED_REV, '1.94.1',
+            '/home/alice', 501, '/home/alice/mars-src', fake_run,
+        )
+        self.assertEqual(recorded_timeouts, {
+            'bundle_create': 300,
+            'bundle_write': 300,
+            'unbundle': 300,
+        })
+        self.assertEqual(len(build_cmds), 1)
+        self.assertIn('CARGO_INCREMENTAL=0', build_cmds[0])
+        self.assertIn('CARGO_PROFILE_RELEASE_OPT_LEVEL=1', build_cmds[0])
+        self.assertIn('--bin mars --jobs 1', build_cmds[0])
+        self.assertIn('env -u MARS_SOURCE_STATE -u MARS_SOURCE_REVISION', build_cmds[0])
+        self.assertIn('--expand-environment=no', build_cmds[0])
 
 
 if __name__ == '__main__':
