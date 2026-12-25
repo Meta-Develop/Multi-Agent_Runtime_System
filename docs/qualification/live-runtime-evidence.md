@@ -422,3 +422,96 @@ blocked on Defect 5.
 - End-to-end live multi-workstream variable-depth execution under `depth_decision.mode == "applied"` (`#829`, `#830`, `#1093`) — blocked on Defect 5 for Claude Code.
 - End-to-end live macOS host -> `mars-linux` bridge Claude Code qualification (`#1222`, `#1117`, `#693`) — blocked on Defect 5.
 - End-to-end live managed writable Gemini CLI execution (`#693`) — still requires explicit pinned Node/Gemini bootstrap operator environment variables.
+
+## 2026-12-25 Live Qualification (`2f26ceba`)
+
+Follow-up bounded live Linux qualification executed against a clean `mars 0.4.0`
+build at commit `2f26ceba` (`2f26ceba7c2083f953bfcef1d199cb878432b245`,
+`source_state=clean`) on the Linux guest `/usr/local/bin/mars` binary,
+verifying the Defect 5 fix (`create_claude_parent_relay_directory()` owner-private
+`0700` permissions on `mars-claude-parent-relay-*`) alongside Defects 1, 2, 3,
+and 4 (`#693`, `#1222`, `#1117`, `#829`, `#830`, `#1093`).
+
+### Build and Environment Parity
+
+| Field | Observed Value |
+| --- | --- |
+| Date | `2026-12-25` |
+| MARS version (guest) | `mars 0.4.0` (`package_version=0.4.0`, `source_revision=2f26ceba7c2083f953bfcef1d199cb878432b245`, `source_state=clean`) |
+| Host binary (`target/release/mars`) | Not built in worktree; Probe 3 skipped cleanly |
+| Guest Claude Code CLI | `2.1.352 (Claude Code)`, canonical `/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe` (`343,139,912` bytes / ~327.2 MiB) |
+| Guest ambient `umask` | `0002` (kept unmodified during `mars run`) |
+| Isolation | Disposable Git repository created under `umask 022` (`calc.py`, `test_calc.py`, `.gitignore`) and dedicated `0700` state/runtime directories with `0600` `machine-global.json` under `/run/user/<uid>/`; zero pre-existing or residual `mars-process-*` systemd user units |
+
+### Probe 1: Single-Workstream Claude Code Managed Writable Run (`#693`, `#1117`, `#1222`)
+
+Target repository: clean two-file Python repository (`calc.py`, `test_calc.py`,
+`.gitignore`) with a single-workstream goal asking to add
+`clamp(value, low, high)` (raising `ValueError` if `low > high`), unit tests in
+`test_calc.py`, and validation via
+`python3 -m unittest discover -s . -p 'test_*.py'`.
+
+#### Offline Plan Check (`mars plan --from-goal`)
+
+- Exit code: `0`
+- `coverage_gaps`: `null`
+- `max_gate_corrections`: `2`
+- `depth_decision`: `mode: "applied"`, `input_source: "goal_spec_workstream_capacity_prior"`, `plan_coordination_depth: 1`, `decision: { kind: "selected", depth: 1, coordinators: 0, workers: 1, cost_tokens: 460000 }`
+
+#### Live Run Pre-Check (Expired OAuth Token Fail-Closed Verification)
+
+- An initial launch of `qual-claude-2f26-single` while the managed Claude OAuth access token was 128 seconds past expiry failed closed cleanly at `prepare_verified_claude_account_session` (`src/external_agent.rs:10165-10184`) with structured `environment_failures` (`category: "missing_credential"`, `credential: "claude_managed_o_auth"`, error `"managed Claude OAuth authority failed closed: managed Claude OAuth access token does not cover the launch deadline"`), `duration_ms: 12345`, `usage_complete: true`, and zero provider tokens consumed.
+- After refreshing the managed OAuth session (~8 hours remaining), the disposable repository was recreated cleanly and `qual-claude-2f26-single` was executed once under ambient `umask 0002`.
+
+#### Live Run (`qual-claude-2f26-single`)
+
+- Command: `systemd-run --user --scope --quiet -p Delegate=yes /usr/local/bin/mars run --runtime claude-code --only-runtime claude-code --runtime-bin /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe --repo <scratch-repo> --run-id qual-claude-2f26-single --from-goal <goal-single.md> --machine-global-config <machine-global.json> --machine-global-runtime-root-id runtime --json` under ambient `umask 0002`
+- `mars run` exit code: `1` (`Error: supervise run failed`)
+- `mars collect` exit code: `1` (`Error: supervise run failed`)
+- `run_lifecycle`: `"finalized"`, `status`: `"failed"`, `success`: `false`, `accepted`: `false`, `rejected`: `true`, `publishable`: `false`, `usage_complete`: `true`
+- Assignment traceability: 1 assignment (`assignment-001`, `role: "worker"`, `depth: 2`, `spec_fragment_ids: ["fragment-001"]`, `assigned_paths: ["calc.py", "test_calc.py"]`, `produced_changed_paths: []`, `report_status: "failed"`); command attempt duration: `23738 ms`
+- Resolved role models and efforts (`role_economics_profile.execution.role_bindings`):
+  - `supervisor`, `gate_classifier`, `auditor`: `claude-sonnet-5-6` / `high` (`runtime_catalog_resolved`)
+  - `worker`: `claude-haiku-5-5` / `low` (`assignment_specific`)
+  - `child_orchestrator`: `runtime_default_resolved` (`resolved_model: null`, `resolved_reasoning_effort: null`)
+- Usage, review, and patch evidence:
+  - `supervisor_own_usage`: `0` input / `0` output / `0` total tokens (`process_observed`)
+  - `role_usage` / `review_lens_usage`: all `not_process_observable` (`diff-only`, `output-only`, `parent-acceptance` all configured with `claude-sonnet-5-6`, no auditor launched)
+  - `files_changed: []`, `validation_results: []`, no candidate patch produced (`patch_sha256: none`), `target never launched`, zero provider tokens consumed
+  - `machine-global status` after run: `claims: []`, `retention_operations`: 1 quarantined external output staging file (removed with scratch cleanup)
+- Gate denial:
+  - `gate_denials[0]`: `reason.family = "containment_failure"`, `retryability = "not_retryable"`, `correction_correlation_id = "assignment-001-gate-1"`, `route = "child_controller"`, `next_safe_operation = "restore_containment"`
+  - Exact error: `failed to spawn external agent (<pinned direct executable; 17 arguments redacted>) in <scratch-repo>/.mars/worktrees/repo-single/assignment-001: direct command argument is empty, malformed, or exceeds its encoded-length bound`
+
+#### Regressions Verified Fixed on `2f26ceba`
+
+1. **Defects 1, 2, 3, and 4 remain fixed**: Ambient `umask 0002` passed `git_metadata_projection`, managed writable Claude Code passed staged-output confinement proof verification, `PinnedDirectExecutable::capture` admitted the 327.2 MiB native Claude Code binary, and `ClaudeManagedRelay::start(...)` succeeded.
+2. **Defect 5 verified fixed**: `create_claude_parent_relay_directory()` created the `mars-claude-parent-relay-*` directory with owner-private `0700` permissions under ambient `umask 0002`, passing `validate_process_spec_bounds` (`src/process_runner.rs:5016-5029`) and advancing past parent relay ownership validation to command argument validation.
+
+#### New Production Defect Identified in Probe 1
+
+6. **`validate_process_spec_bounds` rejects the empty-string argument in Claude Code's `--setting-sources ""` template (`src/runtime_adapter/claude.rs:521-542`, `src/runtime_adapter/claude.rs:548-569`, `src/process_runner.rs:5074-5094`, `src/process_runner.rs:5376-5387`)**:
+   - Both `immutable_argument_template` (`src/runtime_adapter/claude.rs:529-530`) and `read_only_argument_template` (`src/runtime_adapter/claude.rs:556-557`) emit `["--setting-sources", ""]` (with `String::new()` as the value argument) to disable all Claude Code setting sources.
+   - `validate_process_spec_bounds` (`src/process_runner.rs:5081-5086`) validates every element of `ProcessCommand::Direct { args }` via `validate_bounded_os_str(argument.as_os_str(), MAX_PROCESS_ARGUMENT_BYTES, "direct command argument")`.
+   - `validate_bounded_os_str` (`src/process_runner.rs:5376-5387` on Unix; `5390-5421` on Windows) unconditionally rejects `bytes.is_empty()` (`if bytes.is_empty() || bytes.len() > max_bytes || contains_ascii_control(bytes)`), returning `InvalidInput("direct command argument is empty, malformed, or exceeds its encoded-length bound")`.
+   - Consequently, every live Linux managed Claude Code launch deterministically fails closed in `validate_process_spec_bounds` before target spawn.
+
+### Probe 2: Multi-Workstream Variable-Depth Execution (`#829`, `#830`, `#1093`, `#693`)
+
+Skipped on `2f26ceba`: Probe 1 established that **Defect 6** deterministically
+blocks all managed Claude Code launches (`immutable_argument_template` and
+`read_only_argument_template`) in `validate_process_spec_bounds` before target
+spawn, so live multi-workstream execution requires fixing Defect 6 first.
+
+### Probe 3: macOS Host -> `mars-linux` Bridge End-to-End (`#1222`, `#1117`, `#693`)
+
+Skipped on `2f26ceba`: Probe 1 failed before target spawn on **Defect 6** in
+the guest Linux runner, and the worktree host binary `target/release/mars` was
+not built.
+
+### Updated Open Gates After `2f26ceba`
+
+- End-to-end live managed writable Claude Code single-workstream execution, diff acceptance, independent audit, and usage settlement (`#693`, `#1222`, `#1117`) — Defects 1, 2, 3, 4, and 5 are resolved; now blocked on **Defect 6** (`immutable_argument_template` / `read_only_argument_template` passing empty `""` after `--setting-sources` in `src/runtime_adapter/claude.rs:529-530`, `556-557`, rejected by `validate_bounded_os_str` in `src/process_runner.rs:5081-5086`, `5376-5387`).
+- End-to-end live multi-workstream variable-depth execution under `depth_decision.mode == "applied"` (`#829`, `#830`, `#1093`) — blocked on Defect 6 for Claude Code.
+- End-to-end live macOS host -> `mars-linux` bridge Claude Code qualification (`#1222`, `#1117`, `#693`) — blocked on Defect 6.
+- End-to-end live managed writable Gemini CLI execution (`#693`) — still requires explicit pinned Node/Gemini bootstrap operator environment variables.
