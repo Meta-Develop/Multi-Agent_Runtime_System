@@ -1529,7 +1529,7 @@ fn codex_runtime_model_catalog_failure(error: &anyhow::Error) -> Box<Environment
     Box::new(failure)
 }
 
-fn parse_codex_runtime_model_catalog(bytes: &[u8]) -> Result<CodexRuntimeModelCatalog> {
+pub(crate) fn parse_codex_runtime_model_catalog(bytes: &[u8]) -> Result<CodexRuntimeModelCatalog> {
     if bytes.is_empty() {
         bail!("Codex runtime model catalog output was empty");
     }
