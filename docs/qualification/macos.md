@@ -1093,8 +1093,19 @@ Fresh diagnostics and planning use temporary sessions and retire them after a
 successful exit. Planning reads committed source from its guest checkout.
 For a failed or interrupted preview, use the printed guest checkout path to
 inspect it with `limactl shell` and a read-only command such as
-`git --no-optional-locks -C <guest-checkout> status --short`. There is no
-automatic age-based session or boot-state deletion. Keep retained
+`git --no-optional-locks -C <guest-checkout> status --short`.
+
+Every new session first runs bounded guest hygiene (at most 32 removals per
+invocation). It removes only (a) preview sessions whose manifest is older than
+24 hours, because previews are never reopened, and (b) incomplete creations
+that have no manifest and are older than 24 hours. It never removes a
+non-preview session, however old, and it keeps (and reports) any entry that is
+not a 32-hex private directory owned by the guest user with an intact manifest.
+It also counts the retained candidate sessions and their allocated bytes (a
+lower bound if the 100,000-entry walk budget is reached). At 16 sessions or
+4 GiB the bridge prints a notice on stderr. Nothing is deleted on that basis.
+Pruning failures never block session creation. There is no automatic
+age-based deletion of candidate sessions or boot state. Keep retained
 `~/mars-bridge-sessions/<session-id>/session.json`, its `repo` (including
 candidate worktrees, staged inputs and `.mars` evidence), and any related state
 until the owner has finished review, integration, collection and follow-up.
@@ -1153,10 +1164,193 @@ build. The tracked transport sent a 617,975-byte Git pack.
 | Fixture test binary | 3 ms | 3 ms |
 
 Both checkouts used guest ext4. The scan and build timings are small and
-sensitive to cache and concurrent activity. This experiment covers the tracked
-fallback. A VirtioFS lowerdir with an ext4 overlay requires separate
-qualification for APFS case aliases, mount and inode identities, symlink
-resolution, and build performance.
+sensitive to cache and concurrent activity. The VirtioFS lowerdir with an ext4
+overlay is qualified separately in the next section.
+
+#### 2026-12-25 VirtioFS lowerdir with ext4 overlay versus committed pack versus rsync mirror
+
+Refs #1217. This is the measured comparison of the three ways to give a guest
+a repository. The throwaway VM was created for the measurement and deleted
+afterwards. `mars-linux` was not touched, and `$HOME` and the primary checkout
+were never mounted.
+
+**Environment.** Apple Silicon MacBook Pro (`Mac15,9`, M3 Max), macOS 27.3
+(Darwin 27.3.0), Lima 2.3.1. The VM was `vmType: vz`, `mountType: virtiofs`,
+2 CPUs, 4 GiB RAM, 20 GiB disk. It used the same arm64 Ubuntu 26.04 image as
+`mars-linux` (kernel 7.0.0-44-generic, guest Git 2.53.0, rustc 1.93.1,
+ripgrep 15.1.0, rsync 3.4.1; host Git 2.56.1). The only mount was a throwaway host copy of
+tracked `docs/`, `schemas/`, `scripts/` and `examples/` from this repository
+plus a fixture crate (256 text files and a Rust unit test). It was mounted at
+`/mnt/lower-src` with `writable: false`, and it contained a committed Git
+repository (403 tracked files, 42,885,120 host bytes). The host copy held
+material that a committed-only transport must never expose: a dirty tracked
+file, an untracked file, a `.env` secret, a 32 MiB ignored artifact, an absolute
+symlink to `/etc/passwd`, and a dangling symlink to a host-only path.
+
+**Approaches.**
+
+- (a) Full rsync mirror: `rsync -a --delete` of the whole host tree, `.git`
+  included, over the Lima SSH channel into guest ext4.
+- (b) Committed-source pack session: the host runs `git pack-objects`
+  (the same object set the bridge sends) and the production
+  `guest_candidate.py create` protocol materializes
+  `~/mars-bridge-sessions/<id>/repo` on guest ext4.
+- (c) The host tree mounted read-only through VirtioFS as the `lowerdir` of an
+  overlayfs whose `upperdir` and `workdir` are on guest ext4. Writes (copy-ups,
+  whiteouts, build state) land in the ext4 upper layer.
+
+**Method.** Warm figures are medians of 5 runs. Cold figures are the first run
+after `sync; echo 3 > /proc/sys/vm/drop_caches` in the guest. The host page
+cache stays warm, so cold numbers still understate a first read of a large
+host tree. `cargo` ran offline with the target directory on guest ext4 for all
+three; the compile writes the same build output regardless of source transport,
+so build output is excluded from the footprint. Because the fixture is small,
+the comparison shows the shape of each cost, not the absolute cost of a large
+repository.
+
+| Measurement | (a) rsync mirror | (b) committed pack session | (c) VirtioFS ro + ext4 overlay |
+| --- | ---: | ---: | ---: |
+| Guest footprint, apparent bytes | 40,505,176 | 6,638,892 | 157 (`Cargo.lock` that `cargo` wrote); lower is host-side |
+| Guest footprint, allocated bytes | 43,859,968 (41.8 MiB) | 7,671,808 (7.3 MiB) | 8,192 (upper); 12,288 root-fs delta after mount |
+| Guest root-fs `df` delta | 43,859,968 | 7,675,904 | 12,288 before use |
+| Transport bytes | whole tree over SSH | 895,307-byte pack | none (live share) |
+| Five sessions accumulated | 1 mirror (reused in place) | 38,363,136 (36.6 MiB) | 1 upper per mount |
+| Setup, cold | 567.2 ms | 419.3 ms (pack + create) | 84.7 ms (mount) |
+| Setup, warm | 86.2 ms unchanged; 87.8 ms with one changed file | 347.0 ms (new session each time) | 63.1 ms (remount) |
+| `git status --porcelain` cold / warm | 52.2 / 17.4 ms | 45.4 / 17.5 ms | 149.0 / 80.0 ms |
+| `git status -uall` cold / warm | 42.4 / 17.7 ms | 51.0 / 17.2 ms | 160.4 / 107.0 ms |
+| File walk (`os.walk`) cold / warm | 15.2 / 1.6 ms | 3.2 / 0.3 ms | 64.1 / 39.1 ms |
+| `lstat` sweep cold / warm | 23.9 / 2.9 ms | 5.4 / 0.9 ms | 111.7 / 43.0 ms |
+| `rg --files` cold / warm | 7.3 / 3.4 ms | 8.4 / 3.3 ms | 16.9 / 7.7 ms |
+| `rg` content scan cold / warm | 24.0 / 5.4 ms | 34.2 / 4.7 ms | 76.3 / 45.8 ms |
+| `rustc --test` build cold / warm | 344.2 / 212.0 ms | 319.9 / 208.1 ms | 362.7 / 212.4 ms |
+| Fixture test binary cold / warm | 6.3 / 0.7 ms | 6.3 / 0.8 ms | 6.2 / 1.0 ms |
+| `cargo metadata --offline` cold / warm | 30.5 / 10.3 ms | 28.3 / 11.0 ms | 34.4 / 11.5 ms |
+| `cargo test --offline` cold target cold / warm | 490.7 / 284.8 ms | 429.7 / 300.8 ms | 406.4 / 296.4 ms |
+| Files the guest can see | 856 (full tree, `.git` included) | 414 (committed tree plus its Git objects) | 856 (full host tree) |
+
+Reading the numbers:
+
+- Guest disk. The mirror (a) is dominated by the 32 MiB ignored artifact. The
+  pack session (b) costs 7.3 MiB here and 7.3 MiB again for every retained
+  session, so unattended retention grows linearly; that is what the new bounded
+  hygiene and the footprint notice address. The overlay (c) adds almost no guest
+  disk, which is its one structural advantage. That advantage grows with
+  repository size, because (b) scales with committed source (capped at 512 MiB per
+  session) while (c) scales only with what the worker writes.
+- Latency. Compile and test loops are indistinguishable at this size because
+  the source files are a negligible part of compilation. Metadata-heavy loops
+  are not: (c) is about 4.6x slower for warm `git status`, about 3x for a cold one,
+  15x to 24x slower for a warm `lstat` sweep or file walk against the mirror, and more
+  than 100x against the pack session's file walk, because every lookup crosses VirtioFS
+  and overlayfs. Large repositories amplify that. (a) and (b) are equivalent
+  within noise once set up.
+- Setup. Overlay setup is the cheapest (tens of milliseconds) but it is a
+  mount of a live host directory, not a snapshot. Pack setup is 0.35 to 0.42 s here and
+  includes the host pack, the Lima SSH round trip, `git index-pack` and the checkout.
+
+**Filesystem semantics, same Linux 7.0 guest.** The probes ran as the guest
+user with `openat2`, `renameat2`, `O_TMPFILE` and `flock` through Python
+`ctypes`, against the read-only VirtioFS lowerdir, the overlay, a plain ext4 copy and
+a real pack session. `fstatfs` reports `fuseblk` for the VirtioFS mount,
+`overlayfs` for the merged tree and `ext2/ext3` for guest ext4.
+
+| Probe | VirtioFS (ro) | VirtioFS + ext4 overlay | native ext4 | pack session (ext4) |
+| --- | --- | --- | --- | --- |
+| `openat2(RESOLVE_BENEATH\|RESOLVE_NO_SYMLINKS)` on a regular file | OK | OK | OK | OK |
+| `openat2(RESOLVE_BENEATH)` on `../outside` | `EXDEV` | `EXDEV` | `EXDEV` | `EXDEV` |
+| `openat2(RESOLVE_BENEATH)` on an absolute-symlink escape | `EXDEV` | `EXDEV` | `EXDEV` | link absent (untracked) |
+| `openat2(RESOLVE_NO_SYMLINKS)` on that symlink; `O_NOFOLLOW` | `ELOOP` | `ELOOP` | `ELOOP` | link absent |
+| `openat2(RESOLVE_NO_XDEV)`, `RESOLVE_NO_MAGICLINKS` | OK / `ELOOP` | OK / `ELOOP` | OK / `ELOOP` | OK / `ELOOP` |
+| `renameat2(RENAME_NOREPLACE)` to an absent name | `EROFS` | OK | OK | OK |
+| `renameat2(RENAME_NOREPLACE)` onto an existing lower file or directory | `EROFS` | `EEXIST` | `EEXIST` | `EEXIST` |
+| `renameat2(RENAME_EXCHANGE)` of two lower files | `EROFS` | OK | OK | OK |
+| `renameat2(RENAME_EXCHANGE)` of two lower directories | `EROFS` | **`EXDEV`** | OK | OK |
+| Plain `rename` of a lower directory | `EROFS` | **`EXDEV`** | OK | OK |
+| `O_TMPFILE` + `linkat` in a lower-origin or new directory | `EROFS` | OK | OK | OK |
+| `flock(LOCK_SH)` on a lower file; `flock(LOCK_EX)` on a new file | OK; n/a | OK; OK | OK; OK | OK; OK |
+
+The kernel enforcement primitives behave the same on the overlay as on ext4 for
+containment. The differences are a worker-visible limitation (renaming or
+exchanging a directory that exists only in the lowerdir fails with `EXDEV`
+unless `redirect_dir` is enabled, which this run did not qualify) and the
+identity and ownership items below.
+
+Other observations on the VirtioFS and overlay views:
+
+- Identity. `st_dev` is not uniform inside one overlay mount: lower-origin
+  regular files reported `st_dev` 61 while merged directories reported 57
+  with synthetic inode numbers. A containment check that compares `(st_dev,
+  st_ino)` of a directory against its children therefore cannot assume one
+  device. `RESOLVE_NO_XDEV` still passed because the mount is one mount. Inode
+  stability across remounts was not measured.
+- Ownership. Apple VZ VirtioFS does not export host ownership. Each inode
+  reports the credentials of the first guest process that looked it up, and the
+  value then sticks: a fresh host file first inspected through `sudo` reported
+  `0:0`, one first inspected by the user reported `501:1000`. A first run of the
+  overlay benchmark made Git refuse the tree with "dubious ownership", which is
+  consistent with this; the reported timings pass `-c safe.directory=*` for all
+  three trees. The `0700` owner checks that MARS state and bridge sessions use
+  cannot trust `st_uid` there. The bridge's guest script already refuses
+  `fuseblk` and `overlayfs` for the sessions root, and the probes confirm
+  that refusal is correct.
+- Case. The host APFS volume is case-insensitive. A host file `CaseTest.txt`
+  opened as `casetest.txt` in the guest through both VirtioFS and the overlay,
+  while the ext4 upper layer accepted distinct `Alias.txt` and `alias.txt`. A
+  returned patch containing such a pair cannot be applied on APFS.
+- Coherence. VirtioFS is a live share. A host edit became visible in the guest
+  immediately, which is a time-of-check hazard for anything that validated
+  content earlier. Overlayfs does not support a lowerdir that changes while
+  mounted. After the host rewrote a 12-byte file to 14 bytes, a read through the
+  overlay returned the first 12 bytes of the new content, and after the host deleted a file the overlay
+  still answered `stat` for it with its old size while its directory listing no
+  longer showed it. A usable lowerdir must be an immutable snapshot.
+- Visibility of host state, which decides the security trade-off. A direct
+  VirtioFS mount of a working tree, with or without the overlay, exposed the
+  `.env` secret (`SECRET_TOKEN=hunter2`), the uncommitted edit, the untracked
+  file, the 32 MiB ignored artifact, the symlink targets and the host `.git`
+  directory (hooks, config, every ref and the full object database). The rsync
+  mirror exposed the same set. The pack session exposed none of them: no `.env`,
+  untracked file, ignored artifact, host-only symlink or dirty edit, and its `.git`
+  holds one shallow commit and no host config or hooks.
+
+**Security trade-off.** Read-only VirtioFS keeps the guest from changing host
+files, but it does nothing for confidentiality: a worker, and any tool or
+repository content it runs, can read every file in the mounted directory,
+including ignored credentials, other branches' objects and uncommitted work.
+Mounting `$HOME`, or a primary checkout, is therefore never acceptable. The
+only safe VirtioFS shape is a dedicated host staging directory that holds a
+clean committed-only export (a `git archive` or a detached clean export of the
+exact commit, not the working tree), mounted read-only and immutable for the
+session's lifetime, with `.git` either absent or a separate sanitized copy.
+That makes the host do the materialization the pack protocol already does, keeps
+a live host-to-guest share channel open for the worker's lifetime, and adds the
+VirtioFS and overlay quirks above (non-trustworthy ownership, `EXDEV` directory
+renames, non-uniform `st_dev`, about 3x to over 100x metadata latency). In exchange, it saves
+the 7.3 MiB per-session footprint measured here. The committed pack transport
+gives the same confidentiality guarantee with a one-shot copy, no live host
+channel and native ext4 semantics, so the guest's `safe_state`, `flock`,
+`openat2` and `0700` checks work on the real filesystem that they were
+designed for.
+
+**Recommendation.** Keep the committed-source pack session as the default and
+only supervised route (it already is: no code path performs an rsync mirror or
+mounts a host directory). Retire the rsync mirror for good: it is the slowest
+cold path, copies ignored artifacts and `.env`, and its guest footprint is 5.7x the
+pack session's here. Complement the pack session with the bounded hygiene above so retained guest
+disk is not unbounded. Treat VirtioFS plus overlay as a possible future option
+only for repositories whose committed source approaches the 512 MiB snapshot cap, and
+only behind a clean immutable committed-only staging view, an immutable snapshot
+guarantee, a decision on `redirect_dir`, and a fresh qualification of identity
+and ownership handling. It is not qualified by this measurement.
+
+**Limits of this measurement.** One fixture of about 400 tracked files was
+used, on one host, with a 2-CPU guest. Large-repository scaling is extrapolated,
+not measured. `cargo` compiled a dependency-free fixture crate, not MARS.
+The guest cold figures flush only the guest cache. The disk footprint counts the
+source tree and sessions, not build output. A full supervised run was not
+repeated on the throwaway VM because it holds no MARS binary or provider
+login.
 
 Scratch qualification on the same Mac verified an absolute staged goal,
 Codex Worker spawn for a scoped goal file and a scoped bare instruction, and
