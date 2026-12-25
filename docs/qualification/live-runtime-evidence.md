@@ -163,3 +163,88 @@ Target repository: clean copy of `calc.py`, `test_calc.py`, `.gitignore` with
 - End-to-end live managed writable Claude Code single-workstream execution, diff acceptance, independent audit, and usage settlement (`#693`, `#1222`, `#1117`) — blocked on **Defect 1** (`git_metadata_projection.rs:132`) and **Defect 2** (`external_agent.rs:11646-11656`).
 - End-to-end live multi-workstream variable-depth execution under `depth_decision.mode == "applied"` (`#829`, `#830`, `#1093`) — blocked on Defect 2 for Claude Code (or requires another qualified writable runtime).
 - End-to-end live managed writable Gemini CLI execution (`#693`) — requires configuring explicit pinned Node/Gemini bootstrap operator environment variables and re-probing.
+
+## 2026-12-25 Live Qualification (`8469bae9`)
+
+Follow-up bounded live Linux qualification executed against a clean `mars 0.4.0`
+build at commit `8469bae9` (`8469bae9276ace5e5bfbdfe88e8be3c2618da1db`,
+`source_state=clean`) on both the macOS host binary and the Linux guest
+`/usr/local/bin/mars` binary, verifying the fixes for Defect 1
+(`git_metadata_projection` `0700` permissions) and Defect 2 (Claude
+staged-output confinement proof) and evaluating live managed Claude Code
+execution (`#693`, `#1222`, `#1117`, `#829`, `#830`, `#1093`).
+
+### Build and Environment Parity
+
+| Field | Observed Value |
+| --- | --- |
+| Date | `2026-12-25` |
+| MARS version (host & guest) | `mars 0.4.0` (`package_version=0.4.0`, `source_revision=8469bae9276ace5e5bfbdfe88e8be3c2618da1db`, `source_state=clean`) |
+| Guest Claude Code CLI | `2.1.352 (Claude Code)`, canonical `/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe` |
+| Guest ambient `umask` | `0002` (kept unmodified during `mars run` to directly exercise the Defect 1 fix) |
+| Isolation | Disposable Git repository (mode `g-w,o-w`) and dedicated `0700` runtime/state directories with `0600` `machine-global.json` under `/run/user/<uid>/`; zero pre-existing or residual `mars-process-*` systemd user units |
+
+### Probe 1: Single-Workstream Claude Code Managed Writable Run (`#693`, `#1117`, `#1222`)
+
+Target repository: clean two-file Python repository (`calc.py`, `test_calc.py`,
+`.gitignore`) with a single-workstream goal asking to add
+`clamp(value, low, high)` (raising `ValueError` if `low > high`), unit tests in
+`test_calc.py`, and validation via
+`python3 -m unittest discover -s . -p 'test_*.py'`.
+
+#### Offline Plan Check (`mars plan --from-goal`)
+
+- Exit code: `0`
+- `coverage_gaps`: `null`
+- `max_gate_corrections`: `2`
+- `depth_decision`: `mode: "applied"`, `input_source: "goal_spec_workstream_capacity_prior"`, `decision: { kind: "selected", depth: 1, coordinators: 0, workers: 1, cost_tokens: 460000 }`
+
+#### Live Run (`qual-claude-8469-single`)
+
+- Command: `systemd-run --user --scope --quiet -p Delegate=yes /usr/local/bin/mars run --runtime claude-code --runtime-bin /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe --repo <scratch-repo> --run-id qual-claude-8469-single --from-goal <goal-single.md> --machine-global-config <machine-global.json> --machine-global-runtime-root-id runtime --json` under ambient `umask 0002`
+- `mars run` exit code: `1` (`Error: supervise run failed`)
+- `mars collect` exit code: `1` (`Error: supervise run failed`)
+- `run_lifecycle`: `"finalized"`, `status`: `"failed"`, `success`: `false`, `accepted`: `false`, `rejected`: `true`, `publishable`: `false`, `follow_up_cascade_success`: `false`, `usage_complete`: `true`
+- Assignment counts: `assignment_count: 1`, `started_assignment_count: 1`, `completed_assignment_count: 1`; command attempt duration: `10122 ms`
+- Resolved role models and efforts (`role_economics_profile.execution.role_bindings`):
+  - `supervisor`, `gate_classifier`, `auditor`: `claude-sonnet-5-6` / `high` (`runtime_catalog_resolved`)
+  - `worker`: `claude-haiku-5-5` / `low` (`assignment_specific`)
+- Usage and review evidence:
+  - `supervisor_own_usage`: `0` input / `0` output / `0` total tokens (`process_observed`)
+  - `files_changed: []`, `validation_results: []`, no candidate patch produced, no parent auditor launched (`target never launched`, zero provider tokens consumed)
+  - `machine-global status` after run: `claims: []`, `retention_operations`: 1 quarantined external output staging file (removed with scratch cleanup)
+- Gate denial:
+  - `gate_denials[0]`: `reason.family = "containment_failure"`, `retryability = "not_retryable"`, `correction_correlation_id = "assignment-001-gate-1"`, `route = "child_controller"`, `next_safe_operation = "restore_containment"`
+  - Exact error: `ExternalClaude provider relay requires a pinned direct executable`
+
+#### Regressions Verified Fixed on `8469bae9`
+
+1. **Defect 1 verified fixed**: Under ambient Ubuntu `umask 0002`, `git_metadata_projection` no longer created a group-writable `0775` metadata directory and passed containment validation cleanly.
+2. **Defect 2 verified fixed**: Managed writable Claude Code passed `verified_writable_capabilities(RuntimeId::ClaudeCode)` and `ClaudeManagedRelay::start(...)` without hitting `writable_claude_confinement_proof_stale`.
+
+#### New Production Defect Identified in Probe 1
+
+3. **Managed Claude provider relay fails closed because `ExternalAgentCommand` never attaches `pinned_direct` for Claude Code (`src/process_runner.rs:4984-4996`, `src/external_agent.rs:11328-11331`, `src/external_agent.rs:9553-9566`, `src/external_agent.rs:11523-11535`, `src/external_agent/part2.rs:2412-2428`)**:
+   - When `ClaudeManagedRelay::start(...)` succeeds for a managed Linux Claude Code child, `src/external_agent.rs:11328-11331` inserts `ANTHROPIC_BASE_URL` into `external_environment`.
+   - `src/process_runner.rs:4984-4996` validates `SideEffectConfinementProfile::ExternalClaude` and rejects any launch whose environment carries `ANTHROPIC_BASE_URL` when `spec.pinned_direct.is_none()`, returning `ExternalClaude provider relay requires a pinned direct executable`.
+   - In `run_external_agent_process` (`src/external_agent.rs:9553-9566`, `11523-11535`), `process_spec.with_pinned_direct_executable(pin)` is only populated from `read_only_target_executable_pin`, which `validate_read_only_target_executable_pin_mode` (`src/external_agent/part2.rs:2412-2428`) restricts exclusively to Linux headless read-only Grok (`ExternalAgentInvocation::Grok` + `WorkspaceAccess::ReadOnly`).
+   - Consequently, `process_spec.pinned_direct` is unconditionally `None` for every Linux managed Claude Code invocation using `ClaudeManagedRelay`, deterministically blocking target spawn before launch.
+
+### Probe 2: Multi-Workstream Variable-Depth Execution (`#829`, `#830`, `#1093`, `#693`)
+
+Skipped on `8469bae9`: Probe 1 established that **Defect 3** deterministically
+blocks all Linux managed Claude Code launches before target spawn, so live
+multi-workstream execution requires fixing Defect 3 first.
+
+### Probe 3: macOS Host -> `mars-linux` Bridge End-to-End (`#1222`, `#1117`, `#693`)
+
+Skipped on `8469bae9`: Host and guest binaries matched cleanly at `8469bae9`,
+but Probe 1 failed before target spawn on **Defect 3** in the guest Linux
+runner, so end-to-end macOS bridge Claude execution remains blocked on Defect 3.
+
+### Updated Open Gates After `8469bae9`
+
+- End-to-end live managed writable Claude Code single-workstream execution, diff acceptance, independent audit, and usage settlement (`#693`, `#1222`, `#1117`) — Defects 1 and 2 are resolved; now blocked on **Defect 3** (`src/process_runner.rs:4984-4996`, `src/external_agent.rs:11523-11535`).
+- End-to-end live multi-workstream variable-depth execution under `depth_decision.mode == "applied"` (`#829`, `#830`, `#1093`) — blocked on Defect 3 for Claude Code.
+- End-to-end live macOS host -> `mars-linux` bridge Claude Code qualification (`#1222`, `#1117`, `#693`) — blocked on Defect 3.
+- End-to-end live managed writable Gemini CLI execution (`#693`) — still requires explicit pinned Node/Gemini bootstrap operator environment variables.
