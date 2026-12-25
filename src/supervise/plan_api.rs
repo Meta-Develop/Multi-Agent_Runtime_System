@@ -976,8 +976,16 @@ fn supervisor_plan_and_consultant_from_task_planning_session(
             )
         }
         planning::TaskPlanningSource::Provider => {
+            let routing_policy = repo
+                .map(crate::selection::routing_policy::load_routing_policy)
+                .transpose()?;
             supervisor_plan_and_consultant_from_provider_session(
-                goal, spec, task_file, session, repo,
+                goal,
+                spec,
+                task_file,
+                session,
+                repo,
+                routing_policy,
             )
         }
     }
@@ -4718,10 +4726,8 @@ pub(super) fn supervisor_plan_and_consultant_from_provider_session(
     task_file: Option<PathBuf>,
     session: &planning::TaskPlanningSession,
     repo: Option<&Path>,
+    resolved_routing_policy: Option<crate::selection::routing_policy::FrozenRoutingPolicy>,
 ) -> Result<LoadedSupervisorPlan> {
-    let resolved_routing_policy = repo
-        .map(crate::selection::routing_policy::load_routing_policy)
-        .transpose()?;
     let task = combined_goal_spec(goal, spec);
     let remaining_proposal = remaining_routing_proposal(session);
     let task_routing_assessment = resolved_routing_policy

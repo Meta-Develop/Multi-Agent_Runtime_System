@@ -1220,8 +1220,18 @@ fn a_planned_new_test_file_passes_only_the_full_floor() {
     )
     .expect("ledger");
     let goal = "fix the report and add a regression test";
+    let policy = crate::selection::routing_policy::load_routing_policy(&fixture.repo)
+        .expect("routing policy");
     let _guard = planning::with_index_inventory_for_test(|| {
-        live_planner::bind_with_provider(&fixture.repo, &run_id, "", goal, &mut provider, &ledger)
+        live_planner::bind_with_provider(
+            &fixture.repo,
+            &run_id,
+            "",
+            goal,
+            &policy,
+            &mut provider,
+            &ledger,
+        )
     })
     .expect("valid plan");
     let plan = supervisor_plan_from_goal_spec(&fixture.repo, "", goal).expect("bound plan");
