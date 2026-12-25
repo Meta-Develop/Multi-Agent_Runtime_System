@@ -7947,6 +7947,7 @@ fn resume_generated_follow_up_cascade(
     concurrency_policy: SupervisorConcurrencyPolicy,
 ) -> Result<SupervisorCascadeOutcome> {
     let run_id = options.run_id.clone();
+    owner_checks::require_continued(&repo, &run_id)?;
     let status = supervisor_status(&repo, run_id.clone())?;
     if matches!(
         status.lifecycle,
@@ -8309,6 +8310,7 @@ pub fn reaudit_supervisor_assignment(
             final_report: None,
         });
     }
+    owner_checks::require_continued(&repo, &request.source_run_id)?;
     let loaded =
         evidence_only_reaudit_plan_from_source(&repo, &request.source_run_id, &assignment_id)?;
     let options = SupervisorRunOptions {
