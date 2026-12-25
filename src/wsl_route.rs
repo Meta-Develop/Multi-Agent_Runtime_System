@@ -7,7 +7,7 @@
 //! repository-state admission and every fail-closed check; this module only
 //! refuses unsafe inputs earlier and builds a fixed, shell-free launch command.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -295,6 +295,10 @@ pub const PLANNED_UNIT: &str = "mars-wsl-route-planned";
 /// Read-only guest lookup for a trusted default MARS outside the repository.
 /// Kept byte-identical with the Python launcher's embedded copy.
 pub const GUEST_MARS_LOOKUP: &str = include_str!("wsl_route/guest_mars_lookup.py");
+
+/// Read-only guest observation of a guarded Windows-drive `--worktree-root`:
+/// symlink-free components, owner and mode, and the mount that holds it.
+pub(crate) const GUEST_WORKTREE_ROOT: &str = include_str!("wsl_route/guest_worktree_root.py");
 
 const WSL: &str = "wsl.exe";
 const MAX_TEXT_CHARS: usize = 4096;
@@ -725,6 +729,39 @@ fn linux_private_path(value: &str, label: &str, persistent: bool) -> Result<Stri
     Ok(value.to_string())
 }
 
+/// A forwarded `--worktree-root` under a WSL Windows drive mount, in guest
+/// spelling (`/mnt/<drive>/...`). Checks spelling only: the route's guest
+/// probe and the guest MARS verify the DrvFs mount options, owner, mode and
+/// symlink-free resolution before any worktree is created there.
+fn windows_drive_worktree_root(value: &str) -> Result<String> {
+    const LABEL: &str = "Forwarded Windows-drive --worktree-root";
+    require(
+        clean_text(value, false) && is_drvfs_mount_path(value) && !value.contains('\\'),
+        format!("{LABEL} must use the guest /mnt/<drive>/... spelling"),
+    )?;
+    let parts: Vec<&str> = value[1..].split('/').collect();
+    require(
+        parts.iter().all(|part| {
+            !part.is_empty()
+                && *part != "."
+                && *part != ".."
+                && *part == part.trim()
+                && !part.ends_with('.')
+                && !part.chars().any(|c| ":*?\"<>|".contains(c))
+        }) && !parts.iter().any(|part| is_reserved_windows_name(part)),
+        format!("{LABEL} has an ambiguous, noncanonical or Windows-reserved spelling"),
+    )?;
+    require(
+        parts[1].bytes().all(|byte| byte.is_ascii_lowercase()),
+        format!("{LABEL} must use the lowercase WSL drive mount, such as /mnt/i"),
+    )?;
+    require(
+        parts.len() >= 3,
+        format!("{LABEL} must name a directory below the drive root"),
+    )?;
+    Ok(value.to_string())
+}
+
 fn overlaps(left: &str, right: &str) -> bool {
     let nested =
         |inner: &str, outer: &str| inner.starts_with(&format!("{}/", outer.trim_end_matches('/')));
@@ -825,12 +862,14 @@ fn new_unit() -> Result<String> {
     Ok(format!("mars-wsl-route-{}", &id[..id.len().min(24)]))
 }
 
+/// Validates forwarded authority. Returns the guarded Windows-drive
+/// `--worktree-root`, if any, which needs a guest probe before launch.
 fn check_arguments(
     arguments: &[String],
     repo: &str,
     state_dir: Option<&str>,
     windows_drive: bool,
-) -> Result<()> {
+) -> Result<Option<String>> {
     require(
         arguments.first().is_some_and(|first| {
             FLAT_COMMANDS.contains(&first.as_str()) || EXPLICIT_COMMANDS.contains(&first.as_str())
@@ -849,7 +888,9 @@ fn check_arguments(
         "--machine-global-config",
         "--machine-global-runtime-root-id",
     ];
-    if (live_run || plan) && (state_dir.is_some() || windows_drive) {
+    // Every supervised run and plan validates its worktree placement, so a
+    // Windows-drive root never bypasses the guarded admission below.
+    if live_run || plan {
         options.push(WORKTREE);
     }
     let mut authority: Vec<(&str, String)> = Vec::new();
@@ -893,6 +934,13 @@ fn check_arguments(
                     operand == "." || operand == repo,
                     "Forwarded --repo must be . or the declared Linux repository",
                 )?,
+                WORKTREE if is_drvfs_mount_path(&operand) => {
+                    windows_drive_worktree_root(&operand)?;
+                    require(
+                        state_dir.is_some(),
+                        "A Windows-drive --worktree-root requires --state-dir on a Linux filesystem; repository state and the runtime root never live on a Windows drive",
+                    )?;
+                }
                 "--machine-global-config" | WORKTREE => {
                     linux_private_path(&operand, &format!("Forwarded {option}"), false)?;
                 }
@@ -929,6 +977,13 @@ fn check_arguments(
         .iter()
         .find(|(option, _)| *option == WORKTREE)
         .map(|(_, value)| value.as_str());
+    let drvfs_worktree = worktree.filter(|root| is_drvfs_mount_path(root));
+    if drvfs_worktree.is_some() && live_run {
+        require(
+            has_config,
+            "A Windows-drive --worktree-root requires the guest machine-global config and runtime root ID on Linux filesystems",
+        )?;
+    }
     check_separation(
         state_dir,
         Some(repo),
@@ -943,7 +998,8 @@ fn check_arguments(
         worktree,
         state_dir,
         "--worktree-root must be separate from --state-dir",
-    )
+    )?;
+    Ok(drvfs_worktree.map(str::to_string))
 }
 
 /// Only doctor options known to be read-only may use the version override.
@@ -1087,6 +1143,8 @@ struct Validated {
     provisional: String,
     wsl_mars: Option<String>,
     state_dir: Option<String>,
+    /// A guarded Windows-drive `--worktree-root` awaiting the guest probe.
+    drvfs_worktree_root: Option<String>,
 }
 
 fn validate(request: &RouteRequest) -> Result<Validated> {
@@ -1120,7 +1178,7 @@ fn validate(request: &RouteRequest) -> Result<Validated> {
         !request.allow_version_mismatch || diagnostic_command(&request.arguments),
         "--allow-version-mismatch is restricted to read-only diagnostics (doctor, --version, --help)",
     )?;
-    check_arguments(
+    let drvfs_worktree_root = check_arguments(
         &request.arguments,
         &provisional,
         state_dir.as_deref(),
@@ -1132,7 +1190,15 @@ fn validate(request: &RouteRequest) -> Result<Validated> {
         provisional,
         wsl_mars,
         state_dir,
+        drvfs_worktree_root,
     })
+}
+
+fn drvfs_worktree_warning(root: &str) -> RouteWarning {
+    RouteWarning::new(
+        "drvfs_worktree_root",
+        format!("Guarded Windows-drive --worktree-root {root}: managed worktrees live on DrvFs/9p while --state-dir and the runtime root stay on Linux. Launch requires metadata with umask=077 (or fmask=077,dmask=077) and an owner-only 0700 root, verified in the guest; renameat2 and O_TMPFILE stay unsupported there and fail closed. See docs/OPERATOR_QUICKSTART.md."),
+    )
 }
 
 fn drvfs_warning(path: &str) -> Option<RouteWarning> {
@@ -1171,7 +1237,15 @@ pub fn plan(request: &RouteRequest) -> Result<RoutePlan> {
             PathKind::Linux => "declared_linux_path",
         },
         version_parity: "unchecked; execute probes before launch",
-        warnings: drvfs_warning(&repo).into_iter().collect(),
+        warnings: drvfs_warning(&repo)
+            .into_iter()
+            .chain(
+                validated
+                    .drvfs_worktree_root
+                    .as_deref()
+                    .map(drvfs_worktree_warning),
+            )
+            .collect(),
     })
 }
 
@@ -1349,6 +1423,95 @@ pub fn verify_checkout(
     })
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestWorktreeMount {
+    mount_point: String,
+    root: String,
+    filesystem: String,
+    mount_options: String,
+    superblock_options: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestWorktreeRoot {
+    path: String,
+    symlink_free: bool,
+    directory: bool,
+    owner_matches: bool,
+    mode: Option<u32>,
+    mount: Option<GuestWorktreeMount>,
+    error: Option<String>,
+}
+
+/// Evaluates the guest observation of a Windows-drive `--worktree-root`
+/// fail-closed: an existing, symlink-free directory owned by the WSL user
+/// with mode `0700`, on a whole-drive DrvFs mount whose options keep
+/// owner-only POSIX metadata. The guest MARS verifies the same again.
+fn guarded_worktree_root(output: &str, root: &str) -> Result<()> {
+    let refuse = |reason: String| {
+        Refusal(format!(
+            "Windows-drive --worktree-root {root} refused: {reason}; see docs/OPERATOR_QUICKSTART.md"
+        ))
+    };
+    let observed: GuestWorktreeRoot = serde_json::from_str(output)
+        .map_err(|error| refuse(format!("invalid guest observation ({error})")))?;
+    if observed.path != root {
+        return Err(refuse("the guest observed a different path".into()));
+    }
+    if let Some(error) = observed.error {
+        return Err(refuse(format!(
+            "the guest could not inspect it ({})",
+            error.chars().take(MAX_TEXT_CHARS).collect::<String>()
+        )));
+    }
+    if !(observed.symlink_free && observed.directory) {
+        return Err(refuse(
+            "it must be an existing directory reached without symlinks".into(),
+        ));
+    }
+    let mount = observed
+        .mount
+        .ok_or_else(|| refuse("no mount holds it".into()))?;
+    let drvfs = mount.filesystem == "drvfs"
+        || (mount.filesystem == "9p"
+            && mount
+                .mount_options
+                .split([',', ';'])
+                .chain(mount.superblock_options.split([',', ';']))
+                .any(|option| option == "aname=drvfs"));
+    if !drvfs || !is_drvfs_mount_path(&mount.mount_point) {
+        return Err(refuse(format!(
+            "it is not on a Windows-drive DrvFs mount (filesystem {}); use a Linux path outside /mnt/<drive> instead",
+            mount.filesystem
+        )));
+    }
+    if mount.root != "/" {
+        return Err(refuse(
+            "its DrvFs mount is a bind-mount alias of a subdirectory".into(),
+        ));
+    }
+    crate::host_storage::guarded_drvfs_worktree_options([
+        mount.mount_options.as_str(),
+        mount.superblock_options.as_str(),
+    ])
+    .map_err(|reason| {
+        refuse(format!(
+            "{reason}; set [automount] options = \"metadata,umask=077\" in /etc/wsl.conf and restart the distribution"
+        ))
+    })?;
+    if !observed.owner_matches || observed.mode != Some(0o700) {
+        return Err(refuse(format!(
+            "it must be owned by the WSL user with mode 0700, without group or other permissions (mode {})",
+            observed
+                .mode
+                .map_or_else(|| "unknown".to_string(), |mode| format!("{mode:o}"))
+        )));
+    }
+    Ok(())
+}
+
 fn route_deadline(timeout: Option<Duration>) -> Result<Option<Instant>> {
     timeout
         .map(|timeout| {
@@ -1394,7 +1557,7 @@ fn prepare(
     require_wsl2(preflight, distro)?;
     let path = guest_repository(preflight, distro, validated)?;
     let state_dir = validated.state_dir.as_deref();
-    check_arguments(
+    let drvfs_worktree_root = check_arguments(
         &request.arguments,
         &path,
         state_dir,
@@ -1402,6 +1565,30 @@ fn prepare(
     )?;
     if let Some(warning) = drvfs_warning(&path) {
         warn(&warning);
+    }
+    if let Some(root) = &drvfs_worktree_root {
+        let output = preflight.probe(
+            strings(&[
+                WSL,
+                "--distribution",
+                distro,
+                "--cd",
+                "/",
+                "--exec",
+                "/usr/bin/python3",
+                "-I",
+                "-c",
+                GUEST_WORKTREE_ROOT,
+                root,
+            ]),
+            |error| {
+                format!(
+                    "cannot inspect the Windows-drive --worktree-root {root} in {distro}: {error}"
+                )
+            },
+        )?;
+        guarded_worktree_root(strip_line_ending(&output), root)?;
+        warn(&drvfs_worktree_warning(root));
     }
     let wsl_mars = match &validated.wsl_mars {
         Some(mars) => mars.clone(),

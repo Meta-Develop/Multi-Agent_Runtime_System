@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Admitted guarded Windows-drive managed worktrees for the WSL2 route
+  (Refs #1144). `mars wsl plan|exec` now accepts a forwarded
+  `--worktree-root /mnt/<drive>/...` only with a Linux `--state-dir`, the
+  machine-global config and runtime root ID for `run`, and separation from the
+  repository and `--state-dir`. Before launch, a read-only guest probe requires
+  a symlink-free, owner-only `0700` root on a whole-drive DrvFs mount with
+  `metadata` and restrictive `umask=077` (or `fmask=077,dmask=077`). The guest
+  MARS applies the same mount admission to supervisor worktree roots on DrvFs,
+  with or without external state. Repository control state and the invocation
+  runtime remain refused on DrvFs, and `renameat2`/`O_TMPFILE` paths still fail
+  closed. Every supervised run and plan now validates its `--worktree-root`.
+  The Python launcher refuses Windows-drive worktree roots and points to the
+  native route. Explicit Linux ext4 worktree roots are unchanged. Live
+  Windows-drive qualification remains open.
+
 - Validate tmux socket labels before executable discovery so refusals are
   deterministic without tmux; include tmux in the default Nix dev shell (Refs #1210).
 

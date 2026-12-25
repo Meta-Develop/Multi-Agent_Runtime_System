@@ -1042,7 +1042,7 @@ impl ArtifactRunWriter {
         {
             bail!("private invocation runtime requires a fresh external supervisor writer");
         }
-        crate::repository_state::verify_supervisor_worktree_mount(&root)?;
+        crate::repository_state::verify_supervisor_runtime_mount(&root)?;
         if self.run.path().starts_with(root.path()) || root.path().starts_with(self.run.path()) {
             bail!("private invocation runtime overlaps the retained run payload");
         }
@@ -1192,7 +1192,7 @@ impl ArtifactRunWriter {
             // A recovery marker under the private run lock survives loss of
             // the transient runtime. The Windows payload cannot clear it.
             let marker = if parent.path() != self.run.path() {
-                crate::repository_state::verify_supervisor_worktree_mount(parent)?;
+                crate::repository_state::verify_supervisor_runtime_mount(parent)?;
                 let control = self
                     .control
                     .as_ref()

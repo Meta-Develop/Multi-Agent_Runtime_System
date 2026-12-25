@@ -990,10 +990,47 @@ pub(crate) fn inspect_supervisor_plan_selection(
     Ok(())
 }
 
+/// Managed supervisor worktrees: an owner-private (`0700`, effective owner)
+/// directory on a native Linux filesystem, tmpfs, or a guarded Windows-drive
+/// DrvFs mount (see [`crate::host_storage::guarded_drvfs_worktree_options`]).
+/// Authoritative control state and the private runtime never use this
+/// admission.
 pub(crate) fn verify_supervisor_worktree_mount(root: &SafeRoot) -> Result<()> {
     require_linux()?;
     verify_private_root(root)?;
-    validate_linux_private_mount(root, true)
+    validate_linux_private_mount(root, MountAdmission::SupervisorWorktree)
+}
+
+/// The owner-private invocation runtime and its scratch: a native Linux
+/// filesystem or tmpfs, never DrvFs.
+pub(crate) fn verify_supervisor_runtime_mount(root: &SafeRoot) -> Result<()> {
+    require_linux()?;
+    verify_private_root(root)?;
+    validate_linux_private_mount(root, MountAdmission::PrivateRuntime)
+}
+
+/// Applies the guarded DrvFs worktree admission to an explicitly selected
+/// supervisor worktree root that lives on DrvFs, even without external
+/// repository state. Other filesystems keep their existing admission.
+pub(crate) fn verify_drvfs_supervisor_worktree_guard(root: &SafeRoot) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let mount = root.linux_mount_id()?;
+        let mounts = crate::host_storage::parse_mountinfo(&read_mountinfo()?)?;
+        let selected = mounts
+            .iter()
+            .find(|m| m.mount_id == mount)
+            .context("supervisor worktree root mount is absent from mountinfo")?;
+        if selected.drvfs() {
+            verify_supervisor_worktree_mount(root)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root;
+        Ok(())
+    }
 }
 
 /// Verified supervision must use the existing declared machine-global runtime
@@ -1728,17 +1765,28 @@ fn ensure_descriptor<T: Serialize + DeserializeOwned + PartialEq>(
 }
 
 pub(crate) fn validate_control_mount(root: &SafeRoot) -> Result<()> {
-    validate_linux_private_mount(root, false)
+    validate_linux_private_mount(root, MountAdmission::ControlState)
 }
 
-fn validate_linux_private_mount(root: &SafeRoot, allow_tmpfs: bool) -> Result<()> {
+/// Which filesystems may hold a private root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MountAdmission {
+    /// Authoritative repository control state: native Linux filesystems only.
+    ControlState,
+    /// The owner-private invocation runtime: native Linux or tmpfs.
+    PrivateRuntime,
+    /// Managed supervisor worktrees: native Linux, tmpfs, or guarded DrvFs.
+    SupervisorWorktree,
+}
+
+fn validate_linux_private_mount(root: &SafeRoot, admission: MountAdmission) -> Result<()> {
     let mount = root.linux_mount_id()?;
     // Kernel procfs files report length zero, so ordinary bounded-state readers
     // cannot read mountinfo. Bound the stream explicitly and never follow links.
     #[cfg(target_os = "linux")]
     {
         let bytes = read_mountinfo()?;
-        validate_private_mountinfo(&bytes, mount, allow_tmpfs)?;
+        validate_private_mountinfo(&bytes, mount, admission)?;
         let mounts = crate::host_storage::parse_mountinfo(&bytes)?;
         if crate::host_storage::mount_for(&mounts, root.path()).map(|m| m.mount_id) != Some(mount) {
             bail!("repository-state pathname and descriptor disagree on their visible mount");
@@ -1747,7 +1795,7 @@ fn validate_linux_private_mount(root: &SafeRoot, allow_tmpfs: bool) -> Result<()
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (mount, allow_tmpfs);
+        let _ = (mount, admission);
         bail!("external repository state requires Linux mount topology");
     }
 }
@@ -1756,23 +1804,39 @@ fn validate_linux_private_mount(root: &SafeRoot, allow_tmpfs: bool) -> Result<()
 /// Conservative alias rejection also covers whole-filesystem bind mounts.
 #[cfg(test)]
 fn validate_mountinfo(bytes: &[u8], mount_id: u64) -> Result<()> {
-    validate_private_mountinfo(bytes, mount_id, false)
+    validate_private_mountinfo(bytes, mount_id, MountAdmission::ControlState)
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn validate_private_mountinfo(bytes: &[u8], mount_id: u64, allow_tmpfs: bool) -> Result<()> {
+fn validate_private_mountinfo(
+    bytes: &[u8],
+    mount_id: u64,
+    admission: MountAdmission,
+) -> Result<()> {
     let records = crate::host_storage::parse_mountinfo(bytes)?;
     let selected = records
         .iter()
         .find(|m| m.mount_id == mount_id)
         .context("bound mount is absent from mountinfo")?;
+    let allow_tmpfs = admission != MountAdmission::ControlState;
     if selected.drvfs() {
-        bail!("DrvFs cannot hold authoritative repository control state");
-    }
-    // Known Linux filesystems with native owner/mode/inode semantics. Unknown,
-    // virtual, Windows, FUSE, and network filesystems fail closed. Native 9p is
-    // explicitly admitted separately from WSL DrvFs by Mount::drvfs().
-    if !(matches!(
+        if admission != MountAdmission::SupervisorWorktree {
+            bail!("DrvFs cannot hold authoritative repository control state or the private invocation runtime");
+        }
+        // Managed worktrees may live on a Windows drive only while DrvFs
+        // keeps owner-only POSIX metadata; the bind-alias checks below
+        // still apply. renameat2 and O_TMPFILE remain unsupported on DrvFs
+        // and fail closed wherever they are required.
+        selected
+            .guarded_drvfs_worktree_options()
+            .map_err(|reason| {
+                anyhow::anyhow!("guarded Windows-drive supervisor worktree root refused: {reason}")
+            })?;
+    } else if !(matches!(
+        // Known Linux filesystems with native owner/mode/inode semantics.
+        // Unknown, virtual, Windows, FUSE, and network filesystems fail
+        // closed. Native 9p is admitted separately from WSL DrvFs by
+        // Mount::drvfs().
         selected.filesystem.as_str(),
         "ext2"
             | "ext3"
@@ -1995,6 +2059,76 @@ mod tests {
         .is_err());
         assert!(validate_mountinfo(&vec![b' '; MAX_MOUNTINFO as usize + 1], 1).is_err());
         assert!(validate_mountinfo(b"broken", 1).is_err());
+    }
+
+    #[test]
+    fn only_supervisor_worktrees_admit_guarded_drvfs() {
+        let topology = |options: &str| {
+            format!(
+                "1 0 8:1 / / rw - ext4 disk rw\n2 1 0:2 / /mnt/i rw,noatime - 9p I: {options}\n"
+            )
+        };
+        let guarded = topology("rw,aname=drvfs;path=I:;metadata;uid=1000;gid=1000;umask=077");
+        assert!(validate_private_mountinfo(
+            guarded.as_bytes(),
+            2,
+            MountAdmission::SupervisorWorktree
+        )
+        .is_ok());
+        // Control state and the private runtime stay on Linux filesystems.
+        for admission in [MountAdmission::ControlState, MountAdmission::PrivateRuntime] {
+            let error = validate_private_mountinfo(guarded.as_bytes(), 2, admission)
+                .expect_err("DrvFs control or runtime");
+            assert!(error.to_string().contains("DrvFs cannot hold"), "{error}");
+        }
+        for (options, expected) in [
+            (
+                "rw,aname=drvfs;path=I:;uid=1000;gid=1000;umask=077",
+                "metadata",
+            ),
+            (
+                "rw,aname=drvfs;path=I:;metadata;uid=1000;gid=1000",
+                "group or other",
+            ),
+            (
+                "rw,aname=drvfs;path=I:;metadata;umask=022",
+                "group or other",
+            ),
+            (
+                "rw,aname=drvfs;path=I:;metadata;umask=077;fmask=000",
+                "group or other",
+            ),
+            ("ro,aname=drvfs;path=I:;metadata;umask=077", "read-only"),
+        ] {
+            let error = validate_private_mountinfo(
+                topology(options).as_bytes(),
+                2,
+                MountAdmission::SupervisorWorktree,
+            )
+            .expect_err(options);
+            assert!(
+                error.to_string().contains("guarded Windows-drive")
+                    && error.to_string().contains(expected),
+                "{options}: {error}"
+            );
+        }
+        // Guarded options never bypass the bind-mount alias checks.
+        for alias in [
+            "1 0 8:1 / / rw - ext4 disk rw\n2 1 0:2 /sub /mnt/i rw - 9p I: rw,aname=drvfs;metadata;umask=077\n",
+            "1 0 8:1 / / rw - ext4 disk rw\n2 1 0:2 / /mnt/i rw - 9p I: rw,aname=drvfs;metadata;umask=077\n3 1 0:2 / /mnt/wsl/i rw - 9p I: rw,aname=drvfs;metadata;umask=077\n",
+        ] {
+            assert!(
+                validate_private_mountinfo(alias.as_bytes(), 2, MountAdmission::SupervisorWorktree)
+                    .is_err(),
+                "{alias}"
+            );
+        }
+        // tmpfs remains admitted for worktrees and runtime, never control state.
+        let tmpfs =
+            b"1 0 8:1 / / rw - ext4 disk rw\n2 1 0:3 / /run/user/1000 rw - tmpfs tmpfs rw\n";
+        assert!(validate_private_mountinfo(tmpfs, 2, MountAdmission::SupervisorWorktree).is_ok());
+        assert!(validate_private_mountinfo(tmpfs, 2, MountAdmission::PrivateRuntime).is_ok());
+        assert!(validate_private_mountinfo(tmpfs, 2, MountAdmission::ControlState).is_err());
     }
 
     #[cfg(not(target_os = "linux"))]
