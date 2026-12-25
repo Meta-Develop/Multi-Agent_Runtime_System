@@ -1200,7 +1200,8 @@ the command also prints one object and still exits non-zero:
 ### Owner-approved checks
 
 The owner can approve exact check commands for a repository. The parent then runs every
-command itself on each Execution candidate, after the Worker finishes and before review.
+command itself on each Execution candidate, after the Worker succeeds and before review.
+A failed Worker is already rejected and keeps its own failure.
 The commands run in the same offline Linux containment as held-out checks, on a copy of the
 candidate. If a check fails, times out or gives no result, the candidate is rejected before
 review, even if the Worker reported success.
@@ -1212,6 +1213,12 @@ MARS uses the first of these sources. Without one, nothing changes:
 3. `$XDG_CONFIG_HOME/mars/owner-checks.json`, then `$HOME/.config/mars/owner-checks.json`.
 
 Sources 2 and 3 have no effect on a repository that the file does not list.
+
+Sources 2 and 3 do not cross the macOS VM bridge, which sends only the command line to the
+Linux guest. On that route only `--owner-checks <FILE>` works, with a path that exists in
+the guest. If `MARS_OWNER_CHECKS_CONFIG` or a default file exists on the Mac and the option
+is missing, `mars run`, `mars re-audit` and `mars resume --continue-approved` stop before
+the VM is used, even if the file does not list the repository.
 
 ```json
 {
@@ -1238,8 +1245,21 @@ top level, which then apply to whichever repository the run uses.
   Another linked worktree needs its own entry.
 - **Commands:** 1 to 8 per repository, each with a unique `id` and at most 32 arguments.
   `argv[0]` is an absolute path to a program outside the repository and the home directory
-  that group and others cannot write. A shell may run a script file, but not `-c` or other
-  inline code. `env` and similar wrappers are refused.
+  that group and others cannot write. Name the program directly, without a launcher.
+- **Refused programs:** `env`, `timeout`, `nice`, `xargs`, `stdbuf`, `setsid`, `busybox`,
+  `toybox` and `coreutils`, because they run another program. MARS knows only these names.
+  Other launchers are not detected, and only the launcher itself would be pinned.
+- **Shells and interpreters:** these must run a script file, never inline code or standard
+  input. `python3 -I -B check.py` and `python3 -m pytest` are allowed; `python3 -c ...` is
+  refused. Only these options may come before the script, and all others are refused:
+  - `sh`, `bash`, `zsh`, `dash`, `fish`, `ksh`, `ash`, `csh`, `tcsh`, `mksh`: `-n`, `-e`,
+    `-u`, `-x`
+  - `pwsh`: none
+  - `python`: `-b`, `-B`, `-E`, `-I`, `-O`, `-P`, `-q`, `-s`, `-S`, `-u`, `-v`, `-W <arg>`,
+    `-X <arg>`, or `-m <module>` instead of a script
+  - `perl`: `-c`, `-t`, `-T`, `-w`, `-W`, `-X`, `-I <dir>`
+  - `ruby`: `-c`, `-w`, `-I <dir>`
+  - `node`: `-c`, `--check`, `--enable-source-maps`, `--no-warnings`, `--test`
 - **Cargo tests:** set `require_libtest_result` to `true` and add the pinned
   `cargo_dependencies` next to `commands`. The command must then be
   `cargo test --offline --locked --lib <filter>`.
@@ -1249,9 +1269,10 @@ top level, which then apply to whichever repository the run uses.
 
 Each result is an `owner check: <id>` validation in the report, with a private receipt in
 `reports/<assignment-id>-owner-checks.json`. Re-audit and `resume --continue-approved` need
-the same unchanged checks as the original run. A Fake run and a run in the primary worktree
-are refused while checks apply. With the macOS VM or WSL route, use a path that exists in
-the Linux guest.
+the same unchanged checks as the original run. A Fake run, a run in the primary worktree and
+a run with `--allow-dirty-primary` are refused while checks apply. On the macOS VM bridge,
+only `--owner-checks <guest-path>` works, and other host sources stop the command. On the WSL
+route, use a path that exists in the Linux guest.
 
 A check that runs a script from the repository uses the candidate's version, which the
 Worker can edit. Keep such scripts outside the assigned paths, or review their changes.

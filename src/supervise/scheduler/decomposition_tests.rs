@@ -6177,6 +6177,7 @@ fn run_owner_checks_case(case: OwnerCheckCase) -> Result<()> {
     let run_id = format!("owner-checks-{case:?}").to_lowercase();
     let mut options = test_options(&repo, &run_id);
     options.runtime = SupervisorRuntime::Codex;
+    options.allow_dirty_primary = false;
     let _owner_checks = owner_checks::bind(&repo, Some(&policy))?.context("owner checks")?;
     let launches = Mutex::new(Vec::new());
     let external_runner =

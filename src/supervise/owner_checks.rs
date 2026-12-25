@@ -8,6 +8,10 @@
 //! run fails closed.
 use super::*;
 use crate::{
+    artifacts::{
+        repository_authenticator_key_only,
+        state_auth::{AuthenticationDomain, AuthenticationTag},
+    },
     merge::held_out::{CargoDependencies, CommandObservation, CommandObservationStatus},
     safe_state::BoundedRegularReader,
 };
@@ -20,6 +24,8 @@ const POLICY_VERSION: u32 = 1;
 const RECEIPT_VERSION: u32 = 1;
 const BINDING_ARTIFACT: &str = "owner-checks/binding.json";
 const MAX_BINDING_BYTES: usize = 1024 * 1024;
+const BINDING_TAG_DOMAIN: AuthenticationDomain =
+    AuthenticationDomain::new(b"MACO\0owner-checks-binding\0v1\0");
 #[cfg(unix)]
 const MAX_POLICY_BYTES: u64 = 65_536;
 #[cfg(unix)]
@@ -30,9 +36,128 @@ const MAX_ARGS: usize = 32;
 const MAX_ARGV_BYTES: usize = 4096;
 /// Time for one command when the run has no duration limit.
 const MAX_COMMAND_SECONDS: u64 = 600;
-const SHELLS: [&str; 7] = ["sh", "bash", "zsh", "dash", "fish", "ksh", "ash"];
 /// Programs that run another program named by their arguments or by `argv[0]`.
-const WRAPPERS: [&str; 4] = ["env", "busybox", "toybox", "coreutils"];
+const WRAPPERS: [&str; 9] = [
+    "env",
+    "busybox",
+    "toybox",
+    "coreutils",
+    "timeout",
+    "nice",
+    "xargs",
+    "stdbuf",
+    "setsid",
+];
+
+/// Shells and script interpreters with the only options that they may get before
+/// the script file. Any other option is refused, because it could carry code.
+struct Interpreter {
+    names: &'static [&'static str],
+    /// One-letter options without a value.
+    flags: &'static str,
+    /// One-letter options with a value, attached or in the next argument.
+    valued: &'static str,
+    /// The option that names an installed module instead of a script file.
+    module: Option<char>,
+    long: &'static [&'static str],
+}
+
+const INTERPRETERS: [Interpreter; 6] = [
+    Interpreter {
+        names: &[
+            "sh", "bash", "zsh", "dash", "fish", "ksh", "ash", "csh", "tcsh", "mksh",
+        ],
+        // Syntax check, errexit, nounset and xtrace.
+        flags: "neux",
+        valued: "",
+        module: None,
+        long: &[],
+    },
+    Interpreter {
+        // `-e` is an abbreviation of `-EncodedCommand` here.
+        names: &["pwsh"],
+        flags: "",
+        valued: "",
+        module: None,
+        long: &[],
+    },
+    Interpreter {
+        names: &["python"],
+        flags: "bBEIOPqsSuv",
+        valued: "WX",
+        module: Some('m'),
+        long: &[],
+    },
+    Interpreter {
+        names: &["perl"],
+        flags: "ctTwWX",
+        valued: "I",
+        module: None,
+        long: &[],
+    },
+    Interpreter {
+        names: &["ruby"],
+        flags: "cw",
+        valued: "I",
+        module: None,
+        long: &[],
+    },
+    Interpreter {
+        names: &["node", "nodejs"],
+        flags: "c",
+        valued: "",
+        module: None,
+        long: &["--check", "--enable-source-maps", "--no-warnings", "--test"],
+    },
+];
+
+impl Interpreter {
+    /// Whether the arguments name a script file or module, without inline code.
+    fn runs_a_script(&self, arguments: &[String]) -> bool {
+        let mut arguments = arguments.iter();
+        while let Some(argument) = arguments.next() {
+            if !argument.starts_with(['-', '+']) {
+                return true;
+            }
+            if self.long.contains(&argument.as_str()) {
+                continue;
+            }
+            let Some(options) = argument.strip_prefix('-').filter(|o| !o.is_empty()) else {
+                return false;
+            };
+            for (index, option) in options.char_indices() {
+                if self.flags.contains(option) {
+                    continue;
+                }
+                let is_module = self.module == Some(option);
+                if !is_module && !self.valued.contains(option) {
+                    return false;
+                }
+                let attached = index + option.len_utf8() < options.len();
+                if !attached && arguments.next().is_none() {
+                    return false;
+                }
+                if is_module {
+                    return true;
+                }
+                break;
+            }
+        }
+        false
+    }
+}
+
+/// Whether `name` is `program`, possibly with a version such as `python3.12`,
+/// `ksh93` or `bash-5.2`.
+fn is_program(name: &str, program: &str) -> bool {
+    name.strip_prefix(program).is_some_and(|version| {
+        version.is_empty()
+            || version
+                .strip_prefix('-')
+                .unwrap_or(version)
+                .starts_with(|first: char| first.is_ascii_digit())
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -223,6 +348,54 @@ fn find_source(
         }
     }
     Ok(None)
+}
+
+/// Refuse a command that would cross the macOS VM bridge without its owner checks.
+/// The bridge sends only the arguments, so the environment and the files of the
+/// host never reach [`bind`] in the guest. `arguments` are the normalized ones.
+pub(crate) fn require_bridgeable_source(
+    arguments: &[OsString],
+    environment: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<()> {
+    use clap::CommandFactory;
+    let native = environment("MARS_MACOS_NO_VM_BRIDGE")
+        .is_some_and(|value| ["1", "true", "yes"].iter().any(|yes| value == *yes));
+    if native || !crate::macos_vm_bridge::should_bridge_args(arguments) {
+        return Ok(());
+    }
+    // The bridge adds required options later, so an incomplete command is normal.
+    // Arguments that do not parse at all are refused by the guest.
+    let matches = crate::cli::Cli::command()
+        .ignore_errors(true)
+        .try_get_matches_from(arguments)?;
+    let Some((name, command)) = matches.subcommand() else {
+        return Ok(());
+    };
+    let binds_checks = match name {
+        "run" | "re-audit" => true,
+        "resume" => matches!(
+            command.try_get_one::<bool>("continue_approved"),
+            Ok(Some(true))
+        ),
+        _ => false,
+    };
+    if !binds_checks || command.contains_id("owner_checks") {
+        return Ok(());
+    }
+    if let Some(source) = find_source(None, environment)? {
+        let origin = match source.origin {
+            Origin::Environment => CONFIG_ENVIRONMENT,
+            _ => "the default owner checks file",
+        };
+        bail!(
+            "{origin} ({}) is configured on this macOS host, but it does not cross the macOS VM \
+             bridge, so the owner checks would not run; pass --owner-checks <FILE> with a path \
+             that exists in the Linux guest, or unset {CONFIG_ENVIRONMENT} and remove the default \
+             file if no owner checks are intended",
+            source.path.display()
+        );
+    }
+    Ok(())
 }
 
 /// A user directory such as `/dev/null` holds no configuration either.
@@ -416,33 +589,28 @@ fn validate_argv(argv: &[String]) -> Result<()> {
     refuse_wrapper(program, argv)
 }
 
-/// A check is one direct program. A shell may run a script file, but it may not
-/// take code from its arguments or from standard input.
+/// A check is one direct program. A shell or script interpreter may run a script
+/// file, but it may not take code from its arguments or from standard input.
 fn refuse_wrapper(program: &Path, argv: &[String]) -> Result<()> {
     let name = program
         .file_name()
         .and_then(OsStr::to_str)
         .context("argv[0] has no UTF-8 file name")?;
     ensure!(
-        !WRAPPERS.contains(&name),
+        !WRAPPERS.iter().any(|wrapper| is_program(name, wrapper)),
         "'{name}' runs another program; name that program directly"
     );
-    if SHELLS.contains(&name) {
-        let script = argv[1..]
+    let interpreter = INTERPRETERS.iter().find(|interpreter| {
+        interpreter
+            .names
             .iter()
-            .position(|arg| !arg.starts_with(['-', '+']));
-        // Only the options for syntax check, errexit, nounset and xtrace.
-        let options_are_plain = argv[1..]
-            .iter()
-            .take(script.unwrap_or_default())
-            .all(|option| {
-                option.len() > 1
-                    && option.starts_with('-')
-                    && option[1..].bytes().all(|flag| b"neux".contains(&flag))
-            });
+            .any(|program| is_program(name, program))
+    });
+    if let Some(interpreter) = interpreter {
         ensure!(
-            script.is_some() && options_are_plain,
-            "'{name}' may only run a script file, without -c or other inline code"
+            interpreter.runs_a_script(&argv[1..]),
+            "'{name}' may only run a script file with plain options, without -c or other inline \
+             code"
         );
     }
     Ok(())
@@ -524,6 +692,7 @@ pub(super) fn require_supported_run(
     repo: &Path,
     runtime: SupervisorRuntime,
     primary_worktree: bool,
+    allow_dirty_primary: bool,
 ) -> Result<()> {
     let Some(bound) = captured_binding() else {
         return Ok(());
@@ -540,14 +709,48 @@ pub(super) fn require_supported_run(
         !primary_worktree,
         "owner checks need an isolated worktree, not the primary worktree"
     );
+    ensure!(
+        !allow_dirty_primary,
+        "owner checks need a clean primary worktree; run without --allow-dirty-primary"
+    );
     Ok(())
 }
 
-pub(super) fn archive_current(writer: &mut ArtifactRunWriter) -> Result<()> {
+/// The checks that a run started with.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BindingRecord {
+    run_id: String,
+    identity: Identity,
+}
+
+/// The tag covers the exact payload text, not a re-encoded value.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SignedBinding {
+    payload: String,
+    tag: AuthenticationTag,
+}
+
+fn signed_binding(repo: &Path, run_id: &RunId, identity: &Identity) -> Result<SignedBinding> {
+    let payload = serde_json::to_string(&BindingRecord {
+        run_id: run_id.as_str().to_string(),
+        identity: identity.clone(),
+    })?;
+    let tag =
+        repository_authenticator_key_only(repo)?.sign(BINDING_TAG_DOMAIN, payload.as_bytes())?;
+    Ok(SignedBinding { payload, tag })
+}
+
+pub(super) fn archive_current(
+    writer: &mut ArtifactRunWriter,
+    repo: &Path,
+    run_id: &RunId,
+) -> Result<()> {
     if let Some(bound) = captured_binding() {
         writer.write_json(
             BINDING_ARTIFACT,
-            &bound.identity,
+            &signed_binding(repo, run_id, &bound.identity)?,
             ArtifactFileDisposition::PrivateEvidence,
         )?;
     }
@@ -556,7 +759,8 @@ pub(super) fn archive_current(writer: &mut ArtifactRunWriter) -> Result<()> {
 
 /// Work that continues a run must keep the checks which that run started with.
 /// The archived record only adds this requirement. It never supplies a command
-/// or a path, because it is stored inside the repository.
+/// or a path, because it is stored inside the repository. Its tag shows a change.
+/// A removed record is only noticed by the manifest of a finalized source run.
 pub(super) fn require_continued(repo: &Path, run_id: &RunId) -> Result<()> {
     let run_dir = crate::artifacts::run_dir(repo, RunArtifactFamily::Supervise, run_id);
     let record = BoundedRegularReader::read_relative_optional(
@@ -564,23 +768,40 @@ pub(super) fn require_continued(repo: &Path, run_id: &RunId) -> Result<()> {
         BINDING_ARTIFACT,
         MAX_BINDING_BYTES as u64,
     )?;
-    require_archived(record.as_deref())
+    require_archived(repo, run_id, record.as_deref())
 }
 
-pub(super) fn require_continued_from_writer(writer: &ArtifactRunWriter) -> Result<()> {
+pub(super) fn require_continued_from_writer(
+    writer: &ArtifactRunWriter,
+    repo: &Path,
+    run_id: &RunId,
+) -> Result<()> {
     let record =
         writer.read_optional_authenticated(Path::new(BINDING_ARTIFACT), MAX_BINDING_BYTES)?;
-    require_archived(record.as_deref())
+    require_archived(repo, run_id, record.as_deref())
 }
 
-fn require_archived(record: Option<&[u8]>) -> Result<()> {
+fn require_archived(repo: &Path, run_id: &RunId, record: Option<&[u8]>) -> Result<()> {
     let Some(record) = record else {
         return Ok(());
     };
-    let archived: Identity =
+    let signed: SignedBinding =
         serde_json::from_slice(record).context("the archived owner checks are invalid")?;
+    repository_authenticator_key_only(repo)?
+        .verify_tag(BINDING_TAG_DOMAIN, signed.payload.as_bytes(), &signed.tag)
+        .context("the archived owner checks are not authentic")?;
+    let archived: BindingRecord =
+        serde_json::from_str(&signed.payload).context("the archived owner checks are invalid")?;
     ensure!(
-        captured_binding().is_some_and(|bound| bound.identity == archived),
+        archived.run_id == run_id.as_str(),
+        "the archived owner checks belong to another run"
+    );
+    require_same_checks(&archived.identity)
+}
+
+fn require_same_checks(archived: &Identity) -> Result<()> {
+    ensure!(
+        captured_binding().is_some_and(|bound| bound.identity == *archived),
         "this run started with owner checks that are now missing or changed; pass the same \
          unchanged --owner-checks file or start a new run"
     );
@@ -746,26 +967,40 @@ pub(super) fn check_candidate(
     report: &mut OrchestratorReviewReport,
 ) -> bool {
     let assignment = &preflight.assignment;
-    let Some(bound) = captured_binding().filter(|_| assignment.phase == AssignmentPhase::Execution)
-    else {
+    gate(assignment, report, |bound| {
+        let mut receipt = Receipt::unknown(
+            &context.options.run_id,
+            &assignment.id,
+            &bound.identity,
+            candidate,
+        );
+        let checked = retain(context, &receipt)
+            .and_then(|()| bound.run(context, preflight, candidate, &mut receipt));
+        if let Err(error) = checked {
+            receipt.error = Some(format!("{error:#}"));
+        }
+        // A result that cannot be stored cannot support acceptance.
+        if let Err(error) = retain(context, &receipt) {
+            receipt.error = Some(format!("the receipt could not be stored: {error:#}"));
+        }
+        receipt
+    })
+}
+
+/// Apply the result of `check` where checks are due. A failed report is already
+/// rejected and keeps its own failure class, evidence and next action.
+fn gate(
+    assignment: &OrchestratorAssignment,
+    report: &mut OrchestratorReviewReport,
+    check: impl FnOnce(&BoundOwnerChecks) -> Receipt,
+) -> bool {
+    if assignment.phase != AssignmentPhase::Execution || report_failed(report) {
+        return true;
+    }
+    let Some(bound) = captured_binding() else {
         return true;
     };
-    let mut receipt = Receipt::unknown(
-        &context.options.run_id,
-        &assignment.id,
-        &bound.identity,
-        candidate,
-    );
-    let checked = retain(context, &receipt)
-        .and_then(|()| bound.run(context, preflight, candidate, &mut receipt));
-    if let Err(error) = checked {
-        receipt.error = Some(format!("{error:#}"));
-    }
-    // A result that cannot be stored cannot support acceptance.
-    if let Err(error) = retain(context, &receipt) {
-        receipt.error = Some(format!("the receipt could not be stored: {error:#}"));
-    }
-    receipt.report(&assignment.assigned_paths, report)
+    check(&bound).report(&assignment.assigned_paths, report)
 }
 
 impl BoundOwnerChecks {
@@ -787,6 +1022,7 @@ impl BoundOwnerChecks {
             context.repo,
             context.options.runtime,
             context.execution_target.is_some(),
+            context.options.allow_dirty_primary,
         )?;
         let candidate = candidate.context("the candidate evidence is missing")?;
         let lease = preflight

@@ -202,8 +202,8 @@ pub struct OwnerQuestion {
 }
 
 impl OwnerQuestion {
-    /// Bound the text and refuse control characters, since it is shown to the
-    /// owner as it is.
+    /// Bound the text and refuse control and invisible characters, since it is
+    /// shown to the owner as it is.
     fn validated(self) -> Result<Self> {
         let options = self
             .options
@@ -235,11 +235,30 @@ fn owner_text(field: &str, text: &str, max_bytes: usize) -> Result<String> {
     if text.chars().any(char::is_control) {
         bail!("needs_owner {field} contains a control character");
     }
+    if text.chars().any(is_invisible_format) {
+        bail!("needs_owner {field} contains an invisible or text direction character");
+    }
     let text = text.trim();
     if text.is_empty() {
         bail!("needs_owner {field} is empty");
     }
     Ok(text.to_string())
+}
+
+/// Line and paragraph separators, zero-width characters and direction controls.
+/// They can split a line, hide a difference or reorder what the owner reads.
+fn is_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2028}'
+            | '\u{2029}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{061c}'
+            | '\u{feff}'
+    )
 }
 
 /// The typed error of a provider that asked the owner instead of planning.
@@ -5848,6 +5867,38 @@ mod tests {
             );
             let prompt = provider.calls()[0].prompt.render();
             assert_eq!(prompt.contains("needs_owner"), may_ask);
+        }
+    }
+
+    #[test]
+    fn an_owner_question_has_no_invisible_characters() {
+        let question = |question: &str, reason: &str, option: &str| {
+            OwnerQuestion {
+                question: question.to_string(),
+                reason: Some(reason.to_string()),
+                options: vec!["alpha".to_string(), option.to_string()],
+            }
+            .validated()
+        };
+        question("Which \u{3b1}?", "Zwei M\u{f6}glichkeiten.", "\u{30ac}").expect("plain text");
+        for ch in [
+            '\u{2028}', '\u{2029}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{200e}',
+            '\u{200f}', '\u{61c}', '\u{200b}', '\u{200d}', '\u{feff}', '\u{2060}', '\u{85}',
+        ] {
+            // At the edges as well, where trimming must not hide it.
+            for text in [format!("al{ch}pha"), format!("alpha{ch}"), ch.to_string()] {
+                for (field, result) in [
+                    ("question", question(&text, "reason", "beta")),
+                    ("reason", question("Which?", &text, "beta")),
+                    ("option", question("Which?", "reason", &text)),
+                ] {
+                    let error = result.expect_err("refused").to_string();
+                    assert!(
+                        error.starts_with(&format!("needs_owner {field} contains")),
+                        "{text:?}: {error}"
+                    );
+                }
+            }
         }
     }
 
