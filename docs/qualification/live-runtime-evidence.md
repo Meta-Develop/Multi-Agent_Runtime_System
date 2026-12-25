@@ -687,7 +687,7 @@ via `python3 -m unittest discover -s . -p 'test_*.py'`.
    - `parse_broker_http_request` (`src/runtime_adapter/claude.rs:2446,2554-2571`) collects every `tools[].name` into `declared_tools`, including `"DeferredToolPlaceholder"`.
    - `ClaudeParentBroker::handle_http` (`src/runtime_adapter/claude.rs:1142,1198-1215`) checks `request.declared_tools.iter().all(|tool| allowed_tools.contains(&tool.as_str()))` against `ClaudeBrokerBinding::allowed_tools()` (`src/runtime_adapter/claude.rs:975-981`), which returns only `CLAUDE_NATIVE_TOOLS` (`["Read", "Glob", "Grep", "Edit", "Write"]`, `line 49`) or `CLAUDE_READ_ONLY_TOOLS` (`["Read", "Glob", "Grep"]`, `line 50`).
    - Because `"DeferredToolPlaceholder"` is not in `allowed_tools`, `handle_http` returns `Err("Claude broker refused an unqualified model or tool set")` (`line 1214`) without forwarding upstream. The capture relay loop in `ClaudeManagedRelay::start` (`src/runtime_adapter/claude.rs:1574-1594`) converts any `Err` into `HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n` (`line 1593`), causing Claude Code to retry 10 times (~183–206 s per invocation) and fail every turn.
-   - Note: `ClaudeBrokerWitness::summarize` (`src/runtime_adapter/claude.rs:2588,2629-2639`) applies the same `declared_tools` allowlist check during witness verification, so any fix admitting the non-executable `DeferredToolPlaceholder` declaration (while keeping `parse_broker_sse_with_tools` strict so `"DeferredToolPlaceholder"` can never be invoked as a `tool_use` block) must cover both `ClaudeParentBroker::handle_http` and `ClaudeBrokerWitness::summarize`.
+   - Note: `ClaudeWholeCallWitness::summarize` (`src/runtime_adapter/claude.rs:2588,2629-2639`) applies the same `declared_tools` allowlist check during witness verification, so any fix admitting the non-executable `DeferredToolPlaceholder` declaration (while keeping `parse_broker_sse_with_tools` strict so `"DeferredToolPlaceholder"` can never be invoked as a `tool_use` block) must cover both `ClaudeParentBroker::handle_http` and `ClaudeWholeCallWitness::summarize`.
 
 ### Probe 2: Multi-Workstream Variable-Depth Execution (`#829`, `#830`, `#1093`, `#693`)
 
@@ -699,7 +699,106 @@ Defect 9 first.
 
 ### Updated Open Gates After `26573fa3`
 
-- End-to-end live managed writable Claude Code single-workstream execution, diff acceptance, independent audit, and usage settlement (`#693`, `#1222`, `#1117`) — Defects 1–8 are all resolved and verified live; now blocked on **Defect 9** (`ClaudeParentBroker::handle_http` and `ClaudeBrokerWitness::summarize` in `src/runtime_adapter/claude.rs:1198-1215,1593,2629-2639` rejecting Claude Code `2.1.352`'s synthetic `DeferredToolPlaceholder` declaration with HTTP `502 Bad Gateway`).
+- End-to-end live managed writable Claude Code single-workstream execution, diff acceptance, independent audit, and usage settlement (`#693`, `#1222`, `#1117`) — Defects 1–8 are all resolved and verified live; now blocked on **Defect 9** (`ClaudeParentBroker::handle_http` and `ClaudeWholeCallWitness::summarize` in `src/runtime_adapter/claude.rs:1198-1215,1593,2629-2639` rejecting Claude Code `2.1.352`'s synthetic `DeferredToolPlaceholder` declaration with HTTP `502 Bad Gateway`).
 - End-to-end live multi-workstream variable-depth execution under `depth_decision.mode == "applied"` (`#829`, `#830`, `#1093`) — blocked on Defect 9 for Claude Code.
 - End-to-end live macOS host -> `mars-linux` bridge Claude Code qualification (`#1222`, `#1117`, `#693`) — blocked on Defect 9.
+- End-to-end live managed writable Gemini CLI execution (`#693`) — still requires explicit pinned Node/Gemini bootstrap operator environment variables.
+
+## 2026-12-26 Live Qualification (`ab912249`)
+
+Follow-up bounded live Linux qualification executed against a clean `mars 0.4.0`
+build at commit `ab912249` (`ab91224920ab821f4c9ae4a00a4699c6c54290aa`,
+`source_state=clean`) on the Linux guest `/usr/local/bin/mars` binary,
+verifying the Defect 9 fix (`is_deferred_tool_placeholder_declaration` admitting
+Claude Code `2.1.352`'s synthetic non-callable `DeferredToolPlaceholder`
+declaration in `parse_broker_http_request` while keeping `CLAUDE_NATIVE_TOOLS`,
+`CLAUDE_READ_ONLY_TOOLS`, and SSE `tool_use` strict) alongside Defects 1–8
+(`#693`, `#1222`, `#1117`, `#829`, `#830`, `#1093`).
+
+### Build and Environment Parity
+
+| Field | Observed Value |
+| --- | --- |
+| Date | `2026-12-26` |
+| MARS version (guest) | `mars 0.4.0` (`package_version=0.4.0`, `source_revision=ab91224920ab821f4c9ae4a00a4699c6c54290aa`, `source_state=clean`) |
+| Guest OS / Kernel | Ubuntu 26.04.1 LTS, `Linux 7.0.0-48-generic #48-Ubuntu SMP PREEMPT_DYNAMIC aarch64` |
+| Guest Claude Code CLI | `2.1.352 (Claude Code)`, canonical `/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe` |
+| `mars doctor` (delegated scope) | `has_failures: false`, `storage.has_failures: false` under `systemd-run --user --scope --quiet -p Delegate=yes` |
+| Managed OAuth readiness | Verified valid (~3.05 h remaining on access token, ~468.83 h on refresh token; no secrets logged) |
+| Guest ambient `umask` | `0002` (kept unmodified during `mars run`) |
+| Isolation | Disposable Git repository created under `umask 022` (`calc.py`, `test_calc.py`, `.gitignore`) and dedicated `0700` state/runtime directories with `0600` `machine-global.json` under `/run/user/<uid>/`; all scratch directories removed after capture with zero residual `/tmp/mars-review-lens-*` directories or `live-qual-ab91` systemd units |
+
+### Probe 1: Single-Workstream Claude Code Managed Writable Run (`#693`, `#1117`, `#1222`)
+
+Target repository: clean two-file Python repository (`calc.py`, `test_calc.py`,
+`.gitignore`) with a single-fragment goal asking to add
+`clamp(value, low, high)` (returning `max(low, min(value, high))` and raising
+`ValueError` if `low > high`), add unit tests in `test_calc.py`, and validate
+via `python3 -m unittest discover -s . -p 'test_*.py'`.
+
+#### Offline Plan Check (`mars plan --from-goal`)
+
+- Exit code: `0`
+- `coverage_gaps`: `null`
+- `max_depth`: `2`, `max_child_assignments`: `1`, `max_gate_corrections`: `2`
+- `coordination_topology`: `caller_selected_coordination_depth: false`, `derived_coordination_depth: 1`, `planned_max_depth: 2`
+- `depth_decision`: `mode: "applied"`, `input_source: "goal_spec_workstream_capacity_prior"`, `plan_coordination_depth: 1`, `decision: { kind: "selected", depth: 1, coordinators: 0, workers: 1, cost_tokens: 460000 }`
+- `task_routing_assessment.features`: `independent_groups: 1`, `scope_paths: 2`, `scope_modules: 0`, `risk: 580`, `complexity: 1900`, `horizon: 1760`, `context_tokens: 2200`
+
+#### Live Run (`qual-claude-ab91-single`)
+
+- Command: `systemd-run --user --scope --quiet -p Delegate=yes /usr/local/bin/mars run --runtime claude-code --only-runtime claude-code --runtime-bin /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe --repo <scratch-repo> --run-id qual-claude-ab91-single --from-goal <goal-single.md> --machine-global-config <machine-global.json> --machine-global-runtime-root-id runtime --json` under ambient `umask 0002`
+- `mars run` exit code: `1` (`Error: supervise run failed`)
+- `mars collect` exit code: `1` (`Error: supervise run failed`)
+- `run_lifecycle`: `"finalized"`, `status`: `"failed"`, `success`: `false`, `accepted`: `false`, `rejected`: `true`, `publishable`: `false`, `follow_up_cascade_success`: `false`, `usage_complete`: `false`, `cost_complete`: `false`, `run_budget.elapsed_seconds`: `118`
+- Assignment traceability: 1 assignment (`assignment-001`, `role: "worker"`, `depth: 2`, `spec_fragment_ids: ["fragment-001"]`, `assigned_paths: ["calc.py", "test_calc.py"]`, `produced_changed_paths: []`, `report_status: "failed"`)
+- Resolved role models and efforts (`role_economics_profile.execution.role_bindings`):
+  - `supervisor`, `gate_classifier`, `auditor`: `claude-sonnet-5-6` / `high` (`runtime_catalog_resolved`)
+  - `worker`: `claude-haiku-5-5` / `low` (`assignment_specific`)
+  - `child_orchestrator`: `runtime_default_resolved` (`resolved_model: null`, `resolved_reasoning_effort: null`)
+- Contained Claude Code invocations (all 4 passed the local parent broker with **zero HTTP 502 responses**, executed real upstream Anthropic API turns with the exact resolved models, exited with `exit_code: 0`, and passed `target_process_tree: verified_empty`, `target_side_effects: verified`, `quiescence_verified: true`, `environment_failures: []`, `sandbox_denials: []`):
+  - `assignment-001.attempt-1` (worker, `claude-haiku-5-5` / `low`): `exit_code: 0`, `duration_ms: 20199`, `num_turns: 1`, `run_budget` charge `13491` tokens (`input_tokens: 2`, `cache_creation_input_tokens: 11805`, `cache_read_input_tokens: 0`, `output_tokens: 1684`, `thinking_tokens: 1302`), `status: "failed"`, `error: "Claude native identity and usage coverage is incomplete for this invocation"`. The Worker reported blocked before any edit or validation because no shell tool was available to invoke the bound `journal-append --observe-changes -- true` baseline or `python3 -m unittest`.
+  - `assignment-001-review-auditor-lens-0.attempt-1` (`parent-acceptance`, `claude-sonnet-5-6` / `high`): `exit_code: 0`, `duration_ms: 31999`, `num_turns: 3` (including native `Read` tool calls), `run_budget` charge `265073` tokens (`input_tokens: 6`, `cache_creation_input_tokens: 96702`, `cache_read_input_tokens: 164811`, `output_tokens: 3554`, `thinking_tokens: 2058`), `status: "failed"`, `error: "Claude native identity and usage coverage is incomplete for this invocation"`.
+  - `assignment-001-review-auditor-lens-1.attempt-2` (`output-only`, `claude-sonnet-5-6` / `high`): `exit_code: 0`, `duration_ms: 33456`, `num_turns: 3` (including native `Read` tool calls), `run_budget` charge `152725` tokens, `status: "failed"`, `error: "Claude native identity and usage coverage is incomplete for this invocation"`.
+  - `assignment-001-review-auditor-lens-2.attempt-3` (`diff-only`, `claude-sonnet-5-6` / `high`): `exit_code: 0`, `duration_ms: 15399`, `num_turns: 1`, `run_budget` charge `8907` tokens (`input_tokens: 2`, `cache_creation_input_tokens: 5121`, `cache_read_input_tokens: 2690`, `output_tokens: 1094`, `thinking_tokens: 578`), `status: "failed"`, `error: "Claude native identity and usage coverage is incomplete for this invocation"`.
+  - Note: All three `claude-sonnet-5-6` auditor lenses printed a non-fatal CLI stderr warning `[claude-code:unrecognized_model] {"model":"claude-sonnet-5-6","query_source":"sdk"}` while Anthropic still served `claude-sonnet-5-6` cleanly.
+- Review lens aggregate & gate denial:
+  - `review_lens_aggregate`: `decision: "procedural_failure"`, `required_accepts: 3`, `validated_accepts: 0`, `rejected_lenses: 0`, `procedural_failures: 3` (`parent-acceptance`, `output-only`, and `diff-only` all `effective_verdict: "procedural_failure"`).
+  - `gate_denials[0]`: `reason: { family: "auditor_repair", rejection: "evidence_quality" }`, `retryability: "retry_after_correction"`, `correction_correlation_id: "assignment-001-gate-1"`, `route: "child_controller"`, `next_safe_operation: "evidence_only_reaudit"`.
+- Usage, diff, and patch evidence:
+  - `run_budget.consumed.tokens`: `440196` (`worker: 13491`, `auditor: 426705`), `usage_complete: false`, `cost_complete: false`, `reasons: ["missing_pricing", "estimated_provider_usage"]`.
+  - `role_usage` / `review_lens_usage`: `not_process_observable` because `ClaudeNativeEvidence::complete()` returned `false` on every invocation.
+  - `files_changed: []`, `validation_results: []`, `assignment-001.candidate.patch`: `0` bytes (`sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`, empty diff OID `e69de29bb2d1d6434b8b29ae775ad8c2e48c5391`).
+  - `machine-global status` after run: `claims: []`, `retention_operations`: 4 quarantined external output staging files (removed with scratch cleanup).
+
+#### Regressions Verified Fixed on `ab912249`
+
+1. **Defects 1–8 remain fixed**: Ambient `umask 0002`, staged-output confinement proof, 327.2 MiB native binary capture, parent relay `0700` directory, `--setting-sources=`, `PrivateUsers=yes` helper validation, and `0700`/`0600` review-lens workspace controls all passed cleanly.
+2. **Defect 9 verified fixed**: `is_deferred_tool_placeholder_declaration` admitted Claude Code `2.1.352`'s synthetic `DeferredToolPlaceholder` declaration at `ClaudeParentBroker::handle_http` with zero HTTP `502` responses across all 4 live invocations, enabling real upstream Anthropic API execution for both the writable Worker (`claude-haiku-5-5`) and all 3 read-only review auditors (`claude-sonnet-5-6`).
+
+#### New Production Defects Identified in Probe 1
+
+10. **`collect_native_stream_with_tools` rejects Claude Code `2.1.352`'s `system:status` and `system:thinking_tokens` stream events as `UnknownStreamEvent`, poisoning `ClaudeNativeEvidence::complete()` on every live invocation (`src/runtime_adapter/claude.rs:2926-2928,3594-3637`, `src/external_agent.rs:14996-15006`)**:
+    - During every live turn, Claude Code `2.1.352` emits `{"type":"system","subtype":"status","status":"requesting",...}` and `{"type":"system","subtype":"thinking_tokens","estimated_tokens":...,...}` events on its `stream-json` stdout.
+    - `collect_native_stream_with_tools` (`src/runtime_adapter/claude.rs:3594-3637`) only matches `Some("system") if subtype == Some("init")` (`line 3595`) and routes all other `system` subtypes to `_ => collector.fail(ClaudeCoverageFailure::UnknownStreamEvent)` (`line 3635`).
+    - Because `failures` is non-empty, `ClaudeNativeEvidence::complete()` (`src/runtime_adapter/claude.rs:2926-2928`) unconditionally returns `false` even when `exit_code == 0` and all message/usage/witness checks succeed, causing `src/external_agent.rs:14996-15006` to record `"Claude native identity and usage coverage is incomplete for this invocation"`, mark all 4 invocations `status: "failed"`, and force `usage_complete: false`.
+11. **Writable Claude Code Workers have no shell tool in `CLAUDE_NATIVE_TOOLS`, while the Worker prompt contract mandates shell invocation of `journal-append --observe-changes -- true` and validation commands (`src/runtime_adapter/claude.rs:49,521-542`, `src/supervise/prompts.rs:224,243-263`)**:
+    - `CLAUDE_NATIVE_TOOLS` (`src/runtime_adapter/claude.rs:49`) and `immutable_argument_template` (`src/runtime_adapter/claude.rs:521-542`) restrict writable Claude Code Workers to `--tools Read,Glob,Grep,Edit,Write --allowedTools Read,Glob,Grep,Edit,Write` (omitting `Bash`).
+    - `worker_execution_journal_prompt_contract` (`src/supervise/prompts.rs:243-263`) unconditionally instructs every writable Worker to start every attempt by executing the parent-bound `journal-append --observe-changes -- true` baseline and to run shell validation commands (`python3 -m unittest ...`) through `journal-append`.
+    - Because the Worker has no shell tool to invoke `journal-append` or run tests, it immediately stops before inspecting, editing, or validating any file (`files_changed: []`, empty candidate patch).
+
+### Probe 2: Multi-Workstream Variable-Depth Execution (`#829`, `#830`, `#1093`, `#693`)
+
+Skipped on `ab912249`: Probe 1 established that **Defect 10** deterministically
+causes `ClaudeNativeEvidence::complete()` to fail on every live Claude Code
+`2.1.352` invocation (`usage_complete: false`, `procedural_failure` on all
+auditor lenses) and **Defect 11** prevents writable Claude Code Workers from
+executing the mandatory `journal-append` baseline or validation commands. Live
+multi-workstream execution requires fixing Defects 10 and 11 first.
+
+### Updated Open Gates After `ab912249`
+
+- End-to-end live managed writable Claude Code single-workstream execution, diff acceptance, independent audit, and usage settlement (`#693`, `#1222`, `#1117`) — Defects 1–9 are all resolved and verified live (real upstream Anthropic API execution succeeded for both worker and auditors); now blocked on **Defect 10** (`collect_native_stream_with_tools` in `src/runtime_adapter/claude.rs:3594-3637` rejecting `system:status` and `system:thinking_tokens` as `UnknownStreamEvent`) and **Defect 11** (`CLAUDE_NATIVE_TOOLS` in `src/runtime_adapter/claude.rs:49,521-542` omitting a shell tool required by `worker_execution_journal_prompt_contract` in `src/supervise/prompts.rs:243-263`).
+- End-to-end live multi-workstream variable-depth execution under `depth_decision.mode == "applied"` (`#829`, `#830`, `#1093`) — blocked on Defects 10 and 11 for Claude Code.
+- End-to-end live macOS host -> `mars-linux` bridge Claude Code qualification (`#1222`, `#1117`, `#693`) — blocked on Defects 10 and 11.
 - End-to-end live managed writable Gemini CLI execution (`#693`) — still requires explicit pinned Node/Gemini bootstrap operator environment variables.
