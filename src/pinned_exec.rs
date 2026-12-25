@@ -1095,6 +1095,17 @@ impl PinnedDirectExecutable {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn matches_canonical_path(&self, path: &Path) -> bool {
+        path.as_os_str().as_bytes() == self.source.path
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn matches_sha256_hex(&self, expected_hex: &str) -> io::Result<bool> {
+        let expected = decode_sha256_hex(expected_hex.as_bytes())?;
+        Ok(constant_time_eq(&self.source.sha256, &expected))
+    }
+
     pub(crate) fn encode_descriptor(
         &self,
         arguments: &[OsString],
