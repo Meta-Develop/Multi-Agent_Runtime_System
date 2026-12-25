@@ -9,6 +9,13 @@ import {
 import { useInRouterContext, useLocation } from 'react-router-dom'
 import { OverviewContext } from '@/App'
 import PageHeader from '@/components/PageHeader'
+import {
+  BROKERED_PROVIDER,
+  checkVmCamReadiness,
+  hostBrokerSelection,
+  type VmCamReadiness,
+  vmReadinessSummary,
+} from '@/lib/vmCamReadiness'
 import SessionsActions from './SessionsActions'
 import SessionsEvidence from './SessionsEvidence'
 import SessionsSetup from './SessionsSetup'
@@ -153,6 +160,12 @@ function SessionsPage({
   const [verificationTarget, setVerificationTarget] = useState('')
   const [scopeTask, setScopeTask] = useState('')
   const [scopeConfirmed, setScopeConfirmed] = useState(false)
+  const [brokered, setBrokered] = useState(false)
+  const [brokerReadiness, setBrokerReadiness] = useState<VmCamReadiness | null>(
+    null,
+  )
+  const [brokerChecking, setBrokerChecking] = useState(false)
+  const [brokerFailed, setBrokerFailed] = useState(false)
   const issueScope = {
     confirmed: true as const,
     paths: scopePaths
@@ -491,19 +504,24 @@ function SessionsPage({
       !inputValid
     )
       return
+    const broker = brokered ? hostBrokerSelection(brokerReadiness) : null
+    if (brokered && (broker === null || scopedIssue || !limaRoute)) return
     void perform(async () => {
+      const hostBroker = broker ? { host_broker: broker } : {}
       const request: StartRequest =
         mode === 'task'
           ? {
               command: 'start',
               request_id: crypto.randomUUID(),
               task: templateTask(template, task),
+              ...hostBroker,
             }
           : {
               command: 'start',
               request_id: crypto.randomUUID(),
               issue: { owner, repo, number: Number(number) },
               ...(scopedIssue ? { scope: issueScope } : {}),
+              ...hostBroker,
             }
       try {
         if (!verifiedBinding.current) throw new Error('unverified service')
@@ -520,6 +538,28 @@ function SessionsPage({
       await submit(request, binding)
     })
   }
+  const limaRoute =
+    routes?.routes.find((choice) => choice.route.handle === route)
+      ?.route_kind === 'lima'
+  async function checkBroker() {
+    if (!route || brokerChecking) return
+    setBrokerChecking(true)
+    setBrokerFailed(false)
+    setBrokerReadiness(null)
+    try {
+      const readiness = await checkVmCamReadiness(BROKERED_PROVIDER, {
+        handle: route,
+      })
+      if (alive.current) setBrokerReadiness(readiness)
+    } catch {
+      if (alive.current) setBrokerFailed(true)
+    } finally {
+      if (alive.current) setBrokerChecking(false)
+    }
+  }
+  const brokerReady =
+    !brokered ||
+    (limaRoute && !scopedIssue && hostBrokerSelection(brokerReadiness) !== null)
   const chosen = runs.find((run) => run.run_id === selected)
   const routeLabel = routes?.routes.find(
     (choice) => choice.route.handle === route,
@@ -1107,9 +1147,60 @@ function SessionsPage({
                     </p>
                   </>
                 )}
+                {limaRoute && (
+                  <div className="space-y-2" data-testid="host-broker">
+                    <label className="flex items-start gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={brokered}
+                        onChange={(e) => {
+                          setBrokered(e.target.checked)
+                          setBrokerReadiness(null)
+                          setBrokerFailed(false)
+                        }}
+                      />
+                      Run with the Claude Code account selected in this MARS
+                      Desktop (host broker)
+                    </label>
+                    {brokered && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={brokerChecking}
+                          onClick={() => {
+                            void checkBroker()
+                          }}
+                        >
+                          Check host broker readiness
+                        </button>
+                        <p className="text-xs" role="note">
+                          {brokerChecking
+                            ? 'Checking host account, catalog and Lima route…'
+                            : brokerFailed
+                              ? 'Host broker readiness could not be checked. Nothing was started.'
+                              : brokerReadiness
+                                ? vmReadinessSummary(brokerReadiness)
+                                : 'Check readiness before starting. Credentials stay on this Mac; the VM receives only an expiring relay capability for this run.'}
+                        </p>
+                        {scopedIssue && (
+                          <p className="text-xs">
+                            Host-brokered runs need a fresh task or issue goal;
+                            turn off explicit scope.
+                          </p>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
                 <button
                   className="btn btn-primary"
-                  disabled={!connected || !inputValid || !capabilities?.start}
+                  disabled={
+                    !connected ||
+                    !inputValid ||
+                    !capabilities?.start ||
+                    !brokerReady
+                  }
                   type="submit"
                 >
                   Start session

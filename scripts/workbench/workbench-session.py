@@ -360,6 +360,49 @@ def fields(request, allowed):
             "Unknown request fields are refused.")
 
 
+LIMA_CAM_RUN_KEYS = frozenset({"catalog", "relay_port", "relay_token", "relay_deadline_unix_millis"})
+HOST_BROKER_ONLY = ("host_broker_required", "Host-brokered runs cannot resume or re-audit inside the VM "
+                    "without a fresh host relay; start a new run from MARS Desktop.")
+
+
+def validate_lima_cam_run(value, now_millis=None):
+    """Shape-check the Desktop relay packet. The guest mars run verifies the
+    catalog digest and relay admission; this adapter never persists it."""
+    now_millis = int(time.time() * 1000) if now_millis is None else now_millis
+    require(isinstance(value, dict) and set(value) == LIMA_CAM_RUN_KEYS
+            and isinstance(value["catalog"], dict)
+            and type(value["relay_port"]) is int and 0 < value["relay_port"] < 65536
+            and isinstance(value["relay_token"], str)
+            and re.fullmatch(r"[0-9a-f]{64}", value["relay_token"]) is not None
+            and type(value["relay_deadline_unix_millis"]) is int
+            and value["relay_deadline_unix_millis"] > now_millis,
+            "invalid_host_broker", "Host broker attachment is invalid or expired; no run was submitted.")
+    return value
+
+
+def private_runtime_dir():
+    return "/run/user/%d" % os.getuid()
+
+
+def write_private_packet(directory, packet):
+    """Write the relay packet to an exclusive 0600 file on the private runtime
+    tmpfs for systemd to open as the unit's stdin. Callers unlink it."""
+    info = os.lstat(directory)
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) & 0o077 == 0,
+            "runtime_unavailable", "The private runtime directory is unavailable; no run was submitted.")
+    path = os.path.join(directory, "mars-lima-cam-" + uuid.uuid4().hex + ".json")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, canonical(packet).encode())
+    except BaseException:
+        os.close(fd)
+        os.unlink(path)
+        raise
+    os.close(fd)
+    return path
+
+
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=True).encode()).hexdigest()
@@ -2326,7 +2369,7 @@ class Service:
                     "Selected project must match the exact configured service root or explicit operator Inbox mapping.")
             return Inbox(self).refresh() if command == "inbox_scan" else Inbox(self).revision(request)
         if command == "start":
-            fields(request, {"request_id", "task", "issue", "scope"})
+            fields(request, {"request_id", "task", "issue", "scope", "lima_cam_run"})
             return self.enrich(self.start(request))
         action_fields = {
             "questions": {"run_id"}, "preview": {"run_id", "assignment_id"},
@@ -2351,6 +2394,8 @@ class Service:
             require(run_id in self.db["runs"], "unknown_run", "Run is not owned by this service state domain.")
             run = self.db["runs"][run_id]
             if planning_answer:
+                # A planning answer submits a new scoped plan attempt.
+                require(not run.get("host_broker"), *HOST_BROKER_ONLY)
                 questions = QUESTIONS.Questions(self, ACTIONS)
                 status = questions.dispatch(command, request, run)
             elif command in action_fields:
@@ -2360,12 +2405,14 @@ class Service:
             elif command == "status":
                 status = self.observe(run)
             elif command == "review":
+                require(not run.get("host_broker"), *HOST_BROKER_ONLY)
                 assignment = request.get("assignment_id")
                 require(isinstance(assignment, str) and TOKEN.fullmatch(assignment),
                         "invalid_assignment", "An exact source assignment ID is required.")
                 status = self.launch(request, {"kind": "review", "source_run_id": self.native_run_id(run),
                                               "assignment_id": assignment})
             elif command == "retry":
+                require(not run.get("host_broker"), *HOST_BROKER_ONLY)
                 status = self.retry(request, run)
             else:
                 # Persistence is deliberately after stop: full storage cannot
@@ -2392,6 +2439,13 @@ class Service:
     def start(self, request):
         require(("task" in request) != ("issue" in request), "invalid_request",
                 "Provide exactly one operator task or scoped issue.")
+        # The relay packet is a per-dispatch capability, never part of the
+        # idempotent payload or durable state.
+        broker = request.pop("lima_cam_run", None)
+        if broker is not None:
+            require("scope" not in request, "host_broker_scope",
+                    "A host-brokered run needs a fresh task or issue goal; scoped plans are refused.")
+            broker = validate_lima_cam_run(broker)
         if "task" in request:
             task = request["task"]
             require(isinstance(task, str) and task.strip() and "\0" not in task
@@ -2413,7 +2467,7 @@ class Service:
         if "scope" in request:
             require(payload["kind"] == "issue", "invalid_scope", "Submit scope only with an issue reference.")
             payload["scope"] = QUESTIONS.Questions(self, ACTIONS).validate_answer(request["scope"])
-        return self.launch(request, payload)
+        return self.launch(request, payload, broker)
 
     def request_key(self, request, payload):
         key = request.get("request_id")
@@ -2425,7 +2479,7 @@ class Service:
                 "request_id was already used for different input.")
         return key, fingerprint, old
 
-    def launch(self, request, payload):
+    def launch(self, request, payload, broker=None):
         # Equal payloads serialize through lookup and durable reservation without
         # blocking other runs. Request-ID conflicts are rechecked by save().
         with self.store.lock("launch-" + digest(payload) + ".lock"):
@@ -2439,14 +2493,18 @@ class Service:
                 self.run_id = run_id
                 self.load()
                 if existing:
+                    # A replay never re-submits; its new relay packet is dropped.
                     self.remember(key, fingerprint, run_id)
                     self.save()
                     return self.observe(self.db["runs"][run_id])
-                return self.launch_new(payload, key, fingerprint, run_id)
+                return self.launch_new(payload, key, fingerprint, run_id, broker)
 
-    def launch_new(self, payload, key, fingerprint, run_id):
+    def launch_new(self, payload, key, fingerprint, run_id, broker=None):
         self.preflight()
         run = {"run_id": run_id, "kind": payload["kind"], "fingerprint": fingerprint, "attempts": []}
+        if broker is not None:
+            # Only the fact is durable; the capability itself never is.
+            run["host_broker"] = True
         if payload["kind"] == "review":
             source = self.mars_status(payload["source_run_id"])
             runtime = source.get("runtime")
@@ -2483,12 +2541,16 @@ class Service:
                 run["scope"] = payload["scope"]
                 run["plan_sha256"] = digest(plan)
                 argv = ["supervise", "run", str(Path(self.args.state_dir) / name)]
+        if broker is not None:
+            require(argv[:3] == ["supervise", "run", "--from-goal"], "host_broker_scope",
+                    "A host-brokered run needs a fresh task or issue goal; scoped plans are refused.")
+            argv.append("--lima-cam-run-stdin")
         argv += ["--repo", self.args.repo, "--run-id", run_id,
                  "--machine-global-config", self.args.machine_global_config,
                  "--machine-global-runtime-root-id", self.args.machine_global_runtime_root_id, "--json"]
         self.db["runs"][run_id] = run
         self.remember(key, fingerprint, run_id)
-        return self.submit(run, argv)
+        return self.submit(run, argv, stdin_packet=broker)
 
     def native_command(self, argv, timeout=30, mutation=False):
         try:
@@ -2559,8 +2621,24 @@ class Service:
             return argv[1:]
         return argv
 
-    def submit(self, run, argv, native_run_id=None):
+    def submit(self, run, argv, native_run_id=None, stdin_packet=None):
         argv = self.mars_argv(argv)
+        packet_path = None
+        if stdin_packet is not None:
+            # Before any durable reservation: a failure here submits nothing.
+            try:
+                packet_path = write_private_packet(private_runtime_dir(), stdin_packet)
+            except (Refusal, OSError):
+                raise Refusal("runtime_unavailable",
+                              "The private runtime directory is unavailable; no run was submitted.") from None
+        try:
+            return self.submit_attempt(run, argv, native_run_id, packet_path)
+        finally:
+            if packet_path is not None:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(packet_path)
+
+    def submit_attempt(self, run, argv, native_run_id, packet_path):
         number = self.attempt_number(run) + 1
         attempt = {"unit": "mars-workbench-" + run["run_id"][3:] + "-" + str(number) + ".service",
                    "description": "MARS workbench " + uuid.uuid4().hex,
@@ -2582,15 +2660,23 @@ class Service:
             failure.run_id = run["run_id"]
             failure.persistence = self.persistence_failure(error, "reservation")
             raise failure from None
+        stdin = "--property=StandardInput=" + ("null" if packet_path is None else "file:" + packet_path)
         argv = [SYSTEMD_RUN, "--user", "--quiet", "--unit=" + attempt["unit"],
                 "--description=" + attempt["description"], "--service-type=exec",
                 "--property=Delegate=yes", "--property=RemainAfterExit=yes",
                 "--property=Restart=no", "--property=KillMode=control-group",
-                "--property=TimeoutStopSec=30s", "--property=StandardInput=null",
+                "--property=TimeoutStopSec=30s", stdin,
                 "--property=StandardOutput=null", "--property=StandardError=null",
                 "--working-directory=" + self.args.repo, "--", self.args.mars] + argv
         try:
-            code, _ = invoke(argv, timeout=45)
+            try:
+                code, _ = invoke(argv, timeout=45)
+            finally:
+                # Type=exec returns after systemd opened stdin and exec'd, so
+                # the capability file never outlives the submission.
+                if packet_path is not None:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(packet_path)
             attempt["submission_exit_code"] = code
             # Even a nonzero exit can follow a successful D-Bus submission.
             # Record the client outcome before another manager query can fail.

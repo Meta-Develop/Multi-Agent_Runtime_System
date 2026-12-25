@@ -561,6 +561,23 @@ fn render(report: &Report, json: bool, output: &mut impl Write) -> Result<()> {
                 cam.catalog_sha256.as_deref().unwrap_or("unobserved"),
                 cam.execution_support,
             )?;
+            if let Some(state) = cam.host_broker_state {
+                writeln!(
+                    output,
+                    "Lima CAM host relay custody {:?}, guest relay route {}, VM execution {}",
+                    state,
+                    if cam.relay_route_ready {
+                        "ready"
+                    } else {
+                        "unavailable"
+                    },
+                    if cam.vm_execution_ready {
+                        "ready"
+                    } else {
+                        "not ready"
+                    },
+                )?;
+            }
         }
     }
     Ok(())

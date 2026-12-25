@@ -68,6 +68,10 @@ pub enum SessionRequest {
         issue: Option<Issue>,
         #[serde(skip_serializing_if = "Option::is_none")]
         scope: Option<PlanningAnswer>,
+        /// Explicit host-brokered account for a Lima run. Never forwarded:
+        /// the backend replaces it with a private relay packet or refuses.
+        #[serde(default, skip_serializing)]
+        host_broker: Option<crate::vm_cam::HostBrokerSelection>,
     },
     Questions {
         run_id: String,
@@ -200,9 +204,14 @@ impl SessionRequest {
                 task,
                 issue,
                 scope,
+                host_broker,
             } => {
                 token(request_id)
                     && scope.as_ref().is_none_or(|s| issue.is_some() && s.valid())
+                    // A brokered run needs a fresh normal-intake goal, never a scoped plan.
+                    && host_broker
+                        .as_ref()
+                        .is_none_or(|selection| selection.valid() && scope.is_none())
                     && match (task, issue) {
                         (Some(text), None) => {
                             !text.trim().is_empty() && !text.contains('\0') && text.len() <= 65536
@@ -832,6 +841,26 @@ pub(crate) fn exchange(
         value["expected_service_id"] = expected.service_id.clone().into();
         bytes = serde_json::to_vec(&value).map_err(|_| invalid())?;
     }
+    // Attach only after route and service-binding checks; any refusal here
+    // happens before the guest sees the request.
+    let relay = match &request {
+        SessionRequest::Start {
+            host_broker: Some(selection),
+            ..
+        } => {
+            let (relay, packet) = crate::vm_cam::attach_start(&execution, selection)?;
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            value["lima_cam_run"] = serde_json::to_value(&packet).map_err(|_| invalid())?;
+            bytes.fill(0);
+            bytes = serde_json::to_vec(&value).map_err(|_| invalid())?;
+            if bytes.len() > MAX_INPUT {
+                return Err(invalid());
+            }
+            Some(relay)
+        }
+        _ => None,
+    };
     let is_ssh = execution.is_ssh();
     let captured = capture(execution.command(), bytes, DEADLINE)?;
     if !is_ssh && captured.exit != Some(0) && captured.exit != Some(1) {
@@ -855,6 +884,15 @@ pub(crate) fn exchange(
     if response.binding.is_none() {
         response.capabilities.start = false;
     }
+    if let Some(relay) = relay {
+        // The relay lives exactly as long as the run it was issued to. A
+        // response without a live run drops it, failing that run closed.
+        match response.runs.first().filter(|run| !run.terminal) {
+            Some(run) => state.vm_relays.adopt(&run.run_id, relay),
+            None => drop(relay),
+        }
+    }
+    state.vm_relays.release_terminal(&response.runs);
     response.route_preference_saved = route
         .as_ref()
         .is_some_and(|resolved| state.remember(resolved).is_ok());
@@ -1473,6 +1511,7 @@ mod tests {
         }
         let start = SessionRequest::Start {
             request_id: "stable-1".into(),
+            host_broker: None,
             task: Some("data; $(never executed)".into()),
             scope: None,
             issue: None,
@@ -1484,6 +1523,7 @@ mod tests {
         );
         assert!(SessionRequest::Start {
             request_id: "x".into(),
+            host_broker: None,
             task: Some("a".repeat(65537)),
             scope: None,
             issue: None
@@ -1492,6 +1532,7 @@ mod tests {
         .is_err());
         assert!(SessionRequest::Start {
             request_id: "x".into(),
+            host_broker: None,
             task: Some("task".into()),
             scope: None,
             issue: Some(Issue {
@@ -1537,6 +1578,7 @@ mod tests {
             Some(0),
             &SessionRequest::Start {
                 request_id: "x".into(),
+                host_broker: None,
                 task: Some("t".into()),
                 scope: None,
                 issue: None,

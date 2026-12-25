@@ -9,6 +9,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Host-brokered Lima VM runs for Claude Code: an explicit VM readiness check
+  (VM execution ready, host signed in, catalog unobserved, host sign-in
+  required, guest login required, offline VM, unsupported) with digest-only
+  diagnostics, and Sessions starts that attach one expiring host relay per run.
+  OAuth material stays on the host; missing accounts, catalogs, custody or Lima
+  routes fail closed instead of using an ambient guest login.
 - MACO source integration with a native `--no-default-features` core build;
   the existing desktop application remains the default. Build and integration
   boundaries are documented in `docs/MARS_SOURCE.md`.

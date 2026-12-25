@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { observeAccount, selectedAccountBinding } from '@/lib/tauri'
-import { vmExecutionRequirement } from '@/lib/vmCamReadiness'
+import {
+  checkVmCamReadiness,
+  type VmCamReadiness,
+  vmExecutionRequirement,
+  vmReadinessSummary,
+} from '@/lib/vmCamReadiness'
 import type {
   AccountObserveResult,
   ModelsObservation,
@@ -83,6 +88,9 @@ export default function SelectedAccountObservation({
   const [result, setResult] = useState<AccountObserveResult | null>(null)
   const [checking, setChecking] = useState(false)
   const [failed, setFailed] = useState(false)
+  const [vm, setVm] = useState<VmCamReadiness | null>(null)
+  const [vmChecking, setVmChecking] = useState(false)
+  const [vmFailed, setVmFailed] = useState(false)
   const generation = useRef(0)
   const inFlight = useRef(false)
 
@@ -144,6 +152,24 @@ export default function SelectedAccountObservation({
     }
   }
 
+  async function checkVm() {
+    if (vmChecking || disabled) return
+    const current = generation.current
+    setVmChecking(true)
+    setVmFailed(false)
+    setVm(null)
+    try {
+      const readiness = await checkVmCamReadiness(providerId)
+      if (generation.current !== current) return
+      if (readiness.providerId !== providerId) throw new Error('mismatch')
+      setVm(readiness)
+    } catch {
+      if (generation.current === current) setVmFailed(true)
+    } finally {
+      if (generation.current === current) setVmChecking(false)
+    }
+  }
+
   const catalog =
     result?.models?.outcome.kind === 'observed'
       ? result.models.content
@@ -173,14 +199,33 @@ export default function SelectedAccountObservation({
         className="mt-2 text-sm text-ink-muted"
         data-testid="vm-execution-readiness"
       >
-        {catalog?.provenance === undefined
-          ? 'Catalog unobserved. '
-          : catalog.provenance.stale
-            ? 'Catalog stale. '
-            : 'Catalog observed. '}
-        {vmExecutionRequirement(providerId)} Host authentication and catalog
-        observations do not confirm VM execution readiness.
+        {vm !== null
+          ? vmReadinessSummary(vm)
+          : `${
+              catalog?.provenance === undefined
+                ? 'Catalog unobserved. '
+                : catalog.provenance.stale
+                  ? 'Catalog stale. '
+                  : 'Catalog observed. '
+            }${vmExecutionRequirement(providerId)} Host authentication and catalog observations do not confirm VM execution readiness.`}
       </p>
+      <button
+        type="button"
+        className="mt-2"
+        disabled={disabled || vmChecking}
+        onClick={() => {
+          void checkVm()
+        }}
+      >
+        Check VM execution readiness for {providerId}
+      </button>
+      {(vmChecking || vmFailed) && (
+        <p className="mt-2 text-sm text-ink-muted">
+          {vmChecking
+            ? 'Checking host account, catalog and Lima route…'
+            : 'VM readiness could not be checked. Nothing was started.'}
+        </p>
+      )}
       {result !== null && catalog !== undefined && (
         <>
           <p className="mt-2 text-sm text-ink-muted">

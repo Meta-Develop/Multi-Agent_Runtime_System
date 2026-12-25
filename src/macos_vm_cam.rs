@@ -9,8 +9,6 @@ pub use coding_agent_manager_lib::account_authority::vm_bridge::{
     VmCamReadiness, VmCamSession,
 };
 
-#[cfg(target_os = "macos")]
-mod host_relay;
 mod route;
 #[cfg(target_os = "macos")]
 pub(crate) use route::prepare_bridge_observation;
