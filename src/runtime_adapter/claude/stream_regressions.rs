@@ -418,3 +418,195 @@ fn immutable_worker_contract_rejects_widened_tools_directories_and_environment()
     drifted.working_dir_flag = Some("--add-dir".to_string());
     assert!(prove_managed_launch(&drifted, &context).is_none());
 }
+
+#[test]
+fn benign_system_status_and_thinking_tokens_telemetry_preserve_complete_evidence() {
+    let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+    events.insert(
+        0,
+        json!({
+            "type": "system",
+            "subtype": "status",
+            "status": "requesting",
+            "session_id": "session-1",
+            "uuid": "00000000-0000-4000-8000-000000000101"
+        }),
+    );
+    events.insert(
+        2,
+        json!({
+            "type": "system",
+            "subtype": "thinking_tokens",
+            "estimated_tokens": 512,
+            "session_id": "session-1",
+            "uuid": "00000000-0000-4000-8000-000000000102"
+        }),
+    );
+    events.insert(
+        4,
+        json!({
+            "type": "system",
+            "subtype": "status",
+            "status": null,
+            "session_id": "session-1",
+            "uuid": "00000000-0000-4000-8000-000000000103"
+        }),
+    );
+
+    let evidence = witnessed(events);
+    assert!(evidence.complete(), "{:?}", evidence.failures);
+    assert!(evidence.failures.is_empty());
+    assert_eq!(evidence.session_id.as_deref(), Some("session-1"));
+    assert_eq!(
+        evidence.observed_model(),
+        Some(CLAUDE_MANAGED_PRIMARY_MODEL)
+    );
+    let usage = evidence.complete_usage().unwrap();
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+        (18, 7, 25)
+    );
+}
+
+#[test]
+fn system_status_compacting_fails_closed_with_compaction_observed() {
+    let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+    events.insert(
+        0,
+        json!({
+            "type": "system",
+            "subtype": "status",
+            "status": "compacting",
+            "session_id": "session-1"
+        }),
+    );
+
+    let evidence = witnessed(events);
+    assert!(!evidence.complete());
+    assert!(evidence
+        .failures
+        .contains(&ClaudeCoverageFailure::CompactionObserved));
+    assert!(evidence.complete_usage().is_none());
+}
+
+#[test]
+fn system_telemetry_events_enforce_session_binding() {
+    for telemetry in [
+        json!({"type": "system", "subtype": "status", "status": "requesting", "session_id": "session-other"}),
+        json!({"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 512, "session_id": "session-other"}),
+    ] {
+        let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+        events.insert(0, telemetry);
+        let evidence = witnessed(events);
+        assert!(!evidence.complete());
+        assert!(evidence
+            .failures
+            .contains(&ClaudeCoverageFailure::ConflictingSessionId));
+        assert!(evidence.complete_usage().is_none());
+    }
+
+    for telemetry in [
+        json!({"type": "system", "subtype": "status", "status": "requesting"}),
+        json!({"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 512}),
+    ] {
+        let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+        events.insert(0, telemetry);
+        let evidence = witnessed(events);
+        assert!(!evidence.complete());
+        assert!(evidence
+            .failures
+            .contains(&ClaudeCoverageFailure::MissingSessionId));
+        assert!(evidence.complete_usage().is_none());
+    }
+}
+
+#[test]
+fn system_telemetry_events_enforce_delegation_guards() {
+    for key in ["parent_tool_use_id", "agent_id"] {
+        for mut telemetry in [
+            json!({"type": "system", "subtype": "status", "status": "requesting", "session_id": "session-1"}),
+            json!({"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 512, "session_id": "session-1"}),
+        ] {
+            telemetry[key] = json!("nested-agent");
+            let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+            events.insert(0, telemetry);
+            let evidence = witnessed(events);
+            assert!(!evidence.complete());
+            assert!(evidence
+                .failures
+                .contains(&ClaudeCoverageFailure::DelegationObserved));
+            assert!(evidence.complete_usage().is_none());
+        }
+    }
+}
+
+#[test]
+fn system_telemetry_events_enforce_event_ordering() {
+    let telemetry_events = [
+        json!({"type": "system", "subtype": "status", "status": "requesting", "session_id": "session-1"}),
+        json!({"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 512, "session_id": "session-1"}),
+    ];
+
+    for telemetry in &telemetry_events {
+        // Before system:init
+        let mut raw = serde_json::to_vec(telemetry).unwrap();
+        raw.push(b'\n');
+        raw.extend_from_slice(&exact_stream(identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL)));
+        let evidence = collect_native_stream(&raw, false);
+        assert!(!evidence.complete());
+        assert!(evidence
+            .failures
+            .contains(&ClaudeCoverageFailure::UnexpectedEventOrder));
+        assert!(evidence.complete_usage().is_none());
+
+        // After result
+        let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+        events.push(telemetry.clone());
+        let evidence = witnessed(events);
+        assert!(!evidence.complete());
+        assert!(evidence
+            .failures
+            .contains(&ClaudeCoverageFailure::UnexpectedEventOrder));
+        assert!(evidence.complete_usage().is_none());
+    }
+}
+
+#[test]
+fn unknown_system_subtypes_still_fail_closed() {
+    for subtype in ["hook_started", "hook_response", "task_started", "unknown_telemetry"] {
+        let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+        events.insert(
+            0,
+            json!({
+                "type": "system",
+                "subtype": subtype,
+                "session_id": "session-1"
+            }),
+        );
+        let evidence = witnessed(events);
+        assert!(!evidence.complete());
+        assert!(evidence
+            .failures
+            .contains(&ClaudeCoverageFailure::UnknownStreamEvent));
+        assert!(evidence.complete_usage().is_none());
+    }
+
+    let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+    events.insert(
+        0,
+        json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "session_id": "session-1"
+        }),
+    );
+    let evidence = witnessed(events);
+    assert!(!evidence.complete());
+    assert!(evidence
+        .failures
+        .contains(&ClaudeCoverageFailure::CompactionObserved));
+    assert!(evidence
+        .failures
+        .contains(&ClaudeCoverageFailure::UnknownStreamEvent));
+    assert!(evidence.complete_usage().is_none());
+}
