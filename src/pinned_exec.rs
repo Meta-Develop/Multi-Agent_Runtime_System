@@ -113,10 +113,15 @@ struct MainHelperImageBinding {
 }
 
 impl MainHelperImageBinding {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(test, target_os = "linux"))]
     fn revalidate(&self) -> io::Result<PathBuf> {
+        self.revalidate_with_owner(0)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn revalidate_with_owner(&self, expected_owner: u32) -> io::Result<PathBuf> {
         let path = PathBuf::from(OsString::from_vec(self.executable.path.clone()));
-        let actual = SourceBoundMainHelper::capture_packaged(&path)?;
+        let actual = SourceBoundMainHelper::capture_packaged_with_owner(&path, expected_owner)?;
         if actual.executable != self.executable
             || actual.source_sha256 != self.source_sha256
             || actual.package != self.package
@@ -129,9 +134,11 @@ impl MainHelperImageBinding {
     #[cfg(target_os = "linux")]
     fn validate_current(&self) -> io::Result<()> {
         // Legacy v2 still performs the original strict root/package/loaded-image
-        // validation. It does not promote this decoded snapshot into authority.
-        let path = self.revalidate()?;
-        let actual = SourceBoundMainHelper::capture_packaged(&path)?;
+        // validation (or overflowuid under systemd PrivateUsers=yes single-UID
+        // helper mode). It does not promote this decoded snapshot into authority.
+        let expected_owner = private_users_single_uid_overflow_owner()?.unwrap_or(0);
+        let path = self.revalidate_with_owner(expected_owner)?;
+        let actual = SourceBoundMainHelper::capture_packaged_with_owner(&path, expected_owner)?;
         actual.validate_current()?;
         if actual.executable != self.executable
             || actual.source_sha256 != self.source_sha256
@@ -270,6 +277,7 @@ fn protected_object_allowed(path: &Path, metadata: &fs::Metadata, directory: boo
     if path == Path::new("/nix/store") {
         return source_bound_store_anchor_allowed(
             metadata.uid(),
+            0,
             permission_mode(metadata),
             metadata.is_dir(),
             metadata.file_type().is_symlink(),
@@ -552,7 +560,13 @@ impl SourceBoundMainHelper {
 
     #[cfg(target_os = "linux")]
     fn capture_packaged(path: &Path) -> io::Result<Self> {
-        validate_source_bound_helper_path(path)?;
+        Self::capture_packaged_with_owner(path, 0)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn capture_packaged_with_owner(path: &Path, expected_owner: u32) -> io::Result<Self> {
+        validate_source_bound_helper_layout(path)?;
+        validate_source_bound_package_path_with_owner(path, true, expected_owner)?;
         let prefix = path
             .parent()
             .and_then(Path::parent)
@@ -560,11 +574,12 @@ impl SourceBoundMainHelper {
         let declaration_path = prefix.join("share/mars/mars-helper.json");
         let manifest_path = prefix.join("share/mars/source-manifest.json");
         let (declaration_bytes, declaration_identity) =
-            read_helper_package_file(&declaration_path)?;
+            read_helper_package_file_with_owner(&declaration_path, expected_owner)?;
         let declaration = validate_main_helper_declaration(&declaration_bytes)?;
         let source_sha256 = decode_sha256_hex(declaration.source_manifest_sha256.as_bytes())?;
         validate_compiled_source_binding(&source_sha256)?;
-        let (manifest_bytes, manifest_identity) = read_helper_package_file(&manifest_path)?;
+        let (manifest_bytes, manifest_identity) =
+            read_helper_package_file_with_owner(&manifest_path, expected_owner)?;
         if !constant_time_eq(&sha256(&manifest_bytes)?, &source_sha256) {
             return Err(invalid_data(
                 "main helper manifest bytes did not match its declaration",
@@ -580,7 +595,8 @@ impl SourceBoundMainHelper {
                 "source-bound main helper binary did not match its package",
             ));
         }
-        validate_source_bound_helper_path(path)?;
+        validate_source_bound_helper_layout(path)?;
+        validate_source_bound_package_path_with_owner(path, true, expected_owner)?;
         Ok(Self {
             executable,
             source_sha256,
@@ -594,8 +610,13 @@ impl SourceBoundMainHelper {
 
     #[cfg(target_os = "linux")]
     fn revalidate(&self) -> io::Result<PathBuf> {
+        self.revalidate_with_owner(0)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn revalidate_with_owner(&self, expected_owner: u32) -> io::Result<PathBuf> {
         let path = PathBuf::from(OsString::from_vec(self.executable.path.clone()));
-        let current = Self::capture_packaged(&path)?;
+        let current = Self::capture_packaged_with_owner(&path, expected_owner)?;
         if current != *self {
             return Err(invalid_data(
                 "source-bound main helper or package identity changed",
@@ -606,12 +627,18 @@ impl SourceBoundMainHelper {
 
     #[cfg(target_os = "linux")]
     fn validate_current(&self) -> io::Result<()> {
-        self.validate_loaded_image()?;
-        self.revalidate().map(|_| ())
+        let expected_owner = private_users_single_uid_overflow_owner()?.unwrap_or(0);
+        self.validate_loaded_image_with_owner(expected_owner)?;
+        self.revalidate_with_owner(expected_owner).map(|_| ())
     }
 
     #[cfg(target_os = "linux")]
     fn validate_loaded_image(&self) -> io::Result<()> {
+        self.validate_loaded_image_with_owner(0)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn validate_loaded_image_with_owner(&self, expected_owner: u32) -> io::Result<()> {
         let current = env::current_exe()
             .map_err(|error| opaque_io(error, "could not resolve the source-bound main helper"))?;
         if current.as_os_str().as_bytes() != self.executable.path {
@@ -621,7 +648,7 @@ impl SourceBoundMainHelper {
         // helper alias. A renamed/replaced main must not bind its replacement.
         let loaded = fs::metadata("/proc/self/exe")
             .map_err(|error| opaque_io(error, "could not inspect the loaded main helper"))?;
-        if loaded.uid() != 0
+        if loaded.uid() != expected_owner
             || metadata_identity(&loaded) != (self.executable.device, self.executable.inode)
             || permission_mode(&loaded) != self.executable.mode
             || loaded.len() != self.executable.length
@@ -665,8 +692,11 @@ fn helper_package_file_identity(metadata: &fs::Metadata) -> [u64; 4] {
 }
 
 #[cfg(target_os = "linux")]
-fn read_helper_package_file(path: &Path) -> io::Result<(Vec<u8>, [u64; 4])> {
-    validate_source_bound_package_path(path, false)?;
+fn read_helper_package_file_with_owner(
+    path: &Path,
+    expected_owner: u32,
+) -> io::Result<(Vec<u8>, [u64; 4])> {
+    validate_source_bound_package_path_with_owner(path, false, expected_owner)?;
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -676,7 +706,7 @@ fn read_helper_package_file(path: &Path) -> io::Result<(Vec<u8>, [u64; 4])> {
         .metadata()
         .map_err(|error| opaque_io(error, "could not inspect main helper package metadata"))?;
     if !before.is_file()
-        || before.uid() != 0
+        || before.uid() != expected_owner
         || permission_mode(&before) & 0o6022 != 0
         || before.len() == 0
         || before.len() > MAX_DESCRIPTOR_BYTES as u64
@@ -696,8 +726,8 @@ fn read_helper_package_file(path: &Path) -> io::Result<(Vec<u8>, [u64; 4])> {
         .map_err(|error| opaque_io(error, "could not re-inspect main helper package metadata"))?;
     let named = fs::symlink_metadata(path)
         .map_err(|error| opaque_io(error, "could not re-inspect main helper package path"))?;
-    if after.uid() != 0
-        || named.uid() != 0
+    if after.uid() != expected_owner
+        || named.uid() != expected_owner
         || named.file_type().is_symlink()
         || helper_package_file_identity(&after) != identity
         || helper_package_file_identity(&named) != identity
@@ -708,7 +738,7 @@ fn read_helper_package_file(path: &Path) -> io::Result<(Vec<u8>, [u64; 4])> {
             "main helper package metadata changed during capture",
         ));
     }
-    validate_source_bound_package_path(path, false)?;
+    validate_source_bound_package_path_with_owner(path, false, expected_owner)?;
     Ok((bytes, identity))
 }
 
@@ -1203,6 +1233,109 @@ pub(crate) fn validated_current_helper_path() -> io::Result<PathBuf> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_private_users_overflow_owner(
+    uid_map: &str,
+    overflow_uid: &str,
+    effective_uid: u32,
+) -> io::Result<Option<u32>> {
+    let mut mappings = Vec::new();
+    for line in uid_map.lines() {
+        let mut parts = line.split_ascii_whitespace();
+        let (Some(inside_str), Some(outside_str), Some(count_str), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "process uid_map entry was malformed",
+            ));
+        };
+        let inside = inside_str.parse::<u32>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "process uid_map inside UID was invalid",
+            )
+        })?;
+        let outside = outside_str.parse::<u32>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "process uid_map outside UID was invalid",
+            )
+        })?;
+        let count = count_str.parse::<u32>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "process uid_map count was invalid",
+            )
+        })?;
+        if count == 0
+            || inside.checked_add(count - 1).is_none()
+            || outside.checked_add(count - 1).is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "process uid_map range was invalid",
+            ));
+        }
+        mappings.push((inside, outside, count));
+    }
+    if mappings.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "process uid_map was empty",
+        ));
+    }
+    if mappings.iter().any(|(inside, _, _)| *inside == 0) {
+        return Ok(None);
+    }
+    if mappings.len() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unmapped-root user namespace did not match single-UID PrivateUsers=yes shape",
+        ));
+    }
+    let (inside, _outside, count) = mappings[0];
+    if inside != effective_uid || count != 1 || effective_uid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unmapped-root user namespace did not match effective UID single mapping",
+        ));
+    }
+    let parsed_overflow = overflow_uid.trim().parse::<u32>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "kernel overflowuid was invalid",
+        )
+    })?;
+    if parsed_overflow == effective_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "kernel overflowuid collided with effective UID",
+        ));
+    }
+    Ok(Some(parsed_overflow))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn private_users_single_uid_overflow_owner() -> io::Result<Option<u32>> {
+    let uid_map = fs::read_to_string("/proc/self/uid_map")
+        .map_err(|error| opaque_io(error, "could not read process uid_map"))?;
+    let overflow_uid = fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .map_err(|error| opaque_io(error, "could not read kernel overflowuid"))?;
+    // SAFETY: geteuid has no preconditions and does not access Rust memory.
+    let effective_uid = unsafe { libc::geteuid() };
+    parse_private_users_overflow_owner(&uid_map, &overflow_uid, effective_uid)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn validated_current_helper_path_in_helper_mode() -> io::Result<PathBuf> {
+    let current = env::current_exe()
+        .map_err(|error| opaque_io(error, "could not resolve the current pinned helper"))?;
+    let expected_owner = private_users_single_uid_overflow_owner()?.unwrap_or(0);
+    validate_helper_path_from_anchor(&current, Path::new("/"), expected_owner)?;
+    Ok(current)
+}
+
 #[cfg_attr(
     not(target_os = "linux"),
     allow(
@@ -1411,9 +1544,9 @@ pub(crate) fn maybe_run_helper_from_args() -> io::Result<bool> {
             let current = env::current_exe().map_err(|error| {
                 opaque_io(error, "could not resolve the source-bound main helper")
             })?;
-            validate_source_bound_helper_path(&current)?;
+            validate_source_bound_helper_path_in_helper_mode(&current)?;
         } else {
-            validated_current_helper_path()?;
+            validated_current_helper_path_in_helper_mode()?;
         }
         validate_current_environment()?;
         let request = load_verified_descriptor_and_remove(Path::new(&descriptor_path), &digest)?;
@@ -2026,18 +2159,29 @@ fn permission_mode(metadata: &fs::Metadata) -> u32 {
     metadata.permissions().mode() & 0o7777
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn validate_source_bound_helper_path(path: &Path) -> io::Result<()> {
     validate_source_bound_helper_layout(path)?;
-    validate_source_bound_package_path(path, true)
+    validate_source_bound_package_path_with_owner(path, true, 0)
 }
 
 #[cfg(target_os = "linux")]
-fn validate_source_bound_package_path(path: &Path, executable: bool) -> io::Result<()> {
+fn validate_source_bound_helper_path_in_helper_mode(path: &Path) -> io::Result<()> {
+    let expected_owner = private_users_single_uid_overflow_owner()?.unwrap_or(0);
+    validate_source_bound_helper_layout(path)?;
+    validate_source_bound_package_path_with_owner(path, true, expected_owner)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_source_bound_package_path_with_owner(
+    path: &Path,
+    executable: bool,
+    expected_owner: u32,
+) -> io::Result<()> {
     let mut current = PathBuf::from("/");
     validate_helper_component_with_role(
         &current,
-        0,
+        expected_owner,
         false,
         Some(ProtectedHelperComponentRole::FilesystemRoot),
     )?;
@@ -2055,6 +2199,7 @@ fn validate_source_bound_package_path(path: &Path, executable: bool) -> io::Resu
             })?;
             if !source_bound_store_anchor_allowed(
                 metadata.uid(),
+                expected_owner,
                 permission_mode(&metadata),
                 metadata.is_dir(),
                 metadata.file_type().is_symlink(),
@@ -2072,7 +2217,7 @@ fn validate_source_bound_package_path(path: &Path, executable: bool) -> io::Resu
                 })?;
                 if metadata.file_type().is_symlink()
                     || !metadata.is_file()
-                    || metadata.uid() != 0
+                    || metadata.uid() != expected_owner
                     || permission_mode(&metadata) & 0o6022 != 0
                 {
                     return Err(invalid_data(
@@ -2082,7 +2227,7 @@ fn validate_source_bound_package_path(path: &Path, executable: bool) -> io::Resu
             } else {
                 validate_helper_component_with_role(
                     &current,
-                    0,
+                    expected_owner,
                     final_component,
                     source_bound_helper_component_role(&current),
                 )?;
@@ -2124,11 +2269,12 @@ fn validate_source_bound_helper_layout(path: &Path) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 fn source_bound_store_anchor_allowed(
     owner: u32,
+    expected_owner: u32,
     mode: u32,
     directory: bool,
     symlink: bool,
 ) -> bool {
-    owner == 0
+    owner == expected_owner
         && directory
         && !symlink
         && mode & 0o002 == 0
@@ -3685,8 +3831,8 @@ mod tests {
                 "{wrong}"
             );
         }
-        assert!(source_bound_store_anchor_allowed(0, 0o1775, true, false));
-        assert!(source_bound_store_anchor_allowed(0, 0o0755, true, false));
+        assert!(source_bound_store_anchor_allowed(0, 0, 0o1775, true, false));
+        assert!(source_bound_store_anchor_allowed(0, 0, 0o0755, true, false));
         for (owner, mode, directory, symlink) in [
             (1000, 0o1775, true, false),
             (0, 0o0775, true, false),
@@ -3696,7 +3842,7 @@ mod tests {
             (0, 0o3775, true, false),
         ] {
             assert!(!source_bound_store_anchor_allowed(
-                owner, mode, directory, symlink
+                owner, 0, mode, directory, symlink
             ));
         }
         // The default helper policy still rejects a writable ancestor. A
@@ -4199,6 +4345,92 @@ mod tests {
         let error = validate_helper_path_from_anchor(&helper, &anchor, owner)
             .expect_err("writable ancestor must fail");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn parse_private_users_overflow_owner_accepts_only_exact_single_uid_shape() {
+        // Host full identity map and root-mapped containers must keep requiring owner == 0.
+        assert_eq!(
+            parse_private_users_overflow_owner("         0          0 4294967295\n", "65534\n", 1000)
+                .expect("host full identity map"),
+            None
+        );
+        assert_eq!(
+            parse_private_users_overflow_owner("0 100000 65536\n", "65534\n", 1000)
+                .expect("root-mapped container"),
+            None
+        );
+        assert_eq!(
+            parse_private_users_overflow_owner("0 100000 1\n1000 1000 1\n", "65534\n", 1000)
+                .expect("multi-line root-mapped namespace"),
+            None
+        );
+
+        // Exact systemd PrivateUsers=yes single-UID unmapped-root shape resolves overflowuid.
+        assert_eq!(
+            parse_private_users_overflow_owner("      1000       1000          1\n", "65534\n", 1000)
+                .expect("systemd PrivateUsers=yes single-UID shape"),
+            Some(65534)
+        );
+
+        // Any other unmapped-root shape or malformed input must fail closed with PermissionDenied.
+        for (uid_map, overflow_uid, effective_uid, label) in [
+            ("1000 1000 2\n", "65534\n", 1000, "multi-uid single line"),
+            ("1000 1000 1\n2000 2000 1\n", "65534\n", 1000, "multi-line unmapped root"),
+            ("1000 1000 1\n", "65534\n", 1001, "euid mismatch"),
+            ("65534 65534 1\n", "65534\n", 65534, "overflow equals euid"),
+            ("1000 1000 1\n", "65534\n", 0, "zero euid with unmapped root"),
+            ("", "65534\n", 1000, "empty uid_map"),
+            ("\n", "65534\n", 1000, "blank line uid_map"),
+            ("0 0 1\n\n", "65534\n", 1000, "trailing blank line after root map"),
+            ("1000 1000 1 extra\n", "65534\n", 1000, "extra token"),
+            ("1000 1000 0\n", "65534\n", 1000, "zero count"),
+            ("4294967295 0 2\n", "65534\n", 1000, "inside range overflow"),
+            ("1000 4294967295 2\n", "65534\n", 1000, "outside range overflow"),
+            ("abc 1000 1\n", "65534\n", 1000, "non-numeric uid"),
+            ("1000 1000 1\n", "not-a-uid\n", 1000, "malformed overflowuid"),
+        ] {
+            let error = parse_private_users_overflow_owner(uid_map, overflow_uid, effective_uid)
+                .expect_err(label);
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{label}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_zero_expected_owner_rejects_mismatched_owners_and_accepts_exact_match() {
+        assert!(source_bound_store_anchor_allowed(
+            65534, 65534, 0o1775, true, false
+        ));
+        assert!(!source_bound_store_anchor_allowed(
+            0, 65534, 0o1775, true, false
+        ));
+        assert!(!source_bound_store_anchor_allowed(
+            1000, 65534, 0o1775, true, false
+        ));
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let anchor = temp.path().join("trusted");
+        fs::create_dir(&anchor).expect("create trust anchor");
+        fs::set_permissions(&anchor, fs::Permissions::from_mode(0o700)).expect("chmod anchor");
+        let bin = anchor.join("bin");
+        fs::create_dir(&bin).expect("create bin");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod bin");
+        let helper = bin.join("mars");
+        executable(&helper, b"helper fixture");
+        // SAFETY: geteuid has no preconditions and does not access Rust memory.
+        let owner = unsafe { libc::geteuid() };
+        validate_helper_path_from_anchor(&helper, &anchor, owner)
+            .expect("exact expected owner must succeed");
+        let wrong_owner = if owner == 65534 { 1 } else { 65534 };
+        let error = validate_helper_path_from_anchor(&helper, &anchor, wrong_owner)
+            .expect_err("mismatched non-zero expected owner must fail");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        if owner != 0 {
+            let error = validate_helper_path_from_anchor(&helper, &anchor, 0)
+                .expect_err("root expected owner must reject non-root fixture");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
