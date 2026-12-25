@@ -39,6 +39,20 @@ fn projection_runtime_root() -> io::Result<PathBuf> {
     trusted_linux_runtime_root()
 }
 
+/// Creates the carrier root with `0o700` at creation time, so no ambient-umask
+/// `0775`/`0755` window exists, then re-asserts exact `0o700` so an unusual
+/// owner-masking `umask` cannot leave a narrower mode.
+fn create_private_backing(parent: &Path) -> io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let backing = tempfile::Builder::new()
+        .prefix("git-metadata-view-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?;
+    fs::set_permissions(backing.path(), fs::Permissions::from_mode(0o700))?;
+    Ok(backing)
+}
+
 fn create_private_dir(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
@@ -144,15 +158,9 @@ pub(super) fn prepare(
                 ));
             }
         }
-        let backing = tempfile::Builder::new()
-            .prefix("git-metadata-view-")
-            // Ambient TMPDIR may be inside the writable repository. Keep the
-            // carrier in the trusted containment runtime, outside that input.
-            .tempdir_in(projection_runtime_root()?)?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(backing.path(), fs::Permissions::from_mode(0o700))?;
-        }
+        // Ambient TMPDIR may be inside the writable repository. Keep the
+        // carrier in the trusted containment runtime, outside that input.
+        let backing = create_private_backing(&projection_runtime_root()?)?;
         if backing.path().starts_with(workspace)
             || writable.iter().any(|path| backing.path().starts_with(path))
         {
@@ -310,6 +318,17 @@ impl Drop for TestRuntimeRoot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_backing_is_created_with_mode_0700() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = tempfile::tempdir()?;
+        let backing = create_private_backing(parent.path())?;
+        let mode = fs::symlink_metadata(backing.path())?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        Ok(())
+    }
 
     #[test]
     fn prepare_preserves_the_production_runtime_prerequisite() -> io::Result<()> {

@@ -51,6 +51,20 @@ const PROMPT_SCRATCH: &str = "prompt";
 const CAPTURE_SCRATCH: &str = "capture";
 const INCOMING_SCRATCH: &str = "incoming";
 
+/// Creates the planner scratch root with `0700` at creation time on Unix.
+fn create_live_planner_scratch() -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("mars-live-planner-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .tempdir()
+        .context("failed to create live planner scratch")
+}
+
 /// Creates one private `0700` subdirectory of the planner scratch.
 fn create_planner_scratch_subdir(scratch: &Path, name: &str) -> Result<PathBuf> {
     let path = scratch.join(name);
@@ -662,7 +676,7 @@ impl CodexLivePlanner<'_> {
         let _policy = bind_routing_policy(Some(self.policy.clone()))?;
         let selection = (self.model_selector)(launch, self.policy)
             .context("failed to select an authoritative live planner model")?;
-        let scratch = tempfile::tempdir().context("failed to create live planner scratch")?;
+        let scratch = create_live_planner_scratch()?;
         let prompt_dir = create_planner_scratch_subdir(scratch.path(), PROMPT_SCRATCH)?;
         let capture_dir = create_planner_scratch_subdir(scratch.path(), CAPTURE_SCRATCH)?;
         let incoming_dir = create_planner_scratch_subdir(scratch.path(), INCOMING_SCRATCH)?;
@@ -792,6 +806,26 @@ fn planner_reply(
         transcript: Transcript::default(),
         redactions: RedactionSummary::default(),
     })
+}
+
+#[cfg(all(test, unix))]
+mod scratch_mode_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn live_planner_scratch_and_subdirs_are_mode_0700() -> Result<()> {
+        let scratch = create_live_planner_scratch()?;
+        let mode = |path: &Path| -> Result<u32> {
+            Ok(fs::symlink_metadata(path)?.permissions().mode() & 0o777)
+        };
+        assert_eq!(mode(scratch.path())?, 0o700);
+        for name in [PROMPT_SCRATCH, CAPTURE_SCRATCH, INCOMING_SCRATCH] {
+            let sub = create_planner_scratch_subdir(scratch.path(), name)?;
+            assert_eq!(mode(&sub)?, 0o700);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

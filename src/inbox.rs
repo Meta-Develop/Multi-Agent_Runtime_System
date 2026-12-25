@@ -5677,6 +5677,22 @@ fn complete_authenticated_independent_audit_merge(
     }
 }
 
+#[cfg(all(test, unix))]
+mod auditor_scratch_mode_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn repair_auditor_scratch_is_mode_0700() -> std::io::Result<()> {
+        let scratch = create_repair_auditor_scratch()?;
+        let mode = std::fs::symlink_metadata(scratch.path())?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 fn fake_pull_request_merge_ground_truth(
     item: &InboxItem,
@@ -5983,6 +5999,18 @@ fn selector_effort_label(effort: crate::selection::ReasoningEffort) -> &'static 
     }
 }
 
+/// Creates the repair-auditor scratch root with `0o700` at creation time on Unix.
+fn create_repair_auditor_scratch() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("mars-inbox-auditor-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
 pub(super) struct InboxReadOnlyAuditorLaunchOutcome {
     pub selection: review_loop_entry::InboxIndependentAuditorSelectionEvidence,
     pub launch: review_loop_entry::InboxIndependentAuditLaunchEvidence,
@@ -6053,7 +6081,7 @@ pub(super) fn launch_inbox_read_only_independent_auditor(
     let prompt = prompt_builder(&selection)?;
     let auditor_session_id = format!("{}-item-{item_index}-repair-auditor", run_id.as_str());
     let prompt_sha256 = crate::artifacts::state_auth::sha256_hex(prompt.as_bytes());
-    let incoming = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let incoming = create_repair_auditor_scratch().map_err(|error| error.to_string())?;
     let output_path = incoming.path().join("auditor-output.json");
     let json_log_path = incoming.path().join("auditor-events.jsonl");
     let mut command = ExternalAgentCommand::codex_read_only_consultant(
