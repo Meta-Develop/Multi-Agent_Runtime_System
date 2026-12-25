@@ -333,7 +333,8 @@ pub struct VmHostBrokerAssessment {
 }
 
 impl VmHostBrokerAssessment {
-    fn new(provider_id: &str, state: VmHostBrokerState, reason: impl ToString) -> Self {
+    /// A digest-free assessment, for refusals decided before account access.
+    pub fn new(provider_id: &str, state: VmHostBrokerState, reason: impl ToString) -> Self {
         Self {
             provider_id: provider_id.to_owned(),
             execution_support: execution_support(provider_id),
