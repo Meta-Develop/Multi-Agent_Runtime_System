@@ -515,3 +515,95 @@ not built.
 - End-to-end live multi-workstream variable-depth execution under `depth_decision.mode == "applied"` (`#829`, `#830`, `#1093`) — blocked on Defect 6 for Claude Code.
 - End-to-end live macOS host -> `mars-linux` bridge Claude Code qualification (`#1222`, `#1117`, `#693`) — blocked on Defect 6.
 - End-to-end live managed writable Gemini CLI execution (`#693`) — still requires explicit pinned Node/Gemini bootstrap operator environment variables.
+
+## 2026-12-25 Live Qualification (`9a2d573f`)
+
+Follow-up bounded live Linux qualification executed against a clean `mars 0.4.0`
+build at commit `9a2d573f` (`9a2d573fe3016b72c2a5981c8dc9b64d1641cb7d`,
+`source_state=clean`) on the Linux guest `/usr/local/bin/mars` binary,
+verifying the Defect 6 fix (`--setting-sources=` single non-empty argument in
+both `immutable_argument_template` and `read_only_argument_template`) alongside
+Defects 1–5 (`#693`, `#1222`, `#1117`, `#829`, `#830`, `#1093`).
+
+### Build and Environment Parity
+
+| Field | Observed Value |
+| --- | --- |
+| Date | `2026-12-25` |
+| MARS version (guest) | `mars 0.4.0` (`package_version=0.4.0`, `source_revision=9a2d573fe3016b72c2a5981c8dc9b64d1641cb7d`, `source_state=clean`) |
+| Guest Claude Code CLI | `2.1.352 (Claude Code)`, canonical `/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe` (`343,139,912` bytes / ~327.2 MiB, mode `0755`, `0:0`) |
+| Guest ambient `umask` | `0002` (kept unmodified during `mars run`) |
+| Isolation | Disposable Git repository created under `umask 022` (`calc.py`, `test_calc.py`, `.gitignore`) and dedicated `0700` state/runtime directories with `0600` `machine-global.json` under `/run/user/<uid>/`; zero pre-existing or residual `mars-process-*` systemd user units or `/tmp/mars-review-lens-*` directories |
+
+### Probe 1: Single-Workstream Claude Code Managed Writable Run (`#693`, `#1117`, `#1222`)
+
+Target repository: clean two-file Python repository (`calc.py`, `test_calc.py`,
+`.gitignore`) with a single-workstream goal asking to add
+`clamp(value, low, high)` (raising `ValueError` if `low > high`), unit tests in
+`test_calc.py`, and validation via
+`python3 -m unittest discover -s . -p 'test_*.py'`.
+
+#### Offline Plan Check (`mars plan --from-goal`)
+
+- Exit code: `0`
+- `coverage_gaps`: `null`
+- `max_depth`: `2`, `max_gate_corrections`: `2`
+- `coordination_topology`: `caller_selected_coordination_depth: false`, `derived_coordination_depth: 1`, `planned_max_depth: 2`
+- `depth_decision`: `mode: "applied"`, `input_source: "goal_spec_workstream_capacity_prior"`, `plan_coordination_depth: 1`, `decision: { kind: "selected", depth: 1, coordinators: 0, workers: 1, cost_tokens: 460000 }`
+- `task_routing_assessment.features`: `independent_groups: 1`, `scope_paths: 2`, `scope_modules: 0`, `risk: 580`, `complexity: 2300`, `horizon: 2110`, `context_tokens: 2215`
+
+#### Live Run (`qual-claude-9a2d-single`)
+
+- Command: `systemd-run --user --scope --quiet -p Delegate=yes /usr/local/bin/mars run --runtime claude-code --only-runtime claude-code --runtime-bin /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe --repo <scratch-repo> --run-id qual-claude-9a2d-single --from-goal <goal-single.md> --machine-global-config <machine-global.json> --machine-global-runtime-root-id runtime --json` under ambient `umask 0002`
+- `mars run` exit code: `1` (`Error: supervise run failed`)
+- `mars collect` exit code: `1` (`Error: supervise run failed`)
+- `run_lifecycle`: `"finalized"`, `status`: `"failed"`, `success`: `false`, `accepted`: `false`, `rejected`: `true`, `publishable`: `false`, `follow_up_cascade_success`: `false`, `usage_complete`: `false`
+- Assignment traceability: 1 assignment (`assignment-001`, `role: "worker"`, `depth: 2`, `spec_fragment_ids: ["fragment-001", "fragment-002"]`, `assigned_paths: ["calc.py", "test_calc.py"]`, `produced_changed_paths: []`, `report_status: "failed"`)
+- Resolved role models and efforts (`role_economics_profile.execution.role_bindings`):
+  - `supervisor`, `gate_classifier`, `auditor`: `claude-sonnet-5-6` / `high` (`runtime_catalog_resolved`)
+  - `worker`: `claude-haiku-5-5` / `low` (`assignment_specific`)
+  - `child_orchestrator`: `runtime_default_resolved` (`resolved_model: null`, `resolved_reasoning_effort: null`)
+- Worker attempt (`assignment-001.attempt-1`):
+  - `target_launch_attempted: true`, `target_process_tree`: `verified_empty` (`systemd_user_service`), `target_side_effects`: `verified` (`external_claude`), `quiescence_verified: true`
+  - `exit_code: 1`, `duration_ms: 22176`, `stdout: ""`, `stderr: "Error: fixed helper path was not owner-controlled and immutable\n"`
+  - `error`: `"external agent exited with status 1; Claude native identity and usage coverage is incomplete for this invocation"`
+- Parent review auditor lenses (`parent-acceptance`, `output-only`, `diff-only`; all configured with `claude-sonnet-5-6` / `high`):
+  - `review_lens_aggregate`: `decision: "procedural_failure"`, `required_accepts: 3`, `validated_accepts: 0`, `rejected_lenses: 0`, `procedural_failures: 3`
+  - All 3 lenses (`2176 ms`, `2311 ms`, `2470 ms`) failed environment preflight before launch with `environment_failures`: `category: "sandbox_unavailable"`, `requirement: { kind: "sandbox", capability: "verified_external_claude" }` and exact error:
+    `failed to validate protected worktree controls: managed directory is group/world-writable (observed 0775): /tmp/mars-review-lens-<rand>/.git`
+- Usage, diff, and patch evidence:
+  - `supervisor_own_usage`: `0` input / `0` output / `0` total tokens (`process_observed`)
+  - `role_usage` / `review_lens_usage`: `not_process_observable` (worker helper exited before spawning Claude Code; zero provider tokens consumed)
+  - `files_changed: []`, `validation_results: []`, `assignment-001.candidate.patch`: 0 bytes (`patch_sha256: none`, empty diff OID `e69de29bb2d1d6434b8b29ae775ad8c2e48c5391`)
+  - `machine-global status` after run: `claims: []`, `retention_operations`: 1 quarantined external output staging file (removed with scratch cleanup)
+
+#### Regressions Verified Fixed on `9a2d573f`
+
+1. **Defects 1–5 remain fixed**: Ambient `umask 0002` passed `git_metadata_projection`, managed writable Claude Code passed staged-output confinement proof verification, `PinnedDirectExecutable::capture` admitted the 327.2 MiB native binary, `ClaudeManagedRelay::start(...)` succeeded, and `create_claude_parent_relay_directory()` passed `0700` owner-private validation.
+2. **Defect 6 verified fixed**: `--setting-sources=` passed `validate_process_spec_bounds` and `systemd_user_service` spawned the contained `external_claude` unit (`target_launch_attempted: true`, `target_process_tree.status: "observed"`, `target_side_effects.status: "observed"`), advancing past every host-side pre-launch gate for the first time.
+
+#### New Production Defects Identified in Probe 1
+
+7. **`validated_current_helper_path()` requires `uid == 0` on `/usr/local/bin/mars` inside `systemd-run --user` units configured with `PrivateUsers=yes`, where host root-owned paths map to overflow UID `65534` (`src/process_runner/part2.rs:4008,4039`, `src/process_runner/claude.rs:136-137`, `src/pinned_exec.rs:1180-1204,1379,1416,2140-2166,2246,2280-2300`)**:
+   - `apply_systemd_sandbox_properties` (`src/process_runner/part2.rs:4008`) unconditionally passes `--property=PrivateUsers=yes` (`src/process_runner/part2.rs:4039`) to the transient `systemd-run --user` unit.
+   - Inside a `PrivateUsers=yes` user namespace (verified directly on the guest via `systemd-run --user --wait --pipe --quiet --property=PrivateUsers=yes -- /usr/bin/stat`), host UID `0` is unmapped and every root-owned component (`/`, `/usr`, `/usr/local`, `/usr/local/bin`, `/usr/local/bin/mars`) reports `uid=65534` (`nobody` overflow UID) with mode `0755`.
+   - When the contained Claude relay helper (`--mars-internal-claude-relay-v1`) starts inside that unit, `run_helper` (`src/process_runner/claude.rs:136-137`) calls `pinned_exec::validated_current_helper_path()` (`src/pinned_exec.rs:1192-1204`) -> `validate_helper_path` (`src/pinned_exec.rs:1180-1189`) -> `validate_helper_path_from_anchor(path, Path::new("/"), 0)` (`src/pinned_exec.rs:2140-2166`) -> `validate_helper_component_with_role` (`src/pinned_exec.rs:2280-2300`), which strictly requires `metadata.uid() == 0`.
+   - Because `metadata.uid()` is `65534 != 0` inside `PrivateUsers=yes`, `validate_helper_component_with_role` immediately returns `PermissionDenied("fixed helper path was not owner-controlled and immutable")` (`src/pinned_exec.rs:2246`), terminating `run_helper` with exit code `1` before the child relay listener or pinned Claude Code binary can start. The child pinned-exec helper `maybe_run_helper_from_args` (`src/pinned_exec.rs:1379,1416`) executes inside the same `PrivateUsers=yes` unit and also calls `validated_current_helper_path()`.
+8. **`create_review_lens_scope_workspace()` initializes `.git` and protected roots under ambient `umask 0002`, failing `protected_worktree_controls` for all parent review auditors (`src/supervise/assignment_execution.rs:8454-8472`, `src/safe_state.rs:4911`)**:
+   - `create_review_lens_scope_workspace` (`src/supervise/assignment_execution.rs:8454-8472`) sets explicit `0o700` permissions on the outer `mars-review-lens-*` tempdir (`lines 8457-8461`), but then calls `Repository::init(workspace.path())` (`lines 8464-8465`) and `fs::create_dir(workspace.path().join(protected_root))` for `.mars`, `.mars-cache`, `.codex`, and `.agents` (`lines 8466-8470`) without enforcing `0o700` permissions.
+   - Under Ubuntu's ambient `umask 0002`, `.git/` and the protected subdirectories are created with mode `0775`. When MARS validates each parent review auditor's workspace before launch, `src/safe_state.rs:4911` rejects `/tmp/mars-review-lens-<rand>/.git` with `managed directory is group/world-writable (observed 0775)`, causing all three review lenses (`parent-acceptance`, `output-only`, `diff-only`) to fail closed with `sandbox_unavailable` (`procedural_failure`).
+
+### Probe 2: Multi-Workstream Variable-Depth Execution (`#829`, `#830`, `#1093`, `#693`)
+
+Skipped on `9a2d573f`: Probe 1 established that **Defect 7** deterministically
+aborts every Linux managed Claude Code worker inside its `PrivateUsers=yes`
+systemd unit before Claude Code launches, and **Defect 8** deterministically
+blocks all parent review auditors under ambient `umask 0002`. Live
+multi-workstream execution requires fixing Defects 7 and 8 first.
+
+### Updated Open Gates After `9a2d573f`
+
+- End-to-end live managed writable Claude Code single-workstream execution, diff acceptance, independent audit, and usage settlement (`#693`, `#1222`, `#1117`) — Defects 1–6 are resolved; now blocked on **Defect 7** (`validated_current_helper_path()` rejecting host-root `uid=65534` inside `PrivateUsers=yes` in `src/process_runner/claude.rs:137` and `src/pinned_exec.rs:1416,2140-2166,2280-2300`) and **Defect 8** (`create_review_lens_scope_workspace()` creating `.git` and protected roots under ambient `umask 0002` in `src/supervise/assignment_execution.rs:8464-8470`, rejected at `src/safe_state.rs:4911`).
+- End-to-end live multi-workstream variable-depth execution under `depth_decision.mode == "applied"` (`#829`, `#830`, `#1093`) — blocked on Defects 7 and 8 for Claude Code.
+- End-to-end live macOS host -> `mars-linux` bridge Claude Code qualification (`#1222`, `#1117`, `#693`) — blocked on Defects 7 and 8.
+- End-to-end live managed writable Gemini CLI execution (`#693`) — still requires explicit pinned Node/Gemini bootstrap operator environment variables.
