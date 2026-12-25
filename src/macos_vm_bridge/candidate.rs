@@ -23,6 +23,64 @@ pub(super) struct Session {
     host_repo_id: String,
     #[serde(default)]
     pub preview: bool,
+    /// Bounded session hygiene the guest performed while creating this session.
+    #[serde(default)]
+    pub hygiene: Option<Hygiene>,
+}
+
+/// Retained candidate sessions at or above this count trigger a footprint notice.
+#[cfg(any(target_os = "macos", test))]
+const RETAINED_SESSION_NOTICE_COUNT: u64 = 16;
+/// Allocated bytes of retained sessions at or above this trigger a footprint notice.
+#[cfg(any(target_os = "macos", test))]
+const RETAINED_SESSION_NOTICE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Guest `~/mars-bridge-sessions` hygiene report. Only abandoned previews and
+/// incomplete creations are pruned; retained candidate sessions are counted.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Default, serde::Deserialize)]
+pub(super) struct Hygiene {
+    #[serde(default)]
+    pub pruned: u64,
+    #[serde(default)]
+    pub retained: u64,
+    #[serde(default)]
+    pub retained_bytes: u64,
+    #[serde(default)]
+    pub bytes_complete: bool,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+/// One stderr line when pruning ran, a retained-session footprint bound is
+/// reached, or hygiene was incomplete. Nothing here deletes a candidate.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn hygiene_notice(hygiene: &Hygiene) -> Option<String> {
+    let mut parts = Vec::new();
+    if hygiene.pruned > 0 {
+        parts.push(format!(
+            "removed {} abandoned preview or incomplete guest session(s) older than 24 hours",
+            hygiene.pruned
+        ));
+    }
+    if hygiene.retained >= RETAINED_SESSION_NOTICE_COUNT
+        || hygiene.retained_bytes >= RETAINED_SESSION_NOTICE_BYTES
+    {
+        parts.push(format!(
+            "{} retained candidate session(s) occupy {}{} MiB of guest disk in ~/mars-bridge-sessions; \
+             none are removed automatically, so retire reviewed sessions as documented in docs/qualification/macos.md",
+            hygiene.retained,
+            if hygiene.bytes_complete { "" } else { "at least " },
+            hygiene.retained_bytes / (1024 * 1024)
+        ));
+    }
+    if !hygiene.errors.is_empty() {
+        parts.push(format!(
+            "kept {} entry(ies) it could not prove safe to prune",
+            hygiene.errors.len()
+        ));
+    }
+    (!parts.is_empty()).then(|| format!("Lima bridge session hygiene: {}.", parts.join("; ")))
 }
 
 pub(super) fn check_session_selection(command: &str, session: Option<&str>) -> anyhow::Result<()> {
@@ -645,6 +703,54 @@ mod tests {
             .long_version(LONG_VERSION)
             .render_long_version();
         verify_version_text(&host, &output)
+    }
+
+    #[test]
+    fn session_hygiene_notice_is_silent_until_a_bound_is_reached_and_never_prunes_candidates() {
+        assert_eq!(hygiene_notice(&Hygiene::default()), None);
+        let quiet = Hygiene {
+            retained: RETAINED_SESSION_NOTICE_COUNT - 1,
+            retained_bytes: RETAINED_SESSION_NOTICE_BYTES - 1,
+            bytes_complete: true,
+            ..Hygiene::default()
+        };
+        assert_eq!(hygiene_notice(&quiet), None);
+        let pruned = Hygiene {
+            pruned: 2,
+            ..Hygiene::default()
+        };
+        let text = hygiene_notice(&pruned).unwrap_or_default();
+        assert!(
+            text.contains("removed 2 abandoned preview or incomplete"),
+            "{text}"
+        );
+        let many = Hygiene {
+            retained: RETAINED_SESSION_NOTICE_COUNT,
+            retained_bytes: 5 * 1024 * 1024 * 1024,
+            bytes_complete: false,
+            errors: vec!["x: kept".to_string()],
+            ..Hygiene::default()
+        };
+        let text = hygiene_notice(&many).unwrap_or_default();
+        assert!(text.contains("at least 5120 MiB"), "{text}");
+        assert!(text.contains("none are removed automatically"), "{text}");
+        assert!(text.contains("kept 1 entry"), "{text}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn session_reply_parses_hygiene_and_tolerates_its_absence() -> anyhow::Result<()> {
+        let base = r#""session":"0123456789abcdef0123456789abcdef","repo":"/h/mars-bridge-sessions/0123456789abcdef0123456789abcdef/repo","head":"abc","host_repo_id":"h""#;
+        let old: Session = serde_json::from_str(&format!("{{{base}}}"))?;
+        assert!(old.hygiene.is_none() && !old.preview);
+        let new: Session = serde_json::from_str(&format!(
+            r#"{{{base},"hygiene":{{"pruned":3,"retained":1,"retained_bytes":4096,"bytes_complete":true,"errors":[]}}}}"#
+        ))?;
+        let hygiene = new
+            .hygiene
+            .ok_or_else(|| anyhow::anyhow!("missing hygiene"))?;
+        assert_eq!((hygiene.pruned, hygiene.retained), (3, 1));
+        Ok(())
     }
 
     #[test]
