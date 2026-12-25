@@ -12,7 +12,9 @@ fn materialize_leaf(
 }
 
 fn root() -> Result<(tempfile::TempDir, SafeRoot, SafeRoot)> {
-    let temp = tempfile::tempdir()?;
+    let temp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
     let path = temp.path().canonicalize()?;
     let parent = SafeRoot::open_existing(path)?.require_owner_private()?;
     let root = parent
