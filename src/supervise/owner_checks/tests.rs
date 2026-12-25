@@ -353,6 +353,43 @@ fn a_check_must_name_one_direct_program() {
         (&["/bin/bash", "-", "check.sh"], false),
         (&["/bin/zsh", "-c", "exit 0"], false),
         (&["/usr/bin/env", "python3", "check.py"], false),
+        (&["/bin/csh", "-e", "check.csh"], true),
+        (&["/bin/csh", "-c", "exit 0"], false),
+        (&["/bin/tcsh", "-c", "exit 0"], false),
+        (&["/bin/mksh", "-c", "exit 0"], false),
+        (&["/bin/ksh93", "-c", "exit 0"], false),
+        (&["/usr/bin/pwsh", "check.ps1"], true),
+        (&["/usr/bin/pwsh", "-Command", "exit 0"], false),
+        (&["/usr/bin/pwsh", "-c", "exit 0"], false),
+        (&["/usr/bin/pwsh", "-e", "ZQB4AGkAdAA="], false),
+        (&["/usr/bin/timeout", "10", "sh", "-c", "exit 0"], false),
+        (&["/usr/bin/nice", "/bin/true"], false),
+        (&["/usr/bin/xargs", "/bin/true"], false),
+        (&["/usr/bin/stdbuf", "-o0", "/bin/true"], false),
+        (&["/usr/bin/setsid", "/bin/true"], false),
+        (&["/usr/bin/nice-check"], true),
+        (&["/usr/bin/python3", "-I", "-B", "check.py", "-c"], true),
+        (&["/usr/bin/python3", "-W", "error", "check.py"], true),
+        (&["/usr/bin/python3.12", "-m", "pytest", "-c", "x"], true),
+        (&["/usr/bin/python3"], false),
+        (&["/usr/bin/python3", "-"], false),
+        (&["/usr/bin/python3", "-m"], false),
+        (&["/usr/bin/python3", "-c", "pass"], false),
+        (&["/usr/bin/python3.12", "-Ic", "pass"], false),
+        (&["/usr/bin/python3", "-W", "error", "-c", "pass"], false),
+        (&["/usr/bin/python3", "-Xdev", "-cpass"], false),
+        (&["/usr/bin/perl", "-w", "-I", "lib", "check.pl"], true),
+        (&["/usr/bin/perl", "-e", "exit 0"], false),
+        (&["/usr/bin/perl5.36", "-we", "exit 0"], false),
+        (&["/usr/bin/perl", "-MPOSIX;exit", "check.pl"], false),
+        (&["/usr/bin/ruby", "-Ilib", "check.rb"], true),
+        (&["/usr/bin/ruby", "-e", "exit"], false),
+        (&["/usr/bin/node", "--test", "check.js"], true),
+        (&["/usr/bin/node", "-e", "0"], false),
+        (&["/usr/bin/node", "-pe", "0"], false),
+        (&["/usr/bin/node", "--eval", "0"], false),
+        (&["/usr/bin/node", "--eval=0"], false),
+        (&["/usr/bin/nodejs", "--print", "0"], false),
         (&["/bin/busybox", "sh", "-c", "exit 0"], false),
     ] {
         let argv = argv.iter().map(ToString::to_string).collect::<Vec<_>>();
@@ -538,9 +575,12 @@ fn a_changed_policy_or_executable_is_noticed() {
 fn only_runs_that_the_checks_can_authorize_may_start() {
     let fixture = Fixture::new();
     let other = Fixture::new();
-    let supported =
-        |repo: &Path, runtime, primary| require_supported_run(repo, runtime, primary).is_ok();
+    let supported = |repo: &Path, runtime, primary| {
+        require_supported_run(repo, runtime, primary, false).is_ok()
+    };
     assert!(supported(&fixture.repo, SupervisorRuntime::Fake, true));
+    require_supported_run(&fixture.repo, SupervisorRuntime::Codex, false, true)
+        .expect("a run without checks may allow a dirty primary worktree");
     let _guard = fixture
         .bind(&fixture.policy(&shell_policy()))
         .expect("bind")
@@ -549,26 +589,219 @@ fn only_runs_that_the_checks_can_authorize_may_start() {
     assert!(!supported(&fixture.repo, SupervisorRuntime::Fake, false));
     assert!(!supported(&fixture.repo, SupervisorRuntime::Codex, true));
     assert!(!supported(&other.repo, SupervisorRuntime::Codex, false));
+    let error = require_supported_run(&fixture.repo, SupervisorRuntime::Codex, false, true)
+        .expect_err("the checks need a clean primary worktree");
+    assert!(
+        error.to_string().contains("--allow-dirty-primary"),
+        "{error}"
+    );
 }
 
 #[test]
 fn continued_work_needs_the_checks_that_the_run_started_with() {
     let fixture = Fixture::new();
     let path = fixture.policy(&shell_policy());
-    require_archived(None).expect("a run without checks can continue");
+    let run_id = RunId::new("source").expect("run id");
+    require_archived(&fixture.repo, &run_id, None).expect("a run without checks can continue");
     let archived = {
         let _guard = fixture.bind(&path).expect("bind").expect("checks");
-        let bound = captured_binding().expect("binding");
-        let archived = serde_json::to_vec(&bound.identity).expect("serialize");
-        require_archived(Some(&archived)).expect("the same checks");
+        let archived = captured_binding().expect("binding").identity.clone();
+        require_same_checks(&archived).expect("the same checks");
         archived
     };
-    assert!(require_archived(Some(&archived)).is_err(), "checks removed");
+    assert!(require_same_checks(&archived).is_err(), "checks removed");
     fixture
         .policy(&json!({"version": 1, "commands": [command("other", &["/bin/sh", "check.sh"])]}));
     let _guard = fixture.bind(&path).expect("bind").expect("checks");
-    assert!(require_archived(Some(&archived)).is_err(), "checks changed");
-    assert!(require_archived(Some(b"{}")).is_err(), "damaged record");
+    assert!(require_same_checks(&archived).is_err(), "checks changed");
+}
+
+/// Only Linux can create the repository key, as for every supervise run.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_archived_checks_are_authentic_and_belong_to_the_run() {
+    let fixture = Fixture::new();
+    crate::artifacts::repository_auth_writer(&fixture.repo).expect("repository key");
+    let run_id = RunId::new("source").expect("run id");
+    let _guard = fixture
+        .bind(&fixture.policy(&shell_policy()))
+        .expect("bind")
+        .expect("checks");
+    let identity = captured_binding().expect("binding").identity.clone();
+    let mut signed = signed_binding(&fixture.repo, &run_id, &identity).expect("sign");
+    let encode = |record: &SignedBinding| serde_json::to_vec(record).expect("serialize");
+    let archived = encode(&signed);
+    require_archived(&fixture.repo, &run_id, Some(&archived)).expect("the same checks");
+
+    signed.payload = signed.payload.replace("check.sh", "other.sh");
+    let unsigned = serde_json::to_vec(&identity).expect("serialize");
+    let other = RunId::new("other").expect("run id");
+    for (run_id, record, expected) in [
+        (&run_id, &encode(&signed), "not authentic"),
+        (&run_id, &unsigned, "invalid"),
+        (&run_id, &b"{}".to_vec(), "invalid"),
+        (&other, &archived, "another run"),
+    ] {
+        let error = require_archived(&fixture.repo, run_id, Some(record)).expect_err("refused");
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    }
+}
+
+#[test]
+fn a_failed_worker_report_keeps_its_own_failure() {
+    let fixture = Fixture::new();
+    let _guard = fixture
+        .bind(&fixture.policy(&shell_policy()))
+        .expect("bind")
+        .expect("checks");
+    let assignment: OrchestratorAssignment = serde_json::from_value(json!({
+        "id": "worker",
+        "phase": "execution",
+        "role": "worker",
+        "assigned_paths": ["README.md"],
+    }))
+    .expect("assignment");
+    let run_id = RunId::new("failed-worker").expect("run id");
+    // Without a candidate, a check that ran would reject the report.
+    let gate = |report: &mut OrchestratorReviewReport, checked: &mut bool| {
+        gate(&assignment, report, |bound| {
+            *checked = true;
+            Receipt::unknown(&run_id, "worker", &bound.identity, None)
+        })
+    };
+    let succeeded: OrchestratorReviewReport = serde_json::from_value(json!({
+        "id": "worker",
+        "role": "worker",
+        "accepted": true,
+        "rejected": false,
+        "status": "succeeded",
+        "remaining_risk": "The Worker ran out of time.",
+        "next_safe_action": "Raise the time limit.",
+    }))
+    .expect("report");
+    for (accepted, rejected, status) in [
+        (false, true, ReviewStatus::Failed),
+        (false, false, ReviewStatus::Succeeded),
+        (true, false, ReviewStatus::Failed),
+    ] {
+        let mut failed = succeeded.clone();
+        (failed.accepted, failed.rejected, failed.status) = (accepted, rejected, status);
+        let mut report = failed.clone();
+        let mut checked = false;
+        assert!(gate(&mut report, &mut checked), "not an owner check result");
+        assert!(!checked);
+        assert_eq!(report, failed);
+    }
+    let mut report = succeeded;
+    let mut checked = false;
+    assert!(!gate(&mut report, &mut checked));
+    assert!(checked && report_failed(&report));
+    assert!(report.findings[0]
+        .message
+        .starts_with("owner checks rejected"));
+}
+
+#[test]
+fn host_owner_checks_never_get_lost_at_the_macos_vm_bridge() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let root = fs::canonicalize(temp.path()).expect("canonical directory");
+    let [empty, xdg, home] = ["empty", "xdg", "home"].map(|name| root.join(name));
+    let dangling = home.join(".config").join(DEFAULT_CONFIG);
+    for file in [&xdg.join(DEFAULT_CONFIG), &dangling] {
+        fs::create_dir_all(file.parent().expect("directory")).expect("create directory");
+    }
+    fs::create_dir(&empty).expect("create directory");
+    // The content does not matter: an unusable file is also a configured one.
+    fs::write(xdg.join(DEFAULT_CONFIG), "").expect("write file");
+    symlink(root.join("missing"), &dangling).expect("link");
+
+    let refused = |arguments: &[&str], variables: &[(&str, &Path)]| {
+        let arguments = ["mars"]
+            .iter()
+            .chain(arguments)
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let arguments = crate::cli::route_literal_instruction_args(arguments);
+        let result = require_bridgeable_source(&arguments, &|name| {
+            variables
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.as_os_str().to_owned())
+        });
+        result.err().map(|error| format!("{error:#}"))
+    };
+    let sources = [
+        (CONFIG_ENVIRONMENT, Path::new("/missing.json")),
+        (CONFIG_ENVIRONMENT, Path::new("")),
+        ("XDG_CONFIG_HOME", xdg.as_path()),
+        ("HOME", home.as_path()),
+    ];
+    let bound: [&[&str]; 9] = [
+        &["run", "plan.json"],
+        &["run", "--repo", "/repo", "--from-goal", "goal.md", "--json"],
+        &["Update the README."],
+        // These only look like the option.
+        &["run", "--literal-goal", "--owner-checks"],
+        &["run", "--literal-goal", "--owner-checks=/guest.json"],
+        &["run", "--", "--owner-checks=/guest.json"],
+        &["re-audit", "source-run", "child-a"],
+        &["resume", "paused-run", "--continue-approved"],
+        &["resume", "--continue-approved", "--", "paused-run"],
+    ];
+    for arguments in bound {
+        assert_eq!(
+            refused(arguments, &[("HOME", &empty)]),
+            None,
+            "{arguments:?}"
+        );
+        for source in sources {
+            let error = refused(arguments, &[source])
+                .unwrap_or_else(|| panic!("{arguments:?} with {source:?} must be refused"));
+            assert!(error.contains("pass --owner-checks <FILE>"), "{error}");
+            assert_eq!(
+                refused(
+                    arguments,
+                    &[source, ("MARS_MACOS_NO_VM_BRIDGE", Path::new("1"))]
+                ),
+                None,
+                "{arguments:?} runs natively"
+            );
+        }
+    }
+    let allowed: [&[&str]; 14] = [
+        &["run", "plan.json", "--owner-checks", "/guest.json"],
+        &["run", "--owner-checks=/guest.json", "plan.json"],
+        &["run", "--owner-checks", "/guest.json", "--", "plan.json"],
+        &[
+            "re-audit",
+            "source",
+            "child",
+            "--owner-checks",
+            "/guest.json",
+        ],
+        &[
+            "resume",
+            "paused",
+            "--continue-approved",
+            "--owner-checks=/guest.json",
+        ],
+        // These commands bind no checks.
+        &["resume", "paused-run"],
+        &["resume", "--", "--continue-approved"],
+        &["status", "some-run"],
+        &["collect", "some-run"],
+        &["plan", "task.md"],
+        &["run", "--dry-run", "plan.json"],
+        &["run", "--help"],
+        &["doctor"],
+        // The bridge does not take this one, so the host sources still apply.
+        &["supervise", "run", "plan.json"],
+    ];
+    for arguments in allowed {
+        for source in sources {
+            assert_eq!(refused(arguments, &[source]), None, "{arguments:?}");
+        }
+    }
 }
 
 #[test]
