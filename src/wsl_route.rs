@@ -1679,6 +1679,11 @@ mod native;
 #[cfg(all(target_os = "windows", not(test)))]
 pub(crate) use native::probe_contained;
 
+/// The OS system directory's `wsl.exe`, never resolved through `PATH`.
+/// Only available on Windows.
+#[cfg(all(target_os = "windows", not(test)))]
+pub(crate) use native::system_wsl;
+
 /// The system WSL host. It registers console cancellation, which then
 /// reaches every probe and the launch, until it is dropped. Only available
 /// on Windows.

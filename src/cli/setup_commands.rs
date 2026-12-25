@@ -2,6 +2,7 @@
 //! Windows route into an explicit WSL2 distribution).
 
 use crate::first_run::{
+    detect::{self, DetectionRecording, DetectionReport, DetectionStatus},
     store::{self, CheckpointStore},
     FirstRunCheckpoint, HostPlatform, SetupStep, StepStatus, UninstallPlan, UserActionKind,
     WslSelection,
@@ -42,6 +43,8 @@ enum SetupSubcommand {
     Status,
     /// Create the checkpoint for this host, or resume an existing one unchanged.
     Start(SetupStartArgs),
+    /// Detect host prerequisites read-only and record DetectPrerequisites.
+    Detect(SetupDetectArgs),
     /// Record an observed outcome for the current step.
     Record(SetupRecordArgs),
     /// Confirm that a requested approval, restart, sign-in or selection happened.
@@ -120,6 +123,13 @@ struct SetupStartArgs {
     /// Override host detection, for example to plan a remote backend.
     #[arg(long, value_enum)]
     platform: Option<PlatformArg>,
+}
+
+#[derive(Debug, Args)]
+struct SetupDetectArgs {
+    /// Report only; never write the checkpoint.
+    #[arg(long)]
+    no_record: bool,
 }
 
 #[derive(Debug, Args)]
@@ -245,6 +255,13 @@ impl SetupCommand {
                 checkpoint.clear_blocked_step(args.step.into())?;
                 Ok(())
             })?),
+            SetupSubcommand::Detect(args) => {
+                let observations = detect::collect_native()
+                    .context("prerequisite detection is unsupported on this operating system")?;
+                let report = detect::evaluate(&observations);
+                let (recording, checkpoint) = record_detection(&store, &report, args.no_record)?;
+                return print_detection(&path, &report, recording, checkpoint.as_ref(), json);
+            }
             SetupSubcommand::SelectRepository(args) => Some(select_repository(&store, args)?),
             SetupSubcommand::Doctor(args) => {
                 // Observe without the lock, then record only if nothing
@@ -262,6 +279,124 @@ impl SetupCommand {
             }
         };
         print_status(&path, checkpoint.as_ref(), json)
+    }
+}
+
+/// Records a fresh detection on `DetectPrerequisites` when the checkpoint
+/// exists, plans this host, and the step accepts it. The observation ran
+/// without the lock, so it is recorded only if nothing changed meanwhile;
+/// an unchanged checkpoint is not rewritten.
+fn record_detection(
+    store: &CheckpointStore,
+    report: &DetectionReport,
+    no_record: bool,
+) -> Result<(DetectionRecording, Option<FirstRunCheckpoint>)> {
+    let snapshot = store.load()?;
+    let Some(snapshot) = snapshot else {
+        return Ok((DetectionRecording::NotStarted, None));
+    };
+    if no_record {
+        return Ok((DetectionRecording::NotRequested, Some(snapshot)));
+    }
+    if snapshot.platform != report.platform {
+        return Ok((DetectionRecording::OtherBackend, Some(snapshot)));
+    }
+    let mut candidate = snapshot.clone();
+    let recording = detect::apply_detection(&mut candidate, report)?;
+    if recording != DetectionRecording::Recorded {
+        return Ok((recording, Some(snapshot)));
+    }
+    let written = store.update(Some(&snapshot), |checkpoint| {
+        detect::apply_detection(checkpoint, report)?;
+        Ok(())
+    })?;
+    Ok((recording, Some(written)))
+}
+
+fn recording_note(recording: DetectionRecording, platform: HostPlatform) -> String {
+    match recording {
+        DetectionRecording::Recorded => "recorded on DetectPrerequisites".into(),
+        DetectionRecording::AlreadyCompleted => {
+            "DetectPrerequisites is already completed; report only".into()
+        }
+        DetectionRecording::AwaitingUserAction => {
+            "DetectPrerequisites awaits its recorded user action; perform it, then rerun detect or confirm it with mars setup confirm".into()
+        }
+        DetectionRecording::OperatorBlocked => {
+            "DetectPrerequisites has an operator-recorded block; resolve it and run mars setup clear detect-prerequisites before detecting again".into()
+        }
+        DetectionRecording::NotRequested => "not recorded (--no-record)".into(),
+        DetectionRecording::NotStarted => {
+            "not recorded: no checkpoint; run mars setup start, then detect again".into()
+        }
+        DetectionRecording::OtherBackend => format!(
+            "not recorded: the checkpoint plans another backend; run mars setup detect on that host ({platform:?} observed here)"
+        ),
+    }
+}
+
+fn detection_status_label(status: DetectionStatus) -> &'static str {
+    match status {
+        DetectionStatus::Satisfied => "OK",
+        DetectionStatus::Missing => "MISSING",
+        DetectionStatus::Unknown => "UNKNOWN",
+    }
+}
+
+fn render_detection(report: &DetectionReport, recording: DetectionRecording) -> String {
+    let mut text = format!(
+        "read-only prerequisite detection for {:?} (nothing was installed, started or elevated)\n",
+        report.platform
+    );
+    for check in &report.checks {
+        let requirement = match check.requirement {
+            detect::Requirement::Required => "required",
+            detect::Requirement::Advisory => "advisory",
+        };
+        text.push_str(&format!(
+            "{} {} ({requirement}): {}\n",
+            detection_status_label(check.status),
+            check.id,
+            check.observation
+        ));
+        if let Some(remediation) = &check.remediation {
+            text.push_str(&format!(
+                "    remedy ({:?}): {}\n",
+                remediation.kind, remediation.instructions
+            ));
+        }
+    }
+    text.push_str(&format!(
+        "detection: {}\n",
+        recording_note(recording, report.platform)
+    ));
+    text
+}
+
+fn print_detection(
+    path: &Path,
+    report: &DetectionReport,
+    recording: DetectionRecording,
+    checkpoint: Option<&FirstRunCheckpoint>,
+    json: bool,
+) -> Result<()> {
+    if json {
+        let value = serde_json::json!({
+            "schema": 1,
+            "checkpoint_path": path.display().to_string(),
+            "detection": report,
+            "outcome": report.outcome(),
+            "recording": recording,
+            "recording_note": recording_note(recording, report.platform),
+            "started": checkpoint.is_some(),
+            "next_step": checkpoint.and_then(FirstRunCheckpoint::next_resumable_step),
+            "checkpoint": checkpoint,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        Ok(())
+    } else {
+        print!("{}", render_detection(report, recording));
+        print_status(path, checkpoint, false)
     }
 }
 
@@ -1615,5 +1750,60 @@ mod tests {
         assert!(lines[2].starts_with("[ ] PrepareExecutionBackend (pending)"));
         assert_eq!(lines[7], "next: DetectPrerequisites");
         assert!(render_status(Path::new("/x"), None).contains("not started"));
+    }
+
+    #[test]
+    fn setup_detect_parses_and_renders_every_check_and_recording_decision() {
+        let cli = super::super::Cli::try_parse_from([
+            "mars",
+            "setup",
+            "--checkpoint",
+            "/tmp/first-run.json",
+            "--json",
+            "detect",
+            "--no-record",
+        ])
+        .unwrap();
+        let super::super::Command::Setup(SetupCommand {
+            json: true,
+            command: SetupSubcommand::Detect(SetupDetectArgs { no_record: true }),
+            ..
+        }) = cli.command
+        else {
+            panic!("expected setup detect");
+        };
+        let report = detect::evaluate(&detect::Observations::Windows(
+            detect::WindowsObservations {
+                wsl: Err("system wsl.exe is unavailable".into()),
+                distributions: None,
+                requested_distro: None,
+                git: detect::Presence::Absent,
+            },
+        ));
+        let text = render_detection(&report, DetectionRecording::Recorded);
+        assert!(text.contains("nothing was installed, started or elevated"));
+        assert!(text.contains("MISSING wsl_executable (required)"), "{text}");
+        assert!(
+            text.contains("UNKNOWN wsl2_distribution (required)"),
+            "{text}"
+        );
+        assert!(text.contains("MISSING git (advisory)"), "{text}");
+        assert!(text.contains("remedy (OsApproval)"), "{text}");
+        assert!(text.ends_with("detection: recorded on DetectPrerequisites\n"));
+        for recording in [
+            DetectionRecording::AlreadyCompleted,
+            DetectionRecording::AwaitingUserAction,
+            DetectionRecording::OperatorBlocked,
+            DetectionRecording::NotRequested,
+            DetectionRecording::NotStarted,
+            DetectionRecording::OtherBackend,
+        ] {
+            let note = recording_note(recording, HostPlatform::WindowsWsl2);
+            assert!(!note.is_empty() && !note.contains('\n'), "{recording:?}");
+        }
+        assert!(
+            recording_note(DetectionRecording::OperatorBlocked, HostPlatform::Linux)
+                .contains("mars setup clear detect-prerequisites")
+        );
     }
 }

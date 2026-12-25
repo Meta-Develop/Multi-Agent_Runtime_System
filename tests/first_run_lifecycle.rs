@@ -271,3 +271,57 @@ fn first_run_cli_checks_an_explicit_existing_repository_without_initializing_it(
     assert!(!existing.join(".mars").exists());
     Ok(())
 }
+
+/// Interrupted setup resumes from detection's own recorded outcome: an OS
+/// approval pause survives a restart, stays paused while unobserved, and is
+/// confirmed by a later read-only detection.
+#[test]
+fn first_run_detection_resumes_an_interrupted_os_approval_across_restarts() -> Result<()> {
+    use multi_agent_runtime_system::first_run::detect::{
+        apply_detection, evaluate, DetectionRecording, Observations, Presence, WindowsObservations,
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let checkpoint_path = fixture.path().join("setup.json");
+    let observe = |enabled: bool| {
+        evaluate(&Observations::Windows(WindowsObservations {
+            wsl: if enabled {
+                Ok(r"C:\Windows\System32\wsl.exe".into())
+            } else {
+                Err("system wsl.exe is unavailable".into())
+            },
+            distributions: enabled
+                .then(|| Ok("  NAME     STATE     VERSION\n* Example  Stopped   2\n".to_string())),
+            requested_distro: None,
+            git: Presence::Absent,
+        }))
+    };
+    let mut setup = FirstRunCheckpoint::new(HostPlatform::WindowsWsl2);
+    ensure!(apply_detection(&mut setup, &observe(false))? == DetectionRecording::Recorded);
+    let mut setup = reopen(&checkpoint_path, setup)?;
+    ensure!(matches!(
+        &setup.steps[0].outcome,
+        StepStatus::NeedsUserAction { action_kind: UserActionKind::OsApproval, instructions }
+            if instructions.contains("UAC") && instructions.contains("restart Windows")
+    ));
+    // Later steps cannot bypass the pause.
+    ensure!(matches!(
+        setup.record_step_outcome(SetupStep::PrepareExecutionBackend, completed("skipped")),
+        Err(FirstRunError::NotCurrentStep)
+    ));
+    ensure!(
+        apply_detection(&mut setup, &observe(false))? == DetectionRecording::AwaitingUserAction
+    );
+    let mut setup = reopen(&checkpoint_path, setup)?;
+    ensure!(apply_detection(&mut setup, &observe(true))? == DetectionRecording::Recorded);
+    let setup = reopen(&checkpoint_path, setup)?;
+    ensure!(matches!(
+        setup.steps[0].outcome,
+        StepStatus::Completed { .. }
+    ));
+    ensure!(
+        setup.next_resumable_step().map(|step| step.step)
+            == Some(SetupStep::PrepareExecutionBackend)
+    );
+    Ok(())
+}
