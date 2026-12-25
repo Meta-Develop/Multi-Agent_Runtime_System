@@ -59,6 +59,18 @@ pub(crate) fn source_path(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Creates a snapshot scratch root with `0o700` at creation time on Unix.
+fn create_private_snapshot_tempdir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("mars-repo-snapshot-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
 /// Reproduce the predecessor worktree snapshot when recovering its checkpoint.
 pub(crate) fn snapshot_bundle(source: &Path) -> Result<Vec<u8>> {
     const LEGACY_MAX_ENTRIES: usize = 1024;
@@ -70,7 +82,7 @@ pub(crate) fn snapshot_bundle(source: &Path) -> Result<Vec<u8>> {
     if source_index.has_conflicts() || source_index.len() > LEGACY_MAX_ENTRIES {
         bail!("repository index is conflicted or exceeds transfer bounds");
     }
-    let temporary = tempfile::tempdir()?;
+    let temporary = create_private_snapshot_tempdir()?;
     let snapshot = Repository::init_bare(temporary.path())?;
     let mut index = snapshot.index()?;
     let mut total = 0usize;
@@ -131,7 +143,7 @@ pub(crate) fn committed_snapshot_bundle(source: &Path) -> Result<Vec<u8>> {
     let source = Repository::open(source)?;
     let tree = source.head()?.peel_to_commit()?.tree()?;
     validate_tree_from(&source, &tree, "workspace/")?;
-    let temporary = tempfile::tempdir()?;
+    let temporary = create_private_snapshot_tempdir()?;
     let snapshot = Repository::init_bare(temporary.path())?;
     copy_tree(&source, tree.id(), &snapshot)?;
     let mut root = snapshot.treebuilder(None)?;
@@ -578,6 +590,17 @@ pub(crate) fn materialize(repo: &Repository, tree: &git2::Tree<'_>, root: &Path)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_snapshot_tempdir_is_mode_0700() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = create_private_snapshot_tempdir()?;
+        let mode = std::fs::symlink_metadata(dir.path())?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        Ok(())
+    }
 
     #[test]
     fn pack_resource_accounting_enforces_each_budget_without_charging_refusals() -> Result<()> {

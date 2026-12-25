@@ -1477,10 +1477,11 @@ impl IsolatedSuperviseState {
         repetition: u32,
         baseline_time: Option<git2::Time>,
     ) -> Result<Self, EvaluationError> {
-        let workspace =
-            tempfile::TempDir::new().map_err(|error| EvaluationError::FakeSuperviseExperiment {
+        let workspace = create_private_experiment_workspace().map_err(|error| {
+            EvaluationError::FakeSuperviseExperiment {
                 message: format!("failed to create isolated Fake supervise workspace: {error}"),
-            })?;
+            }
+        })?;
         let repo = workspace.path().join("repo");
         let git =
             Repository::init(&repo).map_err(|error| EvaluationError::FakeSuperviseExperiment {
@@ -1523,10 +1524,11 @@ impl IsolatedSuperviseState {
         source: &HeldOutExplicitSourceBaseline,
         commit_oid: Oid,
     ) -> Result<Self, EvaluationError> {
-        let workspace =
-            tempfile::TempDir::new().map_err(|error| EvaluationError::FakeSuperviseExperiment {
+        let workspace = create_private_experiment_workspace().map_err(|error| {
+            EvaluationError::FakeSuperviseExperiment {
                 message: format!("failed to create isolated Fake supervise workspace: {error}"),
-            })?;
+            }
+        })?;
         let repo = workspace.path().join("repo");
         let git =
             Repository::init(&repo).map_err(|error| EvaluationError::FakeSuperviseExperiment {
@@ -1575,12 +1577,13 @@ impl IsolatedSuperviseState {
         commit_oid: Oid,
         frozen: &supervise::FrozenHeldOutProductionCallerPlan,
     ) -> Result<(Self, Vec<u8>), EvaluationError> {
-        let workspace =
-            tempfile::TempDir::new().map_err(|error| EvaluationError::FakeSuperviseExperiment {
+        let workspace = create_private_experiment_workspace().map_err(|error| {
+            EvaluationError::FakeSuperviseExperiment {
                 message: format!(
                     "failed to create isolated production supervise workspace: {error}"
                 ),
-            })?;
+            }
+        })?;
         let repo = workspace.path().join("repo");
         let git =
             Repository::init(&repo).map_err(|error| EvaluationError::FakeSuperviseExperiment {
@@ -2139,6 +2142,18 @@ fn validate_experiment_profiles(profiles: &[EvaluationProfile]) -> Result<(), Ev
     Ok(())
 }
 
+/// Creates an evaluation workspace root with `0o700` at creation time on Unix.
+fn create_private_experiment_workspace() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("mars-eval-workspace-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
 fn require_text(field: &str, value: &str) -> Result<(), EvaluationError> {
     if value.trim().is_empty() {
         return Err(invalid_experiment(field, "must be a non-empty string"));
@@ -2150,5 +2165,19 @@ fn invalid_experiment(field: impl Into<String>, message: impl Into<String>) -> E
     EvaluationError::InvalidManifest {
         field: field.into(),
         message: message.into(),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod workspace_mode_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn experiment_workspace_is_mode_0700() -> std::io::Result<()> {
+        let workspace = create_private_experiment_workspace()?;
+        let mode = fs::symlink_metadata(workspace.path())?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        Ok(())
     }
 }
