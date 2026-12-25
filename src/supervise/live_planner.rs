@@ -38,7 +38,8 @@ const MAX_WORKERS: usize = 8;
 const MAX_PLANNING_DURATION: Duration = Duration::from_secs(600);
 const RESERVATION_TOKENS: usize = 1_024;
 const PROVIDER_ID: &str = "codex-live-planner";
-/// Codex resolves its own configured model, as for `mars consult`.
+/// Request label only. The provider selects the exact model at launch and reports
+/// it in the response.
 const CONFIGURED_MODEL: &str = "configured-default";
 /// One `0700` subdirectory of the planner scratch per artifact class, matching
 /// `mars consult`: only `incoming/` becomes the child-writable artifact root, so
@@ -130,11 +131,21 @@ pub(crate) enum LivePlannerOutcome {
 /// Plan `launch.goal` with the live planner if deterministic planning is not
 /// enough. Every failure is an error.
 pub(crate) fn plan_and_bind(launch: &LivePlannerLaunch<'_>) -> Result<LivePlannerOutcome> {
-    plan_and_bind_with_runner(launch, &run_external_agent)
+    plan_and_bind_with_runner(launch, &select_live_model, &run_external_agent)
+}
+
+/// Exact Researcher model and effort from the live Codex catalog and the
+/// repository routing policy.
+fn select_live_model(launch: &LivePlannerLaunch<'_>) -> Result<ExecutableResearcherSelection> {
+    let policy = crate::selection::routing_policy::load_routing_policy(launch.repo)?;
+    let catalog = load_live_planner_codex_catalog(launch.run_id, launch.codex_bin, launch.repo)
+        .map_err(|failure| anyhow!(failure.summary))?;
+    select_executable_researcher_codex(&catalog, &policy)
 }
 
 fn plan_and_bind_with_runner(
     launch: &LivePlannerLaunch<'_>,
+    model_selector: &ModelSelector<'_>,
     runner: &dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
 ) -> Result<LivePlannerOutcome> {
     let Some(reason) = planning_need(launch.repo, "", launch.goal) else {
@@ -160,6 +171,7 @@ fn plan_and_bind_with_runner(
     let mut provider = CodexLivePlanner {
         launch,
         ledger: &ledger,
+        model_selector,
         runner,
     };
     let planned = bind_with_provider(
@@ -586,10 +598,15 @@ pub(super) fn archived_plan(
     load_plan(repo, run_id.as_str(), &record.plan).map(Some)
 }
 
+/// Resolves the exact model and effort for one planner launch.
+type ModelSelector<'a> =
+    dyn Fn(&LivePlannerLaunch<'_>) -> Result<ExecutableResearcherSelection> + 'a;
+
 /// One budgeted, contained, read-only Codex turn per request.
 struct CodexLivePlanner<'a> {
     launch: &'a LivePlannerLaunch<'a>,
     ledger: &'a RunBudgetLedger,
+    model_selector: &'a ModelSelector<'a>,
     runner: &'a dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
 }
 
@@ -626,6 +643,8 @@ impl CodexLivePlanner<'_> {
         // Same frozen account as the later Codex roles of this run.
         #[cfg(target_os = "linux")]
         scheduler::freeze_selected_codex_launch_binding(Some(launch.run_id.as_str()))?;
+        let selection = (self.model_selector)(launch)
+            .context("failed to select an authoritative live planner model")?;
         let scratch = tempfile::tempdir().context("failed to create live planner scratch")?;
         let prompt_dir = create_planner_scratch_subdir(scratch.path(), PROMPT_SCRATCH)?;
         let capture_dir = create_planner_scratch_subdir(scratch.path(), CAPTURE_SCRATCH)?;
@@ -641,6 +660,7 @@ impl CodexLivePlanner<'_> {
             incoming_dir.join("plan.json"),
             timeout,
         )
+        .with_model_selection(Some(selection.model.clone()), Some(selection.effort))
         .with_machine_global_retention(launch.machine_global_retention.clone())
         .with_agent_lifecycle(
             launch.repo,
@@ -670,7 +690,12 @@ impl CodexLivePlanner<'_> {
             let _ = scratch.keep();
             bail!("the live planner scratch is not quiescent");
         }
-        planner_reply(&run, request, settlement.observed_usage.unwrap_or_default())
+        planner_reply(
+            &run,
+            request,
+            selection.model,
+            settlement.observed_usage.unwrap_or_default(),
+        )
     }
 
     fn reserve(&self, command: &ExternalAgentCommand) -> Result<DispatchBudgetReservation<'_>> {
@@ -702,6 +727,7 @@ impl CodexLivePlanner<'_> {
 fn planner_reply(
     run: &ExternalAgentRun,
     request: &LlmRequest,
+    model: String,
     usage: Usage,
 ) -> Result<LlmResponse> {
     ensure!(!run.timed_out, "the live planner timed out");
@@ -728,7 +754,7 @@ fn planner_reply(
     Ok(LlmResponse {
         request_id: request.request_id.clone(),
         provider_id: PROVIDER_ID.to_string(),
-        model: request.model.clone(),
+        model,
         proposal: WorkProposal::summary(reply),
         usage,
         transcript: Transcript::default(),

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fixed every planner turn of `mars run --from-goal <FILE> --live-planner` being refused
+  before spawn because it had no authoritative model identity.
+  MARS now selects the exact Codex model and effort for the planner from the
+  live Codex catalog and the repository routing policy before it reserves
+  budget. If no eligible model exists, the command ends without a launch or a
+  charge.
+
 - Fixed direct Claude Code managed-Worker launches aborting with
   `Claude managed-Worker confinement binding is missing`. The supervisor now
   attaches the managed-worktree confinement proof before binding the live

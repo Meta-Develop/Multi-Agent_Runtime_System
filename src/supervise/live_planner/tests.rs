@@ -582,6 +582,28 @@ pub(in crate::supervise) fn launch_goal(
     limits: RunBudgetLimits,
     runner: &dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
 ) -> (Result<LivePlannerGuard>, RunBudgetReport) {
+    launch_selected(repo, run_id, goal, limits, &fixed_model, runner)
+}
+
+/// What the live selector returns for a catalog that offers this model.
+const MODEL: &str = "gpt-6.3-astra";
+const EFFORT: &str = "high";
+
+fn fixed_model(_: &LivePlannerLaunch<'_>) -> Result<ExecutableResearcherSelection> {
+    Ok(ExecutableResearcherSelection {
+        model: MODEL.to_string(),
+        effort: EFFORT.to_string(),
+    })
+}
+
+fn launch_selected(
+    repo: &Path,
+    run_id: &RunId,
+    goal: &str,
+    limits: RunBudgetLimits,
+    model_selector: &ModelSelector<'_>,
+    runner: &dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
+) -> (Result<LivePlannerGuard>, RunBudgetReport) {
     let launch = LivePlannerLaunch {
         repo,
         run_id,
@@ -603,6 +625,7 @@ pub(in crate::supervise) fn launch_goal(
     let mut provider = CodexLivePlanner {
         launch: &launch,
         ledger: &ledger,
+        model_selector,
         runner,
     };
     let result = with_index_inventory_for_test(|| {
@@ -636,6 +659,142 @@ fn the_codex_turn_is_read_only_and_charged_to_the_run() {
     assert!(budget.new_dispatch_allowed);
     assert!(budget.consumed.tokens > 0, "{budget:?}");
     assert!(bound_budget(&fixture.repo, &run_id()).is_some());
+}
+
+#[test]
+fn the_launch_binds_the_selected_model_and_passes_lifecycle_authorization() {
+    let fixture = fixture(&[]);
+    let message = owner_question().to_string();
+    for model in [MODEL, "gpt-5.6-sol"] {
+        let turns = std::cell::Cell::new(0);
+        let select = |_: &LivePlannerLaunch<'_>| {
+            Ok(ExecutableResearcherSelection {
+                model: model.to_string(),
+                effort: EFFORT.to_string(),
+            })
+        };
+        let (planned, budget) = launch_selected(
+            &fixture.repo,
+            &run_id(),
+            AMBIGUOUS_GOAL,
+            RunBudgetLimits::default(),
+            &select,
+            &|command| {
+                turns.set(turns.get() + 1);
+                assert_eq!(command.model.as_deref(), Some(model));
+                assert_eq!(command.reasoning_effort.as_deref(), Some(EFFORT));
+                let identity = command.agent_lifecycle.as_ref().expect("lifecycle");
+                assert_eq!(identity.role, "researcher");
+                let metadata = crate::agent_lifecycle::AgentLaunchMetadata::new(
+                    &fixture.repo,
+                    identity.role.as_str(),
+                    identity.run_id.as_str(),
+                    identity.task_id.as_str(),
+                )
+                .expect("lifecycle metadata");
+                let authorize = |command: &ExternalAgentCommand| {
+                    let argv = std::iter::once("codex".to_string())
+                        .chain(
+                            crate::external_agent::app_server_command_argv(command)
+                                .into_iter()
+                                .map(|argument| argument.to_string_lossy().into_owned()),
+                        )
+                        .collect::<Vec<_>>();
+                    let authorized = crate::agent_lifecycle::authorize_process_launch_before_spawn(
+                        &metadata,
+                        &argv,
+                        &command.cwd,
+                        None,
+                    );
+                    (argv, authorized)
+                };
+                let (argv, authorized) = authorize(command);
+                assert_eq!(argv[1], "app-server");
+                assert!(argv.contains(&format!("model=\"{model}\"")), "{argv:?}");
+                assert!(
+                    argv.contains(&format!("model_reasoning_effort=\"{EFFORT}\"")),
+                    "{argv:?}"
+                );
+                authorized.expect("the selected model authorizes the launch");
+                // Without the binding the same launch is refused before spawn.
+                let unbound = command.clone().with_model_selection(None, None);
+                let error = authorize(&unbound).1.expect_err("no model identity");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("authoritative trusted model identity"),
+                    "{error:#}"
+                );
+                completed(command, &message)
+            },
+        );
+        assert_eq!(turns.get(), 1);
+        assert!(matches!(
+            planner_outcome(planned),
+            Ok(LivePlannerOutcome::NeedsOwner(_))
+        ));
+        // A bound model needs no price while no cost ceiling is configured.
+        assert!(budget.new_dispatch_allowed, "{budget:?}");
+        assert!(budget.consumed.tokens > 0, "{budget:?}");
+        assert_eq!(budget.reserved.tokens, 0, "{budget:?}");
+    }
+}
+
+#[test]
+fn the_response_reports_the_selected_model() {
+    let fixture = fixture(&[]);
+    let mut command = None;
+    let runs = RefCell::new(&mut command);
+    let message = owner_question().to_string();
+    let _ = launch_with(&fixture.repo, RunBudgetLimits::default(), &|spec| {
+        let run = completed(spec, &message);
+        **runs.borrow_mut() = Some(run.clone());
+        run
+    });
+    let run = command.expect("planner run");
+    let request = LlmRequest::new(
+        REQUEST,
+        CONFIGURED_MODEL,
+        crate::llm::PromptContext::new("plan", "supervisor-planner")
+            .assemble_prompt(&crate::llm::Redactor::new()),
+    );
+    let response =
+        planner_reply(&run, &request, MODEL.to_string(), Usage::default()).expect("verified reply");
+    assert_eq!(response.model, MODEL);
+}
+
+#[test]
+fn a_failed_model_selection_starts_and_charges_nothing() {
+    let fixture = fixture(&[]);
+    let (result, budget) = launch_selected(
+        &fixture.repo,
+        &run_id(),
+        BUG_GOAL,
+        RunBudgetLimits::default(),
+        &|_| bail!("no eligible model"),
+        &|_| panic!("a failed model selection must not launch the planner"),
+    );
+    let error = format!("{:#}", result.err().expect("selection failure"));
+    assert!(error.contains("no eligible model"), "{error}");
+    assert_eq!(budget.consumed.tokens, 0, "{budget:?}");
+    assert_eq!(budget.reserved.tokens, 0, "{budget:?}");
+    assert_nothing_started(&fixture.repo);
+}
+
+#[test]
+fn a_cost_ceiling_refuses_the_unpriced_selected_model_before_launch() {
+    let fixture = fixture(&[]);
+    let limits = RunBudgetLimits {
+        hard_cost_usd: Some(10.0),
+        ..RunBudgetLimits::default()
+    };
+    let (result, budget) = launch_with(&fixture.repo, limits, &|_| {
+        panic!("an unpriced model must not launch under a cost ceiling")
+    });
+    let error = format!("{:#}", result.err().expect("cost refusal"));
+    assert!(error.contains("MissingCostEstimate"), "{error}");
+    assert_eq!(budget.consumed.tokens, 0, "{budget:?}");
+    assert_eq!(budget.reserved.tokens, 0, "{budget:?}");
 }
 
 #[test]
