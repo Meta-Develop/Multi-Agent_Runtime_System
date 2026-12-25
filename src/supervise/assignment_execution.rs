@@ -3355,8 +3355,10 @@ fn unconfirmed_weekly_continuation_refusal(
     role: AgentRole,
     checkpoint_attempt: usize,
     now: u64,
-) -> Option<WeeklyContinuationBlocked> {
-    shared.weekly_admission_error(runtime_name(source), now)?;
+) -> Option<anyhow::Error> {
+    // Keep the typed admission cause beneath the stop marker so callers can
+    // still distinguish stale capacity from confirmed exhaustion.
+    let cause = shared.weekly_admission_error(runtime_name(source), now)?;
     outcome.assignment_failed = true;
     outcome.findings.push(Finding {
         severity: FindingSeverity::Warning,
@@ -3367,7 +3369,7 @@ fn unconfirmed_weekly_continuation_refusal(
         ),
         paths: Vec::new(),
     });
-    Some(WeeklyContinuationBlocked)
+    Some(anyhow::Error::new(cause).context(WeeklyContinuationBlocked))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3400,7 +3402,7 @@ fn resolve_weekly_continuation_policy(
                         .context(WeeklyContinuationBlocked)?,
                 );
             }
-            return Err(refusal.into());
+            return Err(refusal);
         }
         return Ok(None);
     };

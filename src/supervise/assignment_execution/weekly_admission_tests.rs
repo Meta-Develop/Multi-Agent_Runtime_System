@@ -35,7 +35,11 @@ fn stale_shared_alias_retains_continuation_checkpoint_without_authorizing_fallba
             now,
         )
         .context("stale allowance must retain the checkpoint-stop marker")?;
-        assert!(anyhow::Error::new(refusal).is::<WeeklyContinuationBlocked>());
+        assert!(refusal.is::<WeeklyContinuationBlocked>());
+        assert_eq!(
+            refusal.downcast_ref::<crate::peer_quota::PeerQuotaError>(),
+            Some(&crate::peer_quota::PeerQuotaError::LedgerStale)
+        );
         assert!(outcome.assignment_failed);
         assert!(outcome.selection_decisions.is_empty());
         assert_eq!(outcome.findings.len(), 1);
