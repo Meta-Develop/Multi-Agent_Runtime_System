@@ -6462,6 +6462,11 @@ pub(crate) fn external_codex_systemd_properties_for_test(
 }
 
 #[cfg(all(test, target_os = "linux"))]
+pub(crate) fn validate_process_spec_bounds_for_test(spec: &ProcessSpec) -> io::Result<()> {
+    validate_process_spec_bounds(spec)
+}
+
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn external_claude_systemd_properties_for_test(
     profile: ExternalClaudeProfile,
     program: &Path,

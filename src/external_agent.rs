@@ -11214,6 +11214,27 @@ fn run_external_agent_runtime_inner(
         }
     };
     #[cfg(target_os = "linux")]
+    let claude_managed_executable_pin = if claude_session.is_some() {
+        match capture_claude_managed_executable_pin(
+            &target_spec,
+            runtime,
+            &resolved_program,
+            &program_identity,
+        ) {
+            Ok(pin) => Some(pin),
+            Err(error) => {
+                report.duration_ms = duration_millis(started.elapsed());
+                record_external_error(
+                    &mut report,
+                    format!("managed Claude pinned executable preparation refused: {error:#}"),
+                );
+                return report;
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
     let mut claude_relay = if let Some(session) = claude_session.as_mut() {
         let (reservation_id, auth_mode) = if target_spec.uses_live_claude_read_only_managed_oauth()
         {
@@ -11528,6 +11549,20 @@ fn run_external_agent_runtime_inner(
                 record_external_error(
                     &mut report,
                     format!("read-only target executable pin delivery refused: {error}"),
+                );
+                return report;
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(pin) = claude_managed_executable_pin {
+        process_spec = match process_spec.with_pinned_direct_executable(pin) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                report.duration_ms = duration_millis(started.elapsed());
+                record_external_error(
+                    &mut report,
+                    format!("managed Claude pinned executable delivery refused: {error}"),
                 );
                 return report;
             }
