@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Raised the pinned-executable size bound from 256 MiB to 512 MiB so official
+  native single-binary provider CLIs such as Claude Code 2.1.352 (~327 MiB) are
+  admitted to pinned managed launches; 512 MiB remains a strict finite bound
+  (Refs #693, #1222).
+
 - Fixed every planner turn of `mars run --from-goal <FILE> --live-planner` being refused
   before spawn because it had no authoritative model identity.
   MARS now selects an exact Codex model from the live Codex catalog, and an
