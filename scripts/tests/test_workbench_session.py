@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1350,6 +1351,64 @@ class HostBrokerPacketTests(unittest.TestCase):
             with self.assertRaises(SESSION.Refusal):
                 SESSION.write_private_packet(str(shared), self.packet())
             self.assertEqual(list(shared.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX SIGTERM handling")
+    def test_sigterm_deterministically_unlinks_private_packet_and_restores_handler(self):
+        script_path = Path(__file__).resolve().parents[1] / "workbench" / "workbench-session.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp) / "private"
+            private.mkdir(mode=0o700)
+            ready = Path(tmp) / "ready.txt"
+            code = """
+import contextlib, importlib.util, os, pathlib, sys, time
+spec = importlib.util.spec_from_file_location("ws", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+packet_path = None
+def unlink():
+    if packet_path is not None:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(packet_path)
+with mod.scoped_sigterm_teardown(unlink):
+    packet_path = mod.write_private_packet(sys.argv[2], {
+        "catalog": {}, "relay_port": 1, "relay_token": "0" * 64, "relay_deadline_unix_millis": 2000
+    })
+    pathlib.Path(sys.argv[3]).write_text(packet_path)
+    time.sleep(30)
+"""
+            proc = subprocess.Popen(
+                [sys.executable, "-c", code, str(script_path), str(private), str(ready)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                deadline = time.monotonic() + 10.0
+                while not ready.exists() or not ready.read_text().strip():
+                    self.assertIsNone(proc.poll(), "child exited before creating packet file")
+                    if time.monotonic() > deadline:
+                        self.fail("timed out waiting for packet file creation")
+                    time.sleep(0.02)
+                packet_path = Path(ready.read_text().strip())
+                self.assertTrue(packet_path.exists())
+                proc.send_signal(signal.SIGTERM)
+                exit_code = proc.wait(timeout=10)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                proc.stdout.close()
+                proc.stderr.close()
+            self.assertEqual(exit_code, 128 + signal.SIGTERM)
+            self.assertFalse(packet_path.exists(), "SIGTERM must deterministically unlink packet file")
+            self.assertEqual(list(private.iterdir()), [])
+
+        # Handler restoration check in-process
+        previous = signal.getsignal(signal.SIGTERM)
+        cleaned = []
+        with SESSION.scoped_sigterm_teardown(lambda: cleaned.append(True)):
+            self.assertIsNot(signal.getsignal(signal.SIGTERM), previous)
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+        self.assertEqual(cleaned, [True])
 
 
 if __name__ == "__main__":

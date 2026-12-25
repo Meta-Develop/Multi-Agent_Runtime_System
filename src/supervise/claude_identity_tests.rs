@@ -244,3 +244,41 @@ fn direct_claude_managed_worker_binds_confinement_before_live_reservation() -> R
     assert!(verify_claude_managed_worker_launch_for_test(&remodeled).is_err());
     Ok(())
 }
+
+#[test]
+fn attached_parent_readonly_binds_live_budget_without_writable_confinement() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut command, _) =
+        record_claude_completion_for_test(temp.path(), WorkspaceAccess::ReadOnly)?;
+    assert!(!command.uses_live_claude_managed_worker_budget());
+    assert!(command.live_budget_stop.is_none());
+
+    let ledger = RunBudgetLedger::new(crate::supervise_budget::RunBudgetLimits {
+        hard_tokens: Some(50_000),
+        ..Default::default()
+    })?;
+    let reserved = ledger.reserve(BudgetReservationRequest {
+        role: AgentRole::ChildOrchestrator,
+        tokens: 10_000,
+        cost_usd: None,
+    })?;
+    let reservation = DispatchBudgetReservation {
+        ledger: &ledger,
+        reservation: reserved
+            .reservation()
+            .context("ChildOrchestrator reservation fixture was refused")?
+            .clone(),
+        pricing: None,
+        pricing_model: None,
+        state: DispatchBudgetReservationState::Reserved(SupervisorRuntime::ClaudeCode),
+    };
+
+    assignment_execution::bind_direct_dispatch_confinement_and_live_budget(
+        &mut command,
+        &reservation,
+        None,
+        true,
+    )?;
+    assert!(command.live_budget_stop.is_some());
+    Ok(())
+}
