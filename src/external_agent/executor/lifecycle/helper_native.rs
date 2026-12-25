@@ -1760,9 +1760,12 @@ mod account_admission_tests {
     ) -> Result<()> {
         const CHILD: &str = "MARS_SSH_NATIVE_ACCOUNT_TEST_ROOT";
         let Some(root) = std::env::var_os(CHILD) else {
+            // Auth admission checks every ancestor, including sticky /tmp.
+            let home = std::env::var_os("HOME")
+                .context("HOME must be set for the synthetic peer auth fixture")?;
             let temp = tempfile::Builder::new()
                 .permissions(fs::Permissions::from_mode(0o700))
-                .tempdir()?;
+                .tempdir_in(home)?;
             let root = temp.path().canonicalize()?;
             for name in ["home", "state", "config"] {
                 create_dir(&root.join(name))?;
