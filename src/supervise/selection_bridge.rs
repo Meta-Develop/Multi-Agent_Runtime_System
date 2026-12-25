@@ -1227,8 +1227,7 @@ pub(super) fn select_executable_researcher_codex(
             candidate.runtime
         );
     }
-    crate::selection::routing_policy::seal_selected_candidate(role.as_str(), &provenance)?;
-    validate_known_judgment_role_model(role, Some(model))
+    super::model_policy::reject_static_tier_override_of_measured(role, model)
         .with_context(|| format!("selected model '{model}' cannot receive Researcher authority"))?;
     let capability = trusted_model_capability(model).with_context(|| {
         format!("selected Researcher model '{model}' lost its trusted capability evidence")
@@ -1237,6 +1236,7 @@ pub(super) fn select_executable_researcher_codex(
         .with_context(|| {
             format!("selected model '{model}' is below the Researcher planning floor")
         })?;
+    crate::selection::routing_policy::seal_selected_candidate(role.as_str(), &provenance)?;
     Ok(ExecutableResearcherSelection {
         model: model.to_string(),
         effort: selector_effort_as_str(candidate.effort).to_string(),
@@ -9816,6 +9816,9 @@ pub(super) mod tests {
 
     #[test]
     fn select_executable_researcher_codex_fails_closed_without_an_eligible_model() -> Result<()> {
+        use crate::selection::routing_policy::{
+            bind_routing_policy, captured_selected_authorizations,
+        };
         let policy = default_routing_policy()?;
         for (slugs, cli_version) in [
             (&["provider-unknown-model"][..], Some("0.179.0")),
@@ -9826,14 +9829,100 @@ pub(super) mod tests {
             (&["gpt-6.3-astra"][..], Some("0.176.0")),
             (&["gpt-6.3-astra"][..], None),
         ] {
-            let error = select_researcher(slugs, cli_version, &policy)
+            let mut catalog = CodexRuntimeModelCatalog::from_slugs(slugs.iter().copied())?;
+            catalog.client_version = cli_version.map(str::to_string);
+            let _policy = bind_routing_policy(Some(policy.clone()))?;
+            let error = select_executable_researcher_codex(&catalog, &policy)
                 .expect_err("an ineligible catalog must fail closed");
             assert!(
                 error.to_string().contains("failed closed"),
                 "{slugs:?} {cli_version:?}: {error:#}"
             );
+            assert!(
+                captured_selected_authorizations().is_empty(),
+                "failed selection must leave no seal for {slugs:?}"
+            );
         }
         assert!(select_researcher(&[], Some("0.179.0"), &policy).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn select_executable_researcher_codex_does_not_seal_below_floor_or_ineligible_model(
+    ) -> Result<()> {
+        use crate::selection::routing_policy::{
+            bind_routing_policy, captured_selected_authorizations, validate_selected_model,
+        };
+        use crate::supervise::{
+            model_policy::{ModelCapabilityEvidence, ModelCapabilityPolicy},
+            prior_input::{bind_test_operator_prior_snapshot, OperatorPriorSnapshot},
+        };
+
+        let policy = default_routing_policy()?;
+        let base = base_selector_priors_with_terminal_worker_economics()?;
+        let template = base
+            .models
+            .iter()
+            .find(|row| row.model == "gpt-5.6-sol")
+            .context("bundled Sol prior")?;
+
+        for (model, capability, eligible, expected_error) in [
+            (
+                "synthetic-weak-researcher",
+                ModelCapabilityClass::WeakMechanical,
+                true,
+                "below the Researcher planning floor",
+            ),
+            (
+                "synthetic-ineligible-researcher",
+                ModelCapabilityClass::CriticalJudgment,
+                false,
+                "lost its trusted capability evidence",
+            ),
+        ] {
+            let mut prior = template.clone();
+            prior.model = model.to_string();
+            prior.observed_on = base.published_on.clone();
+            prior.source_id = "test-researcher-pre-seal-floor".to_string();
+            prior.prior_scope = "synthetic prior for pre-seal capability check test".to_string();
+            let snapshot = OperatorPriorSnapshot {
+                schema_version: 1,
+                dataset_id: "test-researcher-pre-seal".to_string(),
+                revision: format!("{}+test-researcher-pre-seal", base.revision),
+                published_on: base.published_on.clone(),
+                models: vec![prior],
+                public_benchmarks: Vec::new(),
+                capability_policy: ModelCapabilityPolicy {
+                    id: "test-researcher-pre-seal-capability".to_string(),
+                    version: 1,
+                    source: "synthetic test capability fixture".to_string(),
+                    models: vec![ModelCapabilityEvidence {
+                        model: model.to_string(),
+                        capability,
+                        eligible,
+                        evidence: "synthetic test capability fixture".to_string(),
+                        as_of: base.published_on.clone(),
+                    }],
+                },
+            };
+            let _priors = bind_test_operator_prior_snapshot(&snapshot)?;
+            let catalog = CodexRuntimeModelCatalog::from_slugs([model])?;
+            let _policy = bind_routing_policy(Some(policy.clone()))?;
+            let error = select_executable_researcher_codex(&catalog, &policy)
+                .expect_err("below-floor or ineligible model must fail closed before sealing");
+            assert!(
+                error.to_string().contains(expected_error),
+                "{model}: unexpected error {error:#}"
+            );
+            assert!(
+                captured_selected_authorizations().is_empty(),
+                "{model}: failed capability/floor check must leave no seal written"
+            );
+            assert!(
+                validate_selected_model("researcher", model).is_err(),
+                "{model}: rejected model must not validate as a sealed researcher launch"
+            );
+        }
         Ok(())
     }
 
