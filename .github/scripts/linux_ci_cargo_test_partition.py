@@ -255,12 +255,17 @@ def verify_full_inventory(targets: Sequence[TestableTarget], manifest_dir: Path)
     import linux_ci_library_shards as library
 
     def listing(args: Sequence[str], test_args: Sequence[str] = ()) -> str:
-        result = subprocess.run(
-            ["cargo", "test", "--locked", *args, "--", "--list", *test_args],
-            cwd=manifest_dir, check=True, capture_output=True, text=True,
-        )
+        argv = ["cargo", "test", "--locked", *args, "--", "--list", *test_args]
+        result = subprocess.run(argv, cwd=manifest_dir, capture_output=True, text=True)
         if result.stderr:
             print(result.stderr, end="", file=sys.stderr, flush=True)
+        if result.returncode != 0:
+            tail = "\n".join(result.stdout.splitlines()[-40:])
+            if tail:
+                print(f"--- stdout tail (last 40 lines) ---\n{tail}", file=sys.stderr, flush=True)
+            raise subprocess.CalledProcessError(
+                result.returncode, argv, output=result.stdout, stderr=result.stderr
+            )
         return result.stdout
 
     verify_partition(targets)

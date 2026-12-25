@@ -2900,7 +2900,7 @@ fn nested_codex_profile_appends_exact_journal_while_outer_keeps_parent_nonwritab
     fs::create_dir_all(&journal_parent).expect("journal carrier");
     fs::set_permissions(&journal_parent, fs::Permissions::from_mode(0o700))
         .expect("journal carrier mode");
-    for name in [".git", ".agents", ".codex"] {
+    for name in crate::external_agent::CODEX_WRITABLE_ROOT_PROTECTED_MOUNT_TARGETS {
         let path = journal_parent.join(name);
         fs::create_dir(&path).expect("protected mount target");
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
