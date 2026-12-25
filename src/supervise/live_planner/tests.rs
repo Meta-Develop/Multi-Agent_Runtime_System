@@ -639,6 +639,60 @@ fn the_codex_turn_is_read_only_and_charged_to_the_run() {
 }
 
 #[test]
+fn the_planner_scratch_uses_disjoint_private_prompt_capture_and_incoming_dirs() {
+    let fixture = fixture(&[]);
+    let message = reply(&["foo.py"], &["tests/test_foo.py"]).to_string();
+    let (_result, _) = launch_with(&fixture.repo, RunBudgetLimits::default(), &|command| {
+        let prompt_parent = command.prompt.parent().expect("prompt parent");
+        let log_parent = command.json_log.parent().expect("log parent");
+        let incoming_parent = command
+            .output_last_message
+            .parent()
+            .expect("incoming parent");
+        assert_eq!(
+            prompt_parent.file_name().and_then(|name| name.to_str()),
+            Some("prompt")
+        );
+        assert_eq!(
+            log_parent.file_name().and_then(|name| name.to_str()),
+            Some("capture")
+        );
+        assert_eq!(
+            incoming_parent.file_name().and_then(|name| name.to_str()),
+            Some("incoming")
+        );
+        let roots = [prompt_parent, log_parent, incoming_parent];
+        for (index, root) in roots.iter().enumerate() {
+            for other in &roots[index + 1..] {
+                assert_ne!(root, other, "scratch subdirectories must be disjoint");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(root)
+                    .expect("scratch dir")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700, "scratch subdirectory must be 0700");
+            }
+        }
+        assert_eq!(command.workspace_access, WorkspaceAccess::ReadOnly);
+        // The fixture repo is a clean Git repository without `.mars`,
+        // `.mars-cache`, `.codex` or `.agents`; the launch must pass preflight.
+        crate::external_agent::protected_worktree_controls_for_test(command)
+            .expect("read-only preflight must pass on a clean Git repo");
+        completed(command, &message)
+    });
+    #[cfg(target_os = "linux")]
+    assert!(
+        _result.is_ok(),
+        "the planner turn must bind on Linux: {:?}",
+        _result.err()
+    );
+}
+
+#[test]
 fn failed_turns_and_an_exhausted_budget_leave_no_plan() {
     let fixture = fixture(&[]);
     let message = reply(&["foo.py"], &["tests/test_foo.py"]).to_string();
