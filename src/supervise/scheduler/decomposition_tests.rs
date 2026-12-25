@@ -6081,3 +6081,279 @@ fn preparation_archives_the_live_plan_and_keeps_its_charge() {
     )
     .is_err());
 }
+
+/// What happens around the owner checks of the second Worker.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnerCheckCase {
+    Passes,
+    Fails,
+    PolicyChangesBeforeChecks,
+    PolicyChangesDuringChecks,
+    CandidateChangesDuringChecks,
+}
+
+/// Run two Workers that both claim success, with real worktrees and real contained
+/// owner checks. Only the model processes are injected.
+#[cfg(target_os = "linux")]
+fn run_owner_checks_case(case: OwnerCheckCase) -> Result<()> {
+    use crate::supervise::owner_checks;
+    use crate::supervise::tests::{injected_verified_run, write_injected_json};
+    use std::os::unix::fs::PermissionsExt;
+
+    const PATHS: [&str; 2] = [
+        "tests/scheduler_preclaim.rs",
+        "tests/scheduler_preclaim_b.rs",
+    ];
+    const IDS: [&str; 2] = ["checked-worker-a", "checked-worker-b"];
+
+    let mut planning = test_assignment("checked-planning", "README.md");
+    planning.phase = AssignmentPhase::Planning;
+    planning.notes = Some(requested_preclaim_directive(
+        r#"{"operator_override":{"disposition":"claim","rationale":"The fixture owns this isolated repository and its declared planning path."}}"#,
+    ));
+    let mut plan = test_plan(vec![planning]);
+    for (id, path) in IDS.into_iter().zip(PATHS) {
+        let mut worker = test_assignment(id, path);
+        worker.role = AgentRole::Worker;
+        worker.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+        worker.task = Some(format!("Update {path} and run its existing test."));
+        plan.assignments.push(worker);
+    }
+    plan.task = "Plan and verify updates to the two scheduler fixture tests.".into();
+    plan.max_depth = 3;
+    plan.max_child_assignments = plan.assignments.len();
+    for lens in &mut plan.review_lenses {
+        lens.backend = ReviewLensBackendConfig::Model {
+            backend_id: "codex".into(),
+            model: "gpt-6.1-sol".into(),
+            model_provider: None,
+            reasoning_effort: Some("xhigh".into()),
+        };
+    }
+
+    let (temp, repo) = test_repository();
+    let private = fs::canonicalize(temp.path())?.join("owner");
+    fs::create_dir(&private)?;
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700))?;
+    let policy = private.join("owner-checks.json");
+    // The second check reads the candidate, so its result depends on the edit.
+    let check = |id: &str, script: &str| json!({"id": id, "argv": ["/bin/sh", "-eu", script]});
+    fs::write(
+        &policy,
+        json!({"version": 1, "commands": [
+            check("sources-parse", PATHS[0]),
+            check("no-forbidden-text", "checks/forbidden.sh"),
+        ]})
+        .to_string(),
+    )?;
+    fs::set_permissions(&policy, fs::Permissions::from_mode(0o600))?;
+    let repository = Repository::open(&repo)?;
+    fs::create_dir(repo.join("checks"))?;
+    fs::write(
+        repo.join("checks/forbidden.sh"),
+        format!(
+            "while IFS= read -r line; do\n  case \"$line\" in *forbidden*) exit 3 ;; esac\ndone < {}\n",
+            PATHS[1]
+        ),
+    )?;
+    // An empty file is valid Rust and a valid shell script.
+    fs::write(repo.join(PATHS[0]), "")?;
+    let mut index = repository.index()?;
+    index.add_all(["*"], git2::IndexAddOption::DEFAULT, None)?;
+    index.write()?;
+    let tree = repository.find_tree(index.write_tree()?)?;
+    let signature = Signature::now("mars test", "mars-test@example.invalid")?;
+    let parent = repository.head()?.peel_to_commit()?;
+    repository.commit(
+        Some("HEAD"),
+        &signature,
+        &signature,
+        "add checks",
+        &tree,
+        &[&parent],
+    )?;
+
+    let run_id = format!("owner-checks-{case:?}").to_lowercase();
+    let mut options = test_options(&repo, &run_id);
+    options.runtime = SupervisorRuntime::Codex;
+    let _owner_checks = owner_checks::bind(&repo, Some(&policy))?.context("owner checks")?;
+    let launches = Mutex::new(Vec::new());
+    let external_runner =
+        |command: &ExternalAgentCommand,
+         _: &ProcessCancellation,
+         _: Option<ExternalPreActionReviewRuntime<'_>>| {
+            let identity = command.agent_lifecycle.as_ref().expect("dispatch identity");
+            let id = &identity.task_id;
+            launches.lock().unwrap().push(id.clone());
+            let validation =
+                json!([{"name": "fixture validation", "status": "succeeded", "command": []}]);
+            let mut response = json!({
+                "id": id,
+                "validation_results": validation,
+                "accepted": true,
+                "rejected": false,
+                "status": "succeeded",
+                "remaining_risk": "Fixture result.",
+                "next_safe_action": "Continue.",
+            });
+            if let Some(assignment) = plan.assignments.iter().find(|a| a.id == *id) {
+                response["role"] = json!(assignment.role);
+                response["assigned_paths"] = json!(assignment.assigned_paths);
+                if assignment.phase == AssignmentPhase::Execution {
+                    let second = *id == IDS[1];
+                    let text = if second && case == OwnerCheckCase::Fails {
+                        "# forbidden\n"
+                    } else {
+                        "# changed\n"
+                    };
+                    let file = command.cwd.join(&assignment.assigned_paths[0]);
+                    fs::write(&file, text).expect("edit the fixture worktree");
+                    response["files_changed"] = json!(assignment.assigned_paths);
+                    response["no_further_delegation"] = json!(true);
+                    let change_policy = {
+                        let policy = policy.clone();
+                        move || {
+                            let text = fs::read_to_string(&policy).expect("read policy");
+                            fs::write(&policy, format!("{text}\n")).expect("change policy");
+                        }
+                    };
+                    let hook: Option<Box<dyn FnOnce()>> = match case {
+                        _ if !second => None,
+                        OwnerCheckCase::Passes | OwnerCheckCase::Fails => None,
+                        OwnerCheckCase::PolicyChangesBeforeChecks => {
+                            change_policy();
+                            None
+                        }
+                        OwnerCheckCase::PolicyChangesDuringChecks => Some(Box::new(change_policy)),
+                        OwnerCheckCase::CandidateChangesDuringChecks => Some(Box::new(move || {
+                            fs::write(&file, "# swapped\n").expect("change candidate");
+                        })),
+                    };
+                    owner_checks::BEFORE_REVALIDATION.with(|slot| *slot.borrow_mut() = hook);
+                }
+            } else {
+                let assignment = plan
+                    .assignments
+                    .iter()
+                    .find(|assignment| identity.parent.as_ref() == Some(&assignment.id))
+                    .expect("auditor must have an assignment parent");
+                response["role"] = json!("auditor");
+                response["reviewed_worker_ids"] = json!([assignment.id]);
+                response["reviewed_paths"] = json!(assignment.assigned_paths);
+                response["no_further_delegation"] = json!(true);
+                response["read_only"] = json!(true);
+            }
+            write_injected_json(&command.output_last_message, &response);
+            injected_verified_run(command)
+        };
+    let report = run_verified_serial_review_fixture(&plan, &options, &temp, &external_runner)?;
+
+    let accepted = case == OwnerCheckCase::Passes;
+    assert_eq!(report.accepted, accepted, "{case:?}: {report:#?}");
+    assert_eq!(report.publishable, accepted, "{case:?}: {report:#?}");
+    let run_dir = crate::artifacts::run_dir(&repo, RunArtifactFamily::Supervise, &options.run_id);
+    let receipt_path = |id: &str| run_dir.join(format!("reports/{id}-owner-checks.json"));
+    assert!(run_dir.join("owner-checks/binding.json").is_file());
+    assert!(!receipt_path("checked-planning").exists());
+
+    let launches = launches.into_inner().unwrap();
+    for (index, id) in IDS.into_iter().enumerate() {
+        let accepted = accepted || index == 0;
+        let context = format!("{case:?} {id}");
+        let child = report
+            .orchestrator_reports
+            .iter()
+            .find(|child| child.id == id)
+            .with_context(|| format!("{context}: no report"))?;
+        assert_eq!(
+            (child.accepted, child.rejected),
+            (accepted, !accepted),
+            "{context}: {child:#?}"
+        );
+        // A refused candidate never reaches the reviewers.
+        let auditor = review_lens_auditor_id(&plan.assignments[index + 1], 0);
+        assert_eq!(launches.contains(&auditor), accepted, "{context}");
+
+        let path = receipt_path(id);
+        assert_eq!(
+            fs::metadata(&path)?.permissions().mode() & 0o077,
+            0,
+            "{context}"
+        );
+        let receipt: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let statuses = ["sources-parse", "no-forbidden-text"].map(|check| {
+            let position = receipt["commands"]
+                .as_array()
+                .and_then(|commands| commands.iter().position(|entry| entry["id"] == check));
+            let observed = position
+                .map(|position| receipt["commands"][position]["observation"].clone())
+                .unwrap_or_default();
+            let result = child
+                .validation_results
+                .iter()
+                .find(|result| result.name == format!("owner check: {check}"))
+                .map(|result| result.status);
+            (observed["status"].clone(), result)
+        });
+        let succeeded = (json!("passed"), Some(ReviewStatus::Succeeded));
+        let expected = match case {
+            _ if accepted => [succeeded.clone(), succeeded],
+            OwnerCheckCase::Fails => [succeeded, (json!("failed"), Some(ReviewStatus::Failed))],
+            OwnerCheckCase::PolicyChangesBeforeChecks => {
+                [(); 2].map(|()| (json!("unknown"), Some(ReviewStatus::Failed)))
+            }
+            _ => [(); 2].map(|()| (json!("passed"), Some(ReviewStatus::Failed))),
+        };
+        assert_eq!(statuses, expected, "{context}: {receipt:#}");
+        assert_eq!(
+            receipt["candidate_revalidated"],
+            json!(accepted || case == OwnerCheckCase::Fails),
+            "{context}: {receipt:#}"
+        );
+        let refusal = child
+            .findings
+            .iter()
+            .find(|finding| finding.message.starts_with("owner checks rejected"));
+        assert_eq!(refusal.is_none(), accepted, "{context}: {child:#?}");
+        if let Some(refusal) = refusal {
+            assert_eq!(refusal.severity, FindingSeverity::Error);
+            assert_eq!(child.status, ReviewStatus::Failed);
+            let expected = match case {
+                OwnerCheckCase::Fails => "'no-forbidden-text' failed with exit code 3",
+                OwnerCheckCase::PolicyChangesBeforeChecks => "changed after the run started",
+                _ => "changed during the checks",
+            };
+            assert!(refusal.message.contains(expected), "{}", refusal.message);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn owner_checks_passed_by_the_parent_allow_review_and_acceptance() -> Result<()> {
+    skip_without_containment!(ok);
+    run_owner_checks_case(OwnerCheckCase::Passes)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn owner_checks_block_a_candidate_that_the_worker_called_successful() -> Result<()> {
+    skip_without_containment!(ok);
+    run_owner_checks_case(OwnerCheckCase::Fails)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn owner_checks_block_when_the_policy_or_candidate_changes_during_the_run() -> Result<()> {
+    skip_without_containment!(ok);
+    for case in [
+        OwnerCheckCase::PolicyChangesBeforeChecks,
+        OwnerCheckCase::PolicyChangesDuringChecks,
+        OwnerCheckCase::CandidateChangesDuringChecks,
+    ] {
+        run_owner_checks_case(case)?;
+    }
+    Ok(())
+}
