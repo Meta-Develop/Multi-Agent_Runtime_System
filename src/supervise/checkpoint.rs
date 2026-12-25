@@ -160,15 +160,6 @@ fn recover_checkpoint_budget(
     )?)
 }
 
-// Accept the first implementation's binding-only records without granting
-// them authority to execute an interrupted invocation again.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum LiveBudgetCheckpointPayload {
-    Snapshot(Box<LiveBudgetCheckpoint>),
-    Legacy(Box<BudgetDispatchBinding>),
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SchedulerClosedCheckpoint {
@@ -2119,20 +2110,21 @@ fn analyze_checkpoint_records(
             }
             PHASE_LIVE_BUDGET_ADMITTED | PHASE_LIVE_BUDGET_SETTLED => {
                 use crate::supervise_budget::{BudgetDispatchBinding, BudgetDispatchState};
-                let payload: LiveBudgetCheckpointPayload = decode_payload(record)?;
-                let (binding, budget) = match payload {
-                    LiveBudgetCheckpointPayload::Snapshot(payload) => {
-                        if payload.reservation.id.get() != payload.binding.reservation_id
-                            || payload.reservation.tokens != payload.binding.estimate_tokens
-                            || payload.reservation.role != AgentRole::Worker
-                        {
-                            bail!("live budget checkpoint changed its reservation");
-                        }
-                        live_reservations
-                            .insert(payload.binding.reservation_id, payload.reservation);
-                        (payload.binding, Some(payload.budget))
+                // Decode directly from JSON so depth reservation keys can be
+                // parsed as integers. Untagged enum buffering loses this support.
+                let (binding, budget) = if record.payload.get("binding").is_some() {
+                    let payload: LiveBudgetCheckpoint = decode_payload(record)?;
+                    if payload.reservation.id.get() != payload.binding.reservation_id
+                        || payload.reservation.tokens != payload.binding.estimate_tokens
+                        || payload.reservation.role != AgentRole::Worker
+                    {
+                        bail!("live budget checkpoint changed its reservation");
                     }
-                    LiveBudgetCheckpointPayload::Legacy(binding) => (*binding, None),
+                    live_reservations.insert(payload.binding.reservation_id, payload.reservation);
+                    (payload.binding, Some(payload.budget))
+                } else {
+                    // Older records carried the binding without a budget snapshot.
+                    (decode_payload::<BudgetDispatchBinding>(record)?, None)
                 };
                 if scheduler_closed {
                     bail!("live budget checkpoint followed scheduler closure");

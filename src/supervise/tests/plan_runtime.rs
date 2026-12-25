@@ -3021,7 +3021,16 @@ fn per_coordinator_bound_keeps_two_workstreams_in_one_coordinator() {
     let bounded =
         supervisor_plan_document_from_task_file(&repo, &task_file).expect("plan with the bound");
     assert_eq!(bounded["max_gate_corrections"], 2);
-    assert_eq!(bounded["assignments"], unbounded["assignments"]);
+    let mut expected_assignments = unbounded["assignments"].clone();
+    let policy_binding = &mut expected_assignments[0]["assignment_shape"]["policy_sha256"];
+    assert_eq!(
+        *policy_binding,
+        unbounded["resolved_routing_policy"]["sha256"]
+    );
+    let bounded_policy = &bounded["resolved_routing_policy"]["sha256"];
+    assert_ne!(*policy_binding, *bounded_policy);
+    *policy_binding = bounded_policy.clone();
+    assert_eq!(bounded["assignments"], expected_assignments);
     assert_eq!(
         bounded["assignment_schedule"],
         unbounded["assignment_schedule"]
