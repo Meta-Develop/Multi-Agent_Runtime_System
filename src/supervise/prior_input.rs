@@ -300,6 +300,22 @@ pub(crate) fn bind_operator_prior_data_evaluated_on(
     )?)))
 }
 
+/// Bind an in-memory operator prior/capability snapshot on the current thread
+/// for focused tests without touching process-wide capability overlays.
+#[cfg(test)]
+pub(super) fn bind_test_operator_prior_snapshot(
+    snapshot: &OperatorPriorSnapshot,
+) -> Result<OperatorPriorDataGuard> {
+    let raw = serde_json::to_vec(snapshot)?;
+    let binding = bind_from_bytes(
+        PathBuf::from("fixture-repo"),
+        PathBuf::from("prior.json"),
+        raw,
+        None,
+    )?;
+    Ok(install(Some(binding)))
+}
+
 fn bind_from_bytes(
     repo: PathBuf,
     relative_path: PathBuf,
