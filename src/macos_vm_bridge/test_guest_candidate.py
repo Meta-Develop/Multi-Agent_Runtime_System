@@ -1,4 +1,5 @@
 """Local regressions for the embedded guest protocol (no VM/service mutations)."""
+import fcntl
 import importlib.util
 import io
 import json
@@ -441,6 +442,253 @@ class CandidateTests(unittest.TestCase):
             os.fchdir(previous_cwd)
             os.close(previous_cwd)
             os.close(fd)
+
+    def test_active_flock_prevents_pruning_even_when_stale(self):
+        (self.host / 'README.md').write_text('fixture')
+        head = self.commit()
+        sessions = self.sessions_root()
+        host_id = 'a' * 64
+        week = 7 * 24 * 3600
+        root_fd = os.open(sessions, bridge.DIRECTORY_FLAGS)
+        previous_cwd = os.open('.', bridge.DIRECTORY_FLAGS)
+        try:
+            preview = bridge.create(root_fd, str(self.root), host_id, head, 'sha1', self.pack(head), preview=True)
+            preview_dir = sessions / preview['session']
+            # Create leaves no .creating or temp manifest behind, and creates private .lock.
+            self.assertFalse((preview_dir / bridge.CREATING_NAME).exists())
+            self.assertFalse((preview_dir / bridge.MANIFEST_TEMP_NAME).exists())
+            self.assertEqual((preview_dir / bridge.LOCK_NAME).stat().st_mode & 0o777, 0o600)
+            self.age(preview_dir / 'session.json', week)
+            self.age(preview_dir, week)
+
+            # Hold a shared flock via guest_command.py --session-lock (simulating live plan/doctor across suspend).
+            supervisor = Path(__file__).with_name('guest_command.py')
+            with subprocess.Popen(
+                [sys.executable, '-I', str(supervisor), '--session-lock', str(preview_dir), '--',
+                 '/bin/sh', '-c', 'printf "locked\\n"; exec /bin/sleep 30'],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as command:
+                try:
+                    command.stdin.write(bytes(4))
+                    command.stdin.flush()
+                    ready, _, _ = select.select([command.stdout], [], [], 5)
+                    self.assertTrue(ready)
+                    self.assertEqual(command.stdout.readline(), b'locked\n')
+
+                    report = bridge.prune(root_fd)
+                    self.assertEqual(report['pruned'], 0, report)
+                    self.assertEqual(report['retained'], 1, report)
+                    self.assertEqual(report['errors'], [], report)
+                    self.assertTrue(preview_dir.exists())
+
+                    # Active preview cannot be retired while locked either.
+                    session_fd, record = bridge.read_session(root_fd, preview['session'], host_id)
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, 'actively in use'):
+                            bridge.retire_preview(root_fd, session_fd, record, head)
+                    finally:
+                        os.close(session_fd)
+
+                    command.stdin.close()
+                    command.wait(timeout=8)
+                finally:
+                    if command.poll() is None:
+                        command.kill()
+                        command.wait(timeout=5)
+
+            # Once the live command exits, the stale preview is pruned normally.
+            report = bridge.prune(root_fd)
+            self.assertEqual(report['pruned'], 1, report)
+            self.assertFalse(preview_dir.exists())
+
+            # Exclusive flock on an in-progress creation (.creating) also prevents pruning across clock jump.
+            creating_id = 'c' * 32
+            creating_dir = sessions / creating_id
+            creating_dir.mkdir(mode=0o700)
+            (creating_dir / bridge.CREATING_NAME).write_bytes(b'')
+            (creating_dir / bridge.CREATING_NAME).chmod(0o600)
+            lock_path = creating_dir / bridge.LOCK_NAME
+            lock_path.write_bytes(b'')
+            lock_path.chmod(0o600)
+            self.age(creating_dir / bridge.CREATING_NAME, week)
+            self.age(creating_dir, week)
+            lock_fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                report = bridge.prune(root_fd)
+                self.assertEqual(report['pruned'], 0, report)
+                self.assertEqual(report['retained'], 1, report)
+                self.assertEqual(report['errors'], [], report)
+                self.assertTrue(creating_dir.exists())
+            finally:
+                os.close(lock_fd)
+            report = bridge.prune(root_fd)
+            self.assertEqual(report['pruned'], 1, report)
+            self.assertFalse(creating_dir.exists())
+        finally:
+            os.fchdir(previous_cwd)
+            os.close(previous_cwd)
+            os.close(root_fd)
+
+    def test_finished_candidate_with_missing_or_empty_manifest_is_preserved(self):
+        (self.host / 'README.md').write_text('fixture')
+        head = self.commit()
+        sessions = self.sessions_root()
+        host_id = 'a' * 64
+        week = 7 * 24 * 3600
+        root_fd = os.open(sessions, bridge.DIRECTORY_FLAGS)
+        previous_cwd = os.open('.', bridge.DIRECTORY_FLAGS)
+        try:
+            # Candidate 1: loose refs/heads/candidate, missing session.json.
+            loose = bridge.create(root_fd, str(self.root), host_id, head, 'sha1', self.pack(head))
+            loose_dir = sessions / loose['session']
+            (loose_dir / 'session.json').unlink()
+            self.age(loose_dir, week)
+
+            # Candidate 2: packed refs/heads/candidate, 0-byte session.json (no .creating).
+            packed = bridge.create(root_fd, str(self.root), host_id, head, 'sha1', self.pack(head))
+            packed_dir = sessions / packed['session']
+            self.git(packed_dir / 'repo', 'pack-refs', '--all', '--prune')
+            self.assertFalse((packed_dir / 'repo' / '.git' / 'refs' / 'heads' / 'candidate').exists())
+            (packed_dir / 'session.json').write_bytes(b'')
+            (packed_dir / 'session.json').chmod(0o600)
+            self.age(packed_dir / 'session.json', week)
+            self.age(packed_dir, week)
+
+            report = bridge.prune(root_fd)
+            self.assertEqual(report['pruned'], 0, report)
+            self.assertTrue(loose_dir.exists())
+            self.assertTrue(packed_dir.exists())
+            self.assertEqual(len(report['errors']), 2, report)
+            for err in report['errors']:
+                self.assertIn('existing candidate ref; kept', err)
+        finally:
+            os.fchdir(previous_cwd)
+            os.close(previous_cwd)
+            os.close(root_fd)
+
+    def test_empty_manifest_crash_with_creating_marker_is_pruned_when_stale(self):
+        (self.host / 'README.md').write_text('fixture')
+        head = self.commit()
+        sessions = self.sessions_root()
+        host_id = 'a' * 64
+        week = 7 * 24 * 3600
+        root_fd = os.open(sessions, bridge.DIRECTORY_FLAGS)
+        previous_cwd = os.open('.', bridge.DIRECTORY_FLAGS)
+        try:
+            # Crash after materialize (refs/heads/candidate exists) with 0-byte session.json and .creating still present.
+            crashed = bridge.create(root_fd, str(self.root), host_id, head, 'sha1', self.pack(head))
+            crashed_dir = sessions / crashed['session']
+            (crashed_dir / 'session.json').write_bytes(b'')
+            (crashed_dir / 'session.json').chmod(0o600)
+            (crashed_dir / bridge.CREATING_NAME).write_bytes(b'')
+            (crashed_dir / bridge.CREATING_NAME).chmod(0o600)
+            self.age(crashed_dir / 'session.json', week)
+            self.age(crashed_dir / bridge.CREATING_NAME, week)
+            self.age(crashed_dir, week)
+
+            # Crash before materialize (no refs/heads/candidate) with 0-byte session.json and no .creating.
+            empty_orphan = '7' * 32
+            orphan_dir = sessions / empty_orphan
+            orphan_dir.mkdir(mode=0o700)
+            (orphan_dir / 'session.json').write_bytes(b'')
+            (orphan_dir / 'session.json').chmod(0o600)
+            self.age(orphan_dir / 'session.json', week)
+            self.age(orphan_dir, week)
+
+            report = bridge.prune(root_fd)
+            self.assertEqual(report['pruned'], 2, report)
+            self.assertEqual(report['errors'], [], report)
+            self.assertFalse(crashed_dir.exists())
+            self.assertFalse(orphan_dir.exists())
+        finally:
+            os.fchdir(previous_cwd)
+            os.close(previous_cwd)
+            os.close(root_fd)
+
+    def test_symlinked_manifest_and_lock_are_rejected_and_kept_fail_closed(self):
+        sessions = self.sessions_root()
+        week = 7 * 24 * 3600
+        root_fd = os.open(sessions, bridge.DIRECTORY_FLAGS)
+        previous_cwd = os.open('.', bridge.DIRECTORY_FLAGS)
+        try:
+            # Symlinked session.json
+            sym_manifest = '8' * 32
+            d1 = sessions / sym_manifest
+            d1.mkdir(mode=0o700)
+            target = self.root / 'real-manifest.json'
+            target.write_text(json.dumps(dict(schema=1, session=sym_manifest, preview=True)))
+            target.chmod(0o600)
+            os.symlink(target, d1 / 'session.json')
+            self.age(d1, week)
+
+            # Symlinked .lock on an otherwise stale preview
+            sym_lock = '9' * 32
+            d2 = sessions / sym_lock
+            d2.mkdir(mode=0o700)
+            (d2 / 'session.json').write_text(json.dumps(dict(schema=1, session=sym_lock, preview=True)))
+            (d2 / 'session.json').chmod(0o600)
+            lock_target = self.root / 'real-lock'
+            lock_target.write_bytes(b'')
+            lock_target.chmod(0o600)
+            os.symlink(lock_target, d2 / bridge.LOCK_NAME)
+            self.age(d2 / 'session.json', week)
+            self.age(d2, week)
+
+            report = bridge.prune(root_fd)
+            self.assertEqual(report['pruned'], 0, report)
+            self.assertTrue(d1.exists())
+            self.assertTrue(d2.exists())
+            self.assertEqual(len(report['errors']), 2, report)
+        finally:
+            os.fchdir(previous_cwd)
+            os.close(previous_cwd)
+            os.close(root_fd)
+
+    def test_identity_change_and_partial_rmtree_failure_are_reported_safely(self):
+        sessions = self.sessions_root()
+        week = 7 * 24 * 3600
+        root_fd = os.open(sessions, bridge.DIRECTORY_FLAGS)
+        previous_cwd = os.open('.', bridge.DIRECTORY_FLAGS)
+        try:
+            # 1. Identity change between open and rmtree must refuse removal and report kept.
+            swapped = 'a' * 31 + '1'
+            swapped_dir = sessions / swapped
+            swapped_dir.mkdir(mode=0o700)
+            self.age(swapped_dir, week)
+            real_stat = os.stat
+            calls = [0]
+
+            def swapping_stat(path, *args, **kwargs):
+                res = real_stat(path, *args, **kwargs)
+                if path == swapped:
+                    calls[0] += 1
+                    if calls[0] == 2:
+                        # Simulate directory replaced with a different inode before rmtree.
+                        return os.stat_result((res.st_mode, res.st_ino + 1, res.st_dev,
+                                               res.st_nlink, res.st_uid, res.st_gid,
+                                               res.st_size, res.st_atime, res.st_mtime, res.st_ctime))
+                return res
+
+            with mock.patch.object(bridge.os, 'stat', side_effect=swapping_stat):
+                report = bridge.prune(root_fd)
+            self.assertEqual(report['pruned'], 0, report)
+            self.assertTrue(swapped_dir.exists())
+            self.assertEqual(len(report['errors']), 1, report)
+            self.assertIn('session identity changed; kept', report['errors'][0])
+
+            # 2. Mid-way shutil.rmtree failure must report remove failed (not claimed kept).
+            with mock.patch.object(bridge.shutil, 'rmtree', side_effect=PermissionError('busy')):
+                report = bridge.prune(root_fd)
+            self.assertEqual(report['pruned'], 0, report)
+            self.assertEqual(len(report['errors']), 1, report)
+            self.assertIn('remove failed', report['errors'][0])
+            self.assertIn('inspect entry', report['errors'][0])
+            self.assertNotIn('; kept', report['errors'][0])
+        finally:
+            os.fchdir(previous_cwd)
+            os.close(previous_cwd)
+            os.close(root_fd)
 
 
 if __name__ == '__main__':

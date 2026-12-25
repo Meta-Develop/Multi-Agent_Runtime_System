@@ -28,15 +28,16 @@ pub(super) struct Session {
     pub hygiene: Option<Hygiene>,
 }
 
-/// Retained candidate sessions at or above this count trigger a footprint notice.
+/// Remaining guest sessions at or above this count trigger a footprint notice.
 #[cfg(any(target_os = "macos", test))]
 const RETAINED_SESSION_NOTICE_COUNT: u64 = 16;
-/// Allocated bytes of retained sessions at or above this trigger a footprint notice.
+/// Allocated bytes of remaining guest sessions at or above this trigger a footprint notice.
 #[cfg(any(target_os = "macos", test))]
 const RETAINED_SESSION_NOTICE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Guest `~/mars-bridge-sessions` hygiene report. Only abandoned previews and
-/// incomplete creations are pruned; retained candidate sessions are counted.
+/// incomplete creations are pruned; remaining guest sessions (candidates,
+/// active/fresh previews, and unpruned incomplete creations) are counted.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Default, serde::Deserialize)]
 pub(super) struct Hygiene {
@@ -52,8 +53,8 @@ pub(super) struct Hygiene {
     pub errors: Vec<String>,
 }
 
-/// One stderr line when pruning ran, a retained-session footprint bound is
-/// reached, or hygiene was incomplete. Nothing here deletes a candidate.
+/// One stderr line when pruning ran, a guest-session footprint bound is
+/// reached, or hygiene reported warnings/errors. Nothing here deletes a candidate.
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn hygiene_notice(hygiene: &Hygiene) -> Option<String> {
     let mut parts = Vec::new();
@@ -67,17 +68,33 @@ pub(super) fn hygiene_notice(hygiene: &Hygiene) -> Option<String> {
         || hygiene.retained_bytes >= RETAINED_SESSION_NOTICE_BYTES
     {
         parts.push(format!(
-            "{} retained candidate session(s) occupy {}{} MiB of guest disk in ~/mars-bridge-sessions; \
-             none are removed automatically, so retire reviewed sessions as documented in docs/qualification/macos.md",
+            "{} guest session(s) remain in ~/mars-bridge-sessions, occupying {}{} MiB of guest disk; \
+             candidate sessions are never removed automatically, so retire reviewed sessions as documented in docs/qualification/macos.md",
             hygiene.retained,
             if hygiene.bytes_complete { "" } else { "at least " },
             hygiene.retained_bytes / (1024 * 1024)
         ));
     }
-    if !hygiene.errors.is_empty() {
+    let mut kept_entries = 0_usize;
+    let mut remove_failures = 0_usize;
+    for err in &hygiene.errors {
+        if err.contains("remove failed")
+            || err.contains("partially removed")
+            || err.starts_with("prune failed")
+        {
+            remove_failures += 1;
+        } else {
+            kept_entries += 1;
+        }
+    }
+    if kept_entries > 0 {
         parts.push(format!(
-            "kept {} entry(ies) it could not prove safe to prune",
-            hygiene.errors.len()
+            "kept {kept_entries} entry(ies) it could not prove safe to prune"
+        ));
+    }
+    if remove_failures > 0 {
+        parts.push(format!(
+            "encountered {remove_failures} removal/hygiene error(s); inspect ~/mars-bridge-sessions"
         ));
     }
     (!parts.is_empty()).then(|| format!("Lima bridge session hygiene: {}.", parts.join("; ")))
@@ -728,13 +745,35 @@ mod tests {
             retained: RETAINED_SESSION_NOTICE_COUNT,
             retained_bytes: 5 * 1024 * 1024 * 1024,
             bytes_complete: false,
-            errors: vec!["x: kept".to_string()],
+            errors: vec![
+                "x: unsafe session manifest; kept".to_string(),
+                "y: remove failed (permission denied); inspect entry".to_string(),
+            ],
             ..Hygiene::default()
         };
         let text = hygiene_notice(&many).unwrap_or_default();
+        assert!(text.contains("16 guest session(s) remain"), "{text}");
+        assert!(!text.contains("retained candidate session(s)"), "{text}");
         assert!(text.contains("at least 5120 MiB"), "{text}");
-        assert!(text.contains("none are removed automatically"), "{text}");
-        assert!(text.contains("kept 1 entry"), "{text}");
+        assert!(
+            text.contains("candidate sessions are never removed automatically"),
+            "{text}"
+        );
+        assert!(text.contains("kept 1 entry(ies)"), "{text}");
+        assert!(
+            text.contains("encountered 1 removal/hygiene error(s)"),
+            "{text}"
+        );
+        let prune_failed = Hygiene {
+            errors: vec!["prune failed: boom".to_string()],
+            ..Hygiene::default()
+        };
+        let failed_text = hygiene_notice(&prune_failed).unwrap_or_default();
+        assert!(
+            failed_text.contains("encountered 1 removal/hygiene error(s)"),
+            "{failed_text}"
+        );
+        assert!(!failed_text.contains("kept 1 entry"), "{failed_text}");
     }
 
     #[cfg(target_os = "macos")]
