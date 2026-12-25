@@ -19,6 +19,44 @@ pub(crate) fn record_claude_completion_for_test(
     record_claude_completion_with_stream(root, access, stream.clone(), stream, true)
 }
 
+/// A selected direct Claude managed-Worker launch and its parent-authenticated
+/// confinement admission, before either the proof or the reservation is bound.
+/// The caller must hold `inject_admitted_claude_identity_for_test()`.
+pub(crate) fn selected_claude_managed_worker_for_test(
+    root: &Path,
+) -> Result<(ExternalAgentCommand, WorktreeWritableAdmission)> {
+    Ok((
+        selected_writable_claude_command(root)?,
+        writable_claude_confinement(),
+    ))
+}
+
+/// Run both process-boundary verifications for a Claude managed-Worker launch:
+/// the confinement proof must bind the current selected launch and the held
+/// reservation must bind that exact proof. Returns whether a live grant is held.
+pub(crate) fn verify_claude_managed_worker_launch_for_test(
+    command: &ExternalAgentCommand,
+) -> Result<bool> {
+    if !command
+        .verified_writable_capabilities(RuntimeId::ClaudeCode)?
+        .admits_worktree_writable()
+    {
+        bail!("Claude managed-Worker confinement does not admit worktree writes");
+    }
+    Ok(command
+        .verified_claude_managed_reservation()
+        .map_err(anyhow::Error::msg)?
+        .is_some())
+}
+
+/// Simulate a post-binding confinement proof substitution.
+pub(crate) fn replace_worktree_confinement_for_test(
+    command: ExternalAgentCommand,
+    admission: WorktreeWritableAdmission,
+) -> ExternalAgentCommand {
+    command.with_worktree_writable_confinement(admission)
+}
+
 fn record_claude_completion_with_stream(
     root: &Path,
     access: WorkspaceAccess,

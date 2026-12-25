@@ -17089,7 +17089,10 @@ mod worker_path_tests;
 pub(crate) mod managed_parent_fixture;
 
 #[cfg(all(test, unix))]
-pub(crate) use tests::claude_identity::record_claude_completion_for_test;
+pub(crate) use tests::claude_identity::{
+    record_claude_completion_for_test, replace_worktree_confinement_for_test,
+    selected_claude_managed_worker_for_test, verify_claude_managed_worker_launch_for_test,
+};
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use tests::run_codex_batch_silent_child;
