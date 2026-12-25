@@ -180,6 +180,27 @@ class LauncherTests(unittest.TestCase):
         self.parity.assert_not_called()
         self.run.assert_not_called()
 
+    def test_windows_drive_worktree_roots_require_the_native_guarded_route(self):
+        authority = ['--machine-global-config=/srv/mars-config/config.json',
+                     '--machine-global-runtime-root-id=runtime']
+        for repo, extra in ((r'I:\projects\example', ['--state-dir=/srv/mars-state/repositories']),
+                            ('/srv/projects/example', ['--state-dir=/srv/mars-state/repositories']),
+                            ('/srv/projects/example', [])):
+            for prefix in (['run'], ['plan']):
+                arguments = prefix + authority + ['--worktree-root', '/mnt/i/mars-worktrees']
+                with self.subTest(repo=repo, extra=extra, prefix=prefix):
+                    code, _, errors = self.cli(repo=repo, extra=extra, arguments=arguments)
+                    self.assertEqual(code, 1)
+                    self.assertIn('native mars wsl exec route', errors[-1]['error'])
+        # A Linux repository without external state still validates spelling.
+        code, _, errors = self.cli(repo='/srv/projects/example',
+                                   arguments=['run', '--worktree-root=relative'])
+        self.assertEqual(code, 1)
+        self.assertIn('absolute Linux path', errors[-1]['error'])
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
     def test_bare_goals_cannot_bypass_supervisor_scope(self):
         for arguments, reason in (
                 (['review-readme'], 'mars run --from-goal'),

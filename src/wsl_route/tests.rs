@@ -24,6 +24,29 @@ fn help(commands: &[&str]) -> String {
     format!("Usage: mars [OPTIONS] <COMMAND>\n\nCommands:\n{rows}\nOptions:\n  -h, --help  Print help\n")
 }
 
+const GUARDED_ROOT: &str = "/mnt/i/mars-worktrees";
+
+/// A guest observation of `root` on a guarded DrvFs mount, adjusted by `edit`.
+fn worktree_observation(root: &str, edit: impl FnOnce(&mut serde_json::Value)) -> String {
+    let mut value = serde_json::json!({
+        "path": root,
+        "symlink_free": true,
+        "directory": true,
+        "owner_matches": true,
+        "mode": 0o700,
+        "mount": {
+            "mount_point": "/mnt/i",
+            "root": "/",
+            "filesystem": "9p",
+            "mount_options": "rw,noatime",
+            "superblock_options": "rw,aname=drvfs;path=I:\\;metadata;uid=1000;gid=1000;umask=077",
+        },
+        "error": null,
+    });
+    edit(&mut value);
+    value.to_string()
+}
+
 const DISTROS: &str =
     "  NAME            STATE           VERSION\n* ExampleLinux    Running         2\n";
 
@@ -32,6 +55,8 @@ struct FakeHost {
     top_level: std::result::Result<String, String>,
     translated: String,
     lookup: std::result::Result<String, String>,
+    /// The guest observation of a Windows-drive --worktree-root.
+    worktree_root: std::result::Result<String, String>,
     guest_version: String,
     help: String,
     outcome: LaunchOutcome,
@@ -52,6 +77,7 @@ impl Default for FakeHost {
             top_level: Ok("/mnt/c/projects/example\n".into()),
             translated: "/mnt/c/projects/example\n".into(),
             lookup: Ok("/usr/local/bin/mars\n".into()),
+            worktree_root: Ok(worktree_observation(GUARDED_ROOT, |_| {}) + "\n"),
             guest_version: native() + "\n",
             help: help(FLAT_COMMANDS),
             outcome: LaunchOutcome::Exited(0),
@@ -102,6 +128,9 @@ impl FakeHost {
                 }
             }
             [.., "/usr/bin/wslpath", "-a", "-u", _] => Ok(self.translated.clone()),
+            [.., "/usr/bin/python3", "-I", "-c", script, _] if *script == GUEST_WORKTREE_ROOT => {
+                self.worktree_root.clone()
+            }
             [.., "/usr/bin/python3", "-I", "-c", script, _] => {
                 assert_eq!(*script, GUEST_MARS_LOOKUP);
                 self.lookup.clone()
@@ -259,18 +288,26 @@ fn windows_drive_supervision_requires_external_state_and_binding() {
     );
     routed.state_dir = Some("/var/lib/mars/state".into());
     assert!(plan(&routed).is_ok());
+    // A guarded Windows-drive worktree root is admitted beside Linux state.
+    let mut windows_root = routed.clone();
+    windows_root.arguments[5] = "/mnt/d/worktrees".into();
+    assert!(plan(&windows_root).is_ok());
     for (option, value, expected) in [
-        (
-            "--worktree-root",
-            "/mnt/d/worktrees",
-            "outside Windows drive mounts",
-        ),
         (
             "--worktree-root",
             "/var/lib/mars/state/w",
             "separate from --state-dir",
         ),
-        ("--worktree-root", "/mnt/d/repos/example/w", "Windows drive"),
+        (
+            "--worktree-root",
+            "/mnt/d/repos/example/w",
+            "separate from the repository",
+        ),
+        (
+            "--worktree-root",
+            "/mnt/d/repos",
+            "separate from the repository",
+        ),
     ] {
         let mut bad = routed.clone();
         bad.arguments[4] = option.into();
@@ -1663,4 +1700,311 @@ fn python_launcher_shares_lookup_script_scope_guards_and_command_sets() {
             "python launcher lacks {name}"
         );
     }
+}
+
+/// A supervised Windows-drive run whose managed worktrees live on a guarded
+/// Windows drive while state stays on Linux.
+fn guarded_run(worktree_root: &str) -> RouteRequest {
+    let mut routed = request(
+        r"I:\repos\example",
+        &[
+            "supervise",
+            "run",
+            "plan.json",
+            "--machine-global-config",
+            "/var/lib/mars/global.json",
+            "--machine-global-runtime-root-id",
+            "main",
+            "--worktree-root",
+            worktree_root,
+        ],
+    );
+    routed.state_dir = Some("/var/lib/mars/state".into());
+    routed
+}
+
+fn guarded_host() -> FakeHost {
+    FakeHost {
+        translated: "/mnt/i/repos/example\n".into(),
+        ..FakeHost::default()
+    }
+}
+
+#[test]
+fn guarded_windows_drive_worktree_root_is_planned_and_probed_before_launch() {
+    let routed = guarded_run(GUARDED_ROOT);
+    let planned = plan(&routed).expect("guarded Windows-drive worktree root plan");
+    assert!(planned
+        .warnings
+        .iter()
+        .any(|warning| warning.code == "drvfs_worktree_root"));
+    assert_eq!(planned.state_dir.as_deref(), Some("/var/lib/mars/state"));
+
+    let host = guarded_host();
+    let (result, warnings) = run(&routed, &host);
+    assert_eq!(result.expect("launch"), LaunchOutcome::Exited(0));
+    assert!(warnings
+        .iter()
+        .any(|warning| warning.code == "drvfs_worktree_root"));
+    let probes = host.probes.borrow();
+    let probe = probes
+        .iter()
+        .find(|argv| argv.iter().any(|value| value == GUEST_WORKTREE_ROOT))
+        .expect("worktree root probe");
+    assert_eq!(probe.last().map(String::as_str), Some(GUARDED_ROOT));
+    assert_eq!(probe[3..5], ["--cd", "/"]);
+    let launches = host.launches.borrow();
+    let (repo, _, command) = guest(&launches[0]);
+    assert_eq!(repo, "/mnt/i/repos/example");
+    // The Linux state root is forwarded; the worktree root stays literal.
+    assert_eq!(command[1..3], ["--state-dir", "/var/lib/mars/state"]);
+    assert!(command.ends_with(&["--worktree-root".to_string(), GUARDED_ROOT.to_string()]));
+
+    // Explicit Linux ext4 worktree roots keep working without a probe.
+    let host = guarded_host();
+    let (result, warnings) = run(&guarded_run("/var/lib/mars/worktrees"), &host);
+    assert_eq!(result.expect("launch"), LaunchOutcome::Exited(0));
+    assert!(!warnings
+        .iter()
+        .any(|warning| warning.code == "drvfs_worktree_root"));
+    assert!(!host
+        .probes
+        .borrow()
+        .iter()
+        .any(|argv| argv.iter().any(|value| value == GUEST_WORKTREE_ROOT)));
+}
+
+#[test]
+fn windows_drive_worktree_root_requires_linux_state_and_separation() {
+    // Repository state and the runtime root never move to a Windows drive.
+    let mut on_drvfs = guarded_run(GUARDED_ROOT);
+    on_drvfs.state_dir = Some("/mnt/i/mars-state".into());
+    assert!(refusal(plan(&on_drvfs)).contains("outside Windows drive mounts"));
+    let mut missing_state = guarded_run(GUARDED_ROOT);
+    missing_state.state_dir = None;
+    assert!(refusal(plan(&missing_state)).contains("--state-dir"));
+    // A Linux repository may not bypass the guard by omitting --state-dir.
+    let linux_repo = request(
+        "/srv/example",
+        &["run", "plan.json", "--worktree-root", GUARDED_ROOT],
+    );
+    assert!(refusal(plan(&linux_repo)).contains("requires --state-dir on a Linux filesystem"));
+    let mut no_binding = request(
+        "/srv/example",
+        &["run", "plan.json", "--worktree-root", GUARDED_ROOT],
+    );
+    no_binding.state_dir = Some("/var/lib/mars/state".into());
+    assert!(refusal(plan(&no_binding)).contains("machine-global config"));
+    // A plan needs no runtime binding.
+    let mut planned = request(
+        "/srv/example",
+        &["plan", "plan.json", "--worktree-root", GUARDED_ROOT],
+    );
+    planned.state_dir = Some("/var/lib/mars/state".into());
+    assert!(plan(&planned).is_ok());
+    for (root, expected) in [
+        (
+            "/mnt/i/repos/example/.worktrees",
+            "separate from the repository",
+        ),
+        ("/mnt/i/repos", "separate from the repository"),
+        ("/mnt/i", "below the drive root"),
+        ("/mnt/i/", "noncanonical"),
+        ("/mnt/I/mars-worktrees", "lowercase"),
+        ("/mnt/i//mars-worktrees", "noncanonical"),
+        ("/mnt/i/a/../mars-worktrees", "noncanonical"),
+        ("/mnt/i/mars-worktrees.", "noncanonical"),
+        ("/mnt/i/con/mars-worktrees", "Windows-reserved"),
+        ("/mnt/i/mars:worktrees", "Windows-reserved"),
+        (r"I:\mars-worktrees", "never a Windows path"),
+    ] {
+        let message = refusal(plan(&guarded_run(root)));
+        assert!(message.contains(expected), "{root}: {message}");
+    }
+    // Operands after `--` stay literal and are not admitted as authority.
+    let literal = request(
+        "/srv/example",
+        &["plan", "plan.json", "--", "--worktree-root", "/mnt/i"],
+    );
+    assert!(plan(&literal).is_ok());
+}
+
+#[test]
+fn guest_worktree_observation_fails_closed_before_launch() {
+    type Edit = fn(&mut serde_json::Value);
+    let cases: [(Edit, &str); 13] = [
+        (
+            |value| {
+                value["mount"]["superblock_options"] =
+                    "rw,aname=drvfs;path=I:;uid=1000;gid=1000;umask=077".into()
+            },
+            "metadata option",
+        ),
+        (
+            |value| {
+                value["mount"]["superblock_options"] =
+                    "rw,aname=drvfs;path=I:;metadata;uid=1000;gid=1000;umask=022".into()
+            },
+            "group or other",
+        ),
+        (
+            |value| {
+                value["mount"]["superblock_options"] =
+                    "rw,aname=drvfs;path=I:;metadata;umask=077;fmask=000".into()
+            },
+            "group or other",
+        ),
+        (|value| value["mode"] = 0o770.into(), "mode 0700"),
+        (|value| value["mode"] = 0o755.into(), "mode 0700"),
+        (
+            |value| value["owner_matches"] = false.into(),
+            "owned by the WSL user",
+        ),
+        (
+            |value| {
+                value["symlink_free"] = false.into();
+                value["directory"] = false.into();
+                value["mode"] = serde_json::Value::Null;
+            },
+            "without symlinks",
+        ),
+        (
+            |value| {
+                value["mount"]["filesystem"] = "ext4".into();
+                value["mount"]["superblock_options"] = "rw".into();
+            },
+            "not on a Windows-drive DrvFs mount",
+        ),
+        (
+            |value| value["mount"]["root"] = "/sub".into(),
+            "bind-mount alias",
+        ),
+        (
+            |value| value["mount"] = serde_json::Value::Null,
+            "no mount holds it",
+        ),
+        (
+            |value| value["error"] = "[Errno 2] No such file or directory".into(),
+            "could not inspect",
+        ),
+        (
+            |value| value["path"] = "/mnt/i/other".into(),
+            "different path",
+        ),
+        (
+            |value| value["unexpected"] = true.into(),
+            "invalid guest observation",
+        ),
+    ];
+    for (edit, expected) in cases {
+        let host = FakeHost {
+            worktree_root: Ok(worktree_observation(GUARDED_ROOT, edit)),
+            ..guarded_host()
+        };
+        let message = refusal(run(&guarded_run(GUARDED_ROOT), &host).0);
+        assert!(message.contains(expected), "{expected}: {message}");
+        assert!(host.launches.borrow().is_empty(), "{expected}: launched");
+    }
+    let host = FakeHost {
+        worktree_root: Err("python3 missing".into()),
+        ..guarded_host()
+    };
+    let message = refusal(run(&guarded_run(GUARDED_ROOT), &host).0);
+    assert!(message.contains("cannot inspect the Windows-drive --worktree-root"));
+    assert!(host.launches.borrow().is_empty());
+}
+
+/// Runs the guest probe on this host with a virtual mountinfo.
+#[cfg(unix)]
+const PYTHON_PROBE_FIXTURE: &str = r#"
+import builtins, io, sys
+source, target, fixture = sys.argv[1], sys.argv[2], sys.argv[3].encode()
+real_open = builtins.open
+def fake_open(path, mode='r', *args, **kwargs):
+    if path == '/proc/self/mountinfo':
+        assert mode == 'rb', mode
+        return io.BytesIO(fixture)
+    return real_open(path, mode, *args, **kwargs)
+builtins.open = fake_open
+sys.argv = ['guest_worktree_root', target]
+exec(compile(source, 'guest_worktree_root', 'exec'), {'__name__': '__main__'})
+"#;
+
+/// The guest probe only reads: its JSON matches the evaluator's closed
+/// schema, the innermost stacked mount wins, and a symlinked component is
+/// never reported as a directory.
+#[cfg(unix)]
+#[test]
+fn guest_worktree_probe_reports_the_evaluated_schema_without_following_links() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let base = root.path().canonicalize().expect("canonical tempdir");
+    let real = base.join("real");
+    std::fs::create_dir(&real).expect("real directory");
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+    let base_text = base.to_str().expect("UTF-8 path").replace(' ', "\\040");
+    let mountinfo = format!(
+        "1 0 8:1 / / rw - ext4 disk rw\n2 1 0:2 / {base_text} rw - ext4 old rw\n3 1 0:3 / {base_text} rw,noatime - 9p I: rw,aname=drvfs;metadata;umask=077\n"
+    );
+    let observe = |path: &std::path::Path| -> GuestWorktreeRoot {
+        let output = std::process::Command::new("python3")
+            .args(["-I", "-B", "-c", PYTHON_PROBE_FIXTURE, GUEST_WORKTREE_ROOT])
+            .arg(path)
+            .arg(&mountinfo)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("Python 3 is required for offline guest probe fixtures");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("closed probe schema")
+    };
+    let direct = observe(&real);
+    assert_eq!(direct.error, None);
+    assert!(direct.symlink_free && direct.directory && direct.owner_matches);
+    assert_eq!(direct.mode, Some(0o700));
+    let mount = direct.mount.expect("mount");
+    assert_eq!(mount.mount_point, base.to_str().expect("UTF-8 path"));
+    assert_eq!(mount.filesystem, "9p");
+    assert_eq!(mount.root, "/");
+    assert_eq!(mount.mount_options, "rw,noatime");
+    assert_eq!(
+        mount.superblock_options,
+        "rw,aname=drvfs;metadata;umask=077"
+    );
+    let linked = observe(&link);
+    assert!(!linked.symlink_free && !linked.directory);
+    assert_eq!(linked.mode, None);
+    let below_link = observe(&link.join("child"));
+    assert!(!below_link.symlink_free && !below_link.directory);
+    let missing = observe(&base.join("missing"));
+    assert!(missing.error.is_some());
+    // Outside a /mnt/<drive> mount the evaluator refuses even guarded options.
+    let path = real.to_str().expect("UTF-8 path");
+    let output = std::process::Command::new("python3")
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            PYTHON_PROBE_FIXTURE,
+            GUEST_WORKTREE_ROOT,
+            path,
+        ])
+        .arg(&mountinfo)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run guest probe");
+    let message = refusal(guarded_worktree_root(
+        strip_line_ending(&String::from_utf8_lossy(&output.stdout)),
+        path,
+    ));
+    assert!(
+        message.contains("not on a Windows-drive DrvFs mount"),
+        "{message}"
+    );
 }
