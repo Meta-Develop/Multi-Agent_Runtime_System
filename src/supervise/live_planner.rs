@@ -40,6 +40,32 @@ const RESERVATION_TOKENS: usize = 1_024;
 const PROVIDER_ID: &str = "codex-live-planner";
 /// Codex resolves its own configured model, as for `mars consult`.
 const CONFIGURED_MODEL: &str = "configured-default";
+/// One `0700` subdirectory of the planner scratch per artifact class, matching
+/// `mars consult`: only `incoming/` becomes the child-writable artifact root, so
+/// the read-only prompt and the parent-owned event log stay outside it.
+const PROMPT_SCRATCH: &str = "prompt";
+const CAPTURE_SCRATCH: &str = "capture";
+const INCOMING_SCRATCH: &str = "incoming";
+
+/// Creates one private `0700` subdirectory of the planner scratch.
+fn create_planner_scratch_subdir(scratch: &Path, name: &str) -> Result<PathBuf> {
+    let path = scratch.join(name);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+            .create(&path)
+            .with_context(|| format!("failed to create live planner scratch {name}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(&path)
+            .with_context(|| format!("failed to create live planner scratch {name}"))?;
+    }
+    Ok(path)
+}
 
 /// What the operator allowed for one fresh goal run.
 pub(crate) struct LivePlannerLaunch<'a> {
@@ -601,15 +627,18 @@ impl CodexLivePlanner<'_> {
         #[cfg(target_os = "linux")]
         scheduler::freeze_selected_codex_launch_binding(Some(launch.run_id.as_str()))?;
         let scratch = tempfile::tempdir().context("failed to create live planner scratch")?;
-        let prompt = scratch.path().join("prompt.txt");
+        let prompt_dir = create_planner_scratch_subdir(scratch.path(), PROMPT_SCRATCH)?;
+        let capture_dir = create_planner_scratch_subdir(scratch.path(), CAPTURE_SCRATCH)?;
+        let incoming_dir = create_planner_scratch_subdir(scratch.path(), INCOMING_SCRATCH)?;
+        let prompt = prompt_dir.join("prompt.txt");
         fs::write(&prompt, request.prompt.render())?;
         let subject = format!("{}-planner", launch.run_id.as_str());
         let mut command = ExternalAgentCommand::codex_read_only_consultant(
             launch.codex_bin,
             launch.repo,
             &prompt,
-            scratch.path().join("events.jsonl"),
-            scratch.path().join("plan.json"),
+            capture_dir.join("events.jsonl"),
+            incoming_dir.join("plan.json"),
             timeout,
         )
         .with_machine_global_retention(launch.machine_global_retention.clone())

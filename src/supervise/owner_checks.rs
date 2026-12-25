@@ -365,9 +365,16 @@ pub(crate) fn require_bridgeable_source(
     }
     // The bridge adds required options later, so an incomplete command is normal.
     // Arguments that do not parse at all are refused by the guest.
-    let matches = crate::cli::Cli::command()
+    let matches = match crate::cli::Cli::command()
         .ignore_errors(true)
-        .try_get_matches_from(arguments)?;
+        .try_get_matches_from(arguments)
+    {
+        Ok(matches) => matches,
+        // `ignore_errors` does not suppress help/version output (`mars inbox help`
+        // and friends), so those still arrive as errors here. A help or parse error
+        // never starts a run, so let the CLI path report it normally.
+        Err(_) => return Ok(()),
+    };
     let Some((name, command)) = matches.subcommand() else {
         return Ok(());
     };

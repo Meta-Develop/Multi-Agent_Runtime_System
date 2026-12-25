@@ -14176,7 +14176,7 @@ fn mandatory_controls_must_exist_while_policy_files_remain_optional() -> Result<
         assert!(control.starts_with(&temp_root) && control != temp_root);
         fs::remove_dir_all(control)?;
 
-        let error = protected_worktree_controls_for(&workspace, &[])
+        let error = protected_worktree_controls_for(&workspace, &[], WorkspaceAccess::ReadWrite)
             .expect_err("missing mandatory control must fail closed");
         let message = error.to_string();
         assert!(message.contains(missing), "unexpected error: {message}");
@@ -14186,12 +14186,161 @@ fn mandatory_controls_must_exist_while_policy_files_remain_optional() -> Result<
 
     let workspace = temp.path().join("optional-policy-files");
     create_control_path_fixture(&workspace)?;
-    let controls = protected_worktree_controls_for(&workspace, &[])?;
+    let controls = protected_worktree_controls_for(&workspace, &[], WorkspaceAccess::ReadWrite)?;
     assert!(controls.iter().all(|control| {
         !POLICY_CONTROL_FILES
             .iter()
             .any(|policy| control.relative() == Path::new(policy))
     }));
+    Ok(())
+}
+
+/// A clean ordinary Git repository has `.git` but no `.mars`, `.mars-cache`,
+/// `.codex` or `.agents`. A read-only workspace is mounted read-only as a whole,
+/// so preflight must not require those control roots there.
+fn clean_git_repo_fixture(temp: &tempfile::TempDir, name: &str) -> Result<PathBuf> {
+    let workspace = temp.path().join(name);
+    fs::create_dir(&workspace)?;
+    git2::Repository::init(&workspace)?;
+    assert!(fs::symlink_metadata(workspace.join(".git"))?.is_dir());
+    Ok(workspace)
+}
+
+#[test]
+fn read_only_workspaces_need_no_control_roots_on_a_clean_git_repo() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let workspace = clean_git_repo_fixture(&temp, "clean-repo")?;
+
+    let controls = protected_worktree_controls_for(&workspace, &[], WorkspaceAccess::ReadOnly)?;
+    assert!(controls
+        .read_only_roots
+        .iter()
+        .any(|control| control.relative() == Path::new(".git")));
+    for relative in PERMANENT_CONTROL_ROOTS.iter().chain(POLICY_CONTROL_ROOTS) {
+        assert!(
+            !controls
+                .iter()
+                .any(|control| control.relative() == Path::new(relative)),
+            "absent {relative} must not appear as a control on a clean repo"
+        );
+    }
+
+    // The same clean repo still fails closed for a writable workspace.
+    let error = protected_worktree_controls_for(&workspace, &[], WorkspaceAccess::ReadWrite)
+        .expect_err("ReadWrite must still require the permanent control roots");
+    assert!(
+        error.to_string().contains(".mars"),
+        "unexpected error: {error}"
+    );
+
+    // A single absent permanent root is named even when the others exist.
+    fs::create_dir(workspace.join(".mars"))?;
+    fs::create_dir(workspace.join(".codex"))?;
+    fs::create_dir(workspace.join(".agents"))?;
+    let error = protected_worktree_controls_for(&workspace, &[], WorkspaceAccess::ReadWrite)
+        .expect_err("ReadWrite must still require .mars-cache");
+    assert!(
+        error.to_string().contains(".mars-cache"),
+        "unexpected error: {error}"
+    );
+    // ReadOnly passes now that some control roots exist; they stay protected.
+    let controls = protected_worktree_controls_for(&workspace, &[], WorkspaceAccess::ReadOnly)?;
+    for relative in [".mars", ".codex", ".agents"] {
+        assert!(
+            controls
+                .read_only_roots
+                .iter()
+                .any(|control| control.relative() == Path::new(relative)),
+            "existing {relative} must stay a read-only control on ReadOnly"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_workspaces_still_reject_symlinked_control_roots() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let workspace = clean_git_repo_fixture(&temp, "clean-repo")?;
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside)?;
+    for name in [".agents", ".mars-cache"] {
+        std::os::unix::fs::symlink(&outside, workspace.join(name))?;
+        let error = protected_worktree_controls_for(&workspace, &[], WorkspaceAccess::ReadOnly)
+            .expect_err("a symlinked control root must fail closed on ReadOnly");
+        assert!(
+            error.to_string().contains("symlink"),
+            "unexpected error for {name}: {error}"
+        );
+        fs::remove_file(workspace.join(name))?;
+    }
+    // ReadWrite rejects the same symlinks.
+    std::os::unix::fs::symlink(&outside, workspace.join(".agents"))?;
+    assert!(protected_worktree_controls_for(&workspace, &[], WorkspaceAccess::ReadWrite).is_err());
+    Ok(())
+}
+
+/// The full preflight of a read-only consultant command passes on a clean Git
+/// repo without `.mars`, `.mars-cache`, `.codex` or `.agents`.
+#[test]
+fn read_only_consultant_preflight_passes_on_a_clean_git_repo() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let workspace = clean_git_repo_fixture(&temp, "clean-repo")?;
+    let scratch = temp.path().join("scratch");
+    let prompt = scratch.join("prompt");
+    let capture = scratch.join("capture");
+    let incoming = scratch.join("incoming");
+    for directory in [&prompt, &capture, &incoming] {
+        fs::create_dir_all(directory)?;
+    }
+    let command = ExternalAgentCommand::codex_read_only_consultant(
+        "codex",
+        &workspace,
+        prompt.join("prompt.txt"),
+        capture.join("events.jsonl"),
+        incoming.join("plan.json"),
+        Duration::from_secs(1),
+    );
+    assert_eq!(command.workspace_access, WorkspaceAccess::ReadOnly);
+    let controls = protected_worktree_controls(&command)?;
+    assert!(controls
+        .read_only_roots
+        .iter()
+        .any(|control| control.relative() == Path::new(".git")));
+    for relative in PERMANENT_CONTROL_ROOTS.iter().chain(POLICY_CONTROL_ROOTS) {
+        assert!(!controls
+            .iter()
+            .any(|control| control.relative() == Path::new(relative)));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn read_only_consultant_output_staging_validates_on_a_clean_git_repo() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let workspace = clean_git_repo_fixture(&temp, "clean-repo")?;
+    let scratch = temp.path().join("scratch");
+    let prompt = scratch.join("prompt");
+    let capture = scratch.join("capture");
+    let incoming = scratch.join("incoming");
+    for directory in [&prompt, &capture, &incoming] {
+        fs::create_dir_all(directory)?;
+    }
+    let command = ExternalAgentCommand::codex_read_only_consultant(
+        "codex",
+        &workspace,
+        prompt.join("prompt.txt"),
+        capture.join("events.jsonl"),
+        incoming.join("plan.json"),
+        Duration::from_secs(1),
+    );
+    let controls = protected_worktree_controls(&command)?;
+    let runtime_root = temp.path().join("runtime-root");
+    fs::create_dir(&runtime_root)?;
+    let mut staging = ExternalOutputStaging::create_under(&runtime_root, &workspace)?;
+    let staged = staging.validate_artifact_root(&command, &controls)?;
+    assert!(staged.starts_with(&runtime_root));
     Ok(())
 }
 
@@ -14836,7 +14985,8 @@ fn absent_exact_policy_exceptions_materialize_only_regular_files() -> Result<()>
         PathBuf::from("AGENTS.md"),
     ];
 
-    let controls = protected_worktree_controls_for(&workspace, &exceptions)?;
+    let controls =
+        protected_worktree_controls_for(&workspace, &exceptions, WorkspaceAccess::ReadWrite)?;
 
     assert!(controls.read_write_roots.is_empty());
     assert_eq!(
@@ -14859,7 +15009,8 @@ fn absent_exact_policy_exceptions_materialize_only_regular_files() -> Result<()>
         .iter()
         .all(|control| control.held_file.is_some()));
 
-    let repeated = protected_worktree_controls_for(&workspace, &exceptions)?;
+    let repeated =
+        protected_worktree_controls_for(&workspace, &exceptions, WorkspaceAccess::ReadWrite)?;
     assert_eq!(
         repeated
             .read_write_files
@@ -15044,8 +15195,12 @@ fn absent_policy_exception_rejects_missing_and_nondirectory_parents() -> Result<
         normalized_relative_test_path(".agents/missing/new-policy.md"),
         normalized_relative_test_path(".agents/not-a-directory/new-policy.md"),
     ] {
-        let error = protected_worktree_controls_for(&workspace, std::slice::from_ref(&relative))
-            .expect_err("unsafe parent chain must fail closed");
+        let error = protected_worktree_controls_for(
+            &workspace,
+            std::slice::from_ref(&relative),
+            WorkspaceAccess::ReadWrite,
+        )
+        .expect_err("unsafe parent chain must fail closed");
         assert!(
             error.to_string().contains("parent chain"),
             "unexpected error for {}: {error}",
@@ -15069,15 +15224,20 @@ fn absent_policy_exception_rejects_symlinked_parent_and_workspace() -> Result<()
     symlink(&outside, workspace.join(".agents/link"))?;
 
     let relative = PathBuf::from(".agents/link/new-policy.md");
-    let error = protected_worktree_controls_for(&workspace, &[relative])
-        .expect_err("symlinked parent must fail closed");
+    let error =
+        protected_worktree_controls_for(&workspace, &[relative], WorkspaceAccess::ReadWrite)
+            .expect_err("symlinked parent must fail closed");
     assert!(error.to_string().contains("symlink"));
     assert!(!outside.join("new-policy.md").exists());
 
     let workspace_alias = temp.path().join("workspace-alias");
     symlink(&workspace, &workspace_alias)?;
-    let error = protected_worktree_controls_for(&workspace_alias, &[PathBuf::from(".gitignore")])
-        .expect_err("symlinked workspace must fail closed");
+    let error = protected_worktree_controls_for(
+        &workspace_alias,
+        &[PathBuf::from(".gitignore")],
+        WorkspaceAccess::ReadWrite,
+    )
+    .expect_err("symlinked workspace must fail closed");
     assert!(error.to_string().contains("non-symlink directory"));
     assert!(!workspace.join(".gitignore").exists());
     Ok(())
@@ -15115,7 +15275,8 @@ fn control_exceptions_reject_invalid_permanent_symlink_and_ambiguous_paths() -> 
         ],
     ] {
         assert!(
-            protected_worktree_controls_for(&workspace, &paths).is_err(),
+            protected_worktree_controls_for(&workspace, &paths, WorkspaceAccess::ReadWrite)
+                .is_err(),
             "invalid exception set was accepted: {paths:?}"
         );
     }
@@ -15127,7 +15288,7 @@ fn retained_runtime_roots_are_read_only_and_cannot_be_excepted() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let workspace = temp.path().join("workspace");
     create_control_path_fixture(&workspace)?;
-    let clean = protected_worktree_controls_for(&workspace, &[])?;
+    let clean = protected_worktree_controls_for(&workspace, &[], WorkspaceAccess::ReadWrite)?;
 
     for root in [".maco", ".maco-cache"] {
         assert!(!clean
@@ -15137,15 +15298,19 @@ fn retained_runtime_roots_are_read_only_and_cannot_be_excepted() -> Result<()> {
         let descendant = format!("{root}/state.json");
         fs::write(workspace.join(&descendant), "{}\n")?;
 
-        let controls = protected_worktree_controls_for(&workspace, &[])?;
+        let controls =
+            protected_worktree_controls_for(&workspace, &[], WorkspaceAccess::ReadWrite)?;
         assert!(controls.read_only_roots.iter().any(|control| {
             control.relative() == Path::new(root)
                 && control.retryability() == SandboxDenialRetryability::NotRetryable
         }));
         for path in [root, descendant.as_str()] {
-            let error =
-                protected_worktree_controls_for(&workspace, &[normalized_relative_test_path(path)])
-                    .expect_err("retained controls must reject declared write exceptions");
+            let error = protected_worktree_controls_for(
+                &workspace,
+                &[normalized_relative_test_path(path)],
+                WorkspaceAccess::ReadWrite,
+            )
+            .expect_err("retained controls must reject declared write exceptions");
             assert!(error.to_string().contains("permanently read-only"));
             assert_eq!(
                 validate_sandbox_denial_path(Path::new(path)),
@@ -15175,6 +15340,7 @@ fn policy_controls_include_non_git_ignores_and_construct_deterministically() -> 
             normalized_relative_test_path(".agents/docs/policy.md"),
             PathBuf::from(".cursorignore"),
         ],
+        WorkspaceAccess::ReadWrite,
     )?;
     let reverse = protected_worktree_controls_for(
         &workspace,
@@ -15182,6 +15348,7 @@ fn policy_controls_include_non_git_ignores_and_construct_deterministically() -> 
             PathBuf::from(".cursorignore"),
             normalized_relative_test_path(".agents/docs/policy.md"),
         ],
+        WorkspaceAccess::ReadWrite,
     )?;
 
     assert_eq!(forward, reverse);
@@ -15222,7 +15389,7 @@ fn structured_failed_command_denials_are_typed_deduplicated_and_redacted() -> Re
         workspace.join("incoming/report.json"),
         Duration::from_secs(1),
     );
-    let controls = protected_worktree_controls_for(&command.cwd, &[])?;
+    let controls = protected_worktree_controls_for(&command.cwd, &[], WorkspaceAccess::ReadWrite)?;
     let absolute = workspace.join("AGENTS.md");
     let event = serde_json::json!({
         "type": "item.completed",
@@ -15356,8 +15523,11 @@ fn codex_inner_permissions_keep_exact_reads_writes_and_toml_escaping() -> Result
     // This assertion exercises TOML projection, not platform custody qualification.
     #[cfg(not(unix))]
     let controls = {
-        let mut controls =
-            protected_worktree_controls_for(&workspace, &command.worktree_control_exceptions)?;
+        let mut controls = protected_worktree_controls_for(
+            &workspace,
+            &command.worktree_control_exceptions,
+            WorkspaceAccess::ReadWrite,
+        )?;
         controls.writable_artifact_root =
             Some(validate_artifact_parent_disjoint(&command, &controls)?);
         controls

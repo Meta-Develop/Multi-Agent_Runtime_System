@@ -805,6 +805,55 @@ fn host_owner_checks_never_get_lost_at_the_macos_vm_bridge() {
 }
 
 #[test]
+fn help_subcommands_pass_the_bridge_precheck_with_or_without_host_checks() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let root = fs::canonicalize(temp.path()).expect("canonical directory");
+    let empty = root.join("empty");
+    let xdg = root.join("xdg");
+    fs::create_dir(&empty).expect("create directory");
+    let config = xdg.join(DEFAULT_CONFIG);
+    fs::create_dir_all(config.parent().expect("directory")).expect("create directory");
+    // The content does not matter: an unusable file is also a configured one.
+    fs::write(&config, "").expect("write file");
+
+    let check = |arguments: &[&str], variables: &[(&str, &Path)]| {
+        let arguments = ["mars"]
+            .iter()
+            .chain(arguments)
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let arguments = crate::cli::route_literal_instruction_args(arguments);
+        require_bridgeable_source(&arguments, &|name| {
+            variables
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.as_os_str().to_owned())
+        })
+    };
+    let sources: [(&str, &Path); 3] = [
+        ("XDG_CONFIG_HOME", xdg.as_path()),
+        (CONFIG_ENVIRONMENT, Path::new("/missing.json")),
+        (CONFIG_ENVIRONMENT, Path::new("")),
+    ];
+    for subcommand in ["inbox", "agents", "steer"] {
+        let arguments = [subcommand, "help"];
+        // No owner checks configured on the host.
+        assert!(
+            check(&arguments, &[("HOME", &empty)]).is_ok(),
+            "{arguments:?} without host checks"
+        );
+        // A configured host source must not turn a help request into an error:
+        // clap reports `help` subcommands as errors even with `ignore_errors`.
+        for source in sources {
+            assert!(
+                check(&arguments, &[source]).is_ok(),
+                "{arguments:?} with {source:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_receipt_passes_only_when_every_part_is_proven() {
     let identity = Identity {
         policy_sha256: "0".repeat(64),
