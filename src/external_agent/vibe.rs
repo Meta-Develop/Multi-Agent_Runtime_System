@@ -859,7 +859,11 @@ mod oidc_refresh {
     const ISSUER: &str = "https://auth.mistral.ai";
     const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
     const REFRESH_LOCK: &str = ".oidc_tokens.json.refresh.lock";
-    const MIN_REFRESH_HEADROOM: usize = 8192;
+    pub(super) const MAX_REFRESH_RESPONSE_BYTES: usize = 16 * 1024;
+    // In a string entry, escaped access/refresh tokens cost at most 2x their
+    // wire bytes. A base64url ID costs 1x plus at most 2 * 3/4 for its decoded,
+    // re-escaped subject. All share one response budget. Reserve keys and times too.
+    pub(super) const MIN_REFRESH_HEADROOM: usize = MAX_REFRESH_RESPONSE_BYTES * 5 / 2 + 512;
 
     fn now() -> Result<f64> {
         Ok(std::time::SystemTime::now()
@@ -1002,20 +1006,8 @@ mod oidc_refresh {
         if base_len + MIN_REFRESH_HEADROOM > CREDENTIAL_FILE_LIMIT_BYTES {
             bail!("insufficient space for Vibe OIDC refresh");
         }
-        // Reserve keys and numeric timestamps, then allow for a second layer
-        // of JSON escaping when the entry is stored as a string.
-        let available = CREDENTIAL_FILE_LIMIT_BYTES - base_len - 512;
-        let max_response_bytes = (available / 2).min(CREDENTIAL_FILE_LIMIT_BYTES);
-        let encoded = document.0["entries"][OIDC_ENTRY].is_string();
         update_entry(&mut document, |tokens| {
-            // A missing subject may also be copied out of the base64url JWT.
-            // Its escaped JSON takes at most 2 * 3/4 of the unescaped JWT size.
-            let limit = if encoded && tokens["subject"].is_null() {
-                max_response_bytes.min(available * 2 / 5)
-            } else {
-                max_response_bytes
-            };
-            exchange(tokens, token_endpoint, deadline, limit)
+            exchange(tokens, token_endpoint, deadline, MAX_REFRESH_RESPONSE_BYTES)
         })?;
         let updated = document.serialize()?;
         // Validate the store before replacement. Launch freshness is separate:
@@ -1216,6 +1208,22 @@ mod oidc_refresh {
         Ok(json)
     }
 
+    fn audience_matches(claims: &Value, client_id: &str) -> bool {
+        claims.get("azp").is_none_or(|azp| azp == client_id)
+            && match &claims["aud"] {
+                Value::String(aud) => aud == client_id,
+                Value::Array(aud) => !aud.is_empty() && aud.iter().all(|item| item == client_id),
+                _ => false,
+            }
+    }
+
+    fn nonce_claim(claims: &Value) -> Result<Option<&str>> {
+        claims
+            .get("nonce")
+            .map(|value| nonempty(value).context(INVALID_ID))
+            .transpose()
+    }
+
     // Check the token returned by the pinned HTTPS endpoint for structural
     // validity and identity continuity. This is not signature verification.
     fn validate_id(id: &str, tokens: &Value, client_id: &str) -> Result<(f64, String)> {
@@ -1237,35 +1245,37 @@ mod oidc_refresh {
         if !exp.is_finite() || exp <= now()? || claims["iss"] != tokens["issuer"] {
             bail!(INVALID_ID);
         }
-        let azp_valid = claims.get("azp").is_none_or(|azp| azp == client_id);
-        let audience_matches = azp_valid
-            && match &claims["aud"] {
-                Value::String(aud) => aud == client_id,
-                Value::Array(aud) => !aud.is_empty() && aud.iter().all(|item| item == client_id),
-                _ => false,
-            };
         let subject = nonempty(&claims["sub"]).context(INVALID_ID)?;
-        if !audience_matches || (!tokens["subject"].is_null() && tokens["subject"] != subject) {
-            bail!(INVALID_ID);
-        }
-        let prior = nonempty(&tokens["id_token"])
-            .map(|existing| decode_object(existing.split('.').nth(1).context(INVALID_ID)?))
-            .transpose()?;
-        if prior
-            .as_ref()
-            .and_then(|p| p.0.get("sub"))
-            .is_some_and(|sub| sub != subject)
+        if !audience_matches(claims, client_id)
+            || (!tokens["subject"].is_null() && tokens["subject"] != subject)
         {
             bail!(INVALID_ID);
         }
-        if !claims["nonce"].is_null() {
-            let nonce = nonempty(&claims["nonce"]).context(INVALID_ID)?;
-            let expected = if tokens["nonce"].is_null() {
-                prior.as_ref().and_then(|p| nonempty(&p.0["nonce"]))
-            } else {
-                nonempty(&tokens["nonce"])
-            };
-            if expected != Some(nonce) {
+        let stored_nonce = if tokens["nonce"].is_null() {
+            None
+        } else {
+            Some(nonempty(&tokens["nonce"]).context(INVALID_ID)?)
+        };
+        let prior;
+        let prior_nonce = if tokens["id_token"].is_null() {
+            None
+        } else {
+            let existing = nonempty(&tokens["id_token"]).context(INVALID_ID)?;
+            prior = decode_object(existing.split('.').nth(1).context(INVALID_ID)?)?;
+            let prior = &prior.0;
+            if prior["iss"] != tokens["issuer"]
+                || !audience_matches(prior, client_id)
+                || nonempty(&prior["sub"]) != Some(subject)
+            {
+                bail!(INVALID_ID);
+            }
+            nonce_claim(prior)?
+        };
+        if matches!((stored_nonce, prior_nonce), (Some(a), Some(b)) if a != b) {
+            bail!(INVALID_ID);
+        }
+        if let Some(returned) = nonce_claim(claims)? {
+            if stored_nonce.or(prior_nonce) != Some(returned) {
                 bail!(INVALID_ID);
             }
         }
