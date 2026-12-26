@@ -1,5 +1,8 @@
 # Live Linux Runtime Qualification Evidence (2026-12-25 to 2026-12-26)
 
+See the [qualification boundary summary](#qualification-boundary-summary) for
+the current status. Each probe's open gates describe its tested revision.
+
 This document records bounded live Linux qualification probes executed against a
 clean `mars 0.4.0` build at commit `1ed85593` (`1ed85593500d8e1d863b2ce501b861f340e4c052`)
 to evaluate live Claude Code managed writable supervision (`#693`, `#1222`,
@@ -802,7 +805,8 @@ multi-workstream execution requires fixing Defects 10 and 11 first.
 - End-to-end live multi-workstream variable-depth execution under `depth_decision.mode == "applied"` (`#829`, `#830`, `#1093`) — blocked on Defects 10 and 11 for Claude Code.
 - End-to-end live macOS host -> `mars-linux` bridge Claude Code qualification (`#1222`, `#1117`, `#693`) — blocked on Defects 10 and 11.
 - End-to-end live managed writable Gemini CLI execution (`#693`) — at `ab912249` required explicit pinned Node/Gemini bootstrap operator environment variables; subsequently discontinued and frozen in legacy maintenance in favor of Antigravity CLI (`agy`).
-- Post-`ab912249` scope update: end-to-end live managed writable Antigravity CLI (`agy`) execution (`#693`) is now the active Google CLI open gate (pending live Linux qualification).
+- Antigravity CLI (`agy`) superseded legacy Gemini CLI per `0505c683` and later
+  [qualified at `5cc00010`](#antigravity-cli-managed-writable-qualification-693).
 
 ## Live End-to-End Qualification Pass (2026-12-26, commit ba441f1a)
 
@@ -969,7 +973,75 @@ candidate patch (SHA-256
 applied cleanly, preserved frozen header lines 1–27 byte-for-byte and
 passed 33/33 unittest cases. Zero units remained.
 
-### Qualification Boundary Summary
+## Antigravity CLI Managed Writable Qualification (#693)
+
+**QUALIFIED** on 2026-12-26 in `qual-agy-693-5cc0-r1` from macOS arm64
+through Lima `mars-linux` (Ubuntu 26.04.1 LTS, `aarch64`).
+
+- Clean `mars 0.4.0` with `source_revision=5cc000104b6c9881e5d0bd09be3c1d4110979372`,
+  `source_state=clean`, and binary SHA-256
+  `66df43ec64ba2f3551fd335a2b482cb741764975a82c48e9043c75d9988a84b0`.
+- Guest runtime `/usr/local/bin/agy` (`1.6.0`), SHA-256
+  `12ee72800aa6af34334db51f37603a50f4b04c009bb62b1933115978938695ae`.
+- Selected Worker `gemini-4-carbon-medium` (`medium`) and Supervisor,
+  GateClassifier, and Auditor `gemini-4-neon-high` (`xhigh`).
+- Exit `0` in `4m23s` with `status: succeeded`, `accepted: true`,
+  `publishable: true`, `rejected: false`, `usage_complete: true`,
+  `files_changed: ["calc.py"]`, `gate_denials: []`, and
+  `environment_failures: []`. All 3/3 independent read-only Antigravity auditors
+  accepted (`parent-acceptance`, `output-only`, `diff-only`). The candidate diff
+  was clean and limited to `calc.py`. Zero residual `mars-*` systemd units remained.
+- Observed usage was 197,780 tokens (178,574 input and 19,206 output).
+  The Worker used 121,466 and auditors used 76,314 (`parent-acceptance` 42,773,
+  `output-only` 18,221, `diff-only` 15,320).
+
+The implementation landed via `--no-ff` merge `5cc00010` (tip `c9931ac9`,
+independent non-authoring Round 3 review `APPROVE`).
+`bind_worker_journal_append_operation` binds admitted writable Antigravity
+Workers to the read-only running `mars` journal helper and the exact
+device/inode-bound `journal-append` prefix. The opt-in private `devpts` launcher
+enables `agy`'s PTY-backed `run_command` under `PrivateDevices=yes` and
+`PrivateUsers=yes` while preserving outer systemd confinement. It uses
+`--user --mount --map-current-user --keep-caps`, mounts a `newinstance` `devpts`
+and `/dev/ptmx`, drops all five capability sets via `setpriv` to
+`0000000000000000`, and enforces a non-root UID, `NoNewPrivs=1`, and `Seccomp=2`.
+At `c9931ac9`, `private_devpts` passed 3/3 and `antigravity` passed 36/36 on
+`mars-linux` (Ubuntu 26.04.1 LTS, `aarch64`, `rustc 1.94.1`).
+
+## Contained Rust Worker Toolchain Publication (#1225)
+
+On 2026-12-26, `qual-rust-1225-e10a-r3` ran with Codex and a clean `mars 0.4.0`
+at `e10a31a6`. The Worker compiled and passed `cargo test --lib` under
+`ProtectHome=tmpfs`. The run exited `0` in `2m0s` with `status: succeeded`,
+`accepted: true`, `publishable: true`, and `gate_denials: []`. All 3/3
+independent Codex auditors accepted and zero residual `mars-*` units remained.
+
+The implementation landed via `--no-ff` merge `77de3ec2` (tip `99296343`).
+`mars-macos-setup.py` publishes the pinned Rust `1.94.1` sysroot under
+`/opt/rust/toolchains/` and links `cargo`, `rustc`, `rustdoc`, `rustfmt`,
+`cargo-fmt`, `clippy-driver`, and `cargo-clippy` in `/opt/rust/bin`.
+`mars-macos-run.py` forwards `MARS_WORKER_PATH_APPEND=/opt/rust/bin`.
+`resolve_environment_executable` searches validated appended directories after
+`TRUSTED_PATH`.
+
+## Explicit-Path Goal Intake and Dirty Primary Snapshots (#1224, KONN-82)
+
+- **#1224** merged at `e10a31a6` and tightened deterministic explicit-path
+  scoping for numbered lists, prohibitions, and Japanese/CJK boundaries. Live
+  intake on a clean clone of this repository at `e10a31a6` produced
+  `assignments=1` and `assigned_paths=["src/worktree/base_snapshot.rs"]` for
+  each English single-paragraph, numbered-list, and Japanese goal.
+  `planning::tests::` passed 104/104 on Linux.
+- **KONN-82** landed via `ecc2a143`, `d937703d`, and `f0d99d82`. It completed
+  CLI and supervise wiring for `--snapshot-dirty-primary` and
+  `--snapshot-include-untracked`, structured `primary_base_snapshot`
+  final-report evidence, concurrent checkout without holding a shared ref lock,
+  primary drift refusal, and OID-checked ref cleanup. Linux tests at `e10a31a6`
+  passed 28/28 for `worktree::base_snapshot::`, 3/3 for
+  `supervise::primary_integrity::`, and 85/85 for
+  `supervise::tests::run_artifacts::`.
+
+## Qualification Boundary Summary
 
 **Qualified at `ba441f1a` on 2026-12-26**
 
@@ -981,6 +1053,9 @@ passed 33/33 unittest cases. Zero units remained.
 
 **Additional qualifications on 2026-12-26**
 
+- #693 — Antigravity CLI `1.6.0` managed writable execution at `5cc00010`.
+- #1225 — Contained Rust `cargo test --lib` under `ProtectHome=tmpfs` at `e10a31a6`.
+- #1224 — Live explicit-path goal intake at `e10a31a6`.
 - #830 — Depth-1 and Depth-3 execution, with top-level acceptance and
   publication still false for the Depth-3 candidate.
 - #1093 — Finalized goal-planned correction after auditor rejection,
@@ -997,12 +1072,13 @@ passed 33/33 unittest cases. Zero units remained.
 - #879 — Dated public benchmark priors with launch-bound effort.
 - #881 — Two-host SSH authoritative observer settlement. Two-host SSH
   qualification also remains open under #717, #1107 and #1104.
-- #1119 — Clean-host installer and GUI lifecycle checks.
+- #1119 — Physical Windows clean-host installer and GUI lifecycle checks.
 - #1218 — Host-VM CAM bridge.
 - #1039 — Near-expiry Codex refresh race.
 - [DeepSeek headless](deepseek-headless.md) (#840), [Grok ACP](grok47-acp.md)
   (#616), [lower-effort writable runs](grok-lower-effort.md) (#688) and
-  the [model-mix pilot](model-mix-pilot.md) (#631).
-- Cursor and Antigravity CLI (`agy`) lanes of `#693` — Live managed writable qualification remains unexercised (Antigravity CLI supersedes legacy/discontinued Gemini CLI per `0505c683`).
+  the [production model-mix pilot](model-mix-pilot.md) (#631).
+- Cursor lane of #693 — Live managed writable qualification remains pending.
+  Legacy Gemini CLI remains discontinued and frozen per `0505c683`.
 - Native Darwin writable containment — Refused (`MacOsHasNoReviewedProfile`); no change in this pass.
 - Embedded Darwin VM Phase 5v-e — Guest `AF_VSOCK` agent, seed-disk reader, cgroup/firewall runtime enforcement, host vsock bridge, production Developer ID signing/notarization, and live signed guest VM qualification remain open.
