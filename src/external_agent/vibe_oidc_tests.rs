@@ -2,7 +2,7 @@
 use super::{
     load_oidc_session_from_dir,
     oidc_refresh::{load, refresh},
-    CREDENTIAL_FILE_LIMIT_BYTES, OIDC_ENTRY, OIDC_TOKENS_FILE,
+    BoundedZeroizingWriter, OidcJson, CREDENTIAL_FILE_LIMIT_BYTES, OIDC_ENTRY, OIDC_TOKENS_FILE,
 };
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -30,7 +30,7 @@ fn now() -> u64 {
 }
 
 fn claims(exp: u64) -> Value {
-    json!({"iss": ISSUER, "aud": CLIENT, "sub": SUBJECT, "exp": exp})
+    json!({"iss": ISSUER, "aud": CLIENT, "sub": SUBJECT, "exp": exp, "iat": exp.saturating_sub(900)})
 }
 
 fn jwt(header: Value, payload: Value) -> String {
@@ -197,7 +197,7 @@ fn concurrent_stale_callers_spend_one_grant() -> Result<()> {
     let barrier = Barrier::new(4);
     let exp = now() + 900;
     let mut payload = claims(exp);
-    payload["aud"] = json!(["other", CLIENT]);
+    payload["aud"] = json!([CLIENT]);
     payload["azp"] = json!(CLIENT);
     let requests = mock(200, &grant(payload).to_string(), |url| {
         std::thread::scope(|scope| {
@@ -272,6 +272,38 @@ fn concurrent_rotation_without_id_is_saved_but_not_launchable() -> Result<()> {
 }
 
 #[test]
+fn refresh_lock_respects_contended_and_expired_deadlines() -> Result<()> {
+    let dir = fixture(&tokens())?;
+    let snapshot = load_oidc_session_from_dir(dir.path())?.unwrap();
+    let held = fs::File::create(dir.path().join(".oidc_tokens.json.refresh.lock"))?;
+    held.set_permissions(fs::Permissions::from_mode(0o600))?;
+    held.lock()?;
+    let requests = mock(400, "", |url| {
+        for timeout in [Duration::from_millis(120), Duration::ZERO] {
+            if timeout.is_zero() {
+                held.unlock()?;
+            }
+            let start = Instant::now();
+            let error = refresh(dir.path(), url, &snapshot.tokens, start + timeout)
+                .err()
+                .context("expected lock timeout")?;
+            let elapsed = start.elapsed();
+            assert_eq!(error.to_string(), "timed out waiting for Vibe OIDC lock");
+            // Allow for scheduling and error backtrace collection in debug builds.
+            assert!(
+                (timeout..Duration::from_secs(1)).contains(&elapsed),
+                "{timeout:?} deadline took {elapsed:?}"
+            );
+            // Even with the first lock free, an expired caller must never reach the second.
+            assert!(!dir.path().join(".oidc_tokens.json.lock").exists());
+        }
+        Ok(())
+    })?;
+    assert!(requests.is_empty());
+    Ok(())
+}
+
+#[test]
 fn stalled_endpoint_is_bounded_by_the_refresh_deadline() -> Result<()> {
     let dir = fixture(&tokens())?;
     let snapshot = load_oidc_session_from_dir(dir.path())?.unwrap();
@@ -318,6 +350,82 @@ fn omitted_id_keeps_its_original_expiry_and_empty_rotation_keeps_refresh_token()
     for key in ["id_token", "id_token_expires_at", "refresh_token"] {
         assert!(entry[key] == inner[key]);
     }
+    Ok(())
+}
+
+#[test]
+fn bounded_writer_refuses_overflow_without_growing_or_partially_writing() -> Result<()> {
+    let mut writer = BoundedZeroizingWriter::new();
+    let capacity = writer.buf.capacity();
+    writer.write_all(&vec![b'x'; CREDENTIAL_FILE_LIMIT_BYTES - 1])?;
+    let error = writer.write(b"xx").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(writer.buf.len(), CREDENTIAL_FILE_LIMIT_BYTES - 1);
+    writer.write_all(b"x")?;
+    assert_eq!(writer.buf.capacity(), capacity);
+    let oversized = OidcJson(json!("x".repeat(CREDENTIAL_FILE_LIMIT_BYTES)));
+    assert!(oversized.serialize().is_err());
+    let mut encoded = String::from("unchanged");
+    assert!(oversized.encode_into(&mut encoded).is_err());
+    assert_eq!(encoded, "unchanged");
+    Ok(())
+}
+
+#[test]
+fn bloated_store_is_refused_before_exchange() -> Result<()> {
+    let mut doc = json!({"entries": {(OIDC_ENTRY): tokens().to_string()}, "padding": ""});
+    doc["padding"] = json!("x".repeat(64_533 - serde_json::to_vec_pretty(&doc)?.len()));
+    let dir = fixture(&doc)?;
+    let path = dir.path().join(OIDC_TOKENS_FILE);
+    let before = fs::read(&path)?;
+    assert_eq!(before.len(), 64_533);
+    assert!(load_oidc_session_from_dir(dir.path())?.is_some());
+    let requests = mock(200, &grant(claims(now() + 900)).to_string(), |url| {
+        let error = load(dir.path(), url).err().context("expected refusal")?;
+        assert_eq!(
+            error.to_string(),
+            "insufficient space for Vibe OIDC refresh"
+        );
+        Ok(())
+    })?;
+    assert!(requests.is_empty());
+    assert!(fs::read(path)? == before);
+    Ok(())
+}
+
+#[test]
+fn encoded_entry_response_limit_accounts_for_double_escaping() -> Result<()> {
+    let mut inner = tokens();
+    let mut doc =
+        json!({"entries": {(OIDC_ENTRY): inner.to_string()}, "padding": "x".repeat(54_000)});
+    let dir = fixture(&doc)?;
+    let path = dir.path().join(OIDC_TOKENS_FILE);
+    let before = fs::read(&path)?;
+    for key in ["access_token", "expires_at"] {
+        inner.as_object_mut().unwrap().remove(key);
+    }
+    doc["entries"][OIDC_ENTRY] = json!(inner.to_string());
+    let limit = (CREDENTIAL_FILE_LIMIT_BYTES - doc.to_string().len() - 512) / 2;
+    let mut response = grant(claims(now() + 900));
+    response["access_token"] = json!("\\".repeat((limit - response.to_string().len()) / 2));
+    let mut body = response.to_string();
+    body.push_str(&" ".repeat(limit - body.len()));
+    let requests = mock(200, &format!("{body} "), |url| {
+        let error = load(dir.path(), url).err().context("expected refusal")?;
+        assert_eq!(
+            error.to_string(),
+            "Vibe OIDC response exceeded refresh limits"
+        );
+        Ok(())
+    })?;
+    assert_eq!(requests.len(), 1);
+    assert!(fs::read(&path)? == before);
+    let requests = mock(200, &body, |url| {
+        assert!(load(dir.path(), url)?.is_some());
+        Ok(())
+    })?;
+    assert_eq!(requests.len(), 1);
+    assert!(fs::read(path)?.len() <= CREDENTIAL_FILE_LIMIT_BYTES);
     Ok(())
 }
 
@@ -437,14 +545,25 @@ fn failed_exchange_never_rewrites_or_discloses_secrets() -> Result<()> {
         (200, json!([NEW_ACCESS, 3600, ROTATED, id]).to_string()),
     ];
     let payload = claims(now() + 900);
-    let mut missing_exp = payload.clone();
-    missing_exp.as_object_mut().unwrap().remove("exp");
-    cases.push((200, grant(missing_exp).to_string()));
+    for field in ["exp", "iat"] {
+        let mut missing = payload.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        cases.push((200, grant(missing).to_string()));
+    }
     for (key, value) in [
         ("exp", json!(REFRESH)),
         ("exp", json!(0)),
+        ("iat", json!("invalid")),
+        ("iat", json!(-1)),
+        ("iat", json!(0)),
+        ("iat", payload["exp"].clone()),
+        ("iat", json!(payload["exp"].as_u64().unwrap() + 1)),
+        ("nonce", json!("conflicting")),
+        ("nonce", json!("")),
+        ("nonce", json!(1)),
         ("iss", json!("https://invalid.example")),
         ("aud", json!("different-client")),
+        ("aud", json!([])),
         ("aud", json!([CLIENT, 1])),
         ("sub", json!("other-user")),
         ("sub", json!(" ")),
@@ -458,6 +577,7 @@ fn failed_exchange_never_rewrites_or_discloses_secrets() -> Result<()> {
         (json!([CLIENT]), Some(json!("other"))),
         (json!([CLIENT, "other"]), None),
         (json!([CLIENT, "other"]), Some(json!("other"))),
+        (json!(["other", CLIENT]), Some(json!(CLIENT))),
     ] {
         let mut invalid = payload.clone();
         invalid["aud"] = aud;
@@ -508,6 +628,43 @@ fn failed_exchange_never_rewrites_or_discloses_secrets() -> Result<()> {
         assert_eq!(requests.len(), 1);
         assert!(fs::read(path)? == before);
         assert_eq!(fs::read_dir(dir.path())?.count(), 3);
+    }
+    Ok(())
+}
+
+#[test]
+fn refresh_nonce_uses_prior_id_only_when_stored_nonce_is_null() -> Result<()> {
+    for (stored, prior, returned, accepted) in [
+        (Some("stored"), Some("prior"), Some("stored"), true),
+        (Some("stored"), Some("prior"), Some("prior"), false),
+        (None, Some("prior"), Some("prior"), true),
+        (None, Some("prior"), Some("unexpected"), false),
+        (None, None, Some("unexpected"), false),
+        (Some("stored"), None, None, true),
+    ] {
+        let mut original = tokens();
+        original["nonce"] = json!(stored);
+        let mut previous = claims(1);
+        if let Some(prior) = prior {
+            previous["nonce"] = json!(prior);
+        }
+        original["id_token"] = json!(jwt(json!({"alg": "RS256"}), previous));
+        let dir = fixture(&original)?;
+        let path = dir.path().join(OIDC_TOKENS_FILE);
+        let before = fs::read(&path)?;
+        let mut payload = claims(now() + 900);
+        payload["nonce"] = json!(returned);
+        let requests = mock(200, &grant(payload).to_string(), |url| {
+            let result = load(dir.path(), url);
+            if accepted {
+                assert!(result?.is_some());
+            } else {
+                assert!(result.is_err());
+                assert_eq!(fs::read(&path)?, before);
+            }
+            Ok(())
+        })?;
+        assert_eq!(requests.len(), 1);
     }
     Ok(())
 }
