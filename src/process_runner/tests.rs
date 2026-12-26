@@ -4010,6 +4010,21 @@ fn systemd_unit_fixture(runtime: &Path, helper_search_path: Option<OsString>) ->
     }
 }
 
+#[test]
+fn private_devpts_mount_overlap_exempts_the_root_mount() {
+    assert!(!private_devpts_overlaps_mount(Path::new("/")));
+    assert!(!private_devpts_overlaps_mount(Path::new("/dev/pts-other")));
+    for path in [
+        "/dev",
+        "/dev/pts",
+        "/dev/pts/0",
+        "/dev/ptmx",
+        "/dev/ptmx/child",
+    ] {
+        assert!(private_devpts_overlaps_mount(Path::new(path)), "{path}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn private_devpts_preserves_systemd_policy_and_changes_only_the_guardian_target() -> io::Result<()>
@@ -4041,6 +4056,9 @@ fn private_devpts_preserves_systemd_policy_and_changes_only_the_guardian_target(
     assert!(error
         .to_string()
         .contains("opted-in writable ExternalCodex"));
+    assert!(SYSTEMD_GUARDIAN_SCRIPT.contains(
+        "exec \"$unshare_program\" --user --mount --map-current-user --keep-caps --propagation private -- \"$shell_program\" -c"
+    ));
     for name in ["unshare", "mount", "setpriv"] {
         if let Err(error) = trusted_private_devpts_tool(name) {
             assert_eq!(
@@ -4081,9 +4099,16 @@ fn private_devpts_preserves_systemd_policy_and_changes_only_the_guardian_target(
 #[test]
 fn private_devpts_runs_target_with_pty_stdin_and_verified_confinement() -> io::Result<()> {
     skip_without_containment!(ok);
+    // SAFETY: geteuid takes no arguments and reads the caller's effective UID.
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 {
+        eprintln!("skipping private devpts UID preservation test: requires a non-root caller");
+        return Ok(());
+    }
     if !strict_backend_available_for_tests() {
         return Ok(());
     }
+    let expected_uid = uid.to_string();
     let temp = tempfile::tempdir()?;
     let workspace = temp.path().join("worktree");
     let hidden = workspace.join(".hidden");
@@ -4103,6 +4128,7 @@ fn private_devpts_runs_target_with_pty_stdin_and_verified_confinement() -> io::R
         IFS= read -r payload
         [ "$payload" = "prompt bytes" ]
         [ "$PWD" = "$1" ]
+        [ "$(id -u)" = "$2" ]
         [ "$HOME" = "$TMPDIR" ]
         [ -d "$HOME" ]
         IFS= read -r registered_pid < "$HOME/target-pid"
@@ -4129,6 +4155,7 @@ fn private_devpts_runs_target_with_pty_stdin_and_verified_confinement() -> io::R
                 OsStr::new(script),
                 OsStr::new("probe"),
                 workspace.as_os_str(),
+                OsStr::new(&expected_uid),
             ],
             &workspace,
             4096,

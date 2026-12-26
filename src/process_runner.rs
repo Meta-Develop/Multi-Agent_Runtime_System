@@ -674,7 +674,7 @@ private_devpts_launcher() {
     mount_program=$3
     setpriv_program=$4
     shift 4
-    exec "$unshare_program" --user --map-root-user --mount --propagation private -- "$shell_program" -c '
+    exec "$unshare_program" --user --mount --map-current-user --keep-caps --propagation private -- "$shell_program" -c '
         fail_devpts() {
             printf "mars private devpts launcher: %s\n" "$1" >&2
             exit 125
