@@ -9588,6 +9588,22 @@ fn initialize_supervisor_selection_with_catalog_discovery(
             } else {
                 account_observations_for_selection(runtime, current_run.map(RunId::as_str))?
             };
+            #[cfg(not(test))]
+            let (advertised, account_observations) = {
+                let mut advertised = advertised;
+                let mut accounts = account_observations;
+                admit_live_secondary_claude(
+                    runtime,
+                    plan.child_timeout_seconds,
+                    &mut advertised,
+                    &mut accounts,
+                    #[cfg(target_os = "linux")]
+                    crate::account_authority::claude::claude_launch_ready,
+                    #[cfg(not(target_os = "linux"))]
+                    |_| false,
+                );
+                (advertised, accounts)
+            };
             #[cfg(target_os = "linux")]
             let account_observation = account_observations
                 .iter()
