@@ -1261,6 +1261,89 @@ mod tests {
     }
 
     #[test]
+    fn writable_worker_accepts_native_journal_and_edit_tools_and_refuses_delegation() -> Result<()>
+    {
+        let cwd = std::env::current_dir()?;
+        let main = cwd.join("src/main.rs");
+        let conversation = "conv-journal";
+        let model = "gemini-4-carbon-medium";
+        let init = init_line(conversation, model, &cwd);
+        let result = result_line(conversation, "SUCCESS", "{\"status\":\"succeeded\"}");
+        let step = |name: &str, parameters: Value| {
+            json!({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": conversation,
+                    "step_type": "tool",
+                    "state": "DONE",
+                    "tool_name": name,
+                    "tool_info": { "name": name, "parameters": parameters, "output": "ok" }
+                }
+            })
+            .to_string()
+        };
+        let command = step(
+            "run_command",
+            json!({
+                "CommandLine": "'/usr/local/bin/mars' 'supervise' 'journal-append' '--journal' '/run/journal.jsonl' '--device' '1' '--inode' '2' '--cwd' '/work/repo' '--auto-timestamps' '--observe-changes' '--' 'true'",
+            }),
+        );
+        let events = [
+            init.clone(),
+            command,
+            step("command_status", json!({"CommandId": "command-1"})),
+            step(
+                "send_command_input",
+                json!({"CommandId": "command-1", "Input": "\n"}),
+            ),
+            step("read_file", json!({"Path": "README.md"})),
+            step("view_file", json!({"AbsolutePath": main})),
+            step("list_dir", json!({"DirectoryPath": "/work/repo/src"})),
+            step("find_by_name", json!({"SearchDirectory": "/work/repo"})),
+            step("grep_search", json!({"SearchPath": "/work/repo"})),
+            step("write_to_file", json!({"TargetFile": "new.txt"})),
+            step("replace_file_content", json!({"TargetFile": main})),
+            step("multi_replace_file_content", json!({"TargetFile": main})),
+            step("sed_file", json!({"Path": "README.md"})),
+            result.clone(),
+        ];
+        let parsed = parse_event_stream_with_mode(
+            events.join("\n").as_bytes(),
+            Some(model),
+            AntigravityStreamMode::WritableWorktree,
+        )?;
+        assert_eq!(
+            parsed.successful_reads,
+            [cwd.join("README.md"), main.clone()]
+        );
+        assert_eq!(
+            parsed.mutated_paths,
+            [cwd.join("new.txt"), main, cwd.join("README.md"),]
+        );
+        for name in [
+            "invoke_subagent",
+            "define_subagent",
+            "run_workflow",
+            "schedule",
+            "browser_subagent",
+            "browser_navigate",
+            "call_mcp_tool",
+        ] {
+            let stream = [init.clone(), step(name, json!({})), result.clone()].join("\n");
+            let error = parse_event_stream_with_mode(
+                stream.as_bytes(),
+                Some(model),
+                AntigravityStreamMode::WritableWorktree,
+            )
+            .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains(&format!("disallowed tool '{name}'")));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn edit_file_accepted_in_writable_mode_and_rejected_in_read_only() -> Result<()> {
         let cwd = Path::new("/work/repo");
         let edit_line = json!({

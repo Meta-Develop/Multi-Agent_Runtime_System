@@ -831,6 +831,9 @@ impl PreparedProcessTree {
         #[cfg(target_os = "linux")]
         if let PreparedContainmentBackend::Systemd(unit) = &mut self.backend {
             // The runner excludes paused time. The independent orphan fuse remains active.
+            if private_devpts_enabled(_spec) {
+                return build_private_devpts_command(unit, _spec, None);
+            }
             return unit.build_command_with_runtime_timeout(_spec, None);
         }
         Err(io::Error::new(
@@ -841,6 +844,10 @@ impl PreparedProcessTree {
 
     fn build_command(&mut self, spec: &ProcessSpec) -> io::Result<Command> {
         match &mut self.backend {
+            #[cfg(target_os = "linux")]
+            PreparedContainmentBackend::Systemd(unit) if private_devpts_enabled(spec) => {
+                build_private_devpts_command(unit, spec, spec.timeout)
+            }
             #[cfg(target_os = "linux")]
             PreparedContainmentBackend::Systemd(unit) => unit.build_command(spec),
             #[cfg(target_os = "windows")]
@@ -3045,6 +3052,101 @@ fn resolved_direct_program_paths(
         }
     }
     Ok(paths)
+}
+
+#[cfg(target_os = "linux")]
+fn private_devpts_enabled(spec: &ProcessSpec) -> bool {
+    matches!(&spec.side_effects, SideEffectConfinementProfile::ExternalCodex(profile) if profile.private_devpts)
+}
+
+#[cfg(target_os = "linux")]
+fn trusted_private_devpts_tool(name: &str) -> io::Result<PathBuf> {
+    // Some distributions install mount setuid. The guardian verifies
+    // NoNewPrivileges before the setup chain can exec any of these tools.
+    ["/usr/bin", "/bin", "/run/current-system/sw/bin"]
+        .into_iter()
+        .find_map(|directory| trusted_canonical_unix_executable(&Path::new(directory).join(name)))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("private devpts requires a trusted root-owned {name} at a system path"),
+            )
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn build_private_devpts_command(
+    unit: &mut SystemdUnit,
+    spec: &ProcessSpec,
+    runtime_timeout: Option<Duration>,
+) -> io::Result<Command> {
+    let ProcessCommand::Direct { program, args } = &spec.command else {
+        return Err(io::Error::other("private devpts requires a direct target"));
+    };
+    let SideEffectConfinementProfile::ExternalCodex(profile) = &spec.side_effects else {
+        return Err(io::Error::other("private devpts requires ExternalCodex confinement"));
+    };
+    if !profile.private_devpts
+        || profile.config.workspace_access != WorkspaceAccess::ReadWrite
+        || profile.config.isolated_host_view
+        || spec.containment != ContainmentPolicy::Required
+        || spec.pinned_direct.is_some()
+    {
+        return Err(io::Error::other(
+            "private devpts requires opted-in writable ExternalCodex confinement and an unwrapped target",
+        ));
+    }
+    let shell = trusted_canonical_unix_executable(&unit.shell)
+        .ok_or_else(|| io::Error::other("private devpts requires a trusted POSIX shell"))?;
+    let unshare = trusted_private_devpts_tool("unshare")?;
+    let mount = trusted_private_devpts_tool("mount")?;
+    let setpriv = trusted_private_devpts_tool("setpriv")?;
+    let launcher_args = [
+        unshare.as_os_str(),
+        unit.shell.as_os_str(),
+        mount.as_os_str(),
+        setpriv.as_os_str(),
+        program.as_os_str(),
+    ]
+    .into_iter()
+    .chain(args.iter().map(OsString::as_os_str))
+    .map(OsStr::to_os_string)
+    .collect();
+    // The builder still owns unit properties, verification, gates, stdio, and
+    // PID tracking. Only the guardian's post-gate target prefix is different.
+    let mut wrapped = spec.clone();
+    wrapped.command = ProcessCommand::Direct {
+        program: PRIVATE_DEVPTS_LAUNCH_MARKER.into(),
+        args: launcher_args,
+    };
+    let command = unit.build_command_with_runtime_timeout(&wrapped, runtime_timeout)?;
+    let sandbox = unit
+        .sandbox
+        .as_ref()
+        .ok_or_else(|| io::Error::other("private devpts requires a resolved systemd sandbox"))?;
+    if sandbox.mount_checks.iter().any(|check| {
+        [Path::new("/dev/pts"), Path::new("/dev/ptmx")]
+            .into_iter()
+            .any(|device| writable_git_projection::overlaps(&check.path, device))
+    }) {
+        return Err(io::Error::other(
+            "private devpts would overlap a declared sandbox mount",
+        ));
+    }
+    let target_paths = resolved_direct_program_paths(spec, &sandbox.current_dir)?;
+    for path in target_paths
+        .iter()
+        .chain([&unshare, &unit.shell, &shell, &mount, &setpriv])
+    {
+        sandbox.validate_program_visibility(path)?;
+    }
+    unit.target_program_path = Some(
+        target_paths
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| program.clone()),
+    );
+    Ok(command)
 }
 
 #[cfg(target_os = "linux")]
