@@ -4123,29 +4123,29 @@ fn private_devpts_runs_target_with_pty_stdin_and_verified_confinement() -> io::R
         .with_visible_read_only_file(&protected)
         .with_hidden_root(&hidden)
         .with_antigravity_private_devpts();
-    let script = r#"
-        set -eu
-        IFS= read -r payload
-        [ "$payload" = "prompt bytes" ]
-        [ "$PWD" = "$1" ]
-        [ "$(id -u)" = "$2" ]
-        [ "$HOME" = "$TMPDIR" ]
-        [ -d "$HOME" ]
-        IFS= read -r registered_pid < "$HOME/target-pid"
-        [ "$$" = "$registered_pid" ]
-        [ "$PATH" = /usr/bin:/bin ]
-        [ "$SSH_CONNECTION" = "test connection" ]
-        [ ! -e .hidden/secret ]
-        IFS= read -r protected < protected.txt
-        [ "$protected" = "read-only fixture" ]
-        if (printf "%s" forbidden > protected.txt) 2>/dev/null; then exit 91; fi
-        exec 7<> /dev/ptmx
-        set -- /dev/pts/[0-9]*
-        [ -c "$1" ]
-        exec 7<&-
-        printf "%s\n" "target stdout"
-        printf "%s\n" "target stderr" >&2
-    "#;
+    let script = concat!(
+        "set -eu; ",
+        "IFS= read -r payload; ",
+        "[ \"$payload\" = \"prompt bytes\" ]; ",
+        "[ \"$PWD\" = \"$1\" ]; ",
+        "[ \"$(id -u)\" = \"$2\" ]; ",
+        "[ \"$HOME\" = \"$TMPDIR\" ]; ",
+        "[ -d \"$HOME\" ]; ",
+        "IFS= read -r registered_pid < \"$HOME/target-pid\"; ",
+        "[ \"$$\" = \"$registered_pid\" ]; ",
+        "[ \"$PATH\" = /usr/bin:/bin ]; ",
+        "[ \"$SSH_CONNECTION\" = \"test connection\" ]; ",
+        "[ ! -e .hidden/secret ]; ",
+        "IFS= read -r protected < protected.txt; ",
+        "[ \"$protected\" = \"read-only fixture\" ]; ",
+        "if (printf \"%s\" forbidden > protected.txt) 2>/dev/null; then exit 91; fi; ",
+        "exec 7<> /dev/ptmx; ",
+        "set -- /dev/pts/[0-9]*; ",
+        "[ -c \"$1\" ]; ",
+        "exec 7<&-; ",
+        "printf \"%s\\n\" \"target stdout\"; ",
+        "printf \"%s\\n\" \"target stderr\" >&2"
+    );
     let output = run_process(
         ProcessSpec::direct(
             "confined private devpts probe",
