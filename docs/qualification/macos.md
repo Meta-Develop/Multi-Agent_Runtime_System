@@ -999,6 +999,12 @@ helpers mirroring the Windows WSL2 scripts (`scripts/wsl/mars-wsl-bootstrap.py` 
   blocks launch. Child `mars-process-*.service` containment remains owned by
   MARS's Linux `process_runner`.
 
+On 2026-12-26, a contained Codex Worker on clean `mars 0.4.0` at `e10a31a6`
+compiled and passed `cargo test --lib` using the published Rust `1.94.1`
+toolchain under `ProtectHome=tmpfs` (#1225). The run exited `0` in `2m0s`,
+was accepted and publishable, and left zero residual `mars-*` units.
+See the [contained Rust run receipt](live-runtime-evidence.md#contained-rust-worker-toolchain-publication-1225).
+
 Run setup from a clean, committed MARS source checkout. Build or install the
 macOS binary from the same revision.
 
@@ -1585,9 +1591,10 @@ disposable guest source copy.
 
 Limitations and release rules for script-created VMs:
 
-- Scripted setup and offline unit tests do **not** constitute live physical-Mac
-  qualification; live Lima qualification remains open until a reviewed end-to-end
-  run completes.
+- Scripted setup and offline unit tests alone do **not** establish live
+  physical-Mac qualification; accepted live Lima qualification runs are
+  recorded in the section above and in
+  [live Linux runtime qualification evidence](live-runtime-evidence.md).
 - When `MARS_MANAGED_EXECUTION=1` or `MARS_REQUIRE_ADMISSION_GATE=1` is set,
   `mars-macos-setup.py --apply` unconditionally fails closed and
   `mars-macos-run.py --execute` admits only verified low-load diagnostics.
@@ -1620,6 +1627,7 @@ State as of 2026-12-26:
 | Trusted tool and state primitives | Unit tests configured for `macos-latest` (same condition); no physical-Mac account evidence |
 | Embedded Darwin VM Phase 5v-a through 5v-d host contracts, image firewall wiring, and Swift helper (`0.4.0`) | Host-side Rust contracts implemented (reproducible `mkfs.ext4` + `debugfs` image derivation with `nftables` + `/etc/mars/firewall.nft` + `/etc/mars/firewall-policy.json` + hardened `mars-guest-firewall.service`/`mars-guest-preflight.service`, isolated Ed25519 manifest signer, separated trust roots, monotonic revocation floor, `(dev, ino)` layout-bound launch plan, host-side `AF_VSOCK` frame codec/session tracker, 4 KiB sector-aligned ephemeral seed disk builder & destruction proof, six-class teardown + bounded freeze/thaw state machine, `Helper.swift` `seed_disk` + `max_freeze_secs` + transitional-state-safe stop + `SIGUSR1`/`SIGUSR2` pause/resume + `SIGPIPE`-safe scoped shredding). Still open: live guest `AF_VSOCK` agent daemon, guest seed-disk reader & dynamic `apple_nat` nftables loader, guest-side `GuestCgroupLimits` enforcement, host-side `AF_VSOCK` socket bridge in `Helper.swift`, and Phase 5v-e production Developer ID signing/notarization and signed physical Mac live VM qualification |
 | Scripted Lima route (arm64 Mac) | **Qualified for Claude Code (`2.1.352`)** on `ba441f1a` (`2026-12-26`). `mars doctor` passed exit `0`; goal-driven run (`qual-macos-1222-r12`, Run 1) and bare-instruction dispatch (`o2-1798257566649-1599005-0`, Run 2) both finalized `succeeded` / `accepted` / `publishable`; 3-lens independent review accepted in both runs (`required_accepts: 3`, `validated_accepts: 3`, `rejected_lenses: 0`); candidate patches collected from macOS host; Run 1's candidate patch applied cleanly, `python3 -B -m unittest` passed `6/6` tests before and after `--no-ff` merge; host `.local-host-link` dangling symlink preserved untouched; zero residual `mars-*` systemd units after both runs. See receipt below. |
+| Scripted Lima route (arm64 Mac), Antigravity CLI | **Qualified for managed writable `agy` `1.6.0`** on `5cc00010` (`2026-12-26`). `qual-agy-693-5cc0-r1` succeeded with an accepted, publishable `calc.py` candidate, complete usage accounting, 3/3 independent read-only auditor accepts, and zero residual `mars-*` units. See the [Antigravity CLI run receipt](live-runtime-evidence.md#antigravity-cli-managed-writable-qualification-693). Cursor managed writable qualification remains pending (#693). |
 | Manual VM and SSH runbooks | Documented. Live evidence above covers scripted Lima. |
 | Embedded Linux guest containment on a Mac (arm64 or x86_64) | Open (guest `AF_VSOCK` agent + seed reader + cgroup/firewall runtime enforcement, host vsock bridge, and Phase 5v-e live signed guest VM qualification + offline production release policy activation required) |
 | Supervised SSH executor | Candidate-only, not qualified |

@@ -2,10 +2,30 @@
 
 ## Unreleased
 
-- Prioritized Antigravity CLI (`agy`) as the active Google CLI qualification
-  target and froze legacy `gemini-cli`. Managed `agy` launches now stage a
-  private OAuth session and configure a headless environment. Live Linux
-  qualification is pending (Refs #693).
+- Qualified managed writable Antigravity CLI (`agy` `1.6.0`) on 2026-12-26
+  from macOS arm64 through Lima `mars-linux` at `5cc00010`. The writable Worker
+  uses the bound `journal-append` helper and opt-in private `devpts` for
+  PTY-backed commands under systemd confinement. The run produced an accepted,
+  publishable candidate with complete usage and 3/3 independent read-only
+  auditor accepts. Managed `agy` launches stage a private OAuth session and
+  configure a headless environment. Legacy `gemini-cli` remains frozen per
+  `0505c683`, and Cursor managed writable qualification remains pending
+  (Refs #693).
+
+- Published pinned Rust `1.94.1` for contained Workers in Lima. A live Codex
+  Worker passed `cargo test --lib` under `ProtectHome=tmpfs` on 2026-12-26 at
+  `e10a31a6`, with 3/3 independent auditor accepts and zero residual units
+  (Refs #1225).
+
+- Tightened explicit-path goal intake for numbered lists, prohibitions, and
+  Japanese/CJK boundaries. Live English single-paragraph, numbered-list, and
+  Japanese goals each produced the same single-path assignment at `e10a31a6`
+  (Refs #1224).
+
+- Completed opt-in dirty primary snapshots with `--snapshot-dirty-primary`,
+  `--snapshot-include-untracked`, and structured `primary_base_snapshot`
+  final-report evidence. Concurrent checkout avoids holding a shared ref lock,
+  integration refuses primary drift, and ref cleanup checks the OID (KONN-82).
 
 - Clarified parent-turn prompts to require raw JSON and added support for an
   exact single JSON fence in variable-depth supervision (Refs #830).
@@ -144,8 +164,9 @@
   accept the `goal_spec_workstream_capacity_prior` input source and
   `record.fixed_workstreams = true`. Depth selection preserves packed
   workstreams through structural rules; its token and quality estimates are
-  uncalibrated. The `split_budget` utility remains test-only, and live Linux
-  qualification is still pending (Refs #830).
+  uncalibrated. The `split_budget` utility remains test-only. Depth-1 and
+  Depth-3 execution ran live on Linux, with top-level acceptance and publication
+  still open for Depth-3 (Refs #830).
 - Standardized application display names as **MARS Desktop** (GUI) and
   **MARS CLI** (command line). The command remains `mars`; package and bundle
   identifiers, state paths, and tooling artifact names remain unchanged.

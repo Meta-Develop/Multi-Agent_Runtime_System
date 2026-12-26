@@ -101,8 +101,10 @@ uncommitted changes and selected untracked files reachable after MARS removes
 the temporary snapshot ref. Before pushing a preserved Worker branch, review
 its history and remove any captured content that should stay local. Follow-up
 cascade runs require a clean primary and do not inherit snapshot mode.
+The final report records structured `primary_base_snapshot` evidence for this
+opt-in mode. See the [dirty primary snapshot and explicit-path intake verification](docs/qualification/live-runtime-evidence.md#explicit-path-goal-intake-and-dirty-primary-snapshots-1224-konn-82).
 
-### macOS Lima with Claude Code
+### macOS Lima live qualification
 
 On 2026-12-26, macOS arm64 qualified supervised execution at commit `ba441f1a`
 with Claude Code `2.1.352` in the `mars-linux` guest. Both goal-file dispatch
@@ -110,7 +112,16 @@ with Claude Code `2.1.352` in the `mars-linux` guest. Both goal-file dispatch
 dispatch (`mars -- --runtime claude-code '...'`) produced accepted, publishable
 candidates with complete usage reporting. See the [scripted Lima setup](docs/qualification/macos.md#scripted-lima-helpers)
 and [live qualification evidence](docs/qualification/live-runtime-evidence.md).
-Antigravity CLI, Cursor, multi-workstream or coordinated (depth > 1) runs, and finalized gate-correction recovery remain pending live qualification.
+
+On the same date, managed writable Antigravity CLI `1.6.0` qualified at
+`5cc00010` (#693). A contained Codex Worker also passed `cargo test --lib`
+under `ProtectHome=tmpfs` at `e10a31a6` (#1225). See the
+[qualification summary](docs/qualification/live-runtime-evidence.md#qualification-boundary-summary).
+
+Depth-3 multi-workstream execution ran live, with top-level acceptance and
+publication still open (#830). Goal-planned gate-correction recovery finalized
+with incomplete usage accounting for the rejected first attempt (#1093).
+Cursor managed writable qualification remains pending (#693).
 
 ## Repository Layout
 
