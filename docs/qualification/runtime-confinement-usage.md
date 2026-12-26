@@ -3,9 +3,11 @@
 This document describes source-pinned runtime lanes and their acceptance gates.
 Offline fixtures, source inspection and successful compilation cannot establish
 selected-account provider acceptance or Linux containment on the executing host.
+Real-provider acceptance remains pending for all active lanes (Cursor, Claude
+Code, and Antigravity CLI). Gemini CLI live qualification is discontinued.
 Under #693, **Antigravity CLI (`antigravity` / `agy`)** supersedes Gemini CLI as
 the active Google CLI qualification target. No live Linux managed writable run
-has passed for either CLI. Gemini CLI live qualification is discontinued.
+has passed for either Google CLI.
 
 ## Shared admission and evidence boundaries
 

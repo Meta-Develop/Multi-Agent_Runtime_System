@@ -313,6 +313,8 @@ and complete a switch. Not met.
 adapter is planned. MARS Desktop currently exposes Antigravity through the
 Orca Accounts UI.
 
+---
+
 ## v1.0
 
 Every `FR-*` either satisfied or explicitly deferred with a recorded reason;
