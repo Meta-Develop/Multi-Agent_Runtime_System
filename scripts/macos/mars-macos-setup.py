@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """OS-portable macOS Lima Linux VM setup for MARS; Python 3.9+, stdlib only.
 
-Plans perform no host probes or mutations. Check is read-only. Apply creates or
+Plans only inspect explicitly supplied vendor files. Check is read-only. Apply creates or
 re-verifies a MARS-owned isolated Lima Ubuntu LTS VM (zero macOS host mounts,
 no SSH agent forwarding), installs Linux prerequisites, builds a source-revision-
 bound `mars` binary with the committed rust-toolchain.toml channel, and creates
@@ -20,6 +20,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 try:
@@ -116,7 +117,7 @@ def is_managed_mode(env=None):
             source.get('MARS_REQUIRE_ADMISSION_GATE') == '1')
 
 
-def command(argv, capture=False, timeout=None, input_bytes=None):
+def command(argv, capture=False, timeout=None, input_bytes=None, stdin_file=None):
     """Shell-free host runner with close_fds=True."""
     binary = input_bytes is not None
     options = {
@@ -127,7 +128,7 @@ def command(argv, capture=False, timeout=None, input_bytes=None):
     if binary:
         options['input'] = input_bytes
     else:
-        options['stdin'] = subprocess.DEVNULL
+        options['stdin'] = subprocess.DEVNULL if stdin_file is None else stdin_file
         options['text'] = True
         options['encoding'] = 'utf-8'
     if capture:
@@ -1095,6 +1096,18 @@ def ensure_guest_rustup_and_toolchain(vm, guest_home, guest_uid, channel, run):
     return rustup_bin, rustup_units
 
 
+GUEST_DIRECTORY_EXCHANGE = r'''
+def exchange(left, right):
+    # Linux renameat2(RENAME_EXCHANGE) also replaces a nonempty directory
+    # without making its published pathname temporarily disappear.
+    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    if renameat2(-100, os.fsencode(left), -100, os.fsencode(right), 2) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(right))
+
+
+'''
+
 # The guest user already has passwordless sudo. Publication pins the toolchain
 # version reported by rustup into the root-owned /opt/rust tree. The dedicated
 # bin directory publishes cargo, rustc, rustdoc, rustfmt, cargo-fmt,
@@ -1238,15 +1251,7 @@ def published_components(path):
         os.close(fd)
 
 
-def exchange(left, right):
-    # Linux renameat2(RENAME_EXCHANGE) also replaces a nonempty directory
-    # without making its published pathname temporarily disappear.
-    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
-    if renameat2(-100, os.fsencode(left), -100, os.fsencode(right), 2) != 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error), str(right))
-
-
+''' + GUEST_DIRECTORY_EXCHANGE + r'''
 def set_link(tool, target, staging):
     link = rust_bin / tool
     if target is None:
@@ -1401,6 +1406,191 @@ def publish_guest_rust_toolchain(vm, guest_home, guest_uid, rustup_bin, channel,
     require(res.returncode == 0,
             f'Failed to publish or verify guest Rust toolchain {toolchain_id}: '
             + (res.stderr or res.stdout or 'unknown').strip())
+
+
+CARGO_CREDENTIAL_NAMES = ('credentials', 'credentials.toml', '.credentials', '.credentials.toml')
+
+
+def validate_cargo_vendor(source, archive=None):
+    """Optionally pack the validated files, opening them relative to pinned directories."""
+    require(os.path.isabs(source), '--publish-cargo-vendor requires an absolute path')
+    require(hasattr(os, 'fwalk'), 'Cargo vendor publication requires POSIX directory traversal')
+    source = os.fspath(source).rstrip('/') or '/'
+    require(stat.S_ISDIR(os.lstat(source).st_mode), 'Cargo vendor source must be a non-symlink directory')
+    found_crate = False
+
+    def fail(error):
+        raise error
+
+    for directory, dirs, files, fd in os.fwalk(source, onerror=fail, follow_symlinks=False):
+        relative = os.path.relpath(directory, source)
+        for name in dirs + files:
+            require(name not in CARGO_CREDENTIAL_NAMES, f'Forbidden Cargo credential entry: {name}')
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            is_dir = stat.S_ISDIR(info.st_mode)
+            require(is_dir or stat.S_ISREG(info.st_mode),
+                    f'Cargo vendor symlink or special file refused: {name}')
+            if not is_dir and name == 'Cargo.toml' and relative != '.' and '/' not in relative:
+                found_crate = True
+            if archive is None:
+                continue
+            entry = tarfile.TarInfo(os.path.normpath(os.path.join('vendor', relative, name)))
+            if is_dir:
+                entry.type = tarfile.DIRTYPE
+                archive.addfile(entry)
+            else:
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                with os.fdopen(os.open(name, flags, dir_fd=fd), 'rb') as stream:
+                    opened = os.fstat(stream.fileno())
+                    require(stat.S_ISREG(opened.st_mode) and os.path.samestat(info, opened),
+                            f'Cargo vendor file changed during copy: {name}')
+                    entry.size = opened.st_size
+                    archive.addfile(entry, stream)
+    require(found_crate, 'Cargo vendor source must contain a crate directory with Cargo.toml')
+
+
+GUEST_PUBLISH_CARGO_SCRIPT = r'''
+import ctypes
+import fcntl
+import os
+from pathlib import Path
+import pwd
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+root_uid, root_gid = 0, 0
+guest_uid = int(sys.argv[1])
+guest_gid = pwd.getpwuid(guest_uid).pw_gid
+published = Path('/opt/rust/cargo')
+credentials = sys.argv[2:]
+config = """[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "/opt/rust/cargo/vendor"
+
+[net]
+offline = true
+"""
+
+
+''' + GUEST_DIRECTORY_EXCHANGE + r'''
+def require_safe_directory(path):
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != root_uid
+            or info.st_gid != root_gid or info.st_mode & 0o7022):
+        raise RuntimeError(f'unsafe Cargo publication directory: {path}')
+
+
+def populate(stage):
+    # Never let archive paths, links, owners or modes control privileged extraction.
+    (stage / 'vendor').mkdir(mode=0o755)
+    (stage / 'vendor').chmod(0o755)
+    with tarfile.open(fileobj=sys.stdin.buffer, mode='r|') as archive:
+        for entry in archive:
+            if entry.name == 'complete':
+                break
+            path = Path(entry.name)
+            if (not path.is_relative_to('vendor') or '..' in path.parts
+                    or any(part in credentials for part in path.parts)):
+                raise RuntimeError('unsafe Cargo vendor path')
+            target = stage / path
+            if entry.isdir():
+                target.mkdir(mode=0o755)
+                target.chmod(0o755)
+            elif entry.isreg():
+                with archive.extractfile(entry) as stream, target.open('xb') as output:
+                    shutil.copyfileobj(stream, output)
+                    os.fchmod(output.fileno(), 0o644)
+            else:
+                raise RuntimeError('unsafe Cargo vendor entry')
+        else:
+            raise RuntimeError('incomplete Cargo vendor transfer')
+    (stage / 'config.toml').write_text(config, encoding='utf-8')
+    (stage / 'config.toml').chmod(0o644)
+    stage.chmod(0o755)
+
+
+def verify():
+    # Read the actual publication without root privileges or the guest user's HOME.
+    subprocess.run(
+        ['/usr/bin/env', '-i', 'PATH=/opt/rust/bin:/usr/bin:/bin', 'HOME=/nonexistent',
+         'CARGO_HOME=/opt/rust/cargo', '/usr/bin/python3', '-I', '-c',
+         'import os, pathlib; home = pathlib.Path(os.environ["CARGO_HOME"]); '
+         '(home / "config.toml").read_bytes(); next(home.glob("vendor/*/Cargo.toml")).read_bytes()'],
+        cwd='/', user=guest_uid, group=guest_gid, extra_groups=[], check=True, timeout=20)
+
+
+def publish():
+    existing = os.path.lexists(published)
+    if existing:
+        require_safe_directory(published)
+        if {entry.name for entry in published.iterdir()} != {'config.toml', 'vendor'}:
+            raise RuntimeError('refusing to replace an unrecognized Cargo home')
+        require_safe_directory(published / 'vendor')
+        if not stat.S_ISREG((published / 'config.toml').lstat().st_mode):
+            raise RuntimeError('unsafe previous Cargo config')
+    stage = Path(tempfile.mkdtemp(prefix='.cargo-stage-', dir=published.parent))
+    retain_backup = False
+    try:
+        populate(stage)
+        if existing:
+            exchange(stage, published)
+        else:
+            stage.rename(published)
+        try:
+            verify()
+        except Exception:
+            if existing:
+                try:
+                    exchange(stage, published)
+                except Exception as error:
+                    retain_backup = True
+                    raise RuntimeError(f'Cargo rollback failed, previous cache retained at {stage}') from error
+            else:
+                published.rename(stage)
+            raise
+    finally:
+        if not retain_backup and os.path.lexists(stage):
+            shutil.rmtree(stage)
+
+
+# Newly created entries inherit root:root. Refuse setgid parents and never
+# restore ownership or permissions from the host archive.
+if (os.geteuid(), os.getegid()) != (root_uid, root_gid):
+    raise RuntimeError('Cargo publication requires root:root')
+os.umask(0o022)
+for parent in reversed(published.parents):
+    require_safe_directory(parent)
+lock = os.open(published.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    publish()
+finally:
+    os.close(lock)
+'''
+
+
+def publish_guest_cargo_vendor(vm, source, guest_uid, run):
+    # Keep large vendor trees off the command line and out of host memory.
+    with tempfile.TemporaryFile() as transfer:
+        with tarfile.open(fileobj=transfer, mode='w') as archive:
+            validate_cargo_vendor(source, archive)
+            archive.addfile(tarfile.TarInfo('complete'))
+        transfer.seek(0)
+        unit = make_scope_unit('cargo-publish')
+        result = run(
+            lima_shell_prefix(vm, '/') +
+            ['sudo', '-n', '/usr/bin/systemd-run', '--scope', '--expand-environment=no',
+             f'--unit={unit}', '--quiet', '--', '/usr/bin/python3', '-I', '-c',
+             GUEST_PUBLISH_CARGO_SCRIPT, str(guest_uid), *CARGO_CREDENTIAL_NAMES],
+            capture=True, timeout=600, stdin_file=transfer)
+    require(result.returncode == 0, 'Failed to publish or verify guest Cargo vendor: '
+            + (result.stderr or result.stdout or 'unknown').strip())
 
 
 def existing_guest_mars_matches(vm, expected_revision, run):
@@ -1627,6 +1817,8 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
                         help='Local MARS git checkout to bundle into guest')
     parser.add_argument('--home-dir',
                         help='Host home directory for .vm-record and VM locks (default: $HOME)')
+    parser.add_argument('--publish-cargo-vendor', metavar='PATH',
+                        help='Publish an absolute local Cargo vendor directory for offline Workers')
     parser.add_argument('--no-build', action='store_true',
                         help='Fail closed instead of building if guest /usr/local/bin/mars is missing or stale')
     modes = parser.add_mutually_exclusive_group(required=True)
@@ -1642,10 +1834,21 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
         home_dir = args.home_dir or env.get('HOME') or os.path.expanduser('~')
         require(clean_text(home_dir), 'Host home directory is invalid')
 
+        cargo_publication = {}
+        if args.publish_cargo_vendor is not None:
+            require(not args.check, '--publish-cargo-vendor requires --plan or --apply')
+            if args.plan:
+                validate_cargo_vendor(args.publish_cargo_vendor)
+            cargo_publication = {'cargo_publication': {
+                'source': args.publish_cargo_vendor, 'destination': '/opt/rust/cargo/vendor',
+                'config': '/opt/rust/cargo/config.toml', 'offline': True,
+            }}
+
         if args.plan:
             print(json.dumps({
                 'schema': 1,
                 'mode': 'plan',
+                **cargo_publication,
                 'vm': vm,
                 'created_by': CREATED_BY,
                 'lima_yaml': yaml_text,
@@ -1685,6 +1888,8 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
                 'Managed execution mode unconditionally refuses heavy --apply setup without a '
                 'qualified external supervisor; use --plan or --check instead')
 
+        if args.publish_cargo_vendor is not None:
+            validate_cargo_vendor(args.publish_cargo_vendor)
         require(os.path.isdir(home_dir), 'Host home directory must exist')
         require(which('limactl') is not None,
                 'limactl is required on PATH; install Lima (e.g. `brew install lima`) first')
@@ -1804,10 +2009,13 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
 
                 publish_guest_rust_toolchain(
                     vm, guest_home, guest_uid, rustup_bin, toolchain_channel, run)
+                if args.publish_cargo_vendor is not None:
+                    publish_guest_cargo_vendor(vm, args.publish_cargo_vendor, guest_uid, run)
 
             print(json.dumps({
                 'schema': 1,
                 'mode': 'apply',
+                **cargo_publication,
                 'vm': vm,
                 'created_now': created_now,
                 'guest_user': guest_user,

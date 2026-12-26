@@ -579,6 +579,10 @@ fn insert_admitted_grok_home_environment(
 }
 
 fn runtime_environment_passthrough_allowed(invocation: ExternalAgentInvocation, key: &str) -> bool {
+    // Only the validated Worker publication may supply Cargo shell settings.
+    if key.eq_ignore_ascii_case("CARGO_HOME") || key.eq_ignore_ascii_case("CARGO_NET_OFFLINE") {
+        return false;
+    }
     match invocation {
         ExternalAgentInvocation::CodexSupervisor | ExternalAgentInvocation::CodexConsultant => {
             // Codex's include_only matches case-insensitively. Reserve every
@@ -2635,6 +2639,7 @@ struct ProtectedWorktreeControls {
     writable_artifact_root: Option<PathBuf>,
     codex_private_credential_path: Option<String>,
     worker_read_only_roots: Vec<PathBuf>,
+    worker_cargo_home: Option<PathBuf>,
     worker_memory_max_bytes: Option<u64>,
     worker_tasks_max: Option<u32>,
 }
@@ -4319,6 +4324,11 @@ fn protected_worktree_controls_with_worker_settings(
     controls.writable_artifact_root = Some(validate_artifact_parent_disjoint(spec, &controls)?);
     controls.worker_read_only_roots =
         validate_worker_read_only_roots(spec, &controls, worker_roots)?;
+    if receives_worker_launch_settings(spec) {
+        worker_cargo_home_setting()
+            .and_then(|home| add_worker_cargo_home(spec, &mut controls, home.as_deref()))
+            .map_err(|error| anyhow::anyhow!("MARS_WORKER_CARGO_HOME refused: {error:#}"))?;
+    }
     controls.worker_memory_max_bytes =
         validate_worker_memory_max_bytes(spec, worker_memory_max_bytes)?;
     controls.worker_tasks_max = validate_worker_tasks_max(spec, worker_tasks_max)?;
@@ -4411,6 +4421,21 @@ fn validate_worker_tasks_max(
         .filter(|value| (1..=4096).contains(value))
         .context("MARS_WORKER_TASKS_MAX must be a decimal task count from 1 through 4096")?;
     Ok(Some(tasks_max))
+}
+
+fn add_worker_cargo_home(
+    spec: &ExternalAgentCommand,
+    controls: &mut ProtectedWorktreeControls,
+    home: Option<&Path>,
+) -> Result<()> {
+    if let Some(home) = home {
+        let roots = validate_worker_read_only_roots(spec, controls, Some(home.as_os_str()))?;
+        controls.worker_cargo_home = roots.first().cloned();
+        controls.worker_read_only_roots.extend(roots);
+        controls.worker_read_only_roots.sort();
+        controls.worker_read_only_roots.dedup();
+    }
+    Ok(())
 }
 
 fn validate_worker_read_only_roots(
@@ -9386,6 +9411,9 @@ fn codex_app_server_argv(
 // launch variables. No ambient host HOME or TMPDIR is forwarded.
 fn codex_shell_environment_include_only(controls: &ProtectedWorktreeControls) -> String {
     let mut keys = vec!["HOME".to_string(), "PATH".to_string(), "TMPDIR".to_string()];
+    if controls.worker_cargo_home.is_some() {
+        keys.extend(["CARGO_HOME".to_string(), "CARGO_NET_OFFLINE".to_string()]);
+    }
     if let Some(git) = &controls.managed_git {
         keys.extend(
             [
@@ -9801,6 +9829,93 @@ fn allowed_env_with_selected_codex(
         );
     }
     environment
+}
+
+const WORKER_CARGO_HOME_ENV: &str = "MARS_WORKER_CARGO_HOME";
+
+fn worker_cargo_home_setting() -> Result<Option<PathBuf>> {
+    match std::env::var(WORKER_CARGO_HOME_ENV) {
+        Ok(value) => worker_cargo_home_from(Some(&value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("MARS_WORKER_CARGO_HOME is not valid UTF-8")
+        }
+    }
+}
+
+fn worker_cargo_home_from(raw: Option<&str>) -> Result<Option<PathBuf>> {
+    let Some(raw) = raw.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    #[cfg(not(unix))]
+    {
+        let _ = raw;
+        bail!("MARS_WORKER_CARGO_HOME is supported only on Unix");
+    }
+    #[cfg(unix)]
+    worker_cargo_home_with_owner_check(raw, |_, uid| uid == 0).map(Some)
+}
+
+#[cfg(unix)]
+fn worker_cargo_home_with_owner_check(
+    raw: &str,
+    owned_by_root: impl Fn(&Path, u32) -> bool,
+) -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let home = Path::new(raw);
+    if !home.is_absolute() || raw.contains(':') {
+        bail!("expected a single absolute directory");
+    }
+    if ["/home", "/root", "/Users"]
+        .iter()
+        .any(|base| home.starts_with(base))
+        || std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .is_some_and(|env_home| home.starts_with(Path::new(&env_home)))
+    {
+        bail!("Cargo home must be outside user home directories");
+    }
+    let canonical = fs::canonicalize(home).context("Cargo home cannot be resolved")?;
+    if canonical.as_os_str() != home.as_os_str() {
+        bail!("Cargo home is not canonical");
+    }
+    for path in [home, &home.join("config.toml")] {
+        let info = fs::symlink_metadata(path)
+            .with_context(|| format!("cannot inspect {}", path.display()))?;
+        if path == home && !info.is_dir() {
+            bail!("Cargo home is not a directory");
+        }
+        if path != home && !info.is_file() {
+            bail!("config.toml must be a regular non-symlink file");
+        }
+        if info.mode() & 0o022 != 0 {
+            bail!("{} is group- or world-writable", path.display());
+        }
+        if !owned_by_root(path, info.uid()) {
+            bail!("{} is not owned by root", path.display());
+        }
+    }
+    for name in [
+        "credentials",
+        "credentials.toml",
+        ".credentials",
+        ".credentials.toml",
+    ] {
+        match fs::symlink_metadata(home.join(name)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("cannot inspect {name}")),
+            Ok(_) => bail!("Cargo home contains forbidden {name}"),
+        }
+    }
+    Ok(canonical)
+}
+
+fn apply_worker_cargo_home(environment: &mut BTreeMap<String, String>, home: Option<&Path>) {
+    if let Some(home) = home {
+        environment.insert("CARGO_HOME".into(), home.display().to_string());
+        environment.insert("CARGO_NET_OFFLINE".into(), "true".into());
+    }
 }
 
 const WORKER_PATH_APPEND_ENV: &str = "MARS_WORKER_PATH_APPEND";

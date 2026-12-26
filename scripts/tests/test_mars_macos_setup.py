@@ -540,6 +540,18 @@ class MarsMacosSetupTests(unittest.TestCase):
         self.assertLess(install_idx, publish_idx)
         self.assertFalse(any('bundle' in a or '/usr/bin/install' in a for a in calls))
 
+        if os.name == 'posix':
+            vendor = Path(self.home_dir) / 'vendor'
+            (vendor / 'crate').mkdir(parents=True)
+            (vendor / 'crate' / 'Cargo.toml').touch()
+            with mock.patch.object(MOD, 'publish_guest_cargo_vendor') as publish:
+                rc, out, err = self._run_cli(
+                    ['--mars-source', '/repo', '--no-build', '--apply',
+                     '--publish-cargo-vendor', str(vendor)], runner=fake_run)
+                self.assertEqual(rc, 0, err)
+                publish.assert_called_once_with('mars-linux', str(vendor), 501, fake_run)
+                self.assertTrue(json.loads(out)['cargo_publication']['offline'])
+
         # Controlled --no-build refusal on stale binary must clear .active after final two-manager check
         mars_installed['done'] = False
         rc, _out, err = self._run_cli(
@@ -550,6 +562,121 @@ class MarsMacosSetupTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn('--no-build', err)
         self.assertFalse(os.path.exists(MOD.vm_active_path(self.home_dir, 'mars-linux')))
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX vendor traversal required')
+    def test_cargo_vendor_publication_is_opt_in_and_validated_for_plan_and_apply(self):
+        source = Path(self.home_dir) / 'vendor'
+        crate = source / 'example-1.0'
+        crate.mkdir(parents=True)
+        runner = mock.Mock(side_effect=AssertionError('no VM probes expected'))
+        flag = ['--publish-cargo-vendor', str(source)]
+        rc, out, err = self._run_cli(['--plan'], runner=runner)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn('cargo_publication', json.loads(out))
+        rc, _, err = self._run_cli(['--plan', *flag], runner=runner)
+        self.assertEqual(rc, 1)
+        self.assertIn('crate directory', err)
+        (crate / 'Cargo.toml').write_text('[package]\n')
+        MOD.validate_cargo_vendor(source)
+        rc, out, err = self._run_cli(['--plan', *flag], runner=runner)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)['cargo_publication'], {
+            'source': str(source), 'destination': '/opt/rust/cargo/vendor',
+            'config': '/opt/rust/cargo/config.toml', 'offline': True,
+        })
+        rc, _, err = self._run_cli(['--check', *flag], runner=runner)
+        self.assertEqual(rc, 1)
+        self.assertIn('requires --plan or --apply', err)
+        for bad in ('relative', str(source / 'missing'), str(crate / 'Cargo.toml')):
+            rc, _, err = self._run_cli(['--apply', '--publish-cargo-vendor', bad], runner=runner)
+            self.assertEqual(rc, 1, err)
+        runner.assert_not_called()
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX symlinks required')
+    def test_cargo_vendor_refuses_symlinks_and_credentials_before_transfer(self):
+        source = Path(self.home_dir) / 'vendor'
+        crate = source / 'example'
+        crate.mkdir(parents=True)
+        (crate / 'Cargo.toml').touch()
+        alias = source.with_name('alias')
+        alias.symlink_to(source)
+        with self.assertRaisesRegex(MOD.Refusal, 'non-symlink'):
+            MOD.validate_cargo_vendor(alias)
+        runner = mock.Mock()
+        for target in ('Cargo.toml', 'missing', '..'):
+            link = crate / 'link'
+            link.symlink_to(target)
+            with self.assertRaisesRegex(MOD.Refusal, 'symlink'):
+                MOD.publish_guest_cargo_vendor('mars-linux', source, 501, runner)
+            link.unlink()
+        for name in ('credentials', 'credentials.toml', '.credentials', '.credentials.toml'):
+            (crate / name).touch()
+            with self.assertRaisesRegex(MOD.Refusal, 'credential'):
+                MOD.publish_guest_cargo_vendor('mars-linux', source, 501, runner)
+            (crate / name).unlink()
+        runner.assert_not_called()
+
+    @unittest.skipUnless(sys.platform in ('darwin', 'linux'), 'Atomic exchange required')
+    def test_cargo_vendor_publication_swaps_and_restores_on_verification_failure(self):
+        root = Path(self.home_dir).resolve()
+        source = root / 'local vendor'
+        crate = source / 'demo'
+        crate.mkdir(parents=True)
+        manifest = crate / 'Cargo.toml'
+        manifest.write_text('old')
+        manifest.chmod(0o777)
+        published = root / 'rust' / 'cargo'
+        published.parent.mkdir(mode=0o755)
+        script = MOD.GUEST_PUBLISH_CARGO_SCRIPT
+        self.assertIn('renameat2', script)
+        self.assertIn('CARGO_HOME=/opt/rust/cargo', script)
+        self.assertIn('user=guest_uid, group=guest_gid, extra_groups=[]', script)
+        # Run the real archive transfer, verification and exchange as the fixture owner.
+        script = (script.replace("Path('/opt/rust/cargo')", f'Path({str(published)!r})')
+                  .replace("'CARGO_HOME=/opt/rust/cargo'", repr(f'CARGO_HOME={published}'))
+                  .replace("'/usr/bin/python3'", repr(sys.executable))
+                  .replace('root_uid, root_gid = 0, 0', f'root_uid, root_gid = os.getuid(), {root.stat().st_gid}')
+                  .replace('reversed(published.parents)', '(published.parent,)')
+                  .replace('user=guest_uid, group=guest_gid, extra_groups=[],', ''))
+        if sys.platform == 'darwin':
+            script = (script.replace('.renameat2', '.renameatx_np')
+                      .replace('renameat2(-100, os.fsencode(left), -100,',
+                               'renameat2(-2, os.fsencode(left), -2,'))
+
+        def publish(fail=False):
+            def runner(argv, **kwargs):
+                self.assertIn('--scope', argv)
+                self.assertIn('--expand-environment=no', argv)
+                self.assertIn('-n', argv)
+                code = script
+                if fail:
+                    code = code.replace('            verify()', '            raise RuntimeError("probe failed")')
+                return MOD.command([sys.executable, '-I', '-c', code, *argv[argv.index('-c') + 2:]], **kwargs)
+
+            MOD.publish_guest_cargo_vendor('mars-linux', source, os.getuid(), runner)
+
+        with self.assertRaisesRegex(MOD.Refusal, 'probe failed'):
+            publish(fail=True)
+        self.assertFalse(published.exists())
+        publish()
+        config = (published / 'config.toml').read_text()
+        self.assertIn('replace-with = "vendored-sources"', config)
+        self.assertIn('directory = "/opt/rust/cargo/vendor"', config)
+        self.assertIn('[net]\noffline = true', config)
+        for path in [published, *published.rglob('*')]:
+            self.assertEqual(path.stat().st_mode & 0o7777, 0o755 if path.is_dir() else 0o644)
+            self.assertEqual(path.stat().st_uid, os.getuid())
+        old = published.stat().st_ino
+        manifest.write_text('new')
+        with self.assertRaisesRegex(MOD.Refusal, 'probe failed'):
+            publish(fail=True)
+        installed = published / 'vendor' / 'demo' / 'Cargo.toml'
+        self.assertEqual(installed.read_text(), 'old')
+        self.assertEqual(published.stat().st_ino, old)
+        publish()
+        self.assertEqual(installed.read_text(), 'new')
+        self.assertNotEqual(published.stat().st_ino, old)
+        self.assertEqual(list(published.parent.glob('.cargo-stage-*')), [])
 
     def test_guest_rust_publication_refuses_invalid_sysroot_paths_before_sudo(self):
         for rustc in ('/home/alice/.cargo/bin/rustc',

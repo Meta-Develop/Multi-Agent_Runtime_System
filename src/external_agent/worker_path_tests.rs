@@ -181,3 +181,192 @@ fn unsafe_directories_are_refused() {
         assert!(format!("{error:#}").contains("is not owned by root"));
     }
 }
+
+#[test]
+fn cargo_home_is_opt_in_and_does_not_redirect_build_output() -> Result<()> {
+    let mut environment = allowed_env(
+        ExternalAgentInvocation::CodexSupervisor,
+        ExternalProgramTrust::TrustedSystemCodex,
+        false,
+    );
+    assert!(!environment.contains_key("CARGO_HOME"));
+    for key in [
+        "CARGO_HOME",
+        "cargo_home",
+        "CARGO_NET_OFFLINE",
+        "Cargo_Net_Offline",
+    ] {
+        assert!(!runtime_environment_passthrough_allowed(
+            ExternalAgentInvocation::CodexSupervisor,
+            key
+        ));
+    }
+    let original = environment.clone();
+    for raw in [None, Some("")] {
+        let home = worker_cargo_home_from(raw)?;
+        assert_eq!(home, None);
+        apply_worker_cargo_home(&mut environment, home.as_deref());
+        assert_eq!(environment, original);
+    }
+    environment.insert("CARGO_TARGET_DIR".into(), "target".into());
+    apply_worker_cargo_home(&mut environment, Some(Path::new("/opt/rust/cargo")));
+    assert_eq!(environment["CARGO_HOME"], "/opt/rust/cargo");
+    assert_eq!(environment["CARGO_NET_OFFLINE"], "true");
+    assert_eq!(environment["CARGO_TARGET_DIR"], "target");
+    Ok(())
+}
+
+#[test]
+fn cargo_home_rejects_lists_relative_and_private_paths() {
+    for (path, reason) in [
+        ("relative", "single absolute"),
+        ("/opt/a:/opt/b", "single absolute"),
+        ("/home/user/cache", "outside user home"),
+        ("/root", "outside user home"),
+        ("/Users/example/.cargo", "outside user home"),
+        ("/.", "not canonical"),
+    ] {
+        let error = worker_cargo_home_from(Some(path)).unwrap_err();
+        assert!(error.to_string().contains(reason), "{path}: {error:#}");
+    }
+}
+
+fn fixture_cargo_home(home: &Path) -> Result<PathBuf> {
+    worker_cargo_home_with_owner_check(home.to_str().context("UTF-8 fixture")?, |_, _| true)
+}
+
+#[test]
+fn cargo_home_and_config_must_be_real_root_owned_and_non_writable_by_others() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = fs::canonicalize(temp.path())?;
+    let home = base.join("cargo");
+    let config = home.join("config.toml");
+    assert!(fixture_cargo_home(&home).is_err());
+    fs::create_dir(&home)?;
+    assert!(fixture_cargo_home(&home).is_err());
+    fs::create_dir(&config)?;
+    assert!(fixture_cargo_home(&home).is_err());
+    fs::remove_dir(&config)?;
+    fs::write(base.join("file"), "")?;
+    std::os::unix::fs::symlink(base.join("file"), &config)?;
+    assert!(fixture_cargo_home(&home).is_err());
+    fs::remove_file(&config)?;
+    fs::write(&config, "")?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o644))?;
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755))?;
+    assert_eq!(fixture_cargo_home(&home)?, home);
+    assert!(fixture_cargo_home(&config).is_err());
+    std::os::unix::fs::symlink(&home, base.join("alias"))?;
+    assert!(fixture_cargo_home(&base.join("alias")).is_err());
+    if fs::metadata(&home)?.uid() != 0 {
+        assert!(worker_cargo_home_from(home.to_str())
+            .unwrap_err()
+            .to_string()
+            .contains("not owned by root"));
+    }
+    for path in [&home, &config] {
+        let error = worker_cargo_home_with_owner_check(home.to_str().unwrap(), |p, _| p != path)
+            .unwrap_err();
+        assert!(error.to_string().contains("not owned by root"));
+        let permissions = fs::metadata(path)?.permissions();
+        for writable in [0o020, 0o002] {
+            fs::set_permissions(
+                path,
+                fs::Permissions::from_mode(permissions.mode() | writable),
+            )?;
+            assert!(fixture_cargo_home(&home)
+                .unwrap_err()
+                .to_string()
+                .contains("writable"));
+        }
+        fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cargo_home_rejects_credentials_including_dangling_links() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = fs::canonicalize(temp.path())?;
+    fs::write(home.join("config.toml"), "")?;
+    assert_eq!(fixture_cargo_home(&home)?, home);
+    for name in [
+        "credentials",
+        "credentials.toml",
+        ".credentials",
+        ".credentials.toml",
+    ] {
+        let path = home.join(name);
+        fs::write(&path, "")?;
+        assert!(fixture_cargo_home(&home)
+            .unwrap_err()
+            .to_string()
+            .contains(name));
+        fs::remove_file(&path)?;
+        std::os::unix::fs::symlink("missing", &path)?;
+        assert!(fixture_cargo_home(&home)
+            .unwrap_err()
+            .to_string()
+            .contains(name));
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cargo_home_is_visible_read_only_and_cannot_overlap_protected_paths() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = fs::canonicalize(temp.path())?;
+    let workspace = root.join("work");
+    let home = root.join("cargo");
+    let incoming = root.join("incoming");
+    for directory in [&workspace, &home, &incoming] {
+        fs::create_dir(directory)?;
+    }
+    fs::write(home.join("config.toml"), "")?;
+    let home = fixture_cargo_home(&home)?;
+    let mut spec = ExternalAgentCommand::codex(
+        workspace.join("codex"),
+        &workspace,
+        workspace.join("prompt"),
+        workspace.join("log"),
+        incoming.join("report"),
+        Duration::from_secs(1),
+    )
+    .with_agent_lifecycle(&workspace, "worker", "run-cargo", "worker-cargo");
+    let mut controls = ProtectedWorktreeControls {
+        writable_artifact_root: Some(incoming.clone()),
+        ..Default::default()
+    };
+    assert!(!codex_shell_environment_include_only(&controls).contains("CARGO_"));
+    for path in [&root, &workspace, &incoming] {
+        let error = add_worker_cargo_home(&spec, &mut controls, Some(path)).unwrap_err();
+        assert!(format!("{error:#}").contains("overlaps protected path"));
+    }
+    spec.hidden_roots.push(home.join("hidden"));
+    assert!(add_worker_cargo_home(&spec, &mut controls, Some(&home)).is_err());
+    spec.hidden_roots.clear();
+    add_worker_cargo_home(&spec, &mut controls, Some(&home))?;
+    add_worker_cargo_home(&spec, &mut controls, Some(&home))?;
+    assert_eq!(
+        controls.worker_read_only_roots.as_slice(),
+        std::slice::from_ref(&home)
+    );
+    assert_eq!(controls.worker_cargo_home.as_ref(), Some(&home));
+    let policy = codex_shell_environment_include_only(&controls);
+    assert!(policy.contains("CARGO_HOME"));
+    assert!(policy.contains("CARGO_NET_OFFLINE"));
+    assert!(!policy.contains("CARGO_TARGET_DIR"));
+    let profile = external_side_effect_profile(
+        &spec,
+        &spec.program,
+        ExternalProgramTrust::TrustedSystemCodex,
+        &controls,
+    )?;
+    let SideEffectConfinementProfile::ExternalCodex(profile) = profile else {
+        bail!("expected Codex profile");
+    };
+    assert!(profile.visible_read_only_roots().contains(&home));
+    assert!(!profile.visible_read_write_roots().contains(&home));
+    Ok(())
+}
