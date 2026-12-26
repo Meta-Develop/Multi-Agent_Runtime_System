@@ -1344,8 +1344,8 @@ mod tests {
             "repository inventory exceeded its time limit before directory stream open; \
              failure_class=inventory_timeout relative_directory=\"vendor/sdk\" \
              elapsed_ms=50 entries_inspected=0",
-            "primary repository is dirty; managed worktree creation requires clean repository state",
             "failed to bind primary repository cleanliness",
+            "repository pathname association resolved to different filesystem objects",
         ] {
             let result: Result<()> = Err(anyhow::anyhow!(cause));
             let error = result
@@ -1353,11 +1353,38 @@ mod tests {
                 .expect_err("cleanliness failure must remain an error");
             let message = format!("{error:#}");
             assert!(message.starts_with("agent assignment creation requires a capability-bound"));
-            assert!(message.ends_with(cause), "cause must be preserved: {message}");
-            for advice in ["commit", "stash", "remove pending changes"] {
-                assert!(!message.contains(advice), "unsupported advice: {message}");
+            assert!(
+                message.ends_with(cause),
+                "cause must be preserved: {message}"
+            );
+            let normalized = message.to_ascii_lowercase();
+            for advice in [
+                "commit",
+                "stash",
+                "remove pending changes",
+                "--allow-dirty-primary",
+            ] {
+                assert!(
+                    !normalized.contains(advice),
+                    "unsupported advice: {message}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn assignment_cleanliness_context_preserves_confirmed_dirty_guidance() {
+        let dirty = crate::worktree::confirmed_dirty_primary_error_for_test();
+        let guidance = dirty.to_string();
+        let result: Result<()> = Err(dirty.into());
+        let error = result
+            .context(ASSIGNMENT_CLEANLINESS_CONTEXT)
+            .expect_err("confirmed dirty refusal must remain an error");
+        assert_eq!(
+            format!("{error:#}"),
+            format!("{ASSIGNMENT_CLEANLINESS_CONTEXT}: {guidance}")
+        );
+        assert!(error.is::<crate::worktree::ConfirmedDirtyRepositoryError>());
     }
 
     #[test]

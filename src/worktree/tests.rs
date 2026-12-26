@@ -1701,6 +1701,44 @@ fn public_create_derives_cleanliness_from_a_clean_repository() {
     );
 }
 
+pub(crate) fn confirmed_dirty_primary_error_for_test() -> ConfirmedDirtyRepositoryError {
+    let dirty = ["g", "d", "c", "a", "f", "e", "b"]
+        .into_iter()
+        .map(|path| (PathBuf::from(path), *b"??"))
+        .collect();
+    ConfirmedDirtyRepositoryError::new("primary repository", dirty)
+}
+
+#[test]
+fn confirmed_dirty_primary_error_reports_bounded_paths_and_launch_guidance() {
+    let message = confirmed_dirty_primary_error_for_test().to_string();
+    assert!(message.starts_with(
+        "primary repository is dirty; managed worktree creation requires clean repository state. \
+         7 dirty paths: \"a\", \"b\", \"c\", \"d\", \"e\" (+2 more)."
+    ));
+    assert!(message.contains(
+        "Commit uncommitted changes on a task branch or set them aside before retrying."
+    ));
+    assert!(!message.contains("--allow-dirty-primary"));
+}
+
+#[test]
+fn confirmed_dirty_created_worktree_error_escapes_and_caps_path_samples() {
+    let long_path = format!("nested/{}hidden-tail", "é".repeat(100));
+    let dirty = vec![
+        (PathBuf::from(long_path), *b"??"),
+        (PathBuf::from("line\nbreak\u{1b}"), *b"??"),
+    ];
+    let message = ConfirmedDirtyRepositoryError::new("created managed worktree", dirty).to_string();
+    assert!(message.starts_with(
+        "created managed worktree is dirty; managed worktree creation requires clean repository state. \
+         2 dirty paths: \"line\\nbreak\\u{1b}\", \"nested/"
+    ));
+    assert!(message.ends_with(&format!("{}…\"", "é".repeat(73))));
+    assert!(!message.contains("hidden-tail"));
+    assert!(!message.contains("--allow-dirty-primary"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn repository_cleanliness_capability_refuses_dirty_primary_before_create() {
@@ -1729,7 +1767,12 @@ fn repository_cleanliness_capability_refuses_dirty_primary_before_create() {
         )
         .expect_err("dirty primary must be refused");
 
-    assert!(error.to_string().contains("primary repository is dirty"));
+    let dirty = error
+        .downcast_ref::<ConfirmedDirtyRepositoryError>()
+        .expect("confirmed dirty refusal");
+    let message = dirty.to_string();
+    assert!(message.contains("1 dirty path: \"README.md\""));
+    assert!(!message.contains("--allow-dirty-primary"));
     assert!(!worktree_root.exists());
     assert!(repo
         .find_branch("mars/must-not-exist", BranchType::Local)
