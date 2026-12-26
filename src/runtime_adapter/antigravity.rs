@@ -379,12 +379,13 @@ const READ_ONLY_ALLOWED_TOOLS: [&str; 5] = [
 
 /// Additional workspace edit/command tools permitted only during confined
 /// managed-child-worktree Antigravity Worker runs.
-const WRITABLE_WORKTREE_EXTRA_TOOLS: [&str; 8] = [
+const WRITABLE_WORKTREE_EXTRA_TOOLS: [&str; 9] = [
     "write_file",
     "write_to_file",
     "replace_file_content",
     "multi_replace_file_content",
     "sed_file",
+    "edit_file",
     "run_command",
     "command_status",
     "send_command_input",
@@ -394,12 +395,13 @@ const WRITABLE_WORKTREE_EXTRA_TOOLS: [&str; 8] = [
 const FILE_READ_TOOLS: [&str; 2] = ["read_file", "view_file"];
 
 /// Tools that directly mutate a file path in `WritableWorktree` mode.
-const FILE_WRITE_TOOLS: [&str; 5] = [
+const FILE_WRITE_TOOLS: [&str; 6] = [
     "write_file",
     "write_to_file",
     "replace_file_content",
     "multi_replace_file_content",
     "sed_file",
+    "edit_file",
 ];
 
 /// Execution custody mode enforced while parsing an Antigravity `stream-json` capture.
@@ -1255,6 +1257,51 @@ mod tests {
         assert!(validate_model(Some("")).is_err());
         assert!(validate_model(Some("--evil")).is_err());
         assert!(validate_model(Some("bad model")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn edit_file_accepted_in_writable_mode_and_rejected_in_read_only() -> Result<()> {
+        let cwd = Path::new("/work/repo");
+        let edit_line = json!({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "conv-ef1",
+                "step_index": 2,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "edit_file",
+                "tool_info": {
+                    "name": "edit_file",
+                    "parameters": { "Path": "/work/repo/src/main.rs" },
+                    "output": "patched"
+                }
+            }
+        })
+        .to_string();
+        let stream = [
+            init_line("conv-ef1", "gemini-4-carbon-medium", cwd),
+            edit_line.clone(),
+            result_line("conv-ef1", "SUCCESS", "ok"),
+        ]
+        .join("\n");
+
+        // ReadOnly mode must reject edit_file.
+        assert!(
+            parse_event_stream(stream.as_bytes(), Some("gemini-4-carbon-medium")).is_err(),
+            "edit_file must be rejected in ReadOnly mode"
+        );
+
+        // WritableWorktree mode must accept edit_file and record the mutated path.
+        let parsed = parse_event_stream_with_mode(
+            stream.as_bytes(),
+            Some("gemini-4-carbon-medium"),
+            AntigravityStreamMode::WritableWorktree,
+        )?;
+        assert_eq!(
+            parsed.mutated_paths,
+            vec![PathBuf::from("/work/repo/src/main.rs")]
+        );
         Ok(())
     }
 
