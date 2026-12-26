@@ -4909,39 +4909,47 @@ fn extract_path_like_tokens(text: &str) -> Vec<String> {
 fn extract_path_tokens(text: &str, files: Option<&BTreeSet<PathBuf>>) -> Vec<String> {
     let mut tokens = BTreeSet::new();
     let mut consider = |start: usize, end: usize, quoted: bool| {
-        let mut insert = |raw: &str, quoted: bool, japanese_suffix: Option<&str>| {
-            if let Some(token) = normalize_path_token(raw) {
-                let token_start =
-                    japanese_suffix.map_or(start, |suffix| end - raw.len() - suffix.len());
-                if credible_path_token(
-                    &text[..token_start],
-                    raw,
-                    &token,
-                    quoted,
-                    files,
-                    japanese_suffix,
-                ) {
-                    tokens.insert(token);
+        let mut insert =
+            |raw: &str, quoted: bool, japanese_suffix: Option<&str>, after_file_particle: bool| {
+                if let Some(token) = normalize_path_token(raw) {
+                    let token_start =
+                        japanese_suffix.map_or(start, |suffix| end - raw.len() - suffix.len());
+                    if credible_path_token(
+                        &text[..token_start],
+                        raw,
+                        &token,
+                        quoted,
+                        files,
+                        japanese_suffix,
+                        after_file_particle,
+                    ) {
+                        tokens.insert(token);
+                    }
                 }
-            }
-        };
+            };
         let raw = &text[start..end];
         if let Some((label, destination)) = raw
             .trim_end_matches(['.', ',', ';', ':', '!', '?'])
             .strip_suffix(')')
             .and_then(|link| link.split_once("]("))
         {
-            insert(label, quoted, None);
-            insert(destination, true, None);
+            insert(label, quoted, None, false);
+            insert(destination, true, None, false);
         } else if quoted || raw.is_ascii() {
-            insert(raw, quoted, None);
+            insert(raw, quoted, None, false);
         } else if let Some(token) = normalize_path_token(raw)
             .filter(|token| files.is_some_and(|files| files.contains(Path::new(token))))
         {
             tokens.insert(token);
         } else {
+            let mut after_file_particle = false;
             for (piece, suffix) in unicode_path_pieces(raw, files) {
-                insert(piece, false, Some(suffix));
+                insert(piece, false, Some(suffix), after_file_particle);
+                after_file_particle = suffix.starts_with(['に', 'へ', 'の'])
+                    && files.is_some_and(|files| {
+                        normalize_path_token(piece)
+                            .is_some_and(|token| unique_named_file(&token, files).is_some())
+                    });
             }
         }
     };
@@ -5132,6 +5140,7 @@ fn credible_path_token(
     quoted: bool,
     files: Option<&BTreeSet<PathBuf>>,
     japanese_suffix: Option<&str>,
+    after_file_particle: bool,
 ) -> bool {
     let path_like = looks_like_repo_relative_path(token);
     let path = Path::new(token);
@@ -5245,7 +5254,9 @@ fn credible_path_token(
     let before = before.trim_end_matches(['`', '\'', '"', '‘', '’', '[', '*', '(']);
     let mut preceding = before.split_whitespace().rev().map(str::to_ascii_lowercase);
     let last = preceding.find(|word| !matches!(word.as_str(), "named" | "called" | "at" | "the"));
-    if token.contains('/')
+    // A create verb alone is weak evidence for slash text attached to a file.
+    if !after_file_particle
+        && token.contains('/')
         && japanese_suffix.is_some_and(|suffix| {
             last.as_deref() == Some("add")
                 || ["作成", "追加"]
@@ -9811,6 +9822,11 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             "src/a.rsで有効/無効を修正",
             "src/a.rsの入力/出力を修正",
             "src/a.rsのCI/CD設定を更新",
+            "src/a.rsにI/O処理を追加",
+            "src/a.rsに入力/出力を追加",
+            "src/a.rsにCI/CD設定を作成",
+            "src/a.rsへI/O処理を追加",
+            "src/a.rsの入力/出力を作成",
         ] {
             assert_goal_paths(repo, goal, &files, &["src/a.rs"])?;
         }
@@ -9878,6 +9894,9 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             ("Add src/新規/処理.rs", "src/新規/処理.rs", false),
             ("src/新規/処理.rsを修正", "src/新規/処理.rs", false),
             ("src/a.rsとsrc/新規/b.rsを修正", "src/新規/b.rs", true),
+            ("src/a.rsと新規/b.rsを修正", "新規/b.rs", true),
+            ("src/a.rsに新規/b.rsを追加", "新規/b.rs", true),
+            ("src/a.rsにscripts/手順を追加", "scripts/手順", true),
             ("docs/日本語/guide.md", "docs/日本語/guide.md", false),
             (
                 "src/nlp/ユーザー・設定.rs",
