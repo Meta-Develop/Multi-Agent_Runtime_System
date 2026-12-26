@@ -20,12 +20,12 @@ use crate::{
     },
     safe_state::{
         identity_for_path, quarantine_direct_child_directory, remove_direct_child_tree,
-        remove_quarantined_direct_child_tree, replace_reserved_directory_from,
-        scavenge_private_random_directories_until, stable_checksum, AtomicStateWriter,
-        BoundedRegularReader, BoundedTreeEntryKind, BoundedTreeWalkAction, BoundedTreeWalkLimits,
-        BoundedTreeWalker, DirectoryBindingGuard, ExistingExclusiveLock, FileIdentity,
-        KernelStateLock, PrivateDirectoryScavengeLimits, RegularFileBindingGuard, SafeRoot,
-        TreeLinkPolicy,
+        remove_empty_direct_child_directory_under_lock, remove_quarantined_direct_child_tree,
+        replace_reserved_directory_from, scavenge_private_random_directories_until,
+        stable_checksum, AtomicStateWriter, BoundedRegularReader, BoundedTreeEntryKind,
+        BoundedTreeWalkAction, BoundedTreeWalkLimits, BoundedTreeWalker, DirectoryBindingGuard,
+        ExistingExclusiveLock, FileIdentity, KernelStateLock, PrivateDirectoryScavengeLimits,
+        RegularFileBindingGuard, SafeRoot, TreeLinkPolicy,
     },
     state_journal::JournalSpec,
     state_migration::{
@@ -3359,11 +3359,14 @@ impl WorktreeManager {
                     "delete_empty_pre_worktree_reservation_setup_rollback",
                     reserved.path(),
                 );
-                remove_direct_child_tree(
+                let reserved_identity = reserved.identity().clone();
+                drop(reserved);
+                remove_empty_direct_child_directory_under_lock(
                     &root,
+                    &registry_store.state_root,
+                    &registry_lock.lock,
                     &name,
-                    Some(reserved.identity()),
-                    TreeLinkPolicy::UnlinkLinks,
+                    &reserved_identity,
                 )?;
                 recover_pending_operations_with_creation_cleanliness(
                     &repo,
@@ -3398,25 +3401,34 @@ impl WorktreeManager {
                 "delete_empty_pre_worktree_staging_setup_rollback",
                 staging_reserved.path(),
             );
-            remove_direct_child_tree(
+            let staging_reserved_name = staging_reserved
+                .path()
+                .file_name()
+                .context("staging reservation has no final name")?
+                .to_os_string();
+            let staging_reserved_identity = staging_reserved.identity().clone();
+            drop(staging_root);
+            drop(staging_reserved);
+            remove_empty_direct_child_directory_under_lock(
                 &root,
-                staging_reserved
-                    .path()
-                    .file_name()
-                    .context("staging reservation has no final name")?,
-                Some(staging_reserved.identity()),
-                TreeLinkPolicy::UnlinkLinks,
+                &registry_store.state_root,
+                &registry_lock.lock,
+                &staging_reserved_name,
+                &staging_reserved_identity,
             )?;
             record_pre_worktree_bypass(
                 &name,
                 "delete_empty_pre_worktree_reservation_setup_rollback",
                 reserved.path(),
             );
-            let cleanup = remove_direct_child_tree(
+            let reserved_identity = reserved.identity().clone();
+            drop(reserved);
+            let cleanup = remove_empty_direct_child_directory_under_lock(
                 &root,
+                &registry_store.state_root,
+                &registry_lock.lock,
                 &name,
-                Some(reserved.identity()),
-                TreeLinkPolicy::UnlinkLinks,
+                &reserved_identity,
             );
             cleanup.context("failed to clean reserved directory after registry save failure")?;
             return Err(error);
@@ -3509,6 +3521,9 @@ impl WorktreeManager {
         })() {
             Ok(branch_oid) => branch_oid,
             Err(error) => {
+                drop(staging_root);
+                drop(staging_reserved);
+                drop(reserved);
                 return recover_failed_create(
                     &repo,
                     &registry_store,
@@ -3523,6 +3538,9 @@ impl WorktreeManager {
         let prepared_operation = match registry.operations.get(&name).cloned() {
             Some(operation) => operation,
             None => {
+                drop(staging_root);
+                drop(staging_reserved);
+                drop(reserved);
                 return recover_failed_create(
                     &repo,
                     &registry_store,
@@ -3536,6 +3554,9 @@ impl WorktreeManager {
             }
         };
         if prepared_operation.phase != ManagedWorktreeOperationPhase::CreatePrepared {
+            drop(staging_root);
+            drop(staging_reserved);
+            drop(reserved);
             return recover_failed_create(
                 &repo,
                 &registry_store,
@@ -3548,6 +3569,9 @@ impl WorktreeManager {
         let prepared_incarnation = match registry_store.active_incarnation(&registry_lock, &name) {
             Ok(incarnation) => incarnation,
             Err(error) => {
+                drop(staging_root);
+                drop(staging_reserved);
+                drop(reserved);
                 return recover_failed_create(
                     &repo,
                     &registry_store,
@@ -3562,6 +3586,9 @@ impl WorktreeManager {
             match registry_store.try_acquire_worktree_create_lease(&registry_lock, &name) {
                 Ok(lease) => lease,
                 Err(error) => {
+                    drop(staging_root);
+                    drop(staging_reserved);
+                    drop(reserved);
                     return recover_failed_create(
                         &repo,
                         &registry_store,
@@ -3577,6 +3604,9 @@ impl WorktreeManager {
             || create_lease.incarnation_nonce != prepared_incarnation.nonce
         {
             drop(create_lease);
+            drop(staging_root);
+            drop(staging_reserved);
+            drop(reserved);
             return recover_failed_create(
                 &repo,
                 &registry_store,
@@ -3631,6 +3661,12 @@ impl WorktreeManager {
             )?;
             Ok((staged_metadata, staged.identity().clone()))
         })();
+        // Release outer directory handles before recovery or finalization so
+        // DrvFs/9p dentries are never held open across `renameat` or
+        // `unlinkat(AT_REMOVEDIR)`.
+        drop(staging_root);
+        drop(staging_reserved);
+        drop(reserved);
         let registry_lock = registry_store.lock()?;
         registry = registry_store.load(&registry_lock)?;
         let identity = create_prepared_identity_current(
