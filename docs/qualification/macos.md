@@ -1591,9 +1591,10 @@ disposable guest source copy.
 
 Limitations and release rules for script-created VMs:
 
-- Scripted setup and offline unit tests do **not** constitute live physical-Mac
-  qualification; live Lima qualification remains open until a reviewed end-to-end
-  run completes.
+- Scripted setup and offline unit tests alone do **not** establish live
+  physical-Mac qualification; accepted live Lima qualification runs are
+  recorded in the section above and in
+  [live Linux runtime qualification evidence](live-runtime-evidence.md).
 - When `MARS_MANAGED_EXECUTION=1` or `MARS_REQUIRE_ADMISSION_GATE=1` is set,
   `mars-macos-setup.py --apply` unconditionally fails closed and
   `mars-macos-run.py --execute` admits only verified low-load diagnostics.
