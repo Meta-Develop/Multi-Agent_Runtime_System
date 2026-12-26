@@ -11,7 +11,6 @@ use anyhow::{anyhow, bail, Context, Result};
 use coding_agent_manager_lib::account_authority::{
     authority_id_for, SelectedAccountBinding, SelectedUseLease, StoredAccountRegistry,
 };
-use coding_agent_manager_lib::model::{AuthKind, StoredAccountMaterial};
 use coding_agent_manager_lib::paths::{project_dirs, stored_accounts_path};
 use coding_agent_manager_lib::providers::launch_lifecycle::CredentialEnvironmentInput;
 use coding_agent_manager_lib::storage::Secret;
@@ -28,8 +27,8 @@ use super::{
 };
 
 use super::claude_credential::{
-    now_unix_millis, open_credential_file, read_oauth_grant, require_private_managed_home,
-    safe_account_component, verify_credential_source, CredentialIdentity,
+    now_unix_millis, open_credential_file, read_oauth_grant, verify_credential_source,
+    CredentialIdentity,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +190,17 @@ impl ClaudeLaunchAuthority {
     }
 }
 
+/// Advisory only. Launch still freezes the binding and revalidates the grant under lease.
+#[cfg(not(test))]
+pub(crate) fn claude_launch_ready(deadline_unix_millis: u64) -> bool {
+    if let Some(relay) = crate::macos_vm_cam::active_relay() {
+        return deadline_unix_millis < relay.deadline_unix_millis && relay.verify_ready().is_ok();
+    }
+    project_dirs().is_some_and(|dirs| {
+        super::claude_readiness::registry_grant_covers(dirs.data_dir(), deadline_unix_millis)
+    })
+}
+
 pub(crate) fn acquire_claude_launch_authority(
     carried: Option<&FrozenClaudeSelectedBinding>,
     deadline_unix_millis: u64,
@@ -336,19 +346,7 @@ fn acquire_from_registry(
             child_oauth_grant,
         ),
     ) = SelectedLaunch::prepare_material(registry, &binding, admission, |account| {
-        if account.auth_kind != AuthKind::OAuth
-            || account.material != StoredAccountMaterial::VendorHome
-        {
-            bail!("selected Coding Agent Manager Claude account is not managed OAuth vendor-home material");
-        }
-        if !safe_account_component(&binding.account_id) {
-            bail!("selected Coding Agent Manager Claude account id is unsafe");
-        }
-        let managed_home = data_dir
-            .join("accounts")
-            .join(CLAUDE_CODE_PROVIDER_ID)
-            .join(&binding.account_id);
-        require_private_managed_home(data_dir, &managed_home)?;
+        let managed_home = super::claude_readiness::managed_oauth_home(data_dir, account)?;
         let credential_path = managed_home.join(".credentials.json");
         let mut credential_file = open_credential_file(&credential_path)?;
         let (oauth_grant, credential_identity, oauth_expires_at_unix_millis) =
@@ -708,7 +706,13 @@ mod tests {
             &path,
             fixture_credentials("fake-oauth-access-token", deadline),
         )?;
-        assert!(acquire_claude_launch_authority_from(&registry, &data, None, deadline).is_err());
+        let error = acquire_claude_launch_authority_from(&registry, &data, None, deadline)
+            .err()
+            .expect("a grant expiring at the deadline must fail");
+        assert_eq!(
+            error.root_cause().to_string(),
+            "managed Claude OAuth access token does not cover the launch deadline"
+        );
         Ok(())
     }
 }

@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) mod authority_socket_config;
 #[cfg(target_os = "linux")]
 pub(crate) mod claude;
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+mod claude_readiness;
 #[cfg(target_os = "linux")]
 pub(crate) use coding_agent_manager_lib::account_authority::claude_credential;
 #[cfg(target_os = "linux")]
