@@ -159,26 +159,42 @@ class MarsMacosRunTests(unittest.TestCase):
                     for p in paths
                 ]))
             if MOD.GUEST_WORKER_RUST_PROBE in argv:
-                self.assertEqual(argv[-3:], ['/opt/rust/bin', 'MARS_WORKER_PATH_APPEND',
-                                             'MARS_WORKER_READ_ONLY_ROOTS'])
+                self.assertEqual(argv[-4:], ['/opt/rust/bin', 'MARS_WORKER_PATH_APPEND',
+                                             'MARS_WORKER_READ_ONLY_ROOTS', 'MARS_WORKER_CARGO_HOME'])
                 return publication
             dispatched.append(argv)
             return FakeResult(0, '')
 
         for name, probe, configured, expected in (
-            ('absent', [False, '', ''], {}, []),
-            ('safe', [True, '', ''], {}, [
+            ('absent', [False, '', '', ''], {}, []),
+            ('safe', [True, '', '', ''], {}, [
                 'MARS_WORKER_PATH_APPEND=/opt/rust/bin', 'MARS_WORKER_READ_ONLY_ROOTS=/opt/rust',
             ]),
-            ('merged', [True, '/opt/guest/bin:/opt/rust/bin', '/opt/guest'], {
+            ('merged', [True, '/opt/guest/bin:/opt/rust/bin', '/opt/guest', ''], {
                 'MARS_WORKER_PATH_APPEND': '/opt/host/bin:/opt/rust/bin:/opt/host/bin',
             }, [
                 'MARS_WORKER_PATH_APPEND=/opt/guest/bin:/opt/rust/bin:/opt/host/bin',
                 'MARS_WORKER_READ_ONLY_ROOTS=/opt/guest:/opt/rust',
             ]),
-            ('explicit without Rust', [False, '/opt/guest/bin', ''], {
+            ('explicit without Rust', [False, '/opt/guest/bin', '', ''], {
                 'MARS_WORKER_PATH_APPEND': '/opt/host/bin',
             }, ['MARS_WORKER_PATH_APPEND=/opt/guest/bin:/opt/host/bin']),
+            ('auto Cargo', [True, '', '', '/opt/rust/cargo'], {}, [
+                'MARS_WORKER_PATH_APPEND=/opt/rust/bin', 'MARS_WORKER_READ_ONLY_ROOTS=/opt/rust',
+                'MARS_WORKER_CARGO_HOME=/opt/rust/cargo',
+            ]),
+            ('Cargo only', [False, '', '', '/opt/rust/cargo'], {}, [
+                'MARS_WORKER_READ_ONLY_ROOTS=/opt/rust', 'MARS_WORKER_CARGO_HOME=/opt/rust/cargo',
+            ]),
+            ('override', [True, '', '', '/opt/rust/cargo'], {
+                'MARS_WORKER_CARGO_HOME': '/opt/private/cache',
+            }, [
+                'MARS_WORKER_PATH_APPEND=/opt/rust/bin', 'MARS_WORKER_READ_ONLY_ROOTS=/opt/rust',
+                'MARS_WORKER_CARGO_HOME=/opt/private/cache',
+            ]),
+            ('explicit empty', [False, '', '', '/opt/rust/cargo'], {
+                'MARS_WORKER_CARGO_HOME': '',
+            }, ['MARS_WORKER_CARGO_HOME=']),
             ('unsafe', None, {}, None),
         ):
             with self.subTest(publication=name):
@@ -219,9 +235,52 @@ class MarsMacosRunTests(unittest.TestCase):
                 self.assertEqual(raised.exception.code, f'unsafe guest Rust tool directory: {path}')
                 self.assertEqual(output.getvalue(), '')
 
+    def test_guest_cargo_probe_checks_publication_before_forwarding(self):
+        home = Path('/opt/rust/cargo')
+        config = home / 'config.toml'
+        directory = SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
+        regular = SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o644)
+        link = SimpleNamespace(st_uid=0, st_mode=stat.S_IFLNK | 0o777)
+        entries = {path: directory for path in home.parents}
+
+        def probe():
+            def metadata(path):
+                if path not in entries:
+                    raise FileNotFoundError
+                return entries[path]
+
+            output = io.StringIO()
+            with patch.object(sys, 'argv', ['probe', MOD.GUEST_RUST_BIN, MOD.WORKER_PATH_APPEND,
+                                            MOD.WORKER_READ_ONLY_ROOTS, MOD.WORKER_CARGO_HOME]), \
+                    patch.object(Path, 'lstat', metadata), patch.dict(os.environ, clear=True), \
+                    redirect_stdout(output):
+                exec(MOD.GUEST_WORKER_RUST_PROBE, {})
+            return json.loads(output.getvalue())
+
+        self.assertEqual(probe(), [False, '', '', ''])
+        entries[home] = directory
+        with self.assertRaisesRegex(SystemExit, 'missing guest Cargo config'):
+            probe()
+        entries[config] = regular
+        self.assertEqual(probe(), [False, '', '', '/opt/rust/cargo'])
+        for path in (home, config):
+            mode = entries[path].st_mode
+            for invalid in (link, SimpleNamespace(st_uid=501, st_mode=mode),
+                            SimpleNamespace(st_uid=0, st_mode=mode | 0o022)):
+                with self.subTest(path=path, invalid=invalid), patch.dict(entries, {path: invalid}), \
+                        self.assertRaisesRegex(SystemExit, 'unsafe guest Cargo'):
+                    probe()
+        for name in ('credentials', 'credentials.toml', '.credentials', '.credentials.toml'):
+            with self.subTest(name=name), patch.dict(entries, {home / name: link}), \
+                    self.assertRaisesRegex(SystemExit, 'unsafe guest Cargo credential'):
+                probe()
+        with self.assertRaisesRegex(MOD.Refusal, 'unsafe guest Cargo'):
+            MOD.guest_worker_settings('mars-linux', lambda *_a, **_kw: FakeResult(
+                1, stderr='unsafe guest Cargo config'), {})
+
     def test_worker_path_merge_preserves_refusal_of_empty_path_entries(self):
         with self.assertRaisesRegex(MOD.Refusal, 'MARS_WORKER_PATH_APPEND contains an empty path entry'):
-            MOD.guest_worker_settings('mars-linux', lambda *_a, **_kw: FakeResult(0, '[false, "", ""]'),
+            MOD.guest_worker_settings('mars-linux', lambda *_a, **_kw: FakeResult(0, '[false, "", "", ""]'),
                                       {'MARS_WORKER_PATH_APPEND': ':'})
 
     def test_executable_run_and_reaudit_require_machine_global_and_delegated_scope(self):
@@ -428,7 +487,7 @@ class MarsMacosRunTests(unittest.TestCase):
                 self.assertIn('mars-process-*', argv)
                 return FakeResult(0, '')
             if MOD.GUEST_WORKER_RUST_PROBE in argv:
-                return FakeResult(0, '[true, "", ""]')
+                return FakeResult(0, '[true, "", "", ""]')
             # Actual mars run invocation
             self.assertTrue(os.path.exists(MOD.vm_active_path(self.lock_dir, 'mars-linux')))
             self.assertIn('MARS_WORKER_PATH_APPEND=/opt/rust/bin', argv)
@@ -728,7 +787,7 @@ class MarsMacosRunTests(unittest.TestCase):
     def test_version_parity_mismatch_refused_unless_diagnostic_override(self):
         def mismatch_run(argv, capture=False, timeout=None, input_data=None):
             if MOD.GUEST_WORKER_RUST_PROBE in argv:
-                return FakeResult(0, '[false, "", ""]')
+                return FakeResult(0, '[false, "", "", ""]')
             if argv == ['/opt/local/mars', '--version']:
                 return FakeResult(0, OTHER_VERSION)
             if argv[-2:] == ['/bin/cat', '/etc/machine-id']:
