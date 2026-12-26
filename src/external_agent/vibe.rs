@@ -572,14 +572,48 @@ pub(super) struct VibeOidcSession {
 }
 
 #[cfg(unix)]
+struct BoundedZeroizingWriter {
+    buf: Zeroizing<Vec<u8>>,
+    limit: usize,
+}
+
+#[cfg(unix)]
+impl BoundedZeroizingWriter {
+    fn new() -> Self {
+        Self {
+            buf: Zeroizing::new(Vec::with_capacity(CREDENTIAL_FILE_LIMIT_BYTES)),
+            limit: CREDENTIAL_FILE_LIMIT_BYTES,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl std::io::Write for BoundedZeroizingWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Vibe OIDC session exceeds the file limit",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
 struct OidcJson(serde_json::Value);
 
 #[cfg(unix)]
 impl OidcJson {
     fn serialize(&self) -> Result<Zeroizing<Vec<u8>>> {
-        let mut bytes = Zeroizing::new(Vec::with_capacity(CREDENTIAL_FILE_LIMIT_BYTES));
-        serde_json::to_writer(&mut *bytes, &self.0)?;
-        Ok(bytes)
+        let mut writer = BoundedZeroizingWriter::new();
+        serde_json::to_writer(&mut writer, &self.0)?;
+        Ok(writer.buf)
     }
 
     fn encode_into(&self, encoded: &mut String) -> Result<()> {
@@ -825,6 +859,7 @@ mod oidc_refresh {
     const ISSUER: &str = "https://auth.mistral.ai";
     const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
     const REFRESH_LOCK: &str = ".oidc_tokens.json.refresh.lock";
+    const MIN_REFRESH_HEADROOM: usize = 8192;
 
     fn now() -> Result<f64> {
         Ok(std::time::SystemTime::now()
@@ -877,13 +912,13 @@ mod oidc_refresh {
         }
         // File::try_lock uses exclusive, nonblocking flock on Unix.
         loop {
+            if Instant::now() >= deadline {
+                bail!("timed out waiting for Vibe OIDC lock");
+            }
             match file.try_lock() {
                 Ok(()) => break,
                 Err(fs::TryLockError::WouldBlock) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        bail!("timed out waiting for Vibe OIDC lock");
-                    }
                     std::thread::sleep(remaining.min(Duration::from_millis(10)));
                 }
                 Err(error) => return Err(error).context("cannot lock Vibe OIDC session"),
@@ -894,6 +929,40 @@ mod oidc_refresh {
             bail!("Vibe OIDC lock file changed");
         }
         Ok(file)
+    }
+
+    fn update_entry(
+        document: &mut OidcJson,
+        update: impl FnOnce(&mut Value) -> Result<()>,
+    ) -> Result<()> {
+        let entry = match document.0.get_mut("entries") {
+            Some(entries) => entries
+                .get_mut(OIDC_ENTRY)
+                .context("missing Vibe OIDC entry")?,
+            None => &mut document.0,
+        };
+        if let Value::String(encoded) = entry {
+            let mut inner = OidcJson(serde_json::from_str(encoded)?);
+            update(&mut inner.0)?;
+            inner.encode_into(encoded)
+        } else {
+            update(entry)
+        }
+    }
+
+    fn refresh_base_len(document: &mut OidcJson) -> Result<usize> {
+        // Only these fields are always replaced. Reserve space for the old
+        // refresh and ID tokens in case the provider omits either replacement.
+        update_entry(document, |tokens| {
+            let object = tokens.as_object_mut().context("invalid Vibe OIDC entry")?;
+            for field in ["access_token", "expires_at"] {
+                if let Some(value) = object.remove(field) {
+                    drop(OidcJson(value));
+                }
+            }
+            Ok(())
+        })?;
+        Ok(document.serialize()?.len())
     }
 
     pub(super) fn refresh(
@@ -922,26 +991,33 @@ mod oidc_refresh {
         if session.tokens.as_slice() != snapshot {
             return Ok(None);
         }
-        drop(session);
-
         let mut document = OidcJson(serde_json::from_slice(&original)?);
-        let entry = match document.0.get_mut("entries") {
-            Some(entries) => entries
-                .get_mut(OIDC_ENTRY)
-                .context("missing Vibe OIDC entry")?,
-            None => &mut document.0,
-        };
-        if let Value::String(encoded) = entry {
-            let mut inner = OidcJson(serde_json::from_str(encoded)?);
-            exchange(&mut inner.0, token_endpoint, deadline)?;
-            inner.encode_into(encoded)?;
-        } else {
-            exchange(entry, token_endpoint, deadline)?;
+        let mut base_len = refresh_base_len(&mut document)?;
+        // Staging canonicalizes sibling entries, while persistence preserves them.
+        if session.tokens != original {
+            let mut canonical = OidcJson(serde_json::from_slice(&session.tokens)?);
+            base_len = base_len.max(refresh_base_len(&mut canonical)?);
         }
+        drop(session);
+        if base_len + MIN_REFRESH_HEADROOM > CREDENTIAL_FILE_LIMIT_BYTES {
+            bail!("insufficient space for Vibe OIDC refresh");
+        }
+        // Reserve keys and numeric timestamps, then allow for a second layer
+        // of JSON escaping when the entry is stored as a string.
+        let available = CREDENTIAL_FILE_LIMIT_BYTES - base_len - 512;
+        let max_response_bytes = (available / 2).min(CREDENTIAL_FILE_LIMIT_BYTES);
+        let encoded = document.0["entries"][OIDC_ENTRY].is_string();
+        update_entry(&mut document, |tokens| {
+            // A missing subject may also be copied out of the base64url JWT.
+            // Its escaped JSON takes at most 2 * 3/4 of the unescaped JWT size.
+            let limit = if encoded && tokens["subject"].is_null() {
+                max_response_bytes.min(available * 2 / 5)
+            } else {
+                max_response_bytes
+            };
+            exchange(tokens, token_endpoint, deadline, limit)
+        })?;
         let updated = document.serialize()?;
-        if updated.len() > CREDENTIAL_FILE_LIMIT_BYTES {
-            bail!("refreshed Vibe OIDC session exceeds the file limit");
-        }
         // Validate the store before replacement. Launch freshness is separate:
         // an omitted ID token must not cost us a single-use refresh rotation.
         let session = parse_oidc_session(dir, &updated)?;
@@ -997,7 +1073,12 @@ mod oidc_refresh {
         *slot = Value::String(std::mem::take(&mut *token));
     }
 
-    fn exchange(tokens: &mut Value, endpoint: &str, deadline: Instant) -> Result<()> {
+    fn exchange(
+        tokens: &mut Value,
+        endpoint: &str,
+        deadline: Instant,
+        max_response_bytes: usize,
+    ) -> Result<()> {
         if tokens["issuer"].as_str() != Some(ISSUER) {
             bail!("untrusted Vibe OIDC issuer");
         }
@@ -1034,7 +1115,9 @@ mod oidc_refresh {
                     .as_ref()
                     .ok()
                     .context("Vibe OIDC client unavailable")
-                    .and_then(|client| request(client, &endpoint, form, deadline));
+                    .and_then(|client| {
+                        request(client, &endpoint, form, deadline, max_response_bytes)
+                    });
                 let _ = tx.send(result);
             })?;
         let grant = rx
@@ -1060,6 +1143,7 @@ mod oidc_refresh {
         endpoint: &str,
         form: Zeroizing<String>,
         deadline: Instant,
+        max_response_bytes: usize,
     ) -> Result<Grant> {
         let remaining = deadline
             .checked_duration_since(Instant::now())
@@ -1082,13 +1166,13 @@ mod oidc_refresh {
         if response.status() != reqwest::StatusCode::OK {
             bail!("Vibe OIDC refresh rejected");
         }
-        let mut body = Zeroizing::new(Vec::with_capacity(CREDENTIAL_FILE_LIMIT_BYTES + 1));
+        let mut body = Zeroizing::new(Vec::with_capacity(max_response_bytes + 1));
         response
-            .take(CREDENTIAL_FILE_LIMIT_BYTES as u64 + 1)
+            .take(max_response_bytes as u64 + 1)
             .read_to_end(&mut body)
             .ok()
             .context("Vibe OIDC response read failed")?;
-        if body.len() > CREDENTIAL_FILE_LIMIT_BYTES {
+        if body.len() > max_response_bytes {
             bail!("Vibe OIDC response exceeded refresh limits");
         }
         // serde can also deserialize structs from positional arrays. Require
@@ -1146,6 +1230,10 @@ mod oidc_refresh {
         }
         let claims = &claims.0;
         let exp = claims["exp"].as_f64().context(INVALID_ID)?;
+        let iat = claims["iat"].as_f64().context(INVALID_ID)?;
+        if !iat.is_finite() || iat <= 0.0 || iat >= exp {
+            bail!(INVALID_ID);
+        }
         if !exp.is_finite() || exp <= now()? || claims["iss"] != tokens["issuer"] {
             bail!(INVALID_ID);
         }
@@ -1153,20 +1241,31 @@ mod oidc_refresh {
         let audience_matches = azp_valid
             && match &claims["aud"] {
                 Value::String(aud) => aud == client_id,
-                Value::Array(aud) => {
-                    aud.iter().all(Value::is_string)
-                        && aud.iter().any(|item| item == client_id)
-                        && (aud.len() == 1 || claims.get("azp").is_some())
-                }
+                Value::Array(aud) => !aud.is_empty() && aud.iter().all(|item| item == client_id),
                 _ => false,
             };
         let subject = nonempty(&claims["sub"]).context(INVALID_ID)?;
         if !audience_matches || (!tokens["subject"].is_null() && tokens["subject"] != subject) {
             bail!(INVALID_ID);
         }
-        if let Some(existing) = nonempty(&tokens["id_token"]) {
-            let prior = decode_object(existing.split('.').nth(1).context(INVALID_ID)?)?;
-            if prior.0.get("sub").is_some_and(|sub| sub != subject) {
+        let prior = nonempty(&tokens["id_token"])
+            .map(|existing| decode_object(existing.split('.').nth(1).context(INVALID_ID)?))
+            .transpose()?;
+        if prior
+            .as_ref()
+            .and_then(|p| p.0.get("sub"))
+            .is_some_and(|sub| sub != subject)
+        {
+            bail!(INVALID_ID);
+        }
+        if !claims["nonce"].is_null() {
+            let nonce = nonempty(&claims["nonce"]).context(INVALID_ID)?;
+            let expected = if tokens["nonce"].is_null() {
+                prior.as_ref().and_then(|p| nonempty(&p.0["nonce"]))
+            } else {
+                nonempty(&tokens["nonce"])
+            };
+            if expected != Some(nonce) {
                 bail!(INVALID_ID);
             }
         }
