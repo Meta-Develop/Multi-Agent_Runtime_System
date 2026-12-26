@@ -4010,6 +4010,178 @@ fn systemd_unit_fixture(runtime: &Path, helper_search_path: Option<OsString>) ->
     }
 }
 
+#[test]
+fn private_devpts_mount_overlap_exempts_the_root_mount() {
+    assert!(!private_devpts_overlaps_mount(Path::new("/")));
+    assert!(!private_devpts_overlaps_mount(Path::new("/dev/pts-other")));
+    for path in [
+        "/dev",
+        "/dev/pts",
+        "/dev/pts/0",
+        "/dev/ptmx",
+        "/dev/ptmx/child",
+    ] {
+        assert!(private_devpts_overlaps_mount(Path::new(path)), "{path}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_devpts_preserves_systemd_policy_and_changes_only_the_guardian_target() -> io::Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let runtime = temp.path().join("runtime");
+    let workspace = temp.path().join("worktree");
+    fs::create_dir(&workspace)?;
+    let direct = ProcessSpec::direct(
+        "private devpts command fixture",
+        "/bin/sh",
+        ["-c", "exit 0"],
+        &workspace,
+        1024,
+    );
+    let profile = ExternalCodexProfile::read_write(&workspace);
+    let ordinary = direct
+        .clone()
+        .with_side_effect_confinement(SideEffectConfinementProfile::ExternalCodex(profile.clone()));
+    let opted_in = direct.with_side_effect_confinement(
+        SideEffectConfinementProfile::ExternalCodex(profile.with_antigravity_private_devpts()),
+    );
+    assert!(!private_devpts_enabled(&ordinary));
+    assert!(private_devpts_enabled(&opted_in));
+    let mut unit = systemd_unit_fixture(&runtime, None);
+    let Err(error) = build_private_devpts_command(&mut unit, &ordinary, None) else {
+        panic!("private devpts was applied without opt-in");
+    };
+    assert!(error
+        .to_string()
+        .contains("opted-in writable ExternalCodex"));
+    assert!(SYSTEMD_GUARDIAN_SCRIPT.contains(
+        "exec \"$unshare_program\" --user --mount --map-current-user --keep-caps --propagation private -- \"$shell_program\" -c"
+    ));
+    for name in ["unshare", "mount", "setpriv"] {
+        if let Err(error) = trusted_private_devpts_tool(name) {
+            assert_eq!(
+                build_private_devpts_command(&mut unit, &opted_in, None)
+                    .unwrap_err()
+                    .to_string(),
+                error.to_string(),
+            );
+            return Ok(());
+        }
+    }
+    let ordinary_command = unit.build_command_with_runtime_timeout(&ordinary, None)?;
+    let wrapped_command = build_private_devpts_command(&mut unit, &opted_in, None)?;
+    let ordinary_args = ordinary_command.get_args().collect::<Vec<_>>();
+    let wrapped_args = wrapped_command.get_args().collect::<Vec<_>>();
+    let prefix_len = ordinary_args.len() - 3;
+    assert_eq!(ordinary_args[..prefix_len], wrapped_args[..prefix_len]);
+    assert_eq!(wrapped_args[prefix_len], PRIVATE_DEVPTS_LAUNCH_MARKER);
+    assert_eq!(wrapped_args[prefix_len + 2], unit.shell.as_os_str());
+    assert_eq!(ordinary_args[prefix_len..], wrapped_args[prefix_len + 5..]);
+    assert_eq!(
+        unit.target_program_path.as_deref(),
+        Some(Path::new("/bin/sh"))
+    );
+
+    let spoofed = ProcessSpec::direct(
+        "reserved private devpts marker",
+        PRIVATE_DEVPTS_LAUNCH_MARKER,
+        std::iter::empty::<OsString>(),
+        &workspace,
+        1024,
+    );
+    assert!(validate_process_spec_bounds(&spoofed).is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_devpts_runs_target_with_pty_stdin_and_verified_confinement() -> io::Result<()> {
+    skip_without_containment!(ok);
+    // SAFETY: geteuid takes no arguments and reads the caller's effective UID.
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 {
+        eprintln!("skipping private devpts UID preservation test: requires a non-root caller");
+        return Ok(());
+    }
+    if !strict_backend_available_for_tests() {
+        return Ok(());
+    }
+    let expected_uid = uid.to_string();
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("worktree");
+    let hidden = workspace.join(".hidden");
+    let protected = workspace.join("protected.txt");
+    fs::create_dir_all(&hidden)?;
+    fs::write(hidden.join("secret"), b"hidden fixture")?;
+    fs::write(&protected, b"read-only fixture\n")?;
+    git2::Repository::init(temp.path()).map_err(io::Error::other)?;
+    let lifecycle = AgentLaunchMetadata::new(temp.path(), "worker", "devpts-run", "devpts-worker")
+        .map_err(io::Error::other)?;
+    let profile = ExternalCodexProfile::read_write(&workspace)
+        .with_visible_read_only_file(&protected)
+        .with_hidden_root(&hidden)
+        .with_antigravity_private_devpts();
+    let script = concat!(
+        "set -eu; ",
+        "IFS= read -r payload; ",
+        "[ \"$payload\" = \"prompt bytes\" ]; ",
+        "[ \"$PWD\" = \"$1\" ]; ",
+        "[ \"$(id -u)\" = \"$2\" ]; ",
+        "[ \"$HOME\" = \"$TMPDIR\" ]; ",
+        "[ -d \"$HOME\" ]; ",
+        "IFS= read -r registered_pid < \"$HOME/target-pid\"; ",
+        "[ \"$$\" = \"$registered_pid\" ]; ",
+        "[ \"$PATH\" = /usr/bin:/bin ]; ",
+        "[ \"$SSH_CONNECTION\" = \"test connection\" ]; ",
+        "[ ! -e .hidden/secret ]; ",
+        "IFS= read -r protected < protected.txt; ",
+        "[ \"$protected\" = \"read-only fixture\" ]; ",
+        "if (printf \"%s\" forbidden > protected.txt) 2>/dev/null; then exit 91; fi; ",
+        "exec 7<> /dev/ptmx; ",
+        "set -- /dev/pts/[0-9]*; ",
+        "[ -c \"$1\" ]; ",
+        "exec 7<&-; ",
+        "printf \"%s\\n\" \"target stdout\"; ",
+        "printf \"%s\\n\" \"target stderr\" >&2"
+    );
+    let output = run_process(
+        ProcessSpec::direct(
+            "confined private devpts probe",
+            "/bin/sh",
+            [
+                OsStr::new("-c"),
+                OsStr::new(script),
+                OsStr::new("probe"),
+                workspace.as_os_str(),
+                OsStr::new(&expected_uid),
+            ],
+            &workspace,
+            4096,
+        )
+        .with_side_effect_confinement(SideEffectConfinementProfile::ExternalCodex(profile))
+        .with_private_runtime_home(true)
+        .with_environment(EnvironmentMode::ClearAndSet(BTreeMap::from([
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("SSH_CONNECTION".into(), "test connection".into()),
+        ])))
+        .with_agent_lifecycle(lifecycle)
+        .with_stdin(StdinMode::Bytes(b"prompt bytes\n".to_vec()))
+        .with_timeout(Some(CONTENTION_RESILIENT_PROCESS_TEST_TIMEOUT)),
+    )
+    .map_err(io::Error::other)?;
+    assert!(output.safety_evidence_verified(), "{output:?}");
+    assert!(
+        output.status.is_some_and(|status| status.success()),
+        "{output:?}"
+    );
+    assert_eq!(output.stdout.as_bytes(), b"target stdout\n");
+    assert_eq!(output.stderr.as_bytes(), b"target stderr\n");
+    assert_eq!(fs::read(&protected)?, b"read-only fixture\n");
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn systemd_start_gate_does_not_write_after_clearance_expires() {
