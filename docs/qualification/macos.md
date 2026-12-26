@@ -999,6 +999,20 @@ helpers mirroring the Windows WSL2 scripts (`scripts/wsl/mars-wsl-bootstrap.py` 
   blocks launch. Child `mars-process-*.service` containment remains owned by
   MARS's Linux `process_runner`.
 
+For offline Rust Workers (#1226), run `cargo vendor --locked /absolute/path/vendor`
+in the project. Add `--publish-cargo-vendor /absolute/path/vendor` to setup
+`--plan` and then `--apply`. Setup rejects symlinks and credential files and
+publishes the crates and an offline `config.toml` under `/opt/rust/cargo`.
+
+The launcher automatically selects a valid publication unless you set
+`MARS_WORKER_CARGO_HOME` explicitly. An empty value disables selection.
+An absent publication leaves the default unchanged. An unsafe one blocks launch.
+For a custom guest path, use one canonical, root-owned directory outside home
+directories, with a root-owned regular `config.toml`, neither writable by group
+or others, and no Cargo credentials. Workers get the directory read-only as
+`CARGO_HOME` and `CARGO_NET_OFFLINE=true`. Build output stays in Cargo's usual
+target directory. Run `cargo test --locked --offline` inside the Worker.
+
 On 2026-12-26, a contained Codex Worker on clean `mars 0.4.0` at `e10a31a6`
 compiled and passed `cargo test --lib` using the published Rust `1.94.1`
 toolchain under `ProtectHome=tmpfs` (#1225). The run exited `0` in `2m0s`,

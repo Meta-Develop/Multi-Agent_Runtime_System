@@ -42,6 +42,7 @@ SYSTEMCTL_LIST_FLAGS = ('--all', '--no-legend', '--no-pager', '--plain')
 GUEST_RUST_BIN = '/opt/rust/bin'
 WORKER_PATH_APPEND = 'MARS_WORKER_PATH_APPEND'
 WORKER_READ_ONLY_ROOTS = 'MARS_WORKER_READ_ONLY_ROOTS'
+WORKER_CARGO_HOME = 'MARS_WORKER_CARGO_HOME'
 
 
 class Refusal(ValueError):
@@ -506,20 +507,40 @@ from pathlib import Path
 import stat
 import sys
 
-rust_bin = Path(sys.argv[1])
-try:
-    rust_bin.lstat()
-except FileNotFoundError:
-    rust_present = False
-else:
-    rust_present = True
-    # Refuse aliases and writable ancestors as well as an unsafe bin directory.
-    for path in (rust_bin, *rust_bin.parents):
+def published_directory(directory, label):
+    try:
+        directory.lstat()
+    except FileNotFoundError:
+        return False
+    # Refuse aliases and writable ancestors as well as unsafe publications.
+    for path in (directory, *directory.parents):
         info = path.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
-            sys.exit(f'unsafe guest Rust tool directory: {path}')
+            sys.exit(f'unsafe guest {label} directory: {path}')
+    return True
 
-print(json.dumps([rust_present, *(os.environ.get(key, '') for key in sys.argv[2:])]))
+
+rust_bin = Path(sys.argv[1])
+rust_present = published_directory(rust_bin, 'Rust tool')
+cargo = rust_bin.parent / 'cargo'
+cargo_present = published_directory(cargo, 'Cargo home')
+if cargo_present:
+    config = cargo / 'config.toml'
+    try:
+        info = config.lstat()
+    except FileNotFoundError:
+        sys.exit(f'missing guest Cargo config: {config}')
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        sys.exit(f'unsafe guest Cargo config: {config}')
+    for name in ('credentials', 'credentials.toml', '.credentials', '.credentials.toml'):
+        try:
+            (cargo / name).lstat()
+        except FileNotFoundError:
+            continue
+        sys.exit(f'unsafe guest Cargo credential entry: {name}')
+
+print(json.dumps([rust_present, *(os.environ.get(key, '') for key in sys.argv[2:4]),
+                  os.environ.get(sys.argv[4], str(cargo) if cargo_present else '')]))
 '''
 
 SCOPE_SCRIPT = '''set -eu
@@ -537,7 +558,7 @@ repo=$2
 shift 2
 while :; do
     case ${1-} in
-        MARS_WORKER_PATH_APPEND=*|MARS_WORKER_READ_ONLY_ROOTS=*) export "$1"; shift ;;
+        MARS_WORKER_PATH_APPEND=*|MARS_WORKER_READ_ONLY_ROOTS=*|MARS_WORKER_CARGO_HOME=*) export "$1"; shift ;;
         *) break ;;
     esac
 done
@@ -701,29 +722,32 @@ def resolve_guest_mars(vm, repo, run):
 
 
 def guest_worker_settings(vm, run, env):
-    keys = (WORKER_PATH_APPEND, WORKER_READ_ONLY_ROOTS)
+    keys = (WORKER_PATH_APPEND, WORKER_READ_ONLY_ROOTS, WORKER_CARGO_HOME)
     result = run(lima_shell_prefix(vm, '/') +
                  ['/usr/bin/python3', '-I', '-c', GUEST_WORKER_RUST_PROBE, GUEST_RUST_BIN, *keys],
                  capture=True, timeout=15)
     require(result.returncode == 0 and isinstance(result.stdout, str),
             'Guest Rust publication check failed: ' + (result.stderr or 'unknown').strip())
     settings = json.loads(result.stdout)
-    require(isinstance(settings, list) and len(settings) == 3 and type(settings[0]) is bool
+    require(isinstance(settings, list) and len(settings) == 4 and type(settings[0]) is bool
             and all(isinstance(value, str) for value in settings[1:]),
             'Guest Rust publication check returned invalid settings')
-    rust_present, path, roots = settings
+    rust_present, path, roots, guest_cargo = settings
+    cargo = env.get(WORKER_CARGO_HOME, guest_cargo)
     # The isolated views need the symlink targets and libraries as well as bin.
     rust_root = os.path.dirname(GUEST_RUST_BIN)
     assignments = []
     for key, guest_value, host_value, default in (
-        (WORKER_PATH_APPEND, path, env.get(WORKER_PATH_APPEND, ''), GUEST_RUST_BIN),
-        (WORKER_READ_ONLY_ROOTS, roots, '', rust_root),
+        (WORKER_PATH_APPEND, path, env.get(WORKER_PATH_APPEND, ''), GUEST_RUST_BIN if rust_present else ''),
+        (WORKER_READ_ONLY_ROOTS, roots, '', rust_root if rust_present or cargo == f'{rust_root}/cargo' else ''),
     ):
-        if rust_present or host_value:
-            values = (guest_value, host_value, default if rust_present else '')
+        if default or host_value:
+            values = (guest_value, host_value, default)
             entries = dict.fromkeys(entry for value in values if value for entry in value.split(':'))
             require('' not in entries, f'{key} contains an empty path entry')
             assignments.append(f'{key}=' + ':'.join(entries))
+    if cargo or WORKER_CARGO_HOME in env:
+        assignments.append(f'{WORKER_CARGO_HOME}={cargo}')
     return assignments
 
 
