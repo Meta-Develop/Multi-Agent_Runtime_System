@@ -885,7 +885,7 @@ fn propose_task_decomposition_from_inventory(
     let files = inventory.files;
     let file_set = files.iter().cloned().collect::<BTreeSet<_>>();
     if let Some(assignment) =
-        authoritative_single_file_assignment(repo, title, body, &fragments, &files, &file_set)?
+        authoritative_single_file_assignment(title, body, &fragments, &file_set)?
     {
         diagnostics.notes.push(
             "an explicit single-file-only directive bounded the task before semantic inference"
@@ -934,78 +934,194 @@ fn propose_task_decomposition_from_inventory(
             },
         });
     }
-    let mut unsupported_scan_files: BTreeSet<PathBuf> = BTreeSet::new();
-    let semantic_map = match repo_semantic::scan_repository_with_exclusions(
-        repo,
-        Some(&file_set),
-        &inventory.nested_repository_boundaries,
-    ) {
-        Ok(map) => {
-            let mut allowed_error_count = 0;
-            for error in &map.errors {
-                if !file_set.contains(&error.file) {
-                    continue;
-                }
-                if error.kind == repo_semantic::SemanticScanErrorKind::Unsupported {
-                    unsupported_scan_files.insert(error.file.clone());
-                } else {
-                    allowed_error_count += 1;
-                }
-            }
-            if allowed_error_count > 0 {
-                diagnostics.degraded = true;
-                diagnostics.notes.push(format!(
-                    "semantic scan reported {} source error(s); affected fragments may have incomplete semantic intents",
-                    allowed_error_count
-                ));
-            }
-            Some(map)
-        }
-        Err(_) => {
-            diagnostics.degraded = true;
-            diagnostics
-                .notes
-                .push("semantic scan failed; used filename-only Rust matching".to_string());
-            None
-        }
+    let targets = fragments
+        .iter()
+        .map(|fragment| fragment_target_text(&fragment.text))
+        .collect::<Vec<_>>();
+    let named_scopes = targets
+        .iter()
+        .map(|target| match_named_paths_in_text(target, &file_set))
+        .collect::<Vec<_>>();
+    let all_named_paths = named_scopes
+        .iter()
+        .flat_map(|named| named.resolved.iter().cloned())
+        .collect::<BTreeSet<_>>();
+    let scan_files = if targets.iter().zip(&named_scopes).any(|(target, named)| {
+        !target.is_empty() && named.resolved.is_empty() && named.unresolved.is_empty()
+    }) {
+        &file_set
+    } else {
+        &all_named_paths
     };
-
+    let semantic_scan = repo_semantic::scan_repository_with_exclusions(
+        repo,
+        Some(scan_files),
+        &inventory.nested_repository_boundaries,
+    );
+    let semantic_map = semantic_scan.as_ref().ok();
+    let list_items = body
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| {
+            let (item, marked) = strip_markdown_fragment_marker(line);
+            (marked && !line.starts_with('#')).then(|| normalize_fragment_text(item))
+        })
+        .collect::<Vec<_>>();
     let mut candidates = Vec::new();
     let mut coverage_gaps = Vec::new();
-    let mut unresolved_named_paths = Vec::new();
-    for fragment in &fragments {
-        let proposed =
-            propose_fragment_scope(fragment, repo, &files, &file_set, semantic_map.as_ref())?;
-        let candidate = proposed.assignment;
+    let mut missing_named_paths = Vec::new();
+    let mut active_scope = None;
+    for (index, ((fragment, target), named)) in fragments
+        .iter()
+        .zip(&targets)
+        .zip(&named_scopes)
+        .enumerate()
+    {
+        diagnostics.notes.extend(named.notes.iter().cloned());
+        if !named.unresolved.is_empty() {
+            if named.notes.is_empty() {
+                missing_named_paths.extend(named.unresolved.iter().cloned());
+            }
+            coverage_gaps.push(TaskCoverageGap {
+                fragment_id: fragment.id.clone(),
+                kind: TaskCoverageGapKind::UnmatchedScope,
+                message: format!(
+                    "could not resolve named repository path(s) to readable regular files: {}",
+                    named.unresolved.join(", ")
+                ),
+            });
+            active_scope = None;
+            continue;
+        }
+
+        let proposed = if named.resolved.is_empty() {
+            let is_summary_title =
+                index == 0 && !title.trim().is_empty() && !all_named_paths.is_empty();
+            // A refinement or summary can mention incidental prose matches.
+            // Require a direct target before widening an existing edit scope.
+            let structured = is_summary_title || active_scope.is_some();
+            let (direct_target, has_edit_object) = continuation_target_text(target);
+            let direct_file_scope = has_edit_object
+                .then(|| unique_rust_file_scope(&direct_target, &file_set))
+                .flatten();
+            let inferred = propose_fragment_scope(
+                fragment,
+                if structured { &direct_target } else { target },
+                &files,
+                &file_set,
+                semantic_map,
+                direct_file_scope.as_ref(),
+            )?;
+            let inherited = active_scope.or_else(|| {
+                // A summary title with no target can accompany the first edit.
+                if is_summary_title {
+                    named_scopes
+                        .iter()
+                        .find(|named| !named.resolved.is_empty())
+                        .map(|named| (&named.resolved, true))
+                } else {
+                    None
+                }
+            });
+            match inherited {
+                Some((scope, allows_refinements))
+                    if if inferred.assignment.assigned_paths.is_empty() {
+                        (allows_refinements && !has_edit_object) || target.is_empty()
+                    } else {
+                        inferred
+                            .assignment
+                            .assigned_paths
+                            .iter()
+                            .all(|path| scope.contains(path))
+                    } =>
+                {
+                    propose_fragment_scope(
+                        fragment,
+                        target,
+                        &files,
+                        &file_set,
+                        semantic_map,
+                        Some(scope),
+                    )?
+                }
+                _ => {
+                    active_scope = None;
+                    inferred
+                }
+            }
+        } else {
+            let is_list_item = list_items.iter().any(|item| {
+                fragment
+                    .text
+                    .strip_prefix(item)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+            });
+            let allows_refinements = !is_list_item
+                || fragment.text.ends_with(':')
+                || explicit_scope_declarations(&fragment.text).next().is_some();
+            active_scope = Some((&named.resolved, allows_refinements));
+            propose_fragment_scope(
+                fragment,
+                target,
+                &files,
+                &file_set,
+                semantic_map,
+                Some(&named.resolved),
+            )?
+        };
         if proposed.suppressed_broad_paths > 0 {
             diagnostics.notes.push(format!(
                 "{} preferred exact symbol implementation scope and suppressed {} broader module/declaration path match(es)",
                 fragment.id, proposed.suppressed_broad_paths
             ));
         }
-        diagnostics.notes.extend(proposed.notes);
-        if candidate.assigned_paths.is_empty()
-            && candidate.semantic_symbols.is_empty()
-            && candidate.semantic_modules.is_empty()
-        {
-            let message = if let Some(path) = proposed.unresolved_named_paths.first() {
-                unresolved_named_paths.push(path.clone());
-                format!(
-                    "named repository path '{path}' is not a readable regular file in the repository"
-                )
-            } else {
-                "no repository path (documentation, policy, script, or other file) or Rust semantic intent matched this fragment"
-                    .to_string()
-            };
+        let candidate = proposed.assignment;
+        if candidate.assigned_paths.is_empty() {
             coverage_gaps.push(TaskCoverageGap {
                 fragment_id: fragment.id.clone(),
                 kind: TaskCoverageGapKind::UnmatchedScope,
-                message,
+                message: "no repository path (documentation, policy, script, or other file) or Rust semantic intent matched this fragment"
+                    .to_string(),
             });
         } else {
             candidates.push(candidate);
         }
     }
+
+    let mut unsupported_scan_files = BTreeSet::new();
+    match semantic_scan {
+        Ok(map) => {
+            let mut error_count = 0;
+            for error in &map.errors {
+                if !scan_files.contains(&error.file) {
+                    continue;
+                }
+                if error.kind == repo_semantic::SemanticScanErrorKind::Unsupported {
+                    unsupported_scan_files.insert(error.file.clone());
+                } else if all_named_paths.is_empty()
+                    || all_named_paths.contains(&error.file)
+                    || candidates
+                        .iter()
+                        .any(|candidate| candidate.assigned_paths.contains(&error.file))
+                {
+                    error_count += 1;
+                }
+            }
+            if error_count > 0 {
+                diagnostics.degraded = true;
+                diagnostics.notes.push(format!(
+                    "semantic scan reported {error_count} source error(s); affected fragments may have incomplete semantic intents"
+                ));
+            }
+        }
+        Err(_) => {
+            diagnostics.degraded = true;
+            diagnostics
+                .notes
+                .push("semantic scan failed; used filename-only Rust matching".to_string());
+        }
+    }
+
     let unsupported_covered_count = unsupported_scan_files
         .iter()
         .filter(|unsupported| {
@@ -1058,7 +1174,7 @@ fn propose_task_decomposition_from_inventory(
                 fs::symlink_metadata(repo.join(scope)).is_ok_and(|metadata| metadata.is_dir())
             })
             .collect::<BTreeSet<_>>();
-        if let Some(path) = unresolved_named_paths.iter().find(|path| {
+        if let Some(path) = missing_named_paths.iter().find(|path| {
             normalize_repo_relative_path(path)
                 .ok()
                 .is_none_or(|path| !directory_scopes.contains(&path))
@@ -1078,18 +1194,16 @@ fn propose_task_decomposition_from_inventory(
 }
 
 fn authoritative_single_file_assignment(
-    repo: &Path,
     title: &str,
     body: &str,
     fragments: &[TaskSpecFragment],
-    files: &[PathBuf],
     file_set: &BTreeSet<PathBuf>,
 ) -> Result<Option<TaskAssignmentProposal>> {
     let full_text = format!("{title}\n{body}");
     let only_path = if let Some(path) = explicit_single_file_scope(&full_text, file_set)? {
         path
     } else {
-        let named = match_named_paths_in_text(repo, &full_text, files, file_set);
+        let named = match_named_paths_in_text(&fragment_target_text(&full_text), file_set);
         let Some(path) = named.resolved.first() else {
             return Ok(None);
         };
@@ -1098,7 +1212,7 @@ fn authoritative_single_file_assignment(
             || !(explicit_existing_file_line_edit_target(&full_text).as_ref() == Some(path)
                 || full_text.lines().any(|line| {
                     is_single_file_only_directive(line)
-                        && match_named_paths_in_text(repo, line, files, file_set)
+                        && match_named_paths_in_text(&fragment_target_text(line), file_set)
                             .resolved
                             .contains(path)
                 }))
@@ -3072,71 +3186,372 @@ fn normalize_feedback_ids(
     Ok(normalized)
 }
 
+// Keep edit text available for semantic inference while omitting direct
+// prohibition and reference objects, and validation commands.
+fn fragment_target_text(text: &str) -> String {
+    const VALIDATION_CLAUSES: &[&str] = &[
+        "validate with",
+        "verify with",
+        "test with",
+        "cargo test",
+        "cargo check",
+    ];
+    let mut targets = Vec::new();
+    for sentence in text.lines().flat_map(|line| goal_sentences(line).0) {
+        let words = sentence
+            .iter()
+            .map(|word| word.plain().trim_matches(['*', '_', '(']).to_string())
+            .collect::<Vec<_>>();
+        let mut index = 0;
+        while index < words.len() {
+            let rest = &words[index..];
+            let starts_validation = (index == 0
+                || matches!(words[index - 1].as_str(), "and" | "then"))
+                && (VALIDATION_CLAUSES
+                    .iter()
+                    .any(|phrase| goal_phrase_len(rest, phrase, '`').is_some())
+                    || (rest[0].trim_matches('`') == "run"
+                        && validation_run_has_command(&rest[1..])));
+            if starts_validation {
+                break;
+            }
+            if let Some(end) = non_edit_object_end(rest, &sentence[index..]) {
+                index += end;
+            } else {
+                targets.push(sentence[index].raw);
+                index += 1;
+            }
+        }
+    }
+    targets.join(" ")
+}
+
+fn validation_run_has_command(words: &[String]) -> bool {
+    const TOOLS: &[&str] = &[
+        "cargo",
+        "pytest",
+        "python",
+        "python3",
+        "npm",
+        "pnpm",
+        "yarn",
+        "node",
+        "go",
+        "make",
+        "just",
+        "nix",
+        "sh",
+        "bash",
+        "zsh",
+        "shellcheck",
+        "ruff",
+        "eslint",
+    ];
+    let starts_quote = |word: &str| word.starts_with(['`', '"', '\'']);
+    if words.first().is_some_and(|word| starts_quote(word)) {
+        return true;
+    }
+    let label_len = [
+        "the unit tests",
+        "the tests",
+        "unit tests",
+        "the checks",
+        "tests",
+        "checks",
+    ]
+    .iter()
+    .find_map(|label| goal_phrase_len(words, label, '`'))
+    .unwrap_or(0);
+    let command_index = label_len
+        + usize::from(
+            label_len > 0
+                && matches!(
+                    words.get(label_len).map(String::as_str),
+                    Some("with" | "via" | "using")
+                ),
+        );
+    words.get(command_index).is_some_and(|command| {
+        starts_quote(command)
+            || TOOLS.contains(&command.as_str())
+            || command.starts_with("scripts/")
+            || command.starts_with("./")
+            || Path::new(command)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| matches!(extension, "py" | "sh" | "bash" | "ps1"))
+            || (label_len > 0 && looks_like_repo_relative_path(command))
+    })
+}
+
+fn goal_phrase_len(words: &[String], phrase: &str, wrapper: char) -> Option<usize> {
+    let prefix = phrase.split_whitespace();
+    let length = prefix.clone().count();
+    words
+        .get(..length)?
+        .iter()
+        .map(|word| word.trim_matches(wrapper))
+        .eq(prefix)
+        .then_some(length)
+}
+
+fn non_edit_object_end(words: &[String], sentence: &[GoalWord<'_>]) -> Option<usize> {
+    const NEGATIONS: &[&str] = &[
+        "do not",
+        "don't",
+        "don’t",
+        "must not",
+        "mustn't",
+        "mustn’t",
+        "never",
+    ];
+    const REFERENCES: &[&str] = &[
+        "no changes to",
+        "follow the style in",
+        "following the style in",
+        "refer to",
+        "for reference",
+        "see",
+    ];
+    if sentence.first()?.quoted {
+        return None;
+    }
+    let verb = words.first()?.as_str();
+    let keep = matches!(verb, "leave" | "keep");
+    let prefix = if keep {
+        1
+    } else if let Some(length) = REFERENCES
+        .iter()
+        .find_map(|phrase| goal_phrase_len(words, phrase, '*'))
+    {
+        length
+    } else {
+        let length = matches!(verb, "without" | "avoid")
+            .then_some(1)
+            .or_else(|| {
+                NEGATIONS
+                    .iter()
+                    .find_map(|phrase| goal_phrase_len(words, phrase, '*'))
+            })?;
+        let action = words.get(length)?.as_str();
+        let action = action
+            .strip_suffix("ing")
+            .map_or(action, |stem| match stem {
+                "chang" => "change",
+                "delet" => "delete",
+                "remov" => "remove",
+                "rewrit" => "rewrite",
+                "updat" => "update",
+                _ => stem,
+            });
+        if action != "touch"
+            && !FILE_EDIT_VERBS.contains(&action)
+            && !REMOVE_VERBS.contains(&action)
+        {
+            return None;
+        }
+        length + 1
+    };
+
+    let mut end = goal_object_end(words, sentence, prefix)?;
+    while let Some(separator) = words.get(end) {
+        let next = if matches!(separator.as_str(), "and" | "or") {
+            end + 1
+        } else if sentence[end - 1].ends_with_comma() {
+            end
+        } else {
+            break;
+        };
+        let Some(next_end) = goal_object_end(words, sentence, next) else {
+            break;
+        };
+        end = next_end;
+    }
+    if keep {
+        if !matches!(words.get(end)?.as_str(), "untouched" | "unchanged") {
+            return None;
+        }
+        end += 1;
+    }
+    Some(end)
+}
+
+fn goal_object_end(words: &[String], sentence: &[GoalWord<'_>], start: usize) -> Option<usize> {
+    const MODIFIERS: &[&str] = &[
+        "the",
+        "this",
+        "that",
+        "any",
+        "existing",
+        "other",
+        "unrelated",
+        "remaining",
+        "file",
+        "files",
+        "directory",
+        "under",
+    ];
+    let start = start
+        + words
+            .get(start..)?
+            .iter()
+            .take_while(|word| MODIFIERS.contains(&word.as_str()))
+            .count();
+    let object = sentence.get(start)?;
+    if object.raw.starts_with('[') {
+        return sentence[start..]
+            .iter()
+            .position(|word| word.raw.contains("]("))
+            .map(|offset| start + offset + 1);
+    }
+    // An extensionless name can be a direct object, too, when it stands alone.
+    let standalone = object.ends_with_comma()
+        || words
+            .get(start + 1)
+            .is_none_or(|next| matches!(next.as_str(), "and" | "or" | "unchanged" | "untouched"));
+    (object.is_path_like()
+        || (standalone
+            && !FILE_EDIT_VERBS.contains(&words[start].as_str())
+            && words[start].chars().any(char::is_alphanumeric)))
+    .then_some(start + 1)
+}
+
+// A single named edit object or an explicitly spelled code identifier can
+// introduce new work even under a structured lead-in. Descriptions such as
+// "session setup" and "validation messages" are treated as refinements there.
+fn continuation_target_text(text: &str) -> (String, bool) {
+    let normalized = normalize_text(text);
+    let mut words = normalized
+        .split_whitespace()
+        .skip_while(|word| matches!(*word, "also" | "please" | "then"));
+    let verb = words.next();
+    let mut identifiers = Vec::new();
+    if matches!(
+        verb,
+        Some(
+            "edit"
+                | "update"
+                | "change"
+                | "modify"
+                | "fix"
+                | "repair"
+                | "harden"
+                | "refactor"
+                | "rename"
+                | "remove"
+                | "document"
+                | "add"
+        )
+    ) {
+        let object = words
+            .skip_while(|word| matches!(*word, "the" | "repository"))
+            .take_while(|word| {
+                !matches!(
+                    *word,
+                    "to" | "for" | "by" | "so" | "in" | "inside" | "with" | "against"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        identifiers.extend(
+            object
+                .split(" and ")
+                .map(|object| {
+                    let object = [" as well", " too", " also"]
+                        .iter()
+                        .find_map(|suffix| object.strip_suffix(suffix))
+                        .unwrap_or(object);
+                    [" module", " function", " symbol"]
+                        .iter()
+                        .find_map(|suffix| object.strip_suffix(suffix))
+                        .unwrap_or(object)
+                })
+                .filter(|object| {
+                    object.split_whitespace().count() == 1 || *object == "release notes"
+                })
+                .map(str::to_string),
+        );
+    }
+    let has_edit_object = !identifiers.is_empty();
+    identifiers.extend(
+        text.split_whitespace()
+            .filter(|word| word.contains('_') || word.contains("::"))
+            .map(str::to_string),
+    );
+    identifiers.extend(
+        text.split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|span| {
+                span.chars()
+                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | ':'))
+            })
+            .map(str::to_string),
+    );
+    (identifiers.join(" "), has_edit_object)
+}
+
+fn unique_rust_file_scope(target: &str, files: &BTreeSet<PathBuf>) -> Option<BTreeSet<PathBuf>> {
+    let mut words = target.split_whitespace();
+    let name = words.next()?;
+    if !words.all(|word| word.eq_ignore_ascii_case(name)) {
+        return None;
+    }
+    // Require a unique Rust filename before overriding broader symbol inference.
+    let mut matches = files.iter().filter(|file| {
+        is_rust_source_path(file)
+            && file
+                .file_stem()
+                .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
+    });
+    let path = matches.next()?;
+    matches
+        .next()
+        .is_none()
+        .then(|| BTreeSet::from([path.clone()]))
+}
+
 fn propose_fragment_scope(
     fragment: &TaskSpecFragment,
-    repo: &Path,
+    target: &str,
     files: &[PathBuf],
     file_set: &BTreeSet<PathBuf>,
     semantic_map: Option<&repo_semantic::SemanticRepoMap>,
+    bounded_scope: Option<&BTreeSet<PathBuf>>,
 ) -> Result<ProposedFragmentScope> {
-    let lowered = fragment.text.to_ascii_lowercase();
-    let normalized_text = normalize_text(&fragment.text);
-    let mut explicit_paths = BTreeSet::new();
+    let matchable_files = bounded_scope.unwrap_or(file_set);
+    let normalized_text = normalize_text(target);
+    let mut explicit_paths = bounded_scope.cloned().unwrap_or_default();
     let mut broad_semantic_paths = BTreeSet::new();
     let mut exact_symbol_paths = BTreeSet::new();
     let mut semantic_symbols = BTreeSet::new();
     let mut semantic_modules = BTreeSet::new();
-    let mut notes = Vec::new();
 
-    for file in files {
-        let display = file.to_string_lossy().to_ascii_lowercase();
-        if contains_path_mention(&lowered, &display) {
-            explicit_paths.insert(file.clone());
-        }
-    }
-    let named = match_named_paths_in_text(repo, &fragment.text, files, file_set);
-    explicit_paths.extend(named.resolved);
-    notes.extend(named.notes);
-    let named_paths = explicit_paths.clone();
-    let code_identifier_text = inline_code_identifier_text(&fragment.text, files);
-    if explicit_paths.is_empty() {
+    // Named scopes are authoritative for this fragment, including code spans.
+    // Documentation and filename heuristics only infer paths for unbounded text.
+    if bounded_scope.is_none() {
         propose_docs_paths(&normalized_text, file_set, &mut explicit_paths);
         propose_non_rust_identifier_paths(&normalized_text, files, &mut explicit_paths);
     }
 
     if let Some(map) = semantic_map {
         for file in &map.files {
-            if !file_set.contains(&file.path) {
+            if !matchable_files.contains(&file.path) {
                 continue;
             }
-            let outside_named_path = !named_paths.is_empty() && !named_paths.contains(&file.path);
-            let stem_kept = identifier_matches(&normalized_text, &file.path)
-                && (!outside_named_path || identifier_matches(&code_identifier_text, &file.path));
-            let module_kept = module_matches(&normalized_text, &file.module_path)
-                && (!outside_named_path
-                    || module_matches(&code_identifier_text, &file.module_path));
-            if stem_kept {
+            if identifier_matches(&normalized_text, &file.path) {
                 broad_semantic_paths.insert(file.path.clone());
             }
-            if module_kept {
+            if module_matches(&normalized_text, &file.module_path) {
                 broad_semantic_paths.insert(file.path.clone());
                 semantic_modules.insert(file.module_path.join("::"));
             }
         }
         for symbol in &map.symbols {
-            if !file_set.contains(&symbol.file)
+            if !matchable_files.contains(&symbol.file)
                 || !(identifier_matches_text(&normalized_text, &symbol.name)
                     || qualified_path_matches(&normalized_text, &symbol.qualified_path))
             {
                 continue;
-            }
-            if !named_paths.is_empty() && !named_paths.contains(&symbol.file) {
-                let kept_by_code_identifier =
-                    identifier_matches_text(&code_identifier_text, &symbol.name)
-                        || qualified_path_matches(&code_identifier_text, &symbol.qualified_path);
-                if !kept_by_code_identifier {
-                    continue;
-                }
             }
             let qualified = symbol.qualified_path.join("::");
             if symbol.kind == repo_semantic::SemanticSymbolKind::Module {
@@ -3148,16 +3563,8 @@ fn propose_fragment_scope(
             }
         }
     } else {
-        for file in file_set {
-            if file
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
-                && identifier_matches(&normalized_text, file)
-                && (named_paths.is_empty()
-                    || named_paths.contains(file)
-                    || identifier_matches(&code_identifier_text, file))
-            {
+        for file in matchable_files {
+            if is_rust_source_path(file) && identifier_matches(&normalized_text, file) {
                 broad_semantic_paths.insert(file.clone());
             }
         }
@@ -3187,40 +3594,12 @@ fn propose_fragment_scope(
             decision_dependencies: Vec::new(),
         })?,
         suppressed_broad_paths,
-        unresolved_named_paths: named.unresolved,
-        notes,
     })
 }
 
 struct ProposedFragmentScope {
     assignment: TaskAssignmentProposal,
     suppressed_broad_paths: usize,
-    unresolved_named_paths: Vec<String>,
-    notes: Vec<String>,
-}
-
-fn inline_code_identifier_text(text: &str, files: &[PathBuf]) -> String {
-    let mut spans: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let mut rest = line;
-        while let Some(start) = rest.find('`') {
-            let after = &rest[start + 1..];
-            let Some(end) = after.find('`') else {
-                break;
-            };
-            let content = after[..end].trim();
-            if !content.contains('/')
-                && !content.contains('\\')
-                && !files
-                    .iter()
-                    .any(|file| file.file_name().is_some_and(|name| name == content))
-            {
-                spans.push(content.to_string());
-            }
-            rest = &after[end + 1..];
-        }
-    }
-    normalize_text(&spans.join(" "))
 }
 
 fn module_matches(normalized_text: &str, module_path: &[String]) -> bool {
@@ -3409,21 +3788,15 @@ pub fn propose_task_path_proposal(
     body: &str,
 ) -> Result<TaskPathProposal> {
     let text = format!("{title}\n{body}");
-    let lowered = text.to_ascii_lowercase();
-    let normalized_text = normalize_text(&text);
+    let targets = fragment_target_text(&text);
+    let normalized_text = normalize_text(&targets);
     let mut diagnostics = TaskPathProposalDiagnostics::default();
     let inventory = collect_planning_files(repo, title, body, &mut diagnostics)?;
     let files = inventory.files;
     let file_set = files.iter().cloned().collect::<BTreeSet<_>>();
     let mut proposed = BTreeSet::new();
 
-    for file in &files {
-        let display = file.to_string_lossy().to_ascii_lowercase();
-        if contains_path_mention(&lowered, &display) {
-            proposed.insert(file.clone());
-        }
-    }
-    let named = match_named_paths_in_text(repo, &text, &files, &file_set);
+    let named = match_named_paths_in_text(&targets, &file_set);
     proposed.extend(named.resolved);
     diagnostics.notes.extend(named.notes);
 
@@ -3633,13 +4006,6 @@ fn split_camel_words(identifier: &str) -> Vec<String> {
     words
 }
 
-fn contains_path_mention(text: &str, path: &str) -> bool {
-    text.contains(path)
-        || text.contains(&format!("`{path}`"))
-        || text.contains(&format!("'{}'", path))
-        || text.contains(&format!("\"{path}\""))
-}
-
 struct PlanningFileInventory {
     files: Vec<PathBuf>,
     nested_repository_boundaries: Vec<PathBuf>,
@@ -3658,10 +4024,21 @@ fn collect_planning_files(
     record_nested_repository_boundaries(diagnostics, &nested_repository_boundaries);
 
     let mut file_set = files.iter().cloned().collect::<BTreeSet<_>>();
-    for path in named_paths_present_on_disk(repo, &format!("{title}\n{body}")) {
+    for path in
+        named_paths_present_on_disk(repo, &fragment_target_text(&format!("{title}\n{body}")))
+    {
         if nested_repository_boundaries
             .iter()
             .any(|boundary| path.starts_with(boundary))
+        {
+            continue;
+        }
+        // A case-insensitive filesystem can open the same inventoried path
+        // using another spelling. Keep the canonical inventory spelling.
+        if file_set.contains(&path)
+            || file_set
+                .iter()
+                .any(|file| file.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
         {
             continue;
         }
@@ -3719,17 +4096,45 @@ struct NamedPathMatch {
     notes: Vec<String>,
 }
 
-fn match_named_paths_in_text(
-    _repo: &Path,
-    text: &str,
-    files: &[PathBuf],
-    file_set: &BTreeSet<PathBuf>,
-) -> NamedPathMatch {
+fn match_named_paths_in_text(text: &str, file_set: &BTreeSet<PathBuf>) -> NamedPathMatch {
     let mut resolved = BTreeSet::new();
     let mut unresolved = Vec::new();
     let mut notes = Vec::new();
-    for token in extract_path_like_tokens(text) {
-        let matches = resolve_path_token(&token, files, file_set, &mut notes);
+    let mut declared = BTreeSet::new();
+    for scope in explicit_scope_declarations(text) {
+        declared.extend(extract_path_tokens(scope, Some(file_set)));
+        let bare = scope.trim_matches(['`', '\'', '"']);
+        if !bare.contains(char::is_whitespace)
+            && file_set
+                .range(PathBuf::from(bare)..)
+                .next()
+                .is_some_and(|file| file.starts_with(bare))
+        {
+            declared.insert(bare.to_string());
+        }
+    }
+    let mut tokens = declared.clone();
+    tokens.extend(extract_path_tokens(text, Some(file_set)));
+    let (direct_target, _) = continuation_target_text(text);
+    let folded_extensionless = direct_target
+        .split_whitespace()
+        .filter(|word| {
+            !tokens.iter().any(|token| token.eq_ignore_ascii_case(word))
+                && file_set.iter().any(|file| {
+                    file.components().count() == 1
+                        && file.extension().is_none()
+                        && file
+                            .as_os_str()
+                            .to_str()
+                            .is_some_and(|name| name.bytes().any(|byte| byte.is_ascii_lowercase()))
+                        && file.as_os_str().eq_ignore_ascii_case(word)
+                })
+        })
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    tokens.extend(folded_extensionless);
+    for token in tokens {
+        let matches = resolve_path_token(&token, file_set, declared.contains(&token), &mut notes);
         if matches.is_empty() {
             unresolved.push(token);
         } else {
@@ -4007,8 +4412,12 @@ pub(crate) fn goal_explicitly_names_files(
     }) {
         return false;
     }
+    let (sentences, quotes_closed) = goal_sentences(text);
+    if !quotes_closed {
+        return false;
+    }
     let mut named = BTreeSet::new();
-    for sentence in goal_sentences(text) {
+    for sentence in sentences {
         if sentence.is_empty() || confirms_exact_scope(&sentence) {
             continue;
         }
@@ -4067,22 +4476,35 @@ impl GoalWord<'_> {
 }
 
 /// Split a goal at sentence punctuation outside quotations. A line break is an
-/// ordinary space, so a heading or lead-in stays part of what follows it.
-fn goal_sentences(text: &str) -> Vec<Vec<GoalWord<'_>>> {
+/// ordinary space. The second result reports whether all quotes closed.
+fn goal_sentences(text: &str) -> (Vec<Vec<GoalWord<'_>>>, bool) {
     let mut sentences = vec![Vec::new()];
     let mut open: Option<char> = None;
     for raw in text.split_whitespace() {
-        let body = raw.trim_end_matches([',', ';', ':', '.', '!', '?']);
         let was_open = open.is_some();
-        match open {
-            Some(quote) if body.ends_with(quote) => open = None,
-            Some(_) => {}
-            None => {
-                let quote = body
-                    .chars()
-                    .next()
-                    .filter(|c| matches!(c, '`' | '\'' | '"'));
-                open = quote.filter(|quote| body.len() == 1 || !body.ends_with(*quote));
+        let mut chars = raw.char_indices();
+        while let Some((index, ch)) = chars.next() {
+            if ch == '\\' && open == Some('"') {
+                chars.next();
+                continue;
+            }
+            match open {
+                // An apostrophe within a contraction does not close a single-quoted span.
+                Some(quote)
+                    if ch == quote
+                        && (ch != '\''
+                            || !raw[index + 1..]
+                                .starts_with(|c: char| c.is_ascii_alphanumeric())) =>
+                {
+                    open = None;
+                }
+                None if ch == '`'
+                    || (ch == '"' && !raw[..index].ends_with(char::is_alphanumeric))
+                    || (ch == '\'' && index == 0) =>
+                {
+                    open = Some(ch);
+                }
+                _ => {}
             }
         }
         if let Some(sentence) = sentences.last_mut() {
@@ -4095,7 +4517,7 @@ fn goal_sentences(text: &str) -> Vec<Vec<GoalWord<'_>>> {
             sentences.push(Vec::new());
         }
     }
-    sentences
+    (sentences, open.is_none())
 }
 
 /// Lowercase words joined and surrounded by single spaces, for phrase matching.
@@ -4336,7 +4758,8 @@ fn edited_file(word: &GoalWord<'_>, files: &BTreeSet<PathBuf>) -> Option<PathBuf
     if token.contains(['`', '\'', '"', '(', ')']) {
         return None;
     }
-    let token = normalize_path_token(token).filter(|token| looks_like_repo_relative_path(token))?;
+    let token =
+        normalize_plain_path_token(token).filter(|token| looks_like_repo_relative_path(token))?;
     unique_named_file(&token, files)
 }
 
@@ -4351,8 +4774,11 @@ fn unique_named_file(token: &str, files: &BTreeSet<PathBuf>) -> Option<PathBuf> 
     if path.as_os_str().is_empty() || is_excluded_planning_path(&path) {
         return None;
     }
+    if files.contains(&path) {
+        return Some(path);
+    }
     if path.components().count() > 1 {
-        return files.contains(&path).then_some(path);
+        return None;
     }
     let mut matching = files
         .iter()
@@ -4363,54 +4789,85 @@ fn unique_named_file(token: &str, files: &BTreeSet<PathBuf>) -> Option<PathBuf> 
 
 fn resolve_path_token(
     token: &str,
-    files: &[PathBuf],
-    file_set: &BTreeSet<PathBuf>,
+    files: &BTreeSet<PathBuf>,
+    declared_scope: bool,
     notes: &mut Vec<String>,
 ) -> BTreeSet<PathBuf> {
-    let Ok(normalized) = normalize_repo_relative_path(token) else {
+    if token.contains(['*', '?', '[', ']', '{', '}', '\\'])
+        || token.split('/').any(|part| part == "..")
+    {
+        return BTreeSet::new();
+    }
+    let Ok(path) = normalize_repo_relative_path(token) else {
         return BTreeSet::new();
     };
-    if normalized.as_os_str().is_empty() || is_excluded_planning_path(&normalized) {
+    if path.as_os_str().is_empty() || is_excluded_planning_path(&path) {
         return BTreeSet::new();
     }
 
-    let mut resolved = BTreeSet::new();
-    if normalized.components().count() == 1 {
-        let file_name = normalized.file_name();
-        for file in files {
-            if file.file_name() == file_name {
-                resolved.insert(file.clone());
+    if !token.ends_with('/') {
+        if files.contains(&path) {
+            return BTreeSet::from([path]);
+        }
+        let mut matches = files
+            .iter()
+            .filter(|file| file.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if matches.is_empty() && path.components().count() == 1 {
+            matches.extend(
+                files
+                    .iter()
+                    .filter(|file| file.file_name() == path.file_name())
+                    .cloned(),
+            );
+            if matches.is_empty() {
+                matches.extend(
+                    files
+                        .iter()
+                        .filter(|file| {
+                            file.file_name()
+                                .is_some_and(|name| name.eq_ignore_ascii_case(path.as_os_str()))
+                        })
+                        .cloned(),
+                );
             }
         }
-        if resolved.len() > MAX_NAMED_PATH_EXPANSION {
-            notes.push(format!(
-                "bare path '{token}' matches {} inventoried files; name a more specific repository-relative path",
-                resolved.len()
-            ));
-            resolved.clear();
+        if matches.len() == 1 {
+            return matches;
         }
-        return resolved;
+        if matches.len() > 1 {
+            notes.push(format!(
+                "named path '{token}' is ambiguous across {} inventoried files; name a more specific repository-relative path",
+                matches.len()
+            ));
+            return BTreeSet::new();
+        }
     }
 
-    if file_set.contains(&normalized) {
-        resolved.insert(normalized);
+    let descendants = files
+        .range(path.clone()..)
+        .take_while(|file| file.starts_with(&path))
+        .filter(|file| *file != &path);
+    if declared_scope {
+        return descendants.cloned().collect();
+    }
+    let resolved = descendants
+        .take(MAX_NAMED_PATH_EXPANSION + 1)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    if !resolved.is_empty() && is_overbroad_prefix(&path) {
+        notes.push(format!(
+            "named directory '{token}' is overbroad in prose; use a Scope: declaration or name a more specific repository-relative path"
+        ));
+    } else if resolved.len() > MAX_NAMED_PATH_EXPANSION {
+        notes.push(format!(
+            "named directory '{token}' exceeds the {MAX_NAMED_PATH_EXPANSION}-file expansion limit; use a Scope: declaration or name a more specific repository-relative path"
+        ));
+    } else {
         return resolved;
     }
-    if !is_overbroad_prefix(&normalized) {
-        for file in files {
-            if file.starts_with(&normalized) {
-                resolved.insert(file.clone());
-            }
-        }
-        if resolved.len() > MAX_NAMED_PATH_EXPANSION {
-            notes.push(format!(
-                "named path prefix '{token}' matches {} inventoried files; name a more specific repository-relative file",
-                resolved.len()
-            ));
-            resolved.clear();
-        }
-    }
-    resolved
+    BTreeSet::new()
 }
 
 fn resolve_named_repo_file(repo: &Path, relative: &Path) -> Option<PathBuf> {
@@ -4446,51 +4903,472 @@ fn is_overbroad_prefix(path: &Path) -> bool {
 }
 
 fn extract_path_like_tokens(text: &str) -> Vec<String> {
+    extract_path_tokens(text, None)
+}
+
+fn extract_path_tokens(text: &str, files: Option<&BTreeSet<PathBuf>>) -> Vec<String> {
+    const FILE_PARTICLES: [char; 3] = ['に', 'へ', 'の'];
     let mut tokens = BTreeSet::new();
-    let mut current = String::new();
+    let mut previous_resolved_file = false;
+    let mut after_file_particle = false;
+    let mut consider = |start: usize, end: usize, quoted: bool| {
+        if start == end {
+            return;
+        }
+        let was_file = std::mem::take(&mut previous_resolved_file);
+        let mut follows_file_particle = std::mem::take(&mut after_file_particle);
+        let mut insert =
+            |raw: &str, quoted: bool, japanese_suffix: Option<&str>, after_file_particle: bool| {
+                if let Some(token) = normalize_path_token(raw) {
+                    let token_start =
+                        japanese_suffix.map_or(start, |suffix| end - raw.len() - suffix.len());
+                    if credible_path_token(
+                        &text[..token_start],
+                        raw,
+                        &token,
+                        quoted,
+                        files,
+                        japanese_suffix,
+                        after_file_particle,
+                    ) {
+                        let resolved =
+                            files.is_some_and(|files| unique_named_file(&token, files).is_some());
+                        tokens.insert(token);
+                        return resolved;
+                    }
+                }
+                false
+            };
+        let raw = &text[start..end];
+        if let Some((label, destination)) = raw
+            .trim_end_matches(['.', ',', ';', ':', '!', '?'])
+            .strip_suffix(')')
+            .and_then(|link| link.split_once("]("))
+        {
+            insert(label, quoted, None, false);
+            previous_resolved_file = insert(destination, true, None, false);
+        } else if quoted || raw.is_ascii() {
+            previous_resolved_file = insert(raw, quoted, None, follows_file_particle);
+        } else if let Some(token) = normalize_path_token(raw)
+            .filter(|token| files.is_some_and(|files| files.contains(Path::new(token))))
+        {
+            tokens.insert(token);
+            previous_resolved_file = true;
+        } else {
+            let mut raw = raw;
+            if let Some(tail) = raw.strip_prefix(FILE_PARTICLES).filter(|_| was_file) {
+                raw = tail;
+                follows_file_particle = true;
+            }
+            for (piece, suffix) in unicode_path_pieces(raw, files) {
+                let resolved = insert(piece, false, Some(suffix), follows_file_particle);
+                follows_file_particle = resolved && suffix.starts_with(FILE_PARTICLES);
+                previous_resolved_file = resolved && suffix.is_empty();
+            }
+            after_file_particle = follows_file_particle;
+        }
+    };
+    let mut start = 0;
     let mut quote = None;
-    for ch in text.chars() {
+    for (index, ch) in text.char_indices() {
         match quote {
             Some(q) if ch == q => {
-                consider_path_token(&mut tokens, &current);
-                current.clear();
+                consider(start, index, true);
+                start = index + ch.len_utf8();
                 quote = None;
             }
-            Some(_) => current.push(ch),
-            None if matches!(ch, '`' | '\'' | '"') => {
-                consider_path_token(&mut tokens, &current);
-                current.clear();
-                quote = Some(ch);
+            Some(_) => {}
+            None if matches!(ch, '`' | '"' | '‘')
+                || (matches!(ch, '\'' | '’') && !is_goal_apostrophe(text, index, ch)) =>
+            {
+                consider(start, index, false);
+                start = index + ch.len_utf8();
+                quote = Some(if ch == '‘' { '’' } else { ch });
             }
-            None if ch.is_whitespace() => {
-                consider_path_token(&mut tokens, &current);
-                current.clear();
+            None if ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '、' | '。'
+                        | '，'
+                        | '．'
+                        | '（'
+                        | '）'
+                        | '「'
+                        | '」'
+                        | '『'
+                        | '』'
+                        | '【'
+                        | '】'
+                        | '：'
+                        | '；'
+                ) =>
+            {
+                consider(start, index, false);
+                start = index + ch.len_utf8();
             }
-            None => current.push(ch),
+            None => {}
         }
     }
-    consider_path_token(&mut tokens, &current);
+    consider(start, text.len(), false);
     tokens.into_iter().collect()
 }
 
-fn consider_path_token(tokens: &mut BTreeSet<String>, raw: &str) {
-    if let Some(token) = normalize_path_token(raw) {
-        if looks_like_repo_relative_path(&token) {
-            tokens.insert(token);
+const JAPANESE_PATH_PARTICLES: &[&str] = &[
+    "から", "まで", "より", "は", "が", "を", "に", "で", "へ", "と", "の", "も", "や",
+];
+
+fn japanese_path_suffix(rest: &str) -> Option<&str> {
+    [
+        "でしょう",
+        "でした",
+        "です",
+        "ました",
+        "ません",
+        "ます",
+        "など",
+    ]
+    .iter()
+    .chain(JAPANESE_PATH_PARTICLES)
+    .find_map(|suffix| rest.strip_prefix(suffix))
+}
+
+fn japanese_create_verb(text: &str) -> bool {
+    text.starts_with("作成") || text.starts_with("追加")
+}
+
+fn ends_before_japanese_suffix(token: &str, suffix: &str) -> bool {
+    // Other particles after a slash can start a path component.
+    let object_suffix = suffix
+        .strip_prefix('を')
+        .filter(|tail| !tail.trim_end_matches('.').contains(['/', '.']));
+    if token.ends_with('/') {
+        return object_suffix.is_some();
+    }
+    Path::new(token)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(is_known_file_extension)
+        || (token.contains('/') && object_suffix.is_some_and(japanese_create_verb))
+}
+
+fn unicode_inventory_match(raw: &str, files: &BTreeSet<PathBuf>) -> Option<usize> {
+    // Match only from the start of the current piece, preferring the longest name.
+    std::iter::once(raw.len())
+        .chain(raw.char_indices().rev().map(|(end, _)| end))
+        .find(|&end| {
+            let tail = if end == raw.len() {
+                ""
+            } else if let Some(tail) = japanese_path_suffix(&raw[end..]) {
+                tail
+            } else {
+                return false;
+            };
+            let Some(token) = normalize_path_token(&raw[..end]) else {
+                return false;
+            };
+            let boundary = end == raw.len()
+                || ends_before_japanese_suffix(&token, &raw[end..])
+                || (!token.ends_with('/') && !tail.trim_end_matches('.').contains(['/', '.']));
+            let path = Path::new(&token);
+            boundary
+                && ((!token.ends_with('/') && files.contains(path))
+                    || (token.contains('/')
+                        && files
+                            .range(path.to_path_buf()..)
+                            .take_while(|file| file.starts_with(path))
+                            .any(|file| file != path)))
+        })
+}
+
+fn unicode_path_start(raw: &str) -> &str {
+    // Attached prose such as 対象はsrc/a.rs can end at the transition to an
+    // ASCII directory component. Keep Unicode stems and directory components whole.
+    let Some(start) = raw.find(|ch: char| ch.is_ascii()) else {
+        return raw;
+    };
+    let (prefix, tail) = raw.split_at(start);
+    if JAPANESE_PATH_PARTICLES
+        .iter()
+        .any(|particle| prefix.ends_with(particle))
+        && tail.split_once('/').is_some_and(|(directory, _)| {
+            !directory.is_empty()
+                && directory
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        })
+    {
+        return tail;
+    }
+    raw
+}
+
+fn unicode_path_pieces<'a>(
+    mut rest: &'a str,
+    files: Option<&BTreeSet<PathBuf>>,
+) -> Vec<(&'a str, &'a str)> {
+    let mut pieces = Vec::new();
+    while !rest.is_empty() {
+        let inventory_end = |raw| files.and_then(|files| unicode_inventory_match(raw, files));
+        let end = if let Some(end) = inventory_end(rest) {
+            end
+        } else {
+            let path = unicode_path_start(rest);
+            let matched = (path.len() != rest.len())
+                .then(|| inventory_end(path))
+                .flatten();
+            rest = path;
+            matched
+                .or_else(|| {
+                    rest.char_indices().find_map(|(end, _)| {
+                        let suffix = &rest[end..];
+                        japanese_path_suffix(suffix)?;
+                        normalize_path_token(&rest[..end])
+                            .is_some_and(|token| ends_before_japanese_suffix(&token, suffix))
+                            .then_some(end)
+                    })
+                })
+                .unwrap_or(rest.len())
+        };
+        let (path, suffix) = rest.split_at(end);
+        pieces.push((path, suffix));
+        rest = japanese_path_suffix(suffix).unwrap_or(suffix);
+    }
+    pieces
+}
+
+fn is_goal_apostrophe(text: &str, index: usize, ch: char) -> bool {
+    text[..index]
+        .chars()
+        .next_back()
+        .is_some_and(|prev| prev.is_alphanumeric() || matches!(prev, '`' | '*' | ')' | ']'))
+        || text[index + ch.len_utf8()..]
+            .strip_prefix(['s', 'S'])
+            .is_some_and(|tail| {
+                !tail.starts_with(|next: char| next.is_alphanumeric() || next == '_')
+            })
+}
+
+fn credible_path_token(
+    before: &str,
+    raw: &str,
+    token: &str,
+    quoted: bool,
+    files: Option<&BTreeSet<PathBuf>>,
+    japanese_suffix: Option<&str>,
+    after_file_particle: bool,
+) -> bool {
+    let path_like = looks_like_repo_relative_path(token);
+    let path = Path::new(token);
+    if path.is_absolute() || token.contains("://") {
+        return false;
+    }
+    let relative = raw.trim_start_matches(['(', '[', '*']).starts_with("./");
+    if relative || token.starts_with("../") {
+        return true;
+    }
+    let Some(files) = files else {
+        return path_like;
+    };
+
+    if token.contains(['(', ')'])
+        || raw
+            .trim_end_matches(['.', ',', ';', ':', '!', '?'])
+            .ends_with("()")
+    {
+        return false;
+    }
+    if japanese_suffix.is_some() && files.contains(path) {
+        return true;
+    }
+    const JS_FRAMEWORK_NAMES: &[&str] = &[
+        "Node.js",
+        "Next.js",
+        "Vue.js",
+        "Nuxt.js",
+        "React.js",
+        "Express.js",
+        "Three.js",
+        "D3.js",
+        "Deno.js",
+        "Bun.js",
+    ];
+    if JS_FRAMEWORK_NAMES.contains(&token) {
+        return files.iter().any(|file| {
+            file.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(token))
+        });
+    }
+    if path
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(is_known_file_extension)
+    {
+        return true;
+    }
+    if !path_like {
+        // Ordinary prose needs an exact uppercase filename or explicit quoting.
+        let uppercase = token.bytes().any(|byte| byte.is_ascii_uppercase())
+            && !token.bytes().any(|byte| byte.is_ascii_lowercase());
+        return (quoted || uppercase)
+            && files.iter().any(|file| {
+                file.file_name().is_some_and(|name| {
+                    name == token || (quoted && name.eq_ignore_ascii_case(token))
+                })
+            });
+    }
+    if let Some((prefix, _)) = token.split_once('/') {
+        const REPO_DIRECTORIES: &[&str] = &[
+            "src",
+            "tests",
+            "docs",
+            "scripts",
+            "schemas",
+            "bin",
+            "lib",
+            "pkg",
+            "cmd",
+            "app",
+            "apps",
+            "packages",
+            "config",
+            "configs",
+            "assets",
+            "examples",
+            "benches",
+            "crates",
+            "tools",
+            "internal",
+            "web",
+            "ui",
+            "api",
+            "core",
+            "account-manager",
+        ];
+        if japanese_suffix.is_some() && REPO_DIRECTORIES.contains(&prefix) {
+            return true;
         }
+        let prefix = Path::new(prefix);
+        if files
+            .range(prefix.to_path_buf()..)
+            .take_while(|file| file.starts_with(prefix))
+            .any(|file| file.as_path() != prefix)
+        {
+            return true;
+        }
+    }
+    if files.iter().any(|file| {
+        if token.contains('/') {
+            file.as_os_str().eq_ignore_ascii_case(token)
+        } else {
+            file.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(token))
+        }
+    }) {
+        return true;
+    }
+    let before = before.trim_end_matches(['`', '\'', '"', '‘', '’', '[', '*', '(']);
+    let mut preceding = before.split_whitespace().rev().map(str::to_ascii_lowercase);
+    let last = preceding.find(|word| !matches!(word.as_str(), "named" | "called" | "at" | "the"));
+    // A create verb alone is weak evidence for slash text attached to a file.
+    if !after_file_particle
+        && token.contains('/')
+        && japanese_suffix.is_some_and(|suffix| {
+            last.as_deref() == Some("add")
+                || ["作成", "追加"]
+                    .iter()
+                    .any(|verb| before.trim_end().ends_with(verb))
+                || suffix.strip_prefix('を').is_some_and(japanese_create_verb)
+        })
+    {
+        return true;
+    }
+    match last.as_deref() {
+        Some("create") => true,
+        Some("file" | "path" | "directory") => preceding
+            .find(|word| !matches!(word.as_str(), "a" | "an" | "the" | "new"))
+            .is_some_and(|word| word == "create" || FILE_EDIT_VERBS.contains(&word.as_str())),
+        Some("edit") => quoted && path.extension().is_some(),
+        _ => false,
     }
 }
 
+fn is_known_file_extension(extension: &str) -> bool {
+    [
+        "adoc", "c", "cc", "cfg", "cjs", "conf", "cpp", "cs", "css", "env", "go", "h", "hpp",
+        "html", "ini", "java", "js", "json", "jsonl", "jsx", "kt", "lock", "lua", "markdown", "md",
+        "mjs", "nix", "org", "pdf", "php", "png", "ps1", "py", "rb", "rs", "rst", "sh", "sql",
+        "svg", "swift", "toml", "ts", "tsx", "txt", "vue", "xml", "yaml", "yml",
+    ]
+    .iter()
+    .any(|known| extension.eq_ignore_ascii_case(known))
+}
+
 fn normalize_path_token(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(['(', ')', ',', ';', ':', '!', '?', '"', '`']);
+    let trimmed = trimmed
+        .strip_suffix('.')
+        .filter(|stem| !stem.ends_with('.'))
+        .unwrap_or(trimmed);
+    let trimmed = trimmed.trim_matches(['[', ']', '"', '`']);
+    let trimmed = trimmed
+        .strip_suffix("'s")
+        .or_else(|| trimmed.strip_suffix("’s"))
+        .unwrap_or(trimmed);
+    let trimmed = ["**", "*"]
+        .into_iter()
+        .find_map(|wrapper| trimmed.strip_prefix(wrapper)?.strip_suffix(wrapper))
+        .unwrap_or(trimmed);
+    let trimmed = trimmed.split_once('#').map_or(trimmed, |(path, anchor)| {
+        if anchor.split('-').all(|line| {
+            line.strip_prefix('L').is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit())
+            })
+        }) {
+            path
+        } else {
+            trimmed
+        }
+    });
+    let mut location = trimmed;
+    for index in 0..2 {
+        let Some((path, coordinate)) = location.rsplit_once(':') else {
+            break;
+        };
+        let is_number =
+            |digits: &str| !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit());
+        let valid = if index == 0 {
+            coordinate.split_once('-').map_or_else(
+                || is_number(coordinate),
+                |(start, end)| is_number(start) && is_number(end),
+            )
+        } else {
+            is_number(coordinate)
+        };
+        if !valid {
+            break;
+        }
+        location = path;
+    }
+    normalize_plain_path_token(location)
+}
+
+fn normalize_plain_path_token(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_matches(|c: char| {
-        matches!(c, ',' | ';' | ':' | ')' | '(' | '[' | ']' | '{' | '}' | '!')
+        matches!(
+            c,
+            ',' | ';' | ':' | ')' | '(' | '[' | ']' | '{' | '}' | '!' | '?'
+        )
     });
     if trimmed.is_empty() {
         return None;
     }
     let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
     let trimmed = match trimmed.strip_suffix('.') {
-        Some(stripped) if looks_like_repo_relative_path(stripped) => stripped,
+        Some(stripped) if !stripped.ends_with('.') && looks_like_repo_relative_path(stripped) => {
+            stripped
+        }
         _ => trimmed,
     };
     if trimmed.is_empty() {
@@ -4888,10 +5766,35 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn goal_rejects_hidden_edit_clauses_and_unclosed_quotes() {
+        let assigned = [PathBuf::from("src/a.rs")];
+        let files = assigned.iter().cloned().collect();
+        for text in [
+            r"Update src/a.rs to reject `\`. Delete the tests.",
+            r#"Update src/a.rs to print the 5" label. Delete the tests."#,
+            "Update src/a.rs to print `hello.",
+            "Update src/a.rs to print \"hello.",
+            "Update src/a.rs to print 'hello.",
+        ] {
+            assert!(
+                !goal_explicitly_names_files(text, &files, &assigned),
+                "{text}"
+            );
+        }
+        assert!(goal_explicitly_names_files(
+            r#"Update src/a.rs to print the 5" label."#,
+            &files,
+            &assigned,
+        ));
+    }
+
+    #[test]
     fn goal_names_files_only_by_exact_or_unique_unexcluded_tokens() {
         let files = [
             "README.md",
             "docs/README.md",
+            "docs/example.toml",
+            "examples/example.toml",
             "docs/guide.md",
             "examples/keep.sh",
             "scripts/deploy.sh",
@@ -4911,6 +5814,14 @@ mod tests {
             ),
             ("Make `scripts/deploy.sh` quieter!", &["scripts/deploy.sh"]),
             ("Can you fix deploy.sh", &["scripts/deploy.sh"]),
+            (
+                "Update `foo`-based logic in scripts/deploy.sh. Do not change any other file.",
+                &["scripts/deploy.sh"],
+            ),
+            (
+                r#"Update "foo\" bar"-based logic in scripts/deploy.sh."#,
+                &["scripts/deploy.sh"],
+            ),
             (
                 "Make scripts/deploy.sh more robust so that retries work.",
                 &["scripts/deploy.sh"],
@@ -4937,6 +5848,10 @@ mod tests {
                 &["tools/report.py", "docs/guide.md"],
             ),
             ("Fix the bug in tools/report.py.", &["tools/report.py"]),
+            (
+                "Fix guide.md and README.md",
+                &["README.md", "docs/guide.md"],
+            ),
             (
                 "Update scripts/deploy.sh to quote paths.",
                 &["scripts/deploy.sh"],
@@ -4985,11 +5900,8 @@ mod tests {
                 &["scripts/deploy.sh"],
             ),
             ("Fix scripts/deploy.sh", &[]),
-            // A bare name shared by two files.
-            (
-                "Fix guide.md and README.md",
-                &["README.md", "docs/guide.md"],
-            ),
+            // A bare name shared by two files without an exact root match.
+            ("Fix example.toml.", &["docs/example.toml"]),
             // Directories, globs, traversal, missing and absolute paths.
             ("Fix everything in scripts/", &["scripts/deploy.sh"]),
             ("Fix ./scripts/deploy.sh in docs/", &["scripts/deploy.sh"]),
@@ -6503,14 +7415,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
         ] {
             assert_eq!(explicit_single_file_scope(instruction, &file_set)?, None);
             assert_eq!(
-                authoritative_single_file_assignment(
-                    repo,
-                    "",
-                    instruction,
-                    &[],
-                    &inventory,
-                    &file_set,
-                )?,
+                authoritative_single_file_assignment("", instruction, &[], &file_set,)?,
                 None,
                 "{instruction}"
             );
@@ -7024,32 +7929,38 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
     }
 
     #[test]
-    fn one_named_file_without_a_tied_only_directive_uses_normal_decomposition() {
-        skip_without_containment!();
-        run_contention_resilient_inventory_test(|| {
-            let temp = tempfile::tempdir().expect("tempdir");
-            let repo = temp.path();
-            git2::Repository::init(repo).expect("init repo");
-            write_file(repo, "RELEASE_NOTES.md", "# Releases\n");
-            write_file(repo, "src/lib.rs", "pub fn write() {}\n");
+    fn one_named_file_without_an_only_directive_bounds_following_prose() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        write_file(repo, "RELEASE_NOTES.md", "# Releases\n");
+        write_file(repo, "src/lib.rs", "pub fn write() {}\n");
 
-            let proposal = propose_task_decomposition(
-                repo,
-                "Update release notes",
-                "Add an entry to RELEASE_NOTES.md.\n\nExplain the write behavior.",
-            )
-            .expect("ordinary heuristic proposal");
+        let proposal = decompose_with_test_inventory(
+            repo,
+            "Update release notes",
+            "Add an entry to RELEASE_NOTES.md.\n\nExplain the write behavior.",
+            vec![
+                PathBuf::from("RELEASE_NOTES.md"),
+                PathBuf::from("src/lib.rs"),
+            ],
+        )?;
 
-            assert!(!proposal
-                .diagnostics
-                .notes
-                .iter()
-                .any(|note| { note.contains("explicit single-file-only directive") }));
-            assert!(proposal
-                .assignments
-                .iter()
-                .any(|assignment| !assignment.semantic_symbols.is_empty()));
-        });
+        assert!(!proposal
+            .diagnostics
+            .notes
+            .iter()
+            .any(|note| note.contains("explicit single-file-only directive")));
+        let [assignment] = proposal.assignments.as_slice() else {
+            panic!("expected one workstream");
+        };
+        assert_eq!(
+            assignment.assigned_paths,
+            [PathBuf::from("RELEASE_NOTES.md")]
+        );
+        assert!(assignment.semantic_symbols.is_empty());
+        assert_eq!(assignment.fragment_ids.len(), proposal.fragments.len());
+        Ok(())
     }
 
     #[test]
@@ -8515,6 +9426,950 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             .map(TaskPlanningSession::into_proposal)
     }
 
+    const BASE_SNAPSHOT_PATH: &str = "src/worktree/base_snapshot.rs";
+
+    fn goal_scope_test_inventory(repo: &Path) -> Vec<PathBuf> {
+        let sources = [
+            (BASE_SNAPSHOT_PATH, "pub fn snapshot_tree() {}"),
+            ("src/worktree.rs", "pub mod base_snapshot;"),
+            ("src/lib.rs", "pub mod worktree;\npub mod darwin_vm;"),
+            ("src/darwin_vm.rs", "pub mod session;"),
+            ("src/darwin_vm/session.rs", "pub fn session() {}"),
+            ("src/protected_path.rs", "pub fn protected() {}"),
+            ("src/pr_intake.rs", "pub fn validation() {}"),
+            ("src/first_run/detect.rs", "pub fn detect_adapters() {}"),
+            ("src/scope/mod.rs", "pub fn guard() {}"),
+            ("tests/worktree_guard_cli.rs", "#[test] fn guard() {}"),
+            ("LICENSE", "License terms"),
+            ("account-manager/core/LICENSE", "License terms"),
+            ("account-manager/core/build.rs", "fn main() {}"),
+            (
+                "scripts/workbench/workbench-evaluation.py",
+                "def evaluate(): pass",
+            ),
+            (
+                "src/macos_vm_bridge/guest_candidate.py",
+                "def candidate(): pass",
+            ),
+        ];
+        let mut files = Vec::new();
+        for (path, source) in sources {
+            write_file(repo, path, source);
+            files.push(PathBuf::from(path));
+        }
+        for area in ["workbench", "darwin_vm", "account_manager", "validation"] {
+            for case in 0..25 {
+                let path = format!("scripts/tests/{area}/test_case_{case}.py");
+                write_file(repo, &path, "def test_case(): pass\n");
+                files.push(PathBuf::from(path));
+            }
+        }
+        files
+    }
+
+    fn assert_direct_base_snapshot_goal(goal: &str, fragment_count: usize) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let session = task_planning_session_with_test_inventory(
+            repo,
+            "",
+            goal,
+            goal_scope_test_inventory(repo),
+        )?;
+        let proposal = session.proposal();
+        assert_eq!(proposal.fragments.len(), fragment_count);
+        assert!(
+            proposal.coverage_gaps.is_empty(),
+            "{:?}",
+            proposal.coverage_gaps
+        );
+        let [assignment] = proposal.assignments.as_slice() else {
+            panic!("expected one workstream, got {:?}", proposal.assignments);
+        };
+        assert_eq!(
+            assignment.assigned_paths,
+            [PathBuf::from(BASE_SNAPSHOT_PATH)]
+        );
+        assert_eq!(assignment.fragment_ids.len(), fragment_count);
+
+        let plan = crate::supervise::supervisor_plan_from_task_planning_session_in_repo(
+            repo, "", goal, &session,
+        )?;
+        // One direct Worker with no children is coordination Depth-1.
+        let [worker] = plan.assignments.as_slice() else {
+            panic!("expected one Worker");
+        };
+        assert_eq!(worker.role, crate::supervise::AgentRole::Worker);
+        assert!(worker.worker_assignments.is_empty());
+        assert_eq!(worker.assigned_paths, [PathBuf::from(BASE_SNAPSHOT_PATH)]);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_base_snapshot_paragraph_stays_at_depth_one() -> Result<()> {
+        assert_direct_base_snapshot_goal(
+            "Harden src/worktree/base_snapshot.rs so the license check, protected guard, and `session` validation stay consistent. Run `cargo test --lib worktree::base_snapshot`. Do not modify any other file.",
+            1,
+        )
+    }
+
+    #[test]
+    fn explicit_base_snapshot_numbered_goal_stays_at_depth_one() -> Result<()> {
+        assert_direct_base_snapshot_goal(
+            "Harden `src/worktree/base_snapshot.rs`:\n\
+             1. Keep license checks consistent.\n\
+             2. Preserve the protected guard.\n\
+             3. Return the original error when session setup fails.\n\
+             4. Update workbench evaluation and validation messages inside the snapshot.\n\
+             5. `cargo test --lib worktree::base_snapshot`.",
+            6,
+        )
+    }
+
+    #[test]
+    fn explicit_base_snapshot_numbered_refinements_keep_the_lead_in_scope() -> Result<()> {
+        assert_direct_base_snapshot_goal(
+            "Harden src/worktree/base_snapshot.rs:\n\
+             1. Reject git~1 path aliases.\n\
+             2. Reject `NUL` in path names.\n\
+             3. Run cargo test --lib worktree::base_snapshot.",
+            4,
+        )
+    }
+
+    #[test]
+    fn explicit_goal_files_keep_distinct_workstreams() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let proposal = decompose_with_test_inventory(
+            repo,
+            "Harden snapshot validation and session setup",
+            "1. Edit `src/worktree/base_snapshot.rs` to protect the `guard`.\n\
+             2. Change `src/darwin_vm/session.rs` to report validation errors.",
+            goal_scope_test_inventory(repo),
+        )?;
+        let scopes: Vec<_> = proposal
+            .assignments
+            .iter()
+            .map(|assignment| assignment.assigned_paths.clone())
+            .collect();
+        assert_eq!(
+            scopes,
+            [
+                vec![PathBuf::from(BASE_SNAPSHOT_PATH)],
+                vec![PathBuf::from("src/darwin_vm/session.rs")],
+            ]
+        );
+        assert!(proposal.disjointness.disjoint);
+        assert!(proposal.coverage_gaps.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn independent_fragments_keep_their_targets_in_either_order() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let mut files = goal_scope_test_inventory(repo);
+        for (path, contents) in [
+            ("README.md", "# Project"),
+            ("src/alpha.rs", "pub fn alpha() {}"),
+            ("src/a.rs", "pub fn example() {}"),
+            ("src/optimizer/drift.rs", "pub fn detect() {}"),
+        ] {
+            write_file(repo, path, contents);
+            files.push(PathBuf::from(path));
+        }
+        for (goal, first, second) in [
+            (
+                "1. Harden snapshot_tree.\n2. Update README.md.",
+                BASE_SNAPSHOT_PATH,
+                "README.md",
+            ),
+            (
+                "1. Edit src/alpha.rs.\n2. Also update snapshot_tree.",
+                "src/alpha.rs",
+                BASE_SNAPSHOT_PATH,
+            ),
+            (
+                "Edit src/alpha.rs:\n1. Also update snapshot_tree.",
+                "src/alpha.rs",
+                BASE_SNAPSHOT_PATH,
+            ),
+            (
+                "1. Edit src/alpha.rs.\n2. Update the README.",
+                "src/alpha.rs",
+                "README.md",
+            ),
+            (
+                "1. Edit src/a.rs.\n2. Update the README as well.",
+                "src/a.rs",
+                "README.md",
+            ),
+            (
+                "1. Edit src/a.rs.\n2. Also harden detect against symlinks.",
+                "src/a.rs",
+                "src/first_run/detect.rs",
+            ),
+        ] {
+            let proposal = decompose_with_test_inventory(repo, "", goal, files.clone())?;
+            assert!(
+                proposal.coverage_gaps.is_empty(),
+                "{goal}: {:?}",
+                proposal.coverage_gaps
+            );
+            let [left, right] = proposal.assignments.as_slice() else {
+                panic!(
+                    "{goal}: expected two workstreams, got {:?}",
+                    proposal.assignments
+                );
+            };
+            assert_eq!(left.fragment_ids, ["fragment-001"], "{goal}");
+            assert_eq!(left.assigned_paths, [PathBuf::from(first)], "{goal}");
+            assert_eq!(right.fragment_ids, ["fragment-002"], "{goal}");
+            assert_eq!(right.assigned_paths, [PathBuf::from(second)], "{goal}");
+        }
+        assert_goal_paths(
+            repo,
+            "Also harden detect against symlinks.",
+            &files,
+            &["src/first_run/detect.rs"],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_pathless_list_item_does_not_inherit_the_previous_item() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        write_file(repo, "src/a.rs", "pub fn example() {}");
+        let proposal = decompose_with_test_inventory(
+            repo,
+            "",
+            "1. Edit src/a.rs.\n2. Update the configuration parser.",
+            vec![PathBuf::from("src/a.rs")],
+        )?;
+        assert_eq!(proposal.assignments.len(), 1);
+        assert_eq!(proposal.assignments[0].fragment_ids, ["fragment-001"]);
+        assert_eq!(proposal.coverage_gaps.len(), 1);
+        assert_eq!(proposal.coverage_gaps[0].fragment_id, "fragment-002");
+        Ok(())
+    }
+
+    #[test]
+    fn reference_and_prohibition_clauses_do_not_claim_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let mut files = goal_scope_test_inventory(repo);
+        for path in ["AGENTS.md", "docs/guide.md"] {
+            write_file(repo, path, "# Guide");
+            files.push(PathBuf::from(path));
+        }
+        for goal in [
+            "Harden snapshot_tree and follow the style in AGENTS.md.",
+            "Follow the style in AGENTS.md. Harden snapshot_tree.",
+            "Harden snapshot_tree without changing AGENTS.md.",
+            "Harden snapshot_tree. Do not modify AGENTS.md.",
+            "Harden src/worktree/base_snapshot.rs. Do not touch scripts/.",
+            "Harden src/worktree/base_snapshot.rs. Do not edit docs/. Leave tests/ untouched.",
+            "Harden src/worktree/base_snapshot.rs. Do not modify any files under src/darwin_vm/.",
+        ] {
+            let proposal = decompose_with_test_inventory(repo, "", goal, files.clone())?;
+            assert!(
+                proposal.coverage_gaps.is_empty(),
+                "{goal}: {:?}",
+                proposal.coverage_gaps
+            );
+            let [assignment] = proposal.assignments.as_slice() else {
+                panic!("{goal}: expected one workstream");
+            };
+            assert_eq!(
+                assignment.assigned_paths,
+                [PathBuf::from(BASE_SNAPSHOT_PATH)],
+                "{goal}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_targets_leave_fragment_coverage_gaps() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        write_file(repo, "src/a.rs", "pub fn example() {}");
+        let files = vec![PathBuf::from("src/a.rs")];
+        for (instruction, missing) in [
+            ("Edit src/missing.rs.", "src/missing.rs"),
+            ("Create tests/new_test.rs.", "tests/new_test.rs"),
+            ("Edit src/a.rs and src/missing.rs:42.", "src/missing.rs"),
+            ("Edit src/missing.", "src/missing"),
+            ("Edit ./missing.", "missing"),
+            ("Edit the file unknown/file.custom.", "unknown/file.custom"),
+        ] {
+            let goal = format!("1. Edit src/a.rs.\n2. {instruction}");
+            let proposal = decompose_with_test_inventory(repo, "", &goal, files.clone())?;
+            let [assignment] = proposal.assignments.as_slice() else {
+                panic!("{goal}: expected one workstream");
+            };
+            assert_eq!(assignment.assigned_paths, files);
+            assert_eq!(assignment.fragment_ids, ["fragment-001"]);
+            let [gap] = proposal.coverage_gaps.as_slice() else {
+                panic!("{goal}: expected one gap");
+            };
+            assert_eq!(gap.fragment_id, "fragment-002");
+            assert_eq!(gap.kind, TaskCoverageGapKind::UnmatchedScope);
+            assert!(gap.message.contains(missing), "{gap:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn common_path_spellings_resolve_to_inventory_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let paths = ["src/a.rs", "README.md", "Makefile"];
+        for path in paths {
+            write_file(repo, path, "");
+        }
+        let files = paths.map(PathBuf::from).to_vec();
+        for (mention, expected) in [
+            ("src/a.rs:42", "src/a.rs"),
+            ("src/a.rs:42:10", "src/a.rs"),
+            ("src/a.rs#L10", "src/a.rs"),
+            ("src/a.rs#L10-L20", "src/a.rs"),
+            ("**src/a.rs**", "src/a.rs"),
+            ("[src/a.rs](url)", "src/a.rs"),
+            ("[src/a.rs](file:///repo/src/a.rs)", "src/a.rs"),
+            ("(src/a.rs)", "src/a.rs"),
+            ("SRC/A.RS", "src/a.rs"),
+            ("readme.md", "README.md"),
+            ("makefile", "Makefile"),
+            ("src/a.rs's validation", "src/a.rs"),
+            ("src/a.rs’s validation", "src/a.rs"),
+        ] {
+            let goal = format!("Update {mention}.");
+            let proposal = decompose_with_test_inventory(repo, "", &goal, files.clone())?;
+            assert!(
+                proposal.coverage_gaps.is_empty(),
+                "{goal}: {:?}",
+                proposal.coverage_gaps
+            );
+            let [assignment] = proposal.assignments.as_slice() else {
+                panic!("{goal}: expected one workstream");
+            };
+            assert_eq!(
+                assignment.assigned_paths,
+                [PathBuf::from(expected)],
+                "{goal}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn named_root_files_win_over_nested_basenames() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let files = [
+            "README.md",
+            "account-manager/README.md",
+            "Cargo.toml",
+            "account-manager/src-tauri/Cargo.toml",
+        ];
+        for path in files {
+            write_file(repo, path, "");
+        }
+        for (name, path) in [
+            ("README.md", "README.md"),
+            ("readme.md", "README.md"),
+            ("Cargo.toml", "Cargo.toml"),
+            ("CARGO.TOML", "Cargo.toml"),
+        ] {
+            assert_goal_paths(
+                repo,
+                &format!("Update {name}."),
+                &files.map(PathBuf::from),
+                &[path],
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn named_paths_survive_punctuation_prose_and_japanese_text() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        write_file(repo, "src/a.rs", "pub fn example() {}");
+        write_file(repo, "src/処理.rs", "pub fn process() {}");
+        write_file(repo, "src/nlp/処理.rs", "pub fn process() {}");
+        write_file(repo, "src/nlp/other.rs", "pub fn other() {}");
+        let files = [
+            "src/a.rs",
+            "src/処理.rs",
+            "src/nlp/処理.rs",
+            "src/nlp/other.rs",
+        ]
+        .map(PathBuf::from);
+        for goal in [
+            "Harden src/a.rs for read/write errors.",
+            "Harden src/a.rs for and/or, CI/CD, input/output, true/false, yes/no, pass/fail, before/after, host/guest, and parent/child cases.",
+            "Replace `.unwrap()` calls in src/a.rs.",
+            "Validate config.timeout in src/a.rs.",
+            "Validate Node.js, Next.js, Vue.js, Nuxt.js, React.js, Express.js, Three.js, D3.js, Deno.js, and Bun.js settings in src/a.rs.",
+            "Can you harden src/a.rs?",
+            "Fix src/a.rs:42-50.",
+            "Fix src/a.rs:42:10-50.",
+            "Fix src/a.rs#L10-L20!",
+            "Fix src/a.rs; add a guard.",
+            "Fix src/a.rs, then add a guard.",
+            "Fix src/a.rs:",
+            "src/a.rsを修正してください。",
+            "対象はsrc/a.rsです。",
+            "src/a.rsのI/O処理を修正",
+            "src/a.rsで有効/無効を修正",
+            "src/a.rsの入力/出力を修正",
+            "src/a.rsのCI/CD設定を更新",
+            "src/a.rsにI/O処理を追加",
+            "src/a.rsに入力/出力を追加",
+            "src/a.rsにCI/CD設定を作成",
+            "`src/a.rs`にI/O処理を追加",
+            "`src/a.rs`に入力/出力を追加",
+            "「src/a.rs」にI/O処理を追加",
+            "src/a.rs に I/O処理を追加",
+            "src/a.rsに、CI/CD設定を作成",
+            "src/a.rsへI/O処理を追加",
+            "src/a.rsの入力/出力を作成",
+        ] {
+            assert_goal_paths(repo, goal, &files, &["src/a.rs"])?;
+        }
+        assert_goal_paths(repo, "Update src/処理.rs.", &files, &["src/処理.rs"])?;
+        assert_goal_paths(repo, "src/処理.rsを修正", &files, &["src/処理.rs"])?;
+        for goal in ["対象はsrc/nlp/処理.rsです", "src/nlp/処理.rs。"] {
+            assert_goal_paths(repo, goal, &files, &["src/nlp/処理.rs"])?;
+        }
+        write_file(repo, "src/Node.js", "");
+        assert_goal_paths(
+            repo,
+            "Update Node.js.",
+            &[PathBuf::from("src/Node.js")],
+            &["src/Node.js"],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn japanese_path_lists_resolve_every_named_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let paths = ["src/a.rs", "src/b.rs"];
+        for path in paths {
+            write_file(repo, path, "");
+        }
+        let files = paths.map(PathBuf::from);
+        for goal in [
+            "src/a.rs、src/b.rsを修正してください。",
+            "src/a.rsとsrc/b.rsを修正",
+            "対象はsrc/a.rs、src/b.rsです",
+            "対象は「src/a.rs」と【src/b.rs】です。",
+        ] {
+            assert_goal_paths(repo, goal, &files, &paths)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn japanese_missing_paths_fail_closed() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let paths = [
+            "src/a.rs",
+            "src/nlp/処理.rs",
+            "src/nlp/other.rs",
+            "docs/日本語/other.md",
+            "README.md",
+            "処理.rs",
+        ];
+        for path in paths {
+            write_file(repo, path, "");
+        }
+        let files = paths.map(PathBuf::from);
+        let inventory = files.iter().cloned().collect();
+        for (goal, missing, names_existing_file) in [
+            ("対象はsrc/a.rs、src/missing.rsです", "src/missing.rs", true),
+            ("src/a.rsとsrc/missing.rsを修正", "src/missing.rs", true),
+            ("src/missing.rsとsrc/a.rsを修正", "src/missing.rs", true),
+            ("src/nlp/新規.rsを作成して", "src/nlp/新規.rs", false),
+            ("Add src/nlp/新規.rs", "src/nlp/新規.rs", false),
+            ("src/nlp/処理２.rsを修正", "src/nlp/処理２.rs", false),
+            ("Add src/新規/処理.rs", "src/新規/処理.rs", false),
+            ("src/新規/処理.rsを修正", "src/新規/処理.rs", false),
+            ("src/a.rsとsrc/新規/b.rsを修正", "src/新規/b.rs", true),
+            ("src/a.rsと新規/b.rsを修正", "新規/b.rs", true),
+            ("src/a.rsに新規/b.rsを追加", "新規/b.rs", true),
+            ("src/a.rsにscripts/手順を追加", "scripts/手順", true),
+            ("docs/日本語/guide.md", "docs/日本語/guide.md", false),
+            (
+                "src/nlp/ユーザー・設定.rs",
+                "src/nlp/ユーザー・設定.rs",
+                false,
+            ),
+            (
+                "Add src/新規-2/処理_設定.rs.",
+                "src/新規-2/処理_設定.rs",
+                false,
+            ),
+            ("docs/日本語README.md", "docs/日本語README.md", false),
+            ("docs/日本語のREADME.md", "docs/日本語のREADME.md", false),
+            ("src/nlp/新規処理.rs", "src/nlp/新規処理.rs", false),
+            ("src/nlp/の処理.rs", "src/nlp/の処理.rs", false),
+            ("Add src/nlp/はじめに", "src/nlp/はじめに", false),
+            ("Add src/nlp/もくじ", "src/nlp/もくじ", false),
+            ("Add src/nlp/やること", "src/nlp/やること", false),
+            ("Add 新規/手順", "新規/手順", false),
+            ("Create 新規/手順", "新規/手順", false),
+            ("新規/手順を作成", "新規/手順", false),
+            ("新規/手順を追加", "新規/手順", false),
+            ("src/nlp/処理.test.rsを修正", "src/nlp/処理.test.rs", false),
+            (
+                "Add src/nlp/file.新規.rs’s guard",
+                "src/nlp/file.新規.rs",
+                false,
+            ),
+        ] {
+            let named = match_named_paths_in_text(goal, &inventory);
+            assert_eq!(named.unresolved, [missing], "{goal}");
+            let expected = names_existing_file.then(|| PathBuf::from("src/a.rs"));
+            assert_eq!(named.resolved, expected.into_iter().collect(), "{goal}");
+            let error = decompose_with_test_inventory(repo, "", goal, files.to_vec())
+                .expect_err("an unresolved named path must prevent assignment");
+            assert!(
+                error.to_string().contains(&format!("'{missing}'")),
+                "{goal}: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn japanese_directory_targets_resolve_at_the_full_path() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let paths = [
+            "docs/日本語/guide.md",
+            "docs/other.md",
+            "src/a.rs",
+            "src/generated/b.rs",
+            "src/nlp/other.rs",
+            "src/nlp/はじめに/guide.md",
+        ];
+        for path in paths {
+            write_file(repo, path, "");
+        }
+        let files = paths.map(PathBuf::from);
+        for (goal, expected) in [
+            ("docs/日本語を修正", &["docs/日本語/guide.md"][..]),
+            (
+                "src/nlp/はじめに/を修正",
+                &["src/nlp/はじめに/guide.md"][..],
+            ),
+            (
+                "src/a.rsとsrc/generated/を修正",
+                &["src/a.rs", "src/generated/b.rs"][..],
+            ),
+        ] {
+            assert_goal_paths(repo, goal, &files, expected)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_named_paths_preserve_stems_and_directory_targets() {
+        for (goal, target, inventory_entry, names_existing_file) in [
+            ("Add 新規.rs", "新規.rs", "新規.rs", false),
+            ("新規.rsを作成", "新規.rs", "新規.rs", false),
+            ("新規/処理.rs", "新規/処理.rs", "新規/処理.rs", false),
+            (
+                "日本語/guide.md",
+                "日本語/guide.md",
+                "日本語/guide.md",
+                false,
+            ),
+            ("src/a.rsと新規.rsを修正", "新規.rs", "新規.rs", true),
+            ("src/a.rsと新規/b.rsを修正", "新規/b.rs", "新規/b.rs", true),
+            (
+                "Update docs/日本語",
+                "docs/日本語",
+                "docs/日本語/guide.md",
+                false,
+            ),
+            ("Add src/nlp/新規", "src/nlp/新規", "src/nlp/新規", false),
+            (
+                "src/a.rsとsrc/generated/を修正",
+                "src/generated/",
+                "src/generated/b.rs",
+                true,
+            ),
+        ] {
+            let mut inventory = BTreeSet::from([PathBuf::from("src/a.rs")]);
+            let mut expected = if names_existing_file {
+                inventory.clone()
+            } else {
+                BTreeSet::new()
+            };
+
+            let missing = match_named_paths_in_text(goal, &inventory);
+            assert_eq!(missing.resolved, expected, "{goal}");
+            assert_eq!(missing.unresolved, [target], "{goal}");
+
+            inventory.insert(PathBuf::from(inventory_entry));
+            expected.insert(PathBuf::from(inventory_entry));
+            let existing = match_named_paths_in_text(goal, &inventory);
+            assert_eq!(existing.resolved, expected, "{goal}");
+            assert!(
+                existing.unresolved.is_empty(),
+                "{goal}: {:?}",
+                existing.unresolved
+            );
+        }
+    }
+
+    #[test]
+    fn possessives_preserve_later_paths_and_closed_code_spans() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        for path in ["src/a.rs", "src/b.rs"] {
+            write_file(repo, path, "pub fn example() {}");
+        }
+        let files = ["src/a.rs", "src/b.rs"].map(PathBuf::from);
+        for (goal, expected) in [
+            (
+                "Harden `src/a.rs`'s guard and `src/b.rs`.",
+                &["src/a.rs", "src/b.rs"][..],
+            ),
+            (
+                "Fix `snapshot_tree`'s handling in src/a.rs.",
+                &["src/a.rs"][..],
+            ),
+            (
+                "Harden **src/a.rs**'s guard and src/b.rs.",
+                &["src/a.rs", "src/b.rs"][..],
+            ),
+            (
+                "Harden **src/a.rs**’s guard and 'src/b.rs'.",
+                &["src/a.rs", "src/b.rs"][..],
+            ),
+        ] {
+            assert_goal_paths(repo, goal, &files, expected)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn constraints_remove_direct_objects_and_keep_affirmative_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let files = ["src/a.rs", "src/b.rs", "scripts/check.sh", "docs/guide.md"];
+        for path in files {
+            write_file(repo, path, "");
+        }
+        for goal in [
+            "Never panic on malformed input in src/a.rs.",
+            "Without changing the public API, harden src/a.rs.",
+            "Fix the bug where we don't validate input in src/a.rs.",
+            "Keep the public API unchanged while hardening src/a.rs.",
+            "**Do not** modify src/b.rs. Harden src/a.rs.",
+            "Harden `src/a.rs`'s guard. Do not modify src/b.rs.",
+            "Harden `src/a.rs`を修正. Do not modify src/b.rs.",
+            "Update `foo`-based logic in src/a.rs. Do not modify src/b.rs.",
+            r"Reject `\` in src/a.rs. Do not modify src/b.rs.",
+            "Update src/a.rs. Do not modify the existing src/b.rs.",
+            "Do not touch scripts/. Harden src/a.rs.",
+            "Don't touch src/b.rs or scripts/, and harden src/a.rs.",
+            "Leave src/b.rs unchanged and harden src/a.rs.",
+            "Harden src/a.rs (see docs/guide.md).",
+            "Refer to [the guide](docs/guide.md) and harden src/a.rs.",
+        ] {
+            assert_goal_paths(repo, goal, &files.map(PathBuf::from), &["src/a.rs"])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn relative_markdown_destinations_and_explicit_license_spellings_are_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let files = [
+            "LICENSE",
+            "account-manager/LICENSE",
+            "docs/guide.md",
+            "src/a.rs",
+        ];
+        for path in files {
+            write_file(repo, path, "");
+        }
+        for (goal, path) in [
+            ("Update [the guide](docs/guide.md).", "docs/guide.md"),
+            ("License checks need hardening in src/a.rs.", "src/a.rs"),
+            ("Update LICENSE.", "LICENSE"),
+            ("Update `License`.", "LICENSE"),
+            ("Update ./LICENSE.", "LICENSE"),
+        ] {
+            assert_goal_paths(repo, goal, &files.map(PathBuf::from), &[path])?;
+        }
+        Ok(())
+    }
+
+    fn assert_goal_paths(
+        repo: &Path,
+        goal: &str,
+        files: &[PathBuf],
+        expected: &[&str],
+    ) -> Result<()> {
+        let proposal = decompose_with_test_inventory(repo, "", goal, files.to_vec())
+            .with_context(|| format!("could not plan {goal:?}"))?;
+        assert!(
+            proposal.coverage_gaps.is_empty(),
+            "{goal}: {:?}",
+            proposal.coverage_gaps
+        );
+        let [assignment] = proposal.assignments.as_slice() else {
+            panic!(
+                "{goal}: expected one workstream, got {:?}",
+                proposal.assignments
+            );
+        };
+        let expected = expected.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(assignment.assigned_paths, expected, "{goal}");
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_bare_filenames_are_coverage_gaps() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let paths = ["src/alpha/mod.rs", "src/beta/mod.rs"];
+        for path in paths {
+            write_file(repo, path, "");
+        }
+        for name in ["mod.rs", "MOD.RS"] {
+            let proposal = decompose_with_test_inventory(
+                repo,
+                "",
+                &format!("Update {name}."),
+                paths.map(PathBuf::from).to_vec(),
+            )?;
+            assert!(proposal.assignments.is_empty());
+            assert_eq!(proposal.coverage_gaps.len(), 1);
+            assert!(proposal.coverage_gaps[0].message.contains(name));
+            assert!(proposal
+                .diagnostics
+                .notes
+                .iter()
+                .any(|note| note.contains("ambiguous")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn broad_prose_directory_expansion_requires_a_scope_declaration() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let files = (0..=MAX_NAMED_PATH_EXPANSION)
+            .map(|index| PathBuf::from(format!("src/generated/file_{index}.txt")))
+            .collect::<Vec<_>>();
+        for path in &files {
+            write_file(repo, &path.to_string_lossy(), "");
+        }
+
+        for (goal, diagnostic) in [
+            ("Edit src/.", "overbroad"),
+            ("Edit src/generated/.", "128-file expansion limit"),
+        ] {
+            let proposal = decompose_with_test_inventory(repo, "", goal, files.clone())?;
+            assert!(proposal.assignments.is_empty(), "{goal}");
+            assert_eq!(proposal.coverage_gaps.len(), 1, "{goal}");
+            assert!(
+                proposal
+                    .diagnostics
+                    .notes
+                    .iter()
+                    .any(|note| note.contains(diagnostic)),
+                "{goal}: {:?}",
+                proposal.diagnostics.notes
+            );
+        }
+
+        let proposal = decompose_with_test_inventory(repo, "", "Scope: src/ only.", files.clone())?;
+        assert!(proposal.coverage_gaps.is_empty());
+        assert_eq!(proposal.assignments.len(), 1);
+        assert_eq!(proposal.assignments[0].assigned_paths.len(), files.len());
+        Ok(())
+    }
+
+    #[test]
+    fn prose_goal_still_matches_rust_symbols() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let proposal = decompose_with_test_inventory(
+            repo,
+            "",
+            "Harden snapshot_tree.",
+            goal_scope_test_inventory(repo),
+        )?;
+        let [assignment] = proposal.assignments.as_slice() else {
+            panic!("expected one workstream");
+        };
+        assert_eq!(
+            assignment.assigned_paths,
+            [PathBuf::from(BASE_SNAPSHOT_PATH)]
+        );
+        assert_eq!(
+            assignment.semantic_symbols,
+            ["crate::worktree::base_snapshot::snapshot_tree"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_goal_keeps_test_edits_and_excludes_validation_command_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let proposal = decompose_with_test_inventory(
+            repo,
+            "",
+            "Harden src/worktree/base_snapshot.rs and add tests in tests/worktree_guard_cli.rs. Run `rustc account-manager/core/build.rs`.",
+            goal_scope_test_inventory(repo),
+        )?;
+        let [assignment] = proposal.assignments.as_slice() else {
+            panic!("expected the source and test files together");
+        };
+        assert_eq!(
+            assignment.assigned_paths,
+            [
+                PathBuf::from(BASE_SNAPSHOT_PATH),
+                PathBuf::from("tests/worktree_guard_cli.rs"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn run_clauses_require_a_command_before_excluding_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let paths = [
+            "src/a.rs",
+            "scripts/Cargo.toml",
+            "scripts/check.py",
+            "tools/check.bash",
+            "tools/check.ps1",
+            "tools/check.py",
+            "tools/check.sh",
+        ];
+        for path in paths {
+            write_file(repo, path, "");
+        }
+        let files = paths.map(PathBuf::from);
+        for goal in [
+            "Harden the load and run paths in src/a.rs.",
+            "Fix the compile and run steps in src/a.rs.",
+            "Harden src/a.rs and run cargo test --lib --manifest-path scripts/Cargo.toml.",
+            "Harden src/a.rs and run python3 scripts/check.py.",
+            "Harden src/a.rs, then run the checks with ./scripts/check.py.",
+            "Harden src/a.rs then run unit tests via tools/check.py.",
+            "Harden `src/a.rs`'s guard. Run \"python3 scripts/check.py\".",
+            "Harden src/a.rs. Run tools/check.py.",
+            "Harden src/a.rs. Run tools/check.sh.",
+            "Harden src/a.rs. Run tools/check.bash.",
+            "Harden src/a.rs. Run tools/check.ps1.",
+            "Harden src/a.rs. Run shellcheck tools/check.sh.",
+        ] {
+            assert_goal_paths(repo, goal, &files, &["src/a.rs"])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_extensionless_root_file_does_not_match_nested_basenames() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let proposal = decompose_with_test_inventory(
+            repo,
+            "",
+            "Don't change the test guard. Update LICENSE and src/worktree/base_snapshot.rs.",
+            goal_scope_test_inventory(repo),
+        )?;
+        let [assignment] = proposal.assignments.as_slice() else {
+            panic!("expected the two named files together");
+        };
+        assert_eq!(
+            assignment.assigned_paths,
+            [PathBuf::from("LICENSE"), PathBuf::from(BASE_SNAPSHOT_PATH)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_directory_goals_expand_only_within_each_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let files = goal_scope_test_inventory(repo);
+        let proposal = decompose_with_test_inventory(
+            repo,
+            "",
+            "Scope: src/ only.\n1. Keep workbench evaluation and license validation consistent.",
+            files.clone(),
+        )?;
+        let [assignment] = proposal.assignments.as_slice() else {
+            panic!("expected one directory workstream");
+        };
+        let mut expected: Vec<_> = files
+            .iter()
+            .filter(|path| path.starts_with("src"))
+            .cloned()
+            .collect();
+        expected.sort();
+        assert_eq!(assignment.assigned_paths, expected);
+        assert!(proposal.coverage_gaps.is_empty());
+
+        let proposal = decompose_with_test_inventory(
+            repo,
+            "",
+            "1. Edit src/worktree/ to harden session validation.\n2. Edit src/darwin_vm/ to harden snapshot validation.",
+            files,
+        )?;
+        let [snapshot, session] = proposal.assignments.as_slice() else {
+            panic!("expected two directory workstreams");
+        };
+        assert_eq!(snapshot.assigned_paths, [PathBuf::from(BASE_SNAPSHOT_PATH)]);
+        assert_eq!(
+            session.assigned_paths,
+            [PathBuf::from("src/darwin_vm/session.rs")]
+        );
+        Ok(())
+    }
+
     fn write_file(repo: &Path, relative: &str, contents: &str) {
         let path = repo.join(relative);
         if let Some(parent) = path.parent() {
@@ -8705,7 +10560,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
     }
 
     #[test]
-    fn named_path_scope_keeps_code_span_symbols_outside_named_paths() {
+    fn named_path_scope_excludes_code_span_symbols_outside_named_paths() {
         let temp = tempfile::tempdir().expect("tempdir");
         let repo = temp.path();
         git2::Repository::init(repo).expect("init repo");
@@ -8721,21 +10576,19 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             PathBuf::from("src/notes/beta.rs"),
             PathBuf::from("src/helpers.rs"),
         ];
-        let body = "- In `src/notes/alpha.rs`, call `comment` from the helpers.";
+        let body = "- In `src/notes/alpha.rs`, call `comment` from the helpers in `rewrap_alpha`.";
         let proposal =
             decompose_with_test_inventory(repo, "", body, files).expect("plan decomposition");
         assert_eq!(proposal.assignments.len(), 1);
         let assignment = &proposal.assignments[0];
         assert_eq!(
             assignment.assigned_paths,
-            vec![
-                PathBuf::from("src/helpers.rs"),
-                PathBuf::from("src/notes/alpha.rs")
-            ]
+            vec![PathBuf::from("src/notes/alpha.rs")]
         );
-        assert!(assignment
-            .semantic_symbols
-            .contains(&"crate::helpers::comment".to_string()));
+        assert_eq!(
+            assignment.semantic_symbols,
+            ["crate::notes::alpha::rewrap_alpha"]
+        );
     }
 
     #[test]
