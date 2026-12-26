@@ -5311,6 +5311,18 @@ fn authenticated_child_dispatch_evidence_rejects_pending_assignment_without_star
 #[test]
 fn verified_run_entry_creates_and_materializes_assignment_worktree() {
     skip_without_containment!();
+    verified_run_entry_materializes_worker_base(false).expect("verify clean primary execution");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verified_snapshot_run_dispatches_and_finalizes_with_authenticated_evidence() -> Result<()> {
+    skip_without_containment!(ok);
+    verified_run_entry_materializes_worker_base(true)
+}
+
+#[cfg(target_os = "linux")]
+fn verified_run_entry_materializes_worker_base(snapshot: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let (temp, repo_path) = injected_repository();
@@ -5384,6 +5396,17 @@ fn verified_run_entry_creates_and_materializes_assignment_worktree() {
     )
     .expect("write verified supervisor plan");
 
+    let primary = crate::git_repository::open(&repo_path)?;
+    let original_head = current_head_oid(&repo_path)?;
+    let index_path = primary.path().join("index");
+    let original_index = fs::read(&index_path)?;
+    let expected_content = if snapshot {
+        fs::write(repo_path.join("README.md"), "captured\n")?;
+        fs::write(repo_path.join("included.txt"), "selected\n")?;
+        "captured\n"
+    } else {
+        "baseline\n"
+    };
     let mut launched = false;
     let mut runner = |command: &ExternalAgentCommand| {
         launched = true;
@@ -5408,8 +5431,14 @@ fn verified_run_entry_creates_and_materializes_assignment_worktree() {
         assert_eq!(
             fs::read_to_string(command.cwd.join("README.md"))
                 .expect("read materialized assignment worktree"),
-            "baseline\n"
+            expected_content
         );
+        if snapshot {
+            assert_eq!(
+                fs::read(command.cwd.join("included.txt")).expect("read selected untracked file"),
+                b"selected\n"
+            );
+        }
         write_injected_json(
             &command.output_last_message,
             &injected_child_report(&assignment),
@@ -5417,11 +5446,28 @@ fn verified_run_entry_creates_and_materializes_assignment_worktree() {
         injected_verified_run(command)
     };
 
-    let report = run_supervisor_plan_file_with_runner(options, &mut runner)
-        .expect("run verified supervisor entry with injected external boundary");
+    let report = if snapshot {
+        with_primary_base_snapshot(
+            &repo_path,
+            &run_id,
+            vec![PathBuf::from("included.txt")],
+            || run_supervisor_plan_file_with_runner(options, &mut runner),
+        )?
+    } else {
+        run_supervisor_plan_file_with_runner(options, &mut runner)?
+    };
 
-    assert!(launched, "runner was not launched; report: {report:#?}");
-    assert!(report.success, "unexpected failed report: {report:#?}");
+    assert!(launched, "runner was not launched: {:?}", report.findings);
+    assert!(
+        report.success,
+        "verification failed: {:?}; child findings: {:?}",
+        report.findings,
+        report
+            .orchestrator_reports
+            .iter()
+            .map(|child| &child.findings)
+            .collect::<Vec<_>>(),
+    );
     assert_eq!(report.orchestrator_reports.len(), 1);
     let reader = ArtifactRunReader::open(&repo_path, RunArtifactFamily::Supervise, &run_id)
         .expect("open finalized verified-run artifacts");
@@ -5497,7 +5543,31 @@ fn verified_run_entry_creates_and_materializes_assignment_worktree() {
     assert_eq!(records[0].branch, "mars/child-a");
     let primary_head = current_head_oid(&repo_path).expect("read primary HEAD");
     let child_head = current_head_oid(&records[0].path).expect("read assignment HEAD");
-    assert_eq!(child_head, primary_head);
+    if snapshot {
+        let record = read_finalized_primary_base_snapshot(&repo_path, &run_id)?
+            .context("scheduler omitted authenticated snapshot evidence")?;
+        assert_eq!(child_head, record.commit_oid()?);
+        assert_eq!(record.parent_commit_oid, original_head.to_string());
+        assert_eq!(record.captured_tracked_paths, [PathBuf::from("README.md")]);
+        assert_eq!(
+            record.captured_untracked_paths,
+            [PathBuf::from("included.txt")]
+        );
+        let final_report = read_supervisor_final_report(&reader)?;
+        let finding = primary_base_snapshot_evidence(&final_report)
+            .context("final report omitted snapshot evidence")?;
+        assert!(finding.message.contains(PRIMARY_BASE_SNAPSHOT_ARTIFACT));
+        assert!(finding.message.contains(&record.snapshot_commit_oid));
+        assert!(primary.find_reference(&record.ref_name).is_err());
+        assert_eq!(primary_head, original_head);
+        assert_eq!(fs::read(&index_path)?, original_index);
+        assert_eq!(
+            fs::read_to_string(repo_path.join("README.md"))?,
+            expected_content
+        );
+    } else {
+        assert_eq!(child_head, primary_head);
+    }
     let child_repo =
         crate::git_repository::open(&records[0].path).expect("open assignment worktree");
     assert!(
@@ -5508,6 +5578,7 @@ fn verified_run_entry_creates_and_materializes_assignment_worktree() {
         .acquire_write_execution_lease("child-a")
         .expect("assignment write lease must be available after run");
     assert_eq!(lease.record().path, records[0].path);
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -5544,6 +5615,212 @@ fn verified_run_entry_refuses_dirty_repository_before_assignment_creation() {
         .expect("reopen dirty primary")
         .find_branch("mars/child-a", git2::BranchType::Local)
         .is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn snapshot_launch_uses_captured_base_and_retires_anchor_after_writing_evidence() -> Result<()> {
+    skip_without_containment!(ok);
+    let (_temp, repo_path) = injected_repository();
+    let repo_path = fs::canonicalize(repo_path)?;
+    let repo = crate::git_repository::open(&repo_path)?;
+    fs::write(repo_path.join(".gitignore"), "ignored.txt\n")?;
+    commit_injected_repository(&repo_path, "ignore fixture");
+    let head = current_head_oid(&repo_path)?;
+    let head_path = repo.path().join("HEAD");
+    let head_bytes = fs::read(&head_path)?;
+    let index_path = repo.path().join("index");
+    fs::write(repo_path.join("README.md"), "staged version\n")?;
+    let mut index = repo.index()?;
+    index.add_path(Path::new("README.md"))?;
+    index.write()?;
+    let index_bytes = fs::read(&index_path)?;
+    fs::write(repo_path.join("README.md"), "working version\n")?;
+    fs::write(repo_path.join("included.txt"), "include me\n")?;
+    fs::write(repo_path.join("unselected.txt"), "leave me here\n")?;
+    fs::write(repo_path.join("ignored.txt"), "leave me here too\n")?;
+    let run_id = RunId::new("opt-in-snapshot")?;
+    let manager = WorktreeManager::new(&repo_path);
+    let refusal = super::super::plan_api::run_with_supervisor_managed_base::<()>(
+        &repo_path,
+        &run_id,
+        None,
+        |_| panic!("a dirty primary without opt-in must not reach dispatch"),
+    )
+    .expect_err("default managed worktree creation requires cleanliness");
+    assert!(format!("{refusal:#}").contains("primary repository is dirty"));
+
+    let record = with_primary_base_snapshot(
+        &repo_path,
+        &run_id,
+        vec![PathBuf::from("included.txt")],
+        || {
+            super::super::plan_api::run_with_supervisor_managed_base(
+                &repo_path,
+                &run_id,
+                None,
+                |creation| {
+                    let record = creation
+                        .primary_base_snapshot()
+                        .context("snapshot binding")?;
+                    let base = record.commit_oid()?;
+                    assert_eq!(creation.expected_source_head(), Some(base));
+                    assert_eq!(creation.expected_inbox_pr_source_head(), None);
+                    assert_eq!(current_head_oid(&repo_path)?, head);
+                    assert_eq!(fs::read(&head_path)?, head_bytes);
+                    assert_eq!(fs::read(&index_path)?, index_bytes);
+                    assert_eq!(fs::read(repo_path.join("README.md"))?, b"working version\n");
+                    let (worker, _) = manager.create_with_primary_base_snapshot_and_incarnation(
+                        WorktreeCreateOptions {
+                            agent_id: "snapshot-worker".into(),
+                            branch: None,
+                            base: None,
+                            worktree_root: None,
+                        },
+                        record,
+                    )?;
+                    let worker_repo = crate::git_repository::open(&worker.path)?;
+                    assert_eq!(current_head_oid(&worker.path)?, base);
+                    assert_eq!(
+                        worker_repo.index()?.write_tree()?,
+                        worker_repo.find_commit(base)?.tree_id()
+                    );
+                    assert_eq!(
+                        fs::read(worker.path.join("README.md"))?,
+                        b"working version\n"
+                    );
+                    assert_eq!(fs::read(worker.path.join("included.txt"))?, b"include me\n");
+                    assert!(!worker.path.join("unselected.txt").exists());
+                    assert!(!worker.path.join("ignored.txt").exists());
+                    let lease = manager.acquire_write_execution_lease("snapshot-worker")?;
+                    fs::write(lease.path().join("README.md"), "worker change\n")?;
+                    let candidate = crate::merge::capture_exact_base_worktree_with_write_lease(
+                        &repo_path,
+                        "snapshot-worker",
+                        &[PathBuf::from("README.md")],
+                        &lease,
+                        base,
+                    )?;
+                    assert_eq!(candidate.changed_paths, [PathBuf::from("README.md")]);
+                    assert_eq!(fs::read(&index_path)?, index_bytes);
+                    assert_eq!(fs::read(&head_path)?, head_bytes);
+                    assert_eq!(current_head_oid(&repo_path)?, head);
+                    for (path, bytes) in [
+                        ("README.md", "working version\n"),
+                        ("included.txt", "include me\n"),
+                        ("unselected.txt", "leave me here\n"),
+                        ("ignored.txt", "leave me here too\n"),
+                        (".gitignore", "ignored.txt\n"),
+                    ] {
+                        assert_eq!(fs::read(repo_path.join(path))?, bytes.as_bytes());
+                    }
+                    let mut writer = ArtifactRunWriter::reserve(
+                        &repo_path,
+                        RunArtifactFamily::Supervise,
+                        run_id.clone(),
+                        "mars-supervise",
+                    )?;
+                    write_primary_base_snapshot_artifact(&mut writer, record)?;
+                    let mut report = artifact_test_final_report(&run_id);
+                    report
+                        .findings
+                        .push(primary_base_snapshot_evidence_finding(record));
+                    assert!(render_supervisor_operator_summary(&report)
+                        .contains(&record.snapshot_commit_oid));
+                    let report_path = RunArtifactFamily::Supervise.final_report_relative_path();
+                    writer.write_json(
+                        &report_path,
+                        &report,
+                        ArtifactFileDisposition::PrivateEvidence,
+                    )?;
+                    writer.finalize(&report_path, false)?;
+                    assert_eq!(repo.find_reference(&record.ref_name)?.target(), Some(base));
+                    Ok(record.clone())
+                },
+            )
+        },
+    )?;
+    assert_eq!(
+        read_finalized_primary_base_snapshot(&repo_path, &run_id)?,
+        Some(record.clone())
+    );
+    let reader = ArtifactRunReader::open(&repo_path, RunArtifactFamily::Supervise, &run_id)?;
+    let evidence: Value = serde_json::from_slice(&reader.read(PRIMARY_BASE_SNAPSHOT_ARTIFACT)?)?;
+    assert_eq!(evidence["snapshot_oid"], record.snapshot_commit_oid);
+    assert_eq!(evidence["parent_oid"], head.to_string());
+    assert_eq!(
+        evidence["ref_name"],
+        "refs/mars/base-snapshots/opt-in-snapshot"
+    );
+    assert_eq!(evidence["captured_paths"], json!(["README.md"]));
+    assert_eq!(
+        evidence["included_untracked_paths"],
+        json!(["included.txt"])
+    );
+    assert!(matches!(
+        repo.find_reference(&record.ref_name),
+        Err(error) if error.code() == git2::ErrorCode::NotFound
+    ));
+    let base = record.commit_oid()?;
+    repo.reference(&record.ref_name, base, false, "test recovered snapshot ref")?;
+    let resumed = resume_supervisor_run(&repo_path, run_id.clone())?;
+    assert!(resumed.diagnostic.is_none(), "{:?}", resumed.diagnostic);
+    assert!(repo.find_reference(&record.ref_name).is_err());
+    repo.reference(&record.ref_name, head, false, "test moved snapshot ref")?;
+    let diagnostic = resume_supervisor_run(&repo_path, run_id)?
+        .diagnostic
+        .context("a moved snapshot ref should be preserved and reported")?;
+    assert!(diagnostic.contains("no longer points directly"));
+    assert_eq!(repo.find_reference(&record.ref_name)?.target(), Some(head));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshot_launch_reports_primary_drift_and_cleans_up_after_failure() -> Result<()> {
+    let (_temp, repo_path) = injected_repository();
+    let repo_path = fs::canonicalize(repo_path)?;
+    let tracked = repo_path.join("README.md");
+    fs::write(&tracked, "captured\n")?;
+    for move_head in [false, true] {
+        let run_id = RunId::new(if move_head { "move-head" } else { "edit-file" })?;
+        let result: Result<()> =
+            with_primary_base_snapshot(&repo_path, &run_id, Vec::new(), || {
+                super::super::plan_api::run_with_supervisor_managed_base(
+                    &repo_path,
+                    &run_id,
+                    None,
+                    |creation| {
+                        let record = creation
+                            .primary_base_snapshot()
+                            .context("snapshot binding")?;
+                        verify_primary_base_snapshot_before_integration(&repo_path, record)?;
+                        if move_head {
+                            commit_injected_repository(&repo_path, "advance primary HEAD");
+                        } else {
+                            fs::write(&tracked, "new owner edit\n")?;
+                        }
+                        let finding = primary_base_snapshot_divergence_finding(&repo_path, record)
+                            .context("expected clear drift evidence")?;
+                        assert!(finding.message.contains("primary base snapshot diverged"));
+                        if move_head {
+                            assert!(finding.message.contains("observed"));
+                        } else {
+                            assert_eq!(finding.paths, [PathBuf::from("README.md")]);
+                        }
+                        verify_primary_base_snapshot_before_integration(&repo_path, record)
+                    },
+                )
+            });
+        let error = result.expect_err("integration must refuse snapshot divergence");
+        assert!(format!("{error:#}").contains("before integration"));
+        let repo = crate::git_repository::open(&repo_path)?;
+        assert!(repo
+            .find_reference(&format!("refs/mars/base-snapshots/{}", run_id.as_str()))
+            .is_err());
+        assert_eq!(fs::read(&tracked)?, b"new owner edit\n");
+    }
+    Ok(())
 }
 
 #[test]

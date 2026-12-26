@@ -1,4 +1,51 @@
 use super::*;
+use crate::worktree::base_snapshot::{
+    detect_primary_snapshot_divergence, ensure_primary_snapshot_undiverged,
+    PrimaryBaseSnapshotRecord,
+};
+
+pub(super) fn verify_primary_base_snapshot_before_integration(
+    repo: &Path,
+    record: &PrimaryBaseSnapshotRecord,
+) -> Result<()> {
+    ensure_primary_snapshot_undiverged(repo, record)
+        .context("primary base snapshot failed verification before integration")
+}
+
+pub(super) fn primary_base_snapshot_divergence_finding(
+    repo: &Path,
+    record: &PrimaryBaseSnapshotRecord,
+) -> Option<Finding> {
+    let (message, paths) = match detect_primary_snapshot_divergence(repo, record) {
+        Ok(divergence) if divergence.is_diverged() => {
+            let message = if divergence.parent_head_changed {
+                format!(
+                    "primary base snapshot diverged: expected primary HEAD {}, observed {}",
+                    record.parent_commit_oid,
+                    divergence
+                        .observed_head_oid
+                        .as_deref()
+                        .unwrap_or("<unborn>")
+                )
+            } else if divergence.primary_index_changed {
+                "primary base snapshot diverged: primary index changed".to_string()
+            } else {
+                "primary base snapshot diverged: captured working files changed".to_string()
+            };
+            (message, divergence.diverged_paths)
+        }
+        Ok(_) => return None,
+        Err(error) => (
+            format!("primary base snapshot divergence check failed: {error:#}"),
+            Vec::new(),
+        ),
+    };
+    Some(Finding {
+        severity: FindingSeverity::Error,
+        message,
+        paths,
+    })
+}
 
 pub(super) fn capture_primary_scope_snapshot(
     repo_path: &Path,
