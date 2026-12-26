@@ -1075,6 +1075,8 @@ mod oidc_refresh {
             bail!("untrusted Vibe OIDC issuer");
         }
         let client_id = nonempty(&tokens["client_id"]).context("missing Vibe OIDC client ID")?;
+        // A refresh may rotate the grant without returning a new ID token.
+        let prior_identity = validate_prior_identity(tokens, client_id)?;
         let refresh =
             nonempty(&tokens["refresh_token"]).context("missing Vibe OIDC refresh token")?;
         let audience = nonempty(&tokens["audience"]);
@@ -1117,7 +1119,7 @@ mod oidc_refresh {
             .context("Vibe OIDC refresh thread failed or timed out")??;
 
         if let Some(id) = grant.id_token {
-            let (exp, subject) = validate_id(&id, tokens, client_id)?;
+            let (exp, subject) = validate_id(&id, tokens, client_id, &prior_identity)?;
             tokens["id_token_expires_at"] = Value::from(exp);
             tokens["subject"] = Value::String(subject);
             replace_token(&mut tokens["id_token"], id);
@@ -1224,9 +1226,52 @@ mod oidc_refresh {
             .transpose()
     }
 
+    struct PriorIdentity {
+        subject: Option<Zeroizing<String>>,
+        expected_nonce: Option<Zeroizing<String>>,
+    }
+
+    fn validate_prior_identity(tokens: &Value, client_id: &str) -> Result<PriorIdentity> {
+        let stored_nonce = if tokens["nonce"].is_null() {
+            None
+        } else {
+            Some(nonempty(&tokens["nonce"]).context(INVALID_ID)?)
+        };
+        let prior;
+        let (subject, prior_nonce) = if tokens["id_token"].is_null() {
+            (None, None)
+        } else {
+            let existing = nonempty(&tokens["id_token"]).context(INVALID_ID)?;
+            prior = decode_object(existing.split('.').nth(1).context(INVALID_ID)?)?;
+            let prior = &prior.0;
+            let subject = nonempty(&prior["sub"]).context(INVALID_ID)?;
+            if prior["iss"] != tokens["issuer"]
+                || !audience_matches(prior, client_id)
+                || (!tokens["subject"].is_null() && tokens["subject"] != subject)
+            {
+                bail!(INVALID_ID);
+            }
+            (Some(subject), nonce_claim(prior)?)
+        };
+        if matches!((stored_nonce, prior_nonce), (Some(a), Some(b)) if a != b) {
+            bail!(INVALID_ID);
+        }
+        Ok(PriorIdentity {
+            subject: subject.map(|s| Zeroizing::new(s.to_owned())),
+            expected_nonce: stored_nonce
+                .or(prior_nonce)
+                .map(|s| Zeroizing::new(s.to_owned())),
+        })
+    }
+
     // Check the token returned by the pinned HTTPS endpoint for structural
     // validity and identity continuity. This is not signature verification.
-    fn validate_id(id: &str, tokens: &Value, client_id: &str) -> Result<(f64, String)> {
+    fn validate_id(
+        id: &str,
+        tokens: &Value,
+        client_id: &str,
+        prior_identity: &PriorIdentity,
+    ) -> Result<(f64, String)> {
         let mut parts = id.split('.');
         let header = decode_object(parts.next().context(INVALID_ID)?)?;
         let claims = decode_object(parts.next().context(INVALID_ID)?)?;
@@ -1248,34 +1293,15 @@ mod oidc_refresh {
         let subject = nonempty(&claims["sub"]).context(INVALID_ID)?;
         if !audience_matches(claims, client_id)
             || (!tokens["subject"].is_null() && tokens["subject"] != subject)
+            || prior_identity
+                .subject
+                .as_deref()
+                .is_some_and(|prior| prior != subject)
         {
             bail!(INVALID_ID);
         }
-        let stored_nonce = if tokens["nonce"].is_null() {
-            None
-        } else {
-            Some(nonempty(&tokens["nonce"]).context(INVALID_ID)?)
-        };
-        let prior;
-        let prior_nonce = if tokens["id_token"].is_null() {
-            None
-        } else {
-            let existing = nonempty(&tokens["id_token"]).context(INVALID_ID)?;
-            prior = decode_object(existing.split('.').nth(1).context(INVALID_ID)?)?;
-            let prior = &prior.0;
-            if prior["iss"] != tokens["issuer"]
-                || !audience_matches(prior, client_id)
-                || nonempty(&prior["sub"]) != Some(subject)
-            {
-                bail!(INVALID_ID);
-            }
-            nonce_claim(prior)?
-        };
-        if matches!((stored_nonce, prior_nonce), (Some(a), Some(b)) if a != b) {
-            bail!(INVALID_ID);
-        }
         if let Some(returned) = nonce_claim(claims)? {
-            if stored_nonce.or(prior_nonce) != Some(returned) {
+            if prior_identity.expected_nonce.as_deref().map(String::as_str) != Some(returned) {
                 bail!(INVALID_ID);
             }
         }
