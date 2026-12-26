@@ -4926,28 +4926,41 @@ fn extract_path_tokens(text: &str, files: Option<&BTreeSet<PathBuf>>) -> Vec<Str
             insert(destination, true);
         } else if quoted || raw.is_ascii() {
             insert(raw, quoted);
-        } else if let Some(token) = files.and_then(|files| unicode_inventory_token(raw, files)) {
+        } else if let Some(token) = normalize_path_token(raw)
+            .filter(|token| files.is_some_and(|files| files.contains(Path::new(token))))
+        {
             tokens.insert(token);
         } else {
-            let pieces = raw
-                .split(|ch: char| !ch.is_ascii() && ch != '’')
-                .filter(|piece| !piece.is_empty());
-            if files.is_none()
-                && !pieces.clone().any(|piece| {
-                    normalize_path_token(piece).is_some_and(|token| {
-                        Path::new(&token)
-                            .extension()
-                            .and_then(std::ffi::OsStr::to_str)
-                            .is_some_and(is_known_file_extension)
+            let mut insert_unmatched = |span| {
+                let pieces = unicode_path_pieces(span);
+                if files.is_none()
+                    && !pieces.iter().any(|piece| {
+                        normalize_path_token(piece).is_some_and(|token| {
+                            Path::new(&token)
+                                .extension()
+                                .and_then(std::ffi::OsStr::to_str)
+                                .is_some_and(is_known_file_extension)
+                        })
                     })
-                })
-            {
-                insert(raw, false);
-            } else {
-                for piece in pieces {
-                    insert(piece, false);
+                {
+                    insert(span, false);
+                } else {
+                    for piece in pieces {
+                        insert(piece, false);
+                    }
                 }
+            };
+            let mut rest = raw;
+            let mut matched = Vec::new();
+            while let Some((start, end)) =
+                files.and_then(|files| unicode_inventory_match(rest, files))
+            {
+                insert_unmatched(&rest[..start]);
+                matched.push(rest[start..end].to_string());
+                rest = &rest[end..];
             }
+            insert_unmatched(rest);
+            tokens.extend(matched);
         }
     };
     let mut start = 0;
@@ -4967,7 +4980,24 @@ fn extract_path_tokens(text: &str, files: Option<&BTreeSet<PathBuf>>) -> Vec<Str
                 start = index + ch.len_utf8();
                 quote = Some(if ch == '‘' { '’' } else { ch });
             }
-            None if ch.is_whitespace() => {
+            None if ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '、' | '。'
+                        | '，'
+                        | '．'
+                        | '（'
+                        | '）'
+                        | '「'
+                        | '」'
+                        | '『'
+                        | '』'
+                        | '【'
+                        | '】'
+                        | '：'
+                        | '；'
+                ) =>
+            {
                 consider(start, index, false);
                 start = index + ch.len_utf8();
             }
@@ -4978,21 +5008,16 @@ fn extract_path_tokens(text: &str, files: Option<&BTreeSet<PathBuf>>) -> Vec<Str
     tokens.into_iter().collect()
 }
 
-fn unicode_inventory_token(raw: &str, files: &BTreeSet<PathBuf>) -> Option<String> {
-    let token = normalize_path_token(raw)?;
-    if files.contains(Path::new(&token)) {
-        return Some(token);
-    }
+fn unicode_inventory_match(raw: &str, files: &BTreeSet<PathBuf>) -> Option<(usize, usize)> {
     let japanese_text = |ch| matches!(ch, '\u{3000}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}');
-    // Look for an exact inventory path between attached Japanese text or punctuation.
+    // Prefer the longest inventory path at each boundary in the attached text.
     let mut starts = std::iter::once(0).chain(
-        token
-            .char_indices()
-            .take_while(|&(_, ch)| japanese_text(ch))
+        raw.char_indices()
+            .filter(|&(_, ch)| japanese_text(ch))
             .map(|(index, ch)| index + ch.len_utf8()),
     );
     starts.find_map(|start| {
-        let rest = &token[start..];
+        let rest = &raw[start..];
         std::iter::once(rest.len())
             .chain(
                 rest.char_indices()
@@ -5000,10 +5025,47 @@ fn unicode_inventory_token(raw: &str, files: &BTreeSet<PathBuf>) -> Option<Strin
                     .filter(|&(_, ch)| japanese_text(ch))
                     .map(|(end, _)| end),
             )
-            .map(|end| &rest[..end])
-            .find(|path| files.contains(Path::new(path)))
-            .map(str::to_string)
+            .find(|&end| end > 0 && files.contains(Path::new(&rest[..end])))
+            .map(|end| (start, start + end))
     })
+}
+
+fn unicode_path_pieces(mut rest: &str) -> Vec<&str> {
+    let separator = |ch: char| !ch.is_ascii() && ch != '’';
+    let mut pieces = Vec::new();
+    loop {
+        rest = rest.trim_start_matches(separator);
+        if rest.is_empty() {
+            break;
+        }
+        let end = rest.find(separator).unwrap_or(rest.len());
+        let (prefix, suffix) = rest.split_at(end);
+        if let Some((stem, extension)) = suffix.split_once('.').filter(|(stem, _)| {
+            prefix.contains('/')
+                && (prefix.ends_with('/') || Path::new(prefix).extension().is_none())
+                && !stem.is_empty()
+                && stem
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-'))
+        }) {
+            let extension_len = extension
+                .bytes()
+                .take_while(u8::is_ascii_alphanumeric)
+                .count();
+            if extension_len > 0 {
+                let end = end + stem.len() + 1 + extension_len;
+                pieces.push(&rest[..end]);
+                rest = &rest[end..];
+                continue;
+            }
+        }
+        // A slash before a non-ASCII filename does not name a directory.
+        if suffix.is_empty() || !prefix.ends_with('/') {
+            pieces.push(prefix);
+        }
+        rest = suffix;
+    }
+    pieces
 }
 
 fn is_goal_apostrophe(text: &str, index: usize, ch: char) -> bool {
@@ -9670,6 +9732,63 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             &[PathBuf::from("src/Node.js")],
             &["src/Node.js"],
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn japanese_path_lists_resolve_every_named_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let paths = ["src/a.rs", "src/b.rs"];
+        for path in paths {
+            write_file(repo, path, "");
+        }
+        let files = paths.map(PathBuf::from);
+        for goal in [
+            "src/a.rs、src/b.rsを修正してください。",
+            "src/a.rsとsrc/b.rsを修正",
+            "対象はsrc/a.rs、src/b.rsです",
+            "対象は「src/a.rs」と【src/b.rs】です。",
+        ] {
+            assert_goal_paths(repo, goal, &files, &paths)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn japanese_missing_paths_fail_closed() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let paths = ["src/a.rs", "src/nlp/処理.rs", "src/nlp/other.rs"];
+        for path in paths {
+            write_file(repo, path, "");
+        }
+        let files = paths.map(PathBuf::from);
+        let inventory = files.iter().cloned().collect();
+        for (goal, missing) in [
+            ("対象はsrc/a.rs、src/missing.rsです", "src/missing.rs"),
+            ("src/a.rsとsrc/missing.rsを修正", "src/missing.rs"),
+            ("src/missing.rsとsrc/a.rsを修正", "src/missing.rs"),
+            ("src/nlp/新規.rsを作成して", "src/nlp/新規.rs"),
+            ("Add src/nlp/新規.rs", "src/nlp/新規.rs"),
+            ("src/nlp/処理２.rsを修正", "src/nlp/処理２.rs"),
+        ] {
+            let named = match_named_paths_in_text(goal, &inventory);
+            assert_eq!(named.unresolved, [missing], "{goal}");
+            assert!(
+                named.resolved.iter().all(|path| path == &files[0]),
+                "{goal}: {:?}",
+                named.resolved
+            );
+            let error = decompose_with_test_inventory(repo, "", goal, files.to_vec())
+                .expect_err("an unresolved named path must prevent assignment");
+            assert!(
+                error.to_string().contains(&format!("'{missing}'")),
+                "{goal}: {error}"
+            );
+        }
         Ok(())
     }
 
