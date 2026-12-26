@@ -980,6 +980,10 @@ helpers mirroring the Windows WSL2 scripts (`scripts/wsl/mars-wsl-bootstrap.py` 
   channel, and records a `(boot_id, device, inode)` runtime-root identity sidecar.
   The guest release build uses one Cargo job and optimization level 1 to bound
   compilation memory on the default VM.
+  Apply also publishes the pinned Rust sysroot under `/opt/rust/toolchains`
+  and links its executables into `/usr/local/bin` for contained Workers.
+  Reapplying with `--no-build` refreshes the toolchain when guest MARS already
+  matches the source revision.
 - `python3 scripts/macos/mars-macos-run.py --plan|--execute --vm mars-linux --repo <guest-repo> -- <mars-args...>`
   validates guest isolation, resolved mount boundaries and path separation,
   symmetric two-manager unit clearance, and guest `mars` build identity before
