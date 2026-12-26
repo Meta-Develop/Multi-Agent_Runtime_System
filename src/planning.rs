@@ -4907,8 +4907,16 @@ fn extract_path_like_tokens(text: &str) -> Vec<String> {
 }
 
 fn extract_path_tokens(text: &str, files: Option<&BTreeSet<PathBuf>>) -> Vec<String> {
+    const FILE_PARTICLES: [char; 3] = ['に', 'へ', 'の'];
     let mut tokens = BTreeSet::new();
+    let mut previous_resolved_file = false;
+    let mut after_file_particle = false;
     let mut consider = |start: usize, end: usize, quoted: bool| {
+        if start == end {
+            return;
+        }
+        let was_file = std::mem::take(&mut previous_resolved_file);
+        let mut follows_file_particle = std::mem::take(&mut after_file_particle);
         let mut insert =
             |raw: &str, quoted: bool, japanese_suffix: Option<&str>, after_file_particle: bool| {
                 if let Some(token) = normalize_path_token(raw) {
@@ -4923,9 +4931,13 @@ fn extract_path_tokens(text: &str, files: Option<&BTreeSet<PathBuf>>) -> Vec<Str
                         japanese_suffix,
                         after_file_particle,
                     ) {
+                        let resolved =
+                            files.is_some_and(|files| unique_named_file(&token, files).is_some());
                         tokens.insert(token);
+                        return resolved;
                     }
                 }
+                false
             };
         let raw = &text[start..end];
         if let Some((label, destination)) = raw
@@ -4934,23 +4946,26 @@ fn extract_path_tokens(text: &str, files: Option<&BTreeSet<PathBuf>>) -> Vec<Str
             .and_then(|link| link.split_once("]("))
         {
             insert(label, quoted, None, false);
-            insert(destination, true, None, false);
+            previous_resolved_file = insert(destination, true, None, false);
         } else if quoted || raw.is_ascii() {
-            insert(raw, quoted, None, false);
+            previous_resolved_file = insert(raw, quoted, None, follows_file_particle);
         } else if let Some(token) = normalize_path_token(raw)
             .filter(|token| files.is_some_and(|files| files.contains(Path::new(token))))
         {
             tokens.insert(token);
+            previous_resolved_file = true;
         } else {
-            let mut after_file_particle = false;
-            for (piece, suffix) in unicode_path_pieces(raw, files) {
-                insert(piece, false, Some(suffix), after_file_particle);
-                after_file_particle = suffix.starts_with(['に', 'へ', 'の'])
-                    && files.is_some_and(|files| {
-                        normalize_path_token(piece)
-                            .is_some_and(|token| unique_named_file(&token, files).is_some())
-                    });
+            let mut raw = raw;
+            if let Some(tail) = raw.strip_prefix(FILE_PARTICLES).filter(|_| was_file) {
+                raw = tail;
+                follows_file_particle = true;
             }
+            for (piece, suffix) in unicode_path_pieces(raw, files) {
+                let resolved = insert(piece, false, Some(suffix), follows_file_particle);
+                follows_file_particle = resolved && suffix.starts_with(FILE_PARTICLES);
+                previous_resolved_file = resolved && suffix.is_empty();
+            }
+            after_file_particle = follows_file_particle;
         }
     };
     let mut start = 0;
@@ -9825,6 +9840,11 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             "src/a.rsにI/O処理を追加",
             "src/a.rsに入力/出力を追加",
             "src/a.rsにCI/CD設定を作成",
+            "`src/a.rs`にI/O処理を追加",
+            "`src/a.rs`に入力/出力を追加",
+            "「src/a.rs」にI/O処理を追加",
+            "src/a.rs に I/O処理を追加",
+            "src/a.rsに、CI/CD設定を作成",
             "src/a.rsへI/O処理を追加",
             "src/a.rsの入力/出力を作成",
         ] {
