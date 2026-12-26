@@ -1040,7 +1040,7 @@ The implementation landed via `--no-ff` merge `77de3ec2` (tip `99296343`).
   passed 28/28 for `worktree::base_snapshot::`, 3/3 for
   `supervise::primary_integrity::`, and 85/85 for
   `supervise::tests::run_artifacts::`. On 2026-12-26, live run
-  `<redacted-run-id>` at `5cc00010` ran with
+  `qual-snap-5cc0-r2` at `5cc00010` ran with
   `--snapshot-dirty-primary --snapshot-include-untracked prefix.py`, exited `0`
   in `1m46s` (`status: succeeded`, `accepted: true`, `publishable: true`, 3/3
   Codex auditors accepted), recorded `primary_base_snapshot` (`app.py`,
