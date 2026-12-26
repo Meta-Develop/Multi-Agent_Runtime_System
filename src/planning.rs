@@ -3197,7 +3197,7 @@ fn fragment_target_text(text: &str) -> String {
         "cargo check",
     ];
     let mut targets = Vec::new();
-    for sentence in text.lines().flat_map(goal_sentences) {
+    for sentence in text.lines().flat_map(|line| goal_sentences(line).0) {
         let words = sentence
             .iter()
             .map(|word| word.plain().trim_matches(['*', '_', '(']).to_string())
@@ -3228,8 +3228,24 @@ fn fragment_target_text(text: &str) -> String {
 
 fn validation_run_has_command(words: &[String]) -> bool {
     const TOOLS: &[&str] = &[
-        "cargo", "pytest", "python", "python3", "npm", "pnpm", "yarn", "node", "go", "make",
-        "just", "nix", "sh", "bash", "zsh",
+        "cargo",
+        "pytest",
+        "python",
+        "python3",
+        "npm",
+        "pnpm",
+        "yarn",
+        "node",
+        "go",
+        "make",
+        "just",
+        "nix",
+        "sh",
+        "bash",
+        "zsh",
+        "shellcheck",
+        "ruff",
+        "eslint",
     ];
     let starts_quote = |word: &str| word.starts_with(['`', '"', '\'']);
     if words.first().is_some_and(|word| starts_quote(word)) {
@@ -3259,6 +3275,10 @@ fn validation_run_has_command(words: &[String]) -> bool {
             || TOOLS.contains(&command.as_str())
             || command.starts_with("scripts/")
             || command.starts_with("./")
+            || Path::new(command)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| matches!(extension, "py" | "sh" | "bash" | "ps1"))
             || (label_len > 0 && looks_like_repo_relative_path(command))
     })
 }
@@ -3360,6 +3380,7 @@ fn goal_object_end(words: &[String], sentence: &[GoalWord<'_>], start: usize) ->
         "the",
         "this",
         "that",
+        "any",
         "existing",
         "other",
         "unrelated",
@@ -3367,6 +3388,7 @@ fn goal_object_end(words: &[String], sentence: &[GoalWord<'_>], start: usize) ->
         "file",
         "files",
         "directory",
+        "under",
     ];
     let start = start
         + words
@@ -4390,8 +4412,12 @@ pub(crate) fn goal_explicitly_names_files(
     }) {
         return false;
     }
+    let (sentences, quotes_closed) = goal_sentences(text);
+    if !quotes_closed {
+        return false;
+    }
     let mut named = BTreeSet::new();
-    for sentence in goal_sentences(text) {
+    for sentence in sentences {
         if sentence.is_empty() || confirms_exact_scope(&sentence) {
             continue;
         }
@@ -4450,15 +4476,15 @@ impl GoalWord<'_> {
 }
 
 /// Split a goal at sentence punctuation outside quotations. A line break is an
-/// ordinary space, so a heading or lead-in stays part of what follows it.
-fn goal_sentences(text: &str) -> Vec<Vec<GoalWord<'_>>> {
+/// ordinary space. The second result reports whether all quotes closed.
+fn goal_sentences(text: &str) -> (Vec<Vec<GoalWord<'_>>>, bool) {
     let mut sentences = vec![Vec::new()];
     let mut open: Option<char> = None;
     for raw in text.split_whitespace() {
         let was_open = open.is_some();
         let mut chars = raw.char_indices();
         while let Some((index, ch)) = chars.next() {
-            if ch == '\\' {
+            if ch == '\\' && open == Some('"') {
                 chars.next();
                 continue;
             }
@@ -4472,7 +4498,12 @@ fn goal_sentences(text: &str) -> Vec<Vec<GoalWord<'_>>> {
                 {
                     open = None;
                 }
-                None if matches!(ch, '`' | '"') || (ch == '\'' && index == 0) => open = Some(ch),
+                None if ch == '`'
+                    || (ch == '"' && !raw[..index].ends_with(char::is_alphanumeric))
+                    || (ch == '\'' && index == 0) =>
+                {
+                    open = Some(ch);
+                }
                 _ => {}
             }
         }
@@ -4486,7 +4517,7 @@ fn goal_sentences(text: &str) -> Vec<Vec<GoalWord<'_>>> {
             sentences.push(Vec::new());
         }
     }
-    sentences
+    (sentences, open.is_none())
 }
 
 /// Lowercase words joined and surrounded by single spaces, for phrase matching.
@@ -4952,14 +4983,26 @@ fn unicode_inventory_token(raw: &str, files: &BTreeSet<PathBuf>) -> Option<Strin
     if files.contains(Path::new(&token)) {
         return Some(token);
     }
-    // Prefer the longest exact filename before an attached Japanese particle.
-    token.char_indices().rev().find_map(|(index, ch)| {
-        let path = &token[..index];
-        (matches!(
-            ch,
-            'を' | 'に' | 'で' | 'が' | 'は' | 'の' | 'へ' | 'も' | 'と'
-        ) && files.contains(Path::new(path)))
-        .then(|| path.to_string())
+    let japanese_text = |ch| matches!(ch, '\u{3000}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}');
+    // Look for an exact inventory path between attached Japanese text or punctuation.
+    let mut starts = std::iter::once(0).chain(
+        token
+            .char_indices()
+            .take_while(|&(_, ch)| japanese_text(ch))
+            .map(|(index, ch)| index + ch.len_utf8()),
+    );
+    starts.find_map(|start| {
+        let rest = &token[start..];
+        std::iter::once(rest.len())
+            .chain(
+                rest.char_indices()
+                    .rev()
+                    .filter(|&(_, ch)| japanese_text(ch))
+                    .map(|(end, _)| end),
+            )
+            .map(|end| &rest[..end])
+            .find(|path| files.contains(Path::new(path)))
+            .map(str::to_string)
     })
 }
 
@@ -5543,6 +5586,29 @@ mod tests {
     use super::*;
     use crate::llm::{FakeOutcome, FakeProvider, ProviderError};
     use std::fs;
+
+    #[test]
+    fn goal_rejects_hidden_edit_clauses_and_unclosed_quotes() {
+        let assigned = [PathBuf::from("src/a.rs")];
+        let files = assigned.iter().cloned().collect();
+        for text in [
+            r"Update src/a.rs to reject `\`. Delete the tests.",
+            r#"Update src/a.rs to print the 5" label. Delete the tests."#,
+            "Update src/a.rs to print `hello.",
+            "Update src/a.rs to print \"hello.",
+            "Update src/a.rs to print 'hello.",
+        ] {
+            assert!(
+                !goal_explicitly_names_files(text, &files, &assigned),
+                "{text}"
+            );
+        }
+        assert!(goal_explicitly_names_files(
+            r#"Update src/a.rs to print the 5" label."#,
+            &files,
+            &assigned,
+        ));
+    }
 
     #[test]
     fn goal_names_files_only_by_exact_or_unique_unexcluded_tokens() {
@@ -9432,6 +9498,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             "Harden snapshot_tree. Do not modify AGENTS.md.",
             "Harden src/worktree/base_snapshot.rs. Do not touch scripts/.",
             "Harden src/worktree/base_snapshot.rs. Do not edit docs/. Leave tests/ untouched.",
+            "Harden src/worktree/base_snapshot.rs. Do not modify any files under src/darwin_vm/.",
         ] {
             let proposal = decompose_with_test_inventory(repo, "", goal, files.clone())?;
             assert!(
@@ -9564,7 +9631,15 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
         git2::Repository::init(repo)?;
         write_file(repo, "src/a.rs", "pub fn example() {}");
         write_file(repo, "src/処理.rs", "pub fn process() {}");
-        let files = ["src/a.rs", "src/処理.rs"].map(PathBuf::from);
+        write_file(repo, "src/nlp/処理.rs", "pub fn process() {}");
+        write_file(repo, "src/nlp/other.rs", "pub fn other() {}");
+        let files = [
+            "src/a.rs",
+            "src/処理.rs",
+            "src/nlp/処理.rs",
+            "src/nlp/other.rs",
+        ]
+        .map(PathBuf::from);
         for goal in [
             "Harden src/a.rs for read/write errors.",
             "Harden src/a.rs for and/or, CI/CD, input/output, true/false, yes/no, pass/fail, before/after, host/guest, and parent/child cases.",
@@ -9585,6 +9660,9 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
         }
         assert_goal_paths(repo, "Update src/処理.rs.", &files, &["src/処理.rs"])?;
         assert_goal_paths(repo, "src/処理.rsを修正", &files, &["src/処理.rs"])?;
+        for goal in ["対象はsrc/nlp/処理.rsです", "src/nlp/処理.rs。"] {
+            assert_goal_paths(repo, goal, &files, &["src/nlp/処理.rs"])?;
+        }
         write_file(repo, "src/Node.js", "");
         assert_goal_paths(
             repo,
@@ -9645,6 +9723,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             "Harden `src/a.rs`'s guard. Do not modify src/b.rs.",
             "Harden `src/a.rs`を修正. Do not modify src/b.rs.",
             "Update `foo`-based logic in src/a.rs. Do not modify src/b.rs.",
+            r"Reject `\` in src/a.rs. Do not modify src/b.rs.",
             "Update src/a.rs. Do not modify the existing src/b.rs.",
             "Do not touch scripts/. Harden src/a.rs.",
             "Don't touch src/b.rs or scripts/, and harden src/a.rs.",
@@ -9830,7 +9909,10 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             "src/a.rs",
             "scripts/Cargo.toml",
             "scripts/check.py",
+            "tools/check.bash",
+            "tools/check.ps1",
             "tools/check.py",
+            "tools/check.sh",
         ];
         for path in paths {
             write_file(repo, path, "");
@@ -9844,6 +9926,11 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             "Harden src/a.rs, then run the checks with ./scripts/check.py.",
             "Harden src/a.rs then run unit tests via tools/check.py.",
             "Harden `src/a.rs`'s guard. Run \"python3 scripts/check.py\".",
+            "Harden src/a.rs. Run tools/check.py.",
+            "Harden src/a.rs. Run tools/check.sh.",
+            "Harden src/a.rs. Run tools/check.bash.",
+            "Harden src/a.rs. Run tools/check.ps1.",
+            "Harden src/a.rs. Run shellcheck tools/check.sh.",
         ] {
             assert_goal_paths(repo, goal, &files, &["src/a.rs"])?;
         }
