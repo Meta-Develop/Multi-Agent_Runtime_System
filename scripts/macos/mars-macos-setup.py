@@ -1095,6 +1095,10 @@ def ensure_guest_rustup_and_toolchain(vm, guest_home, guest_uid, channel, run):
     return rustup_bin, rustup_units
 
 
+# The guest user already has passwordless sudo. Publication pins the toolchain
+# version reported by rustup into the root-owned /opt/rust tree. The dedicated
+# bin directory publishes cargo, rustc, rustdoc, rustfmt, cargo-fmt,
+# clippy-driver, and cargo-clippy when installed.
 GUEST_PUBLISH_RUST_SCRIPT = r'''
 import ctypes
 import fcntl
@@ -1110,7 +1114,7 @@ import tempfile
 
 root_uid, root_gid = 0, 0
 sysroots = Path('/opt/rust/toolchains')
-local_bin = Path('/usr/local/bin')
+rust_bin = Path('/opt/rust/bin')
 source, toolchain_id, channel, guest_uid = sys.argv[1:]
 source = Path(source)
 guest_uid = int(guest_uid)
@@ -1129,18 +1133,17 @@ def safe_metadata(info):
 def ensure_system_dir(path):
     if path != path.parent:
         ensure_system_dir(path.parent)
-    if path in (sysroots.parent, sysroots):
+    if path in (sysroots.parent, sysroots, rust_bin):
         path.mkdir(mode=0o755, exist_ok=True)
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or not safe_metadata(info):
         raise RuntimeError(f'unsafe system Rust publication directory: {path}')
 
 
-def open_source(path):
+def open_directory(fd, parts):
     # Open every ancestor without following symlinks, then pin the directory.
-    fd = os.open(path.anchor, directory_flags)
     try:
-        for part in path.parts[1:]:
+        for part in parts:
             child_fd = os.open(part, directory_flags, dir_fd=fd)
             os.close(fd)
             fd = child_fd
@@ -1170,11 +1173,12 @@ def copy_sysroot(fd, dest=None):
             file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
             with os.fdopen(file_fd, 'rb') as stream:
                 opened = os.fstat(stream.fileno())
-                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != guest_uid
+                        or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)):
                     raise RuntimeError(f'Rust sysroot entry changed during copy: {name}')
                 with target.open('xb') as output:
                     shutil.copyfileobj(stream, output)
-            target.chmod(0o755 if info.st_mode & 0o111 else 0o644)
+            target.chmod(0o755 if opened.st_mode & 0o111 else 0o644)
         else:
             raise RuntimeError(f'unsafe Rust sysroot entry: {name}')
 
@@ -1199,12 +1203,39 @@ def versions(bin_dir):
     # Never execute a guest-user-supplied binary as root, even for verification.
     return {
         tool: subprocess.check_output(
-            ['/usr/bin/env', '-i', 'PATH=/usr/local/bin:/usr/bin:/bin',
-             'HOME=/nonexistent', str(bin_dir / tool), '--version'],
+            ['/usr/bin/env', '-i', 'PATH=/opt/rust/bin:/usr/bin:/bin',
+             'HOME=/nonexistent', tool if bin_dir == rust_bin else str(bin_dir / tool), '--version'],
             cwd='/', user=guest_uid, group=guest_gid, extra_groups=[],
             text=True, timeout=20).strip()
         for tool in ('cargo', 'rustc')
     }
+
+
+def components(sysroot_fd, owner):
+    # The guest can change its tree during publication. Read only a regular
+    # owner-matched manifest reached through the already opened sysroot.
+    try:
+        rustlib_fd = open_directory(os.dup(sysroot_fd), ('lib', 'rustlib'))
+        try:
+            fd = os.open('components', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=rustlib_fd)
+        finally:
+            os.close(rustlib_fd)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as manifest:
+        info = os.fstat(manifest.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != owner:
+            raise RuntimeError('unsafe Rust component manifest')
+        return manifest.read()
+
+
+def published_components(path):
+    fd = os.open(path, directory_flags)
+    try:
+        return components(fd, root_uid)
+    finally:
+        os.close(fd)
 
 
 def exchange(left, right):
@@ -1217,7 +1248,7 @@ def exchange(left, right):
 
 
 def set_link(tool, target, staging):
-    link = local_bin / tool
+    link = rust_bin / tool
     if target is None:
         link.unlink()
     else:
@@ -1230,6 +1261,7 @@ def publish(source_fd):
     copy_sysroot(source_fd)
     tools = tool_names(source)
     expected = versions(source / 'bin')
+    expected_components = components(source_fd, guest_uid)
     pinned = re.match(r'^\d+\.\d+\.\d+(?=$|-)', channel)
     if pinned and any(value.split()[:2] != [tool, pinned[0]] for tool, value in expected.items()):
         raise RuntimeError(f'Rust sysroot versions do not match pinned channel {channel}')
@@ -1242,8 +1274,11 @@ def publish(source_fd):
 
     previous = {}
     desired = {}
+    for entry in rust_bin.iterdir():
+        if entry.name not in required + optional:
+            raise RuntimeError(f'unexpected entry in Rust publication directory: {entry}')
     for tool in required + optional:
-        link = local_bin / tool
+        link = rust_bin / tool
         previous[tool] = None
         if os.path.lexists(link):
             info = link.lstat()
@@ -1264,27 +1299,30 @@ def publish(source_fd):
             if not safe_metadata(info) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
                 raise RuntimeError(f'unsafe published Rust sysroot entry: {path}')
         try:
-            copy_needed = (tool_names(published) != tools or versions(published / 'bin') != expected)
+            copy_needed = (tool_names(published) != tools
+                           or published_components(published) != expected_components
+                           or versions(published / 'bin') != expected)
         except (OSError, RuntimeError, subprocess.SubprocessError):
             pass  # Repair a stale or incomplete publication from the pinned source.
 
-    if not copy_needed and previous == desired and versions(local_bin) == expected:
+    if not copy_needed and previous == desired and versions(rust_bin) == expected:
         return
 
-    # The sysroot and its staging directory share a filesystem, as do the
-    # public links and their temporary counterparts.
-    with tempfile.TemporaryDirectory(prefix='.rust-', dir=sysroots) as tree_stage, \
-            tempfile.TemporaryDirectory(prefix='.rust-', dir=local_bin) as link_stage:
-        tree_stage = Path(tree_stage)
+    # Stage outside the public bin directory so PATH only exposes published tools.
+    with tempfile.TemporaryDirectory(prefix='.rust-links-', dir=rust_bin.parent) as link_stage:
         link_stage = Path(link_stage)
+        tree_stage = Path(tempfile.mkdtemp(prefix='.rust-', dir=sysroots))
         staged = tree_stage / 'sysroot'
         published_new = False
+        keep_tree_stage = False
         changed = []
         try:
             if copy_needed:
                 copy_sysroot(source_fd, staged)
                 if tool_names(staged) != tools:
                     raise RuntimeError('Rust sysroot executables changed during copy')
+                if published_components(staged) != expected_components:
+                    raise RuntimeError('Rust sysroot components changed during copy')
                 # Permit the unprivileged version probe to traverse the staging dir.
                 tree_stage.chmod(0o755)
                 if versions(staged / 'bin') != expected:
@@ -1298,24 +1336,40 @@ def publish(source_fd):
                 if target != previous[tool]:
                     set_link(tool, target, link_stage)
                     changed.append(tool)
-            if versions(local_bin) != expected:
+            if versions(rust_bin) != expected:
                 raise RuntimeError('published Rust toolchain version mismatch')
-        except Exception:
+        except Exception as error:
+            restore_errors = []
             for tool in reversed(changed):
-                set_link(tool, previous[tool], link_stage)
+                try:
+                    set_link(tool, previous[tool], link_stage)
+                except Exception as restore_error:
+                    restore_errors.append(f'restore {rust_bin / tool}: {restore_error}')
             if published_new:
-                if had_sysroot:
-                    exchange(staged, published)
-                else:
-                    published.rename(staged)
+                try:
+                    if had_sysroot:
+                        exchange(staged, published)
+                    else:
+                        published.rename(staged)
+                except Exception as restore_error:
+                    keep_tree_stage = had_sysroot
+                    recovery = f' (previous sysroot retained at {staged})' if had_sysroot else ''
+                    restore_errors.append(f'restore {published}: {restore_error}{recovery}')
+            if restore_errors:
+                raise RuntimeError('Rust publication rollback failed: ' + '; '.join(restore_errors)) from error
             raise
+        finally:
+            if not keep_tree_stage:
+                shutil.rmtree(tree_stage)
 
 
 os.umask(0o022)
-source_fd = open_source(source)
+source_fd = open_directory(os.open(source.anchor, directory_flags), source.parts[1:])
 try:
     ensure_system_dir(sysroots)
-    ensure_system_dir(local_bin)
+    ensure_system_dir(rust_bin)
+    if stat.S_IMODE(rust_bin.lstat().st_mode) != 0o755:
+        raise RuntimeError(f'Rust publication directory must have mode 0755: {rust_bin}')
     lock_fd = os.open(sysroots, directory_flags)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1596,6 +1650,8 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
                 'created_by': CREATED_BY,
                 'lima_yaml': yaml_text,
                 'apt_packages': list(REQUIRED_APT_PACKAGES),
+                'rust_publication': ('Publish the pinned sysroot to /opt/rust/toolchains '
+                                     'and link its tools in /opt/rust/bin.'),
                 'persistent_fstypes': sorted(GUEST_LOCAL_PERSISTENT_FSTYPES),
                 'record_path': vm_record_path(home_dir, vm),
                 'remaining_prerequisites': remaining_user_prerequisites(vm),
@@ -1727,6 +1783,8 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
                                          f'Resolved {entry["input"]} overlaps resolved runtime root')
 
                 if existing_guest_mars_matches(vm, expected_revision, run):
+                    # --no-build still runs rustup toolchain install, which
+                    # can fetch the pinned toolchain, clippy, or rustfmt.
                     rustup_bin, _ = ensure_guest_rustup_and_toolchain(
                         vm, guest_home, guest_uid, toolchain_channel, run)
                     mars_install_result = {

@@ -199,6 +199,7 @@ class MarsMacosSetupTests(unittest.TestCase):
         self.assertIn('mounts: []', doc['lima_yaml'])
         self.assertIn('forwardAgent: false', doc['lima_yaml'])
         self.assertEqual(doc['persistent_fstypes'], ['btrfs', 'ext4', 'xfs'])
+        self.assertIn('/opt/rust/bin', doc['rust_publication'])
         prereqs = '\n'.join(doc['remaining_prerequisites'])
         self.assertIn('--vm mars-linux', prereqs)
         self.assertNotIn('<guest-repo', prereqs)
@@ -1235,8 +1236,7 @@ class GuestRustPublicationTests(unittest.TestCase):
         self.source = self.root / 'home' / '.rustup' / 'toolchains' / self.toolchain_id
         self.sysroots = self.root / 'opt' / 'rust' / 'toolchains'
         self.published = self.sysroots / self.toolchain_id
-        self.local_bin = self.root / 'usr' / 'local' / 'bin'
-        self.local_bin.mkdir(parents=True)
+        self.rust_bin = self.root / 'opt' / 'rust' / 'bin'
         self.sysroots.parent.parent.mkdir()
         for name in ('bin', 'lib', 'libexec', 'share'):
             (self.source / name).mkdir(parents=True)
@@ -1245,22 +1245,34 @@ class GuestRustPublicationTests(unittest.TestCase):
             self._write_executable(tool)
         # Run the real publication script in scratch with the local user's
         # identity standing in for root ownership and sudo's privilege drop.
-        self.script = (MOD.GUEST_PUBLISH_RUST_SCRIPT
-                       .replace("Path('/opt/rust/toolchains')", f'Path({str(self.sysroots)!r})')
-                       .replace("Path('/usr/local/bin')", f'Path({str(self.local_bin)!r})')
-                       .replace('root_uid, root_gid = 0, 0',
-                                f'root_uid, root_gid = os.getuid(), {self.root.stat().st_gid}')
-                       .replace('if path != path.parent:', f'if path != Path({str(self.root)!r}):')
-                       .replace("cwd='/', user=guest_uid, group=guest_gid, extra_groups=[],", "cwd='/',"))
+        self.script = MOD.GUEST_PUBLISH_RUST_SCRIPT
+        replacements = [
+            ("Path('/opt/rust/toolchains')", f'Path({str(self.sysroots)!r})'),
+            ("Path('/opt/rust/bin')", f'Path({str(self.rust_bin)!r})'),
+            ("'PATH=/opt/rust/bin:/usr/bin:/bin'", repr(f'PATH={self.rust_bin}:/usr/bin:/bin')),
+            ('root_uid, root_gid = 0, 0', f'root_uid, root_gid = os.getuid(), {self.root.stat().st_gid}'),
+            ('if path != path.parent:', f'if path != Path({str(self.root)!r}):'),
+            ('user=guest_uid, ', ''),
+            ('group=guest_gid, ', ''),
+            ('extra_groups=[],', ''),
+        ]
         if sys.platform == 'darwin':
             # Use Darwin's equivalent atomic directory exchange in the fixture.
-            self.script = self.script.replace('.renameat2', '.renameatx_np').replace('-100,', '-2,')
+            replacements.extend([
+                ('.renameat2', '.renameatx_np'),
+                ('renameat2(-100, os.fsencode(left), -100,', 'renameat2(-2, os.fsencode(left), -2,'),
+            ])
+        for old, _ in replacements:
+            self.assertEqual(self.script.count(old), 1, old)
+        for old, new in replacements:
+            self.script = self.script.replace(old, new, 1)
 
     def _write_executable(self, name, extra_check=''):
         tool = self.source / 'bin' / name
         tool.write_text(
             '#!/bin/sh\n'
             '[ "$HOME" = /nonexistent ] && [ -z "${RUSTUP_HOME+x}" ] && [ "$1" = --version ] || exit 90\n'
+            f'[ "$PATH" = {shlex.quote(f"{self.rust_bin}:/usr/bin:/bin")} ] || exit 90\n'
             + extra_check + f'printf "{name} 1.94.1\\n"\n')
         tool.chmod(0o755)
 
@@ -1275,6 +1287,9 @@ class GuestRustPublicationTests(unittest.TestCase):
         (self.source / 'lib' / 'library').chmod(0o666)
         res = self._publish()
         self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.rust_bin.stat().st_mode & 0o7777, 0o755)
+        self.assertEqual((self.rust_bin.stat().st_uid, self.rust_bin.stat().st_gid),
+                         (os.getuid(), self.root.stat().st_gid))
         self.assertEqual(self.published.stat().st_mode & 0o7777, 0o755)
         self.assertEqual((self.published.stat().st_uid, self.published.stat().st_gid),
                          (os.getuid(), self.root.stat().st_gid))
@@ -1284,28 +1299,28 @@ class GuestRustPublicationTests(unittest.TestCase):
                          ['bin', 'lib', 'libexec', 'share'])
         for tool in (p.name for p in (self.source / 'bin').iterdir()):
             target = self.published / 'bin' / tool
-            self.assertEqual(os.readlink(self.local_bin / tool), str(target))
+            self.assertEqual(os.readlink(self.rust_bin / tool), str(target))
             self.assertFalse(target.is_symlink())
             self.assertEqual(target.stat().st_mode & 0o7777, 0o755)
 
     def test_matching_publication_skips_copy_and_minimal_profile_links(self):
         res = self._publish()
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(sorted(p.name for p in self.local_bin.iterdir()), ['cargo', 'rustc', 'rustdoc'])
-        before = [p.lstat().st_ino for p in (self.published, self.local_bin / 'cargo')]
+        self.assertEqual(sorted(p.name for p in self.rust_bin.iterdir()), ['cargo', 'rustc', 'rustdoc'])
+        before = [p.lstat().st_ino for p in (self.published, self.rust_bin / 'cargo')]
         res = self._publish()
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual([p.lstat().st_ino for p in (self.published, self.local_bin / 'cargo')], before)
+        self.assertEqual([p.lstat().st_ino for p in (self.published, self.rust_bin / 'cargo')], before)
 
     def test_failed_isolated_installed_probe_rolls_back_fresh_publication(self):
-        public_rustc = shlex.quote(str(self.local_bin / 'rustc'))
+        public_rustc = shlex.quote(str(self.rust_bin / 'rustc'))
         self._write_executable('rustc', f'[ "$0" != {public_rustc} ] || exit 91\n')
         res = self._publish()
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('HOME=/nonexistent', res.stderr)
         self.assertIn('exit status 91', res.stderr)
         self.assertEqual(list(self.sysroots.iterdir()), [])
-        self.assertEqual(list(self.local_bin.iterdir()), [])
+        self.assertEqual(list(self.rust_bin.iterdir()), [])
 
     @unittest.skipUnless(sys.platform in ('darwin', 'linux'), 'Atomic directory exchange required')
     def test_component_change_swaps_the_sysroot_and_rolls_back_on_failure(self):
@@ -1313,23 +1328,85 @@ class GuestRustPublicationTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         previous_inode = self.published.stat().st_ino
         self._write_executable('rustfmt')
-        public_rustc = shlex.quote(str(self.local_bin / 'rustc'))
+        public_rustc = shlex.quote(str(self.rust_bin / 'rustc'))
         self._write_executable('rustc', f'[ "$0" != {public_rustc} ] || exit 91\n')
         res = self._publish()
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('exit status 91', res.stderr)
         self.assertEqual(self.published.stat().st_ino, previous_inode)
-        self.assertFalse(os.path.lexists(self.local_bin / 'rustfmt'))
+        self.assertFalse(os.path.lexists(self.rust_bin / 'rustfmt'))
 
         self._write_executable('rustc')
         res = self._publish()
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertNotEqual(self.published.stat().st_ino, previous_inode)
-        self.assertEqual((self.local_bin / 'rustfmt').resolve(), self.published / 'bin' / 'rustfmt')
+        self.assertEqual((self.rust_bin / 'rustfmt').resolve(), self.published / 'bin' / 'rustfmt')
         self.assertEqual(list(self.sysroots.iterdir()), [self.published])
 
+    @unittest.skipUnless(sys.platform in ('darwin', 'linux'), 'Atomic directory exchange required')
+    def test_component_manifest_changes_republish_without_tool_or_version_changes(self):
+        res = self._publish()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        manifest = Path('lib/rustlib/components')
+        (self.source / manifest).parent.mkdir()
+        for contents in ('rust-std-aarch64-unknown-linux-gnu\n', 'rust-std-wasm32-unknown-unknown\n', None):
+            with self.subTest(contents=contents):
+                previous_inode = self.published.stat().st_ino
+                if contents is None:
+                    (self.source / manifest).unlink()
+                else:
+                    (self.source / manifest).write_text(contents)
+                res = self._publish()
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertNotEqual(self.published.stat().st_ino, previous_inode)
+                if contents is None:
+                    self.assertFalse((self.published / manifest).exists())
+                else:
+                    self.assertEqual((self.published / manifest).read_text(), contents)
+
+    def _prepare_failed_update(self):
+        res = self._publish()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self._write_executable('rustfmt')
+        self._write_executable('cargo-clippy')
+        public_rustc = shlex.quote(str(self.rust_bin / 'rustc'))
+        self._write_executable('rustc', f'[ "$0" != {public_rustc} ] || exit 91\n')
+        return self.published.stat().st_ino
+
+    @unittest.skipUnless(sys.platform in ('darwin', 'linux'), 'Atomic directory exchange required')
+    def test_link_restore_failure_still_restores_other_links_and_old_sysroot(self):
+        previous_inode = self._prepare_failed_update()
+        self.script = self.script.replace(
+            'def set_link(tool, target, staging):\n',
+            'def set_link(tool, target, staging):\n'
+            "    if tool == 'cargo-clippy' and target is None:\n"
+            "        raise OSError('injected link restore failure')\n", 1)
+        res = self._publish()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('injected link restore failure', res.stderr)
+        self.assertTrue((self.rust_bin / 'cargo-clippy').is_symlink())
+        self.assertFalse(os.path.lexists(self.rust_bin / 'rustfmt'))
+        self.assertEqual(self.published.stat().st_ino, previous_inode)
+
+    @unittest.skipUnless(sys.platform in ('darwin', 'linux'), 'Atomic directory exchange required')
+    def test_sysroot_restore_failure_retains_the_old_sysroot_for_recovery(self):
+        previous_inode = self._prepare_failed_update()
+        self.script = self.script.replace(
+            'def exchange(left, right):\n',
+            'def exchange(left, right):\n'
+            "    if not (left / 'bin' / 'rustfmt').exists():\n"
+            "        raise OSError('injected sysroot restore failure')\n", 1)
+        res = self._publish()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('injected sysroot restore failure', res.stderr)
+        retained, = self.sysroots.glob('.rust-*/sysroot')
+        self.assertIn(f'previous sysroot retained at {retained}', res.stderr)
+        self.assertEqual(retained.stat().st_ino, previous_inode)
+        self.assertFalse(os.path.lexists(self.rust_bin / 'rustfmt'))
+
     def test_refuses_to_overwrite_an_unmanaged_executable(self):
-        cargo = self.local_bin / 'cargo'
+        self.rust_bin.mkdir(mode=0o755, parents=True)
+        cargo = self.rust_bin / 'cargo'
         cargo.write_text('existing installation')
         res = self._publish()
         self.assertNotEqual(res.returncode, 0)
@@ -1343,7 +1420,7 @@ class GuestRustPublicationTests(unittest.TestCase):
         self.source.symlink_to(original, target_is_directory=True)
         res = self._publish()
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn('open_source', res.stderr)
+        self.assertIn('open_directory', res.stderr)
         self.assertFalse(self.sysroots.exists())
 
         self.source.unlink()
@@ -1353,7 +1430,7 @@ class GuestRustPublicationTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('unsafe Rust sysroot entry: alias', res.stderr)
         self.assertEqual(list(self.sysroots.iterdir()), [])
-        self.assertEqual(list(self.local_bin.iterdir()), [])
+        self.assertEqual(list(self.rust_bin.iterdir()), [])
 
 
 if __name__ == '__main__':
