@@ -759,6 +759,18 @@ fn supervisor_report_properties_value(run_lifecycle: &str) -> serde_json::Value 
           "status": review_status_schema_value(),
           "run_lifecycle": {"const": run_lifecycle},
           "evidence_only_reaudit": evidence_only_reaudit_schema_value(),
+          "primary_base_snapshot": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["snapshot_oid", "parent_oid", "ref_name", "captured_paths", "included_untracked_paths"],
+              "properties": {
+                  "snapshot_oid": {"type": "string", "pattern": "^[a-fA-F0-9]{40}$"},
+                  "parent_oid": {"type": "string", "pattern": "^[a-fA-F0-9]{40}$"},
+                  "ref_name": {"type": "string", "pattern": "^refs/mars/base-snapshots/[A-Za-z0-9_]([A-Za-z0-9_-]{0,62}[A-Za-z0-9_])?$"},
+                  "captured_paths": string_array_schema_value(),
+                  "included_untracked_paths": string_array_schema_value()
+              }
+          },
           "executable": producing_executable_schema_value(),
           "assigned_paths": path_array_schema_value(),
           "semantic_symbols": string_array_schema_value(),

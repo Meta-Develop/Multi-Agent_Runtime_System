@@ -4149,6 +4149,7 @@ struct SupervisorFinalReportConstruction<'context> {
     budget_degradations: Vec<BudgetDegradationRecord>,
     assignment_effort_bindings: Vec<AssignmentEffortBinding>,
     evidence_only_reaudit: Option<EvidenceOnlyReauditPlan>,
+    primary_base_snapshot: Option<&'context crate::worktree::PrimaryBaseSnapshotRecord>,
     role_usage: BTreeMap<AgentRole, RoleUsageReport>,
     review_lens_usage: Vec<ReviewLensUsageReport>,
     review_lens_total_usage: Option<Usage>,
@@ -4760,6 +4761,7 @@ fn build_supervisor_final_report(
         budget_degradations,
         assignment_effort_bindings,
         evidence_only_reaudit,
+        primary_base_snapshot,
         role_usage,
         review_lens_usage,
         review_lens_total_usage,
@@ -4979,6 +4981,7 @@ fn build_supervisor_final_report(
             preserved_candidate_binding: operation.preserved_candidate_binding,
             accepted: success,
         }),
+        primary_base_snapshot: primary_base_snapshot.map(PrimaryBaseSnapshotSummary::from),
         assigned_paths: plan
             .assignments
             .iter()
@@ -9867,6 +9870,7 @@ fn persist_supervisor_predispatch_failure(
         budget_degradations: Vec::new(),
         assignment_effort_bindings: Vec::new(),
         evidence_only_reaudit: plan_metadata.evidence_only_reaudit.clone(),
+        primary_base_snapshot,
         role_usage: BTreeMap::new(),
         review_lens_usage: Vec::new(),
         review_lens_total_usage: None,
@@ -10940,6 +10944,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         budget_degradations,
         assignment_effort_bindings,
         evidence_only_reaudit: plan_metadata.evidence_only_reaudit.clone(),
+        primary_base_snapshot,
         role_usage,
         review_lens_usage,
         review_lens_total_usage,
@@ -12275,6 +12280,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         budget_degradations,
         assignment_effort_bindings,
         evidence_only_reaudit: None,
+        primary_base_snapshot: None,
         role_usage,
         review_lens_usage,
         review_lens_total_usage,

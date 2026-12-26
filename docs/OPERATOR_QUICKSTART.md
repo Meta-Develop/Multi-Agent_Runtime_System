@@ -24,9 +24,15 @@ are excluded and explicitly selecting one is refused.
 
 The authenticated run evidence records the snapshot and its parent commit.
 MARS retires the temporary `refs/mars/base-snapshots/<run-id>` ref at run
-cleanup. Changes to captured files or primary HEAD during the run block
-integration. Snapshot runs require isolated execution without owner checks
-and the two dirty-primary flags are mutually exclusive.
+cleanup. Preserved Worker branches keep captured uncommitted changes and
+selected untracked files reachable after that cleanup. Before pushing a
+preserved Worker branch, review its history and remove any captured content
+that should stay local. A change during the run to any
+tracked file (including one that started clean), any index-only change, a
+change to an included untracked file, or a move of primary HEAD blocks
+integration. Snapshot runs require isolated execution without owner checks,
+and the two dirty-primary flags are mutually exclusive. Follow-up cascade
+runs require a clean primary and do not inherit snapshot mode.
 If a snapshot run reaches an escalation that needs human approval, it
 finalizes with the open escalation. Any approved replan uses a fresh run.
 

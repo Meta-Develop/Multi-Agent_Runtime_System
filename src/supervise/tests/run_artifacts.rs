@@ -5558,6 +5558,10 @@ fn verified_run_entry_materializes_worker_base(snapshot: bool) -> Result<()> {
             .context("final report omitted snapshot evidence")?;
         assert!(finding.message.contains(PRIMARY_BASE_SNAPSHOT_ARTIFACT));
         assert!(finding.message.contains(&record.snapshot_commit_oid));
+        assert_eq!(
+            final_report.primary_base_snapshot,
+            Some(PrimaryBaseSnapshotSummary::from(&record))
+        );
         assert!(primary.find_reference(&record.ref_name).is_err());
         assert_eq!(primary_head, original_head);
         assert_eq!(fs::read(&index_path)?, original_index);
@@ -5615,6 +5619,47 @@ fn verified_run_entry_refuses_dirty_repository_before_assignment_creation() {
         .expect("reopen dirty primary")
         .find_branch("mars/child-a", git2::BranchType::Local)
         .is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn supervisor_final_report_serializes_structured_snapshot_evidence() -> Result<()> {
+    use crate::worktree::{capture_primary_base_snapshot, PrimaryBaseSnapshotOptions};
+
+    let (_temp, repo) = injected_repository();
+    fs::write(repo.join("README.md"), "captured\n")?;
+    fs::write(repo.join("included.txt"), "selected\n")?;
+    let run_id = RunId::new("snapshot-report")?;
+    let record = capture_primary_base_snapshot(
+        &repo,
+        &PrimaryBaseSnapshotOptions {
+            run_id: run_id.as_str().to_string(),
+            include_untracked_paths: vec!["included.txt".into()],
+            ..PrimaryBaseSnapshotOptions::default()
+        },
+    )?;
+    let mut report = artifact_test_final_report(&run_id);
+    let legacy: Value = serde_json::from_slice(&encode_final_report(&report)?)?;
+    assert!(legacy.get("primary_base_snapshot").is_none());
+    let legacy: SupervisorFinalReport = serde_json::from_value(legacy)?;
+    assert_eq!(legacy.primary_base_snapshot, None);
+
+    report.primary_base_snapshot = Some(PrimaryBaseSnapshotSummary::from(&record));
+    let bytes = encode_final_report(&report)?;
+    let final_report: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(
+        final_report["primary_base_snapshot"],
+        json!({
+            "snapshot_oid": record.snapshot_commit_oid,
+            "parent_oid": record.parent_commit_oid,
+            "ref_name": record.ref_name,
+            "captured_paths": ["README.md"],
+            "included_untracked_paths": ["included.txt"]
+        })
+    );
+    let decoded: SupervisorFinalReport = serde_json::from_slice(&bytes)?;
+    assert_eq!(decoded.primary_base_snapshot, report.primary_base_snapshot);
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

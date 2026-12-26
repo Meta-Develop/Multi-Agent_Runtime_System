@@ -4179,6 +4179,9 @@ fn recover_create_operation_in(
         ensure_creation_worktree_locked(repo, &operation.name)?;
         let _branch_guard = lock_branch_reference(repo, &operation.branch)?;
         let expected_branch_oid = verify_create_branch_exact(repo, &operation)?;
+        if let CreationCleanliness::Snapshot(snapshot) = cleanliness {
+            base_snapshot::verify_snapshot_ref(repo, &snapshot.ref_name, snapshot.commit_oid()?)?;
+        }
         verify_worktree_clean_at(
             &staging_path,
             &operation.branch,
