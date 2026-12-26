@@ -453,10 +453,19 @@ fn failed_exchange_never_rewrites_or_discloses_secrets() -> Result<()> {
         invalid[key] = value;
         cases.push((200, grant(invalid).to_string()));
     }
-    let mut multi = payload.clone();
-    multi["aud"] = json!([CLIENT, "other"]);
-    multi["azp"] = json!("other");
-    cases.push((200, grant(multi).to_string()));
+    for (aud, azp) in [
+        (json!(CLIENT), Some(json!("other"))),
+        (json!([CLIENT]), Some(json!("other"))),
+        (json!([CLIENT, "other"]), None),
+        (json!([CLIENT, "other"]), Some(json!("other"))),
+    ] {
+        let mut invalid = payload.clone();
+        invalid["aud"] = aud;
+        if let Some(azp) = azp {
+            invalid["azp"] = azp;
+        }
+        cases.push((200, grant(invalid).to_string()));
+    }
     let valid = jwt(json!({"alg":"RS256"}), payload.clone());
     for invalid_id in [
         jwt(json!([]), payload.clone()),

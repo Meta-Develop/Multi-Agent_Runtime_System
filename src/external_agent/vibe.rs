@@ -583,8 +583,13 @@ impl OidcJson {
     }
 
     fn encode_into(&self, encoded: &mut String) -> Result<()> {
+        let mut bytes = self.serialize()?;
         encoded.zeroize();
-        *encoded = serde_json::to_string(&self.0)?;
+        *encoded = String::from_utf8(std::mem::take(&mut *bytes)).map_err(|err| {
+            let mut raw = err.into_bytes();
+            raw.zeroize();
+            anyhow::anyhow!("invalid UTF-8 in Vibe OIDC entry")
+        })?;
         Ok(())
     }
 }
@@ -874,8 +879,12 @@ mod oidc_refresh {
         loop {
             match file.try_lock() {
                 Ok(()) => break,
-                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
+                Err(fs::TryLockError::WouldBlock) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        bail!("timed out waiting for Vibe OIDC lock");
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
                 }
                 Err(error) => return Err(error).context("cannot lock Vibe OIDC session"),
             }
@@ -1140,15 +1149,17 @@ mod oidc_refresh {
         if !exp.is_finite() || exp <= now()? || claims["iss"] != tokens["issuer"] {
             bail!(INVALID_ID);
         }
-        let audience_matches = match &claims["aud"] {
-            Value::String(aud) => aud == client_id,
-            Value::Array(aud) => {
-                aud.iter().all(Value::is_string)
-                    && aud.iter().any(|item| item == client_id)
-                    && (aud.len() == 1 || claims.get("azp").is_none_or(|azp| azp == client_id))
-            }
-            _ => false,
-        };
+        let azp_valid = claims.get("azp").is_none_or(|azp| azp == client_id);
+        let audience_matches = azp_valid
+            && match &claims["aud"] {
+                Value::String(aud) => aud == client_id,
+                Value::Array(aud) => {
+                    aud.iter().all(Value::is_string)
+                        && aud.iter().any(|item| item == client_id)
+                        && (aud.len() == 1 || claims.get("azp").is_some())
+                }
+                _ => false,
+            };
         let subject = nonempty(&claims["sub"]).context(INVALID_ID)?;
         if !audience_matches || (!tokens["subject"].is_null() && tokens["subject"] != subject) {
             bail!(INVALID_ID);
