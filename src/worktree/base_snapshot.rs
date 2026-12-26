@@ -1,17 +1,20 @@
 //! Opt-in capture and materialization of a primary checkout's working files.
 
 use super::{git_path_bytes_to_path_buf, WorktreeManager};
-use crate::{artifacts::state_auth::sha256_hex, safe_state::DirectoryBindingGuard};
+use crate::{
+    artifacts::state_auth::sha256_hex,
+    safe_state::{BoundedRegularReader, DirectoryBindingGuard},
+};
 use anyhow::{bail, ensure, Context, Result};
 use git2::{
-    build::CheckoutBuilder, AttrCheckFlags, AttrValue, Config, ErrorCode, FileMode, Index,
-    IndexEntry, IndexEntryExtendedFlag, IndexTime, ObjectFormat, ObjectType, Oid, Reference,
+    build::CheckoutBuilder, AttrCheckFlags, AttrValue, Config, ConfigLevel, ErrorCode, FileMode,
+    Index, IndexEntry, IndexEntryExtendedFlag, IndexTime, ObjectFormat, ObjectType, Oid, Reference,
     Repository, Signature, Time,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    env, fs,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
 };
@@ -20,6 +23,7 @@ const SNAPSHOT_REF_PREFIX: &str = "refs/mars/base-snapshots/";
 const MAX_RUN_ID_BYTES: usize = 64;
 const DEFAULT_MAX_CAPTURED_ENTRIES: usize = 4096;
 const DEFAULT_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ATTRIBUTES_BYTES: u64 = 1024 * 1024;
 const REGULAR_MODE: u32 = 0o100644;
 const EXECUTABLE_MODE: u32 = 0o100755;
 const GITLINK_MODE: u32 = 0o160000;
@@ -101,7 +105,7 @@ pub fn capture_primary_base_snapshot(
         "primary base snapshot ref {ref_name} already exists"
     );
     let config = repo.config()?.snapshot()?;
-    check_snapshot_config(&repo, &config)?;
+    let primary_index = checked_snapshot_index(&repo, &config)?;
     let filemode = effective_filemode(&config)?;
     let head = repo
         .head()
@@ -111,13 +115,6 @@ pub fn capture_primary_base_snapshot(
         .context("primary HEAD must resolve to a commit")?;
     let mut index = Index::new()?;
     index.read_tree(&parent.tree()?)?;
-    for entry in index.iter() {
-        ensure!(
-            entry.mode != u32::from(FileMode::Link),
-            "tracked symlinks are not supported by opt-in primary base snapshots: {:?}",
-            git_path_bytes_to_path_buf(&entry.path)?
-        );
-    }
 
     let selected_paths = options
         .include_untracked_paths
@@ -129,10 +126,33 @@ pub fn capture_primary_base_snapshot(
         "primary base snapshot exceeds captured entry limit of {}",
         options.max_captured_entries
     );
+
+    let mut attribute_dirs = BTreeSet::from([Path::new("")]);
+    let mut tracked_paths = Vec::with_capacity(index.len());
+    for entry in index.iter() {
+        let path = validate_snapshot_path(&git_path_bytes_to_path_buf(&entry.path)?)?;
+        ensure!(
+            entry.mode != u32::from(FileMode::Link),
+            "tracked symlinks are not supported by opt-in primary base snapshots: {path:?}"
+        );
+        tracked_paths.push(path);
+    }
+    for path in tracked_paths.iter().chain(&selected_paths) {
+        require_outside_git_metadata(&git_dirs, &workdir_path.join(path))?;
+        attribute_dirs.extend(path.ancestors().skip(1));
+    }
+    check_snapshot_attribute_sources(
+        &repo,
+        &workdir,
+        &config,
+        &index,
+        &primary_index,
+        attribute_dirs,
+    )?;
+
     let mut fingerprints = BTreeMap::new();
     let mut selected_entries = Vec::new();
     for path in &selected_paths {
-        require_outside_git_metadata(&git_dirs, &workdir_path.join(path))?;
         ensure!(
             index.get_path(path, 0).is_none(),
             "explicit untracked snapshot path {path:?} is already tracked"
@@ -163,8 +183,9 @@ pub fn capture_primary_base_snapshot(
             "snapshot file {path:?} exceeds file byte limit of {}",
             options.max_file_bytes
         );
-        let normalize_text = snapshot_text_conversion(&repo, &workdir, path)?;
-        let observed = read_snapshot_file(&workdir, path, options.max_file_bytes)?;
+        let normalize_text = snapshot_text_conversion(&repo, path)?;
+        let (bytes, executable) = read_snapshot_file(&workdir, path, options.max_file_bytes)?;
+        let observed = (bytes, filemode && executable);
         check_snapshot_text(path, normalize_text && contains_crlf(&observed.0))?;
         let id = Oid::hash_object(ObjectType::Blob, &observed.0)?;
         selected_entries.push(snapshot_index_entry(path, id, observed.1));
@@ -173,11 +194,9 @@ pub fn capture_primary_base_snapshot(
 
     // Updating the snapshot index after enumeration avoids invalidating its iterator.
     let mut tracked_updates = BTreeMap::new();
-    for entry in index.iter() {
-        let path = validate_snapshot_path(&git_path_bytes_to_path_buf(&entry.path)?)?;
-        require_outside_git_metadata(&git_dirs, &workdir_path.join(&path))?;
+    for (entry, path) in index.iter().zip(tracked_paths) {
         let metadata = snapshot_path_metadata(&workdir, &path)?;
-        let normalize_text = snapshot_text_conversion(&repo, &workdir, &path)?;
+        let normalize_text = snapshot_text_conversion(&repo, &path)?;
         // An uninitialized submodule may have an empty directory or no path at
         // all. Its gitlink remains opaque to this file snapshot.
         if entry.mode == GITLINK_MODE && metadata.as_ref().is_none_or(fs::Metadata::is_dir) {
@@ -515,7 +534,7 @@ fn effective_filemode(config: &Config) -> Result<bool> {
     Ok(cfg!(unix) && config_bool(config, "core.filemode", true)?)
 }
 
-fn check_snapshot_config(repo: &Repository, config: &Config) -> Result<()> {
+fn checked_snapshot_index(repo: &Repository, config: &Config) -> Result<Index> {
     let autocrlf_message =
         "opt-in primary base snapshots require core.autocrlf to be unset or false";
     ensure!(
@@ -554,29 +573,165 @@ fn check_snapshot_config(repo: &Repository, config: &Config) -> Result<()> {
         ),
         "{sparse_message} (primary index contains skip-worktree entries)"
     );
+    Ok(index)
+}
+
+fn check_snapshot_attribute_sources(
+    repo: &Repository,
+    workdir: &DirectoryBindingGuard,
+    config: &Config,
+    head_index: &Index,
+    primary_index: &Index,
+    directories: BTreeSet<&Path>,
+) -> Result<()> {
+    let odb = repo.odb()?;
+    for directory in directories {
+        let path = directory.join(".gitattributes");
+        if let Some(metadata) = snapshot_path_metadata(workdir, &path)? {
+            ensure!(
+                metadata.is_file(),
+                "Git attributes source {path:?} is not a regular file"
+            );
+            let bytes = workdir
+                .read_relative(&path, MAX_ATTRIBUTES_BYTES)
+                .with_context(|| {
+                    format!(
+                        "read worktree Git attributes {path:?} within {MAX_ATTRIBUTES_BYTES} bytes"
+                    )
+                })?;
+            check_snapshot_attribute_patterns(&bytes, &format!("worktree {path:?}"))?;
+        }
+        let head_entry = head_index.get_path(&path, 0).map(|entry| ("HEAD", entry));
+        let index_entries = (0..=3).filter_map(|stage| {
+            primary_index
+                .get_path(&path, stage)
+                .map(|entry| ("index", entry))
+        });
+        for (source, entry) in head_entry.into_iter().chain(index_entries) {
+            let description = format!("{source} {path:?}");
+            ensure!(
+                matches!(entry.mode, REGULAR_MODE | EXECUTABLE_MODE),
+                "Git attributes source {description} is not a regular file"
+            );
+            let (size, kind) = odb
+                .read_header(entry.id)
+                .with_context(|| format!("read Git attributes header from {description}"))?;
+            ensure!(
+                kind == ObjectType::Blob,
+                "Git attributes source {description} is not a blob"
+            );
+            ensure!(
+                size as u64 <= MAX_ATTRIBUTES_BYTES,
+                "Git attributes source {description} exceeds {MAX_ATTRIBUTES_BYTES} bytes"
+            );
+            let object = odb
+                .read(entry.id)
+                .with_context(|| format!("read Git attributes blob from {description}"))?;
+            check_snapshot_attribute_patterns(object.data(), &description)?;
+        }
+    }
+
+    check_snapshot_attribute_file(&repo.commondir().join("info/attributes"))?;
+    match config.get_entry("core.attributesFile") {
+        Ok(_) => {
+            let path = config
+                .get_path("core.attributesFile")
+                .context("resolve Git config core.attributesFile")?;
+            if !path.as_os_str().is_empty() {
+                check_snapshot_attribute_file(&path)?;
+                // Git may run from the primary root while libgit2 resolves a
+                // relative configured path from the process working directory.
+                if path.is_relative() {
+                    check_snapshot_attribute_file(&workdir.path().join(path))?;
+                }
+            }
+        }
+        Err(error) if error.code() == ErrorCode::NotFound => {
+            let xdg = env::var_os("XDG_CONFIG_HOME")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    env::var_os("HOME")
+                        .filter(|path| !path.is_empty())
+                        .map(|home| PathBuf::from(home).join(".config"))
+                });
+            if let Some(xdg) = xdg {
+                check_snapshot_attribute_file(&xdg.join("git/attributes"))?;
+            }
+            check_snapshot_attribute_search_path(ConfigLevel::XDG, "attributes")?;
+        }
+        Err(error) => return Err(error).context("read Git config core.attributesFile"),
+    }
+    #[cfg(unix)]
+    check_snapshot_attribute_file(Path::new("/etc/gitattributes"))?;
+    check_snapshot_attribute_search_path(ConfigLevel::System, "gitattributes")
+}
+
+fn check_snapshot_attribute_search_path(level: ConfigLevel, name: &str) -> Result<()> {
+    // SAFETY: This reads the libgit2 search path. MARS never mutates it, and
+    // libgit2 callers that change it must synchronize with readers.
+    let search_path = unsafe { git2::opts::get_search_path(level) }
+        .with_context(|| format!("read libgit2 {level:?} attributes search path"))?;
+    let bytes = search_path.as_bytes();
+    let separator = if cfg!(windows) { b';' } else { b':' };
+    let mut start = 0;
+    // libgit2 ignores separators preceded by a backslash and skips empty entries.
+    for end in (0..bytes.len())
+        .filter(|&i| bytes[i] == separator && (i == 0 || bytes[i - 1] != b'\\'))
+        .chain(std::iter::once(bytes.len()))
+    {
+        if start < end {
+            let directory = git_path_bytes_to_path_buf(&bytes[start..end])?;
+            if check_snapshot_attribute_file(&directory.join(name))? {
+                break;
+            }
+        }
+        start = end + 1;
+    }
     Ok(())
 }
 
-fn snapshot_text_conversion(
-    repo: &Repository,
-    workdir: &DirectoryBindingGuard,
-    path: &Path,
-) -> Result<bool> {
-    // libgit2 follows worktree attribute symlinks, which Git ignores. Refuse
-    // them so an alternate attributes file cannot mask an active filter.
-    for directory in path.ancestors().skip(1) {
-        snapshot_path_metadata(workdir, &directory.join(".gitattributes"))?;
+fn check_snapshot_attribute_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        result => result.with_context(|| format!("inspect Git attributes source {path:?}"))?,
+    };
+    let bytes = BoundedRegularReader::read(path, MAX_ATTRIBUTES_BYTES).with_context(|| {
+        format!("read Git attributes source {path:?} within {MAX_ATTRIBUTES_BYTES} bytes")
+    })?;
+    check_snapshot_attribute_patterns(&bytes, &format!("{path:?}"))?;
+    Ok(true)
+}
+
+fn check_snapshot_attribute_patterns(bytes: &[u8], source: &str) -> Result<()> {
+    // libgit2 2.0 does not unquote C-style patterns as Git does. Reject them
+    // before querying attributes so no clean filter or EOL rule can be missed.
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    for (line_number, line) in bytes.split(|&byte| byte == b'\n').enumerate() {
+        let first = line.iter().find(|&&byte| !byte.is_ascii_whitespace());
+        ensure!(
+            first != Some(&b'"'),
+            "quoted .gitattributes patterns are not supported by opt-in primary base snapshots \
+             ({source}, line {})",
+            line_number + 1
+        );
     }
+    Ok(())
+}
+
+fn snapshot_text_conversion(repo: &Repository, path: &Path) -> Result<bool> {
     let attr = |name| {
         repo.get_attr_bytes(path, name, AttrCheckFlags::FILE_THEN_INDEX)
             .map(AttrValue::from_bytes)
             .with_context(|| format!("read Git attribute {name} for snapshot path {path:?}"))
     };
     let is_set = |value| !matches!(value, AttrValue::Unspecified | AttrValue::False);
-    ensure!(
-        !is_set(attr("filter")?),
-        "snapshot path {path:?} uses an unsupported Git filter attribute"
-    );
+    for name in ["filter", "working-tree-encoding", "ident"] {
+        ensure!(
+            !is_set(attr(name)?),
+            "snapshot path {path:?} uses an unsupported Git {name} attribute"
+        );
+    }
     let eol = attr("eol")?;
     ensure!(
         !matches!(eol, AttrValue::String(value) if value.eq_ignore_ascii_case("crlf")),
@@ -606,8 +761,13 @@ fn validate_snapshot_path(path: &Path) -> Result<PathBuf> {
         let Component::Normal(segment) = component else {
             bail!("snapshot path {path:?} must be strictly repository-relative");
         };
+        let git_alias = segment.to_str().is_some_and(|segment| {
+            segment
+                .trim_end_matches(['.', ' '])
+                .eq_ignore_ascii_case(".git")
+        });
         ensure!(
-            !segment.eq_ignore_ascii_case(".git")
+            !git_alias
                 && !segment.eq_ignore_ascii_case("git~1")
                 && !segment.as_encoded_bytes().contains(&0),
             "snapshot path {path:?} overlaps Git metadata or contains a NUL"
@@ -1260,6 +1420,32 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn records_selected_untracked_files_as_nonexecutable_when_filemode_is_disabled() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new()?;
+        let path = Path::new("selected");
+        let selected = fixture.root.join(path);
+        fs::write(&selected, b"selected file\n")?;
+        fs::set_permissions(&selected, fs::Permissions::from_mode(0o755))?;
+        fixture.repo.config()?.set_bool("core.filemode", false)?;
+
+        let mut options = fixture.options();
+        options.include_untracked_paths = vec![path.into()];
+        let record = fixture.capture(&options)?;
+        let commit = fixture
+            .repo
+            .find_commit(Oid::from_str(&record.snapshot_commit_oid)?)?;
+        assert_eq!(
+            commit.tree()?.get_path(path)?.filemode() as u32,
+            REGULAR_MODE
+        );
+        assert!(!record.captured_fingerprints[path].executable);
+        ensure_primary_snapshot_undiverged(&fixture.root, &record)
+    }
+
     #[test]
     fn refuses_tracked_symlinks_even_when_checked_out_as_regular_files() -> Result<()> {
         let fixture = Fixture::new()?;
@@ -1335,6 +1521,93 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn refuses_quoted_worktree_attributes_before_writing_blobs_or_refs() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fs::write(
+            fixture.root.join(".gitattributes"),
+            b"\"modified\" filter=git-crypt\n",
+        )?;
+        fs::write(fixture.root.join("modified"), b"synthetic plaintext\n")?;
+
+        fixture.assert_capture_refused("quoted .gitattributes patterns are not supported")?;
+        let plaintext = Oid::hash_object(ObjectType::Blob, b"synthetic plaintext\n")?;
+        assert!(!fixture.repo.odb()?.exists(plaintext));
+        assert!(fixture
+            .repo
+            .references_glob("refs/mars/base-snapshots/*")?
+            .next()
+            .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_quoted_common_info_attributes_before_writing_blobs_or_refs() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let info = fixture.repo.commondir().join("info");
+        fs::create_dir_all(&info)?;
+        fs::write(
+            info.join("attributes"),
+            b"\xef\xbb\xbf \t\"modified\" filter=git-crypt\n",
+        )?;
+        fs::write(fixture.root.join("modified"), b"synthetic plaintext\n")?;
+
+        fixture.assert_capture_refused("quoted .gitattributes patterns are not supported")?;
+        let plaintext = Oid::hash_object(ObjectType::Blob, b"synthetic plaintext\n")?;
+        assert!(!fixture.repo.odb()?.exists(plaintext));
+        assert!(fixture
+            .repo
+            .references_glob("refs/mars/base-snapshots/*")?
+            .next()
+            .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_quoted_nested_attributes_from_index_and_head() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let path = Path::new("nested").join(".gitattributes");
+        let attrs = fixture.root.join(&path);
+        fs::write(&attrs, b" \t# \"comment\"\n\t\"original\" filter=lfs\n")?;
+        let mut index = fixture.repo.index()?;
+        index.add_path(&path)?;
+        index.write()?;
+        fs::remove_file(&attrs)?;
+        fixture.assert_capture_refused(&format!("index {path:?}, line 2"))?;
+
+        fixture.commit_index(&mut index)?;
+        index.remove_path(&path)?;
+        index.write()?;
+        fixture.assert_capture_refused(&format!("HEAD {path:?}, line 2"))
+    }
+
+    #[test]
+    fn refuses_unsafe_attributes_for_selected_paths_and_configured_sources() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let selected_dir = fixture.root.join("untracked");
+        fs::create_dir(&selected_dir)?;
+        fs::write(selected_dir.join("selected"), b"selected file\n")?;
+        let nested_attrs = selected_dir.join(".gitattributes");
+        fs::write(&nested_attrs, b"\"selected\" filter=lfs\n")?;
+        let mut options = fixture.options();
+        options.include_untracked_paths = vec!["untracked/selected".into()];
+        fixture.assert_capture_error(&options, "quoted .gitattributes patterns are not supported");
+        fs::remove_file(nested_attrs)?;
+
+        let attrs = fixture.temp.path().join("configured-attributes");
+        fixture
+            .repo
+            .config()?
+            .set_str("core.attributesFile", attrs.to_str().context("test path")?)?;
+        let file = fs::File::create(&attrs)?;
+        file.set_len(MAX_ATTRIBUTES_BYTES + 1)?;
+        drop(file);
+        fixture.assert_capture_error(&options, &format!("within {MAX_ATTRIBUTES_BYTES} bytes"));
+        fs::write(&attrs, b"\"selected\" filter=lfs\n")?;
+        fixture.assert_capture_error(&options, "quoted .gitattributes patterns are not supported");
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn refuses_symlinked_worktree_attributes() -> Result<()> {
@@ -1363,6 +1636,20 @@ mod tests {
             .repo
             .odb()?
             .exists(Oid::hash_object(ObjectType::Blob, raw)?));
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_working_tree_encoding_and_ident_attributes() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let attrs = fixture.root.join(".gitattributes");
+        fs::write(&attrs, b"modified working-tree-encoding=UTF-16\n")?;
+        fixture.assert_capture_refused("unsupported Git working-tree-encoding attribute")?;
+        fs::write(&attrs, b"modified ident\n")?;
+        fixture.assert_capture_refused("unsupported Git ident attribute")?;
+
+        fs::write(&attrs, b"modified -working-tree-encoding -ident\n")?;
+        fixture.capture(&fixture.options())?;
         Ok(())
     }
 
@@ -1416,6 +1703,8 @@ mod tests {
             ("/outside", "strictly repository-relative"),
             (".git/index", "overlaps Git metadata"),
             ("nested/.GiT/payload", "overlaps Git metadata"),
+            ("nested/.GiT./payload", "overlaps Git metadata"),
+            ("nested/.GiT /payload", "overlaps Git metadata"),
             ("nested/GiT~1/payload", "overlaps Git metadata"),
         ] {
             options.include_untracked_paths = vec![invalid.into()];
