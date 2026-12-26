@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,7 @@ SPEC.loader.exec_module(MOD)
 
 EXPECTED_REV = '1' * 40
 STALE_REV = '2' * 40
-VALID_TOOLCHAIN_TOML = '[toolchain]\nchannel = "1.94.1"\ncomponents = ["clippy"]\n'
+VALID_TOOLCHAIN_TOML = '[toolchain]\nchannel = "1.94.1"\ncomponents = ["clippy", "rustfmt"]\n'
 CLEAN_VERSION_EXPECTED = (
     'mars 0.3.0\n'
     'package_version=0.3.0\n'
@@ -101,11 +102,15 @@ class MarsMacosSetupTests(unittest.TestCase):
             'verify_and_create_persistent_dirs': [],
             'verify_or_create_machine_global': {'status': 'reprovisioned_after_reboot'},
             'existing_guest_mars_matches': False,
-            'build_and_install_guest_mars': {'installed_revision': EXPECTED_REV},
+            'build_and_install_guest_mars': {
+                'installed_revision': EXPECTED_REV, 'rustup_bin': '/home/alice/.cargo/bin/rustup',
+            },
+            'publish_guest_rust_toolchain': None,
         }
         for failing in ('install_guest_apt_packages', 'verify_and_create_persistent_dirs',
                         'verify_or_create_machine_global', 'existing_guest_mars_matches',
-                        'build_and_install_guest_mars', 'check_two_manager_clearance'):
+                        'build_and_install_guest_mars', 'publish_guest_rust_toolchain',
+                        'check_two_manager_clearance'):
             with self.subTest(failing=failing), ExitStack() as stack:
                 patches = {name: stack.enter_context(mock.patch.object(MOD, name, return_value=value))
                            for name, value in defaults.items()}
@@ -194,6 +199,7 @@ class MarsMacosSetupTests(unittest.TestCase):
         self.assertIn('mounts: []', doc['lima_yaml'])
         self.assertIn('forwardAgent: false', doc['lima_yaml'])
         self.assertEqual(doc['persistent_fstypes'], ['btrfs', 'ext4', 'xfs'])
+        self.assertIn('/opt/rust/bin', doc['rust_publication'])
         prereqs = '\n'.join(doc['remaining_prerequisites'])
         self.assertIn('--vm mars-linux', prereqs)
         self.assertNotIn('<guest-repo', prereqs)
@@ -382,6 +388,7 @@ class MarsMacosSetupTests(unittest.TestCase):
 
     def test_fresh_vm_full_apply_flow_linger_rustup_bootstrap_and_two_manager_clearance(self):
         calls = []
+        rustc = '/home/alice/.rustup/toolchains/1.94.1-aarch64-unknown-linux-gnu/bin/rustc'
         rustup_bootstrapped = {'done': False}
         mars_installed = {'done': False}
         vm_created = {'done': False}
@@ -454,6 +461,18 @@ class MarsMacosSetupTests(unittest.TestCase):
                 return FakeResult(0, '')
             if 'toolchain install' in ' '.join(argv):
                 self.assertTrue(os.path.exists(MOD.vm_active_path(self.home_dir, 'mars-linux')))
+                self.assertIn('--profile minimal --component clippy --component rustfmt', ' '.join(argv))
+                return FakeResult(0, '')
+            if argv[-4:] == ['which', '--toolchain', '1.94.1', 'rustc']:
+                self.assertEqual(argv[-5], '/home/alice/.cargo/bin/rustup')
+                return FakeResult(0, rustc + '\n')
+            if MOD.GUEST_PUBLISH_RUST_SCRIPT in argv:
+                self.assertTrue(os.path.exists(MOD.vm_active_path(self.home_dir, 'mars-linux')))
+                self.assertEqual(argv[argv.index('sudo'):argv.index('--scope') + 1],
+                                 ['sudo', '-n', '/usr/bin/systemd-run', '--scope'])
+                self.assertIn('--expand-environment=no', argv)
+                self.assertEqual(argv[-4:], [rustc.rsplit('/', 2)[0],
+                                            '1.94.1-aarch64-unknown-linux-gnu', '1.94.1', '501'])
                 return FakeResult(0, '')
             if 'cat > "$1"' in ' '.join(argv):
                 return FakeResult(0, '')
@@ -510,6 +529,17 @@ class MarsMacosSetupTests(unittest.TestCase):
         pre_apt_systemctl = [a for a in calls[:apt_idx] if '/usr/bin/systemctl' in a]
         self.assertEqual(len(pre_apt_systemctl), 2)
 
+        calls.clear()
+        rc, out, err = self._run_cli(
+            ['--vm', 'mars-linux', '--home-dir', self.home_dir, '--mars-source', '/repo',
+             '--no-build', '--apply'], runner=fake_run)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)['mars_install']['status'], 'up_to_date')
+        install_idx = next(i for i, a in enumerate(calls) if 'toolchain install' in ' '.join(a))
+        publish_idx = next(i for i, a in enumerate(calls) if MOD.GUEST_PUBLISH_RUST_SCRIPT in a)
+        self.assertLess(install_idx, publish_idx)
+        self.assertFalse(any('bundle' in a or '/usr/bin/install' in a for a in calls))
+
         # Controlled --no-build refusal on stale binary must clear .active after final two-manager check
         mars_installed['done'] = False
         rc, _out, err = self._run_cli(
@@ -520,6 +550,27 @@ class MarsMacosSetupTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn('--no-build', err)
         self.assertFalse(os.path.exists(MOD.vm_active_path(self.home_dir, 'mars-linux')))
+
+    def test_guest_rust_publication_refuses_invalid_sysroot_paths_before_sudo(self):
+        for rustc in ('/home/alice/.cargo/bin/rustc',
+                      '/home/alice/.rustup/toolchains/1.94.0-aarch64-unknown-linux-gnu/bin/rustc',
+                      '/home/alice/.rustup/toolchains/1.94.1/../other/bin/rustc',
+                      '/home/alice/.rustup/toolchains/1.94.1/nested/bin/rustc'):
+            with self.subTest(rustc=rustc):
+                runner = mock.Mock(return_value=FakeResult(0, rustc + '\n'))
+                with self.assertRaises(MOD.Refusal):
+                    MOD.publish_guest_rust_toolchain(
+                        'mars-linux', '/home/alice', 501, '/usr/bin/rustup', '1.94.1', runner)
+                runner.assert_called_once()
+
+    def test_guest_rust_publication_surfaces_scoped_verification_failure(self):
+        runner = mock.Mock(side_effect=[
+            FakeResult(0, '/home/alice/.rustup/toolchains/1.94.1/bin/rustc\n'),
+            FakeResult(1, stderr='isolated version probe failed'),
+        ])
+        with self.assertRaisesRegex(MOD.Refusal, 'isolated version probe failed'):
+            MOD.publish_guest_rust_toolchain(
+                'mars-linux', '/home/alice', 501, '/usr/bin/rustup', '1.94.1', runner)
 
     def test_system_only_rustup_uses_rustup_run_without_home_cargo_proxy(self):
         build_argvs = []
@@ -1173,6 +1224,213 @@ class MarsMacosSetupTests(unittest.TestCase):
         self.assertIn('--bin mars --jobs 1', build_cmds[0])
         self.assertIn('env -u MARS_SOURCE_STATE -u MARS_SOURCE_REVISION', build_cmds[0])
         self.assertIn('--expand-environment=no', build_cmds[0])
+
+
+@unittest.skipUnless(os.name == 'posix', 'POSIX symlinks and shell required')
+class GuestRustPublicationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(os.path.realpath(temp.name))
+        self.toolchain_id = '1.94.1-aarch64-unknown-linux-gnu'
+        self.source = self.root / 'home' / '.rustup' / 'toolchains' / self.toolchain_id
+        self.sysroots = self.root / 'opt' / 'rust' / 'toolchains'
+        self.published = self.sysroots / self.toolchain_id
+        self.rust_bin = self.root / 'opt' / 'rust' / 'bin'
+        self.sysroots.parent.parent.mkdir()
+        for name in ('bin', 'lib', 'libexec', 'share'):
+            (self.source / name).mkdir(parents=True)
+        (self.source / 'lib' / 'library').write_text('stdlib')
+        for tool in ('cargo', 'rustc', 'rustdoc'):
+            self._write_executable(tool)
+        # Run the real publication script in scratch with the local user's
+        # identity standing in for root ownership and sudo's privilege drop.
+        self.script = MOD.GUEST_PUBLISH_RUST_SCRIPT
+        replacements = [
+            ("Path('/opt/rust/toolchains')", f'Path({str(self.sysroots)!r})'),
+            ("Path('/opt/rust/bin')", f'Path({str(self.rust_bin)!r})'),
+            ("'PATH=/opt/rust/bin:/usr/bin:/bin'", repr(f'PATH={self.rust_bin}:/usr/bin:/bin')),
+            ('root_uid, root_gid = 0, 0', f'root_uid, root_gid = os.getuid(), {self.root.stat().st_gid}'),
+            ('if path != path.parent:', f'if path != Path({str(self.root)!r}):'),
+            ('user=guest_uid, ', ''),
+            ('group=guest_gid, ', ''),
+            ('extra_groups=[],', ''),
+        ]
+        if sys.platform == 'darwin':
+            # Use Darwin's equivalent atomic directory exchange in the fixture.
+            replacements.extend([
+                ('.renameat2', '.renameatx_np'),
+                ('renameat2(-100, os.fsencode(left), -100,', 'renameat2(-2, os.fsencode(left), -2,'),
+            ])
+        for old, _ in replacements:
+            self.assertEqual(self.script.count(old), 1, old)
+        for old, new in replacements:
+            self.script = self.script.replace(old, new, 1)
+
+    def _write_executable(self, name, extra_check=''):
+        tool = self.source / 'bin' / name
+        tool.write_text(
+            '#!/bin/sh\n'
+            '[ "$HOME" = /nonexistent ] && [ -z "${RUSTUP_HOME+x}" ] && [ "$1" = --version ] || exit 90\n'
+            f'[ "$PATH" = {shlex.quote(f"{self.rust_bin}:/usr/bin:/bin")} ] || exit 90\n'
+            + extra_check + f'printf "{name} 1.94.1\\n"\n')
+        tool.chmod(0o755)
+
+    def _publish(self):
+        return subprocess.run([sys.executable, '-I', '-c', self.script, str(self.source),
+                               self.toolchain_id, '1.94.1', str(os.getuid())],
+                              capture_output=True, text=True, check=False)
+
+    def test_copies_sysroot_and_links_real_executables_and_optional_components(self):
+        for tool in ('rustfmt', 'cargo-fmt', 'clippy-driver', 'cargo-clippy'):
+            self._write_executable(tool)
+        (self.source / 'lib' / 'library').chmod(0o666)
+        res = self._publish()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.rust_bin.stat().st_mode & 0o7777, 0o755)
+        self.assertEqual((self.rust_bin.stat().st_uid, self.rust_bin.stat().st_gid),
+                         (os.getuid(), self.root.stat().st_gid))
+        self.assertEqual(self.published.stat().st_mode & 0o7777, 0o755)
+        self.assertEqual((self.published.stat().st_uid, self.published.stat().st_gid),
+                         (os.getuid(), self.root.stat().st_gid))
+        self.assertEqual((self.published / 'lib' / 'library').read_text(), 'stdlib')
+        self.assertEqual((self.published / 'lib' / 'library').stat().st_mode & 0o7777, 0o644)
+        self.assertEqual(sorted(p.name for p in self.published.iterdir()),
+                         ['bin', 'lib', 'libexec', 'share'])
+        for tool in (p.name for p in (self.source / 'bin').iterdir()):
+            target = self.published / 'bin' / tool
+            self.assertEqual(os.readlink(self.rust_bin / tool), str(target))
+            self.assertFalse(target.is_symlink())
+            self.assertEqual(target.stat().st_mode & 0o7777, 0o755)
+
+    def test_matching_publication_skips_copy_and_minimal_profile_links(self):
+        res = self._publish()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sorted(p.name for p in self.rust_bin.iterdir()), ['cargo', 'rustc', 'rustdoc'])
+        before = [p.lstat().st_ino for p in (self.published, self.rust_bin / 'cargo')]
+        res = self._publish()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual([p.lstat().st_ino for p in (self.published, self.rust_bin / 'cargo')], before)
+
+    def test_failed_isolated_installed_probe_rolls_back_fresh_publication(self):
+        public_rustc = shlex.quote(str(self.rust_bin / 'rustc'))
+        self._write_executable('rustc', f'[ "$0" != {public_rustc} ] || exit 91\n')
+        res = self._publish()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('HOME=/nonexistent', res.stderr)
+        self.assertIn('exit status 91', res.stderr)
+        self.assertEqual(list(self.sysroots.iterdir()), [])
+        self.assertEqual(list(self.rust_bin.iterdir()), [])
+
+    @unittest.skipUnless(sys.platform in ('darwin', 'linux'), 'Atomic directory exchange required')
+    def test_component_change_swaps_the_sysroot_and_rolls_back_on_failure(self):
+        res = self._publish()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        previous_inode = self.published.stat().st_ino
+        self._write_executable('rustfmt')
+        public_rustc = shlex.quote(str(self.rust_bin / 'rustc'))
+        self._write_executable('rustc', f'[ "$0" != {public_rustc} ] || exit 91\n')
+        res = self._publish()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('exit status 91', res.stderr)
+        self.assertEqual(self.published.stat().st_ino, previous_inode)
+        self.assertFalse(os.path.lexists(self.rust_bin / 'rustfmt'))
+
+        self._write_executable('rustc')
+        res = self._publish()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotEqual(self.published.stat().st_ino, previous_inode)
+        self.assertEqual((self.rust_bin / 'rustfmt').resolve(), self.published / 'bin' / 'rustfmt')
+        self.assertEqual(list(self.sysroots.iterdir()), [self.published])
+
+    @unittest.skipUnless(sys.platform in ('darwin', 'linux'), 'Atomic directory exchange required')
+    def test_component_manifest_changes_republish_without_tool_or_version_changes(self):
+        res = self._publish()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        manifest = Path('lib/rustlib/components')
+        (self.source / manifest).parent.mkdir()
+        for contents in ('rust-std-aarch64-unknown-linux-gnu\n', 'rust-std-wasm32-unknown-unknown\n', None):
+            with self.subTest(contents=contents):
+                previous_inode = self.published.stat().st_ino
+                if contents is None:
+                    (self.source / manifest).unlink()
+                else:
+                    (self.source / manifest).write_text(contents)
+                res = self._publish()
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertNotEqual(self.published.stat().st_ino, previous_inode)
+                if contents is None:
+                    self.assertFalse((self.published / manifest).exists())
+                else:
+                    self.assertEqual((self.published / manifest).read_text(), contents)
+
+    def _prepare_failed_update(self):
+        res = self._publish()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self._write_executable('rustfmt')
+        self._write_executable('cargo-clippy')
+        public_rustc = shlex.quote(str(self.rust_bin / 'rustc'))
+        self._write_executable('rustc', f'[ "$0" != {public_rustc} ] || exit 91\n')
+        return self.published.stat().st_ino
+
+    @unittest.skipUnless(sys.platform in ('darwin', 'linux'), 'Atomic directory exchange required')
+    def test_link_restore_failure_still_restores_other_links_and_old_sysroot(self):
+        previous_inode = self._prepare_failed_update()
+        self.script = self.script.replace(
+            'def set_link(tool, target, staging):\n',
+            'def set_link(tool, target, staging):\n'
+            "    if tool == 'cargo-clippy' and target is None:\n"
+            "        raise OSError('injected link restore failure')\n", 1)
+        res = self._publish()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('injected link restore failure', res.stderr)
+        self.assertTrue((self.rust_bin / 'cargo-clippy').is_symlink())
+        self.assertFalse(os.path.lexists(self.rust_bin / 'rustfmt'))
+        self.assertEqual(self.published.stat().st_ino, previous_inode)
+
+    @unittest.skipUnless(sys.platform in ('darwin', 'linux'), 'Atomic directory exchange required')
+    def test_sysroot_restore_failure_retains_the_old_sysroot_for_recovery(self):
+        previous_inode = self._prepare_failed_update()
+        self.script = self.script.replace(
+            'def exchange(left, right):\n',
+            'def exchange(left, right):\n'
+            "    if not (left / 'bin' / 'rustfmt').exists():\n"
+            "        raise OSError('injected sysroot restore failure')\n", 1)
+        res = self._publish()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('injected sysroot restore failure', res.stderr)
+        retained, = self.sysroots.glob('.rust-*/sysroot')
+        self.assertIn(f'previous sysroot retained at {retained}', res.stderr)
+        self.assertEqual(retained.stat().st_ino, previous_inode)
+        self.assertFalse(os.path.lexists(self.rust_bin / 'rustfmt'))
+
+    def test_refuses_to_overwrite_an_unmanaged_executable(self):
+        self.rust_bin.mkdir(mode=0o755, parents=True)
+        cargo = self.rust_bin / 'cargo'
+        cargo.write_text('existing installation')
+        res = self._publish()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('refusing to replace unmanaged Rust executable', res.stderr)
+        self.assertEqual(cargo.read_text(), 'existing installation')
+        self.assertEqual(list(self.sysroots.iterdir()), [])
+
+    def test_rejects_symlinked_source_ancestor_or_sysroot_content(self):
+        original = self.source.with_name('original')
+        self.source.rename(original)
+        self.source.symlink_to(original, target_is_directory=True)
+        res = self._publish()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('open_directory', res.stderr)
+        self.assertFalse(self.sysroots.exists())
+
+        self.source.unlink()
+        original.rename(self.source)
+        (self.source / 'lib' / 'alias').symlink_to('/nonexistent')
+        res = self._publish()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('unsafe Rust sysroot entry: alias', res.stderr)
+        self.assertEqual(list(self.sysroots.iterdir()), [])
+        self.assertEqual(list(self.rust_bin.iterdir()), [])
 
 
 if __name__ == '__main__':
