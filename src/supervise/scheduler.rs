@@ -2151,6 +2151,14 @@ fn collect_indexed_assignment_outcomes(
     fatal_errors
 }
 
+fn join_fatal_errors(fatal_errors: &[String]) -> Option<String> {
+    if fatal_errors.is_empty() {
+        None
+    } else {
+        Some(fatal_errors.join("; "))
+    }
+}
+
 /// Appends O2-authorized dynamically expanded O1 assignments and their
 /// recorded [`super::dynamic_replan::PlanRevision`] into an active run's
 /// plan, schedule, outcomes, and pending queue.
@@ -10591,8 +10599,8 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             &mut collected,
         );
         scheduler_result?;
-        if let Some(error) = fatal_errors.into_iter().next() {
-            bail!("{error}");
+        if let Some(combined) = join_fatal_errors(&fatal_errors) {
+            bail!("{combined}");
         }
         Ok(())
     })();
@@ -12056,8 +12064,8 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         collect_indexed_assignment_outcomes(progress.indexed_outcomes, true, &mut collected);
     let mut run_result = scheduler_result;
     if run_result.is_ok() {
-        if let Some(error) = fatal_errors.into_iter().next() {
-            run_result = Err(anyhow!("{error}"));
+        if let Some(combined) = join_fatal_errors(&fatal_errors) {
+            run_result = Err(anyhow!("{combined}"));
         }
     }
     plan_metadata.assignment_schedule = assignment_schedule.clone();
@@ -20588,6 +20596,48 @@ mod run_scoped_replan_scheduler_tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn collect_indexed_assignment_outcomes_preserves_all_concurrent_fatal_errors() {
+        let mut collateral = succeeded_outcome("o1-collateral");
+        collateral.fatal_error = Some("assignment cancelled after sibling failure".to_string());
+        let mut root_cause = succeeded_outcome("o1-root-cause");
+        root_cause.fatal_error = Some("scratch directory collision on attempt-01".to_string());
+
+        let mut collected = CollectedAssignmentOutcomes::default();
+        let multi_errors = collect_indexed_assignment_outcomes(
+            vec![Some(collateral), Some(root_cause)],
+            true,
+            &mut collected,
+        );
+        assert_eq!(multi_errors.len(), 2);
+        assert_eq!(
+            join_fatal_errors(&multi_errors).as_deref(),
+            Some(
+                "assignment cancelled after sibling failure; scratch directory collision on attempt-01"
+            )
+        );
+
+        // Single-error behavior remains identical to the original error string.
+        let mut single = succeeded_outcome("o1-single");
+        single.fatal_error = Some("single fatal error".to_string());
+        let mut collected_single = CollectedAssignmentOutcomes::default();
+        let single_errors =
+            collect_indexed_assignment_outcomes(vec![Some(single)], true, &mut collected_single);
+        assert_eq!(
+            join_fatal_errors(&single_errors).as_deref(),
+            Some("single fatal error")
+        );
+
+        // Empty error list returns None.
+        let mut collected_empty = CollectedAssignmentOutcomes::default();
+        let empty_errors = collect_indexed_assignment_outcomes(
+            vec![Some(succeeded_outcome("o1-ok"))],
+            true,
+            &mut collected_empty,
+        );
+        assert_eq!(join_fatal_errors(&empty_errors), None);
     }
 }
 
