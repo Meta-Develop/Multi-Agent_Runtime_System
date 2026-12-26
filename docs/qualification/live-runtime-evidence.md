@@ -803,3 +803,114 @@ multi-workstream execution requires fixing Defects 10 and 11 first.
 - End-to-end live macOS host -> `mars-linux` bridge Claude Code qualification (`#1222`, `#1117`, `#693`) — blocked on Defects 10 and 11.
 - End-to-end live managed writable Gemini CLI execution (`#693`) — at `ab912249` required explicit pinned Node/Gemini bootstrap operator environment variables; subsequently discontinued and frozen in legacy maintenance in favor of Antigravity CLI (`agy`).
 - Post-`ab912249` scope update: end-to-end live managed writable Antigravity CLI (`agy`) execution (`#693`) is now the active Google CLI open gate (pending live Linux qualification).
+
+## Live End-to-End Qualification Pass (2026-12-26, commit ba441f1a)
+
+Full end-to-end macOS host -> `mars-linux` Lima bridge + Claude Code `2.1.352`
+qualification pass, executed on `2026-12-26` against a clean `mars 0.4.0` build
+at commit `ba441f1a56aa022f1a34ef97f31006fa2eaa555c` (`source_state=clean`).
+Both the macOS arm64 host binary and the guest `/usr/local/bin/mars` binary
+reported identical clean `mars 0.4.0 (source_revision=ba441f1a56aa022f1a34ef97f31006fa2eaa555c, source_state=clean)`.
+
+### Environment
+
+| Field | Observed Value |
+| --- | --- |
+| Date | `2026-12-26` |
+| MARS version | `mars 0.4.0` (`package_version=0.4.0`, `source_revision=ba441f1a56aa022f1a34ef97f31006fa2eaa555c`, `source_state=clean`) |
+| Host binary | macOS arm64 `mars` (matched guest identity) |
+| Guest OS | Ubuntu 26.04.1 LTS (Resolute Raccoon), `aarch64`, Lima VM `mars-linux` |
+| Guest `mars` binary | `/usr/local/bin/mars` (matched host identity) |
+| Claude Code CLI | `2.1.352 (Claude Code)`, canonical `/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe` |
+
+### Production Defects Resolved Between `ab912249` and `ba441f1a` (Defects 10–13)
+
+- **Defect 10a** (`d544c24c`): `collect_native_stream_with_tools` now admits Claude Code `2.1.352` `system:status` and `system:thinking_tokens` stream events without dropping session or compaction checks. These events previously routed to `UnknownStreamEvent`, poisoning `ClaudeNativeEvidence::complete()` on every live invocation.
+- **Defect 10b** (`f59af090`): Cumulative echoed input counters corroborated and `output_tokens_details.thinking_tokens <= output_tokens` validated in `update_output_usage`.
+- **Defect 11** (`f59af090`): `Bash` added to `CLAUDE_NATIVE_TOOLS` and `bind_worker_journal_append_operation` wired for writable Claude Workers inside strict `ExternalClaude` systemd confinement. `CLAUDE_READ_ONLY_TOOLS` kept strictly `["Read", "Glob", "Grep"]`. Previously, Workers had no shell tool to invoke the mandatory `journal-append --observe-changes -- true` baseline or run validation commands.
+- **Defect 12** (`a123847f`): `ClaudeParentBroker` now handles authenticated, model/tool-qualified `POST /v1/messages/count_tokens` (and `?beta=true`) locally with HTTP `404` without forwarding, failing closed on unauthenticated/unqualified/forwarded captures. `compact_review_transcript` compacts Claude `stream-json` telemetry and covered `content_block_delta` frames. `AuditorReport` required keys/types clarified in `parent_review_auditor_cacheable_prefix`. Failure names appended to incomplete-coverage diagnostics.
+- **Defect 13** (`42ebbede`, `ba441f1a`): Parallel `tool_use` turn accounting (`num_turns == user_events + 1` bounded by `messages.len()..=tool_use_ids.len()` plus exact `begun_message_ids == message_order` check) supported in `NativeCollector`. `WorkerReport` required top-level keys/types and `commands_run` rules clarified in `direct_terminal_worker_cacheable_prefix`.
+
+### Run 1: Goal-Driven Depth-1 (`qual-macos-1222-r12`, `#1222`, `#1117`, `#1217`, `#829`, `#693`)
+
+**Bridge session:** `35c72ef876844e52bca8a43235636e48` (committed source `4290f3ef76257ec5bcff955b9e75814e1c38a5af`)
+
+**Disposable repository:** tracked Python source/tests/docs (`src/math_utils.py`, `tests/test_math_utils.py`, `docs/notes.md`, `.gitignore`) plus a host-only gitignored dangling symlink `.local-host-link -> /nonexistent-host-only-target`.
+
+**Commands and exit codes:**
+
+| Command | Exit |
+| --- | --- |
+| `mars doctor --repo <repo> --json` | `0` |
+| `mars run --from-goal <goal-1222.md> --repo <repo> --run-id qual-macos-1222-r12 --runtime claude-code --only-runtime claude-code --runtime-bin /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe --json` | `0` (`1m49s`) |
+| `MARS_LIMA_SESSION=35c72ef876844e52bca8a43235636e48 mars collect qual-macos-1222-r12 --repo <repo> --json` | `0` |
+
+**Final report:** `status: "succeeded"`, `run_lifecycle: "finalized"`, `success: true`, `accepted: true`, `rejected: false`, `publishable: true`, `usage_complete: true`, `environment_failures: []`, `files_changed: ["src/math_utils.py", "tests/test_math_utils.py"]`.
+
+**Optimizer selection (`selection/assignment-selection-ledger.json`):** `selection_source: "automatic"`, `catalog_source: "runtime_advertised"`, `catalog_snapshot_digest: "c65ad9600b73675ee379bdd562daac1b4be6574eb5b0849ecfe04ba0bd993749"`, `normalized_input_sha256: "4c482fd0d62154baded7ddf272eed1df5eee4695ed3c79e12c4d58bb721d3db4"`, `task_class: "localized_code_change"`, `risk: "low"`, `authority_role: "terminal_leaf"`, `verified_execution: true`, `parent_result: "accepted"`, `parent_cause: "final_parent_assignment_review"`, `failure_class: null`.
+
+**Token usage** (all 4 invocations `observation: "process_observed"`):
+
+| Role | Model / Effort | Input | Output | Total |
+| --- | --- | ---: | ---: | ---: |
+| Worker (`assignment-001`) | `claude-haiku-5-5` / `low` | `151,642` | `3,701` | `155,343` |
+| Auditor `diff-only` | `claude-sonnet-5-6` / `high` | `8,838` | `938` | `9,776` |
+| Auditor `output-only` | `claude-sonnet-5-6` / `high` | `9,815` | `1,387` | `11,202` |
+| Auditor `parent-acceptance` | `claude-sonnet-5-6` / `high` | `218,005` | `1,966` | `219,971` |
+| **Total (`supervisor_aggregate`)** | | **`388,300`** | **`7,992`** | **`396,292`** |
+
+**Review aggregate:** `decision: "accept"`, `required_accepts: 3`, `validated_accepts: 3`, `rejected_lenses: 0`, `procedural_failures: 0`.
+
+**Candidate patch:** `1,438` bytes, `sha256: 4b2e658a046949c7dfbd5359d2206461cb3a18c68ebba766d9a9bf7a5b81da6f`, `diff_oid: 8a4d38a1d97251b13bfed1c2c240d29217f10e79`, `candidate_tree: 4233e9683297ff0f9fef26e38b6f547fe87d10ab`.
+
+**Host integration and hygiene:**
+- Host `.local-host-link` preserved untouched (`readlink -> /nonexistent-host-only-target`).
+- `systemctl --user list-units 'mars-*'` showed `0 loaded units listed` after run.
+- Candidate patch applied cleanly on a disposable host branch.
+- `python3 -B -m unittest discover -s tests -v` passed `6/6` tests before and after `--no-ff` merge onto `main`.
+
+### Run 2: Bare-Instruction Dispatch (`o2-1798257566649-1599005-0`, `#1222`, `#1117`, `#1217`, `#829`, `#693`)
+
+**Command (macOS host):**
+
+```sh
+mars -- --runtime claude-code 'Update docs/notes.md: append one final line that reads exactly "Verified on macOS Lima." Do not change any other file.'
+```
+
+**Bridge session:** `96fdaa968c054e618b3a315baeef7a3e`; exit `0` (`1m52s`); `mars collect o2-1798257566649-1599005-0 --repo <repo> --json` exit `0`.
+
+**Final report:** `status: "succeeded"`, `run_lifecycle: "finalized"`, `success: true`, `accepted: true`, `rejected: false`, `publishable: true`, `usage_complete: true`, `environment_failures: []`, `assigned_paths: ["docs/notes.md"]` (no scope widening), `files_changed: ["docs/notes.md"]`.
+
+**Token usage** (all 4 invocations `observation: "process_observed"`):
+
+| Role | Model / Effort | Input | Output | Total |
+| --- | --- | ---: | ---: | ---: |
+| Worker | `claude-haiku-5-5` / `low` | `94,358` | `3,026` | `97,384` |
+| Auditor `diff-only` | `claude-sonnet-5-6` / `high` | `8,124` | `810` | `8,934` |
+| Auditor `output-only` | `claude-sonnet-5-6` / `high` | `10,549` | `2,065` | `12,614` |
+| Auditor `parent-acceptance` | `claude-sonnet-5-6` / `high` | `157,165` | `2,302` | `159,467` |
+| **Total (`supervisor_aggregate`)** | | **`270,196`** | **`8,203`** | **`278,399`** |
+
+**Review aggregate:** `decision: "accept"`, `required_accepts: 3`, `validated_accepts: 3`, `rejected_lenses: 0`, `procedural_failures: 0`.
+
+**Candidate patch:** `275` bytes, `sha256: b4396e756de86844ebed494d5e01fbf3533a66a22b14382503cf4451ca20da96`, `diff_oid: 9d683ab713b0e5f79054bcad4447a663c5428b4d`, `candidate_tree: f3fce9e3792cfa43d28f2031ea982f3ca1241a37`.
+
+**Residual units:** `0 loaded units listed`.
+
+### Qualification Boundary Summary
+
+**Qualified by this pass (`ba441f1a`, `2026-12-26`):**
+
+- `#1222` — macOS host -> `mars-linux` Lima supervised runs (`mars run`/`mars collect` and bare-instruction dispatch) producing non-empty accepted candidates, 3/3 independent read-only auditor acceptance, Run 1 host patch/test/merge integration, and zero residual units.
+- `#1117` — macOS host support via the scripted `mars-linux` Lima bridge for Claude Code (`2.1.352`) (`mars doctor` exit `0`, supervised execution under Linux systemd confinement, 3-lens review, `mars collect`, and Run 1 host patch/test/merge gate); native Darwin writable containment remains explicitly refused (`MacOsHasNoReviewedProfile`).
+- `#1217` — Scripted stateless-transport Lima VM bridge with committed-source transport, host-only dangling symlink (`.local-host-link`) non-interference, verified candidate patch return, and matched host/guest `mars` revision parity.
+- `#829` — Optimizer wired into live supervised execution (`selection_source: "automatic"`, `catalog_source: "runtime_advertised"`, role-differentiated Worker `claude-haiku-5-5` / `low` vs. Auditors `claude-sonnet-5-6` / `high`, verified execution outcome persistence in `selection-attempts/assignment-001.attempt-1.json`, and `usage_complete: true` `process_observed` usage).
+- Claude Code lane of `#693` — Live managed Claude Code `2.1.352` writable Worker and read-only auditor execution accepted by `ClaudeParentBroker` and independently reviewed under `ExternalClaude` systemd confinement.
+
+**Still open (not qualified by this pass):**
+
+- Cursor and Antigravity CLI (`agy`) lanes of `#693` — Live managed writable qualification remains unexercised (Antigravity CLI supersedes legacy/discontinued Gemini CLI per `0505c683`).
+- Live depth > 2 (`#830`) — Only Depth-1 single-workstream runs executed; multi-workstream coordinated depth > 1 not exercised in this pass.
+- Finalized live gate-correction recovery (`#1093`) — Not exercised; gate corrections recorded only as procedural bookkeeping in these runs.
+- Native Darwin writable containment — Refused (`MacOsHasNoReviewedProfile`); no change in this pass.
+- Embedded Darwin VM Phase 5v-e — Guest `AF_VSOCK` agent, seed-disk reader, cgroup/firewall runtime enforcement, host vsock bridge, production Developer ID signing/notarization, and live signed guest VM qualification remain open.
