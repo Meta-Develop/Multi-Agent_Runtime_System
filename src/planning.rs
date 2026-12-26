@@ -934,16 +934,29 @@ fn propose_task_decomposition_from_inventory(
             },
         });
     }
+    let named_scopes = fragments
+        .iter()
+        .map(|fragment| explicit_fragment_paths(fragment, &file_set))
+        .collect::<Vec<_>>();
+    let all_named_paths = named_scopes
+        .iter()
+        .flat_map(|paths| paths.iter().cloned())
+        .collect::<BTreeSet<_>>();
+    let scan_files = if all_named_paths.is_empty() {
+        &file_set
+    } else {
+        &all_named_paths
+    };
     let mut unsupported_scan_files: BTreeSet<PathBuf> = BTreeSet::new();
     let semantic_map = match repo_semantic::scan_repository_with_exclusions(
         repo,
-        Some(&file_set),
+        Some(scan_files),
         &inventory.nested_repository_boundaries,
     ) {
         Ok(map) => {
             let mut allowed_error_count = 0;
             for error in &map.errors {
-                if !file_set.contains(&error.file) {
+                if !scan_files.contains(&error.file) {
                     continue;
                 }
                 if error.kind == repo_semantic::SemanticScanErrorKind::Unsupported {
@@ -973,9 +986,21 @@ fn propose_task_decomposition_from_inventory(
     let mut candidates = Vec::new();
     let mut coverage_gaps = Vec::new();
     let mut unresolved_named_paths = Vec::new();
-    for fragment in &fragments {
-        let proposed =
-            propose_fragment_scope(fragment, repo, &files, &file_set, semantic_map.as_ref())?;
+    // A lead-in or continuation inherits the nearest preceding named scope,
+    // with leading fragments attached to the first scope in the task.
+    let mut active_scope = named_scopes.iter().find(|paths| !paths.is_empty());
+    for (fragment, named_scope) in fragments.iter().zip(&named_scopes) {
+        if !named_scope.is_empty() {
+            active_scope = Some(named_scope);
+        }
+        let proposed = propose_fragment_scope(
+            fragment,
+            repo,
+            &files,
+            scan_files,
+            semantic_map.as_ref(),
+            active_scope,
+        )?;
         let candidate = proposed.assignment;
         if proposed.suppressed_broad_paths > 0 {
             diagnostics.notes.push(format!(
@@ -3072,14 +3097,58 @@ fn normalize_feedback_ids(
     Ok(normalized)
 }
 
+fn explicit_fragment_paths(
+    fragment: &TaskSpecFragment,
+    files: &BTreeSet<PathBuf>,
+) -> BTreeSet<PathBuf> {
+    let tokens = extract_path_tokens(&fragment.text, Some(files))
+        .into_iter()
+        .chain(
+            explicit_scope_declarations(&fragment.text)
+                .map(|scope| scope.trim_matches(['`', '\'', '"']).to_string()),
+        );
+    let mut paths = BTreeSet::new();
+    for token in tokens {
+        if token.contains(['*', '?', '[', ']', '{', '}', '\\'])
+            || token.split('/').any(|part| part == "..")
+        {
+            continue;
+        }
+        let Ok(path) = normalize_repo_relative_path(&token) else {
+            continue;
+        };
+        if is_excluded_planning_path(&path) {
+            continue;
+        }
+        if !token.ends_with('/') && files.contains(&path) {
+            paths.insert(path);
+            continue;
+        }
+        // Expand named directories to their inventoried files. A directory
+        // claim would also cover files omitted from the inventory.
+        let mut descendants = files
+            .range(path.clone()..)
+            .take_while(|file| file.starts_with(&path))
+            .filter(|file| *file != &path)
+            .peekable();
+        if descendants.peek().is_some() {
+            paths.extend(descendants.cloned());
+        } else if let Some(file) = unique_named_file(&token, files) {
+            paths.insert(file);
+        }
+    }
+    paths
+}
+
 fn propose_fragment_scope(
     fragment: &TaskSpecFragment,
     repo: &Path,
     files: &[PathBuf],
     file_set: &BTreeSet<PathBuf>,
     semantic_map: Option<&repo_semantic::SemanticRepoMap>,
+    bounded_scope: Option<&BTreeSet<PathBuf>>,
 ) -> Result<ProposedFragmentScope> {
-    let lowered = fragment.text.to_ascii_lowercase();
+    let matchable_files = bounded_scope.unwrap_or(file_set);
     let normalized_text = normalize_text(&fragment.text);
     let mut explicit_paths = BTreeSet::new();
     let mut broad_semantic_paths = BTreeSet::new();
@@ -3088,17 +3157,28 @@ fn propose_fragment_scope(
     let mut semantic_modules = BTreeSet::new();
     let mut notes = Vec::new();
 
-    for file in files {
-        let display = file.to_string_lossy().to_ascii_lowercase();
-        if contains_path_mention(&lowered, &display) {
-            explicit_paths.insert(file.clone());
+    let unresolved_named_paths = if let Some(scope) = bounded_scope {
+        explicit_paths.clone_from(scope);
+        Vec::new()
+    } else {
+        let lowered = fragment.text.to_ascii_lowercase();
+        for file in files {
+            let display = file.to_string_lossy().to_ascii_lowercase();
+            if contains_path_mention(&lowered, &display) {
+                explicit_paths.insert(file.clone());
+            }
         }
-    }
-    let named = match_named_paths_in_text(repo, &fragment.text, files, file_set);
-    explicit_paths.extend(named.resolved);
-    notes.extend(named.notes);
+        let named = match_named_paths_in_text(repo, &fragment.text, files, file_set);
+        explicit_paths.extend(named.resolved);
+        notes.extend(named.notes);
+        named.unresolved
+    };
     let named_paths = explicit_paths.clone();
-    let code_identifier_text = inline_code_identifier_text(&fragment.text, files);
+    let code_identifier_text = if bounded_scope.is_none() && !named_paths.is_empty() {
+        inline_code_identifier_text(&fragment.text, files)
+    } else {
+        String::new()
+    };
     if explicit_paths.is_empty() {
         propose_docs_paths(&normalized_text, file_set, &mut explicit_paths);
         propose_non_rust_identifier_paths(&normalized_text, files, &mut explicit_paths);
@@ -3106,7 +3186,7 @@ fn propose_fragment_scope(
 
     if let Some(map) = semantic_map {
         for file in &map.files {
-            if !file_set.contains(&file.path) {
+            if !matchable_files.contains(&file.path) {
                 continue;
             }
             let outside_named_path = !named_paths.is_empty() && !named_paths.contains(&file.path);
@@ -3124,7 +3204,7 @@ fn propose_fragment_scope(
             }
         }
         for symbol in &map.symbols {
-            if !file_set.contains(&symbol.file)
+            if !matchable_files.contains(&symbol.file)
                 || !(identifier_matches_text(&normalized_text, &symbol.name)
                     || qualified_path_matches(&normalized_text, &symbol.qualified_path))
             {
@@ -3148,7 +3228,7 @@ fn propose_fragment_scope(
             }
         }
     } else {
-        for file in file_set {
+        for file in matchable_files {
             if file
                 .extension()
                 .and_then(|extension| extension.to_str())
@@ -3187,7 +3267,7 @@ fn propose_fragment_scope(
             decision_dependencies: Vec::new(),
         })?,
         suppressed_broad_paths,
-        unresolved_named_paths: named.unresolved,
+        unresolved_named_paths,
         notes,
     })
 }
@@ -4446,39 +4526,56 @@ fn is_overbroad_prefix(path: &Path) -> bool {
 }
 
 fn extract_path_like_tokens(text: &str) -> Vec<String> {
+    extract_path_tokens(text, None)
+}
+
+fn extract_path_tokens(text: &str, files: Option<&BTreeSet<PathBuf>>) -> Vec<String> {
     let mut tokens = BTreeSet::new();
+    let mut consider = |raw: &str, quoted: bool| {
+        let Some(token) = normalize_path_token(raw) else {
+            return;
+        };
+        if looks_like_repo_relative_path(&token) {
+            tokens.insert(token);
+        } else if quoted
+            || raw.starts_with("./")
+            || token.starts_with(|ch: char| ch.is_ascii_uppercase())
+        {
+            // A root filename such as LICENSE has no extension. Require exact
+            // spelling and an explicit cue before interpreting it as a path.
+            let name = token.strip_suffix('.').unwrap_or(&token);
+            if files.is_some_and(|files| files.contains(Path::new(name))) {
+                tokens.insert(name.to_string());
+            }
+        }
+    };
     let mut current = String::new();
     let mut quote = None;
     for ch in text.chars() {
         match quote {
             Some(q) if ch == q => {
-                consider_path_token(&mut tokens, &current);
+                consider(&current, true);
                 current.clear();
                 quote = None;
             }
             Some(_) => current.push(ch),
-            None if matches!(ch, '`' | '\'' | '"') => {
-                consider_path_token(&mut tokens, &current);
+            // An apostrophe inside a word, as in "don't", is not an opening quote.
+            None if matches!(ch, '`' | '"')
+                || (ch == '\'' && !current.ends_with(char::is_alphanumeric)) =>
+            {
+                consider(&current, false);
                 current.clear();
                 quote = Some(ch);
             }
             None if ch.is_whitespace() => {
-                consider_path_token(&mut tokens, &current);
+                consider(&current, false);
                 current.clear();
             }
             None => current.push(ch),
         }
     }
-    consider_path_token(&mut tokens, &current);
+    consider(&current, false);
     tokens.into_iter().collect()
-}
-
-fn consider_path_token(tokens: &mut BTreeSet<String>, raw: &str) {
-    if let Some(token) = normalize_path_token(raw) {
-        if looks_like_repo_relative_path(&token) {
-            tokens.insert(token);
-        }
-    }
 }
 
 fn normalize_path_token(raw: &str) -> Option<String> {
@@ -7024,32 +7121,38 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
     }
 
     #[test]
-    fn one_named_file_without_a_tied_only_directive_uses_normal_decomposition() {
-        skip_without_containment!();
-        run_contention_resilient_inventory_test(|| {
-            let temp = tempfile::tempdir().expect("tempdir");
-            let repo = temp.path();
-            git2::Repository::init(repo).expect("init repo");
-            write_file(repo, "RELEASE_NOTES.md", "# Releases\n");
-            write_file(repo, "src/lib.rs", "pub fn write() {}\n");
+    fn one_named_file_without_an_only_directive_bounds_following_prose() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        write_file(repo, "RELEASE_NOTES.md", "# Releases\n");
+        write_file(repo, "src/lib.rs", "pub fn write() {}\n");
 
-            let proposal = propose_task_decomposition(
-                repo,
-                "Update release notes",
-                "Add an entry to RELEASE_NOTES.md.\n\nExplain the write behavior.",
-            )
-            .expect("ordinary heuristic proposal");
+        let proposal = decompose_with_test_inventory(
+            repo,
+            "Update release notes",
+            "Add an entry to RELEASE_NOTES.md.\n\nExplain the write behavior.",
+            vec![
+                PathBuf::from("RELEASE_NOTES.md"),
+                PathBuf::from("src/lib.rs"),
+            ],
+        )?;
 
-            assert!(!proposal
-                .diagnostics
-                .notes
-                .iter()
-                .any(|note| { note.contains("explicit single-file-only directive") }));
-            assert!(proposal
-                .assignments
-                .iter()
-                .any(|assignment| !assignment.semantic_symbols.is_empty()));
-        });
+        assert!(!proposal
+            .diagnostics
+            .notes
+            .iter()
+            .any(|note| note.contains("explicit single-file-only directive")));
+        let [assignment] = proposal.assignments.as_slice() else {
+            panic!("expected one workstream");
+        };
+        assert_eq!(
+            assignment.assigned_paths,
+            [PathBuf::from("RELEASE_NOTES.md")]
+        );
+        assert!(assignment.semantic_symbols.is_empty());
+        assert_eq!(assignment.fragment_ids.len(), proposal.fragments.len());
+        Ok(())
     }
 
     #[test]
@@ -8515,6 +8618,247 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             .map(TaskPlanningSession::into_proposal)
     }
 
+    const BASE_SNAPSHOT_PATH: &str = "src/worktree/base_snapshot.rs";
+
+    fn goal_scope_test_inventory(repo: &Path) -> Vec<PathBuf> {
+        let sources = [
+            (BASE_SNAPSHOT_PATH, "pub fn snapshot_tree() {}"),
+            ("src/worktree.rs", "pub mod base_snapshot;"),
+            ("src/lib.rs", "pub mod worktree;\npub mod darwin_vm;"),
+            ("src/darwin_vm.rs", "pub mod session;"),
+            ("src/darwin_vm/session.rs", "pub fn session() {}"),
+            ("src/protected_path.rs", "pub fn protected() {}"),
+            ("src/pr_intake.rs", "pub fn validation() {}"),
+            ("src/first_run/detect.rs", "pub fn detect() {}"),
+            ("src/scope/mod.rs", "pub fn guard() {}"),
+            ("tests/worktree_guard_cli.rs", "#[test] fn guard() {}"),
+            ("LICENSE", "License terms"),
+            ("account-manager/core/LICENSE", "License terms"),
+            ("account-manager/core/build.rs", "fn main() {}"),
+            (
+                "scripts/workbench/workbench-evaluation.py",
+                "def evaluate(): pass",
+            ),
+            (
+                "src/macos_vm_bridge/guest_candidate.py",
+                "def candidate(): pass",
+            ),
+        ];
+        let mut files = Vec::new();
+        for (path, source) in sources {
+            write_file(repo, path, source);
+            files.push(PathBuf::from(path));
+        }
+        for area in ["workbench", "darwin_vm", "account_manager", "validation"] {
+            for case in 0..25 {
+                let path = format!("scripts/tests/{area}/test_case_{case}.py");
+                write_file(repo, &path, "def test_case(): pass\n");
+                files.push(PathBuf::from(path));
+            }
+        }
+        files
+    }
+
+    fn assert_direct_base_snapshot_goal(goal: &str, fragment_count: usize) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let session = task_planning_session_with_test_inventory(
+            repo,
+            "",
+            goal,
+            goal_scope_test_inventory(repo),
+        )?;
+        let proposal = session.proposal();
+        assert_eq!(proposal.fragments.len(), fragment_count);
+        assert!(
+            proposal.coverage_gaps.is_empty(),
+            "{:?}",
+            proposal.coverage_gaps
+        );
+        let [assignment] = proposal.assignments.as_slice() else {
+            panic!("expected one workstream, got {:?}", proposal.assignments);
+        };
+        assert_eq!(
+            assignment.assigned_paths,
+            [PathBuf::from(BASE_SNAPSHOT_PATH)]
+        );
+        assert_eq!(assignment.fragment_ids.len(), fragment_count);
+
+        let plan = crate::supervise::supervisor_plan_from_task_planning_session_in_repo(
+            repo, "", goal, &session,
+        )?;
+        // One direct Worker with no children is coordination Depth-1.
+        let [worker] = plan.assignments.as_slice() else {
+            panic!("expected one Worker");
+        };
+        assert_eq!(worker.role, crate::supervise::AgentRole::Worker);
+        assert!(worker.worker_assignments.is_empty());
+        assert_eq!(worker.assigned_paths, [PathBuf::from(BASE_SNAPSHOT_PATH)]);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_base_snapshot_paragraph_stays_at_depth_one() -> Result<()> {
+        assert_direct_base_snapshot_goal(
+            "Harden src/worktree/base_snapshot.rs so the license check, protected guard, and `session` validation stay consistent. Run `cargo test --lib worktree::base_snapshot`. Do not modify any other file.",
+            1,
+        )
+    }
+
+    #[test]
+    fn explicit_base_snapshot_numbered_goal_stays_at_depth_one() -> Result<()> {
+        assert_direct_base_snapshot_goal(
+            "Harden `src/worktree/base_snapshot.rs`:\n\
+             1. Keep license checks consistent.\n\
+             2. Preserve the protected guard.\n\
+             3. Return the original error when session setup fails.\n\
+             4. Update workbench evaluation and validation messages inside the snapshot.\n\
+             5. Validate with `cargo test --lib worktree::base_snapshot`.",
+            6,
+        )
+    }
+
+    #[test]
+    fn explicit_goal_files_keep_distinct_workstreams() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let proposal = decompose_with_test_inventory(
+            repo,
+            "Harden snapshot validation and session setup",
+            "1. Edit `src/worktree/base_snapshot.rs` to protect the `guard`.\n\
+             2. Change `src/darwin_vm/session.rs` to report validation errors.",
+            goal_scope_test_inventory(repo),
+        )?;
+        let scopes: Vec<_> = proposal
+            .assignments
+            .iter()
+            .map(|assignment| assignment.assigned_paths.clone())
+            .collect();
+        assert_eq!(
+            scopes,
+            [
+                vec![PathBuf::from(BASE_SNAPSHOT_PATH)],
+                vec![PathBuf::from("src/darwin_vm/session.rs")],
+            ]
+        );
+        assert!(proposal.disjointness.disjoint);
+        assert!(proposal.coverage_gaps.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn prose_goal_still_matches_rust_symbols() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let proposal = decompose_with_test_inventory(
+            repo,
+            "",
+            "Harden snapshot_tree.",
+            goal_scope_test_inventory(repo),
+        )?;
+        let [assignment] = proposal.assignments.as_slice() else {
+            panic!("expected one workstream");
+        };
+        assert_eq!(
+            assignment.assigned_paths,
+            [PathBuf::from(BASE_SNAPSHOT_PATH)]
+        );
+        assert_eq!(
+            assignment.semantic_symbols,
+            ["crate::worktree::base_snapshot::snapshot_tree"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_goal_keeps_test_edits_and_excludes_validation_command_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let proposal = decompose_with_test_inventory(
+            repo,
+            "",
+            "Harden src/worktree/base_snapshot.rs and add tests in tests/worktree_guard_cli.rs. Run `rustc account-manager/core/build.rs`.",
+            goal_scope_test_inventory(repo),
+        )?;
+        let [assignment] = proposal.assignments.as_slice() else {
+            panic!("expected the source and test files together");
+        };
+        assert_eq!(
+            assignment.assigned_paths,
+            [
+                PathBuf::from(BASE_SNAPSHOT_PATH),
+                PathBuf::from("tests/worktree_guard_cli.rs"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_extensionless_root_file_does_not_match_nested_basenames() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let proposal = decompose_with_test_inventory(
+            repo,
+            "",
+            "Don't change the test guard. Update LICENSE and src/worktree/base_snapshot.rs.",
+            goal_scope_test_inventory(repo),
+        )?;
+        let [assignment] = proposal.assignments.as_slice() else {
+            panic!("expected the two named files together");
+        };
+        assert_eq!(
+            assignment.assigned_paths,
+            [PathBuf::from("LICENSE"), PathBuf::from(BASE_SNAPSHOT_PATH)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_directory_goals_expand_only_within_each_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let files = goal_scope_test_inventory(repo);
+        let proposal = decompose_with_test_inventory(
+            repo,
+            "",
+            "Scope: src/ only.\n1. Keep workbench evaluation and license validation consistent.",
+            files.clone(),
+        )?;
+        let [assignment] = proposal.assignments.as_slice() else {
+            panic!("expected one directory workstream");
+        };
+        let mut expected: Vec<_> = files
+            .iter()
+            .filter(|path| path.starts_with("src"))
+            .cloned()
+            .collect();
+        expected.sort();
+        assert_eq!(assignment.assigned_paths, expected);
+        assert!(proposal.coverage_gaps.is_empty());
+
+        let proposal = decompose_with_test_inventory(
+            repo,
+            "",
+            "1. Edit src/worktree/ to harden session validation.\n2. Edit src/darwin_vm/ to harden snapshot validation.",
+            files,
+        )?;
+        let [snapshot, session] = proposal.assignments.as_slice() else {
+            panic!("expected two directory workstreams");
+        };
+        assert_eq!(snapshot.assigned_paths, [PathBuf::from(BASE_SNAPSHOT_PATH)]);
+        assert_eq!(
+            session.assigned_paths,
+            [PathBuf::from("src/darwin_vm/session.rs")]
+        );
+        Ok(())
+    }
+
     fn write_file(repo: &Path, relative: &str, contents: &str) {
         let path = repo.join(relative);
         if let Some(parent) = path.parent() {
@@ -8705,7 +9049,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
     }
 
     #[test]
-    fn named_path_scope_keeps_code_span_symbols_outside_named_paths() {
+    fn named_path_scope_excludes_code_span_symbols_outside_named_paths() {
         let temp = tempfile::tempdir().expect("tempdir");
         let repo = temp.path();
         git2::Repository::init(repo).expect("init repo");
@@ -8721,21 +9065,19 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             PathBuf::from("src/notes/beta.rs"),
             PathBuf::from("src/helpers.rs"),
         ];
-        let body = "- In `src/notes/alpha.rs`, call `comment` from the helpers.";
+        let body = "- In `src/notes/alpha.rs`, call `comment` from the helpers in `rewrap_alpha`.";
         let proposal =
             decompose_with_test_inventory(repo, "", body, files).expect("plan decomposition");
         assert_eq!(proposal.assignments.len(), 1);
         let assignment = &proposal.assignments[0];
         assert_eq!(
             assignment.assigned_paths,
-            vec![
-                PathBuf::from("src/helpers.rs"),
-                PathBuf::from("src/notes/alpha.rs")
-            ]
+            vec![PathBuf::from("src/notes/alpha.rs")]
         );
-        assert!(assignment
-            .semantic_symbols
-            .contains(&"crate::helpers::comment".to_string()));
+        assert_eq!(
+            assignment.semantic_symbols,
+            ["crate::notes::alpha::rewrap_alpha"]
+        );
     }
 
     #[test]
