@@ -551,11 +551,19 @@ pub(super) struct VibeOidcSession {
     tokens: Vec<u8>,
     auth_mechanism: Option<Vec<u8>>,
     pub(super) redaction_tokens: Vec<String>,
-    #[cfg(target_os = "linux")]
     usable_until: Option<f64>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
+impl Drop for VibeOidcSession {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.tokens.zeroize();
+        self.redaction_tokens.zeroize();
+    }
+}
+
+#[cfg(unix)]
 impl VibeOidcSession {
     pub(super) fn is_fresh_at(&self, now_unix_seconds: f64) -> bool {
         // Match the CLI's token-expiry leeway.
@@ -564,7 +572,10 @@ impl VibeOidcSession {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
+const OIDC_ENTRY: &str = "cli-oidc:v1:tokens";
+
+#[cfg(unix)]
 fn oidc_usable_until(object: &serde_json::Map<String, serde_json::Value>) -> Option<f64> {
     for field in ["access_token", "id_token"] {
         if object.get(field)?.as_str()?.trim().is_empty() {
@@ -634,15 +645,19 @@ pub(super) fn load_oidc_session_from_dir(vibe_dir: &Path) -> Result<Option<VibeO
             });
         }
     }
-    let tokens = read_credential_source(&tokens_path)?;
+    let tokens = zeroize::Zeroizing::new(read_credential_source(&tokens_path)?);
+    parse_oidc_session(vibe_dir, &tokens).map(Some)
+}
+
+#[cfg(unix)]
+fn parse_oidc_session(vibe_dir: &Path, tokens: &[u8]) -> Result<VibeOidcSession> {
     let mut parsed: serde_json::Value =
-        serde_json::from_slice(&tokens).context("Vibe OIDC session file is not valid JSON")?;
+        serde_json::from_slice(tokens).context("Vibe OIDC session file is not valid JSON")?;
     let object = parsed
         .as_object_mut()
         .context("Vibe OIDC session file must be a JSON object")?;
     let mut redaction_tokens = Vec::new();
     let mut has_token = collect_and_validate_oidc_token_object(object, &mut redaction_tokens)?;
-    #[cfg(target_os = "linux")]
     let mut usable_until = if object.contains_key("entries") {
         None
     } else {
@@ -652,7 +667,7 @@ pub(super) fn load_oidc_session_from_dir(vibe_dir: &Path) -> Result<Option<VibeO
         let entries = entries_value
             .as_object_mut()
             .context("Vibe OIDC session entries field must be a JSON object")?;
-        for (_key, entry_value) in entries.iter_mut() {
+        for (key, entry_value) in entries.iter_mut() {
             match entry_value {
                 serde_json::Value::String(raw_inner) => {
                     let inner_parsed: serde_json::Value = serde_json::from_str(raw_inner)
@@ -660,8 +675,7 @@ pub(super) fn load_oidc_session_from_dir(vibe_dir: &Path) -> Result<Option<VibeO
                     let inner_object = inner_parsed
                         .as_object()
                         .context("Vibe OIDC session entry JSON must be an object")?;
-                    #[cfg(target_os = "linux")]
-                    if _key == "cli-oidc:v1:tokens" {
+                    if key == OIDC_ENTRY {
                         usable_until = oidc_usable_until(inner_object);
                     }
                     if collect_and_validate_oidc_token_object(inner_object, &mut redaction_tokens)?
@@ -672,8 +686,7 @@ pub(super) fn load_oidc_session_from_dir(vibe_dir: &Path) -> Result<Option<VibeO
                         .context("failed to canonicalize Vibe OIDC session entry")?;
                 }
                 serde_json::Value::Object(inner_object) => {
-                    #[cfg(target_os = "linux")]
-                    if _key == "cli-oidc:v1:tokens" {
+                    if key == OIDC_ENTRY {
                         usable_until = oidc_usable_until(inner_object);
                     }
                     if collect_and_validate_oidc_token_object(inner_object, &mut redaction_tokens)?
@@ -705,13 +718,12 @@ pub(super) fn load_oidc_session_from_dir(vibe_dir: &Path) -> Result<Option<VibeO
     };
     let canonical_tokens =
         serde_json::to_vec(&parsed).context("failed to serialize validated Vibe OIDC session")?;
-    Ok(Some(VibeOidcSession {
+    Ok(VibeOidcSession {
         tokens: canonical_tokens,
         auth_mechanism,
         redaction_tokens,
-        #[cfg(target_os = "linux")]
         usable_until,
-    }))
+    })
 }
 
 #[cfg(unix)]
@@ -743,6 +755,255 @@ fn read_non_secret_vibe_file(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(all(unix, test))]
+#[path = "vibe_oidc_tests.rs"]
+mod oidc_tests;
+
+#[cfg(unix)]
+mod oidc_refresh {
+    use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use serde_json::Value;
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use zeroize::Zeroizing;
+
+    const ISSUER: &str = "https://auth.mistral.ai";
+    const TIMEOUT: Duration = Duration::from_secs(15);
+
+    fn now() -> Result<f64> {
+        Ok(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs_f64())
+    }
+
+    pub(super) fn load(
+        dir: &Path,
+        #[cfg(test)] token_endpoint: &str,
+    ) -> Result<Option<VibeOidcSession>> {
+        #[cfg(not(test))]
+        let token_endpoint = "https://auth.mistral.ai/oauth2/token";
+        let Some(session) = load_oidc_session_from_dir(dir)? else {
+            return Ok(None);
+        };
+        if session.is_fresh_at(now()?) {
+            return Ok(Some(session));
+        }
+        drop(session);
+        // reqwest's blocking client cannot run inside a Tokio runtime. Keep the
+        // refresh synchronous for callers, including async supervisor threads.
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, || refresh(dir, token_endpoint))?
+                .join()
+                .map_err(|_| anyhow::anyhow!("Vibe OIDC refresh thread failed"))?
+                .map(Some)
+        })
+    }
+
+    fn lock(path: &Path, deadline: Instant) -> Result<fs::File> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)?;
+        let held = file.metadata()?;
+        if !held.is_file()
+            || held.nlink() != 1
+            || held.mode() & 0o7777 != 0o600
+            || held.uid() != unsafe { libc::geteuid() }
+        {
+            bail!("unsafe Vibe OIDC lock file");
+        }
+        // File::try_lock uses exclusive, nonblocking flock on Unix.
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error).context("cannot lock Vibe OIDC session"),
+            }
+        }
+        let current = fs::symlink_metadata(path)?;
+        if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+            bail!("Vibe OIDC lock file changed");
+        }
+        Ok(file)
+    }
+
+    fn refresh(dir: &Path, token_endpoint: &str) -> Result<VibeOidcSession> {
+        let deadline = Instant::now() + TIMEOUT;
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+            bail!("unsafe Vibe OIDC directory");
+        }
+        let _flight = lock(&dir.join(".oidc_tokens.json.refresh.lock"), deadline)?;
+        // Check the store lock before spending a potentially single-use grant.
+        let _store = lock(&dir.join(".oidc_tokens.json.lock"), deadline)?;
+        // Re-read after acquiring the CLI's lock. A waiter must never submit a
+        // refresh token from its pre-lock snapshot.
+        let path = dir.join(OIDC_TOKENS_FILE);
+        let original = Zeroizing::new(read_credential_source(&path)?);
+        let session = parse_oidc_session(dir, &original)?;
+        if session.is_fresh_at(now()?) {
+            return Ok(session);
+        }
+        drop(session);
+
+        let mut document: Value = serde_json::from_slice(&original)?;
+        let entry = match document.get_mut("entries") {
+            Some(entries) => entries
+                .get_mut(OIDC_ENTRY)
+                .context("missing Vibe OIDC entry")?,
+            None => &mut document,
+        };
+        if let Value::String(encoded) = entry {
+            let mut inner: Value = serde_json::from_str(encoded)?;
+            exchange(&mut inner, token_endpoint, deadline)?;
+            *encoded = serde_json::to_string(&inner)?;
+        } else {
+            exchange(entry, token_endpoint, deadline)?;
+        }
+        let updated = Zeroizing::new(serde_json::to_vec(&document)?);
+        if updated.len() > CREDENTIAL_FILE_LIMIT_BYTES {
+            bail!("refreshed Vibe OIDC session exceeds the file limit");
+        }
+        // Rebuild redaction patterns and validate both clocks before replacing
+        // anything or passing the session to a child.
+        let session = parse_oidc_session(dir, &updated)?;
+        if !session.is_fresh_at(now()?) {
+            bail!("refreshed Vibe OIDC session is not fresh");
+        }
+
+        let mut temp = tempfile::Builder::new()
+            .prefix(".oidc_tokens.")
+            .make_in(dir, |path| {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(path)
+            })?;
+        temp.write_all(&updated)?;
+        temp.as_file().sync_all()?;
+        // Refuse to clobber a concurrent login/logout outside the CLI locks.
+        if Zeroizing::new(read_credential_source(&path)?) != original {
+            bail!("Vibe OIDC session changed during refresh");
+        }
+        temp.persist(path).map_err(|error| error.error)?;
+        Ok(session)
+    }
+
+    fn nonempty(value: &Value) -> Option<&str> {
+        value.as_str().filter(|text| !text.trim().is_empty())
+    }
+
+    #[derive(Deserialize)]
+    struct Grant {
+        access_token: String,
+        expires_in: f64,
+        refresh_token: Option<String>,
+        id_token: Option<String>,
+    }
+
+    fn exchange(tokens: &mut Value, endpoint: &str, deadline: Instant) -> Result<()> {
+        if tokens["issuer"].as_str() != Some(ISSUER) {
+            bail!("untrusted Vibe OIDC issuer");
+        }
+        let mut form = vec![
+            ("grant_type", "refresh_token"),
+            (
+                "client_id",
+                nonempty(&tokens["client_id"]).context("missing Vibe OIDC client ID")?,
+            ),
+            (
+                "refresh_token",
+                nonempty(&tokens["refresh_token"]).context("missing Vibe OIDC refresh token")?,
+            ),
+        ];
+        if let Some(audience) = nonempty(&tokens["audience"]) {
+            form.push(("audience", audience));
+        }
+
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .ok()
+            .context("Vibe OIDC client unavailable")?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .context("Vibe OIDC refresh timed out")?;
+        let response = client
+            .post(endpoint)
+            .timeout(remaining)
+            .form(&form)
+            .send()
+            .ok()
+            .context("Vibe OIDC refresh failed")?;
+        if response.status() != reqwest::StatusCode::OK {
+            bail!("Vibe OIDC refresh rejected");
+        }
+        let mut body = Zeroizing::new(Vec::with_capacity(CREDENTIAL_FILE_LIMIT_BYTES + 1));
+        response
+            .take(CREDENTIAL_FILE_LIMIT_BYTES as u64 + 1)
+            .read_to_end(&mut body)
+            .ok()
+            .context("Vibe OIDC response read failed")?;
+        if body.len() > CREDENTIAL_FILE_LIMIT_BYTES {
+            bail!("Vibe OIDC response exceeded refresh limits");
+        }
+        // serde can also deserialize structs from positional arrays. Require
+        // the object wire format and never propagate provider data or errors.
+        if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            bail!("invalid Vibe OIDC response");
+        }
+        let grant: Grant = serde_json::from_slice(&body)
+            .ok()
+            .context("invalid Vibe OIDC response")?;
+        if grant.access_token.trim().is_empty() || !(1.0..=31_536_000.0).contains(&grant.expires_in)
+        {
+            bail!("invalid Vibe OIDC grant");
+        }
+        let expires_at = now()? + grant.expires_in;
+        tokens["access_token"] = Value::String(grant.access_token);
+        tokens["expires_at"] = Value::from(expires_at);
+        if let Some(refresh) = grant.refresh_token.filter(|s| !s.trim().is_empty()) {
+            tokens["refresh_token"] = Value::String(refresh);
+        }
+        // An omitted ID token cannot extend the lifetime of the previous ID.
+        if let Some(id) = grant.id_token.filter(|s| !s.trim().is_empty()) {
+            tokens["id_token_expires_at"] = Value::from(id_expiry(&id)?.unwrap_or(expires_at));
+            tokens["id_token"] = Value::String(id);
+        }
+        Ok(())
+    }
+
+    // Read only an expiry hint from the JWT, never use it to establish trust.
+    fn id_expiry(id: &str) -> Result<Option<f64>> {
+        let invalid = "invalid Vibe OIDC ID token";
+        let mut parts = id.split('.');
+        let header = parts.next().context(invalid)?;
+        let payload = parts.next().context(invalid)?;
+        let signature = parts.next().context(invalid)?;
+        if header.is_empty() || signature.is_empty() || parts.next().is_some() {
+            bail!(invalid);
+        }
+        let decoded = Zeroizing::new(URL_SAFE_NO_PAD.decode(payload).ok().context(invalid)?);
+        let claims: serde_json::Map<String, Value> =
+            serde_json::from_slice(&decoded).ok().context(invalid)?;
+        claims
+            .get("exp")
+            .map(|exp| exp.as_f64().context(invalid))
+            .transpose()
+    }
+}
+
 #[cfg(unix)]
 fn load_oidc_session() -> Result<Option<VibeOidcSession>> {
     if std::env::var_os(CREDENTIAL_FILE_ENV).is_some() {
@@ -760,7 +1021,7 @@ fn load_oidc_session() -> Result<Option<VibeOidcSession>> {
         if !home.is_absolute() {
             return Ok(None);
         }
-        load_oidc_session_from_dir(&home.join(".vibe"))
+        oidc_refresh::load(&home.join(".vibe"))
     }
 }
 
@@ -860,7 +1121,7 @@ pub(super) fn stage(
     #[cfg(unix)]
     let mut staging = staging;
     #[cfg(unix)]
-    if let Some(session) = match load_oidc_session() {
+    if let Some(mut session) = match load_oidc_session() {
         Ok(session) => session,
         Err(error) => {
             let _ = staging.cleanup();
@@ -872,7 +1133,7 @@ pub(super) fn stage(
             return Err(error);
         }
         staging.oidc_staged = true;
-        staging.oidc_redaction_tokens = session.redaction_tokens;
+        staging.oidc_redaction_tokens = std::mem::take(&mut session.redaction_tokens);
     }
     Ok(staging)
 }
@@ -1159,19 +1420,13 @@ pub(super) fn verify_journal_shell(staging: &VibeStaging) -> Result<()> {
     Ok(())
 }
 
-/// Automatic selection requires an explicit key or a locally fresh OIDC session.
-/// Refresh inside the staged home cannot establish availability at selection time.
+/// Selection and staging both refresh stale OIDC credentials in the parent.
 #[cfg(target_os = "linux")]
 pub(crate) fn has_usable_credential() -> bool {
     if load_credential().ok().flatten().is_some() {
         return true;
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    load_oidc_session()
-        .ok()
-        .flatten()
-        .zip(now.ok())
-        .is_some_and(|(session, now)| session.is_fresh_at(now.as_secs_f64()))
+    load_oidc_session().ok().flatten().is_some()
 }
 
 /// Applies the private Vibe environment to the sanitized child environment map.
