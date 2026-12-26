@@ -1711,13 +1711,35 @@ mod tests {
         let text = |path: &Path| path.to_str().unwrap().to_string();
         assert!(verify_local_checkout(&text(root.path())).is_err());
         git2::Repository::init(root.path()).unwrap();
+        #[cfg(unix)]
         assert!(verify_local_checkout(&text(root.path())).is_ok());
+        #[cfg(not(unix))]
+        {
+            assert!(
+                crate::first_run::checkout::open_exact(root.path()).is_ok(),
+                "open_exact must succeed for a valid repo root on non-Unix"
+            );
+            let err = verify_local_checkout(&text(root.path()))
+                .expect_err("verify_local_checkout must fail on non-Unix");
+            assert!(
+                format!("{err:#}").contains("Linux or macOS backend"),
+                "error must mention backend requirement, got: {err:#}"
+            );
+        }
         let nested = root.path().join("nested");
         std::fs::create_dir(&nested).unwrap();
         assert!(verify_local_checkout(&text(&nested)).is_err());
+        #[cfg(not(unix))]
+        {
+            assert!(crate::first_run::checkout::open_exact(&nested).is_err());
+        }
         let bare = root.path().join("bare.git");
         git2::Repository::init_bare(&bare).unwrap();
         assert!(verify_local_checkout(&text(&bare)).is_err());
+        #[cfg(not(unix))]
+        {
+            assert!(crate::first_run::checkout::open_exact(&bare).is_err());
+        }
     }
 
     #[test]
