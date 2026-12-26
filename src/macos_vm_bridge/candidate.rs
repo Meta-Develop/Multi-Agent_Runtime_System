@@ -428,14 +428,26 @@ pub(super) fn read_host_input(path: &Path, cwd: Option<&Path>) -> anyhow::Result
         .map_err(|error| anyhow::anyhow!("cannot stage explicit host input {} (regular single-link file, no symlink ancestors, at most 16 MiB required): {error:#}", path.display()))
 }
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(super) fn read_host_inputs(
+    host_inputs: &[(PathBuf, PathBuf)],
+) -> anyhow::Result<Vec<(PathBuf, Vec<u8>)>> {
+    let mut staged = Vec::with_capacity(host_inputs.len());
+    for (arg_path, resolved) in host_inputs {
+        let bytes = read_host_input(resolved, None)?;
+        staged.push((arg_path.clone(), bytes));
+    }
+    Ok(staged)
+}
+
 #[cfg(target_os = "macos")]
-pub(super) fn stage_files(
+pub(super) fn stage_read_files(
     limactl: &Path,
     vm: &str,
     session: Option<&Session>,
-    host_inputs: &[(PathBuf, PathBuf)],
+    read_inputs: &[(PathBuf, Vec<u8>)],
 ) -> anyhow::Result<Vec<(PathBuf, String)>> {
-    if host_inputs.is_empty() {
+    if read_inputs.is_empty() {
         return Ok(Vec::new());
     }
     let session = session.ok_or_else(|| {
@@ -445,12 +457,11 @@ pub(super) fn stage_files(
         .repo
         .strip_suffix(&format!("/mars-bridge-sessions/{}/repo", session.session))
         .ok_or_else(|| anyhow::anyhow!("invalid session repository path"))?;
-    let mut pairs = Vec::new();
-    for (index, (path, resolved)) in host_inputs.iter().enumerate() {
-        let bytes = read_host_input(resolved, None)?;
+    let mut pairs = Vec::with_capacity(read_inputs.len());
+    for (index, (path, bytes)) in read_inputs.iter().enumerate() {
         let mut command = guest_command(limactl, vm, "stage", home, &session.host_repo_id);
         command.args([&session.session, &safe_staged_guest_name(index, path)]);
-        let output = run_with_input(command, &bytes)?;
+        let output = run_with_input(command, bytes)?;
         anyhow::ensure!(
             output.status.success(),
             "failed to stage explicit host input {}",
@@ -839,5 +850,58 @@ mod tests {
         large.set_len(MAX_INPUT_BYTES + 1).unwrap();
         assert!(read_host_input(&root.join("large"), None).is_err());
         assert!(!root.join("marker").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_host_inputs_validates_all_inputs_before_staging() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+
+        let first = root.join("goal.md");
+        let second = root.join("extra.txt");
+        std::fs::write(&first, b"goal payload").unwrap();
+        std::fs::write(&second, b"extra payload").unwrap();
+
+        let clean = read_host_inputs(&[
+            (PathBuf::from("goal.md"), first.clone()),
+            (PathBuf::from("/abs/extra.txt"), second.clone()),
+        ])
+        .unwrap();
+        assert_eq!(
+            clean,
+            vec![
+                (PathBuf::from("goal.md"), b"goal payload".to_vec()),
+                (PathBuf::from("/abs/extra.txt"), b"extra payload".to_vec()),
+            ]
+        );
+        assert!(read_host_inputs(&[]).unwrap().is_empty());
+
+        // Reject missing file.
+        let missing = root.join("missing.md");
+        assert!(read_host_inputs(&[
+            (PathBuf::from("goal.md"), first.clone()),
+            (PathBuf::from("missing.md"), missing),
+        ])
+        .is_err());
+
+        // Reject direct symlink.
+        let direct_link = root.join("goal-link.md");
+        symlink(&first, &direct_link).unwrap();
+        assert!(read_host_inputs(&[(PathBuf::from("goal-link.md"), direct_link)]).is_err());
+
+        // Reject symlink-ancestor path.
+        let real_dir = root.join("real-dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        let nested = real_dir.join("nested.md");
+        std::fs::write(&nested, b"nested").unwrap();
+        let link_dir = root.join("link-dir");
+        symlink(&real_dir, &link_dir).unwrap();
+        let via_symlink_ancestor = link_dir.join("nested.md");
+        assert!(
+            read_host_inputs(&[(PathBuf::from("link-dir/nested.md"), via_symlink_ancestor)])
+                .is_err()
+        );
     }
 }
