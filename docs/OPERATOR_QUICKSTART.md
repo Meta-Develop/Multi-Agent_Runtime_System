@@ -8,6 +8,12 @@ command name as an instruction.
 For a literal goal, use `mars <instruction>`. If the first word matches a
 subcommand or starts with `-`, use `mars -- <instruction>`.
 
+`--allow-dirty-primary` waives only the top-level supervise preflight check
+after operator review of the dirty primary worktree. Verified managed Worker
+worktree creation still requires a clean primary repository, and owner checks
+refuse the flag. Managed Worker worktrees always start from committed state
+without carrying uncommitted primary changes.
+
 For a fresh goal without `--runtime`, automatic intake offers only runtimes
 whose configured executable passes the existing device identity and adapter
 qualification checks. It uses the selected CAM account's observed model and

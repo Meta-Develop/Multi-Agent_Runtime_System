@@ -5532,7 +5532,9 @@ fn verified_run_entry_refuses_dirty_repository_before_assignment_creation() {
     let error = run_supervisor_plan_file_with_runner(options, &mut runner)
         .expect_err("dirty primary must be refused at verified run entry");
 
-    assert!(format!("{error:#}").contains("primary repository is dirty"));
+    let message = format!("{error:#}");
+    assert!(message.contains("primary repository is dirty"));
+    assert!(!message.contains("--allow-dirty-primary"));
     assert!(!repo_path
         .join(".mars/o2/runs/verified-capability-dirty-primary")
         .exists());
