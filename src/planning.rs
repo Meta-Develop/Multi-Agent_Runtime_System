@@ -5017,6 +5017,25 @@ fn unicode_inventory_match(raw: &str, files: &BTreeSet<PathBuf>) -> Option<(usiz
             .map(|(index, ch)| index + ch.len_utf8()),
     );
     starts.find_map(|start| {
+        let prefix = raw[..start]
+            .rsplit(|ch: char| {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        ',' | ';' | ':' | '!' | '?' | '(' | ')' | '[' | ']' | '{' | '}'
+                    )
+            })
+            .next()
+            .unwrap_or_default();
+        // A Japanese character inside a slash-delimited component does not start
+        // a new filename. A particle after an extension can separate two paths.
+        if prefix.rsplit_once('/').is_some_and(|(_, component)| {
+            !component
+                .char_indices()
+                .any(|(end, ch)| japanese_text(ch) && has_ascii_path_extension(&component[..end]))
+        }) {
+            return None;
+        }
         let rest = &raw[start..];
         std::iter::once(rest.len())
             .chain(
@@ -5030,6 +5049,15 @@ fn unicode_inventory_match(raw: &str, files: &BTreeSet<PathBuf>) -> Option<(usiz
     })
 }
 
+fn has_ascii_path_extension(path: &str) -> bool {
+    path.strip_suffix('.')
+        .unwrap_or(path)
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| {
+            !extension.is_empty() && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+}
+
 fn unicode_path_pieces(mut rest: &str) -> Vec<&str> {
     let separator = |ch: char| !ch.is_ascii() && ch != '’';
     let mut pieces = Vec::new();
@@ -5040,20 +5068,23 @@ fn unicode_path_pieces(mut rest: &str) -> Vec<&str> {
         }
         let end = rest.find(separator).unwrap_or(rest.len());
         let (prefix, suffix) = rest.split_at(end);
-        if let Some((stem, extension)) = suffix.split_once('.').filter(|(stem, _)| {
-            prefix.contains('/')
-                && (prefix.ends_with('/') || Path::new(prefix).extension().is_none())
-                && !stem.is_empty()
-                && stem
-                    .chars()
-                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-'))
-        }) {
-            let extension_len = extension
-                .bytes()
-                .take_while(u8::is_ascii_alphanumeric)
-                .count();
-            if extension_len > 0 {
-                let end = end + stem.len() + 1 + extension_len;
+        if prefix.contains('/') && !has_ascii_path_extension(prefix) {
+            let tail = suffix
+                .split(|ch: char| {
+                    ch.is_ascii()
+                        && !ch.is_ascii_alphanumeric()
+                        && !matches!(ch, '/' | '.' | '_' | '-')
+                })
+                .next()
+                .unwrap_or_default();
+            if let Some(tail_end) = tail
+                .char_indices()
+                .filter(|&(_, ch)| !ch.is_ascii())
+                .map(|(index, _)| index)
+                .chain(std::iter::once(tail.len()))
+                .find(|&index| has_ascii_path_extension(&tail[..index]))
+            {
+                let end = end + tail_end;
                 pieces.push(&rest[..end]);
                 rest = &rest[end..];
                 continue;
@@ -9761,27 +9792,52 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
         let temp = tempfile::tempdir()?;
         let repo = temp.path();
         git2::Repository::init(repo)?;
-        let paths = ["src/a.rs", "src/nlp/処理.rs", "src/nlp/other.rs"];
+        let paths = [
+            "src/a.rs",
+            "src/nlp/処理.rs",
+            "src/nlp/other.rs",
+            "README.md",
+            "処理.rs",
+        ];
         for path in paths {
             write_file(repo, path, "");
         }
         let files = paths.map(PathBuf::from);
         let inventory = files.iter().cloned().collect();
-        for (goal, missing) in [
-            ("対象はsrc/a.rs、src/missing.rsです", "src/missing.rs"),
-            ("src/a.rsとsrc/missing.rsを修正", "src/missing.rs"),
-            ("src/missing.rsとsrc/a.rsを修正", "src/missing.rs"),
-            ("src/nlp/新規.rsを作成して", "src/nlp/新規.rs"),
-            ("Add src/nlp/新規.rs", "src/nlp/新規.rs"),
-            ("src/nlp/処理２.rsを修正", "src/nlp/処理２.rs"),
+        for (goal, missing, names_existing_file) in [
+            ("対象はsrc/a.rs、src/missing.rsです", "src/missing.rs", true),
+            ("src/a.rsとsrc/missing.rsを修正", "src/missing.rs", true),
+            ("src/missing.rsとsrc/a.rsを修正", "src/missing.rs", true),
+            ("src/nlp/新規.rsを作成して", "src/nlp/新規.rs", false),
+            ("Add src/nlp/新規.rs", "src/nlp/新規.rs", false),
+            ("src/nlp/処理２.rsを修正", "src/nlp/処理２.rs", false),
+            ("Add src/新規/処理.rs", "src/新規/処理.rs", false),
+            ("src/新規/処理.rsを修正", "src/新規/処理.rs", false),
+            ("src/a.rsとsrc/新規/b.rsを修正", "src/新規/b.rs", true),
+            ("docs/日本語/guide.md", "docs/日本語/guide.md", false),
+            (
+                "src/nlp/ユーザー・設定.rs",
+                "src/nlp/ユーザー・設定.rs",
+                false,
+            ),
+            (
+                "Add src/新規-2/処理_設定.rs.",
+                "src/新規-2/処理_設定.rs",
+                false,
+            ),
+            ("docs/日本語README.md", "docs/日本語README.md", false),
+            ("src/nlp/新規処理.rs", "src/nlp/新規処理.rs", false),
+            ("src/nlp/処理.test.rsを修正", "src/nlp/処理.test.rs", false),
+            (
+                "Add src/nlp/file.新規.rs’s guard",
+                "src/nlp/file.新規.rs",
+                false,
+            ),
         ] {
             let named = match_named_paths_in_text(goal, &inventory);
             assert_eq!(named.unresolved, [missing], "{goal}");
-            assert!(
-                named.resolved.iter().all(|path| path == &files[0]),
-                "{goal}: {:?}",
-                named.resolved
-            );
+            let expected = names_existing_file.then(|| PathBuf::from("src/a.rs"));
+            assert_eq!(named.resolved, expected.into_iter().collect(), "{goal}");
             let error = decompose_with_test_inventory(repo, "", goal, files.to_vec())
                 .expect_err("an unresolved named path must prevent assignment");
             assert!(
