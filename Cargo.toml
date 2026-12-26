@@ -65,7 +65,10 @@ coding_agent_manager_lib = { path = "account-manager/core", package = "coding-ag
 libz-sys = { version = "1.1.33", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
+base64 = "0.22"
 libc = "0.2"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "rustls"] }
+zeroize = "1.8"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
