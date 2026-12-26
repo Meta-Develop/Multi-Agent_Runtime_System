@@ -1039,7 +1039,13 @@ The implementation landed via `--no-ff` merge `77de3ec2` (tip `99296343`).
   primary drift refusal, and OID-checked ref cleanup. Linux tests at `e10a31a6`
   passed 28/28 for `worktree::base_snapshot::`, 3/3 for
   `supervise::primary_integrity::`, and 85/85 for
-  `supervise::tests::run_artifacts::`.
+  `supervise::tests::run_artifacts::`. On 2026-12-26, live run
+  `qual-snap-konn82-5cc0-r2` at `5cc00010` ran with
+  `--snapshot-dirty-primary --snapshot-include-untracked prefix.py`, exited `0`
+  in `1m46s` (`status: succeeded`, `accepted: true`, `publishable: true`, 3/3
+  Codex auditors accepted), recorded `primary_base_snapshot` (`app.py`,
+  `prefix.py`), left the dirty primary untouched, removed the snapshot ref, and
+  left zero residual `mars-*` units.
 
 ## Qualification Boundary Summary
 
@@ -1072,7 +1078,7 @@ The implementation landed via `--no-ff` merge `77de3ec2` (tip `99296343`).
 - #879 — Dated public benchmark priors with launch-bound effort.
 - #881 — Two-host SSH authoritative observer settlement. Two-host SSH
   qualification also remains open under #717, #1107 and #1104.
-- #1119 — Physical Windows clean-host installer and GUI lifecycle checks.
+- #1119 — Clean-host installer and GUI lifecycle checks on physical Windows + WSL2, Linux and macOS.
 - #1218 — Host-VM CAM bridge.
 - #1039 — Near-expiry Codex refresh race.
 - [DeepSeek headless](deepseek-headless.md) (#840), [Grok ACP](grok47-acp.md)
