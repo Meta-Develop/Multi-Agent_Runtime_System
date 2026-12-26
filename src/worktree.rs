@@ -6202,6 +6202,14 @@ fn resolve_retry_supersession(
     })
 }
 
+pub mod base_snapshot;
+pub use base_snapshot::{
+    capture_primary_base_snapshot, cleanup_primary_base_snapshot,
+    detect_primary_snapshot_divergence, ensure_primary_snapshot_undiverged,
+    PrimaryBaseSnapshotOptions, PrimaryBaseSnapshotRecord, PrimarySnapshotDivergence,
+    SnapshotFileFingerprint,
+};
+
 mod relative_links;
 
 include!("worktree/part2.rs");
