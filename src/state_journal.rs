@@ -84,11 +84,11 @@ impl JournalSpec for CheckpointJournalSpec {
     const RECORD_DOMAIN: AuthenticationDomain = RECORD_DOMAIN;
     const HEAD_DOMAIN: AuthenticationDomain = HEAD_DOMAIN;
     const MAX_RECORDS: usize = MAX_JOURNAL_RECORDS;
-    // A final_report_planned record embeds a pretty-printed supervisor final
-    // report of up to 8 MiB as an escaped JSON string (at most twice its size)
-    // plus a small envelope.
-    const MAX_RECORD_BYTES: u64 = 24 * 1024 * 1024;
-    const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+    // A final_report_planned record embeds a compact supervisor final report of
+    // up to 32 MiB as an escaped JSON string (at most twice its size) plus a
+    // small envelope: 65 MiB = 2 * 32 MiB + 1 MiB.
+    const MAX_RECORD_BYTES: u64 = 65 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
     const MAX_PHASE_BYTES: usize = MAX_PHASE_BYTES;
     const MAX_SUBJECT_BYTES: usize = MAX_SUBJECT_BYTES;
     const MAX_INSTANCE_ID_BYTES: usize = MAX_RUN_ID_BYTES;
@@ -2338,6 +2338,44 @@ mod tests {
         let reopened = reopen(&repo_path, &identity).expect("reopen after recovered dirty head");
         assert_eq!(reopened.records().len(), 3);
         assert_eq!(reopened.records()[2].phase, "command_finished");
+    }
+
+    #[test]
+    fn checkpoint_journal_authenticates_payload_over_16_mib_while_unrelated_domain_rejects() {
+        let (_temp, repo_path, auth) = auth_repo();
+        let mut journal = StateJournal::create(auth, "large-report-run").expect("create journal");
+        let large_payload = "r".repeat(17 * 1024 * 1024);
+        assert!(large_payload.len() > crate::artifacts::state_auth::MAX_AUTH_PAYLOAD_BYTES);
+
+        journal
+            .append(
+                "final_report_planned",
+                None,
+                &serde_json::json!({ "report_json": &large_payload }),
+            )
+            .expect("append >16 MiB checkpoint record");
+        let identity = journal.identity().clone();
+        drop(journal);
+
+        let reopened = reopen(&repo_path, &identity)
+            .expect("reopen checkpoint journal with full MAC verification");
+        assert_eq!(reopened.records().len(), 1);
+        assert_eq!(reopened.records()[0].phase, "final_report_planned");
+        assert_eq!(
+            reopened.records()[0].payload["report_json"].as_str(),
+            Some(large_payload.as_str())
+        );
+
+        let unrelated_domain = AuthenticationDomain::new(b"MACO\0unrelated-domain\0v1\0");
+        let err = reopened
+            .authenticator()
+            .sign(unrelated_domain, large_payload.as_bytes())
+            .expect_err("unrelated authentication domain must still reject >16 MiB payloads");
+        assert!(
+            err.to_string()
+                .contains("authentication domain or payload exceeds its bounded canonical format"),
+            "unexpected error: {err:#}"
+        );
     }
 }
 

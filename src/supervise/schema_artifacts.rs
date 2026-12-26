@@ -5126,6 +5126,11 @@ pub(super) fn encode_final_report(report: &SupervisorFinalReport) -> Result<Vec<
         .context("failed to serialize normalized supervisor final report")?;
     contents.push(b'\n');
     if contents.len() > MAX_SUPERVISOR_REPORT_BYTES {
+        contents = serde_json::to_vec(&normalized_report)
+            .context("failed to serialize normalized supervisor final report as compact JSON")?;
+        contents.push(b'\n');
+    }
+    if contents.len() > MAX_SUPERVISOR_FINAL_REPORT_BYTES {
         bail!("normalized supervisor final report exceeds its bounded size");
     }
     Ok(contents)
@@ -5157,7 +5162,7 @@ pub(super) fn read_supervisor_final_report(
             relative.display()
         )
     })?;
-    if contents.len() > MAX_SUPERVISOR_REPORT_BYTES {
+    if contents.len() > MAX_SUPERVISOR_FINAL_REPORT_BYTES {
         bail!("supervisor final report exceeds its bounded size");
     }
     serde_json::from_slice(&contents).with_context(|| {
@@ -6844,5 +6849,72 @@ mod selection_schema_tests {
             &tracked["properties"]["role_economics_profile"]["properties"]["execution"];
         assert_eq!(tracked_execution, dynamic_execution);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod encode_final_report_tests {
+    use super::*;
+
+    fn fixture_report() -> SupervisorFinalReport {
+        serde_json::from_str(include_str!(
+            "../../tests/fixtures/schemas/supervisor-final-report-v1.valid.json"
+        ))
+        .expect("valid fixture report")
+    }
+
+    #[test]
+    fn small_report_is_pretty_printed() -> Result<()> {
+        let report = fixture_report();
+        let encoded = encode_final_report(&report)?;
+        // Pretty-printed JSON contains newlines beyond the final one.
+        let newline_count = encoded.iter().filter(|&&b| b == b'\n').count();
+        assert!(
+            newline_count > 1,
+            "small report should be pretty-printed (multiple newlines), got {newline_count}"
+        );
+        // Must end with a newline.
+        assert_eq!(encoded.last(), Some(&b'\n'));
+        Ok(())
+    }
+
+    #[test]
+    fn large_pretty_report_falls_back_to_compact_and_round_trips() -> Result<()> {
+        let mut report = fixture_report();
+        // Pad remaining_risk to push the pretty-printed size over MAX_SUPERVISOR_REPORT_BYTES
+        // while keeping the compact size well within MAX_SUPERVISOR_FINAL_REPORT_BYTES.
+        report.remaining_risk = "x".repeat(MAX_SUPERVISOR_REPORT_BYTES + 1);
+        let encoded = encode_final_report(&report)?;
+        // Compact JSON has at most a trailing newline as the only newline.
+        let newline_count = encoded.iter().filter(|&&b| b == b'\n').count();
+        assert_eq!(
+            newline_count, 1,
+            "large report should fall back to compact JSON (exactly one trailing newline)"
+        );
+        assert!(
+            encoded.len() <= MAX_SUPERVISOR_FINAL_REPORT_BYTES,
+            "compact fallback must fit within MAX_SUPERVISOR_FINAL_REPORT_BYTES"
+        );
+        // Verify it round-trips: parse the encoded bytes back and check run_id and oversized field match.
+        let parsed: SupervisorFinalReport =
+            serde_json::from_slice(&encoded).context("compact fallback must be valid JSON")?;
+        assert_eq!(parsed.run_id, report.run_id);
+        assert_eq!(parsed.remaining_risk, report.remaining_risk);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_compact_report_is_rejected_fail_closed() {
+        let mut report = fixture_report();
+        report.remaining_risk = "x".repeat(MAX_SUPERVISOR_FINAL_REPORT_BYTES + 1);
+        let error = encode_final_report(&report).expect_err(
+            "compact report exceeding MAX_SUPERVISOR_FINAL_REPORT_BYTES must fail closed",
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("normalized supervisor final report exceeds its bounded size"),
+            "unexpected error: {error:#}"
+        );
     }
 }

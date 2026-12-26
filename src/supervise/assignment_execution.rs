@@ -1882,6 +1882,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn final_report_failure_flags_apply_to_outcome() {
+        let report_path = Path::new("reports/final.json");
+        let files_changed = vec![PathBuf::from("src/lib.rs")];
+
+        for (flags, expect_failed, expected_findings, label) in [
+            (
+                FinalReportFailureFlags {
+                    assignment_failed: true,
+                    auditor_failed: false,
+                    worker_failed: false,
+                },
+                true,
+                1usize,
+                "assignment_failed",
+            ),
+            (
+                FinalReportFailureFlags {
+                    assignment_failed: false,
+                    auditor_failed: true,
+                    worker_failed: false,
+                },
+                true,
+                1usize,
+                "auditor_failed",
+            ),
+            (
+                FinalReportFailureFlags {
+                    assignment_failed: false,
+                    auditor_failed: false,
+                    worker_failed: true,
+                },
+                true,
+                1usize,
+                "worker_failed",
+            ),
+            (
+                FinalReportFailureFlags {
+                    assignment_failed: false,
+                    auditor_failed: false,
+                    worker_failed: false,
+                },
+                false,
+                0usize,
+                "all_false",
+            ),
+        ] {
+            let mut outcome = AssignmentExecutionOutcome::default();
+            apply_final_report_failure_flags(
+                &mut outcome,
+                flags,
+                "child-1",
+                report_path,
+                &files_changed,
+            );
+            assert_eq!(
+                outcome.assignment_failed, expect_failed,
+                "outcome.assignment_failed mismatch for {label}"
+            );
+            assert_eq!(
+                outcome.findings.len(),
+                expected_findings,
+                "outcome.findings.len() mismatch for {label}"
+            );
+            if flags.worker_failed {
+                assert_eq!(outcome.findings[0].paths, files_changed);
+            } else if expect_failed {
+                assert_eq!(outcome.findings[0].paths, vec![report_path.to_path_buf()]);
+            }
+        }
+    }
+
+    #[test]
     fn successful_worker_settlement_at_hard_ceiling_cancels_running_sibling() -> Result<()> {
         let ledger = RunBudgetLedger::new(RunBudgetLimits {
             hard_tokens: Some(100),
@@ -10534,6 +10606,45 @@ fn child_report_before_parent_review(
     std::borrow::Cow::Owned(preliminary)
 }
 
+fn apply_final_report_failure_flags(
+    outcome: &mut AssignmentExecutionOutcome,
+    failure_flags: FinalReportFailureFlags,
+    assignment_id: &str,
+    final_report_path: &Path,
+    files_changed: &[PathBuf],
+) {
+    if failure_flags.assignment_failed {
+        outcome.assignment_failed = true;
+        outcome.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message: format!("child orchestrator '{}' failed", assignment_id),
+            paths: vec![final_report_path.to_path_buf()],
+        });
+    }
+    if failure_flags.auditor_failed {
+        outcome.assignment_failed = true;
+        outcome.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message: format!(
+                "child orchestrator '{}' failed enforced parent review auditor gate",
+                assignment_id
+            ),
+            paths: vec![final_report_path.to_path_buf()],
+        });
+    }
+    if failure_flags.worker_failed {
+        outcome.assignment_failed = true;
+        outcome.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message: format!(
+                "child orchestrator '{}' reported failed or rejected worker output",
+                assignment_id
+            ),
+            paths: files_changed.to_vec(),
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_assignment_report(
     context: &AssignmentExecutionContext<'_, '_>,
@@ -10608,34 +10719,13 @@ fn publish_assignment_report(
             .iter()
             .any(|worker| reviewed_worker_failed(&child_report, worker)),
     );
-    if failure_flags.assignment_failed {
-        outcome.findings.push(Finding {
-            severity: FindingSeverity::Error,
-            message: format!("child orchestrator '{}' failed", assignment.id),
-            paths: vec![final_report_path.to_path_buf()],
-        });
-    }
-    if failure_flags.auditor_failed {
-        outcome.findings.push(Finding {
-            severity: FindingSeverity::Error,
-            message: format!(
-                "child orchestrator '{}' failed enforced parent review auditor gate",
-                assignment.id
-            ),
-            paths: vec![final_report_path.to_path_buf()],
-        });
-    }
-    if failure_flags.worker_failed {
-        outcome.assignment_failed = true;
-        outcome.findings.push(Finding {
-            severity: FindingSeverity::Error,
-            message: format!(
-                "child orchestrator '{}' reported failed or rejected worker output",
-                assignment.id
-            ),
-            paths: child_report.files_changed.clone(),
-        });
-    }
+    apply_final_report_failure_flags(
+        outcome,
+        failure_flags,
+        &assignment.id,
+        final_report_path,
+        &child_report.files_changed,
+    );
     outcome.report = Some(child_report);
     if !completed_assignment_containment {
         outcome.external_containment_failed = true;
