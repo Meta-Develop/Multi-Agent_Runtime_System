@@ -1,7 +1,7 @@
 //! Offline tests. Only synthetic credentials and an ephemeral loopback listener.
 use super::{
     load_oidc_session_from_dir,
-    oidc_refresh::{load, refresh},
+    oidc_refresh::{load, refresh, MAX_REFRESH_RESPONSE_BYTES, MIN_REFRESH_HEADROOM},
     BoundedZeroizingWriter, OidcJson, CREDENTIAL_FILE_LIMIT_BYTES, OIDC_ENTRY, OIDC_TOKENS_FILE,
 };
 use anyhow::{Context, Result};
@@ -371,46 +371,55 @@ fn bounded_writer_refuses_overflow_without_growing_or_partially_writing() -> Res
     Ok(())
 }
 
-#[test]
-fn bloated_store_is_refused_before_exchange() -> Result<()> {
-    let mut doc = json!({"entries": {(OIDC_ENTRY): tokens().to_string()}, "padding": ""});
-    doc["padding"] = json!("x".repeat(64_533 - serde_json::to_vec_pretty(&doc)?.len()));
-    let dir = fixture(&doc)?;
-    let path = dir.path().join(OIDC_TOKENS_FILE);
-    let before = fs::read(&path)?;
-    assert_eq!(before.len(), 64_533);
-    assert!(load_oidc_session_from_dir(dir.path())?.is_some());
-    let requests = mock(200, &grant(claims(now() + 900)).to_string(), |url| {
-        let error = load(dir.path(), url).err().context("expected refusal")?;
-        assert_eq!(
-            error.to_string(),
-            "insufficient space for Vibe OIDC refresh"
-        );
-        Ok(())
-    })?;
-    assert!(requests.is_empty());
-    assert!(fs::read(path)? == before);
-    Ok(())
-}
-
-#[test]
-fn encoded_entry_response_limit_accounts_for_double_escaping() -> Result<()> {
-    let mut inner = tokens();
-    let mut doc =
-        json!({"entries": {(OIDC_ENTRY): inner.to_string()}, "padding": "x".repeat(54_000)});
-    let dir = fixture(&doc)?;
-    let path = dir.path().join(OIDC_TOKENS_FILE);
-    let before = fs::read(&path)?;
+fn padded_store(mut inner: Value, base_len: usize) -> Result<tempfile::TempDir> {
+    let mut doc = json!({"entries": {(OIDC_ENTRY): inner.to_string()}, "padding": ""});
+    let entry = doc["entries"][OIDC_ENTRY].take();
     for key in ["access_token", "expires_at"] {
         inner.as_object_mut().unwrap().remove(key);
     }
     doc["entries"][OIDC_ENTRY] = json!(inner.to_string());
-    let limit = (CREDENTIAL_FILE_LIMIT_BYTES - doc.to_string().len() - 512) / 2;
-    let mut response = grant(claims(now() + 900));
-    response["access_token"] = json!("\\".repeat((limit - response.to_string().len()) / 2));
-    let mut body = response.to_string();
-    body.push_str(&" ".repeat(limit - body.len()));
-    let requests = mock(200, &format!("{body} "), |url| {
+    doc["padding"] = json!("x".repeat(base_len - doc.to_string().len()));
+    assert_eq!(doc.to_string().len(), base_len);
+    doc["entries"][OIDC_ENTRY] = entry;
+    fixture(&doc)
+}
+
+#[test]
+fn bloated_store_is_refused_before_exchange() -> Result<()> {
+    let requests = mock(200, &grant(claims(now() + 900)).to_string(), |url| {
+        for base_len in [
+            CREDENTIAL_FILE_LIMIT_BYTES - MIN_REFRESH_HEADROOM + 1,
+            57_344,
+            57 * 1024,
+            64_000,
+        ] {
+            let dir = padded_store(tokens(), base_len)?;
+            let path = dir.path().join(OIDC_TOKENS_FILE);
+            let before = fs::read(&path)?;
+            let inode = fs::metadata(&path)?.ino();
+            assert!(load_oidc_session_from_dir(dir.path())?.is_some());
+            let error = load(dir.path(), url).err().context("expected refusal")?;
+            assert_eq!(
+                error.to_string(),
+                "insufficient space for Vibe OIDC refresh"
+            );
+            assert_eq!(fs::metadata(&path)?.ino(), inode);
+            assert!(fs::read(path)? == before);
+        }
+        Ok(())
+    })?;
+    assert!(requests.is_empty());
+    Ok(())
+}
+
+#[test]
+fn rejects_one_byte_over_the_fixed_response_limit_even_with_spare_space() -> Result<()> {
+    let dir = fixture(&tokens())?;
+    let path = dir.path().join(OIDC_TOKENS_FILE);
+    let before = fs::read(&path)?;
+    let mut body = grant(claims(now() + 900)).to_string();
+    body.push_str(&" ".repeat(MAX_REFRESH_RESPONSE_BYTES + 1 - body.len()));
+    let requests = mock(200, &body, |url| {
         let error = load(dir.path(), url).err().context("expected refusal")?;
         assert_eq!(
             error.to_string(),
@@ -419,13 +428,47 @@ fn encoded_entry_response_limit_accounts_for_double_escaping() -> Result<()> {
         Ok(())
     })?;
     assert_eq!(requests.len(), 1);
-    assert!(fs::read(&path)? == before);
-    let requests = mock(200, &body, |url| {
-        assert!(load(dir.path(), url)?.is_some());
-        Ok(())
-    })?;
-    assert_eq!(requests.len(), 1);
-    assert!(fs::read(path)?.len() <= CREDENTIAL_FILE_LIMIT_BYTES);
+    assert!(fs::read(path)? == before);
+    Ok(())
+}
+
+#[test]
+fn exact_headroom_persists_full_response_with_double_escaping() -> Result<()> {
+    let base_len = CREDENTIAL_FILE_LIMIT_BYTES - MIN_REFRESH_HEADROOM;
+    assert_eq!(base_len, 24_064);
+    for extract_subject in [false, true] {
+        let mut inner = tokens();
+        let mut payload = claims(now() + 900);
+        if extract_subject {
+            inner["subject"] = Value::Null;
+            inner["id_token"] = Value::Null;
+            // Nearly fill the JWT with a subject that must also be stored separately.
+            payload["sub"] = json!("\\".repeat(6000));
+        }
+        let dir = padded_store(inner, base_len)?;
+        let mut response = grant(payload.clone());
+        if !extract_subject {
+            response["access_token"] = json!("");
+            let remaining = MAX_REFRESH_RESPONSE_BYTES - response.to_string().len();
+            response["access_token"] = json!("\\".repeat(remaining / 2));
+        }
+        let mut body = response.to_string();
+        body.push_str(&" ".repeat(MAX_REFRESH_RESPONSE_BYTES - body.len()));
+        assert_eq!(body.len(), 16 * 1024);
+        let requests = mock(200, &body, |url| {
+            assert!(load(dir.path(), url)?.is_some());
+            Ok(())
+        })?;
+        assert_eq!(requests.len(), 1);
+        let bytes = fs::read(dir.path().join(OIDC_TOKENS_FILE))?;
+        assert!(bytes.len() <= CREDENTIAL_FILE_LIMIT_BYTES);
+        let doc: Value = serde_json::from_slice(&bytes)?;
+        let entry: Value = serde_json::from_str(doc["entries"][OIDC_ENTRY].as_str().unwrap())?;
+        for key in ["access_token", "refresh_token", "id_token"] {
+            assert!(entry[key] == response[key]);
+        }
+        assert!(entry["subject"] == payload["sub"]);
+    }
     Ok(())
 }
 
@@ -633,14 +676,21 @@ fn failed_exchange_never_rewrites_or_discloses_secrets() -> Result<()> {
 }
 
 #[test]
-fn refresh_nonce_uses_prior_id_only_when_stored_nonce_is_null() -> Result<()> {
+fn refresh_nonce_requires_consistent_evidence_and_allows_omission() -> Result<()> {
     for (stored, prior, returned, accepted) in [
-        (Some("stored"), Some("prior"), Some("stored"), true),
-        (Some("stored"), Some("prior"), Some("prior"), false),
-        (None, Some("prior"), Some("prior"), true),
-        (None, Some("prior"), Some("unexpected"), false),
-        (None, None, Some("unexpected"), false),
+        (Some("stored"), Some("prior"), Some(json!("stored")), false),
+        (Some("stored"), Some("prior"), Some(json!("prior")), false),
+        (Some("stored"), Some("prior"), None, false),
+        (Some("same"), Some("same"), Some(json!("same")), true),
+        (Some("stored"), None, Some(json!("stored")), true),
+        (None, Some("prior"), Some(json!("prior")), true),
+        (None, Some("prior"), Some(json!("unexpected")), false),
+        (None, None, Some(json!("unexpected")), false),
+        (Some("stored"), None, Some(Value::Null), false),
+        (Some(""), None, None, false),
+        (None, Some(" "), None, false),
         (Some("stored"), None, None, true),
+        (None, Some("prior"), None, true),
     ] {
         let mut original = tokens();
         original["nonce"] = json!(stored);
@@ -653,7 +703,9 @@ fn refresh_nonce_uses_prior_id_only_when_stored_nonce_is_null() -> Result<()> {
         let path = dir.path().join(OIDC_TOKENS_FILE);
         let before = fs::read(&path)?;
         let mut payload = claims(now() + 900);
-        payload["nonce"] = json!(returned);
+        if let Some(returned) = returned {
+            payload["nonce"] = returned;
+        }
         let requests = mock(200, &grant(payload).to_string(), |url| {
             let result = load(dir.path(), url);
             if accepted {
@@ -665,6 +717,38 @@ fn refresh_nonce_uses_prior_id_only_when_stored_nonce_is_null() -> Result<()> {
             Ok(())
         })?;
         assert_eq!(requests.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_inconsistent_or_malformed_prior_claims() -> Result<()> {
+    for (key, value) in [
+        ("iss", Some(json!("https://invalid.example"))),
+        ("aud", Some(json!("other-client"))),
+        ("aud", Some(json!([CLIENT, "other-client"]))),
+        ("azp", Some(json!("other-client"))),
+        ("sub", None),
+        ("nonce", Some(Value::Null)),
+    ] {
+        let mut previous = claims(1);
+        if let Some(value) = value {
+            previous[key] = value;
+        } else {
+            previous.as_object_mut().unwrap().remove(key);
+        }
+        let mut original = tokens();
+        original["id_token"] = json!(jwt(json!({"alg": "RS256"}), previous));
+        let dir = fixture(&original)?;
+        let path = dir.path().join(OIDC_TOKENS_FILE);
+        let before = fs::read(&path)?;
+        let requests = mock(200, &grant(claims(now() + 900)).to_string(), |url| {
+            let error = load(dir.path(), url).err().context("expected refusal")?;
+            assert_eq!(error.to_string(), "invalid Vibe OIDC ID token");
+            Ok(())
+        })?;
+        assert_eq!(requests.len(), 1);
+        assert!(fs::read(path)? == before);
     }
     Ok(())
 }
