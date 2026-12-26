@@ -4909,9 +4909,18 @@ fn extract_path_like_tokens(text: &str) -> Vec<String> {
 fn extract_path_tokens(text: &str, files: Option<&BTreeSet<PathBuf>>) -> Vec<String> {
     let mut tokens = BTreeSet::new();
     let mut consider = |start: usize, end: usize, quoted: bool| {
-        let mut insert = |raw: &str, quoted: bool, unicode_prose: bool| {
+        let mut insert = |raw: &str, quoted: bool, japanese_suffix: Option<&str>| {
             if let Some(token) = normalize_path_token(raw) {
-                if credible_path_token(&text[..start], raw, &token, quoted, files, unicode_prose) {
+                let token_start =
+                    japanese_suffix.map_or(start, |suffix| end - raw.len() - suffix.len());
+                if credible_path_token(
+                    &text[..token_start],
+                    raw,
+                    &token,
+                    quoted,
+                    files,
+                    japanese_suffix,
+                ) {
                     tokens.insert(token);
                 }
             }
@@ -4922,17 +4931,17 @@ fn extract_path_tokens(text: &str, files: Option<&BTreeSet<PathBuf>>) -> Vec<Str
             .strip_suffix(')')
             .and_then(|link| link.split_once("]("))
         {
-            insert(label, quoted, false);
-            insert(destination, true, false);
+            insert(label, quoted, None);
+            insert(destination, true, None);
         } else if quoted || raw.is_ascii() {
-            insert(raw, quoted, false);
+            insert(raw, quoted, None);
         } else if let Some(token) = normalize_path_token(raw)
             .filter(|token| files.is_some_and(|files| files.contains(Path::new(token))))
         {
             tokens.insert(token);
         } else {
-            for piece in unicode_path_pieces(raw, files) {
-                insert(piece, false, true);
+            for (piece, suffix) in unicode_path_pieces(raw, files) {
+                insert(piece, false, Some(suffix));
             }
         }
     };
@@ -5000,15 +5009,23 @@ fn japanese_path_suffix(rest: &str) -> Option<&str> {
     .find_map(|suffix| rest.strip_prefix(suffix))
 }
 
-fn ends_before_japanese_suffix(token: &str, tail: &str) -> bool {
-    // Another slash or dot can still belong to the component after the slash.
+fn japanese_create_verb(text: &str) -> bool {
+    text.starts_with("作成") || text.starts_with("追加")
+}
+
+fn ends_before_japanese_suffix(token: &str, suffix: &str) -> bool {
+    // Other particles after a slash can start a path component.
+    let object_suffix = suffix
+        .strip_prefix('を')
+        .filter(|tail| !tail.trim_end_matches('.').contains(['/', '.']));
     if token.ends_with('/') {
-        return !tail.trim_end_matches('.').contains(['/', '.']);
+        return object_suffix.is_some();
     }
     Path::new(token)
         .extension()
         .and_then(std::ffi::OsStr::to_str)
         .is_some_and(is_known_file_extension)
+        || (token.contains('/') && object_suffix.is_some_and(japanese_create_verb))
 }
 
 fn unicode_inventory_match(raw: &str, files: &BTreeSet<PathBuf>) -> Option<usize> {
@@ -5026,17 +5043,17 @@ fn unicode_inventory_match(raw: &str, files: &BTreeSet<PathBuf>) -> Option<usize
             let Some(token) = normalize_path_token(&raw[..end]) else {
                 return false;
             };
-            let boundary = end == raw.len() || ends_before_japanese_suffix(&token, tail);
+            let boundary = end == raw.len()
+                || ends_before_japanese_suffix(&token, &raw[end..])
+                || (!token.ends_with('/') && !tail.trim_end_matches('.').contains(['/', '.']));
             let path = Path::new(&token);
-            (!token.ends_with('/')
-                && (boundary || !tail.trim_end_matches('.').contains(['/', '.']))
-                && files.contains(path))
-                || (boundary
-                    && token.contains('/')
-                    && files
-                        .range(path.to_path_buf()..)
-                        .take_while(|file| file.starts_with(path))
-                        .any(|file| file != path))
+            boundary
+                && ((!token.ends_with('/') && files.contains(path))
+                    || (token.contains('/')
+                        && files
+                            .range(path.to_path_buf()..)
+                            .take_while(|file| file.starts_with(path))
+                            .any(|file| file != path)))
         })
 }
 
@@ -5062,7 +5079,10 @@ fn unicode_path_start(raw: &str) -> &str {
     raw
 }
 
-fn unicode_path_pieces<'a>(mut rest: &'a str, files: Option<&BTreeSet<PathBuf>>) -> Vec<&'a str> {
+fn unicode_path_pieces<'a>(
+    mut rest: &'a str,
+    files: Option<&BTreeSet<PathBuf>>,
+) -> Vec<(&'a str, &'a str)> {
     let mut pieces = Vec::new();
     while !rest.is_empty() {
         let inventory_end = |raw| files.and_then(|files| unicode_inventory_match(raw, files));
@@ -5077,16 +5097,17 @@ fn unicode_path_pieces<'a>(mut rest: &'a str, files: Option<&BTreeSet<PathBuf>>)
             matched
                 .or_else(|| {
                     rest.char_indices().find_map(|(end, _)| {
-                        let tail = japanese_path_suffix(&rest[end..])?;
+                        let suffix = &rest[end..];
+                        japanese_path_suffix(suffix)?;
                         normalize_path_token(&rest[..end])
-                            .is_some_and(|token| ends_before_japanese_suffix(&token, tail))
+                            .is_some_and(|token| ends_before_japanese_suffix(&token, suffix))
                             .then_some(end)
                     })
                 })
                 .unwrap_or(rest.len())
         };
         let (path, suffix) = rest.split_at(end);
-        pieces.push(path);
+        pieces.push((path, suffix));
         rest = japanese_path_suffix(suffix).unwrap_or(suffix);
     }
     pieces
@@ -5110,7 +5131,7 @@ fn credible_path_token(
     token: &str,
     quoted: bool,
     files: Option<&BTreeSet<PathBuf>>,
-    unicode_prose: bool,
+    japanese_suffix: Option<&str>,
 ) -> bool {
     let path_like = looks_like_repo_relative_path(token);
     let path = Path::new(token);
@@ -5132,7 +5153,7 @@ fn credible_path_token(
     {
         return false;
     }
-    if unicode_prose && (token.contains('/') || files.contains(path)) {
+    if japanese_suffix.is_some() && files.contains(path) {
         return true;
     }
     const JS_FRAMEWORK_NAMES: &[&str] = &[
@@ -5172,6 +5193,36 @@ fn credible_path_token(
             });
     }
     if let Some((prefix, _)) = token.split_once('/') {
+        const REPO_DIRECTORIES: &[&str] = &[
+            "src",
+            "tests",
+            "docs",
+            "scripts",
+            "schemas",
+            "bin",
+            "lib",
+            "pkg",
+            "cmd",
+            "app",
+            "apps",
+            "packages",
+            "config",
+            "configs",
+            "assets",
+            "examples",
+            "benches",
+            "crates",
+            "tools",
+            "internal",
+            "web",
+            "ui",
+            "api",
+            "core",
+            "account-manager",
+        ];
+        if japanese_suffix.is_some() && REPO_DIRECTORIES.contains(&prefix) {
+            return true;
+        }
         let prefix = Path::new(prefix);
         if files
             .range(prefix.to_path_buf()..)
@@ -5194,6 +5245,17 @@ fn credible_path_token(
     let before = before.trim_end_matches(['`', '\'', '"', '‘', '’', '[', '*', '(']);
     let mut preceding = before.split_whitespace().rev().map(str::to_ascii_lowercase);
     let last = preceding.find(|word| !matches!(word.as_str(), "named" | "called" | "at" | "the"));
+    if token.contains('/')
+        && japanese_suffix.is_some_and(|suffix| {
+            last.as_deref() == Some("add")
+                || ["作成", "追加"]
+                    .iter()
+                    .any(|verb| before.trim_end().ends_with(verb))
+                || suffix.strip_prefix('を').is_some_and(japanese_create_verb)
+        })
+    {
+        return true;
+    }
     match last.as_deref() {
         Some("create") => true,
         Some("file" | "path" | "directory") => preceding
@@ -9745,6 +9807,10 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             "Fix src/a.rs:",
             "src/a.rsを修正してください。",
             "対象はsrc/a.rsです。",
+            "src/a.rsのI/O処理を修正",
+            "src/a.rsで有効/無効を修正",
+            "src/a.rsの入力/出力を修正",
+            "src/a.rsのCI/CD設定を更新",
         ] {
             assert_goal_paths(repo, goal, &files, &["src/a.rs"])?;
         }
@@ -9827,6 +9893,13 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             ("docs/日本語のREADME.md", "docs/日本語のREADME.md", false),
             ("src/nlp/新規処理.rs", "src/nlp/新規処理.rs", false),
             ("src/nlp/の処理.rs", "src/nlp/の処理.rs", false),
+            ("Add src/nlp/はじめに", "src/nlp/はじめに", false),
+            ("Add src/nlp/もくじ", "src/nlp/もくじ", false),
+            ("Add src/nlp/やること", "src/nlp/やること", false),
+            ("Add 新規/手順", "新規/手順", false),
+            ("Create 新規/手順", "新規/手順", false),
+            ("新規/手順を作成", "新規/手順", false),
+            ("新規/手順を追加", "新規/手順", false),
             ("src/nlp/処理.test.rsを修正", "src/nlp/処理.test.rs", false),
             (
                 "Add src/nlp/file.新規.rs’s guard",
@@ -9844,6 +9917,39 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
                 error.to_string().contains(&format!("'{missing}'")),
                 "{goal}: {error}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn japanese_directory_targets_resolve_at_the_full_path() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let paths = [
+            "docs/日本語/guide.md",
+            "docs/other.md",
+            "src/a.rs",
+            "src/generated/b.rs",
+            "src/nlp/other.rs",
+            "src/nlp/はじめに/guide.md",
+        ];
+        for path in paths {
+            write_file(repo, path, "");
+        }
+        let files = paths.map(PathBuf::from);
+        for (goal, expected) in [
+            ("docs/日本語を修正", &["docs/日本語/guide.md"][..]),
+            (
+                "src/nlp/はじめに/を修正",
+                &["src/nlp/はじめに/guide.md"][..],
+            ),
+            (
+                "src/a.rsとsrc/generated/を修正",
+                &["src/a.rs", "src/generated/b.rs"][..],
+            ),
+        ] {
+            assert_goal_paths(repo, goal, &files, expected)?;
         }
         Ok(())
     }
