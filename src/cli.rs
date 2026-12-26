@@ -4102,7 +4102,8 @@ struct RunSuperviseArgs {
     /// Named objective profile. Overrides the authored plan selection.
     #[arg(long, value_name = "NAME")]
     objective_profile: Option<String>,
-    /// Allow execution when the primary worktree is dirty.
+    /// Admit launch after operator review of the dirty primary worktree. Managed Worker worktrees
+    /// are created from committed state and exclude uncommitted primary changes.
     #[arg(long)]
     allow_dirty_primary: bool,
     /// Launch even when another live run still targets this repository.
@@ -4201,7 +4202,8 @@ struct ReauditSuperviseArgs {
     /// Runtime. Fake is deterministic in-process simulation and never publishes.
     #[arg(long, value_enum)]
     runtime: Option<supervise::SupervisorRuntime>,
-    /// Allow the primary worktree to be dirty while preserving its exact captured state.
+    /// Admit launch after operator review of the dirty primary worktree. Managed Worker worktrees
+    /// are created from committed state and exclude uncommitted primary changes.
     #[arg(long)]
     allow_dirty_primary: bool,
     /// The same owner-private approved checks that the source run started with.
@@ -4256,7 +4258,8 @@ struct ResumeSuperviseArgs {
     /// Selected runtime executable override when --continue-approved is set.
     #[arg(long)]
     runtime_bin: Option<PathBuf>,
-    /// Allow the primary worktree to be dirty while preserving its exact captured state.
+    /// Admit launch after operator review of the dirty primary worktree. Managed Worker worktrees
+    /// are created from committed state and exclude uncommitted primary changes.
     #[arg(long)]
     allow_dirty_primary: bool,
     /// Override a live same-repository run collision check without interfering with other runs.
