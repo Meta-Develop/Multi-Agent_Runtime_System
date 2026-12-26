@@ -74,8 +74,25 @@ fn codex_environment_requirement() -> EnvironmentRequirement {
 fn resolve_environment_executable(
     executable: EnvironmentExecutable,
 ) -> std::result::Result<PathBuf, EnvironmentProbeFailure> {
-    for directory in TRUSTED_PATH.split(':') {
-        let candidate = Path::new(directory).join(executable.program_name());
+    resolve_environment_executable_with_paths(executable, TRUSTED_PATH, worker_path_append_setting())
+}
+
+fn resolve_environment_executable_with_paths(
+    executable: EnvironmentExecutable,
+    trusted_path: &str,
+    path_append: Result<Vec<PathBuf>>,
+) -> std::result::Result<PathBuf, EnvironmentProbeFailure> {
+    let directories = path_append.map_err(|error| EnvironmentProbeFailure {
+        category: EnvironmentFailureCategory::ProbeFailed,
+        summary: format!("MARS_WORKER_PATH_APPEND refused: {error:#}"),
+        timed_out: false,
+    })?;
+    for directory in trusted_path
+        .split(':')
+        .map(Path::new)
+        .chain(directories.iter().map(PathBuf::as_path))
+    {
+        let candidate = directory.join(executable.program_name());
         match fs::symlink_metadata(&candidate) {
             Ok(metadata) if metadata.is_file() || metadata.file_type().is_symlink() => {
                 let canonical =
