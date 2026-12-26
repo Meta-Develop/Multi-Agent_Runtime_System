@@ -1716,13 +1716,10 @@ fn confirmed_dirty_primary_error_reports_bounded_paths_and_launch_guidance() {
         "primary repository is dirty; managed worktree creation requires clean repository state. \
          7 dirty paths: \"a\", \"b\", \"c\", \"d\", \"e\" (+2 more)."
     ));
-    assert!(message.contains("Commit uncommitted changes on a task branch"));
     assert!(message.contains(
-        "review the dirty primary worktree and pass `--allow-dirty-primary` to admit launch only"
+        "Commit uncommitted changes on a task branch or set them aside before retrying."
     ));
-    assert!(message.contains(
-        "Managed Worker worktrees are created from committed state, so uncommitted changes stay in the primary worktree"
-    ));
+    assert!(!message.contains("--allow-dirty-primary"));
 }
 
 #[test]
@@ -1773,7 +1770,9 @@ fn repository_cleanliness_capability_refuses_dirty_primary_before_create() {
     let dirty = error
         .downcast_ref::<ConfirmedDirtyRepositoryError>()
         .expect("confirmed dirty refusal");
-    assert!(dirty.to_string().contains("1 dirty path: \"README.md\""));
+    let message = dirty.to_string();
+    assert!(message.contains("1 dirty path: \"README.md\""));
+    assert!(!message.contains("--allow-dirty-primary"));
     assert!(!worktree_root.exists());
     assert!(repo
         .find_branch("mars/must-not-exist", BranchType::Local)
