@@ -3908,3 +3908,431 @@ fn quarantined_deletion_recovers_proof_after_both_coordinates_are_removed() -> R
     assert!(root.is_empty()?);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn replace_reserved_directory_from_moves_non_empty_staged_directory_and_preserves_identity(
+) -> Result<()> {
+    let temp = TempDir::new()?;
+    let final_root = SafeRoot::open_or_create(temp.path().join("final"))?;
+    let staging_root = SafeRoot::open_or_create(temp.path().join("staging"))?;
+
+    let final_reserved = final_root.reserve_direct_child_directory("wt")?;
+    let staged = staging_root.reserve_direct_child_directory("wt")?;
+    let expected_identity = staged.identity().clone();
+    {
+        let staged_dir = SafeRoot::open_existing(staged.path())?;
+        AtomicStateWriter::write_direct(&staged_dir, "payload.txt", b"staged-content")?;
+    }
+
+    let moved_identity =
+        replace_reserved_directory_from(&final_root, final_reserved, &staging_root, staged)?;
+    assert_eq!(moved_identity, expected_identity);
+    assert!(!staging_root.direct_child_exists("wt")?);
+    assert!(final_root.direct_child_exists("wt")?);
+    assert_eq!(
+        identity_for_path(final_root.path().join("wt"))?,
+        expected_identity
+    );
+    assert_eq!(
+        fs::read(final_root.path().join("wt").join("payload.txt"))?,
+        b"staged-content"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_empty_direct_child_directory_at_removedir_succeeds_on_match_and_fails_closed_otherwise(
+) -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+
+    // Succeeds on an empty directory with matching identity.
+    let empty = root.reserve_direct_child_directory("empty-dir")?;
+    let empty_identity = empty.identity().clone();
+    drop(empty);
+    remove_empty_direct_child_directory_at_removedir(
+        &root,
+        OsStr::new("empty-dir"),
+        &empty_identity,
+    )?;
+    assert!(!root.direct_child_exists("empty-dir")?);
+
+    // Fails closed on a non-empty directory.
+    let non_empty = root.reserve_direct_child_directory("non-empty-dir")?;
+    let non_empty_identity = non_empty.identity().clone();
+    {
+        let child_root = SafeRoot::open_existing(non_empty.path())?;
+        AtomicStateWriter::write_direct(&child_root, "file.txt", b"data")?;
+    }
+    drop(non_empty);
+    assert!(remove_empty_direct_child_directory_at_removedir(
+        &root,
+        OsStr::new("non-empty-dir"),
+        &non_empty_identity,
+    )
+    .is_err());
+    assert!(root.direct_child_exists("non-empty-dir")?);
+
+    // Fails closed on a symlink.
+    let symlink_target = root.reserve_direct_child_directory("symlink-target")?;
+    let symlink_target_identity = symlink_target.identity().clone();
+    drop(symlink_target);
+    let link_path = root.path().join("dir-link");
+    std::os::unix::fs::symlink(root.path().join("symlink-target"), &link_path)?;
+    assert!(remove_empty_direct_child_directory_at_removedir(
+        &root,
+        OsStr::new("dir-link"),
+        &symlink_target_identity,
+    )
+    .is_err());
+    assert!(root.direct_child_exists("dir-link")?);
+    assert!(root.direct_child_exists("symlink-target")?);
+
+    // Fails closed on a regular file.
+    AtomicStateWriter::write_direct(&root, "regular-file", b"hello")?;
+    let file_identity = identity_for_path(root.path().join("regular-file"))?;
+    assert!(remove_empty_direct_child_directory_at_removedir(
+        &root,
+        OsStr::new("regular-file"),
+        &file_identity,
+    )
+    .is_err());
+    assert!(root.direct_child_exists("regular-file")?);
+
+    // Fails closed on a mismatched FileIdentity.
+    let mismatched_dir = root.reserve_direct_child_directory("mismatched-dir")?;
+    let real_identity = mismatched_dir.identity().clone();
+    let wrong_identity = FileIdentity {
+        device: real_identity.device,
+        file: real_identity.file ^ 1,
+    };
+    drop(mismatched_dir);
+    assert!(remove_empty_direct_child_directory_at_removedir(
+        &root,
+        OsStr::new("mismatched-dir"),
+        &wrong_identity,
+    )
+    .is_err());
+    assert!(root.direct_child_exists("mismatched-dir")?);
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_empty_direct_child_directory_under_lock_delegates_on_native_fs_and_fails_closed(
+) -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+    let lock = KernelStateLock::acquire_direct(&root, "state.lock")?;
+
+    // Succeeds on an empty directory with matching identity under lock.
+    let empty = root.reserve_direct_child_directory("empty-dir")?;
+    let empty_identity = empty.identity().clone();
+    drop(empty);
+    remove_empty_direct_child_directory_under_lock(
+        &root,
+        &root,
+        &lock,
+        "empty-dir",
+        &empty_identity,
+    )?;
+    assert!(!root.direct_child_exists("empty-dir")?);
+
+    // Fails closed on a non-empty directory.
+    let non_empty = root.reserve_direct_child_directory("non-empty-dir")?;
+    let non_empty_identity = non_empty.identity().clone();
+    {
+        let child_root = SafeRoot::open_existing(non_empty.path())?;
+        AtomicStateWriter::write_direct(&child_root, "file.txt", b"data")?;
+    }
+    drop(non_empty);
+    assert!(remove_empty_direct_child_directory_under_lock(
+        &root,
+        &root,
+        &lock,
+        "non-empty-dir",
+        &non_empty_identity,
+    )
+    .is_err());
+    assert!(root.direct_child_exists("non-empty-dir")?);
+
+    // Fails closed on a symlink.
+    let symlink_target = root.reserve_direct_child_directory("symlink-target")?;
+    let symlink_target_identity = symlink_target.identity().clone();
+    drop(symlink_target);
+    let link_path = root.path().join("dir-link");
+    std::os::unix::fs::symlink(root.path().join("symlink-target"), &link_path)?;
+    assert!(remove_empty_direct_child_directory_under_lock(
+        &root,
+        &root,
+        &lock,
+        "dir-link",
+        &symlink_target_identity,
+    )
+    .is_err());
+    assert!(root.direct_child_exists("dir-link")?);
+    assert!(root.direct_child_exists("symlink-target")?);
+
+    // Fails closed on a regular file.
+    AtomicStateWriter::write_direct(&root, "regular-file", b"hello")?;
+    let file_identity = identity_for_path(root.path().join("regular-file"))?;
+    assert!(remove_empty_direct_child_directory_under_lock(
+        &root,
+        &root,
+        &lock,
+        "regular-file",
+        &file_identity,
+    )
+    .is_err());
+    assert!(root.direct_child_exists("regular-file")?);
+
+    // Fails closed on a mismatched FileIdentity.
+    let mismatched_dir = root.reserve_direct_child_directory("mismatched-dir")?;
+    let real_identity = mismatched_dir.identity().clone();
+    let wrong_identity = FileIdentity {
+        device: real_identity.device,
+        file: real_identity.file ^ 1,
+    };
+    drop(mismatched_dir);
+    assert!(remove_empty_direct_child_directory_under_lock(
+        &root,
+        &root,
+        &lock,
+        "mismatched-dir",
+        &wrong_identity,
+    )
+    .is_err());
+    assert!(root.direct_child_exists("mismatched-dir")?);
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_empty_direct_child_directory_under_lock_refuses_shared_kernel_lock() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+    let shared_lock = KernelStateLock::try_acquire_shared_direct(&root, "state.lock")?;
+
+    let empty = root.reserve_direct_child_directory("empty-dir")?;
+    let empty_identity = empty.identity().clone();
+    drop(empty);
+
+    let err = remove_empty_direct_child_directory_under_lock(
+        &root,
+        &root,
+        &shared_lock,
+        "empty-dir",
+        &empty_identity,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("exclusive state lock"),
+        "expected 'exclusive state lock' in error, got: {err}"
+    );
+    assert!(
+        root.direct_child_exists("empty-dir")?,
+        "directory must be preserved on shared-lock rejection"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_empty_direct_child_directory_under_lock_refuses_shared_bound_lock() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+    let shared_kernel_lock = KernelStateLock::try_acquire_shared_direct(&root, "state.lock")?;
+    let shared_bound =
+        crate::artifacts::state_auth::BoundStateLock::from_lock(&root, shared_kernel_lock)?;
+
+    let empty = root.reserve_direct_child_directory("empty-dir")?;
+    let empty_identity = empty.identity().clone();
+    drop(empty);
+
+    let err = remove_empty_direct_child_directory_under_lock(
+        &root,
+        &root,
+        &shared_bound,
+        "empty-dir",
+        &empty_identity,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("exclusive state lock"),
+        "expected 'exclusive state lock' in error, got: {err}"
+    );
+    assert!(
+        root.direct_child_exists("empty-dir")?,
+        "directory must be preserved on shared bound-lock rejection"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_empty_direct_child_directory_under_lock_accepts_exclusive_bound_lock() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+    let lock_root = SafeRoot::open_or_create(temp.path().join("registry"))?;
+    let exclusive_bound =
+        crate::artifacts::state_auth::BoundStateLock::acquire(&lock_root, "state.lock")?;
+
+    let empty = root.reserve_direct_child_directory("empty-dir")?;
+    let empty_identity = empty.identity().clone();
+    drop(empty);
+
+    remove_empty_direct_child_directory_under_lock(
+        &root,
+        &lock_root,
+        &exclusive_bound,
+        "empty-dir",
+        &empty_identity,
+    )?;
+    assert!(
+        !root.direct_child_exists("empty-dir")?,
+        "directory must be removed with exclusive bound lock"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_empty_direct_child_directory_under_lock_rejects_replaced_locks() -> Result<()> {
+    fn check(
+        root: &SafeRoot,
+        lock_root: &SafeRoot,
+        lock: &impl ExclusiveStateLock,
+        name: &str,
+    ) -> Result<()> {
+        let empty = root.reserve_direct_child_directory(name)?;
+        let identity = empty.identity().clone();
+        drop(empty);
+        lock.verify_exclusive(lock_root)?;
+        let path = lock_root.direct_child(name)?;
+        fs::rename(&path, path.with_extension("displaced"))?;
+        fs::File::create_new(&path)?;
+        assert!(remove_empty_direct_child_directory_under_lock(
+            root, lock_root, lock, name, &identity
+        )
+        .is_err());
+        assert_eq!(identity_for_path(root.direct_child(name)?)?, identity);
+        Ok(())
+    }
+
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("managed"))?;
+    let lock_root = SafeRoot::open_or_create(temp.path().join("registry"))?;
+    let kernel = KernelStateLock::acquire_direct(&lock_root, "kernel.lock")?;
+    check(&root, &lock_root, &kernel, "kernel.lock")?;
+    let bound = crate::artifacts::state_auth::BoundStateLock::acquire(&lock_root, "bound.lock")?;
+    check(&root, &lock_root, &bound, "bound.lock")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn remove_empty_direct_child_directory_under_lock_requires_native_quarantine() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("managed"))?;
+    assert!(!is_linux_drvfs_root(&root)?);
+    let lock = KernelStateLock::acquire_direct(&root, "state.lock")?;
+    let identity = root
+        .reserve_direct_child_directory("empty")?
+        .identity()
+        .clone();
+    let _errno = inject_rename_noreplace_errno(libc::EACCES);
+    let err =
+        remove_empty_direct_child_directory_under_lock(&root, &root, &lock, "empty", &identity)
+            .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error),
+        Some(libc::EACCES),
+        "{err:#}"
+    );
+    assert_eq!(identity_for_path(root.direct_child("empty")?)?, identity);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn remove_empty_direct_child_directory_at_removedir_rejects_mount_mismatch() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("managed"))?;
+    let identity = root
+        .reserve_direct_child_directory("empty")?
+        .identity()
+        .clone();
+    inject_next_linux_mount_mismatch("empty direct child directory before removal");
+    let err =
+        remove_empty_direct_child_directory_at_removedir(&root, OsStr::new("empty"), &identity)
+            .unwrap_err();
+    assert!(err.to_string().contains("mount crossing"), "{err:#}");
+    assert_eq!(identity_for_path(root.direct_child("empty")?)?, identity);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replace_reserved_directory_from_rejects_mount_mismatches() -> Result<()> {
+    for subject in [
+        "staged directory",
+        "reserved final directory",
+        "staged directory entry",
+        "reserved final directory entry",
+        "moved reserved directory",
+    ] {
+        let temp = TempDir::new()?;
+        let final_root = SafeRoot::open_or_create(temp.path().join("final"))?;
+        let staging_root = SafeRoot::open_or_create(temp.path().join("staging"))?;
+        let reserved = final_root.reserve_direct_child_directory("wt")?;
+        let staged = staging_root.reserve_direct_child_directory("wt")?;
+        let original = reserved.identity().clone();
+        let expected = staged.identity().clone();
+        inject_next_linux_mount_mismatch(subject);
+        let err = replace_reserved_directory_from(&final_root, reserved, &staging_root, staged)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("mount crossing for {subject}")),
+            "{err:#}"
+        );
+        let observed = identity_for_path(final_root.direct_child("wt")?)?;
+        if subject == "moved reserved directory" {
+            assert_eq!(observed, expected);
+            assert!(!staging_root.direct_child_exists("wt")?);
+        } else {
+            assert_eq!(observed, original);
+            assert_eq!(
+                identity_for_path(staging_root.direct_child("wt")?)?,
+                expected
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn remove_empty_direct_child_directory_under_lock_accepts_mount_fenced_lock() -> Result<()> {
+    let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+        return Ok(());
+    };
+    let base = fs::canonicalize(temp.path())?;
+    let lock_root = SafeRoot::open_or_create(base.join("registry"))?;
+    let root = SafeRoot::open_or_create(base.join("managed"))?;
+    let lock = crate::artifacts::state_auth::BoundStateLock::acquire_mount_fenced(
+        &lock_root,
+        "registration.lock",
+    )?;
+    let identity = root
+        .reserve_direct_child_directory("empty")?
+        .identity()
+        .clone();
+    remove_empty_direct_child_directory_under_lock(&root, &lock_root, &lock, "empty", &identity)?;
+    assert!(!root.direct_child_exists("empty")?);
+    Ok(())
+}

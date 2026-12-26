@@ -3537,6 +3537,7 @@ pub struct KernelStateLock {
     identity: FileIdentity,
     root_identity: FileIdentity,
     policy: LockFilePolicy,
+    exclusive: bool,
 }
 
 pub(crate) enum ExistingExclusiveLock {
@@ -3617,6 +3618,7 @@ impl KernelStateLock {
             identity,
             root_identity: root.identity().clone(),
             policy,
+            exclusive: true,
         };
         lock.verify_direct_binding(root)?;
         Ok(lock)
@@ -3652,6 +3654,7 @@ impl KernelStateLock {
             identity,
             root_identity: root.identity().clone(),
             policy: LockFilePolicy::OwnerPrivate,
+            exclusive: true,
         };
         lock.verify_direct_binding(root)?;
         Ok(lock)
@@ -3689,6 +3692,7 @@ impl KernelStateLock {
             identity,
             root_identity: root.identity().clone(),
             policy: LockFilePolicy::OwnerPrivate,
+            exclusive: true,
         };
         lock.verify_direct_binding(root)?;
         Ok(ExistingExclusiveLock::Acquired(lock))
@@ -3742,6 +3746,7 @@ impl KernelStateLock {
             identity,
             root_identity: root.identity().clone(),
             policy: LockFilePolicy::OwnerPrivate,
+            exclusive: matches!(operation, KernelLockOperation::Exclusive),
         };
         lock.verify_direct_binding(root)?;
         Ok(lock)
@@ -3753,6 +3758,10 @@ impl KernelStateLock {
 
     pub fn identity(&self) -> &FileIdentity {
         &self.identity
+    }
+
+    pub(crate) fn is_exclusive(&self) -> bool {
+        self.exclusive
     }
 
     /// Revalidates both the held descriptor and the direct pathname that must
@@ -4221,12 +4230,13 @@ pub fn quarantined_direct_child_cleanup_name(
 
 /// Atomically replaces an empty reserved final directory with a verified
 /// staged directory. Both names are rebound to their opened inodes immediately
-/// before and after `renameat`.
+/// before and after `renameat`, and both open directory handles are closed
+/// before `renameat` to avoid DrvFs/9p source-dentry invalidation.
 pub fn replace_reserved_directory_from(
     final_root: &SafeRoot,
-    final_reserved: &ReservedDirectory,
+    final_reserved: ReservedDirectory,
     staging_root: &SafeRoot,
-    staged: &ReservedDirectory,
+    staged: ReservedDirectory,
 ) -> Result<FileIdentity> {
     final_reserved.verify(final_root)?;
     staged.verify(staging_root)?;
@@ -4243,8 +4253,52 @@ pub fn replace_reserved_directory_from(
         if final_stat.st_dev != staged_stat.st_dev {
             bail!("staged and final worktree directories are on different filesystems");
         }
+        let expected = identity_from_stat(&staged_stat);
         let final_name = c_string(&final_reserved.name)?;
         let staged_name = c_string(&staged.name)?;
+        let final_path = final_reserved.path().to_path_buf();
+        let staged_path = staged.path().to_path_buf();
+        #[cfg(target_os = "linux")]
+        let (staging_mount, final_mount) = {
+            let staging_mount =
+                linux_mount_identity_for_fd(staging_root.directory.as_raw_fd())?.mount_id;
+            let final_mount =
+                linux_mount_identity_for_fd(final_root.directory.as_raw_fd())?.mount_id;
+            require_linux_mount_id(final_mount, staging_mount, "staging root")?;
+            for (root, child, name, mount, subject) in [
+                (
+                    staging_root,
+                    &staged,
+                    &staged_name,
+                    staging_mount,
+                    "staged directory",
+                ),
+                (
+                    final_root,
+                    &final_reserved,
+                    &final_name,
+                    final_mount,
+                    "reserved final directory",
+                ),
+            ] {
+                verify_linux_mount_for_fd(child.directory.as_raw_fd(), mount, subject)?;
+                let fd = root.directory.as_raw_fd();
+                let entry = fstatat_no_follow(fd, name)?;
+                if identity_from_stat(&entry) != *child.identity() {
+                    bail!("{subject} binding changed before rename");
+                }
+                verify_linux_mount_at(fd, name, &entry, mount, &format!("{subject} entry"))?;
+            }
+            (staging_mount, final_mount)
+        };
+        #[cfg(target_os = "macos")]
+        let final_mount = {
+            let mount = darwin_mount_identity_for_fd(final_root.directory.as_raw_fd())?;
+            verify_darwin_mount_for_fd(staging_root.directory.as_raw_fd(), mount, "staging root")?;
+            mount
+        };
+        drop(staged);
+        drop(final_reserved);
         if unsafe {
             libc::renameat(
                 staging_root.directory.as_raw_fd(),
@@ -4257,24 +4311,232 @@ pub fn replace_reserved_directory_from(
             return Err(std::io::Error::last_os_error()).with_context(|| {
                 format!(
                     "failed to atomically move staged directory {} to {}",
-                    staged.path().display(),
-                    final_reserved.path().display()
+                    staged_path.display(),
+                    final_path.display()
                 )
             });
         }
         let rebound = fstatat_no_follow(final_root.directory.as_raw_fd(), &final_name)?;
-        let expected = identity_from_stat(&staged_stat);
         if rebound.st_mode & libc::S_IFMT != libc::S_IFDIR
             || identity_from_stat(&rebound) != expected
         {
             bail!("final directory binding does not match the staged inode after rename");
         }
+        #[cfg(target_os = "linux")]
+        {
+            final_root.verify_linux_mount_id(final_mount)?;
+            staging_root.verify_linux_mount_id(staging_mount)?;
+            verify_linux_mount_at(
+                final_root.directory.as_raw_fd(),
+                &final_name,
+                &rebound,
+                final_mount,
+                "moved reserved directory",
+            )?;
+        }
+        #[cfg(target_os = "macos")]
+        darwin_entry_on_mount(
+            final_root.directory.as_raw_fd(),
+            &final_name,
+            &rebound,
+            final_mount,
+        )?;
         sync_directory(final_root)?;
         sync_directory(staging_root)?;
         Ok(expected)
     }
     #[cfg(not(unix))]
     bail!("handle-relative staged directory replacement is unsupported on this platform")
+}
+
+mod exclusive_state_lock_sealed {
+    pub trait Sealed {}
+    impl Sealed for super::KernelStateLock {}
+    impl Sealed for crate::artifacts::state_auth::BoundStateLock {}
+}
+
+/// Verifies that the exclusive lock still belongs to its owning state root.
+pub(crate) trait ExclusiveStateLock: exclusive_state_lock_sealed::Sealed {
+    fn verify_exclusive(&self, lock_root: &SafeRoot) -> Result<()>;
+}
+
+impl ExclusiveStateLock for KernelStateLock {
+    fn verify_exclusive(&self, lock_root: &SafeRoot) -> Result<()> {
+        if !self.exclusive {
+            bail!("empty direct child directory removal requires an exclusive state lock");
+        }
+        self.verify_direct_binding(lock_root)
+    }
+}
+
+impl ExclusiveStateLock for crate::artifacts::state_auth::BoundStateLock {
+    fn verify_exclusive(&self, lock_root: &SafeRoot) -> Result<()> {
+        if !self.is_exclusive() {
+            bail!("empty direct child directory removal requires an exclusive state lock");
+        }
+        self.verify(lock_root)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_drvfs_root(root: &SafeRoot) -> Result<bool> {
+    const MAX_MOUNTINFO_BYTES: usize = 4 * 1024 * 1024;
+    let mount_id = linux_mount_identity_for_fd(root.directory.as_raw_fd())?.mount_id;
+    let proc_root = open_unix_directory(Path::new("/proc"))?;
+    // SAFETY: proc_root is live and filesystem is writable C-layout storage.
+    let mut filesystem: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(proc_root.as_raw_fd(), &mut filesystem) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("failed to inspect procfs");
+    }
+    if filesystem.f_type != libc::PROC_SUPER_MAGIC {
+        bail!("mountinfo inspection requires kernel procfs");
+    }
+    let relative = PathBuf::from(format!("{}/mountinfo", std::process::id()));
+    let file = open_relative_regular_no_follow_allow_mounts(&proc_root, &relative, false)?;
+    if file.metadata()?.dev() != proc_root.metadata()?.dev() {
+        bail!("mountinfo left its kernel procfs");
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_MOUNTINFO_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_MOUNTINFO_BYTES {
+        bail!("mountinfo exceeded its byte limit");
+    }
+    let mounts = crate::host_storage::parse_mountinfo(&bytes)
+        .context("failed to parse /proc/self/mountinfo")?;
+    Ok(mounts
+        .iter()
+        .find(|mount| mount.mount_id == mount_id)
+        .is_some_and(crate::host_storage::Mount::drvfs))
+}
+
+#[cfg(unix)]
+fn verify_empty_direct_child_directory(
+    root: &SafeRoot,
+    child_name: &OsStr,
+    expected: &FileIdentity,
+) -> Result<()> {
+    let child = root.bind_existing_managed_direct_child_directory(child_name)?;
+    if child.identity() != expected {
+        bail!(
+            "direct child directory identity changed before removal: {}",
+            root.path().join(child_name).display()
+        );
+    }
+    if !child.is_empty()? {
+        bail!(
+            "direct child directory is not empty: {}",
+            root.path().join(child_name).display()
+        );
+    }
+    drop(child);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn remove_empty_direct_child_directory_at_removedir(
+    root: &SafeRoot,
+    child_name: &OsStr,
+    expected: &FileIdentity,
+) -> Result<()> {
+    validate_single_component(child_name)?;
+    root.verify()?;
+
+    let parent_fd = root.directory.as_raw_fd();
+    let name = c_string(child_name)?;
+    let stat = fstatat_no_follow(parent_fd, &name)?;
+    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        bail!(
+            "direct child is not a directory: {}",
+            root.path().join(child_name).display()
+        );
+    }
+    if identity_from_stat(&stat) != *expected {
+        bail!(
+            "direct child directory identity changed before removal: {}",
+            root.path().join(child_name).display()
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let expected_mount_id = linux_mount_identity_for_fd(parent_fd)?.mount_id;
+        verify_linux_mount_at(
+            parent_fd,
+            &name,
+            &stat,
+            expected_mount_id,
+            "empty direct child directory before removal",
+        )?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mount = darwin_mount_identity_for_fd(parent_fd)?;
+        darwin_entry_on_mount(parent_fd, &name, &stat, mount)?;
+    }
+    if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!(
+                "failed to remove empty direct child directory {}",
+                root.path().join(child_name).display()
+            )
+        });
+    }
+    sync_directory(root)?;
+    root.verify()?;
+    Ok(())
+}
+
+/// Removes a verified empty direct child directory while the caller holds an
+/// exclusive `KernelStateLock` (or `BoundStateLock`) serializing all mutations
+/// on that managed root.
+///
+/// On every native Linux and macOS filesystem this retains full identity-bound
+/// atomic quarantine by delegating to `remove_direct_child_tree`
+/// (`renameat2(RENAME_NOREPLACE)` / `renameatx_np(RENAME_EXCL)`) after
+/// confirming the directory is empty and matches `expected`.
+///
+/// Solely on Linux DrvFs (`9p` / `drvfs`), where `renameat2(RENAME_NOREPLACE)`
+/// returns `EINVAL`, this falls back to `unlinkat(AT_REMOVEDIR)` after
+/// re-verifying root binding, directory type, `FileIdentity`, and Linux mount
+/// ID. Callers must drop any open file descriptors referencing the child
+/// directory before calling this helper so DrvFs/9p dentries remain consistent.
+pub(crate) fn remove_empty_direct_child_directory_under_lock(
+    root: &SafeRoot,
+    lock_root: &SafeRoot,
+    lock: &impl ExclusiveStateLock,
+    child_name: impl AsRef<OsStr>,
+    expected: &FileIdentity,
+) -> Result<()> {
+    lock.verify_exclusive(lock_root)?;
+    let child_name = child_name.as_ref();
+    validate_single_component(child_name)?;
+    root.verify()?;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        #[cfg(target_os = "linux")]
+        if is_linux_drvfs_root(root)? {
+            remove_empty_direct_child_directory_at_removedir(root, child_name, expected)?;
+            return lock.verify_exclusive(lock_root);
+        }
+        verify_empty_direct_child_directory(root, child_name, expected)?;
+        remove_direct_child_tree(
+            root,
+            child_name,
+            Some(expected),
+            TreeLinkPolicy::UnlinkLinks,
+        )?;
+        lock.verify_exclusive(lock_root)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = expected;
+        bail!(
+            "secure handle-relative empty directory removal is unsupported on this platform; refusing to delete {}",
+            root.path().join(child_name).display()
+        );
+    }
 }
 
 /// Removes one direct child of a previously verified root. The caller must
