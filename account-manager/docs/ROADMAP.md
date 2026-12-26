@@ -309,10 +309,15 @@ and complete a switch. Not met.
 
 ## Antigravity CLI
 
-**Antigravity CLI (`agy`)** is the active Google CLI successor. A native CAM
-adapter is planned. MARS Desktop currently exposes Antigravity only through the
-Orca Accounts UI, which requires a supported Orca installation. Physical
-acceptance is pending. See [`WORKBENCH.md`](WORKBENCH.md#first-run-without-account-authority).
+**Antigravity CLI (`agy`)** is the active Google CLI successor. MARS Desktop has
+no native Antigravity account adapter yet. A native CAM adapter is planned ahead
+of Cursor mutation and [Beyond v1](#beyond-v1), as described in the
+[provider matrix](PROVIDER_MATRIX.md).
+
+The Providers page already shows `agy` installation and sign-in guidance without
+Orca. Saved-account management is currently available only through the Orca
+Accounts UI, which requires a supported Orca installation. Physical acceptance
+remains pending. See [`WORKBENCH.md`](WORKBENCH.md#first-run-without-account-authority).
 
 ---
 
