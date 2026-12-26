@@ -1,10 +1,15 @@
 # Managed runtime confinement, usage and identity (#693)
 
-This document describes implemented, source-pinned lanes, not production
-qualification. Offline fixtures, source inspection and successful compilation
-cannot establish selected-account provider acceptance or Linux containment on
-the executing host. Real-provider acceptance remains pending for all three
-lanes below.
+This document describes managed runtime lanes (including source-pinned lanes
+where declared) and their acceptance gates.
+Offline fixtures, source inspection and successful compilation cannot establish
+selected-account provider acceptance or Linux containment on the executing host.
+Real-provider acceptance remains pending for all active lanes covered here
+(Cursor, Claude Code, and Antigravity CLI). Gemini CLI live qualification is
+discontinued.
+Under #693, **Antigravity CLI (`antigravity` / `agy`)** supersedes Gemini CLI as
+the active Google CLI qualification target. No live Linux managed writable run
+has passed for either Google CLI.
 
 ## Shared admission and evidence boundaries
 
@@ -133,7 +138,22 @@ documents print mode and stream-json with partial messages; it does not qualify
 this pinned executable, OAuth transition or broker witness. CLI cost fields do
 not establish the actual provider bill.
 
-## Gemini: pinned private bootstrap and wire lane
+## Antigravity CLI: active Google CLI qualification target
+
+In [`capabilities.rs`](../../src/runtime_adapter/capabilities.rs),
+`RuntimeCapabilities::ANTIGRAVITY` keeps static managed-worktree admission
+closed and side-effect confinement unverified. The per-launch
+`RuntimeCapabilities::ANTIGRAVITY_MANAGED` descriptor applies after verification
+of the exact immutable writable launch contract and outer confinement.
+This lane has no CLI version or binary digest pin yet. The launch contract
+fixes the argument template and permits only the executable path to differ.
+Live Linux managed writable qualification is pending.
+
+## Gemini CLI: legacy pinned private bootstrap and wire lane
+
+`gemini-cli` is frozen in legacy maintenance. The source-pinned lane and
+offline regressions are preserved with fail-closed admission. No further live
+qualification is planned.
 
 - Pin: CLI **0.41.2** and Node **22.22.2**, configured via operator-supplied
   environment pins (`MARS_GEMINI_PINNED_NODE`, optional
@@ -221,9 +241,11 @@ Linux-only receiver and containment cases, before live qualification. Windows
 checks cover the portable source and fixtures. Linux checks cover the actual
 containment backend and its private receivers.
 
-Production acceptance still needs an actual admitted selected-account run on
-the exact Linux host/pins, substantive confined work, authentic usage and
-identity observations with unknowns retained, command/result journal, negative
+Production acceptance for active lanes, including Antigravity CLI under #693,
+still needs an actual admitted selected-account run on the exact Linux host
+and any declared pins, substantive confined work, authentic usage and identity
+observations with unknowns retained, command/result journal, negative
 path/delegation/identity cases, verified cancellation/cleanup, independent
-non-authoring review and parent acceptance. No such provider qualification is
-asserted here.
+non-authoring review and parent acceptance. Gemini CLI is frozen and its
+fail-closed lane is retained for legacy maintenance and offline regression
+coverage.
