@@ -221,7 +221,7 @@ impl AuthenticationTag {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AuthenticationDomain(&'static [u8]);
 
 impl AuthenticationDomain {
@@ -1100,11 +1100,29 @@ fn run_key_bootstrap_fault(_point: KeyBootstrapFaultPoint) -> Result<()> {
     Ok(())
 }
 
+const _: () = {
+    let max_checkpoint_record =
+        <crate::state_journal::CheckpointJournalSpec as crate::state_journal::JournalSpec>::MAX_RECORD_BYTES;
+    assert!(max_checkpoint_record <= usize::MAX as u64);
+    assert!(max_checkpoint_record >= MAX_AUTH_PAYLOAD_BYTES as u64);
+};
+
+fn max_auth_payload_bytes(domain: AuthenticationDomain) -> usize {
+    if domain
+        == <crate::state_journal::CheckpointJournalSpec as crate::state_journal::JournalSpec>::RECORD_DOMAIN
+    {
+        <crate::state_journal::CheckpointJournalSpec as crate::state_journal::JournalSpec>::MAX_RECORD_BYTES
+            as usize
+    } else {
+        MAX_AUTH_PAYLOAD_BYTES
+    }
+}
+
 fn validate_auth_input(domain: AuthenticationDomain, payload: &[u8]) -> Result<()> {
     if domain.0.is_empty()
         || domain.0.len() > MAX_AUTH_DOMAIN_BYTES
         || !domain.0.starts_with(b"MACO\0")
-        || payload.len() > MAX_AUTH_PAYLOAD_BYTES
+        || payload.len() > max_auth_payload_bytes(domain)
     {
         bail!("authentication domain or payload exceeds its bounded canonical format");
     }
@@ -1562,6 +1580,24 @@ mod tests {
         let right =
             framed_auth_message(AuthenticationDomain::new(b"MACO\0ab"), b"c").expect("right frame");
         assert_ne!(left, right);
+    }
+
+    #[test]
+    fn checkpoint_record_domain_allows_payloads_above_default_ceiling_while_other_domains_reject() {
+        let checkpoint_domain =
+            <crate::state_journal::CheckpointJournalSpec as crate::state_journal::JournalSpec>::RECORD_DOMAIN;
+        let unrelated_domain = AuthenticationDomain::new(b"MACO\0unrelated-domain\0v1\0");
+        let payload = vec![b'x'; MAX_AUTH_PAYLOAD_BYTES + 1];
+
+        validate_auth_input(checkpoint_domain, &payload)
+            .expect("checkpoint record domain should allow payloads above 16 MiB");
+        let err = validate_auth_input(unrelated_domain, &payload)
+            .expect_err("unrelated authentication domains must keep the 16 MiB ceiling");
+        assert!(
+            err.to_string()
+                .contains("authentication domain or payload exceeds its bounded canonical format"),
+            "unexpected error: {err:#}"
+        );
     }
 
     fn production_source_before_tests(source: &str) -> Option<&str> {
