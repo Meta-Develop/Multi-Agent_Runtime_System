@@ -551,6 +551,65 @@ fn rewrite_staged_input(
     OsString::from(path)
 }
 
+/// RAII guard that retires a newly created Lima preview session if pre-launch
+/// setup or child spawn fails before the guest command exits with a status code.
+#[cfg(any(target_os = "macos", test))]
+struct PreviewSessionGuard<F>
+where
+    F: FnOnce() -> anyhow::Result<()>,
+{
+    session_id: String,
+    session_repo: String,
+    retire: Option<F>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<F> PreviewSessionGuard<F>
+where
+    F: FnOnce() -> anyhow::Result<()>,
+{
+    fn new(session_id: String, session_repo: String, preview: bool, retire: F) -> Self {
+        Self {
+            session_id,
+            session_repo,
+            retire: preview.then_some(retire),
+        }
+    }
+
+    fn retire_now(&mut self) {
+        if let Some(retire) = self.retire.take() {
+            if let Err(error) = retire() {
+                eprintln!("Lima preview session {} retained: {error}", self.session_id);
+            }
+        }
+    }
+
+    fn finish_with_exit_code(mut self, code: i32) {
+        if self.retire.is_none() {
+            return;
+        }
+        if code != 0 {
+            self.retire = None;
+            eprintln!(
+                "Lima preview session {} retained at {}",
+                self.session_id, self.session_repo
+            );
+        } else {
+            self.retire_now();
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<F> Drop for PreviewSessionGuard<F>
+where
+    F: FnOnce() -> anyhow::Result<()>,
+{
+    fn drop(&mut self) {
+        self.retire_now();
+    }
+}
+
 /// On non-macOS hosts, no Lima VM bridge is needed.
 #[cfg(not(target_os = "macos"))]
 pub fn maybe_bridge_to_lima(_normalized_args: &[OsString]) -> anyhow::Result<Option<i32>> {
@@ -639,6 +698,21 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
     let cam = crate::macos_vm_cam::prepare_bridge_observation(subcommand)?;
     let selected_session = std::env::var("MARS_LIMA_SESSION").ok();
     candidate::check_session_selection(subcommand, selected_session.as_deref())?;
+    if host_repo.is_none() {
+        anyhow::ensure!(
+            selected_session.is_none(),
+            "MARS_LIMA_SESSION requires a host repository"
+        );
+    }
+    let host_inputs =
+        resolve_host_inputs(normalized_args, host_repo.as_deref(), host_cwd.as_deref())?;
+    if !host_inputs.is_empty() {
+        anyhow::ensure!(
+            host_repo.is_some(),
+            "host file staging requires a host Git repository; pass --repo"
+        );
+    }
+    let read_inputs = candidate::read_host_inputs(&host_inputs)?;
     let preview = selected_session.is_none() && matches!(subcommand, "doctor" | "plan");
     let (session, workdir) = match host_repo.as_ref() {
         Some(repo) => {
@@ -670,18 +744,19 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
             }
             (Some(session), wd)
         }
-        None => {
-            anyhow::ensure!(
-                selected_session.is_none(),
-                "MARS_LIMA_SESSION requires a host repository"
-            );
-            (None, guest_home.to_string())
-        }
+        None => (None, guest_home.to_string()),
     };
+    let preview_guard = session.as_ref().map(|session| {
+        PreviewSessionGuard::new(
+            session.session.clone(),
+            session.repo.clone(),
+            session.preview,
+            || candidate::retire_preview(&limactl, &vm_name, guest_home, session),
+        )
+    });
     let guest_repo = session.as_ref().map(|session| session.repo.as_str());
-    let host_inputs =
-        resolve_host_inputs(normalized_args, host_repo.as_deref(), host_cwd.as_deref())?;
-    let staged_pairs = candidate::stage_files(&limactl, &vm_name, session.as_ref(), &host_inputs)?;
+    let staged_pairs =
+        candidate::stage_read_files(&limactl, &vm_name, session.as_ref(), &read_inputs)?;
     let default_mg_ref = default_mg.as_ref().map(|cfg| (cfg.as_str(), "runtime"));
     let rewritten = rewrite_bridge_args_with_attachment(
         normalized_args,
@@ -744,17 +819,8 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
         .as_ref()
         .map_or(&[][..], |attachment| attachment.packet.as_slice());
     let code = run_child_preserving_drop(cmd, true, packet)?;
-    if let Some(session) = session.as_ref().filter(|session| session.preview) {
-        if code != 0 {
-            eprintln!(
-                "Lima preview session {} retained at {}",
-                session.session, session.repo
-            );
-        } else if let Err(error) =
-            candidate::retire_preview(&limactl, &vm_name, guest_home, session)
-        {
-            eprintln!("Lima preview session {} retained: {error}", session.session);
-        }
+    if let Some(guard) = preview_guard {
+        guard.finish_with_exit_code(code);
     }
     Ok(Some(code))
 }
@@ -3248,5 +3314,114 @@ mod tests {
             resolve_host_head_oid(&non_utf8).is_err(),
             "existing ref with a non-UTF-8 name must fail closed, not be misread as unborn"
         );
+    }
+
+    #[test]
+    fn preview_session_guard_retires_on_pre_launch_error_and_preserves_original_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Case 1a: preview session + pre-launch Err + retire succeeds -> retire called once, original Err propagated.
+        let retire_calls = AtomicUsize::new(0);
+        let result: anyhow::Result<i32> = (|| {
+            let _guard = PreviewSessionGuard::new(
+                "0123456789abcdef0123456789abcdef".to_string(),
+                "/home/user/mars-bridge-sessions/0123456789abcdef0123456789abcdef/repo".to_string(),
+                true,
+                || {
+                    retire_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            );
+            anyhow::bail!("stage transport failed");
+        })();
+        assert_eq!(retire_calls.load(Ordering::SeqCst), 1);
+        assert!(result
+            .expect_err("original error must propagate")
+            .to_string()
+            .contains("stage transport failed"));
+
+        // Case 1b: preview session + pre-launch Err + retire itself returns Err -> retire called once, original Err not masked.
+        let retire_calls = AtomicUsize::new(0);
+        let result: anyhow::Result<i32> = (|| {
+            let _guard = PreviewSessionGuard::new(
+                "0123456789abcdef0123456789abcdef".to_string(),
+                "/home/user/mars-bridge-sessions/0123456789abcdef0123456789abcdef/repo".to_string(),
+                true,
+                || {
+                    retire_calls.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("retire refused");
+                },
+            );
+            anyhow::bail!("spawn failed");
+        })();
+        assert_eq!(retire_calls.load(Ordering::SeqCst), 1);
+        assert!(result
+            .expect_err("original error must not be masked by retire failure")
+            .to_string()
+            .contains("spawn failed"));
+    }
+
+    #[test]
+    fn preview_session_guard_exit_code_and_non_preview_semantics() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Case 2: preview session + Ok(0) -> retire called once.
+        let retire_calls = AtomicUsize::new(0);
+        let guard = PreviewSessionGuard::new(
+            "0123456789abcdef0123456789abcdef".to_string(),
+            "/home/user/mars-bridge-sessions/0123456789abcdef0123456789abcdef/repo".to_string(),
+            true,
+            || {
+                retire_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        guard.finish_with_exit_code(0);
+        assert_eq!(retire_calls.load(Ordering::SeqCst), 1);
+
+        // Case 3: preview session + Ok(nonzero) -> retained for diagnostics, retire NOT called.
+        let retire_calls = AtomicUsize::new(0);
+        let guard = PreviewSessionGuard::new(
+            "0123456789abcdef0123456789abcdef".to_string(),
+            "/home/user/mars-bridge-sessions/0123456789abcdef0123456789abcdef/repo".to_string(),
+            true,
+            || {
+                retire_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        guard.finish_with_exit_code(1);
+        assert_eq!(retire_calls.load(Ordering::SeqCst), 0);
+
+        // Case 4a: non-preview session + Err -> NEVER calls retire.
+        let retire_calls = AtomicUsize::new(0);
+        let result: anyhow::Result<i32> = (|| {
+            let _guard = PreviewSessionGuard::new(
+                "0123456789abcdef0123456789abcdef".to_string(),
+                "/home/user/mars-bridge-sessions/0123456789abcdef0123456789abcdef/repo".to_string(),
+                false,
+                || {
+                    retire_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            );
+            anyhow::bail!("pre-launch failure");
+        })();
+        assert!(result.is_err());
+        assert_eq!(retire_calls.load(Ordering::SeqCst), 0);
+
+        // Case 4b: non-preview session + Ok(0) -> NEVER calls retire.
+        let retire_calls = AtomicUsize::new(0);
+        let guard = PreviewSessionGuard::new(
+            "0123456789abcdef0123456789abcdef".to_string(),
+            "/home/user/mars-bridge-sessions/0123456789abcdef0123456789abcdef/repo".to_string(),
+            false,
+            || {
+                retire_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        guard.finish_with_exit_code(0);
+        assert_eq!(retire_calls.load(Ordering::SeqCst), 0);
     }
 }
