@@ -4,8 +4,9 @@ use super::{git_path_bytes_to_path_buf, WorktreeManager};
 use crate::{artifacts::state_auth::sha256_hex, safe_state::DirectoryBindingGuard};
 use anyhow::{bail, ensure, Context, Result};
 use git2::{
-    build::CheckoutBuilder, ErrorCode, Index, IndexEntry, IndexTime, ObjectFormat, ObjectType, Oid,
-    Reference, Repository, Signature, Time,
+    build::CheckoutBuilder, AttrCheckFlags, AttrValue, Config, ErrorCode, FileMode, Index,
+    IndexEntry, IndexEntryExtendedFlag, IndexTime, ObjectFormat, ObjectType, Oid, Reference,
+    Repository, Signature, Time,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -78,8 +79,9 @@ impl PrimarySnapshotDivergence {
 }
 
 /// Capture working-tree bytes for paths tracked by HEAD and explicitly selected
-/// untracked files. The primary index is never opened. The caller should keep
-/// the checkout quiescent during capture.
+/// untracked files. Sparse checkouts and skip-worktree entries are refused
+/// because missing paths there could be mistaken for deletions. The primary
+/// index is read-only, and the caller must keep the checkout quiescent.
 pub fn capture_primary_base_snapshot(
     repo_root: &Path,
     options: &PrimaryBaseSnapshotOptions,
@@ -87,6 +89,9 @@ pub fn capture_primary_base_snapshot(
     let ref_name = snapshot_ref_name(&options.run_id)?;
     let repo = crate::git_repository::open(repo_root).context("open primary repository")?;
     let workdir = bind_workdir(&repo)?;
+    let git_dirs = canonical_git_dirs(&repo)?;
+    let workdir_path =
+        fs::canonicalize(workdir.path()).context("resolve primary working directory")?;
     ensure!(
         repo.object_format() == ObjectFormat::Sha1,
         "primary base snapshots require a SHA-1 Git repository"
@@ -95,6 +100,9 @@ pub fn capture_primary_base_snapshot(
         find_snapshot_ref(&repo, &ref_name)?.is_none(),
         "primary base snapshot ref {ref_name} already exists"
     );
+    let config = repo.config()?.snapshot()?;
+    check_snapshot_config(&repo, &config)?;
+    let filemode = effective_filemode(&config)?;
     let head = repo
         .head()
         .context("primary repository has no committed HEAD")?;
@@ -103,6 +111,13 @@ pub fn capture_primary_base_snapshot(
         .context("primary HEAD must resolve to a commit")?;
     let mut index = Index::new()?;
     index.read_tree(&parent.tree()?)?;
+    for entry in index.iter() {
+        ensure!(
+            entry.mode != u32::from(FileMode::Link),
+            "tracked symlinks are not supported by opt-in primary base snapshots: {:?}",
+            git_path_bytes_to_path_buf(&entry.path)?
+        );
+    }
 
     let selected_paths = options
         .include_untracked_paths
@@ -114,8 +129,10 @@ pub fn capture_primary_base_snapshot(
         "primary base snapshot exceeds captured entry limit of {}",
         options.max_captured_entries
     );
+    let mut fingerprints = BTreeMap::new();
+    let mut selected_entries = Vec::new();
     for path in &selected_paths {
-        require_outside_git_metadata(&repo, &workdir.path().join(path))?;
+        require_outside_git_metadata(&git_dirs, &workdir_path.join(path))?;
         ensure!(
             index.get_path(path, 0).is_none(),
             "explicit untracked snapshot path {path:?} is already tracked"
@@ -146,72 +163,98 @@ pub fn capture_primary_base_snapshot(
             "snapshot file {path:?} exceeds file byte limit of {}",
             options.max_file_bytes
         );
+        let normalize_text = snapshot_text_conversion(&repo, &workdir, path)?;
+        let observed = read_snapshot_file(&workdir, path, options.max_file_bytes)?;
+        check_snapshot_text(path, normalize_text && contains_crlf(&observed.0))?;
+        let id = Oid::hash_object(ObjectType::Blob, &observed.0)?;
+        selected_entries.push(snapshot_index_entry(path, id, observed.1));
+        fingerprints.insert(path.clone(), fingerprint(Some(&observed)));
     }
 
-    let mut fingerprints = BTreeMap::new();
     // Updating the snapshot index after enumeration avoids invalidating its iterator.
     let mut tracked_updates = BTreeMap::new();
     for entry in index.iter() {
         let path = validate_snapshot_path(&git_path_bytes_to_path_buf(&entry.path)?)?;
-        require_outside_git_metadata(&repo, &workdir.path().join(&path))?;
+        require_outside_git_metadata(&git_dirs, &workdir_path.join(&path))?;
         let metadata = snapshot_path_metadata(&workdir, &path)?;
+        let normalize_text = snapshot_text_conversion(&repo, &workdir, &path)?;
         // An uninitialized submodule may have an empty directory or no path at
         // all. Its gitlink remains opaque to this file snapshot.
         if entry.mode == GITLINK_MODE && metadata.as_ref().is_none_or(fs::Metadata::is_dir) {
             continue;
         }
-        let observed = match metadata.filter(fs::Metadata::is_file) {
+        let observed = match metadata {
             Some(metadata) => {
-                if unchanged_oversized_file(
-                    &repo,
-                    &workdir,
-                    &path,
-                    &metadata,
-                    &entry,
-                    options.max_file_bytes,
-                )? {
+                ensure!(
+                    metadata.is_file(),
+                    "tracked snapshot file {path:?} was replaced by a directory"
+                );
+                if metadata.len() > options.max_file_bytes {
+                    ensure!(
+                        cfg!(unix)
+                            && snapshot_entry_matches(
+                                &repo,
+                                &workdir,
+                                &path,
+                                &metadata,
+                                &entry,
+                                filemode,
+                                normalize_text,
+                            )?,
+                        "snapshot file {path:?} exceeds file byte limit of {}",
+                        options.max_file_bytes
+                    );
                     continue;
                 }
-                Some(read_snapshot_file(&workdir, &path, options.max_file_bytes)?)
+                let (bytes, executable) =
+                    read_snapshot_file(&workdir, &path, options.max_file_bytes)?;
+                check_snapshot_text(&path, normalize_text && contains_crlf(&bytes))?;
+                let mode = observed_file_mode(filemode, entry.mode, executable);
+                Some((bytes, mode == EXECUTABLE_MODE))
             }
             None => None,
         };
-        if let Some((bytes, executable)) = &observed {
-            if entry.mode == file_mode(*executable)
-                && entry.id == Oid::hash_object(ObjectType::Blob, bytes)?
-            {
-                continue;
-            }
-        }
-        check_entry_limit(tracked_updates.len() + selected_paths.len(), options)?;
         let update = observed
             .as_ref()
-            .map(|(bytes, executable)| -> Result<IndexEntry> {
-                let mut entry = entry;
-                entry.id = repo.blob(bytes)?;
-                entry.mode = file_mode(*executable);
-                Ok(entry)
+            .map(|(bytes, executable)| {
+                Oid::hash_object(ObjectType::Blob, bytes).map(|id| (id, file_mode(*executable)))
             })
             .transpose()?;
+        if update == Some((entry.id, entry.mode)) {
+            continue;
+        }
+        check_entry_limit(tracked_updates.len() + selected_paths.len(), options)?;
         fingerprints.insert(path.clone(), fingerprint(observed.as_ref()));
-        tracked_updates.insert(path, update);
+        tracked_updates.insert(
+            path,
+            update.map(|(id, mode)| IndexEntry { id, mode, ..entry }),
+        );
     }
-    // Apply deletions first so file/directory replacements are independent of
-    // the order in which Git enumerates the entries.
+    // Resolve all conversion checks before any raw bytes enter the ODB. Read
+    // changed files again to keep memory bounded by the per-file limit.
+    let odb = repo.odb()?;
+    for entry in tracked_updates.values().flatten().chain(&selected_entries) {
+        if !odb.exists(entry.id) {
+            let path = git_path_bytes_to_path_buf(&entry.path)?;
+            let expected = fingerprints
+                .get(&path)
+                .context("missing snapshot fingerprint")?;
+            let (bytes, _) = read_snapshot_file(&workdir, &path, expected.byte_len)?;
+            ensure!(
+                bytes.len() as u64 == expected.byte_len
+                    && expected.sha256.as_deref() == Some(sha256_hex(&bytes).as_str()),
+                "snapshot file {path:?} changed during capture"
+            );
+            repo.blob(&bytes)?;
+        }
+    }
     for (path, update) in &tracked_updates {
         if update.is_none() {
             index.remove_path(path)?;
         }
     }
-    for entry in tracked_updates.values().flatten() {
+    for entry in tracked_updates.values().flatten().chain(&selected_entries) {
         index.add(entry)?;
-    }
-
-    for path in &selected_paths {
-        let observed = read_snapshot_file(&workdir, path, options.max_file_bytes)?;
-        let (bytes, executable) = &observed;
-        index.add(&snapshot_index_entry(path, repo.blob(bytes)?, *executable))?;
-        fingerprints.insert(path.clone(), fingerprint(Some(&observed)));
     }
 
     let tree = repo.find_tree(index.write_tree_to(&repo)?)?;
@@ -290,23 +333,54 @@ fn detect_primary_snapshot_divergence_in(
     workdir: &DirectoryBindingGuard,
     record: &PrimaryBaseSnapshotRecord,
 ) -> Result<PrimarySnapshotDivergence> {
-    let mut diverged_paths = Vec::new();
-    for (path, expected) in &record.captured_fingerprints {
-        validate_snapshot_path(path)?;
-        require_outside_git_metadata(repo, &workdir.path().join(path))?;
-        let metadata = snapshot_path_metadata(workdir, path)?.filter(fs::Metadata::is_file);
-        let matches = match metadata {
-            None => !expected.exists,
-            Some(metadata) => {
-                expected.exists
-                    && metadata.len() == expected.byte_len
-                    && is_executable(&metadata) == expected.executable
-                    && fingerprint(Some(&read_snapshot_file(workdir, path, expected.byte_len)?))
-                        == *expected
+    let git_dirs = canonical_git_dirs(repo)?;
+    let workdir_path =
+        fs::canonicalize(workdir.path()).context("resolve primary working directory")?;
+    let filemode = effective_filemode(&repo.config()?.snapshot()?)?;
+    let commit = repo.find_commit(validate_snapshot_anchor(record)?)?;
+    let mut index = Index::new()?;
+    index.read_tree(&commit.tree()?)?;
+    let mut diverged_paths = BTreeSet::new();
+    for entry in index.iter() {
+        let path = validate_snapshot_path(&git_path_bytes_to_path_buf(&entry.path)?)?;
+        require_outside_git_metadata(&git_dirs, &workdir_path.join(&path))?;
+        let metadata = nofollow_snapshot_metadata(workdir, &path)?;
+        let matches = if entry.mode == GITLINK_MODE {
+            // Gitlinks are opaque: both initialized and uninitialized
+            // submodules are represented by the recorded commit OID.
+            metadata.as_ref().is_none_or(fs::Metadata::is_dir)
+        } else if let Some(metadata) = metadata.filter(fs::Metadata::is_file) {
+            if let Some(expected) = record.captured_fingerprints.get(&path) {
+                let mode = observed_file_mode(filemode, entry.mode, is_executable(&metadata));
+                if !expected.exists || metadata.len() != expected.byte_len || mode != entry.mode {
+                    false
+                } else {
+                    let (bytes, executable) =
+                        read_snapshot_file(workdir, &path, expected.byte_len)?;
+                    let mode = observed_file_mode(filemode, entry.mode, executable);
+                    mode == entry.mode
+                        && Oid::hash_object(ObjectType::Blob, &bytes)? == entry.id
+                        && fingerprint(Some(&(bytes, mode == EXECUTABLE_MODE))) == *expected
+                }
+            } else {
+                snapshot_entry_matches(repo, workdir, &path, &metadata, &entry, filemode, false)?
             }
+        } else {
+            false
         };
         if !matches {
-            diverged_paths.push(path.clone());
+            diverged_paths.insert(path);
+        }
+    }
+    for (path, expected) in &record.captured_fingerprints {
+        validate_snapshot_path(path)?;
+        require_outside_git_metadata(&git_dirs, &workdir_path.join(path))?;
+        if expected.exists {
+            if index.get_path(path, 0).is_none() {
+                diverged_paths.insert(path.clone());
+            }
+        } else if nofollow_snapshot_metadata(workdir, path)?.is_some() {
+            diverged_paths.insert(path.clone());
         }
     }
     workdir.verify()?;
@@ -318,7 +392,7 @@ fn detect_primary_snapshot_divergence_in(
     Ok(PrimarySnapshotDivergence {
         parent_head_changed: observed_head_oid.as_deref() != Some(&record.parent_commit_oid),
         observed_head_oid,
-        diverged_paths,
+        diverged_paths: diverged_paths.into_iter().collect(),
     })
 }
 
@@ -414,10 +488,114 @@ fn bind_workdir(repo: &Repository) -> Result<DirectoryBindingGuard> {
     DirectoryBindingGuard::bind(path).context("bind primary working directory")
 }
 
-fn require_outside_git_metadata(repo: &Repository, path: &Path) -> Result<()> {
+fn canonical_git_dirs(repo: &Repository) -> Result<[PathBuf; 2]> {
+    Ok([
+        fs::canonicalize(repo.commondir()).context("resolve common Git directory")?,
+        fs::canonicalize(repo.path()).context("resolve worktree Git directory")?,
+    ])
+}
+
+fn require_outside_git_metadata(git_dirs: &[PathBuf; 2], path: &Path) -> Result<()> {
     ensure!(
-        !path.starts_with(repo.commondir()) && !path.starts_with(repo.path()),
+        !git_dirs.iter().any(|dir| path.starts_with(dir)),
         "snapshot path {path:?} overlaps Git metadata"
+    );
+    Ok(())
+}
+
+fn config_bool(config: &Config, name: &str, default: bool) -> Result<bool> {
+    match config.get_bool(name) {
+        Ok(value) => Ok(value),
+        Err(error) if error.code() == ErrorCode::NotFound => Ok(default),
+        Err(error) => Err(error).with_context(|| format!("read Git config {name}")),
+    }
+}
+
+fn effective_filemode(config: &Config) -> Result<bool> {
+    Ok(cfg!(unix) && config_bool(config, "core.filemode", true)?)
+}
+
+fn check_snapshot_config(repo: &Repository, config: &Config) -> Result<()> {
+    let autocrlf_message =
+        "opt-in primary base snapshots require core.autocrlf to be unset or false";
+    ensure!(
+        !config_bool(config, "core.autocrlf", false).context(autocrlf_message)?,
+        "{autocrlf_message}"
+    );
+    match config.get_str("core.eol") {
+        Ok(value) => ensure!(
+            !value.eq_ignore_ascii_case("crlf"),
+            "opt-in primary base snapshots do not support core.eol=crlf"
+        ),
+        Err(error) if error.code() == ErrorCode::NotFound => {}
+        Err(error) => return Err(error).context("read Git config core.eol"),
+    }
+
+    let sparse_message = "sparse checkouts are not supported by opt-in primary base snapshots";
+    ensure!(
+        !config_bool(config, "core.sparseCheckout", false)?
+            && !config_bool(config, "core.sparseCheckoutCone", false)?,
+        "{sparse_message}"
+    );
+    for dir in [repo.path(), repo.commondir()] {
+        match fs::symlink_metadata(dir.join("info/sparse-checkout")) {
+            Ok(_) => bail!("{sparse_message}"),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("inspect Git sparse checkout patterns"),
+        }
+    }
+    let index = repo
+        .index()
+        .context("read primary index to check for skip-worktree entries")?;
+    ensure!(
+        !index.iter().any(
+            |entry| IndexEntryExtendedFlag::from_bits_truncate(entry.flags_extended)
+                .is_skip_worktree()
+        ),
+        "{sparse_message} (primary index contains skip-worktree entries)"
+    );
+    Ok(())
+}
+
+fn snapshot_text_conversion(
+    repo: &Repository,
+    workdir: &DirectoryBindingGuard,
+    path: &Path,
+) -> Result<bool> {
+    // libgit2 follows worktree attribute symlinks, which Git ignores. Refuse
+    // them so an alternate attributes file cannot mask an active filter.
+    for directory in path.ancestors().skip(1) {
+        snapshot_path_metadata(workdir, &directory.join(".gitattributes"))?;
+    }
+    let attr = |name| {
+        repo.get_attr_bytes(path, name, AttrCheckFlags::FILE_THEN_INDEX)
+            .map(AttrValue::from_bytes)
+            .with_context(|| format!("read Git attribute {name} for snapshot path {path:?}"))
+    };
+    let is_set = |value| !matches!(value, AttrValue::Unspecified | AttrValue::False);
+    ensure!(
+        !is_set(attr("filter")?),
+        "snapshot path {path:?} uses an unsupported Git filter attribute"
+    );
+    let eol = attr("eol")?;
+    ensure!(
+        !matches!(eol, AttrValue::String(value) if value.eq_ignore_ascii_case("crlf")),
+        "snapshot path {path:?} uses unsupported Git eol=crlf conversion"
+    );
+    // LF checkout attributes are safe for bytes already in LF form. Inspect
+    // the bytes when Git could normalize CRLF on a clean operation.
+    let text = attr("text")?;
+    Ok(text != AttrValue::False && (is_set(eol) || is_set(text) || is_set(attr("crlf")?)))
+}
+
+fn contains_crlf(bytes: &[u8]) -> bool {
+    bytes.windows(2).any(|pair| pair == b"\r\n")
+}
+
+fn check_snapshot_text(path: &Path, converts: bool) -> Result<()> {
+    ensure!(
+        !converts,
+        "snapshot path {path:?} contains CRLF bytes subject to Git text conversion"
     );
     Ok(())
 }
@@ -429,7 +607,9 @@ fn validate_snapshot_path(path: &Path) -> Result<PathBuf> {
             bail!("snapshot path {path:?} must be strictly repository-relative");
         };
         ensure!(
-            !segment.eq_ignore_ascii_case(".git") && !segment.as_encoded_bytes().contains(&0),
+            !segment.eq_ignore_ascii_case(".git")
+                && !segment.eq_ignore_ascii_case("git~1")
+                && !segment.as_encoded_bytes().contains(&0),
             "snapshot path {path:?} overlaps Git metadata or contains a NUL"
         );
         normalized.push(segment);
@@ -452,6 +632,24 @@ fn snapshot_path_metadata(
     workdir: &DirectoryBindingGuard,
     relative: &Path,
 ) -> Result<Option<fs::Metadata>> {
+    let metadata = nofollow_snapshot_metadata(workdir, relative)?;
+    if let Some(metadata) = &metadata {
+        ensure!(
+            !metadata.file_type().is_symlink(),
+            "snapshot path {relative:?} contains a symlink"
+        );
+        ensure!(
+            metadata.is_file() || metadata.is_dir(),
+            "snapshot path {relative:?} is a special file"
+        );
+    }
+    Ok(metadata)
+}
+
+fn nofollow_snapshot_metadata(
+    workdir: &DirectoryBindingGuard,
+    relative: &Path,
+) -> Result<Option<fs::Metadata>> {
     let mut path = workdir.path().to_path_buf();
     let mut components = relative.components().peekable();
     while let Some(component) = components.next() {
@@ -463,15 +661,9 @@ fn snapshot_path_metadata(
                 return Err(error).with_context(|| format!("inspect snapshot path {relative:?}"));
             }
         };
-        ensure!(
-            !metadata.file_type().is_symlink(),
-            "snapshot path {relative:?} contains a symlink at {path:?}"
-        );
-        if components.peek().is_none() {
-            ensure!(
-                metadata.is_file() || metadata.is_dir(),
-                "snapshot path {relative:?} is a special file"
-            );
+        // A symlink or special ancestor blocks inspection. Return its type
+        // so neither capture nor divergence treats it as a missing file.
+        if components.peek().is_none() || (!metadata.is_file() && !metadata.is_dir()) {
             return Ok(Some(metadata));
         }
         if !metadata.is_dir() {
@@ -522,27 +714,37 @@ fn file_mode(executable: bool) -> u32 {
     }
 }
 
-fn unchanged_oversized_file(
+fn observed_file_mode(effective_filemode: bool, recorded_mode: u32, executable: bool) -> u32 {
+    if !effective_filemode && matches!(recorded_mode, REGULAR_MODE | EXECUTABLE_MODE) {
+        recorded_mode
+    } else {
+        file_mode(executable)
+    }
+}
+
+fn snapshot_entry_matches(
     repo: &Repository,
     workdir: &DirectoryBindingGuard,
     path: &Path,
     metadata: &fs::Metadata,
     entry: &IndexEntry,
-    max_bytes: u64,
+    filemode: bool,
+    normalize_text: bool,
 ) -> Result<bool> {
-    if metadata.len() <= max_bytes {
+    if observed_file_mode(filemode, entry.mode, is_executable(metadata)) != entry.mode {
         return Ok(false);
     }
     let (size, kind) = repo.odb()?.read_header(entry.id)?;
-    let same_shape = kind == ObjectType::Blob
-        && size as u64 == metadata.len()
-        && entry.mode == file_mode(is_executable(metadata));
+    if kind != ObjectType::Blob || size as u64 != metadata.len() {
+        return Ok(false);
+    }
     #[cfg(unix)]
-    if same_shape {
+    let oid = {
+        use std::io::{BufRead, BufReader, Seek};
         use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
 
-        // For large unchanged files, hash the held descriptor with libgit2's
-        // streaming blob hasher. The worktree pathname is never reopened by Git.
+        // Stream the hash through the held descriptor, including for files
+        // above the capture limit. Git never reopens the worktree pathname.
         workdir.verify()?;
         let root = fs::File::open(workdir.path())?;
         let file =
@@ -564,6 +766,24 @@ fn unchanged_oversized_file(
             generation(&file.metadata()?) == expected_generation,
             "snapshot file {path:?} changed during capture"
         );
+        if normalize_text {
+            let mut reader = BufReader::new(&file);
+            let mut trailing_cr = false;
+            loop {
+                let bytes = reader.fill_buf()?;
+                if bytes.is_empty() {
+                    break;
+                }
+                check_snapshot_text(
+                    path,
+                    (trailing_cr && bytes[0] == b'\n') || contains_crlf(bytes),
+                )?;
+                trailing_cr = bytes.last() == Some(&b'\r');
+                let len = bytes.len();
+                reader.consume(len);
+            }
+            reader.rewind()?;
+        }
         let descriptor = format!("/dev/fd/{}", file.as_raw_fd());
         let oid = Oid::hash_file(ObjectType::Blob, descriptor)?;
         let observed = snapshot_path_metadata(workdir, path)?
@@ -574,13 +794,15 @@ fn unchanged_oversized_file(
             "snapshot file {path:?} changed during capture"
         );
         workdir.verify()?;
-        if oid == entry.id {
-            return Ok(true);
-        }
-    }
+        oid
+    };
     #[cfg(not(unix))]
-    let _ = (same_shape, workdir);
-    bail!("snapshot file {path:?} exceeds file byte limit of {max_bytes}")
+    let oid = {
+        let (bytes, _) = read_snapshot_file(workdir, path, size as u64)?;
+        check_snapshot_text(path, normalize_text && contains_crlf(&bytes))?;
+        Oid::hash_object(ObjectType::Blob, &bytes)?
+    };
+    Ok(oid == entry.id)
 }
 
 fn check_entry_limit(count: usize, options: &PrimaryBaseSnapshotOptions) -> Result<()> {
@@ -658,7 +880,7 @@ impl WorktreeManager {
         let path = fs::canonicalize(parent)
             .context("resolve snapshot worktree parent directory")?
             .join(leaf);
-        require_outside_git_metadata(&repo, &path)?;
+        require_outside_git_metadata(&canonical_git_dirs(&repo)?, &path)?;
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Ok(_) => bail!("snapshot worktree destination {path:?} already exists"),
@@ -762,7 +984,10 @@ mod tests {
             let mut index = repo.index()?;
             for (path, bytes) in [
                 (".gitignore", b"*.secret\n".as_slice()),
-                (".gitattributes", b"modified text eol=crlf\n"),
+                (
+                    ".gitattributes",
+                    b"modified -text\nnested/original text eol=lf\n",
+                ),
                 ("modified", b"original\n"),
                 ("deleted", b"to delete\n"),
                 ("nested/original", b"to keep\n"),
@@ -803,6 +1028,28 @@ mod tests {
         fn assert_capture_error(&self, options: &PrimaryBaseSnapshotOptions, expected: &str) {
             let error = self.capture(options).expect_err("capture must fail");
             assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+
+        fn assert_capture_refused(&self, expected: &str) -> Result<()> {
+            let options = self.options();
+            self.assert_capture_error(&options, expected);
+            assert!(find_snapshot_ref(&self.repo, &snapshot_ref_name(&options.run_id)?)?.is_none());
+            Ok(())
+        }
+
+        fn commit_index(&self, index: &mut Index) -> Result<Oid> {
+            index.write()?;
+            let tree = self.repo.find_tree(index.write_tree()?)?;
+            let sig = Signature::new("Fixture", "fixture@localhost", &Time::new(2, 0))?;
+            let parent = self.repo.find_commit(self.parent)?;
+            Ok(self.repo.commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "update fixture",
+                &tree,
+                &[&parent],
+            )?)
         }
     }
 
@@ -957,19 +1204,195 @@ mod tests {
     }
 
     #[test]
-    fn capture_does_not_depend_on_a_readable_primary_index() -> Result<()> {
+    fn refuses_an_unreadable_primary_index_without_rewriting_it() -> Result<()> {
         let fixture = Fixture::new()?;
         let index = fixture.repo.path().join("index");
         let corrupt_index = b"this is not a Git index";
         fs::write(&index, corrupt_index)?;
         fs::write(fixture.root.join("modified"), b"changed")?;
         fs::write(fixture.root.join("selected"), b"new")?;
-        let mut options = fixture.options();
-        options.include_untracked_paths = vec!["selected".into()];
-        let record = fixture.capture(&options)?;
-        assert_eq!(record.captured_tracked_paths, [Path::new("modified")]);
-        assert_eq!(record.captured_untracked_paths, [Path::new("selected")]);
+        fixture.assert_capture_refused("read primary index to check for skip-worktree entries")?;
         assert_eq!(fs::read(index)?, corrupt_index);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_head_executable_mode_when_filemode_is_disabled() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let path = Path::new("modified");
+        let mut index = fixture.repo.index()?;
+        let mut entry = index.get_path(path, 0).context("fixture index entry")?;
+        entry.mode = EXECUTABLE_MODE;
+        index.add(&entry)?;
+        fixture.commit_index(&mut index)?;
+        fixture.repo.config()?.set_bool("core.filemode", false)?;
+        assert!(!is_executable(&fs::metadata(fixture.root.join(path))?));
+
+        let record = fixture.capture(&fixture.options())?;
+        assert!(!record.captured_tracked_paths.contains(&path.to_path_buf()));
+        assert!(!record.captured_fingerprints.contains_key(path));
+        let commit = fixture
+            .repo
+            .find_commit(Oid::from_str(&record.snapshot_commit_oid)?)?;
+        assert_eq!(
+            commit.tree()?.get_path(path)?.filemode() as u32,
+            EXECUTABLE_MODE
+        );
+        ensure_primary_snapshot_undiverged(&fixture.root, &record)?;
+
+        fs::write(
+            fixture.root.join(path),
+            b"changed despite mode being ignored\n",
+        )?;
+        let record = fixture.capture(&PrimaryBaseSnapshotOptions {
+            run_id: "changed-executable".into(),
+            ..fixture.options()
+        })?;
+        let commit = fixture
+            .repo
+            .find_commit(Oid::from_str(&record.snapshot_commit_oid)?)?;
+        assert_eq!(
+            commit.tree()?.get_path(path)?.filemode() as u32,
+            EXECUTABLE_MODE
+        );
+        assert!(record.captured_fingerprints[path].executable);
+        ensure_primary_snapshot_undiverged(&fixture.root, &record)?;
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_tracked_symlinks_even_when_checked_out_as_regular_files() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let path = Path::new("link");
+        let bytes = b"nested/original";
+        let mut index = fixture.repo.index()?;
+        let mut entry = snapshot_index_entry(path, fixture.repo.blob(bytes)?, false);
+        entry.mode = FileMode::Link.into();
+        index.add(&entry)?;
+        let parent = fixture.commit_index(&mut index)?;
+        fixture.repo.config()?.set_bool("core.symlinks", false)?;
+        fs::write(fixture.root.join(path), bytes)?;
+
+        fixture.assert_capture_refused("tracked symlinks are not supported")?;
+        assert_eq!(fixture.repo.head()?.target(), Some(parent));
+        let tree = fixture.repo.find_commit(parent)?.tree()?;
+        assert_eq!(tree.get_path(path)?.filemode(), i32::from(FileMode::Link));
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_unsupported_eol_config() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let mut config = fixture.repo.config()?;
+        config.set_bool("core.autocrlf", true)?;
+        fixture.assert_capture_refused("core.autocrlf")?;
+        config.set_str("core.autocrlf", "input")?;
+        fixture.assert_capture_refused("core.autocrlf")?;
+        config.set_bool("core.autocrlf", false)?;
+        config.set_str("core.eol", "crlf")?;
+        fixture.assert_capture_refused("core.eol=crlf")
+    }
+
+    #[test]
+    fn refuses_tracked_and_selected_filters_before_writing_blobs() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let tracked = Path::new("nested/original");
+        let plaintext = b"synthetic plaintext\n";
+        let unrelated = b"unrelated change\n";
+        fs::write(fixture.root.join("modified"), unrelated)?;
+        fs::rename(
+            fixture.root.join(tracked),
+            fixture.root.join("nested/tracked.secret"),
+        )?;
+        let mut index = fixture.repo.index()?;
+        index.remove_path(tracked)?;
+        index.add_path(Path::new("nested/tracked.secret"))?;
+        fixture.commit_index(&mut index)?;
+        fs::write(fixture.root.join("nested/tracked.secret"), plaintext)?;
+        let attrs = fixture.root.join(".gitattributes");
+        fs::write(&attrs, b"*.secret filter=git-crypt\n*.bin filter=lfs\n")?;
+        fixture.assert_capture_refused("unsupported Git filter")?;
+
+        // Also exercise the index fallback if the worktree attributes file
+        // goes missing while its filter rule is still staged.
+        index.add_path(Path::new(".gitattributes"))?;
+        index.write()?;
+        fs::remove_file(&attrs)?;
+        fixture.assert_capture_refused("unsupported Git filter")?;
+
+        fs::write(&attrs, b"*.secret -filter\n*.bin filter=lfs\n")?;
+        let payload = b"synthetic large-file payload\0";
+        fs::write(fixture.root.join("selected.bin"), payload)?;
+        let mut options = fixture.options();
+        options.include_untracked_paths = vec!["selected.bin".into()];
+        fixture.assert_capture_error(&options, "unsupported Git filter");
+        assert!(find_snapshot_ref(&fixture.repo, &snapshot_ref_name(&options.run_id)?)?.is_none());
+
+        let odb = fixture.repo.odb()?;
+        for bytes in [plaintext.as_slice(), unrelated, payload] {
+            assert!(!odb.exists(Oid::hash_object(ObjectType::Blob, bytes)?));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinked_worktree_attributes() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fs::write(
+            fixture.root.join(".gitattributes"),
+            b"nested/original filter=lfs\n",
+        )?;
+        let overrides = fixture.temp.path().join("attributes");
+        fs::write(&overrides, b"original -filter\n")?;
+        std::os::unix::fs::symlink(overrides, fixture.root.join("nested/.gitattributes"))?;
+        fixture.assert_capture_refused("contains a symlink")
+    }
+
+    #[test]
+    fn refuses_eol_attributes_that_would_convert_bytes() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let attrs = fixture.root.join(".gitattributes");
+        fs::write(&attrs, b"modified eol=crlf\n")?;
+        fixture.assert_capture_refused("eol=crlf")?;
+        fs::write(&attrs, b"modified text eol=lf\n")?;
+        let raw = b"synthetic CRLF\r\n";
+        fs::write(fixture.root.join("modified"), raw)?;
+        fixture.assert_capture_refused("Git text conversion")?;
+        assert!(!fixture
+            .repo
+            .odb()?
+            .exists(Oid::hash_object(ObjectType::Blob, raw)?));
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_sparse_checkout_before_recording_deletions() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let path = Path::new("nested/original");
+        fs::remove_file(fixture.root.join(path))?;
+        let mut config = fixture.repo.config()?;
+        for key in ["core.sparseCheckout", "core.sparseCheckoutCone"] {
+            config.set_bool(key, true)?;
+            fixture.assert_capture_refused("sparse checkouts are not supported")?;
+            config.set_bool(key, false)?;
+        }
+
+        let patterns = fixture.repo.path().join("info/sparse-checkout");
+        fs::create_dir_all(patterns.parent().context("fixture sparse file parent")?)?;
+        fs::write(&patterns, b"/modified\n")?;
+        fixture.assert_capture_refused("sparse checkouts are not supported")?;
+        fs::remove_file(patterns)?;
+
+        let mut index = fixture.repo.index()?;
+        let mut entry = index.get_path(path, 0).context("fixture index entry")?;
+        entry.flags_extended |= IndexEntryExtendedFlag::SKIP_WORKTREE.bits();
+        index.add(&entry)?;
+        index.write()?;
+        let index = fixture.repo.path().join("index");
+        let before = fs::read(&index)?;
+        fixture.assert_capture_refused("skip-worktree entries")?;
+        assert_eq!(fs::read(index)?, before);
         Ok(())
     }
 
@@ -993,6 +1416,7 @@ mod tests {
             ("/outside", "strictly repository-relative"),
             (".git/index", "overlaps Git metadata"),
             ("nested/.GiT/payload", "overlaps Git metadata"),
+            ("nested/GiT~1/payload", "overlaps Git metadata"),
         ] {
             options.include_untracked_paths = vec![invalid.into()];
             fixture.assert_capture_error(&options, expected);
@@ -1060,6 +1484,14 @@ mod tests {
             Some(oid)
         );
         fixture.assert_capture_error(&options, "already exists");
+
+        let metadata_target = fs::canonicalize(fixture.repo.commondir())?.join("worker");
+        let error = WorktreeManager::new(&fixture.root)
+            .materialize_snapshot_worktree_for_base(&metadata_target, &record)
+            .err()
+            .context("a snapshot worktree cannot be created in Git metadata")?;
+        assert!(format!("{error:#}").contains("overlaps Git metadata"));
+        assert!(!metadata_target.exists());
 
         let mut foreign = record.clone();
         foreign.ref_name = "refs/heads/main".into();
@@ -1155,6 +1587,51 @@ mod tests {
             "capture a new snapshot",
         ] {
             assert!(error.contains(expected), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn detects_edits_and_deletions_of_previously_clean_tracked_files() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let path = Path::new("nested/original");
+        fs::write(fixture.root.join("modified"), b"changed\n")?;
+        let record = fixture.capture(&fixture.options())?;
+        assert!(!record.captured_fingerprints.contains_key(path));
+
+        fs::write(fixture.root.join(path), b"to edit\n")?;
+        let edited = detect_primary_snapshot_divergence(&fixture.root, &record)?;
+        assert!(edited.is_diverged());
+        assert_eq!(edited.diverged_paths, [path]);
+
+        fs::remove_file(fixture.root.join(path))?;
+        let deleted = detect_primary_snapshot_divergence(&fixture.root, &record)?;
+        assert!(deleted.is_diverged());
+        assert_eq!(deleted.diverged_paths, [path]);
+        Ok(())
+    }
+
+    #[test]
+    fn detects_replacements_for_captured_deletions() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let path = Path::new("deleted");
+        let absolute = fixture.root.join(path);
+        fs::remove_file(&absolute)?;
+        let record = fixture.capture(&fixture.options())?;
+        assert!(!record.captured_fingerprints[path].exists);
+
+        fs::create_dir(&absolute)?;
+        let replaced = detect_primary_snapshot_divergence(&fixture.root, &record)?;
+        assert!(replaced.is_diverged());
+        assert_eq!(replaced.diverged_paths, [path]);
+
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&absolute)?;
+            std::os::unix::fs::symlink("nonexistent", &absolute)?;
+            let replaced = detect_primary_snapshot_divergence(&fixture.root, &record)?;
+            assert!(replaced.is_diverged());
+            assert_eq!(replaced.diverged_paths, [path]);
         }
         Ok(())
     }
