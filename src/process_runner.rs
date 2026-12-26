@@ -446,6 +446,8 @@ const SYSTEMD_SANDBOX_SHOW_PROPERTIES: &[&str] = &[
     "MountAPIVFS",
 ];
 #[cfg(target_os = "linux")]
+const PRIVATE_DEVPTS_LAUNCH_MARKER: &str = "mars-private-devpts";
+#[cfg(target_os = "linux")]
 const SYSTEMD_GUARDIAN_SCRIPT: &str = r#"
 environment_file=$1
 shift
@@ -659,6 +661,65 @@ done
 IFS= read -r environment_token < "$environment_fifo" || exit 125
 [ "$environment_token" = environment ] || exit 125
 
+private_devpts_launcher() {
+    # Open the staged environment before the parent unlinks it. The mount tools
+    # run with the guardian's clean environment, even during namespace setup.
+    exec 5< "$1" || fail_guardian "could not hold the private devpts target environment"
+    : > "$2" || exit 125
+    IFS= read -r start_token < "$3" || exit 125
+    [ "$start_token" = start ] || exit 125
+    shift 4
+    unshare_program=$1
+    shell_program=$2
+    mount_program=$3
+    setpriv_program=$4
+    shift 4
+    exec "$unshare_program" --user --map-root-user --mount --propagation private -- "$shell_program" -c '
+        fail_devpts() {
+            printf "mars private devpts launcher: %s\n" "$1" >&2
+            exit 125
+        }
+        mount_program=$1
+        setpriv_program=$2
+        shell_program=$3
+        check_script=$4
+        shift 4
+        [ -d /dev/pts ] && [ ! -L /dev/pts ] && [ ! -L /dev ] ||
+            fail_devpts "invalid private /dev/pts mountpoint"
+        "$mount_program" -in -t devpts -o newinstance,nosuid,noexec,ptmxmode=0666,mode=0620 devpts /dev/pts ||
+            fail_devpts "could not mount a private devpts instance"
+        [ -c /dev/pts/ptmx ] || fail_devpts "private devpts did not provide ptmx"
+        if ! [ /dev/ptmx -ef /dev/pts/ptmx ]; then
+            [ -c /dev/ptmx ] && [ ! -L /dev/ptmx ] ||
+                fail_devpts "invalid private /dev/ptmx bind target"
+            "$mount_program" -in --bind /dev/pts/ptmx /dev/ptmx ||
+                fail_devpts "could not bind the private PTY multiplexer"
+        fi
+        exec "$setpriv_program" --inh-caps=-all --ambient-caps=-all --bounding-set=-all -- "$shell_program" -c "$check_script" mars-private-devpts-target "$@"
+    ' mars-private-devpts-setup "$mount_program" "$setpriv_program" "$shell_program" '
+        security=
+        while read -r key value rest; do
+            case "$key" in
+                CapInh:|CapPrm:|CapEff:|CapBnd:|CapAmb:|NoNewPrivs:|Seccomp:)
+                    security="$security $key$value$rest" ;;
+            esac
+        done < /proc/self/status
+        if [ "$security" != " CapInh:0000000000000000 CapPrm:0000000000000000 CapEff:0000000000000000 CapBnd:0000000000000000 CapAmb:0000000000000000 NoNewPrivs:1 Seccomp:2" ]; then
+            printf "%s\n" "mars private devpts launcher: capability, NoNewPrivileges or seccomp verification failed" >&2
+            exit 125
+        fi
+        if ! [ /dev/ptmx -ef /dev/pts/ptmx ] || ! { : <> /dev/ptmx; }; then
+            printf "%s\n" "mars private devpts launcher: private PTY multiplexer is unavailable" >&2
+            exit 125
+        fi
+        set -a
+        . /proc/self/fd/5 || exit 125
+        set +a
+        exec 5<&-
+        exec "$@"
+    ' "$@" || exit 125
+}
+
 target_launcher() {
     if [ "$target_environment_mode" = descriptor ]; then
         : > "$2" || exit 125
@@ -666,6 +727,10 @@ target_launcher() {
         [ "$start_token" = start ] || exit 125
         shift 3
         exec "$env_program" -i "$@" || exit 125
+    fi
+    if [ "$4" = mars-private-devpts ]; then
+        private_devpts_launcher "$@"
+        exit 125
     fi
     set -a
     . "$1" || exit 125
@@ -1747,6 +1812,7 @@ impl TrustedFixedNetworkProfile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalCodexProfile {
     config: WorkspaceSandboxConfig,
+    private_devpts: bool,
 }
 
 /// Outer Linux profile for a managed Claude launch. The native CLI sees only its private
@@ -1967,13 +2033,20 @@ impl ExternalCodexProfile {
     pub(crate) fn read_write(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
             config: WorkspaceSandboxConfig::new(workspace_root, WorkspaceAccess::ReadWrite),
+            private_devpts: false,
         }
     }
 
     pub(crate) fn read_only(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
             config: WorkspaceSandboxConfig::new(workspace_root, WorkspaceAccess::ReadOnly),
+            private_devpts: false,
         }
+    }
+
+    pub(crate) fn with_antigravity_private_devpts(mut self) -> Self {
+        self.private_devpts = true;
+        self
     }
 
     pub(crate) fn with_writable_artifact_root(mut self, root: impl Into<PathBuf>) -> Self {
@@ -2027,7 +2100,7 @@ impl ExternalCodexProfile {
         &self.config.writable_artifact_roots
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn workspace_access(&self) -> WorkspaceAccess {
         self.config.workspace_access
     }
@@ -4917,6 +4990,15 @@ fn cancel_attached_process(
 }
 
 fn validate_process_spec_bounds(spec: &ProcessSpec) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let ProcessCommand::Direct { program, .. } = &spec.command {
+        if program == Path::new(PRIVATE_DEVPTS_LAUNCH_MARKER) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private devpts launcher marker is reserved for the containment guardian",
+            ));
+        }
+    }
     if spec.grok_worker_continuation
         && (spec.containment != ContainmentPolicy::Required
             || spec.side_effects.kind() != SideEffectConfinementProfileKind::ExternalGrok

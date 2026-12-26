@@ -7543,6 +7543,14 @@ impl ExternalProviderProfile {
                     spec.selected_writable_capabilities(RuntimeId::DeepSeek, None)?;
                     Self::Codex(ExternalCodexProfile::read_write(&spec.cwd))
                 }
+                (ExternalAgentInvocation::Antigravity, WorkspaceAccess::ReadWrite, _) => {
+                    // The caller has already verified the original assignment admission.
+                    // The staged target retains the selected launch and immutable native argv.
+                    spec.selected_writable_capabilities(RuntimeId::Antigravity, None)?;
+                    Self::Codex(
+                        ExternalCodexProfile::read_write(&spec.cwd).with_antigravity_private_devpts(),
+                    )
+                }
                 (_, WorkspaceAccess::ReadOnly, _) => {
                     Self::Codex(ExternalCodexProfile::read_only(&spec.cwd))
                 }
