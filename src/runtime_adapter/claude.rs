@@ -1177,7 +1177,12 @@ impl ClaudeParentBroker {
             });
             return Ok(LOCAL_HEAD_RESPONSE.to_vec());
         }
-        if request.method != "POST" || request.path != "/v1/messages" {
+        if request.method != "POST"
+            || !matches!(
+                request.path.as_str(),
+                "/v1/messages" | "/v1/messages/count_tokens"
+            )
+        {
             self.captures.push(ClaudeBrokerCapture {
                 request,
                 forwarded: false,
@@ -1190,6 +1195,7 @@ impl ClaudeParentBroker {
             .as_ref()
             .is_some_and(|actual| constant_time_equal(actual.expose(), expected_authorization))
         {
+            self.unclassified_requests = self.unclassified_requests.saturating_add(1);
             self.captures.push(ClaudeBrokerCapture {
                 request,
                 forwarded: false,
@@ -1214,6 +1220,21 @@ impl ClaudeParentBroker {
                 response: None,
             });
             return Err("Claude broker refused an unqualified model or tool set".to_string());
+        }
+        if request.path == "/v1/messages/count_tokens" {
+            const COUNT_TOKENS_404_BODY: &[u8] = br#"{"type":"error","error":{"type":"not_found_error","message":"count_tokens is not proxied by the local capture broker"}}"#;
+            let mut response = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                COUNT_TOKENS_404_BODY.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(COUNT_TOKENS_404_BODY);
+            self.captures.push(ClaudeBrokerCapture {
+                request,
+                forwarded: false,
+                response: None,
+            });
+            return Ok(response);
         }
         let upstream_request = ClaudeBrokerUpstreamRequest {
             request: &request,
@@ -2487,8 +2508,11 @@ fn parse_broker_http_request(bytes: &[u8]) -> Result<ParsedClaudeBrokerRequest, 
         .split_whitespace();
     let method = request_line.next().unwrap_or_default();
     let path = request_line.next().unwrap_or_default();
-    let beta_query = method == "POST" && path == "/v1/messages?beta=true";
-    let path = if beta_query { "/v1/messages" } else { path };
+    let (path, beta_query) = match (method, path) {
+        ("POST", "/v1/messages?beta=true") => ("/v1/messages", true),
+        ("POST", "/v1/messages/count_tokens?beta=true") => ("/v1/messages/count_tokens", true),
+        (_, p) => (p, false),
+    };
     let version = request_line.next().unwrap_or_default();
     if request_line.next().is_some()
         || !matches!(method, "HEAD" | "POST")
@@ -2574,8 +2598,9 @@ fn parse_broker_http_request(bytes: &[u8]) -> Result<ParsedClaudeBrokerRequest, 
             .filter(|value| !value.is_empty())
             .map(str::to_string);
         if model.is_none()
-            || object.get("stream").and_then(Value::as_bool) != Some(true)
-            || object.get("max_tokens").and_then(Value::as_u64).is_none()
+            || (path == "/v1/messages"
+                && (object.get("stream").and_then(Value::as_bool) != Some(true)
+                    || object.get("max_tokens").and_then(Value::as_u64).is_none()))
         {
             return Err("Claude broker messages request omitted its bound controls".to_string());
         }
@@ -2647,6 +2672,33 @@ impl ClaudeWholeCallWitness {
                     failures.insert(ClaudeCoverageFailure::BrokerRequestCoverage);
                 }
                 local_head_seen = true;
+                continue;
+            }
+            if capture.request.method == "POST"
+                && capture.request.path == "/v1/messages/count_tokens"
+            {
+                if capture.forwarded || capture.response.is_some() {
+                    failures.insert(ClaudeCoverageFailure::BrokerRequestCoverage);
+                }
+                let requested_model = capture.request.model.as_deref();
+                let primary_model = self.binding.requested_model();
+                let allowed_tools = self.binding.allowed_tools();
+                let known_primary = requested_model == Some(primary_model);
+                let known_auxiliary = primary_model != CLAUDE_MANAGED_AUXILIARY_MODEL
+                    && requested_model == Some(CLAUDE_MANAGED_AUXILIARY_MODEL)
+                    && capture.request.declared_tools.is_empty();
+                if known_primary {
+                    if capture
+                        .request
+                        .declared_tools
+                        .iter()
+                        .any(|tool| !allowed_tools.contains(&tool.as_str()))
+                    {
+                        failures.insert(ClaudeCoverageFailure::BrokerRequestCoverage);
+                    }
+                } else if !known_auxiliary {
+                    failures.insert(ClaudeCoverageFailure::FallbackOrAuxiliaryModel);
+                }
                 continue;
             }
             if capture.request.method != "POST" || capture.request.path != "/v1/messages" {

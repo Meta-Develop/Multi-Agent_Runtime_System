@@ -17,6 +17,7 @@
 use super::tests::{broker_binding, broker_request, exact_stream, identity_stream};
 use super::*;
 use serde_json::json;
+use std::collections::BTreeSet;
 
 fn sse(events: &[Value]) -> Vec<u8> {
     events
@@ -756,4 +757,345 @@ fn message_delta_null_output_tokens_details_passes() {
     events[1]["event"]["usage"]["output_tokens_details"] = serde_json::json!(null);
     let evidence = witnessed(events);
     assert!(evidence.complete(), "{:?}", evidence.failures);
+}
+
+fn count_tokens_request(model: &str, tools: &[&str], with_beta: bool) -> Vec<u8> {
+    let tools = tools
+        .iter()
+        .map(|name| json!({"name": name, "input_schema": {"type": "object"}}))
+        .collect::<Vec<_>>();
+    let body = serde_json::to_vec(&json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "count me"}],
+        "tools": tools
+    }))
+    .unwrap();
+    let path = if with_beta {
+        "/v1/messages/count_tokens?beta=true"
+    } else {
+        "/v1/messages/count_tokens"
+    };
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: fake-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(&body);
+    request
+}
+
+#[test]
+fn count_tokens_authenticated_primary_model_returns_local_404_without_witness_failure() {
+    for with_beta in [false, true] {
+        let binding = broker_binding();
+        let grant =
+            ClaudeTransportCredentialGrant::new(binding.clone(), b"fake-key".to_vec()).unwrap();
+        let mut broker = ClaudeParentBroker::new(grant);
+        broker
+            .handle_http(
+                b"HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                |_| -> Result<ClaudeBrokerUpstreamResponse, String> { unreachable!() },
+            )
+            .unwrap();
+        let response = broker
+            .handle_http(
+                &count_tokens_request(CLAUDE_MANAGED_PRIMARY_MODEL, &[], with_beta),
+                |_| panic!("count_tokens must not be forwarded"),
+            )
+            .expect("count_tokens must succeed locally");
+        assert!(
+            response.starts_with(b"HTTP/1.1 404 Not Found\r\n"),
+            "count_tokens response must be 404"
+        );
+        assert!(response
+            .windows(b"not_found_error".len())
+            .any(|w| w == b"not_found_error"));
+        broker
+            .handle_http(&broker_request(CLAUDE_MANAGED_PRIMARY_MODEL, &[]), |_| {
+                Ok(ClaudeBrokerUpstreamResponse {
+                    status: 200,
+                    content_type: "text/event-stream".to_string(),
+                    body: sse(&identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL)),
+                    truncated: false,
+                })
+            })
+            .unwrap();
+        let witness = broker.seal(ClaudeBrokerTerminalSeal {
+            child_exit_observed: true,
+            listener_closed: true,
+            upstream_quiescent: true,
+            interrupted: false,
+        });
+        let summary = witness.summarize(&binding);
+        assert!(
+            summary.failures.is_empty(),
+            "count_tokens capture must not add failures: {:?}",
+            summary.failures
+        );
+    }
+}
+
+#[test]
+fn count_tokens_unauthenticated_fails_in_handle_http() {
+    let body = serde_json::to_vec(&json!({
+        "model": CLAUDE_MANAGED_PRIMARY_MODEL,
+        "messages": [{"role": "user", "content": "count me"}]
+    }))
+    .unwrap();
+    let mut request = format!(
+        "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(&body);
+    let binding = broker_binding();
+    let grant = ClaudeTransportCredentialGrant::new(binding, b"fake-key".to_vec()).unwrap();
+    let mut broker = ClaudeParentBroker::new(grant);
+    let error = broker
+        .handle_http(&request, |_| {
+            panic!("unauthenticated must not be forwarded")
+        })
+        .unwrap_err();
+    assert!(
+        error.contains("unauthenticated"),
+        "expected unauthenticated error, got: {error}"
+    );
+}
+
+#[test]
+fn count_tokens_unauthenticated_fails_closed_in_summarize() {
+    let binding = broker_binding();
+    // HEAD / (probe), then unauthenticated count_tokens (Err), then valid forwarded messages.
+    let witness = sealed_broker_with(binding.clone(), |broker| {
+        let body = serde_json::to_vec(&json!({
+            "model": CLAUDE_MANAGED_PRIMARY_MODEL,
+            "messages": [{"role": "user", "content": "count me"}]
+        }))
+        .unwrap();
+        let mut unauthenticated = format!(
+            "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        unauthenticated.extend_from_slice(&body);
+        let error = broker
+            .handle_http(&unauthenticated, |_| {
+                panic!("unauthenticated must not be forwarded")
+            })
+            .unwrap_err();
+        assert!(
+            error.contains("unauthenticated"),
+            "expected unauthenticated error, got: {error}"
+        );
+    });
+    let summary = witness.summarize(&binding);
+    assert!(
+        summary
+            .failures
+            .contains(&ClaudeCoverageFailure::BrokerRequestCoverage),
+        "unauthenticated count_tokens must cause BrokerRequestCoverage in summarize: {:?}",
+        summary.failures
+    );
+}
+
+#[test]
+fn count_tokens_unqualified_model_fails_in_handle_http() {
+    let binding = broker_binding();
+    let grant = ClaudeTransportCredentialGrant::new(binding, b"fake-key".to_vec()).unwrap();
+    let mut broker = ClaudeParentBroker::new(grant);
+    let error = broker
+        .handle_http(
+            &count_tokens_request("claude-totally-unknown-model", &[], false),
+            |_| panic!("unqualified model must not be forwarded"),
+        )
+        .unwrap_err();
+    assert!(
+        error.contains("unqualified model"),
+        "expected unqualified model error, got: {error}"
+    );
+}
+
+#[test]
+fn count_tokens_disallowed_tool_fails_in_handle_http() {
+    let binding = broker_binding();
+    let grant = ClaudeTransportCredentialGrant::new(binding, b"fake-key".to_vec()).unwrap();
+    let mut broker = ClaudeParentBroker::new(grant);
+    let error = broker
+        .handle_http(
+            &count_tokens_request(CLAUDE_MANAGED_PRIMARY_MODEL, &["NotAValidTool"], false),
+            |_| panic!("disallowed tool must not be forwarded"),
+        )
+        .unwrap_err();
+    assert!(
+        error.contains("unqualified model or tool set"),
+        "expected unqualified tool error, got: {error}"
+    );
+}
+
+fn count_tokens_request_with_tools(model: &str, tools: Vec<Value>) -> Vec<u8> {
+    let body = serde_json::to_vec(&json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "count me"}],
+        "tools": tools
+    }))
+    .unwrap();
+    let mut request = format!(
+        "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: fake-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(&body);
+    request
+}
+
+fn deferred_tool_placeholder() -> Value {
+    json!({
+        "name": "DeferredToolPlaceholder",
+        "defer_loading": true,
+        "input_schema": {"type": "object", "properties": {}}
+    })
+}
+
+fn primary_stream() -> ClaudeBrokerUpstreamResponse {
+    ClaudeBrokerUpstreamResponse {
+        status: 200,
+        content_type: "text/event-stream".to_string(),
+        body: sse(&identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL)),
+        truncated: false,
+    }
+}
+
+fn sealed_broker_with(
+    binding: ClaudeBrokerBinding,
+    extra_requests: impl FnOnce(&mut ClaudeParentBroker),
+) -> ClaudeWholeCallWitness {
+    let grant = ClaudeTransportCredentialGrant::new(binding, b"fake-key".to_vec()).unwrap();
+    let mut broker = ClaudeParentBroker::new(grant);
+    broker
+        .handle_http(
+            b"HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            |_| -> Result<ClaudeBrokerUpstreamResponse, String> { unreachable!() },
+        )
+        .unwrap();
+    extra_requests(&mut broker);
+    broker
+        .handle_http(&broker_request(CLAUDE_MANAGED_PRIMARY_MODEL, &[]), |_| {
+            Ok(primary_stream())
+        })
+        .unwrap();
+    broker.seal(ClaudeBrokerTerminalSeal {
+        child_exit_observed: true,
+        listener_closed: true,
+        upstream_quiescent: true,
+        interrupted: false,
+    })
+}
+
+#[test]
+fn count_tokens_with_deferred_placeholder_alongside_allowed_tool_produces_no_witness_failure() {
+    let binding = broker_binding();
+    let witness = sealed_broker_with(binding.clone(), |broker| {
+        let request = count_tokens_request_with_tools(
+            CLAUDE_MANAGED_PRIMARY_MODEL,
+            vec![
+                deferred_tool_placeholder(),
+                json!({"name": "Read", "input_schema": {"type": "object"}}),
+            ],
+        );
+        let response = broker
+            .handle_http(&request, |_| panic!("count_tokens must not be forwarded"))
+            .expect("count_tokens with deferred placeholder must succeed locally");
+        assert!(
+            response.starts_with(b"HTTP/1.1 404 Not Found\r\n"),
+            "count_tokens response must be 404"
+        );
+    });
+    let summary = witness.summarize(&binding);
+    assert!(
+        summary.failures.is_empty(),
+        "deferred placeholder + allowed tool must not add witness failures: {:?}",
+        summary.failures
+    );
+}
+
+#[test]
+fn count_tokens_witness_adds_fallback_failure_for_unqualified_model() {
+    let binding = broker_binding();
+
+    // Unqualified model → FallbackOrAuxiliaryModel in witness summary.
+    let witness = sealed_broker_with(binding.clone(), |broker| {
+        let _ = broker.handle_http(
+            &count_tokens_request("claude-totally-unknown-model", &[], false),
+            |_| panic!("unqualified model must not be forwarded"),
+        );
+    });
+    let summary = witness.summarize(&binding);
+    assert!(
+        summary
+            .failures
+            .contains(&ClaudeCoverageFailure::FallbackOrAuxiliaryModel),
+        "unqualified model must add FallbackOrAuxiliaryModel: {:?}",
+        summary.failures
+    );
+
+    // Disallowed tool on primary model → BrokerRequestCoverage in witness summary.
+    let witness = sealed_broker_with(binding.clone(), |broker| {
+        let _ = broker.handle_http(
+            &count_tokens_request(CLAUDE_MANAGED_PRIMARY_MODEL, &["NotAValidTool"], false),
+            |_| panic!("disallowed tool must not be forwarded"),
+        );
+    });
+    let summary = witness.summarize(&binding);
+    assert!(
+        summary
+            .failures
+            .contains(&ClaudeCoverageFailure::BrokerRequestCoverage),
+        "disallowed tool must add BrokerRequestCoverage: {:?}",
+        summary.failures
+    );
+
+    // count_tokens capture with forwarded: true → BrokerRequestCoverage in witness summary.
+    // The broker never forwards count_tokens, so construct the witness directly.
+    let witness = ClaudeWholeCallWitness {
+        binding: binding.clone(),
+        captures: vec![
+            ClaudeBrokerCapture {
+                request: ClaudeBrokerRequest {
+                    method: "HEAD".into(),
+                    path: "/".into(),
+                    body: vec![],
+                    model: None,
+                    declared_tools: BTreeSet::new(),
+                },
+                forwarded: false,
+                response: None,
+            },
+            ClaudeBrokerCapture {
+                request: ClaudeBrokerRequest {
+                    method: "POST".into(),
+                    path: "/v1/messages/count_tokens".into(),
+                    body: vec![],
+                    model: Some(CLAUDE_MANAGED_PRIMARY_MODEL.into()),
+                    declared_tools: BTreeSet::new(),
+                },
+                forwarded: true,
+                response: None,
+            },
+        ],
+        unclassified_requests: 0,
+        seal: ClaudeBrokerTerminalSeal {
+            child_exit_observed: true,
+            listener_closed: true,
+            upstream_quiescent: true,
+            interrupted: false,
+        },
+    };
+    let summary = witness.summarize(&binding);
+    assert!(
+        summary
+            .failures
+            .contains(&ClaudeCoverageFailure::BrokerRequestCoverage),
+        "forwarded count_tokens must add BrokerRequestCoverage: {:?}",
+        summary.failures
+    );
 }
