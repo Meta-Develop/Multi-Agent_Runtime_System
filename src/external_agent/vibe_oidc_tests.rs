@@ -795,5 +795,25 @@ fn enforces_both_stored_subject_and_prior_id_subject() -> Result<()> {
         assert_eq!(requests.len(), 1);
         assert_eq!(fs::read(path)?, before);
     }
+    for malformed in [json!(""), json!(" "), json!(123)] {
+        for body in [
+            grant(claims(now() + 900)).to_string(),
+            json!({"access_token": NEW_ACCESS, "expires_in": 3600, "refresh_token": ROTATED})
+                .to_string(),
+        ] {
+            let mut original = tokens();
+            original["id_token"] = Value::Null;
+            original["subject"] = malformed.clone();
+            let dir = fixture(&original)?;
+            let path = dir.path().join(OIDC_TOKENS_FILE);
+            let before = fs::read(&path)?;
+            let requests = mock(200, &body, |url| {
+                assert!(load(dir.path(), url).is_err());
+                Ok(())
+            })?;
+            assert!(requests.is_empty());
+            assert_eq!(fs::read(path)?, before);
+        }
+    }
     Ok(())
 }
