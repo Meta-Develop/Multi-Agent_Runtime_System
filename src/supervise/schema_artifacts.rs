@@ -1,4 +1,43 @@
 use super::*;
+use crate::worktree::base_snapshot::PrimaryBaseSnapshotRecord;
+
+pub(super) const PRIMARY_BASE_SNAPSHOT_ARTIFACT: &str = "reports/primary-base-snapshot.json";
+
+pub(super) fn write_primary_base_snapshot_artifact(
+    writer: &mut ArtifactRunWriter,
+    record: &PrimaryBaseSnapshotRecord,
+) -> Result<()> {
+    writer.write_json(
+        PRIMARY_BASE_SNAPSHOT_ARTIFACT,
+        record,
+        ArtifactFileDisposition::PrivateEvidence,
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn read_finalized_primary_base_snapshot(
+    repo: &Path,
+    run_id: &RunId,
+) -> Result<Option<PrimaryBaseSnapshotRecord>> {
+    let reader = ArtifactRunReader::open(repo, RunArtifactFamily::Supervise, run_id)?;
+    let relative = Path::new(PRIMARY_BASE_SNAPSHOT_ARTIFACT);
+    if !reader
+        .finalization()
+        .files
+        .iter()
+        .any(|file| file.path == relative)
+    {
+        return Ok(None);
+    }
+    let record: PrimaryBaseSnapshotRecord = serde_json::from_slice(&reader.read(relative)?)
+        .context("invalid authenticated primary base snapshot evidence")?;
+    if record.run_id != run_id.as_str() {
+        bail!("authenticated primary base snapshot belongs to a different supervise run");
+    }
+    record.commit_oid()?;
+    Ok(Some(record))
+}
 
 pub(super) fn write_plan_snapshot(
     writer: &mut ArtifactRunWriter,

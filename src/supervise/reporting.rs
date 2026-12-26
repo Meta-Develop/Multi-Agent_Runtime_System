@@ -1,4 +1,5 @@
 use super::*;
+use crate::worktree::base_snapshot::PrimaryBaseSnapshotRecord;
 
 #[cfg(all(test, unix))]
 #[path = "claude_identity_tests.rs"]
@@ -13,6 +14,37 @@ pub(super) use journal_observation::{observed_path_digest, validate_worker_journ
 
 pub(super) const MAX_ENVIRONMENT_FAILURE_DIAGNOSTIC_CHARS: usize = 1024;
 pub(super) const ENVIRONMENT_FAILURE_DIAGNOSTIC_TRUNCATION_MARKER: &str = "…<truncated>";
+const PRIMARY_BASE_SNAPSHOT_FINDING_PREFIX: &str = "Worker base snapshot ";
+
+pub(super) fn primary_base_snapshot_evidence_finding(
+    record: &PrimaryBaseSnapshotRecord,
+) -> Finding {
+    Finding {
+        severity: FindingSeverity::Info,
+        message: format!(
+            "{PRIMARY_BASE_SNAPSHOT_FINDING_PREFIX}{} from primary HEAD {}; ref {}; evidence {}",
+            record.snapshot_commit_oid,
+            record.parent_commit_oid,
+            record.ref_name,
+            PRIMARY_BASE_SNAPSHOT_ARTIFACT,
+        ),
+        paths: record
+            .captured_tracked_paths
+            .iter()
+            .chain(&record.captured_untracked_paths)
+            .cloned()
+            .collect(),
+    }
+}
+
+pub(super) fn primary_base_snapshot_evidence(report: &SupervisorFinalReport) -> Option<&Finding> {
+    report.findings.iter().find(|finding| {
+        finding.severity == FindingSeverity::Info
+            && finding
+                .message
+                .starts_with(PRIMARY_BASE_SNAPSHOT_FINDING_PREFIX)
+    })
+}
 
 pub(super) fn render_supervisor_operator_summary(report: &SupervisorFinalReport) -> String {
     let mut lines = vec![
@@ -46,6 +78,9 @@ pub(super) fn render_supervisor_operator_summary(report: &SupervisorFinalReport)
             8,
             format!("- Priced-cost complete: {}", budget.cost_complete),
         );
+    }
+    if let Some(snapshot) = primary_base_snapshot_evidence(report) {
+        lines.insert(7, format!("- {}", snapshot.message));
     }
     if report.orchestrator_reports.is_empty() {
         lines.push("No assignment reports were persisted.".to_string());

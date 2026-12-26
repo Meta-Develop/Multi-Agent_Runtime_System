@@ -8,11 +8,27 @@ command name as an instruction.
 For a literal goal, use `mars <instruction>`. If the first word matches a
 subcommand or starts with `-`, use `mars -- <instruction>`.
 
-`--allow-dirty-primary` waives only the top-level supervise preflight check
-after operator review of the dirty primary worktree. Verified managed Worker
-worktree creation still requires a clean primary repository, and owner checks
-refuse the flag. Managed Worker worktrees always start from committed state
-without carrying uncommitted primary changes.
+Verified managed Worker worktrees start from committed state and require a
+clean primary checkout by default. `--allow-dirty-primary` waives only the
+top-level supervise preflight check. Verified managed Worker creation still
+requires a clean checkout, and owner checks refuse the flag.
+
+For a fresh verified run with isolated managed worktrees, add
+`--snapshot-dirty-primary` to `mars run` or `mars supervise run`. MARS
+captures the working versions of files tracked by primary HEAD in a run-owned
+base commit and uses it for Worker checkout and candidate review. The primary
+HEAD, index, and working files are preserved. Repeat
+`--snapshot-include-untracked <PATH>` to include exact repo-relative
+untracked files. This option requires snapshot opt-in. Git-ignored files
+are excluded and explicitly selecting one is refused.
+
+The authenticated run evidence records the snapshot and its parent commit.
+MARS retires the temporary `refs/mars/base-snapshots/<run-id>` ref at run
+cleanup. Changes to captured files or primary HEAD during the run block
+integration. Snapshot runs require isolated execution without owner checks
+and the two dirty-primary flags are mutually exclusive.
+If a snapshot run reaches an escalation that needs human approval, it
+finalizes with the open escalation. Any approved replan uses a fresh run.
 
 For a fresh goal without `--runtime`, automatic intake offers only runtimes
 whose configured executable passes the existing device identity and adapter

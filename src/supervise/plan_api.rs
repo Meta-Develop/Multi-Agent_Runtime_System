@@ -1,5 +1,68 @@
 use super::depth_record::GoalSpecRoleRouting;
 use super::*;
+
+/// Opt into a snapshot for one fresh, verified managed supervisor or Autopilot
+/// launch. The request is scoped to the named repository and run.
+pub fn with_primary_base_snapshot<T>(
+    repo: &Path,
+    run_id: &RunId,
+    include_untracked_paths: Vec<PathBuf>,
+    run: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    with_primary_base_snapshot_request(repo, run_id, include_untracked_paths, run)
+}
+
+pub(crate) fn primary_base_snapshot_untracked_paths(
+    repo: &Path,
+    run_id: &RunId,
+) -> Option<Vec<PathBuf>> {
+    primary_base_snapshot_request(repo, run_id).map(|request| request.include_untracked_paths)
+}
+
+fn validate_primary_snapshot_launch(
+    repo: &Path,
+    options: &SupervisorRunOptions,
+    loaded: &LoadedSupervisorPlan,
+    expected_source_head: Option<Oid>,
+) -> Result<()> {
+    if primary_base_snapshot_request(repo, &options.run_id).is_some() {
+        if options.runtime == SupervisorRuntime::Fake
+            || loaded.plan_metadata.execution_target.is_some()
+            || expected_source_head.is_some()
+        {
+            bail!("--snapshot-dirty-primary requires a fresh verified run with isolated managed worktrees and no external source base");
+        }
+        if options.allow_dirty_primary {
+            bail!("--snapshot-dirty-primary conflicts with --allow-dirty-primary");
+        }
+        if owner_checks::captured_binding().is_some() {
+            bail!("owner checks require a clean primary worktree; remove --snapshot-dirty-primary");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn run_with_supervisor_managed_base<T>(
+    repo: &Path,
+    run_id: &RunId,
+    expected_source_head: Option<Oid>,
+    run: impl FnOnce(SupervisorWorktreeCreation<'_>) -> Result<T>,
+) -> Result<T> {
+    if let Some(request) = primary_base_snapshot_request(repo, run_id) {
+        let snapshot = PrimaryBaseSnapshotGuard::capture(repo, &request)?;
+        let base = snapshot.record().commit_oid()?;
+        let result = run(SupervisorWorktreeCreation::Snapshot(
+            snapshot.record(),
+            base,
+        ));
+        return snapshot.finish(result);
+    }
+    let cleanliness = WorktreeManager::new(repo).acquire_repository_cleanliness()?;
+    run(match expected_source_head {
+        Some(head) => SupervisorWorktreeCreation::BoundSourceHead(&cleanliness, head),
+        None => SupervisorWorktreeCreation::Bound(&cleanliness),
+    })
+}
 use crate::decision_claim::{DecisionClaimStatus, DecisionRecord, DecisionScope};
 use crate::decision_ref::{
     check_decision_ref, DecisionRef, DecisionRefError, StaleDecisionRefReason,
@@ -7796,6 +7859,7 @@ fn run_loaded_supervisor_normal_cascade(
     let outer_run_id = options.run_id.clone();
     apply_objective_profile_override(&mut loaded, objective_profile_override);
     validate_execution_target_pre_dispatch(&loaded, allow_primary_worktree)?;
+    validate_primary_snapshot_launch(repo, &options, &loaded, None)?;
     validate_run_budget_pre_dispatch(
         &loaded,
         &options,
@@ -7844,17 +7908,17 @@ fn run_loaded_supervisor_normal_cascade(
             &no_external_runner,
         )?
     } else {
-        let manager = WorktreeManager::new(repo);
-        let cleanliness = manager.acquire_repository_cleanliness()?;
-        run_supervisor_plan_with_runner_and_creation(
-            loaded,
-            options,
-            max_concurrent_children,
-            SupervisorExecutionRuntime::Verified,
-            SupervisorWorktreeCreation::Bound(&cleanliness),
-            runtime_model_catalog,
-            &run_external_agent_cancellable_reviewed,
-        )?
+        run_with_supervisor_managed_base(repo, &outer_run_id, None, |creation| {
+            run_supervisor_plan_with_runner_and_creation(
+                loaded,
+                options,
+                max_concurrent_children,
+                SupervisorExecutionRuntime::Verified,
+                creation,
+                runtime_model_catalog,
+                &run_external_agent_cancellable_reviewed,
+            )
+        })?
     };
     let mut permit = |_plan: &SupervisorPlan| Ok(None);
     let cancellation_observed = AtomicBool::new(false);
@@ -8152,6 +8216,7 @@ fn run_loaded_supervisor_plan_cascade_with_gate(
     let repo = discover_repo_root(&options.repo)?;
     apply_objective_profile_override(&mut loaded, objective_profile_override);
     validate_execution_target_pre_dispatch(&loaded, allow_primary_worktree)?;
+    validate_primary_snapshot_launch(&repo, &options, &loaded, expected_source_head)?;
     validate_run_budget_pre_dispatch(
         &loaded,
         &options,
@@ -8218,20 +8283,18 @@ fn run_loaded_supervisor_plan_cascade_with_gate(
             external_runner,
         )?
     } else {
-        let manager = WorktreeManager::new(&repo);
-        let cleanliness = manager.acquire_repository_cleanliness()?;
-        run_supervisor_plan_with_runner_and_creation(
-            loaded,
-            options,
-            max_concurrent_children,
-            SupervisorExecutionRuntime::Verified,
-            match expected_source_head {
-                Some(head) => SupervisorWorktreeCreation::BoundSourceHead(&cleanliness, head),
-                None => SupervisorWorktreeCreation::Bound(&cleanliness),
-            },
-            runtime_model_catalog,
-            external_runner,
-        )?
+        let run_id = options.run_id.clone();
+        run_with_supervisor_managed_base(&repo, &run_id, expected_source_head, |creation| {
+            run_supervisor_plan_with_runner_and_creation(
+                loaded,
+                options,
+                max_concurrent_children,
+                SupervisorExecutionRuntime::Verified,
+                creation,
+                runtime_model_catalog,
+                external_runner,
+            )
+        })?
     };
     run_generated_follow_up_cascade(
         &repo,
@@ -8261,21 +8324,23 @@ fn run_supervisor_goal_spec_with_max_concurrent_children(
     let repo = discover_repo_root(&options.repo)?;
     let loaded = supervisor_plan_and_consultant_from_goal_spec(&repo, goal, spec, None)?;
     validate_execution_target_pre_dispatch(&loaded, false)?;
+    validate_primary_snapshot_launch(&repo, &options, &loaded, None)?;
     validate_run_budget_pre_dispatch(&loaded, &options, true)?;
-    let manager = WorktreeManager::new(&repo);
-    let cleanliness = manager.acquire_repository_cleanliness()?;
-    let runtime_model_catalog =
-        admit_production_supervisor_catalog_preflight_grant(&options, &repo)
-            .and_then(|grant| RuntimeModelCatalog::for_supervisor(&options, &repo, grant));
-    run_supervisor_plan_with_runner_and_creation(
-        loaded,
-        options,
-        max_concurrent_children,
-        SupervisorExecutionRuntime::Verified,
-        SupervisorWorktreeCreation::Bound(&cleanliness),
-        runtime_model_catalog,
-        &run_external_agent_cancellable_reviewed,
-    )
+    let run_id = options.run_id.clone();
+    run_with_supervisor_managed_base(&repo, &run_id, None, |creation| {
+        let runtime_model_catalog =
+            admit_production_supervisor_catalog_preflight_grant(&options, &repo)
+                .and_then(|grant| RuntimeModelCatalog::for_supervisor(&options, &repo, grant));
+        run_supervisor_plan_with_runner_and_creation(
+            loaded,
+            options,
+            max_concurrent_children,
+            SupervisorExecutionRuntime::Verified,
+            creation,
+            runtime_model_catalog,
+            &run_external_agent_cancellable_reviewed,
+        )
+    })
 }
 
 pub fn run_supervisor_plan_file_with_max_concurrent_children(
@@ -8652,23 +8717,38 @@ fn run_supervisor_plan_file_with_runner_and_max_concurrent_children(
 ) -> Result<SupervisorFinalReport> {
     validate_max_concurrent_children(max_concurrent_children)?;
     let repo = discover_repo_root(&options.repo)?;
-    let manager = WorktreeManager::new(&repo);
-    let cleanliness = manager.acquire_repository_cleanliness()?;
-    let loaded = load_supervisor_plan_file_with_consultant(&options.plan_file, Some(&repo))?;
-    validate_execution_target_pre_dispatch(&loaded, false)?;
-    validate_run_budget_pre_dispatch(&loaded, &options, true)?;
-    let runtime_model_catalog =
-        admit_production_supervisor_catalog_preflight_grant(&options, &repo)
-            .and_then(|grant| RuntimeModelCatalog::for_supervisor(&options, &repo, grant));
-    run_supervisor_plan_with_runner_and_creation(
-        loaded,
-        options,
-        max_concurrent_children,
-        SupervisorExecutionRuntime::Verified,
-        SupervisorWorktreeCreation::Bound(&cleanliness),
-        runtime_model_catalog,
-        external_runner,
-    )
+    let run_id = options.run_id.clone();
+    run_with_supervisor_managed_base(&repo, &run_id, None, |creation| {
+        let loaded = load_supervisor_plan_file_with_consultant(&options.plan_file, Some(&repo))?;
+        validate_execution_target_pre_dispatch(&loaded, false)?;
+        validate_primary_snapshot_launch(&repo, &options, &loaded, None)?;
+        validate_run_budget_pre_dispatch(&loaded, &options, true)?;
+        let runtime_model_catalog =
+            admit_production_supervisor_catalog_preflight_grant(&options, &repo)
+                .and_then(|grant| RuntimeModelCatalog::for_supervisor(&options, &repo, grant));
+        run_supervisor_plan_with_runner_and_creation(
+            loaded,
+            options,
+            max_concurrent_children,
+            SupervisorExecutionRuntime::Verified,
+            creation,
+            runtime_model_catalog,
+            external_runner,
+        )
+    })
+}
+
+#[cfg(unix)]
+fn retire_finalized_primary_base_snapshot(
+    repo: &Path,
+    report: &SupervisorFinalReport,
+) -> Result<()> {
+    if primary_base_snapshot_evidence(report).is_some() {
+        let record = read_finalized_primary_base_snapshot(repo, &report.run_id)?
+            .context("finalized primary snapshot evidence is missing")?;
+        crate::worktree::cleanup_primary_base_snapshot(repo, &record)?;
+    }
+    Ok(())
 }
 
 pub fn resume_supervisor_run(
@@ -8735,6 +8815,14 @@ pub fn resume_supervisor_run(
                     ));
                 }
             }
+        }
+        if let Err(error) = retire_finalized_primary_base_snapshot(&repo, &report) {
+            let message =
+                format!("could not retire the finalized primary base snapshot: {error:#}");
+            retirement_diagnostic = Some(match retirement_diagnostic {
+                Some(previous) => format!("{previous}\n{message}"),
+                None => message,
+            });
         }
         return Ok(SupervisorResumeReport {
             run_id,
@@ -9070,6 +9158,12 @@ pub fn resume_supervisor_run(
             );
         }
     }
+    #[cfg(unix)]
+    let retirement_diagnostic = retire_finalized_primary_base_snapshot(&repo, &report)
+        .err()
+        .map(|error| format!("could not retire the finalized primary base snapshot: {error:#}"));
+    #[cfg(not(unix))]
+    let retirement_diagnostic = None;
     Ok(SupervisorResumeReport {
         run_id,
         repo: PathBuf::from("."),
@@ -9082,7 +9176,7 @@ pub fn resume_supervisor_run(
         pending_assignments: snapshot.pending_assignments,
         uncertain_assignments: snapshot.uncertain_assignments,
         gate_denial: None,
-        diagnostic: None,
+        diagnostic: retirement_diagnostic,
         final_report: Some(report),
     })
 }

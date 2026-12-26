@@ -5563,6 +5563,12 @@ fn initialize_scheduler_evidence(
     if initialization.execution_target.is_none() && !initialization.options.allow_dirty_primary {
         ensure_clean_primary(initialization.repo, initialization.execution_runtime)?;
     }
+    write_scheduler_evidence(initialization)
+}
+
+fn write_scheduler_evidence(
+    initialization: &mut SchedulerEvidenceInitialization<'_>,
+) -> Result<()> {
     write_plan_snapshot(
         initialization.artifact_writer,
         Path::new("assignments/supervisor-plan.json"),
@@ -5766,6 +5772,7 @@ fn preclaim_assessment_runtime(
         worktree_creation,
         SupervisorWorktreeCreation::Bound(_)
             | SupervisorWorktreeCreation::BoundSourceHead(_, _)
+            | SupervisorWorktreeCreation::Snapshot(_, _)
             | SupervisorWorktreeCreation::PrimaryWorktree
     ) {
         return SupervisorExecutionRuntime::NonpublishableSimulation;
@@ -5936,6 +5943,12 @@ fn prepare_supervisor_run(
         options.run_id.clone(),
         "mars-supervise",
     )?;
+    if let Some(record) = worktree_creation.primary_base_snapshot() {
+        if record.run_id != options.run_id.as_str() || options.allow_dirty_primary {
+            bail!("primary base snapshot requires its bound run and explicit snapshot admission");
+        }
+        write_primary_base_snapshot_artifact(&mut artifact_writer, record)?;
+    }
     super::helper_inventory::persist_catalog(&mut artifact_writer, &runtime_model_catalog)?;
     let preflight_spec = crate::run_ops::LaunchPreflightSpec {
         family: RunArtifactFamily::Supervise,
@@ -5953,7 +5966,7 @@ fn prepare_supervisor_run(
         &preflight_spec,
         &collision,
     )?;
-    if let Some(head) = worktree_creation.expected_source_head() {
+    if let Some(head) = worktree_creation.expected_inbox_pr_source_head() {
         artifact_writer.write_json(
             INBOX_PR_SOURCE_HEAD_MARKER,
             &InboxPrSourceHeadMarker::new(&options.run_id, head),
@@ -6185,7 +6198,7 @@ fn prepare_supervisor_run(
             artifact_writer.resume_binding()?,
             budget_ledger.report()?,
         )
-        .with_inbox_pr_source_head(worktree_creation.expected_source_head()),
+        .with_inbox_pr_source_head(worktree_creation.expected_inbox_pr_source_head()),
     )?;
     let run_dir = artifact_writer.run_dir().to_path_buf();
     let dirs = RunDirs::for_writer(&artifact_writer);
@@ -9760,6 +9773,7 @@ struct PredispatchFailureFinalization<'context, 'checkpoint> {
     runtime_model_catalog: Option<&'context RuntimeModelCatalog>,
     selection_decisions: Vec<SupervisorSelectionEvent>,
     preclaim_parked_assignment_ids: BTreeSet<String>,
+    primary_base_snapshot: Option<&'context crate::worktree::PrimaryBaseSnapshotRecord>,
 }
 
 enum SupervisorPredispatchFailure {
@@ -9786,6 +9800,7 @@ fn persist_supervisor_predispatch_failure(
         runtime_model_catalog,
         selection_decisions,
         preclaim_parked_assignment_ids,
+        primary_base_snapshot,
     } = finalization;
     let run_budget_report = budget_ledger.report()?;
     let (report_plan_file, report_run_dir) =
@@ -9795,6 +9810,11 @@ fn persist_supervisor_predispatch_failure(
         preclaim_parked_assignment_ids,
         ..CollectedAssignmentOutcomes::default()
     };
+    if let Some(record) = primary_base_snapshot {
+        collected
+            .findings
+            .push(primary_base_snapshot_evidence_finding(record));
+    }
     let (finding_message, environment_failures) = match failure {
         SupervisorPredispatchFailure::RuntimeModelCatalog(failure) => (
             "runtime model catalog preflight blocked supervisor dispatch; inspect the typed environment_failures entry"
@@ -9920,6 +9940,7 @@ fn validate_worktree_creation_contract(
     match worktree_creation {
         SupervisorWorktreeCreation::Bound(_)
         | SupervisorWorktreeCreation::BoundSourceHead(_, _)
+        | SupervisorWorktreeCreation::Snapshot(_, _)
             if execution_runtime != SupervisorExecutionRuntime::Verified =>
         {
             bail!("verified worktree creation capability requires the verified supervisor runtime")
@@ -9979,6 +10000,9 @@ fn validate_worktree_creation_contract(
     ) && runtime != SupervisorRuntime::Fake
     {
         bail!("nonpublishable-simulation worktree creation requires the Fake supervisor runtime");
+    }
+    if worktree_creation.primary_base_snapshot().is_some() && runtime == SupervisorRuntime::Fake {
+        bail!("primary base snapshot requires an external supervisor runtime");
     }
     Ok(())
 }
@@ -10090,6 +10114,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     runtime_model_catalog: RuntimeModelCatalogAcquisition,
     external_runner: &CancellableExternalRunner<'_>,
 ) -> Result<SupervisorFinalReport> {
+    let primary_base_snapshot = worktree_creation.primary_base_snapshot();
     let writable = super::plan_validation::plan_has_writable_worker_or_assignment(&loaded.plan);
     let SupervisorRunStartGuards {
         cancellation,
@@ -10180,6 +10205,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                     runtime_model_catalog: None,
                     selection_decisions,
                     preclaim_parked_assignment_ids,
+                    primary_base_snapshot,
                 },
                 SupervisorPredispatchFailure::RuntimeModelCatalog(*failure),
             );
@@ -10203,6 +10229,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 runtime_model_catalog: Some(&runtime_model_catalog),
                 selection_decisions,
                 preclaim_parked_assignment_ids,
+                primary_base_snapshot,
             },
             SupervisorPredispatchFailure::Selection(failure),
         );
@@ -10232,6 +10259,11 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         preclaim_parked_assignment_ids,
         ..CollectedAssignmentOutcomes::default()
     };
+    if let Some(record) = primary_base_snapshot {
+        collected
+            .findings
+            .push(primary_base_snapshot_evidence_finding(record));
+    }
     collected
         .selection_decisions
         .append(&mut selection_decisions);
@@ -10261,7 +10293,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         max_concurrent_children,
     ) || dynamic_expansion_eligible;
     let run_result = (|| -> Result<()> {
-        initialize_scheduler_evidence(&mut SchedulerEvidenceInitialization {
+        let mut evidence_initialization = SchedulerEvidenceInitialization {
             plan: &requested_plan,
             consultant: &consultant,
             assignment_metadata: &assignment_metadata,
@@ -10277,7 +10309,14 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             semantic_store_slot: &mut semantic_store_slot,
             orchestration_journal: &mut orchestration_journal,
             primary_run_baseline: &mut primary_run_baseline,
-        })?;
+        };
+        if let Some(record) = primary_base_snapshot {
+            crate::worktree::ensure_primary_snapshot_undiverged(&repo, record)
+                .context("primary base snapshot diverged before supervisor dispatch")?;
+            write_scheduler_evidence(&mut evidence_initialization)?;
+        } else {
+            initialize_scheduler_evidence(&mut evidence_initialization)?;
+        }
         let sync_store = sync_store_slot
             .as_ref()
             .context("supervisor sync store was not initialized")?;
@@ -10670,6 +10709,13 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             supervisor_primary_worktree_snapshot(&repo, execution_runtime),
         )
     });
+    let snapshot_divergence = primary_base_snapshot.and_then(|record| {
+        let _integrity_scope =
+            bind_worker_coordinator(current_worker_coordinator(), &ProcessCancellation::new());
+        primary_base_snapshot_divergence_finding(&repo, record)
+    });
+    let snapshot_diverged = snapshot_divergence.is_some();
+    collected.findings.extend(snapshot_divergence);
     let final_primary_integrity_failed = match final_primary_snapshot {
         Some((baseline, snapshot)) => match snapshot {
             Ok(final_snapshot) => {
@@ -10714,7 +10760,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             }
         },
         None => true,
-    };
+    } || snapshot_diverged;
     let (run_budget_report, budget_accounting_failed) = match budget_ledger.report() {
         Ok(report) => (Some(report), false),
         Err(error) => {
@@ -10823,7 +10869,10 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     let (report_plan_file, report_run_dir) =
         supervisor_report_paths(&repo, &options.plan_file, &run_dir, &options.run_id);
     let usage_complete = !collected.usage_incomplete;
-    let pause_eligible = !failed && collected.escalation_ledger.has_awaiting_human();
+    let awaiting_human = !failed && collected.escalation_ledger.has_awaiting_human();
+    // Same-run continuation requires the ordinary clean primary base. End a
+    // snapshot run at this boundary so new work must bind a new capture.
+    let pause_eligible = awaiting_human && primary_base_snapshot.is_none();
     let pause_snapshot_inputs = pause_eligible.then(|| {
         (
             collected.usage_samples.clone(),
@@ -10923,6 +10972,9 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         profile.resolved_objective_profile = plan_metadata.resolved_objective_profile.clone();
     }
     apply_execution_target_reporting(&mut final_report, plan_metadata.execution_target.as_ref());
+    if awaiting_human && primary_base_snapshot.is_some() {
+        final_report.next_safe_action = "review the unresolved escalation proposals and use a fresh snapshot run for any authorized replan".to_string();
+    }
     let resume_binding = artifact_writer.resume_binding();
     #[cfg(test)]
     let resume_binding = if take_force_degraded_checkpoint_finalization() {

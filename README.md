@@ -86,10 +86,13 @@ The durable report is `.mars/o2/runs/one-task/reports/supervisor-final.json`. `r
 
 For the complete implemented command surface, live steering, state migration, semantic coordination, and machine-global claim rules, see [Runtime, State, and Coordination Reference](docs/reference/RUNTIME_AND_STATE.md).
 
-Use `--allow-dirty-primary` only after reviewing the primary worktree's dirty
-state. The flag waives the clean-primary launch check. Runs configured with
-owner checks still refuse `--allow-dirty-primary`. Managed Worker worktrees
-start from committed state, so uncommitted changes stay in the primary worktree.
+Verified managed runs require a clean primary checkout by default.
+`--allow-dirty-primary` waives only the top-level preflight and still requires
+cleanliness for verified managed Worker creation. For a fresh isolated run,
+use `--snapshot-dirty-primary` to start Workers from captured primary working
+files while preserving the primary HEAD, index, and files. Repeat
+`--snapshot-include-untracked <PATH>` for each exact repo-relative untracked
+file to include. Git-ignored files are excluded.
 
 ### macOS Lima with Claude Code
 

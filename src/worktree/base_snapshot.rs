@@ -24,6 +24,7 @@ const MAX_RUN_ID_BYTES: usize = 64;
 const DEFAULT_MAX_CAPTURED_ENTRIES: usize = 4096;
 const DEFAULT_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ATTRIBUTES_BYTES: u64 = 1024 * 1024;
+const MAX_PRIMARY_INDEX_BYTES: usize = 64 * 1024 * 1024;
 const REGULAR_MODE: u32 = 0o100644;
 const EXECUTABLE_MODE: u32 = 0o100755;
 const GITLINK_MODE: u32 = 0o160000;
@@ -61,24 +62,41 @@ pub struct SnapshotFileFingerprint {
 pub struct PrimaryBaseSnapshotRecord {
     pub run_id: String,
     pub ref_name: String,
+    #[serde(rename = "snapshot_oid", alias = "snapshot_commit_oid")]
     pub snapshot_commit_oid: String,
+    #[serde(rename = "parent_oid", alias = "parent_commit_oid")]
     pub parent_commit_oid: String,
     pub tree_oid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_index_sha256: Option<String>,
+    #[serde(rename = "captured_paths", alias = "captured_tracked_paths")]
     pub captured_tracked_paths: Vec<PathBuf>,
+    #[serde(
+        rename = "included_untracked_paths",
+        alias = "captured_untracked_paths"
+    )]
     pub captured_untracked_paths: Vec<PathBuf>,
     pub captured_fingerprints: BTreeMap<PathBuf, SnapshotFileFingerprint>,
+}
+
+impl PrimaryBaseSnapshotRecord {
+    pub(crate) fn commit_oid(&self) -> Result<Oid> {
+        validate_snapshot_anchor(self)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrimarySnapshotDivergence {
     pub parent_head_changed: bool,
+    #[serde(default)]
+    pub primary_index_changed: bool,
     pub observed_head_oid: Option<String>,
     pub diverged_paths: Vec<PathBuf>,
 }
 
 impl PrimarySnapshotDivergence {
     pub fn is_diverged(&self) -> bool {
-        self.parent_head_changed || !self.diverged_paths.is_empty()
+        self.parent_head_changed || self.primary_index_changed || !self.diverged_paths.is_empty()
     }
 }
 
@@ -105,6 +123,7 @@ pub fn capture_primary_base_snapshot(
         "primary base snapshot ref {ref_name} already exists"
     );
     let config = repo.config()?.snapshot()?;
+    let primary_index_sha256 = primary_index_sha256(&repo)?;
     let primary_index = checked_snapshot_index(&repo, &config)?;
     let filemode = effective_filemode(&config)?;
     let head = repo
@@ -292,6 +311,7 @@ pub fn capture_primary_base_snapshot(
         snapshot_commit_oid: commit.to_string(),
         parent_commit_oid: parent.id().to_string(),
         tree_oid: tree.id().to_string(),
+        primary_index_sha256: Some(primary_index_sha256),
         captured_tracked_paths: tracked_updates.into_keys().collect(),
         captured_untracked_paths: selected_paths.into_iter().collect(),
         captured_fingerprints: fingerprints,
@@ -402,6 +422,10 @@ fn detect_primary_snapshot_divergence_in(
             diverged_paths.insert(path.clone());
         }
     }
+    let primary_index_changed = match &record.primary_index_sha256 {
+        Some(expected) => primary_index_sha256(repo)? != *expected,
+        None => false,
+    };
     workdir.verify()?;
     let observed_head_oid = match repo.head() {
         Ok(head) => Some(head.peel_to_commit()?.id().to_string()),
@@ -410,6 +434,7 @@ fn detect_primary_snapshot_divergence_in(
     };
     Ok(PrimarySnapshotDivergence {
         parent_head_changed: observed_head_oid.as_deref() != Some(&record.parent_commit_oid),
+        primary_index_changed,
         observed_head_oid,
         diverged_paths: diverged_paths.into_iter().collect(),
     })
@@ -440,6 +465,9 @@ fn ensure_primary_snapshot_undiverged_in(
                 "captured paths changed {:?}",
                 divergence.diverged_paths
             ));
+        }
+        if divergence.primary_index_changed {
+            changes.push("primary index changed".into());
         }
         bail!(
             "primary base snapshot diverged ({}). Review the primary changes and capture a new snapshot",
@@ -574,6 +602,16 @@ fn checked_snapshot_index(repo: &Repository, config: &Config) -> Result<Index> {
         "{sparse_message} (primary index contains skip-worktree entries)"
     );
     Ok(index)
+}
+
+fn primary_index_sha256(repo: &Repository) -> Result<String> {
+    let path = repo.path().join("index");
+    match crate::process_runner::read_bounded_regular_file_nofollow(&path, MAX_PRIMARY_INDEX_BYTES)
+    {
+        Ok(bytes) => Ok(sha256_hex(&bytes)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok("missing".into()),
+        Err(error) => Err(error).context("read primary index for snapshot integrity"),
+    }
 }
 
 fn check_snapshot_attribute_sources(
@@ -1032,6 +1070,15 @@ impl WorktreeManager {
         path: &Path,
         record: &PrimaryBaseSnapshotRecord,
     ) -> Result<Repository> {
+        self.materialize_snapshot_worktree(path, record, None)
+    }
+
+    pub(super) fn materialize_snapshot_worktree(
+        &self,
+        path: &Path,
+        record: &PrimaryBaseSnapshotRecord,
+        managed_branch: Option<&str>,
+    ) -> Result<Repository> {
         let expected = validate_snapshot_anchor(record)?;
         let repo = self.open_repository()?;
         let workdir = bind_workdir(&repo)?;
@@ -1064,13 +1111,17 @@ impl WorktreeManager {
             Err(error) => return Err(error).context("inspect snapshot worktree destination"),
         }
         workdir.verify()?;
-        add_detached_snapshot_worktree(workdir.path(), &path, expected)?;
+        register_snapshot_worktree(workdir.path(), &path, expected, managed_branch)?;
 
         let linked = crate::git_repository::open(&path)?;
+        let head = linked.head()?;
+        let expected_branch = managed_branch.map(|branch| format!("refs/heads/{branch}"));
+        let correct_head = match expected_branch.as_deref() {
+            Some(branch) => head.is_branch() && head.name()? == branch,
+            None => linked.head_detached()?,
+        };
         ensure!(
-            linked.is_worktree()
-                && linked.head_detached()?
-                && linked.head()?.target() == Some(expected),
+            linked.is_worktree() && correct_head && head.target() == Some(expected),
             "linked snapshot worktree {path:?} did not open at recorded commit {expected}"
         );
         let mut checkout = CheckoutBuilder::new();
@@ -1082,11 +1133,17 @@ impl WorktreeManager {
         linked.checkout_head(Some(&mut checkout)).with_context(|| {
             format!("could not populate linked snapshot worktree {path:?}. Inspect the registered worktree before retrying")
         })?;
+        drop(head);
         Ok(linked)
     }
 }
 
-fn add_detached_snapshot_worktree(workdir: &Path, path: &Path, commit: Oid) -> Result<()> {
+fn register_snapshot_worktree(
+    workdir: &Path,
+    path: &Path,
+    commit: Oid,
+    managed_branch: Option<&str>,
+) -> Result<()> {
     use crate::process_runner::{
         run_process, ContainmentPolicy, EnvironmentMode, ProcessSpec, ProcessTreeEvidence,
         StdinMode,
@@ -1101,18 +1158,24 @@ fn add_detached_snapshot_worktree(workdir: &Path, path: &Path, commit: Oid) -> R
         ("LC_ALL".to_string(), "C".to_string()),
     ]);
     let commit = commit.to_string();
-    let args = [
+    let mut args = vec![
         OsStr::new("-c"),
         OsStr::new("core.hooksPath=/dev/null"),
         OsStr::new("worktree"),
         OsStr::new("add"),
-        OsStr::new("--detach"),
         OsStr::new("--no-checkout"),
+    ];
+    let (mode, base) = match managed_branch {
+        Some(branch) => ("--lock", branch),
+        None => ("--detach", commit.as_str()),
+    };
+    args.extend([
+        OsStr::new(mode),
         OsStr::new("--"),
         path.as_os_str(),
-        OsStr::new(&commit),
-    ];
-    // Git registers the detached worktree. libgit2 then populates it with
+        OsStr::new(base),
+    ]);
+    // Git registers the worktree. libgit2 then populates it with
     // filters disabled, so the worktree gets the captured bytes verbatim.
     let output = run_process(
         ProcessSpec::direct("register snapshot worktree", git, args, workdir, 4096)
@@ -1397,6 +1460,51 @@ mod tests {
                 .tree_id()
                 .to_string()
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registers_locked_snapshot_worktree_on_exact_worker_branch() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fs::write(fixture.root.join("modified"), b"captured\r\n")?;
+        let snapshot = fixture.capture(&fixture.options())?;
+        let base = fixture.repo.find_commit(snapshot.commit_oid()?)?;
+        let branch = "mars/snapshot-worker";
+        fixture.repo.branch(branch, &base, false)?;
+        let destination = fixture.temp.path().join("snapshot-worker");
+        let worker = WorktreeManager::new(&fixture.root).materialize_snapshot_worktree(
+            &destination,
+            &snapshot,
+            Some(branch),
+        )?;
+        assert_eq!(worker.head()?.target(), Some(base.id()));
+        assert_eq!(worker.head()?.name()?, "refs/heads/mars/snapshot-worker");
+        assert_eq!(worker.index()?.write_tree()?, base.tree_id());
+        assert_eq!(fs::read(destination.join("modified"))?, b"captured\r\n");
+        let registered = fixture.repo.find_worktree("snapshot-worker")?;
+        assert!(matches!(
+            registered.is_locked()?,
+            git2::WorktreeLockStatus::Locked(_)
+        ));
+        assert_eq!(fixture.repo.head()?.target(), Some(fixture.parent));
+        Ok(())
+    }
+
+    #[test]
+    fn detects_index_only_divergence() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let path = Path::new("modified");
+        fs::write(fixture.root.join(path), b"working\n")?;
+        let snapshot = fixture.capture(&fixture.options())?;
+        let mut index = fixture.repo.index()?;
+        index.add_path(path)?;
+        index.write()?;
+        let divergence = detect_primary_snapshot_divergence(&fixture.root, &snapshot)?;
+        assert!(divergence.is_diverged());
+        assert!(divergence.primary_index_changed);
+        assert!(!divergence.parent_head_changed);
+        assert!(divergence.diverged_paths.is_empty());
         Ok(())
     }
 
