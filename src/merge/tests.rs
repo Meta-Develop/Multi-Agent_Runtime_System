@@ -4023,6 +4023,58 @@ fn assert_private_runtime_lease_boot_reclamation(kind: PrivateRuntimeKind) {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn private_runtime_drop_unlocks_lease_despite_inherited_fd() {
+    for kind in [
+        PrivateRuntimeKind::GhConfig,
+        PrivateRuntimeKind::CandidateValidation,
+    ] {
+        assert_private_runtime_drop_unlocks_lease_despite_inherited_fd(kind);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn assert_private_runtime_drop_unlocks_lease_despite_inherited_fd(kind: PrivateRuntimeKind) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = private_runtime_test_root(&temp);
+    let runtime = PrivateRuntimeDirectory::create_in_root(&root, kind).expect("reserve runtime");
+    let path = runtime.path().to_path_buf();
+
+    // Clone the lease FD to simulate a concurrent pre-exec child that inherited
+    // the open file description before O_CLOEXEC takes effect.
+    let _inherited_fd = runtime
+        .lease
+        .as_ref()
+        .expect("lease present")
+        .try_clone()
+        .expect("clone lease FD");
+
+    // Alter the boot_id so normal Drop removal is skipped (owner mismatch).
+    let other_boot = fs::read_to_string("/proc/sys/kernel/random/uuid").expect("fixture UUID");
+    let mut other_boot_owner = runtime.owner.clone();
+    assert_ne!(other_boot_owner.boot_id.as_deref(), Some(other_boot.trim()));
+    other_boot_owner.boot_id = Some(other_boot.trim().to_owned());
+    rewrite_private_runtime_owner(&path, &other_boot_owner);
+
+    // Drop the runtime while the cloned FD is still alive.
+    drop(runtime);
+    assert!(
+        path.is_dir(),
+        "directory not yet removed (boot_id mismatch)"
+    );
+
+    // The lease must have been explicitly unlocked: lease_is_held returns false
+    // even though _inherited_fd still holds the open file description.
+    let held = private_runtime_lease_is_held(&path, kind).expect("lease probe after drop");
+    assert_eq!(held, Some(false), "lease must be released after drop");
+
+    // create_in_root must reclaim the abandoned directory.
+    let _fresh = PrivateRuntimeDirectory::create_in_root(&root, kind)
+        .expect("reserve after reclaiming the unlocked lease");
+    assert!(!path.exists(), "abandoned directory must be reclaimed");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn private_runtime_reservation_recovers_from_scavenger_scan_overflow() {
     let temp = tempfile::tempdir().expect("tempdir");
     let uid = unsafe { libc::geteuid() };
