@@ -1,6 +1,7 @@
 # Managed runtime confinement, usage and identity (#693)
 
-This document describes source-pinned runtime lanes and their acceptance gates.
+This document describes managed runtime lanes (including source-pinned lanes
+where declared) and their acceptance gates.
 Offline fixtures, source inspection and successful compilation cannot establish
 selected-account provider acceptance or Linux containment on the executing host.
 Real-provider acceptance remains pending for all active lanes (Cursor, Claude
@@ -143,6 +144,8 @@ In [`capabilities.rs`](../../src/runtime_adapter/capabilities.rs),
 closed and side-effect confinement unverified. The per-launch
 `RuntimeCapabilities::ANTIGRAVITY_MANAGED` descriptor applies after verification
 of the exact immutable writable launch contract and outer confinement.
+This lane has no CLI version or binary digest pin yet. The launch contract
+fixes the argument template and permits only the executable path to differ.
 Live Linux managed writable qualification is pending.
 
 ## Gemini CLI: legacy pinned private bootstrap and wire lane
@@ -238,9 +241,10 @@ checks cover the portable source and fixtures. Linux checks cover the actual
 containment backend and its private receivers.
 
 Production acceptance for active lanes, including Antigravity CLI under #693,
-still needs an actual admitted selected-account run on the exact Linux
-host/pins, substantive confined work, authentic usage and identity observations
-with unknowns retained, command/result journal, negative path/delegation/identity
-cases, verified cancellation/cleanup, independent non-authoring review and
-parent acceptance. Gemini CLI is frozen and its fail-closed lane is retained
-for legacy maintenance and offline regression coverage.
+still needs an actual admitted selected-account run on the exact Linux host
+and any declared pins, substantive confined work, authentic usage and identity
+observations with unknowns retained, command/result journal, negative
+path/delegation/identity cases, verified cancellation/cleanup, independent
+non-authoring review and parent acceptance. Gemini CLI is frozen and its
+fail-closed lane is retained for legacy maintenance and offline regression
+coverage.

@@ -51,7 +51,9 @@ The remaining implementation and verification order is now narrower:
 5. **Cursor last.** Read-only CLI listing is implemented. Mutation remains
    blocked until the credential store and write path are `[verified-local]`.
 
-This ordering is reflected in [`ROADMAP.md`](ROADMAP.md).
+M7 tracks Cursor and packaging. The Antigravity CLI section tracks the planned
+native adapter for the active Google CLI successor and appears before
+“Beyond v1” in the [roadmap](ROADMAP.md).
 
 ## Open questions blocking implementation
 
