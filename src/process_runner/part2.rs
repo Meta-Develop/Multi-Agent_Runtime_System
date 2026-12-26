@@ -3059,6 +3059,15 @@ fn private_devpts_enabled(spec: &ProcessSpec) -> bool {
     matches!(&spec.side_effects, SideEffectConfinementProfile::ExternalCodex(profile) if profile.private_devpts)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn private_devpts_overlaps_mount(path: &Path) -> bool {
+    // The sandbox always verifies the root mount. The private mounts leave it in place.
+    path != Path::new("/")
+        && [Path::new("/dev/pts"), Path::new("/dev/ptmx")]
+            .into_iter()
+            .any(|device| path.starts_with(device) || device.starts_with(path))
+}
+
 #[cfg(target_os = "linux")]
 fn trusted_private_devpts_tool(name: &str) -> io::Result<PathBuf> {
     // Some distributions install mount setuid. The guardian verifies
@@ -3124,11 +3133,11 @@ fn build_private_devpts_command(
         .sandbox
         .as_ref()
         .ok_or_else(|| io::Error::other("private devpts requires a resolved systemd sandbox"))?;
-    if sandbox.mount_checks.iter().any(|check| {
-        [Path::new("/dev/pts"), Path::new("/dev/ptmx")]
-            .into_iter()
-            .any(|device| writable_git_projection::overlaps(&check.path, device))
-    }) {
+    if sandbox
+        .mount_checks
+        .iter()
+        .any(|check| private_devpts_overlaps_mount(&check.path))
+    {
         return Err(io::Error::other(
             "private devpts would overlap a declared sandbox mount",
         ));
