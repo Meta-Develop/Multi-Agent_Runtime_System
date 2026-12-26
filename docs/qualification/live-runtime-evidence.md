@@ -1,4 +1,4 @@
-# Live Linux Runtime Qualification Evidence (2026-12-25)
+# Live Linux Runtime Qualification Evidence (2026-12-25 to 2026-12-26)
 
 This document records bounded live Linux qualification probes executed against a
 clean `mars 0.4.0` build at commit `1ed85593` (`1ed85593500d8e1d863b2ce501b861f340e4c052`)
@@ -897,9 +897,81 @@ mars -- --runtime claude-code 'Update docs/notes.md: append one final line that 
 
 **Residual units:** `0 loaded units listed`.
 
+## 2026-12-26 Variable-Depth (#830) and Goal-Planned Gate-Correction (#1093) Live Qualification (db87ff01)
+
+The clean `linux-aarch64` build of `mars 0.4.0` at
+`db87ff0101002185877d2add1f3d0a170174145f` had SHA-256
+`3f5fb8a6938786841251ddd9a83b3741853affe75bf4a0dede103a5c312c71d8`.
+The environment included Codex CLI 0.179.0 and Claude Code 2.1.352.
+
+### Variable-depth execution (#830)
+
+The small Depth-1 task `qual-depth-830-d1` ran at `4ef90cda` in 110s
+(exit 0, `accepted=true`, `publishable=true`, `usage_complete=true`).
+The Worker used 86,115 tokens and auditors used 70,716, totaling 156,831.
+The 1,126 B candidate patch passed 5/5 unittest cases. Zero units remained.
+
+Revision `db87ff01` fixed scratch collisions between concurrent isolated
+Workers at Depth 3 and preserved multiple fatal errors. The multi-workstream
+run `qual-depth-830-r3-db87` took 723s (12m03s). Run and collect exited 0
+with `status=succeeded`, `run_lifecycle=finalized`, `success=true`,
+`usage_complete=true` and `environment_failures=[]`. The `depth_decision`
+selected `depth=3` with three coordinators and four concurrent Workers
+under `--max-concurrent-children 2 --provider-inflight-limit 4`.
+
+All three coordinators (`coordinated-planning`, `coordinated-execution-1`
+and `coordinated-execution-2`) and 9/9 independent review auditors accepted.
+**Top-level `accepted=false` and `publishable=false`** resulted solely from
+the coordinator continuation JSON using Python module names in place of
+the plan’s verbatim `semantic_modules` strings.
+
+| `process_observed` role | Model | Input | Output | Total tokens |
+| --- | --- | ---: | ---: | ---: |
+| `child_orchestrator` | `gpt-5.6-sol` | 518,294 | 22,547 | 540,841 |
+| `worker` | `gpt-5.6-sol` | 591,878 | 18,647 | 610,525 |
+| `auditor` | `gpt-6.3-astra` | 348,348 | 5,653 | 354,001 |
+| **Total** | | | | **1,505,367** |
+
+Both candidate patches applied cleanly together. All 10/10 unittest cases
+passed and zero units remained.
+
+| Patch size | SHA-256 |
+| ---: | --- |
+| 1,739 B | `faadb7d344cbb94e5b331f70182001e47479738aadfab33fa68607cf5242d41d` |
+| 1,690 B | `babf71e6420f2afb4c394d76a7af735aa70dc2762c5926b07e8f7a052a3b2b09` |
+
+### Goal-planned gate-correction recovery (#1093)
+
+For `qual-1093-recovery-claude-db87-r2` at `db87ff01`, `mars run --from-goal`
+generated `max_gate_corrections=2` with `claude-code` 2.1.352. Run and
+collect exited 0 in 336s with `status=succeeded`, `run_lifecycle=finalized`,
+`success=true`, `accepted=true`, `rejected=false`, `publishable=true` and
+`environment_failures=[]`.
+
+1. Attempt 1 recorded `parent_result=rejected` and
+   `parent_auditor_authorized_retry`. The first denial (`gate_denials[0]`)
+   recorded `family=auditor_repair`, `rejection=evidence_quality` and
+   `route=child_controller`.
+2. Attempt 2 recorded `terminal_class=self_corrected`, `correction_attempts=1`
+   and `parent_result=accepted` in `gate_correction_outcomes[0]`.
+   All 3/3 independent auditors accepted.
+
+| Observed role | Model | Input | Output | Total tokens |
+| --- | --- | ---: | ---: | ---: |
+| Worker | `claude-haiku-5-5` | 188,380 | 7,153 | 195,533 |
+| Auditor | `claude-sonnet-5-6` | 490,940 | 22,058 | 512,998 |
+| **Total** | | | | **708,531** |
+
+Conservative reconciliation retained **`usage_complete=false`** because
+the rejected lens sample from attempt 1 was incomplete. The 10,095 B
+candidate patch (SHA-256
+`b0ab72b5d4065542dbb85da26b993fd3e94a9213908485dd71467efd6c7d26b0`)
+applied cleanly, preserved frozen header lines 1–27 byte-for-byte and
+passed 33/33 unittest cases. Zero units remained.
+
 ### Qualification Boundary Summary
 
-**Qualified by this pass (`ba441f1a`, `2026-12-26`):**
+**Qualified at `ba441f1a` on 2026-12-26**
 
 - `#1222` — macOS host -> `mars-linux` Lima supervised runs (`mars run`/`mars collect` and bare-instruction dispatch) producing non-empty accepted candidates, 3/3 independent read-only auditor acceptance, Run 1 host patch/test/merge integration, and zero residual units.
 - `#1117` — macOS host support via the scripted `mars-linux` Lima bridge for Claude Code (`2.1.352`) (`mars doctor` exit `0`, supervised execution under Linux systemd confinement, 3-lens review, `mars collect`, and Run 1 host patch/test/merge gate); native Darwin writable containment remains explicitly refused (`MacOsHasNoReviewedProfile`).
@@ -907,10 +979,30 @@ mars -- --runtime claude-code 'Update docs/notes.md: append one final line that 
 - `#829` — Optimizer wired into live supervised execution (`selection_source: "automatic"`, `catalog_source: "runtime_advertised"`, role-differentiated Worker `claude-haiku-5-5` / `low` vs. Auditors `claude-sonnet-5-6` / `high`, verified execution outcome persistence in `selection-attempts/assignment-001.attempt-1.json`, and `usage_complete: true` `process_observed` usage).
 - Claude Code lane of `#693` — Live managed Claude Code `2.1.352` writable Worker and read-only auditor execution accepted by `ClaudeParentBroker` and independently reviewed under `ExternalClaude` systemd confinement.
 
-**Still open (not qualified by this pass):**
+**Additional qualifications on 2026-12-26**
 
+- #830 — Depth-1 and Depth-3 execution, with top-level acceptance and
+  publication still false for the Depth-3 candidate.
+- #1093 — Finalized goal-planned correction after auditor rejection,
+  with incomplete usage accounting for attempt 1.
+- [Vibe](vibe-worker.md) — Live writable Worker and read-only Researcher
+  (#879) and Linux loopback HTTP 429 retry and settlement (#1098).
+- [Windows 11 and WSL2](windows-wsl2.md) — Live route (#1116) and
+  stateless storage budget (#1144) at `2e5d926a`.
+- [Shared quota](shared-peer-quota.md) — Single-host `coordinator_local`
+  reservation and pre-launch exhaustion refusal (#881).
+
+**Still open**
+
+- #879 — Dated public benchmark priors with launch-bound effort.
+- #881 — Two-host SSH authoritative observer settlement. Two-host SSH
+  qualification also remains open under #717, #1107 and #1104.
+- #1119 — Clean-host installer and GUI lifecycle checks.
+- #1218 — Host-VM CAM bridge.
+- #1039 — Near-expiry Codex refresh race.
+- [DeepSeek headless](deepseek-headless.md) (#840), [Grok ACP](grok47-acp.md)
+  (#616), [lower-effort writable runs](grok-lower-effort.md) (#688) and
+  the [model-mix pilot](model-mix-pilot.md) (#631).
 - Cursor and Antigravity CLI (`agy`) lanes of `#693` — Live managed writable qualification remains unexercised (Antigravity CLI supersedes legacy/discontinued Gemini CLI per `0505c683`).
-- Live depth > 2 (`#830`) — Only Depth-1 single-workstream runs executed; multi-workstream coordinated depth > 1 not exercised in this pass.
-- Finalized live gate-correction recovery (`#1093`) — Not exercised; gate corrections recorded only as procedural bookkeeping in these runs.
 - Native Darwin writable containment — Refused (`MacOsHasNoReviewedProfile`); no change in this pass.
 - Embedded Darwin VM Phase 5v-e — Guest `AF_VSOCK` agent, seed-disk reader, cgroup/firewall runtime enforcement, host vsock bridge, production Developer ID signing/notarization, and live signed guest VM qualification remain open.

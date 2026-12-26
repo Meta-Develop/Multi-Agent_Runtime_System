@@ -8,8 +8,8 @@ for installation, account setup, and launcher arguments.
 Writable supervision with external repository state requires an explicitly
 selected worktree root: a guarded Windows-drive root under `/mnt/<drive>` or a
 Linux ext4 root. The coordinator can import a validated candidate into the
-canonical repository. Live writable execution, payload recovery and the storage
-budget still require qualification on the intended DrvFs mount.
+canonical repository. Both layouts passed live writable execution,
+candidate recovery and storage checks on 2026-12-26.
 
 ## Readiness checks
 
@@ -74,9 +74,7 @@ launch, and the guest MARS rechecks mount options, owner, mode and bind-mount
 aliases before it creates or reuses a managed worktree. `--state-dir`,
 `state_root` and the machine-global runtime root are never admitted on DrvFs.
 `renameat2` and `O_TMPFILE` remain unsupported on DrvFs, and operations that
-need them fail closed. #1144 stays open until live Windows-drive worktree
-qualification, a stateless root VHDX under 5 GiB, and live DrvFs versus ext4
-timing evidence meet its acceptance criteria. Verify the actual UID, modes and
+need them fail closed. Verify the actual UID, modes and
 Git paths in the selected guest. The quickstart documents the
 [configuration for a prepared guest](../OPERATOR_QUICKSTART.md#stateless-wsl2-storage-policy--5-gib).
 
@@ -140,8 +138,8 @@ build of the same revision installed in the guest. Use a dedicated fixture check
 Windows drive, for example `C:\fixtures\mars-qualification`, that the
 guest reaches as `/mnt/c/fixtures/mars-qualification`.
 
-Native qualification remains open until every step below passes on the
-reviewed revision. Retain the commands, outputs, exit codes and screenshots
+The 2026-12-26 receipt covers steps 1–8. Step 9 is a separate fault
+injection procedure. Retain the commands, outputs, exit codes and screenshots
 as evidence.
 
 Qualification must preserve existing state. Leave the default
@@ -338,14 +336,11 @@ Remove only that directory when qualification ends.
 
 ## Evidence and remaining qualification
 
-Qualification on a physical Windows/WSL2 host remains open. Measure DrvFs
-versus guest ext4 small-file creation and warm `git status` timings on the
-target host, and confirm guest root `statvfs` stays below the 5 GiB budget
-alongside the host VHDX allocated size. See [Storage issue evidence][storage]
-for tracking details.
+The live [route][route] and [storage][storage] criteria for #1116 and
+#1144 were satisfied at `2e5d926a`. Clean-host installer and GUI lifecycle
+checks remain under #1119. Cold and warm Cargo timings remain unmeasured.
 
-Keep Option A as the baseline. Evaluate Option A′ for `CARGO_TARGET_DIR`
-after measuring the current route. Use the
+To repeat the comparison, use the
 [bounded benchmark](../OPERATOR_QUICKSTART.md#reproducible-option-a--a-measurement)
 for small-file timings and a separately authorized, single-job Cargo check
 and build for the same benign inputs on each filesystem. Compare cold and
@@ -366,9 +361,83 @@ Windows-drive run, also record the guest mount options, the root's owner and
 mode, the `drvfs_worktree_root` warning, any fail-closed `renameat2` or
 `O_TMPFILE` refusal, and refusals for a root without `metadata` and a root with
 mode `0770`. If an existing gate refuses
-the run, retain the exact refusal. Current source diagnostics and the
-historical small-file figures leave live Windows-to-WSL execution, current
-Cargo timings, and a qualified under-budget root VHDX open.
+the run, retain the exact refusal.
+
+## 2026-12-26 native Windows 11 + WSL2 qualification (#1144, #1116)
+
+Both x86_64 release builds reported `mars 0.4.0`, `source_state=clean`
+and revision `2e5d926ad29d816cca95b8dc1507dfa6b798adc0`.
+
+| Binary | SHA-256 |
+| --- | --- |
+| Windows `mars.exe` | `f8bd1449d0af762e557aa65ae6996c1e0091dcd172e84d0f02d1f907865bd6e3` |
+| WSL2 Linux `/usr/local/bin/mars` | `aaf9cee26f47c3621e46d56a246eb54ed5fa619c1657d76dbb058848fae82ca2` |
+
+Windows passed `cargo fmt --check`, `cargo check --locked --all-targets`,
+`repository_state::` (8/8), `wsl_route::` (33/33), `first_run::` (36/36),
+`cli::setup_commands::` (15/15) and `test_mars_wsl_setup.py` (103 OK).
+
+The official `scripts/wsl/mars-wsl-setup.ps1 -Apply -ReplaceExistingMars -Json`
+installed the guest binary in a stateless Ubuntu 24.04 WSL2 distribution
+and returned `ready=true`. The guest ran systemd 255 (`255.4-1ubuntu8.19`,
+`default-hierarchy=unified`). DrvFs passed the `metadata;umask=077` check.
+A separate persistent ext4 mount held `repository_state_root` and `state_root`.
+
+### Fixes and native checks
+
+- `db87ff01` corrected `mount_roots_may_alias` to admit disjoint WSLg
+  subtree bind mounts while failing closed on possible aliases.
+- `2e5d926a` closed open `ReservedDirectory` handles before `libc::renameat`
+  on DrvFs/9p. The DrvFs-only `AT_REMOVEDIR` fallback revalidates the lock
+  before removing empty staging or reservation directories. The `safe_state`
+  tests passed on Linux (11/11) and macOS (7/7).
+
+Native steps 1–8 verified doctor parity (`ready=true`), refusal of mode
+`0770`, checkpoint ACLs, literal arguments, headless launch
+(`MainWindowHandle == 0`) and Job Object containment with `Stop-Process`.
+Cold start exited 124 at a 1s timeout and passed with 900s. Active
+scope-leader wrapper cleanup terminated `sleep 600` and exited 3.
+
+### Live worktree comparison
+
+Both runs exited 0 for run and collect with `status=succeeded`,
+`run_lifecycle=finalized`, `accepted=true`, `publishable=true` and
+`usage_complete=true`. In each case 3/3 independent auditors accepted,
+`git apply` succeeded cleanly and 5/5 unittest cases passed.
+
+1. **Guarded Windows NVMe DrvFs** (`qual-wsl-drvfs-1`, Vibe 3.2.4, 486.12s).
+   `--worktree-root /mnt/<drive>/.../worktrees/fixture` emitted
+   `drvfs_9p_repository` and `drvfs_worktree_root` warnings. The 1,197 B
+   patch had SHA-256
+   `c1548b90a10e1343055128a539c089243ecbcf82f3e053ac833b2b1d2ab74cfa`.
+   The separation guard refused a root switch on the same repository while
+   a prior worktree remained registered.
+2. **Linux ext4** (`qual-wsl-ext4-2`, 489.05s). A separate clean fixture used
+   `--worktree-root /srv/.../worktrees/fixture-ext4`. The 1,198 B patch had
+   SHA-256 `22286171844eb2129ea304126d6f346bf60498d207ceb4fc7d6f26cf3e792b2c`.
+
+| Run | Worker tokens (in / out) | Auditor tokens (in / out) | `total_usage` |
+| --- | ---: | ---: | ---: |
+| 1 | 82,064 (80,821 / 1,243) | 48,180 (46,771 / 1,409) | 130,244 |
+| 2 | 103,882 (102,203 / 1,679) | 72,127 (69,778 / 2,349) | 176,009 |
+
+DrvFs took 178× as long as ext4 for small-file creation and 491.6× as long
+for warm `git status`. Provider latency dominated supervised wall time
+(486.12s vs 489.05s). **Option A** qualifies as the default for ordinary
+supervised tasks, with canonical repositories and worktrees on Windows NVMe.
+An Option A′ scratch VHD remains opt-in for heavy Rust `CARGO_TARGET_DIR` builds.
+
+### Stateless storage budget
+
+Both measurements stayed below 5 GiB (5,368,709,120 B). Host `ext4.vhdx`
+size and allocation each remained 3,287,285,760 B (3.062 GiB), with 0 B
+growth across both runs. Zero `mars-*` systemd units remained.
+
+| Guest root `statvfs` | Bytes used | GiB |
+| --- | ---: | ---: |
+| Before | 2,576,187,392 | 2.399 |
+| After Run 1 | 2,580,160,512 | 2.403 |
+| After Run 2 | 2,586,890,240 | 2.409 |
 
 [route]: https://github.com/Meta-Develop/Multi-Agent_Runtime_System/issues/1116
 [storage]: https://github.com/Meta-Develop/Multi-Agent_Runtime_System/issues/1144

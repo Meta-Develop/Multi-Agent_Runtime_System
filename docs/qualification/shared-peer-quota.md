@@ -117,3 +117,30 @@ allowance units for the exact attempt, staging them on the authority host,
 and observing settlement with both hosts drawing from the same account.
 The operator also verifies that `dispatch_units` covers the account's limiting
 windows. Holds persist until final usage is reconciled. See [the local observer command](supervised-ssh.md#authority-local-allowance-observer).
+
+## 2026-12-26 single-host coordinator_local qualification (#881)
+
+The clean `linux-aarch64` build of `mars 0.4.0` at
+`db87ff0101002185877d2add1f3d0a170174145f` had SHA-256
+`3f5fb8a6938786841251ddd9a83b3741853affe75bf4a0dede103a5c312c71d8`.
+The runtime was Codex CLI 0.179.0.
+
+`qual-881-local-db87` used `coordinator_local` with `authority_id=7`,
+`generation=1`, `account=23`, `quota_limit=100` and `dispatch_units=5`.
+Run and collect exited 0 in 116s with `status=succeeded`, `accepted=true`,
+`publishable=true` and `usage_complete=true`. Four durable claims
+`[1, 2, 3, 4]` in `peer-quota-authority.json` reserved 20/100 units for
+one Worker and three auditors. The `process_observed` total was 156,501
+tokens (85,814 for the `gpt-6.3-astra` Worker and 70,687 for auditors).
+The 1,193 B candidate patch (SHA-256
+`6f839ddf1c18c0d946953e587832c4107fb93fd9690e350956fec8986ebea9cc`)
+passed 4/4 unittest cases. Zero systemd units remained.
+
+`qual-881-local-exh2-db87` used a fresh workspace against the same authority.
+With 80 units remaining, `dispatch_units=85` failed closed before provider
+launch (exit 1, `total_usage=null`, `usage_complete=true`). The error was
+`account quota exhausted; wait for settlement or reconcile a new quota window`.
+Reservations `[1, 2, 3, 4]` were unchanged.
+
+Two-host SSH settlement by an authoritative observer remains open under
+#881 alongside #717, #1107 and #1104.
