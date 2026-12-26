@@ -19821,11 +19821,17 @@ fn antigravity_runtime_adapter_argv_and_writable_confinement_enforce_access_mode
     let ro_argv = runtime_adapter_argv(&make_cmd(WorkspaceAccess::ReadOnly, ro_config.clone()))?;
     assert!(ro_argv.iter().any(|arg| arg == "plan"));
     assert!(ro_argv.iter().any(|arg| arg == "--sandbox"));
+    assert!(ro_argv
+        .iter()
+        .any(|arg| arg == "--dangerously-skip-permissions"));
 
     // Valid read-write + --mode accept-edits
     let rw_argv = runtime_adapter_argv(&make_cmd(WorkspaceAccess::ReadWrite, rw_config.clone()))?;
     assert!(rw_argv.iter().any(|arg| arg == "accept-edits"));
     assert!(rw_argv.iter().any(|arg| arg == "--sandbox"));
+    assert!(rw_argv
+        .iter()
+        .any(|arg| arg == "--dangerously-skip-permissions"));
 
     // A prompt larger than one argument may be, with newlines, travels on stdin only.
     let large = format!("first line\nsecond \"line\"\n{}", "x".repeat(300 * 1024));
