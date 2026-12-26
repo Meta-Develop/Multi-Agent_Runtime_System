@@ -3190,7 +3190,6 @@ fn normalize_feedback_ids(
 // prohibition and reference objects, and validation commands.
 fn fragment_target_text(text: &str) -> String {
     const VALIDATION_CLAUSES: &[&str] = &[
-        "run",
         "validate with",
         "verify with",
         "test with",
@@ -3208,9 +3207,11 @@ fn fragment_target_text(text: &str) -> String {
             let rest = &words[index..];
             let starts_validation = (index == 0
                 || matches!(words[index - 1].as_str(), "and" | "then"))
-                && VALIDATION_CLAUSES
+                && (VALIDATION_CLAUSES
                     .iter()
-                    .any(|phrase| goal_phrase_len(rest, phrase, '`').is_some());
+                    .any(|phrase| goal_phrase_len(rest, phrase, '`').is_some())
+                    || (rest[0].trim_matches('`') == "run"
+                        && validation_run_has_command(&rest[1..])));
             if starts_validation {
                 break;
             }
@@ -3223,6 +3224,43 @@ fn fragment_target_text(text: &str) -> String {
         }
     }
     targets.join(" ")
+}
+
+fn validation_run_has_command(words: &[String]) -> bool {
+    const TOOLS: &[&str] = &[
+        "cargo", "pytest", "python", "python3", "npm", "pnpm", "yarn", "node", "go", "make",
+        "just", "nix", "sh", "bash", "zsh",
+    ];
+    let starts_quote = |word: &str| word.starts_with(['`', '"', '\'']);
+    if words.first().is_some_and(|word| starts_quote(word)) {
+        return true;
+    }
+    let label_len = [
+        "the unit tests",
+        "the tests",
+        "unit tests",
+        "the checks",
+        "tests",
+        "checks",
+    ]
+    .iter()
+    .find_map(|label| goal_phrase_len(words, label, '`'))
+    .unwrap_or(0);
+    let command_index = label_len
+        + usize::from(
+            label_len > 0
+                && matches!(
+                    words.get(label_len).map(String::as_str),
+                    Some("with" | "via" | "using")
+                ),
+        );
+    words.get(command_index).is_some_and(|command| {
+        starts_quote(command)
+            || TOOLS.contains(&command.as_str())
+            || command.starts_with("scripts/")
+            || command.starts_with("./")
+            || (label_len > 0 && looks_like_repo_relative_path(command))
+    })
 }
 
 fn goal_phrase_len(words: &[String], phrase: &str, wrapper: char) -> Option<usize> {
@@ -3318,11 +3356,23 @@ fn non_edit_object_end(words: &[String], sentence: &[GoalWord<'_>]) -> Option<us
 }
 
 fn goal_object_end(words: &[String], sentence: &[GoalWord<'_>], start: usize) -> Option<usize> {
+    const MODIFIERS: &[&str] = &[
+        "the",
+        "this",
+        "that",
+        "existing",
+        "other",
+        "unrelated",
+        "remaining",
+        "file",
+        "files",
+        "directory",
+    ];
     let start = start
         + words
             .get(start..)?
             .iter()
-            .take_while(|word| matches!(word.as_str(), "the" | "file" | "files" | "directory"))
+            .take_while(|word| MODIFIERS.contains(&word.as_str()))
             .count();
     let object = sentence.get(start)?;
     if object.raw.starts_with('[') {
@@ -4405,17 +4455,25 @@ fn goal_sentences(text: &str) -> Vec<Vec<GoalWord<'_>>> {
     let mut sentences = vec![Vec::new()];
     let mut open: Option<char> = None;
     for raw in text.split_whitespace() {
-        let body = raw.trim_end_matches([',', ';', ':', '.', '!', '?']);
         let was_open = open.is_some();
-        match open {
-            Some(quote) if body.ends_with(quote) => open = None,
-            Some(_) => {}
-            None => {
-                let quote = body
-                    .chars()
-                    .next()
-                    .filter(|c| matches!(c, '`' | '\'' | '"'));
-                open = quote.filter(|quote| body.len() == 1 || !body.ends_with(*quote));
+        let mut chars = raw.char_indices();
+        while let Some((index, ch)) = chars.next() {
+            if ch == '\\' {
+                chars.next();
+                continue;
+            }
+            match open {
+                // An apostrophe within a contraction does not close a single-quoted span.
+                Some(quote)
+                    if ch == quote
+                        && (ch != '\''
+                            || !raw[index + 1..]
+                                .starts_with(|c: char| c.is_ascii_alphanumeric())) =>
+                {
+                    open = None;
+                }
+                None if matches!(ch, '`' | '"') || (ch == '\'' && index == 0) => open = Some(ch),
+                _ => {}
             }
         }
         if let Some(sentence) = sentences.last_mut() {
@@ -4837,10 +4895,7 @@ fn extract_path_tokens(text: &str, files: Option<&BTreeSet<PathBuf>>) -> Vec<Str
             insert(destination, true);
         } else if quoted || raw.is_ascii() {
             insert(raw, quoted);
-        } else if let Some(token) = normalize_path_token(raw)
-            .filter(|token| files.is_some_and(|files| files.contains(Path::new(token))))
-        {
-            // Preserve a literal Unicode filename already in the inventory.
+        } else if let Some(token) = files.and_then(|files| unicode_inventory_token(raw, files)) {
             tokens.insert(token);
         } else {
             let pieces = raw
@@ -4892,6 +4947,22 @@ fn extract_path_tokens(text: &str, files: Option<&BTreeSet<PathBuf>>) -> Vec<Str
     tokens.into_iter().collect()
 }
 
+fn unicode_inventory_token(raw: &str, files: &BTreeSet<PathBuf>) -> Option<String> {
+    let token = normalize_path_token(raw)?;
+    if files.contains(Path::new(&token)) {
+        return Some(token);
+    }
+    // Prefer the longest exact filename before an attached Japanese particle.
+    token.char_indices().rev().find_map(|(index, ch)| {
+        let path = &token[..index];
+        (matches!(
+            ch,
+            'を' | 'に' | 'で' | 'が' | 'は' | 'の' | 'へ' | 'も' | 'と'
+        ) && files.contains(Path::new(path)))
+        .then(|| path.to_string())
+    })
+}
+
 fn is_goal_apostrophe(text: &str, index: usize, ch: char) -> bool {
     text[..index]
         .chars()
@@ -4931,11 +5002,28 @@ fn credible_path_token(
     {
         return false;
     }
-    if token != "Node.js"
-        && path
-            .extension()
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(is_known_file_extension)
+    const JS_FRAMEWORK_NAMES: &[&str] = &[
+        "Node.js",
+        "Next.js",
+        "Vue.js",
+        "Nuxt.js",
+        "React.js",
+        "Express.js",
+        "Three.js",
+        "D3.js",
+        "Deno.js",
+        "Bun.js",
+    ];
+    if JS_FRAMEWORK_NAMES.contains(&token) {
+        return files.iter().any(|file| {
+            file.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(token))
+        });
+    }
+    if path
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(is_known_file_extension)
     {
         return true;
     }
@@ -5482,6 +5570,14 @@ mod tests {
             ),
             ("Make `scripts/deploy.sh` quieter!", &["scripts/deploy.sh"]),
             ("Can you fix deploy.sh", &["scripts/deploy.sh"]),
+            (
+                "Update `foo`-based logic in scripts/deploy.sh. Do not change any other file.",
+                &["scripts/deploy.sh"],
+            ),
+            (
+                r#"Update "foo\" bar"-based logic in scripts/deploy.sh."#,
+                &["scripts/deploy.sh"],
+            ),
             (
                 "Make scripts/deploy.sh more robust so that retries work.",
                 &["scripts/deploy.sh"],
@@ -9474,7 +9570,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             "Harden src/a.rs for and/or, CI/CD, input/output, true/false, yes/no, pass/fail, before/after, host/guest, and parent/child cases.",
             "Replace `.unwrap()` calls in src/a.rs.",
             "Validate config.timeout in src/a.rs.",
-            "Validate Node.js settings in src/a.rs.",
+            "Validate Node.js, Next.js, Vue.js, Nuxt.js, React.js, Express.js, Three.js, D3.js, Deno.js, and Bun.js settings in src/a.rs.",
             "Can you harden src/a.rs?",
             "Fix src/a.rs:42-50.",
             "Fix src/a.rs:42:10-50.",
@@ -9488,6 +9584,14 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             assert_goal_paths(repo, goal, &files, &["src/a.rs"])?;
         }
         assert_goal_paths(repo, "Update src/処理.rs.", &files, &["src/処理.rs"])?;
+        assert_goal_paths(repo, "src/処理.rsを修正", &files, &["src/処理.rs"])?;
+        write_file(repo, "src/Node.js", "");
+        assert_goal_paths(
+            repo,
+            "Update Node.js.",
+            &[PathBuf::from("src/Node.js")],
+            &["src/Node.js"],
+        )?;
         Ok(())
     }
 
@@ -9538,6 +9642,10 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             "Fix the bug where we don't validate input in src/a.rs.",
             "Keep the public API unchanged while hardening src/a.rs.",
             "**Do not** modify src/b.rs. Harden src/a.rs.",
+            "Harden `src/a.rs`'s guard. Do not modify src/b.rs.",
+            "Harden `src/a.rs`を修正. Do not modify src/b.rs.",
+            "Update `foo`-based logic in src/a.rs. Do not modify src/b.rs.",
+            "Update src/a.rs. Do not modify the existing src/b.rs.",
             "Do not touch scripts/. Harden src/a.rs.",
             "Don't touch src/b.rs or scripts/, and harden src/a.rs.",
             "Leave src/b.rs unchanged and harden src/a.rs.",
@@ -9710,6 +9818,35 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
                 PathBuf::from("tests/worktree_guard_cli.rs"),
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn run_clauses_require_a_command_before_excluding_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let paths = [
+            "src/a.rs",
+            "scripts/Cargo.toml",
+            "scripts/check.py",
+            "tools/check.py",
+        ];
+        for path in paths {
+            write_file(repo, path, "");
+        }
+        let files = paths.map(PathBuf::from);
+        for goal in [
+            "Harden the load and run paths in src/a.rs.",
+            "Fix the compile and run steps in src/a.rs.",
+            "Harden src/a.rs and run cargo test --lib --manifest-path scripts/Cargo.toml.",
+            "Harden src/a.rs and run python3 scripts/check.py.",
+            "Harden src/a.rs, then run the checks with ./scripts/check.py.",
+            "Harden src/a.rs then run unit tests via tools/check.py.",
+            "Harden `src/a.rs`'s guard. Run \"python3 scripts/check.py\".",
+        ] {
+            assert_goal_paths(repo, goal, &files, &["src/a.rs"])?;
+        }
         Ok(())
     }
 
