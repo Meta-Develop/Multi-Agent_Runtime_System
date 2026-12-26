@@ -10,6 +10,11 @@ For bounded live Linux probe results against `1ed85593` (Claude Code managed
 writable run, multi-workstream variable-depth planning, and Gemini CLI
 admission), see [live Linux runtime qualification evidence](live-runtime-evidence.md).
 
+**Antigravity CLI (`agy` / `RuntimeId::Antigravity`)** is the active Google CLI
+qualification track under #693. No live Linux managed writable run has passed.
+Gemini CLI live qualification is discontinued. The existing `gemini-cli` code
+is preserved in legacy maintenance with fail-closed admission.
+
 These fixtures prepare separate acceptance gates for [nested token control](nested-codex-budget.md),
 [read-only source inspection](researcher-source-input.md), a
 [lower-effort writable lane](grok-lower-effort.md),

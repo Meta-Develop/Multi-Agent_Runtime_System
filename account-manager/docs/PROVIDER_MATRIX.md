@@ -12,7 +12,7 @@ listed in each research note.
 | **Codex CLI**   | OAuth, API key        | Experimental | `add-account`, `switch-account`, `delete-account`                | Adds a manager-created stored account populated by vendor login, replaces live `auth.json` behind a restorable backup, and forgets stored copies. Local `login status` follows the replaced file `[verified-local]`; vendor acceptance of a copied credential is untested `[unknown]`.                                                                                                                                              | Empty snapshot vector. No verified numeric signal.                                                 |
 | **Grok CLI**    | OAuth, API key        | Experimental | `add-account`, `switch-account`, `delete-account`, `launch-tool` | Creates and retains a managed vendor home. Selection affects only an app-owned child by setting `GROK_HOME` and removing inherited `GROK_AUTH_PATH`; forgetting metadata does not delete the home. Those vendor environment semantics are `[verified-source]`; the local binary binding is unproven.                                                                                                                                | Empty snapshot vector. No counter observed `[verified-local]`; `models_cache.json` is `[unknown]`. |
 | **Claude Code** | OAuth, API key        | Experimental | `add-account`, `switch-account`, `delete-account`                | Isolated `claude auth login` into a managed home. Switch copies stored `claudeAiOauth` and `oauthAccount` into the live `~/.claude` pair behind a restorable backup and journal. Forgetting a stored copy does not sign out live Claude. Vendor acceptance of a copied credential is untested `[unknown]`.                                                                                                                          | Empty snapshot vector. `billingType` may supply a plan label, not utilization.                     |
-| **Gemini CLI**  | OAuth, API key        | Experimental | `add-account`, `switch-account`, `delete-account`, `launch-tool` | OAuth add is in-app Google loopback that writes an isolated `GEMINI_CLI_HOME`, including managed `oauth-personal` settings. Listing may include a read-only `gemini-cli-on-disk` OAuth row when live `oauth_creds.json` is present. Launch sets that home and `GOOGLE_GENAI_USE_GCA=true`. Forgetting OAuth metadata retains the home. API-key accounts stay in `CredentialStore`. Live `~/.gemini` file-swap remains out of scope. | Empty snapshot vector. Published limits do not establish current utilization.                      |
+| **Gemini CLI**  | OAuth, API key        | Experimental (frozen legacy) | `add-account`, `switch-account`, `delete-account`, `launch-tool` | OAuth add is in-app Google loopback that writes an isolated `GEMINI_CLI_HOME`, including managed `oauth-personal` settings. Listing may include a read-only `gemini-cli-on-disk` OAuth row when live `oauth_creds.json` is present. Launch sets that home and `GOOGLE_GENAI_USE_GCA=true`. Forgetting OAuth metadata retains the home. API-key accounts stay in `CredentialStore`. Superseded by Antigravity CLI. Live qualification is discontinued and live-home OAuth switching is out of scope. | Empty snapshot vector. Published limits do not establish current utilization.                      |
 | **Cursor**      | Unknown, API key      | Experimental | None                                                             | Read-only Cursor CLI listing through `cursor-agent status`. Browser authentication and API-key input are documented, but credential storage and switching remain unknown.                                                                                                                                                                                                                                                           | Empty snapshot vector. No verified numeric signal.                                                 |
 
 `ProviderDescriptor.capabilities` uses the wire values `add-account`,
@@ -44,9 +44,10 @@ The remaining implementation and verification order is now narrower:
 3. **Claude Code third.** Isolated add and the crash-safe two-file switch are
    implemented with the safety bar. Vendor acceptance of a copied credential
    remains untested.
-4. **Gemini CLI fourth.** The API-key path meets its M3 exit criterion.
-   Isolated-home OAuth add and read-only live listing are implemented.
-   Live-home OAuth file-swap remains unimplemented.
+4. **Antigravity CLI (`agy`) fourth.** This is the active planned Google CLI
+   successor. A native CAM adapter is still pending. Gemini CLI is frozen in
+   legacy maintenance after Google's consumer transition on 2026-06-18.
+   See [Gemini CLI research §6a](research/gemini-cli.md#6a-google-ai-pro--subscription-entitlement).
 5. **Cursor last.** Read-only CLI listing is implemented. Mutation remains
    blocked until the credential store and write path are `[verified-local]`.
 
@@ -54,10 +55,12 @@ This ordering is reflected in [`ROADMAP.md`](ROADMAP.md).
 
 ## Open questions blocking implementation
 
+The Gemini CLI legacy freeze discontinues live qualification and excludes
+live-home OAuth switching from the remaining implementation work.
+
 | Question                                                                                                                                  | Blocks                                                              |
 | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
 | Where does `cursor-agent login` persist its session?                                                                                      | Cursor add, switch, and delete                                      |
-| Is replacing Gemini `oauth_creds.json`, with coordinated `google_accounts.json` and settings state, sufficient for a next-process switch? | Gemini OAuth switching                                              |
 | Does any provider expose a verified machine-readable current-usage signal?                                                                | Provider-backed numeric rows and production `max_utilization` gates |
 | Do Claude Code and Codex CLI honour a base-URL override in plan-auth mode, or only in API-key mode?                                       | Real-agent `FR-6` verification for those tools                      |
 | Does swapping `~/.codex/auth.json` invalidate a session server-side?                                                                      | The M2 real-vendor exit criterion for Codex                         |
