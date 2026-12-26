@@ -101,11 +101,14 @@ Satisfies: `FR-1`, `FR-2` for two more providers.
 - Claude Code: surgical read-modify-write of the identity fields in
   `~/.claude.json` and `.credentials.json`, preserving `projects`,
   `mcpServers`, and machine state, atomic across both files.
-- Gemini CLI: API-key accounts via `GEMINI_API_KEY`. OAuth add is in-app
-  Google loopback writing an isolated `GEMINI_CLI_HOME`, including managed
-  `oauth-personal` settings. Listing may include a read-only live
-  `gemini-cli-on-disk` row. File-swap of the live `~/.gemini` home remains
-  out of scope.
+- Gemini CLI (frozen in legacy maintenance): API-key accounts via
+  `GEMINI_API_KEY`. OAuth add uses in-app Google loopback to write an isolated
+  `GEMINI_CLI_HOME` with managed `oauth-personal` settings. Listing may include
+  a read-only live `gemini-cli-on-disk` row. The existing API-key and isolated
+  OAuth code is preserved. The freeze ends live qualification and feature
+  development and excludes OAuth file-swapping in the live `~/.gemini` home.
+  Google transitioned consumer Gemini CLI access to Antigravity CLI on 2026-06-18.
+  See [Gemini CLI research §6a](research/gemini-cli.md#6a-google-ai-pro--subscription-entitlement).
 
 M3 is partial. Claude Code isolated add and the two-file switch are
 implemented with the safety bar: a paired backup, a durable journal with
@@ -122,7 +125,7 @@ as a read-only row. Neither path writes or swaps the live `~/.gemini` tree.
 
 **Exit criteria.** Claude Code switch preserves every machine-scoped field,
 proven by fixture diff. Gemini API-key switching works without touching a file.
-Those criteria are met. Live Gemini file-swap remains out of scope.
+Those criteria are met.
 
 ---
 
@@ -304,6 +307,12 @@ and complete a switch. Not met.
 
 ---
 
+## Antigravity CLI
+
+**Antigravity CLI (`agy`)** is the active Google CLI successor. A native CAM
+adapter is planned. MARS Desktop currently exposes Antigravity through the
+Orca Accounts UI.
+
 ## v1.0
 
 Every `FR-*` either satisfied or explicitly deferred with a recorded reason;
@@ -312,7 +321,7 @@ behaviour.
 
 ## Beyond v1
 
-Antigravity, Windsurf, GitHub Copilot, OpenCode, Aider, and Cline adapters.
+Windsurf, GitHub Copilot, OpenCode, Aider, and Cline adapters.
 Profiles that switch several tools at once. Optional encrypted export for moving
 accounts between the user's own machines. A runtime plugin system, only if a
 credible sandbox for third-party adapter code exists — see
