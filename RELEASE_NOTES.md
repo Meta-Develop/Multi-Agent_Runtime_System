@@ -14,10 +14,11 @@
   directories (Refs #879, #1098).
 
 - Qualified macOS arm64 through the `mars-linux` Lima bridge with Claude Code
-  `2.1.352` on 2026-12-26. Both goal-driven Depth-1 and bare-instruction runs
-  produced accepted, publishable candidates with complete usage reporting,
-  automatic role-specific selection from the runtime-advertised catalog, 3/3
-  independent read-only auditor accepts, and zero residual units. The goal-driven
+  `2.1.352` on 2026-12-26 at commit `ba441f1a`. Both goal-driven Depth-1 and
+  bare-instruction runs produced accepted, publishable candidates with complete
+  usage reporting, 3/3 independent read-only auditor accepts, and zero residual
+  units. The goal-driven Run 1 recorded automatic role-specific selection
+  (`selection_source: "automatic"`, `catalog_source: "runtime_advertised"`). Its
   candidate was applied, tested, and merged on the host. Claude Defects 10–13
   fixes cover stream events and usage accounting, writable Worker `Bash` and
   `journal-append`, local `count_tokens` handling, parallel `tool_use` turn
