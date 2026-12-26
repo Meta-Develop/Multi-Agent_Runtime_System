@@ -698,13 +698,21 @@ private_devpts_launcher() {
         exec "$setpriv_program" --inh-caps=-all --ambient-caps=-all --bounding-set=-all -- "$shell_program" -c "$check_script" mars-private-devpts-target "$@"
     ' mars-private-devpts-setup "$mount_program" "$setpriv_program" "$shell_program" '
         security=
+        uid_line=
         while read -r key value rest; do
             case "$key" in
+                Uid:)
+                    uid_line="$value $rest" ;;
                 CapInh:|CapPrm:|CapEff:|CapBnd:|CapAmb:|NoNewPrivs:|Seccomp:)
                     security="$security $key$value$rest" ;;
             esac
         done < /proc/self/status
-        if [ "$security" != " CapInh:0000000000000000 CapPrm:0000000000000000 CapEff:0000000000000000 CapBnd:0000000000000000 CapAmb:0000000000000000 NoNewPrivs:1 Seccomp:2" ]; then
+        case " $uid_line " in
+            *" 0 "*)
+                printf "%s\n" "mars private devpts launcher: non-root UID verification failed" >&2
+                exit 125 ;;
+        esac
+        if [ -z "$uid_line" ] || [ "$security" != " CapInh:0000000000000000 CapPrm:0000000000000000 CapEff:0000000000000000 CapBnd:0000000000000000 CapAmb:0000000000000000 NoNewPrivs:1 Seccomp:2" ]; then
             printf "%s\n" "mars private devpts launcher: capability, NoNewPrivileges or seccomp verification failed" >&2
             exit 125
         fi
