@@ -1099,3 +1099,189 @@ fn count_tokens_witness_adds_fallback_failure_for_unqualified_model() {
         summary.failures
     );
 }
+
+fn witnessed_two_calls(
+    native_events: Vec<Value>,
+    sse1_events: Vec<Value>,
+    sse2_events: Vec<Value>,
+) -> ClaudeNativeEvidence {
+    let mut evidence = collect_native_stream(&exact_stream(native_events), false);
+    let binding = broker_binding();
+    let grant = ClaudeTransportCredentialGrant::new(binding.clone(), b"fake-key".to_vec()).unwrap();
+    let mut broker = ClaudeParentBroker::new(grant);
+    broker
+        .handle_http(b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n", |_| {
+            unreachable!("local HEAD")
+        })
+        .unwrap();
+    broker
+        .handle_http(&broker_request(CLAUDE_MANAGED_PRIMARY_MODEL, &[]), |_| {
+            Ok(ClaudeBrokerUpstreamResponse {
+                status: 200,
+                content_type: "text/event-stream".to_string(),
+                body: sse(&sse1_events),
+                truncated: false,
+            })
+        })
+        .unwrap();
+    broker
+        .handle_http(&broker_request(CLAUDE_MANAGED_PRIMARY_MODEL, &[]), |_| {
+            Ok(ClaudeBrokerUpstreamResponse {
+                status: 200,
+                content_type: "text/event-stream".to_string(),
+                body: sse(&sse2_events),
+                truncated: false,
+            })
+        })
+        .unwrap();
+    let witness = broker.seal(ClaudeBrokerTerminalSeal {
+        child_exit_observed: true,
+        listener_closed: true,
+        upstream_quiescent: true,
+        interrupted: false,
+    });
+    evidence.attach_whole_call_witness(&witness, &binding);
+    evidence
+}
+
+#[test]
+fn parallel_tool_use_two_calls_passes() {
+    // 2 API messages; message 1 emits 2 distinct tool_use blocks with distinct IDs
+    // followed by 2 "user" events; num_turns=3 (user_events+1);
+    // begun_message_ids=["msg-1","msg-2"] -> passes with evidence.complete()
+    let usage1 = json!({"input_tokens":10,"cache_creation_input_tokens":5,
+        "cache_read_input_tokens":3,"output_tokens":0,
+        "cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":3}});
+    let usage2 = usage1.clone();
+    let msg1_start = json!({"type":"stream_event","session_id":"session-1","event":{
+        "type":"message_start","message":{"id":"msg-1","model":CLAUDE_MANAGED_PRIMARY_MODEL,"usage":usage1}}});
+    let msg1_delta = json!({"type":"stream_event","session_id":"session-1","event":{
+        "type":"message_delta","usage":{"output_tokens":7}}});
+    let msg1_stop = json!({"type":"stream_event","session_id":"session-1","event":{
+        "type":"message_stop"}});
+    let msg2_start = json!({"type":"stream_event","session_id":"session-1","event":{
+        "type":"message_start","message":{"id":"msg-2","model":CLAUDE_MANAGED_PRIMARY_MODEL,"usage":usage2}}});
+    let msg2_delta = json!({"type":"stream_event","session_id":"session-1","event":{
+        "type":"message_delta","usage":{"output_tokens":7}}});
+    let msg2_stop = json!({"type":"stream_event","session_id":"session-1","event":{
+        "type":"message_stop"}});
+    let native_events = vec![
+        msg1_start.clone(),
+        msg1_delta.clone(),
+        msg1_stop.clone(),
+        json!({"type":"assistant","session_id":"session-1","uuid":"uuid-1","message":{
+        "id":"msg-1","model":CLAUDE_MANAGED_PRIMARY_MODEL,
+        "content":[
+            {"type":"tool_use","id":"tu-1","name":"Edit","input":{}},
+            {"type":"tool_use","id":"tu-2","name":"Bash","input":{}}
+        ]}}),
+        json!({"type":"user","session_id":"session-1"}),
+        json!({"type":"user","session_id":"session-1"}),
+        msg2_start.clone(),
+        msg2_delta.clone(),
+        msg2_stop.clone(),
+        json!({"type":"assistant","session_id":"session-1","uuid":"uuid-2","message":{
+            "id":"msg-2","model":CLAUDE_MANAGED_PRIMARY_MODEL,"content":[]}}),
+        json!({"type":"result","subtype":"success","is_error":false,"session_id":"session-1",
+            "num_turns":3,"begun_message_ids":["msg-1","msg-2"],"result":"done",
+            "modelUsage":{(CLAUDE_MANAGED_PRIMARY_MODEL):{
+                "inputTokens":20,"cacheCreationInputTokens":10,
+                "cacheReadInputTokens":6,"outputTokens":14}}}),
+    ];
+    let evidence = witnessed_two_calls(
+        native_events,
+        vec![msg1_start, msg1_delta, msg1_stop],
+        vec![msg2_start, msg2_delta, msg2_stop],
+    );
+    assert!(evidence.complete(), "{:?}", evidence.failures);
+}
+
+#[test]
+fn excess_num_turns_without_parallel_tool_use_fails() {
+    // 1 message, 0 tool_use blocks, 0 user events, num_turns=2 -> TurnCountConflict
+    let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+    *events.last_mut().unwrap() = json!({"type":"result","subtype":"success","is_error":false,
+        "session_id":"session-1","num_turns":2,"result":"done",
+        "modelUsage":{(CLAUDE_MANAGED_PRIMARY_MODEL):{"inputTokens":10,"cacheCreationInputTokens":5,
+            "cacheReadInputTokens":3,"outputTokens":7}}});
+    let evidence = collect_native_stream(&exact_stream(events), false);
+    assert!(
+        evidence
+            .failures
+            .contains(&ClaudeCoverageFailure::TurnCountConflict),
+        "excess num_turns without parallel tool_use must fail: {:?}",
+        evidence.failures
+    );
+}
+
+#[test]
+fn unbacked_user_events_exceeding_tool_use_ids_fails() {
+    // 1 message, 0 tool_use, 2 user events, num_turns=3 -> TurnCountConflict
+    // user_events(2) <= tool_use_ids.len()(0) is false
+    let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+    let result = events.pop().unwrap();
+    events.push(json!({"type":"user","session_id":"session-1"}));
+    events.push(json!({"type":"user","session_id":"session-1"}));
+    let mut result_obj = result.clone();
+    result_obj["num_turns"] = json!(3);
+    events.push(result_obj);
+    let evidence = collect_native_stream(&exact_stream(events), false);
+    assert!(
+        evidence
+            .failures
+            .contains(&ClaudeCoverageFailure::TurnCountConflict),
+        "unbacked user events must fail: {:?}",
+        evidence.failures
+    );
+}
+
+#[test]
+fn begun_message_ids_mismatch_fails() {
+    // Wrong ID in begun_message_ids -> TurnCountConflict
+    let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+    let result = events.pop().unwrap();
+    let mut result_obj = result.clone();
+    result_obj["begun_message_ids"] = json!(["wrong-id"]);
+    events.push(result_obj);
+    let wrong_id = collect_native_stream(&exact_stream(events.clone()), false);
+    assert!(
+        wrong_id
+            .failures
+            .contains(&ClaudeCoverageFailure::TurnCountConflict),
+        "wrong begun_message_id must fail: {:?}",
+        wrong_id.failures
+    );
+
+    // Non-string entry in begun_message_ids -> TurnCountConflict
+    let mut events2 = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+    let result2 = events2.pop().unwrap();
+    let mut result_obj2 = result2.clone();
+    result_obj2["begun_message_ids"] = json!([1]);
+    events2.push(result_obj2);
+    let non_string = collect_native_stream(&exact_stream(events2), false);
+    assert!(
+        non_string
+            .failures
+            .contains(&ClaudeCoverageFailure::TurnCountConflict),
+        "non-string begun_message_ids entry must fail: {:?}",
+        non_string.failures
+    );
+}
+
+#[test]
+fn undercount_num_turns_fails() {
+    // num_turns=0 for 1 message -> TurnCountConflict
+    let mut events = identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL);
+    *events.last_mut().unwrap() = json!({"type":"result","subtype":"success","is_error":false,
+        "session_id":"session-1","num_turns":0,"result":"done",
+        "modelUsage":{(CLAUDE_MANAGED_PRIMARY_MODEL):{"inputTokens":10,"cacheCreationInputTokens":5,
+            "cacheReadInputTokens":3,"outputTokens":7}}});
+    let evidence = collect_native_stream(&exact_stream(events), false);
+    assert!(
+        evidence
+            .failures
+            .contains(&ClaudeCoverageFailure::TurnCountConflict),
+        "undercount num_turns must fail: {:?}",
+        evidence.failures
+    );
+}
