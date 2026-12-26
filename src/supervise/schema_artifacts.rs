@@ -1,4 +1,43 @@
 use super::*;
+use crate::worktree::base_snapshot::PrimaryBaseSnapshotRecord;
+
+pub(super) const PRIMARY_BASE_SNAPSHOT_ARTIFACT: &str = "reports/primary-base-snapshot.json";
+
+pub(super) fn write_primary_base_snapshot_artifact(
+    writer: &mut ArtifactRunWriter,
+    record: &PrimaryBaseSnapshotRecord,
+) -> Result<()> {
+    writer.write_json(
+        PRIMARY_BASE_SNAPSHOT_ARTIFACT,
+        record,
+        ArtifactFileDisposition::PrivateEvidence,
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn read_finalized_primary_base_snapshot(
+    repo: &Path,
+    run_id: &RunId,
+) -> Result<Option<PrimaryBaseSnapshotRecord>> {
+    let reader = ArtifactRunReader::open(repo, RunArtifactFamily::Supervise, run_id)?;
+    let relative = Path::new(PRIMARY_BASE_SNAPSHOT_ARTIFACT);
+    if !reader
+        .finalization()
+        .files
+        .iter()
+        .any(|file| file.path == relative)
+    {
+        return Ok(None);
+    }
+    let record: PrimaryBaseSnapshotRecord = serde_json::from_slice(&reader.read(relative)?)
+        .context("invalid authenticated primary base snapshot evidence")?;
+    if record.run_id != run_id.as_str() {
+        bail!("authenticated primary base snapshot belongs to a different supervise run");
+    }
+    record.commit_oid()?;
+    Ok(Some(record))
+}
 
 pub(super) fn write_plan_snapshot(
     writer: &mut ArtifactRunWriter,
@@ -720,6 +759,18 @@ fn supervisor_report_properties_value(run_lifecycle: &str) -> serde_json::Value 
           "status": review_status_schema_value(),
           "run_lifecycle": {"const": run_lifecycle},
           "evidence_only_reaudit": evidence_only_reaudit_schema_value(),
+          "primary_base_snapshot": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["snapshot_oid", "parent_oid", "ref_name", "captured_paths", "included_untracked_paths"],
+              "properties": {
+                  "snapshot_oid": {"type": "string", "pattern": "^[a-fA-F0-9]{40}$"},
+                  "parent_oid": {"type": "string", "pattern": "^[a-fA-F0-9]{40}$"},
+                  "ref_name": {"type": "string", "pattern": "^refs/mars/base-snapshots/[A-Za-z0-9_]([A-Za-z0-9_-]{0,62}[A-Za-z0-9_])?$"},
+                  "captured_paths": string_array_schema_value(),
+                  "included_untracked_paths": string_array_schema_value()
+              }
+          },
           "executable": producing_executable_schema_value(),
           "assigned_paths": path_array_schema_value(),
           "semantic_symbols": string_array_schema_value(),

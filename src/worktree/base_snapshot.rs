@@ -14,7 +14,9 @@ use git2::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
 };
@@ -24,6 +26,7 @@ const MAX_RUN_ID_BYTES: usize = 64;
 const DEFAULT_MAX_CAPTURED_ENTRIES: usize = 4096;
 const DEFAULT_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ATTRIBUTES_BYTES: u64 = 1024 * 1024;
+const MAX_PRIMARY_INDEX_BYTES: usize = 64 * 1024 * 1024;
 const REGULAR_MODE: u32 = 0o100644;
 const EXECUTABLE_MODE: u32 = 0o100755;
 const GITLINK_MODE: u32 = 0o160000;
@@ -61,24 +64,41 @@ pub struct SnapshotFileFingerprint {
 pub struct PrimaryBaseSnapshotRecord {
     pub run_id: String,
     pub ref_name: String,
+    #[serde(rename = "snapshot_oid", alias = "snapshot_commit_oid")]
     pub snapshot_commit_oid: String,
+    #[serde(rename = "parent_oid", alias = "parent_commit_oid")]
     pub parent_commit_oid: String,
     pub tree_oid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_index_sha256: Option<String>,
+    #[serde(rename = "captured_paths", alias = "captured_tracked_paths")]
     pub captured_tracked_paths: Vec<PathBuf>,
+    #[serde(
+        rename = "included_untracked_paths",
+        alias = "captured_untracked_paths"
+    )]
     pub captured_untracked_paths: Vec<PathBuf>,
     pub captured_fingerprints: BTreeMap<PathBuf, SnapshotFileFingerprint>,
+}
+
+impl PrimaryBaseSnapshotRecord {
+    pub(crate) fn commit_oid(&self) -> Result<Oid> {
+        validate_snapshot_anchor(self)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrimarySnapshotDivergence {
     pub parent_head_changed: bool,
+    #[serde(default)]
+    pub primary_index_changed: bool,
     pub observed_head_oid: Option<String>,
     pub diverged_paths: Vec<PathBuf>,
 }
 
 impl PrimarySnapshotDivergence {
     pub fn is_diverged(&self) -> bool {
-        self.parent_head_changed || !self.diverged_paths.is_empty()
+        self.parent_head_changed || self.primary_index_changed || !self.diverged_paths.is_empty()
     }
 }
 
@@ -105,6 +125,7 @@ pub fn capture_primary_base_snapshot(
         "primary base snapshot ref {ref_name} already exists"
     );
     let config = repo.config()?.snapshot()?;
+    let primary_index_sha256 = primary_index_sha256(&repo)?;
     let primary_index = checked_snapshot_index(&repo, &config)?;
     let filemode = effective_filemode(&config)?;
     let head = repo
@@ -292,6 +313,7 @@ pub fn capture_primary_base_snapshot(
         snapshot_commit_oid: commit.to_string(),
         parent_commit_oid: parent.id().to_string(),
         tree_oid: tree.id().to_string(),
+        primary_index_sha256: Some(primary_index_sha256),
         captured_tracked_paths: tracked_updates.into_keys().collect(),
         captured_untracked_paths: selected_paths.into_iter().collect(),
         captured_fingerprints: fingerprints,
@@ -402,6 +424,10 @@ fn detect_primary_snapshot_divergence_in(
             diverged_paths.insert(path.clone());
         }
     }
+    let primary_index_changed = match &record.primary_index_sha256 {
+        Some(expected) => primary_index_sha256(repo)? != *expected,
+        None => false,
+    };
     workdir.verify()?;
     let observed_head_oid = match repo.head() {
         Ok(head) => Some(head.peel_to_commit()?.id().to_string()),
@@ -410,6 +436,7 @@ fn detect_primary_snapshot_divergence_in(
     };
     Ok(PrimarySnapshotDivergence {
         parent_head_changed: observed_head_oid.as_deref() != Some(&record.parent_commit_oid),
+        primary_index_changed,
         observed_head_oid,
         diverged_paths: diverged_paths.into_iter().collect(),
     })
@@ -440,6 +467,9 @@ fn ensure_primary_snapshot_undiverged_in(
                 "captured paths changed {:?}",
                 divergence.diverged_paths
             ));
+        }
+        if divergence.primary_index_changed {
+            changes.push("primary index changed".into());
         }
         bail!(
             "primary base snapshot diverged ({}). Review the primary changes and capture a new snapshot",
@@ -498,6 +528,12 @@ fn require_snapshot_target(reference: &Reference<'_>, expected: Oid) -> Result<(
         reference.name()
     );
     Ok(())
+}
+
+pub(super) fn verify_snapshot_ref(repo: &Repository, name: &str, expected: Oid) -> Result<()> {
+    let anchor = find_snapshot_ref(repo, name)?
+        .with_context(|| format!("snapshot ref {name} is missing. Capture a new snapshot"))?;
+    require_snapshot_target(&anchor, expected)
 }
 
 fn bind_workdir(repo: &Repository) -> Result<DirectoryBindingGuard> {
@@ -574,6 +610,16 @@ fn checked_snapshot_index(repo: &Repository, config: &Config) -> Result<Index> {
         "{sparse_message} (primary index contains skip-worktree entries)"
     );
     Ok(index)
+}
+
+fn primary_index_sha256(repo: &Repository) -> Result<String> {
+    let path = repo.path().join("index");
+    match crate::process_runner::read_bounded_regular_file_nofollow(&path, MAX_PRIMARY_INDEX_BYTES)
+    {
+        Ok(bytes) => Ok(sha256_hex(&bytes)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok("missing".into()),
+        Err(error) => Err(error).context("read primary index for snapshot integrity"),
+    }
 }
 
 fn check_snapshot_attribute_sources(
@@ -1032,18 +1078,20 @@ impl WorktreeManager {
         path: &Path,
         record: &PrimaryBaseSnapshotRecord,
     ) -> Result<Repository> {
+        self.materialize_snapshot_worktree(path, record, None)
+    }
+
+    pub(super) fn materialize_snapshot_worktree(
+        &self,
+        path: &Path,
+        record: &PrimaryBaseSnapshotRecord,
+        managed_branch: Option<&str>,
+    ) -> Result<Repository> {
         let expected = validate_snapshot_anchor(record)?;
         let repo = self.open_repository()?;
         let workdir = bind_workdir(&repo)?;
-        let mut anchor_lock = repo.transaction()?;
-        anchor_lock.lock_ref(&record.ref_name)?;
-        let anchor = find_snapshot_ref(&repo, &record.ref_name)?.with_context(|| {
-            format!(
-                "snapshot ref {} is missing. Capture a new snapshot",
-                record.ref_name
-            )
-        })?;
-        require_snapshot_target(&anchor, expected)?;
+        // Workers share the anchor, so leave it unlocked during checkout.
+        verify_snapshot_ref(&repo, &record.ref_name, expected)?;
         repo.find_commit(expected)
             .context("snapshot anchor does not point to a Git commit")?;
 
@@ -1064,35 +1112,117 @@ impl WorktreeManager {
             Err(error) => return Err(error).context("inspect snapshot worktree destination"),
         }
         workdir.verify()?;
-        add_detached_snapshot_worktree(workdir.path(), &path, expected)?;
+        register_snapshot_worktree(workdir.path(), &path, expected, managed_branch)?;
 
-        let linked = crate::git_repository::open(&path)?;
-        ensure!(
-            linked.is_worktree()
-                && linked.head_detached()?
-                && linked.head()?.target() == Some(expected),
-            "linked snapshot worktree {path:?} did not open at recorded commit {expected}"
-        );
-        let mut checkout = CheckoutBuilder::new();
-        checkout
-            .safe()
-            .recreate_missing(true)
-            .overwrite_ignored(false)
-            .disable_filters(true);
-        linked.checkout_head(Some(&mut checkout)).with_context(|| {
-            format!("could not populate linked snapshot worktree {path:?}. Inspect the registered worktree before retrying")
-        })?;
-        Ok(linked)
+        let checkout_dir = DirectoryBindingGuard::bind(&path)?;
+        let materialized: Result<Repository> = (|| {
+            let linked = crate::git_repository::open(&path)?;
+            let expected_branch = managed_branch.map(|branch| format!("refs/heads/{branch}"));
+            verify_snapshot_worktree_head(&linked, &path, expected, expected_branch.as_deref())?;
+            let mut checkout = CheckoutBuilder::new();
+            checkout
+                .safe()
+                .recreate_missing(true)
+                .overwrite_ignored(false)
+                .disable_filters(true);
+            let commit = linked.find_commit(expected)?;
+            linked
+                .checkout_tree(commit.as_object(), Some(&mut checkout))
+                .with_context(|| format!("could not populate linked snapshot worktree {path:?}"))?;
+            drop(commit);
+            verify_snapshot_ref(&repo, &record.ref_name, expected)?;
+            verify_snapshot_worktree_head(&linked, &path, expected, expected_branch.as_deref())?;
+            checkout_dir.verify()?;
+            Ok(linked)
+        })();
+        let Err(error) = materialized else {
+            return materialized;
+        };
+
+        // Remove the staging checkout before managed create recovery can
+        // publish it. Recovery still owns its branch and reservations.
+        let cleanup = (|| {
+            workdir.verify()?;
+            checkout_dir.verify()?;
+            drop(checkout_dir);
+            run_snapshot_worktree_git(
+                workdir.path(),
+                &path,
+                &[
+                    OsStr::new("remove"),
+                    // A managed staging worktree is registered locked.
+                    OsStr::new("-ff"),
+                    OsStr::new("--"),
+                    path.as_os_str(),
+                ],
+                "remove",
+            )
+        })();
+        match cleanup {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(error.context(format!(
+                "could not remove the rejected snapshot worktree: {cleanup:#}"
+            ))),
+        }
     }
 }
 
-fn add_detached_snapshot_worktree(workdir: &Path, path: &Path, commit: Oid) -> Result<()> {
+fn verify_snapshot_worktree_head(
+    linked: &Repository,
+    path: &Path,
+    expected: Oid,
+    expected_branch: Option<&str>,
+) -> Result<()> {
+    let head = linked.head()?;
+    let correct_head = match expected_branch {
+        Some(branch) => head.is_branch() && head.name()? == branch,
+        None => linked.head_detached()?,
+    };
+    ensure!(
+        linked.is_worktree() && correct_head && head.target() == Some(expected),
+        "linked snapshot worktree {path:?} is not at recorded commit {expected}"
+    );
+    Ok(())
+}
+
+fn register_snapshot_worktree(
+    workdir: &Path,
+    path: &Path,
+    commit: Oid,
+    managed_branch: Option<&str>,
+) -> Result<()> {
+    let commit = commit.to_string();
+    let (mode, base) = match managed_branch {
+        Some(branch) => ("--lock", branch),
+        None => ("--detach", commit.as_str()),
+    };
+    // Git registers the worktree. libgit2 then populates it with
+    // filters disabled, so the worktree gets the captured bytes verbatim.
+    run_snapshot_worktree_git(
+        workdir,
+        path,
+        &[
+            OsStr::new("add"),
+            OsStr::new("--no-checkout"),
+            OsStr::new(mode),
+            OsStr::new("--"),
+            path.as_os_str(),
+            OsStr::new(base),
+        ],
+        "register",
+    )
+}
+
+fn run_snapshot_worktree_git(
+    workdir: &Path,
+    path: &Path,
+    args: &[&OsStr],
+    action: &str,
+) -> Result<()> {
     use crate::process_runner::{
         run_process, ContainmentPolicy, EnvironmentMode, ProcessSpec, ProcessTreeEvidence,
         StdinMode,
     };
-    use std::ffi::OsStr;
-
     let git = crate::merge::resolve_trusted_executable("git")?;
     let environment = BTreeMap::from([
         ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
@@ -1100,35 +1230,32 @@ fn add_detached_snapshot_worktree(workdir: &Path, path: &Path, commit: Oid) -> R
         ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
         ("LC_ALL".to_string(), "C".to_string()),
     ]);
-    let commit = commit.to_string();
-    let args = [
+    let prefix = [
         OsStr::new("-c"),
         OsStr::new("core.hooksPath=/dev/null"),
         OsStr::new("worktree"),
-        OsStr::new("add"),
-        OsStr::new("--detach"),
-        OsStr::new("--no-checkout"),
-        OsStr::new("--"),
-        path.as_os_str(),
-        OsStr::new(&commit),
     ];
-    // Git registers the detached worktree. libgit2 then populates it with
-    // filters disabled, so the worktree gets the captured bytes verbatim.
     let output = run_process(
-        ProcessSpec::direct("register snapshot worktree", git, args, workdir, 4096)
-            .with_environment(EnvironmentMode::ClearAndSet(environment))
-            .with_stdin(StdinMode::Null)
-            .with_timeout(Some(super::WORKTREE_STATUS_COMMAND_TIMEOUT))
-            .with_active_session_low_load()
-            .with_containment(ContainmentPolicy::TrustedBestEffort),
+        ProcessSpec::direct(
+            "git snapshot worktree",
+            git,
+            prefix.into_iter().chain(args.iter().copied()),
+            workdir,
+            4096,
+        )
+        .with_environment(EnvironmentMode::ClearAndSet(environment))
+        .with_stdin(StdinMode::Null)
+        .with_timeout(Some(super::WORKTREE_STATUS_COMMAND_TIMEOUT))
+        .with_active_session_low_load()
+        .with_containment(ContainmentPolicy::TrustedBestEffort),
     )
-    .context("run git worktree add for snapshot")?;
+    .with_context(|| format!("run Git to {action} snapshot worktree"))?;
     ensure!(
         !output.timed_out
             && output.process_error.is_none()
             && !matches!(output.process_tree, ProcessTreeEvidence::Unverified(_))
             && output.status.is_some_and(|status| status.success()),
-        "could not register snapshot worktree {path:?}. Git reported {:?}",
+        "could not {action} snapshot worktree {path:?}. Git reported {:?}",
         String::from_utf8_lossy(output.stderr.as_bytes())
     );
     Ok(())
@@ -1397,6 +1524,89 @@ mod tests {
                 .tree_id()
                 .to_string()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn materializes_two_worktrees_concurrently_from_one_snapshot() -> Result<()> {
+        use std::sync::Barrier;
+
+        let fixture = Fixture::new()?;
+        fs::write(fixture.root.join("modified"), b"captured bytes\n")?;
+        let snapshot = fixture.capture(&fixture.options())?;
+        let expected = snapshot.commit_oid()?;
+        let expected_tree = fixture.repo.find_commit(expected)?.tree_id();
+        let barrier = Barrier::new(2);
+        let root = &fixture.root;
+        let snapshot = &snapshot;
+        let barrier = &barrier;
+
+        std::thread::scope(|scope| -> Result<()> {
+            let materialize = move |path: PathBuf| -> Result<()> {
+                let manager = WorktreeManager::new(root);
+                barrier.wait();
+                let worker = manager.materialize_snapshot_worktree_for_base(&path, snapshot)?;
+                assert!(worker.head_detached()?);
+                assert_eq!(worker.head()?.target(), Some(expected));
+                assert_eq!(worker.index()?.write_tree()?, expected_tree);
+                assert_eq!(fs::read(path.join("modified"))?, b"captured bytes\n");
+                Ok(())
+            };
+            let first_path = fixture.temp.path().join("worker-a");
+            let second_path = fixture.temp.path().join("worker-b");
+            let first = scope.spawn(move || materialize(first_path));
+            let second = scope.spawn(move || materialize(second_path));
+            let first = first.join().expect("first materialization thread panicked");
+            let second = second
+                .join()
+                .expect("second materialization thread panicked");
+            first?;
+            second
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registers_locked_snapshot_worktree_on_exact_worker_branch() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fs::write(fixture.root.join("modified"), b"captured\r\n")?;
+        let snapshot = fixture.capture(&fixture.options())?;
+        let base = fixture.repo.find_commit(snapshot.commit_oid()?)?;
+        let branch = "mars/snapshot-worker";
+        fixture.repo.branch(branch, &base, false)?;
+        let destination = fixture.temp.path().join("snapshot-worker");
+        let worker = WorktreeManager::new(&fixture.root).materialize_snapshot_worktree(
+            &destination,
+            &snapshot,
+            Some(branch),
+        )?;
+        assert_eq!(worker.head()?.target(), Some(base.id()));
+        assert_eq!(worker.head()?.name()?, "refs/heads/mars/snapshot-worker");
+        assert_eq!(worker.index()?.write_tree()?, base.tree_id());
+        assert_eq!(fs::read(destination.join("modified"))?, b"captured\r\n");
+        let registered = fixture.repo.find_worktree("snapshot-worker")?;
+        assert!(matches!(
+            registered.is_locked()?,
+            git2::WorktreeLockStatus::Locked(_)
+        ));
+        assert_eq!(fixture.repo.head()?.target(), Some(fixture.parent));
+        Ok(())
+    }
+
+    #[test]
+    fn detects_index_only_divergence() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let path = Path::new("modified");
+        fs::write(fixture.root.join(path), b"working\n")?;
+        let snapshot = fixture.capture(&fixture.options())?;
+        let mut index = fixture.repo.index()?;
+        index.add_path(path)?;
+        index.write()?;
+        let divergence = detect_primary_snapshot_divergence(&fixture.root, &snapshot)?;
+        assert!(divergence.is_diverged());
+        assert!(divergence.primary_index_changed);
+        assert!(!divergence.parent_head_changed);
+        assert!(divergence.diverged_paths.is_empty());
         Ok(())
     }
 

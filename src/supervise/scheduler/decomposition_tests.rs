@@ -2598,6 +2598,7 @@ pub(super) fn test_report_construction(
         budget_degradations: Vec::new(),
         assignment_effort_bindings: Vec::new(),
         evidence_only_reaudit: None,
+        primary_base_snapshot: None,
         role_usage: BTreeMap::new(),
         review_lens_usage: Vec::new(),
         review_lens_total_usage: None,
