@@ -319,12 +319,46 @@ fn remove_directory(directory: SecureOutputRoot) -> Result<()> {
     directory
         .verify_path_identity()
         .context("staged Vibe directory identity changed before removal")?;
+    #[cfg(unix)]
+    restore_owner_directory_access(directory.path())?;
     fs::remove_dir_all(directory.path()).with_context(|| {
         format!(
             "failed to remove staged Vibe directory {}",
             directory.path().display()
         )
     })
+}
+
+/// Vibe leaves read-only directories behind (for example plugin packages under
+/// its session logs), which block recursive removal. Restore owner `u+rwx` on
+/// owned directories only. Entry types come from `symlink_metadata`, so symlinks
+/// are never followed or chmodded. Runs only after target quiescence.
+#[cfg(unix)]
+fn restore_owner_directory_access(root: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let owner = unsafe { libc::geteuid() };
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = fs::symlink_metadata(&path)
+            .with_context(|| format!("failed to inspect {}", path.display()))?;
+        if !metadata.file_type().is_dir() || metadata.uid() != owner {
+            continue;
+        }
+        let mode = metadata.permissions().mode() & 0o7777;
+        if mode & 0o700 != 0o700 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o700))
+                .with_context(|| format!("failed to restore access to {}", path.display()))?;
+        }
+        let entries =
+            fs::read_dir(&path).with_context(|| format!("failed to list {}", path.display()))?;
+        for entry in entries {
+            let entry = entry.with_context(|| format!("failed to list {}", path.display()))?;
+            pending.push(entry.path());
+        }
+    }
+    Ok(())
 }
 
 /// Journal argv is execution evidence: redacting it would change its meaning.
@@ -400,7 +434,6 @@ pub(super) fn privacy_environment(model: &str) -> Vec<(String, String)> {
         ("VIBE_ALLOWED_MODELS", &allowed),
         ("VIBE_MODELS", &models),
         ("VIBE_UTILITY_MODELS", &utility),
-        ("VIBE_TEST_DISABLE_KEYRING", "1"),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -1180,6 +1213,9 @@ pub(super) fn apply_environment_with_credential(
 ) -> Result<()> {
     apply_base_environment(staging, environment)?;
     environment.insert(CREDENTIAL_ENV.to_string(), credential.to_string());
+    // API-key mode only: in Vibe 3.2.4 this also disables the file-backed OIDC
+    // token store, so OIDC launches must not set it.
+    environment.insert("VIBE_TEST_DISABLE_KEYRING".to_string(), "1".to_string());
     Ok(())
 }
 
