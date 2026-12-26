@@ -1,5 +1,9 @@
 //! Offline tests. Only synthetic credentials and an ephemeral loopback listener.
-use super::{oidc_refresh::load, CREDENTIAL_FILE_LIMIT_BYTES, OIDC_ENTRY, OIDC_TOKENS_FILE};
+use super::{
+    load_oidc_session_from_dir,
+    oidc_refresh::{load, refresh},
+    CREDENTIAL_FILE_LIMIT_BYTES, OIDC_ENTRY, OIDC_TOKENS_FILE,
+};
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
@@ -8,11 +12,13 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::sync::{mpsc, Barrier};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ACCESS: &str = "synthetic-original-access";
 const REFRESH: &str = "synthetic+original&refresh=";
-const ID: &str = "synthetic-original-id-token";
+const CLIENT: &str = "client + test";
+const SUBJECT: &str = "synthetic-user";
+const ISSUER: &str = "https://auth.mistral.ai";
 const NEW_ACCESS: &str = "synthetic-replacement-access";
 const ROTATED: &str = "synthetic-rotated-refresh";
 
@@ -23,11 +29,22 @@ fn now() -> u64 {
         .as_secs()
 }
 
+fn claims(exp: u64) -> Value {
+    json!({"iss": ISSUER, "aud": CLIENT, "sub": SUBJECT, "exp": exp})
+}
+
+fn jwt(header: Value, payload: Value) -> String {
+    let header = URL_SAFE_NO_PAD.encode(header.to_string());
+    let payload = URL_SAFE_NO_PAD.encode(payload.to_string());
+    let signature = URL_SAFE_NO_PAD.encode("synthetic-signature");
+    format!("{header}.{payload}.{signature}")
+}
+
 fn tokens() -> Value {
     json!({
-        "version": 1, "issuer": "https://auth.mistral.ai", "client_id": "client + test",
+        "version": 1, "issuer": ISSUER, "client_id": CLIENT, "subject": SUBJECT,
         "audience": "https://api.mistral.ai", "access_token": ACCESS, "expires_at": now()+3600,
-        "id_token": ID, "id_token_expires_at": 1, "refresh_token": REFRESH,
+        "id_token": jwt(json!({"alg": "RS256"}), claims(1)), "id_token_expires_at": 1, "refresh_token": REFRESH,
         "unknown": {"nested": [1, 2]}, "nonce": "preserve-me"
     })
 }
@@ -42,9 +59,8 @@ fn fixture(document: &Value) -> Result<tempfile::TempDir> {
 }
 
 fn grant(claims: Value) -> Value {
-    let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
     json!({"access_token": NEW_ACCESS, "refresh_token": ROTATED, "expires_in": 3600,
-           "id_token": format!("e30.{payload}.synthetic-signature")})
+           "id_token": jwt(json!({"alg": "RS256"}), claims)})
 }
 
 // The scoped listener records every request, including accidental retries and
@@ -126,16 +142,21 @@ fn refreshes_either_expiry_and_preserves_envelope_and_redaction() -> Result<()> 
         let original = fs::metadata(&path)?;
         let start = now();
         let exp = start + 900;
-        let response = grant(json!({"exp": exp}));
+        let response = grant(claims(exp));
         let requests = mock(200, &response.to_string(), |url| {
             let session = load(dir.path(), url)?.unwrap();
             assert!(session.is_fresh_at(now() as f64));
             assert!(!session.is_fresh_at((exp - 30) as f64));
             for token in [NEW_ACCESS, ROTATED, response["id_token"].as_str().unwrap()] {
-                assert!(session.redaction_tokens.iter().any(|value| value == token));
+                assert!(session
+                    .redaction_tokens
+                    .0
+                    .iter()
+                    .any(|value| value == token));
             }
             assert!(!session
                 .redaction_tokens
+                .0
                 .iter()
                 .any(|value| value == REFRESH));
             Ok(())
@@ -174,7 +195,11 @@ fn refreshes_either_expiry_and_preserves_envelope_and_redaction() -> Result<()> 
 fn concurrent_stale_callers_spend_one_grant() -> Result<()> {
     let dir = fixture(&tokens())?;
     let barrier = Barrier::new(4);
-    let requests = mock(200, &grant(json!({})).to_string(), |url| {
+    let exp = now() + 900;
+    let mut payload = claims(exp);
+    payload["aud"] = json!(["other", CLIENT]);
+    payload["azp"] = json!(CLIENT);
+    let requests = mock(200, &grant(payload).to_string(), |url| {
         std::thread::scope(|scope| {
             let callers: Vec<_> = (0..4)
                 .map(|_| {
@@ -187,17 +212,90 @@ fn concurrent_stale_callers_spend_one_grant() -> Result<()> {
             for caller in callers {
                 let session = caller.join().unwrap()?.unwrap();
                 assert!(session.is_fresh_at(now() as f64));
-                assert!(session.redaction_tokens.iter().any(|s| s == ROTATED));
+                assert!(session.redaction_tokens.0.iter().any(|s| s == ROTATED));
             }
             Ok(())
         })
     })?;
     assert_eq!(requests.len(), 1);
     let stored: Value = serde_json::from_slice(&fs::read(dir.path().join(OIDC_TOKENS_FILE))?)?;
-    assert_eq!(stored["expires_at"], stored["id_token_expires_at"]);
+    assert_eq!(stored["id_token_expires_at"].as_f64(), Some(exp as f64));
     for name in [".oidc_tokens.json.refresh.lock", ".oidc_tokens.json.lock"] {
         assert_eq!(fs::metadata(dir.path().join(name))?.mode() & 0o7777, 0o600);
     }
+    Ok(())
+}
+
+#[test]
+fn concurrent_rotation_without_id_is_saved_but_not_launchable() -> Result<()> {
+    let original = tokens();
+    let dir = fixture(&original)?;
+    let path = dir.path().join(OIDC_TOKENS_FILE);
+    let before = fs::metadata(&path)?;
+    let body = json!({"access_token": NEW_ACCESS, "expires_in": 3600, "refresh_token": ROTATED});
+    let barrier = Barrier::new(4);
+    let requests = mock(200, &body.to_string(), |url| {
+        std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        // Synchronize after the stale read so every caller observes the same grant.
+                        let snapshot = load_oidc_session_from_dir(dir.path());
+                        barrier.wait();
+                        refresh(
+                            dir.path(),
+                            url,
+                            &snapshot?.unwrap().tokens,
+                            Instant::now() + Duration::from_secs(5),
+                        )
+                    })
+                })
+                .collect();
+            for caller in callers {
+                assert!(caller.join().unwrap()?.is_none());
+            }
+            Ok(())
+        })
+    })?;
+    assert_eq!(requests.len(), 1);
+    let meta = fs::metadata(&path)?;
+    assert_eq!(meta.mode() & 0o7777, 0o600);
+    assert_ne!(before.ino(), meta.ino());
+    let stored: Value = serde_json::from_slice(&fs::read(path)?)?;
+    assert_eq!(stored["access_token"], NEW_ACCESS);
+    assert_eq!(stored["refresh_token"], ROTATED);
+    assert!(stored["expires_at"].as_f64().unwrap() > now() as f64);
+    for key in ["id_token", "id_token_expires_at", "subject"] {
+        assert_eq!(stored[key], original[key]);
+    }
+    Ok(())
+}
+
+#[test]
+fn stalled_endpoint_is_bounded_by_the_refresh_deadline() -> Result<()> {
+    let dir = fixture(&tokens())?;
+    let snapshot = load_oidc_session_from_dir(dir.path())?.unwrap();
+    let path = dir.path().join(OIDC_TOKENS_FILE);
+    let before = fs::read(&path)?;
+    // Let the TCP handshake complete but never read or respond to the request.
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    listener.set_nonblocking(true)?;
+    let endpoint = format!("http://{}/oauth2/token", listener.local_addr()?);
+    let start = Instant::now();
+    let result = refresh(
+        dir.path(),
+        &endpoint,
+        &snapshot.tokens,
+        start + Duration::from_millis(250),
+    );
+    let elapsed = start.elapsed();
+    assert!(result.is_err());
+    assert!(
+        (Duration::from_millis(200)..Duration::from_secs(1)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+    listener.accept()?;
+    assert_eq!(fs::read(path)?, before);
     Ok(())
 }
 
@@ -245,6 +343,50 @@ fn invalid_issuer_or_missing_grant_never_contacts_endpoint() -> Result<()> {
 }
 
 #[test]
+fn tightens_vibe_created_refresh_lock_on_the_same_inode() -> Result<()> {
+    for mode in [0o644, 0o640, 0o664] {
+        let dir = fixture(&tokens())?;
+        let lock = dir.path().join(".oidc_tokens.json.refresh.lock");
+        fs::write(&lock, "")?;
+        fs::set_permissions(&lock, fs::Permissions::from_mode(mode))?;
+        let before = fs::metadata(&lock)?;
+        let requests = mock(200, &grant(claims(now() + 900)).to_string(), |url| {
+            assert!(load(dir.path(), url)?.is_some());
+            Ok(())
+        })?;
+        assert_eq!(requests.len(), 1);
+        let after = fs::metadata(lock)?;
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(after.mode() & 0o7777, 0o600);
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_unsafe_refresh_lock_modes_without_chmod_or_exchange() -> Result<()> {
+    let requests = mock(400, "", |url| {
+        for (dir_mode, mode) in [
+            (0o700, 0o666),
+            (0o755, 0o664),
+            (0o755, 0o620),
+            (0o700, 0o755),
+            (0o700, 0o4600),
+        ] {
+            let dir = fixture(&tokens())?;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(dir_mode))?;
+            let lock = dir.path().join(".oidc_tokens.json.refresh.lock");
+            fs::write(&lock, "")?;
+            fs::set_permissions(&lock, fs::Permissions::from_mode(mode))?;
+            assert!(load(dir.path(), url).is_err());
+            assert_eq!(fs::metadata(lock)?.mode() & 0o7777, mode);
+        }
+        Ok(())
+    })?;
+    assert!(requests.is_empty());
+    Ok(())
+}
+
+#[test]
 fn rejects_symlinks_or_unsafe_lock_permissions_before_exchange() -> Result<()> {
     let requests = mock(400, "", |url| {
         for name in [
@@ -264,7 +406,7 @@ fn rejects_symlinks_or_unsafe_lock_permissions_before_exchange() -> Result<()> {
             symlink(target, &path)?;
             assert!(load(dir.path(), url).is_err());
             assert!(path.is_symlink());
-            if name != OIDC_TOKENS_FILE {
+            if name == ".oidc_tokens.json.lock" {
                 fs::remove_file(&path)?;
                 fs::write(&path, "")?;
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
@@ -279,10 +421,11 @@ fn rejects_symlinks_or_unsafe_lock_permissions_before_exchange() -> Result<()> {
 
 #[test]
 fn failed_exchange_never_rewrites_or_discloses_secrets() -> Result<()> {
-    let echoed = json!({"error": [ACCESS, REFRESH, ID, NEW_ACCESS, ROTATED]}).to_string();
-    let mut oversized = grant(json!({})).to_string();
+    let original = tokens();
+    let id = original["id_token"].as_str().unwrap();
+    let echoed = json!({"error": [ACCESS, REFRESH, id, NEW_ACCESS, ROTATED]}).to_string();
+    let mut oversized = grant(claims(now() + 900)).to_string();
     oversized.push_str(&" ".repeat(CREDENTIAL_FILE_LIMIT_BYTES));
-    let omitted = json!({"access_token": NEW_ACCESS, "expires_in": 3600});
     let mut cases = vec![
         (400, echoed.clone()),
         (401, echoed.clone()),
@@ -290,11 +433,45 @@ fn failed_exchange_never_rewrites_or_discloses_secrets() -> Result<()> {
         (200, echoed.clone()),
         (200, format!("{{{echoed}")),
         (200, oversized),
-        (200, omitted.to_string()),
-        (200, grant(json!({"exp": 1})).to_string()),
-        (200, grant(json!({"exp": REFRESH})).to_string()),
-        (200, json!([NEW_ACCESS, 3600, ROTATED, ID]).to_string()),
+        (200, grant(claims(1)).to_string()),
+        (200, json!([NEW_ACCESS, 3600, ROTATED, id]).to_string()),
     ];
+    let payload = claims(now() + 900);
+    let mut missing_exp = payload.clone();
+    missing_exp.as_object_mut().unwrap().remove("exp");
+    cases.push((200, grant(missing_exp).to_string()));
+    for (key, value) in [
+        ("exp", json!(REFRESH)),
+        ("exp", json!(0)),
+        ("iss", json!("https://invalid.example")),
+        ("aud", json!("different-client")),
+        ("aud", json!([CLIENT, 1])),
+        ("sub", json!("other-user")),
+        ("sub", json!(" ")),
+    ] {
+        let mut invalid = payload.clone();
+        invalid[key] = value;
+        cases.push((200, grant(invalid).to_string()));
+    }
+    let mut multi = payload.clone();
+    multi["aud"] = json!([CLIENT, "other"]);
+    multi["azp"] = json!("other");
+    cases.push((200, grant(multi).to_string()));
+    let valid = jwt(json!({"alg":"RS256"}), payload.clone());
+    for invalid_id in [
+        jwt(json!([]), payload.clone()),
+        jwt(json!({}), payload.clone()),
+        jwt(json!({"alg":"NoNe"}), payload),
+        format!("%%%.{}", valid.split_once('.').unwrap().1),
+        format!("{}.%%%", valid.rsplit_once('.').unwrap().0),
+        format!("{valid}="),
+        format!("{valid}.extra"),
+        String::new(),
+    ] {
+        let mut invalid = grant(claims(now() + 900));
+        invalid["id_token"] = json!(invalid_id);
+        cases.push((200, invalid.to_string()));
+    }
     for (key, value) in [
         ("access_token", json!(" ")),
         ("access_token", json!("short")),
@@ -303,7 +480,7 @@ fn failed_exchange_never_rewrites_or_discloses_secrets() -> Result<()> {
         ("expires_in", json!(31_536_001)),
         ("expires_in", json!("NaN")),
     ] {
-        let mut invalid = grant(json!({}));
+        let mut invalid = grant(claims(now() + 900));
         invalid[key] = value;
         cases.push((200, invalid.to_string()));
     }
@@ -314,7 +491,7 @@ fn failed_exchange_never_rewrites_or_discloses_secrets() -> Result<()> {
         let requests = mock(status, &body, |url| {
             let error = load(dir.path(), url).err().context("expected refusal")?;
             let message = format!("{error:?}");
-            for secret in [ACCESS, REFRESH, ID, NEW_ACCESS, ROTATED, &body] {
+            for secret in [ACCESS, REFRESH, id, NEW_ACCESS, ROTATED, &body] {
                 assert!(!message.contains(secret));
             }
             Ok(())
@@ -322,6 +499,26 @@ fn failed_exchange_never_rewrites_or_discloses_secrets() -> Result<()> {
         assert_eq!(requests.len(), 1);
         assert!(fs::read(path)? == before);
         assert_eq!(fs::read_dir(dir.path())?.count(), 3);
+    }
+    Ok(())
+}
+
+#[test]
+fn enforces_both_stored_subject_and_prior_id_subject() -> Result<()> {
+    for field in ["subject", "id_token"] {
+        let mut original = tokens();
+        original.as_object_mut().unwrap().remove(field);
+        let dir = fixture(&original)?;
+        let path = dir.path().join(OIDC_TOKENS_FILE);
+        let before = fs::read(&path)?;
+        let mut payload = claims(now() + 900);
+        payload["sub"] = json!("different-subject");
+        let requests = mock(200, &grant(payload).to_string(), |url| {
+            assert!(load(dir.path(), url).is_err());
+            Ok(())
+        })?;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(fs::read(path)?, before);
     }
     Ok(())
 }
