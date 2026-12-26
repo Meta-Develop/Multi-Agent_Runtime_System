@@ -95,6 +95,7 @@ pub(crate) mod codex_app_server;
 mod codex_auth_writeback;
 mod codex_parent_evidence;
 
+mod antigravity;
 #[cfg(test)]
 mod deepseek_boundary_tests;
 mod deepseek_capture;
@@ -10770,6 +10771,33 @@ fn run_external_agent_runtime_inner(
         report.stdout.run_metadata.vibe_requested_model = Some(staged_vibe.evidence.model.clone());
         report.stdout.run_metadata.vibe_launch = Some(staged_vibe.evidence.clone());
     }
+    if spec.invocation == ExternalAgentInvocation::Antigravity {
+        let staged_antigravity = match output_staging.stage_antigravity_launch() {
+            Ok(staged) => staged,
+            Err(error) => {
+                report.duration_ms = duration_millis(started.elapsed());
+                record_environment_failure(
+                    &mut report,
+                    EnvironmentFailureCategory::SandboxUnavailable,
+                    Some(external_sandbox_requirement(spec.invocation)),
+                    format!("Antigravity private launch staging refused: {error:#}"),
+                );
+                return report;
+            }
+        };
+        if let Err(error) =
+            antigravity::apply_environment(staged_antigravity, &mut external_environment)
+        {
+            report.duration_ms = duration_millis(started.elapsed());
+            record_environment_failure(
+                &mut report,
+                EnvironmentFailureCategory::MissingCredential,
+                None,
+                format!("Antigravity launch environment refused: {error:#}"),
+            );
+            return report;
+        }
+    }
     #[cfg(target_os = "linux")]
     if let Some(session) = grok_session.as_ref() {
         if let Err(error) =
@@ -10900,6 +10928,13 @@ fn run_external_agent_runtime_inner(
     .and_then(|redactor| {
         if let Some(staged_vibe) = output_staging.vibe.as_ref() {
             redactor.with_vibe_oidc_tokens(staged_vibe.oidc_redaction_tokens())
+        } else {
+            Ok(redactor)
+        }
+    })
+    .and_then(|redactor| {
+        if let Some(staged) = output_staging.antigravity.as_ref() {
+            redactor.with_vibe_oidc_tokens(staged.redaction_tokens())
         } else {
             Ok(redactor)
         }
@@ -11709,6 +11744,21 @@ fn run_external_agent_runtime_inner(
             return report;
         }
     }
+    if runtime == ExternalExecutionRuntime::Verified
+        && target_spec.invocation == ExternalAgentInvocation::Antigravity
+    {
+        // Keep the projected private HOME/TMPDIR holding the staged session.
+        if let Err(error) = antigravity::seal_private_runtime_home(&mut process_spec) {
+            report.duration_ms = duration_millis(started.elapsed());
+            record_environment_failure(
+                &mut report,
+                EnvironmentFailureCategory::SandboxUnavailable,
+                Some(external_sandbox_requirement(target_spec.invocation)),
+                format!("failed to seal private Antigravity runtime directories: {error:#}"),
+            );
+            return report;
+        }
+    }
     if matches!(runtime, ExternalExecutionRuntime::Verified)
         && matches!(
             target_spec.invocation,
@@ -12020,7 +12070,10 @@ fn run_external_agent_runtime_inner(
         (process_spec, None)
     };
     // The shell directories must survive every return/panic while the target may live.
-    if !output_staging.shell_directories.is_empty() || output_staging.vibe.is_some() {
+    if !output_staging.shell_directories.is_empty()
+        || output_staging.vibe.is_some()
+        || output_staging.antigravity.is_some()
+    {
         output_staging.preserve_unquiescent = true;
     }
     report.stdout.target_launch_attempted = true;
@@ -15571,6 +15624,8 @@ struct ExternalOutputStaging {
     /// Parent-held private Vibe home, config, shell/XDG directories, and export
     /// directory. Held until target quiescence so usage is captured before cleanup.
     vibe: Option<vibe::VibeStaging>,
+    /// Parent-held private Antigravity home/tmp with the staged OAuth session.
+    antigravity: Option<antigravity::AntigravityStaging>,
     machine_global_retention: Option<ExternalMachineGlobalRetentionBinding>,
     bound_store: Option<MachineGlobalStore>,
     bound_root_reservation: Option<ReservedDirectory>,
@@ -15642,6 +15697,7 @@ impl ExternalOutputStaging {
                 codex_home: None,
                 shell_directories: Vec::new(),
                 vibe: None,
+                antigravity: None,
                 machine_global_retention: Some(binding),
                 bound_store: Some(store),
                 bound_root_reservation: Some(root_reservation),
@@ -15719,6 +15775,7 @@ impl ExternalOutputStaging {
                 codex_home: None,
                 shell_directories: Vec::new(),
                 vibe: None,
+                antigravity: None,
                 machine_global_retention: None,
                 bound_store: None,
                 bound_root_reservation: None,
@@ -15767,6 +15824,7 @@ impl ExternalOutputStaging {
             || self.codex_home.is_some()
             || !self.shell_directories.is_empty()
             || self.vibe.is_some()
+            || self.antigravity.is_some()
         {
             bail!("cannot roll back output staging after preparation or launch");
         }
@@ -15841,6 +15899,15 @@ impl ExternalOutputStaging {
         Ok(self.vibe.insert(staging))
     }
 
+    /// Stages the per-attempt private Antigravity home, tmp, and OAuth session.
+    fn stage_antigravity_launch(&mut self) -> Result<&antigravity::AntigravityStaging> {
+        if self.antigravity.is_some() {
+            bail!("private output staging already holds an Antigravity launch");
+        }
+        let staging = antigravity::stage(&mut self.root)?;
+        Ok(self.antigravity.insert(staging))
+    }
+
     /// Materializes shell state beneath the artifact root already projected into both the
     /// outer unit and Codex's inner filesystem profile. The unit RuntimeDirectory contains
     /// control files and possibly auth; it is deliberately not an inner writable root.
@@ -15913,7 +15980,7 @@ impl ExternalOutputStaging {
     }
 
     fn record_target_quiescence(&mut self, verified: bool) {
-        if !self.shell_directories.is_empty() || self.vibe.is_some() {
+        if !self.shell_directories.is_empty() || self.vibe.is_some() || self.antigravity.is_some() {
             self.preserve_unquiescent = !verified;
         }
     }
@@ -15970,6 +16037,7 @@ impl ExternalOutputStaging {
                 self.shell_directories.clear();
                 // All held Vibe paths travel with the quarantined staging root.
                 self.vibe.take();
+                self.antigravity.take();
                 self.bound_root_reservation.take();
                 self.bound_store.take();
                 self.cleanup_completed = true;
@@ -15998,6 +16066,9 @@ impl ExternalOutputStaging {
         }
         if let Some(vibe) = self.vibe.take() {
             vibe.cleanup()?;
+        }
+        if let Some(antigravity) = self.antigravity.take() {
+            antigravity.cleanup()?;
         }
         self.root.verify_path_identity()?;
         fs::remove_dir(&self.root_path).with_context(|| {
