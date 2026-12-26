@@ -4,6 +4,7 @@
 //! never reconstruct it from the yield JSON. Scheduling and recovery are separate.
 
 use super::*;
+use crate::supervise::parent_broker::strip_exact_json_fence;
 use serde::Deserialize;
 
 const MAX_YIELD_BYTES: usize = 64 * 1024;
@@ -129,7 +130,8 @@ fn validate_yield_bytes(
     {
         bail!("parent yield requires a current authored execution coordinator");
     }
-    let wire: YieldWire = serde_json::from_slice(bytes).context("invalid parent yield report")?;
+    let wire: YieldWire = serde_json::from_slice(strip_exact_json_fence(bytes))
+        .context("invalid parent yield report")?;
     let YieldOutcome::YieldWorkers = wire.outcome;
     if wire.version != 1
         || wire.run_id != run_id
@@ -198,7 +200,7 @@ pub(super) fn validate_frozen_yield_bytes(
     expected: &[ExpectedWorkerRequest],
 ) -> Result<ValidatedParentTurnYield> {
     let validated = validate_yield_bytes(bytes, run_id, parent, attempt, expected)?;
-    let wire: YieldWire = serde_json::from_slice(bytes)?;
+    let wire: YieldWire = serde_json::from_slice(strip_exact_json_fence(bytes))?;
     if wire
         .requests
         .iter()
@@ -273,6 +275,33 @@ mod tests {
             [("r1", "one"), ("r2", "two")]
         );
         Ok(())
+    }
+
+    #[test]
+    fn parent_turn_yield_accepts_only_an_exact_single_json_fence() {
+        let body = report().to_string();
+        let block = format!("```json\n{body}\n```");
+        for bytes in [block.clone(), format!("```\n{body}\n```")] {
+            for validate in [validate_yield_bytes, validate_frozen_yield_bytes] {
+                assert!(
+                    validate(bytes.as_bytes(), "run", &parent(), 1, &expected()).is_ok(),
+                    "{bytes:?}"
+                );
+            }
+        }
+        for bytes in [
+            format!("Result:\n{block}"),
+            format!("{block}\nDone."),
+            format!("```text\n{body}\n```"),
+            format!("{block}\n{block}"),
+        ] {
+            for validate in [validate_yield_bytes, validate_frozen_yield_bytes] {
+                assert!(
+                    validate(bytes.as_bytes(), "run", &parent(), 1, &expected()).is_err(),
+                    "{bytes:?}"
+                );
+            }
+        }
     }
 
     #[test]
