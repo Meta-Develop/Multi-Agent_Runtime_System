@@ -1631,8 +1631,9 @@ fn bind_worker_journal_append_operation(
     let vibe = spec.invocation == ExternalAgentInvocation::Vibe;
     let deepseek = spec.invocation == ExternalAgentInvocation::DeepSeek;
     let claude = spec.invocation == ExternalAgentInvocation::ClaudeCode;
+    let antigravity = spec.invocation == ExternalAgentInvocation::Antigravity;
     if runtime != ExternalExecutionRuntime::Verified
-        || (!codex && !grok && !vibe && !deepseek && !claude)
+        || (!codex && !grok && !vibe && !deepseek && !claude && !antigravity)
         || spec.workspace_access != WorkspaceAccess::ReadWrite
         || spec.writable_launch_target != WritableLaunchTarget::ManagedChildWorktree
         || spec
@@ -1718,16 +1719,19 @@ fn bind_worker_journal_append_operation(
         }
         None
     } else {
-        // Native Vibe/DeepSeek argv has no Codex inner filesystem rule. Keep
+        // Native Vibe/DeepSeek/Antigravity argv has no Codex inner filesystem rule. Keep
         // the exact selected argv and require its own writable confinement proof.
         spec.verified_writable_capabilities(if deepseek {
             RuntimeId::DeepSeek
+        } else if antigravity {
+            RuntimeId::Antigravity
         } else {
             RuntimeId::Vibe
         })?;
         if !matches!(
             profile,
-            Some(SideEffectConfinementProfile::ExternalCodex(_))
+            Some(SideEffectConfinementProfile::ExternalCodex(profile))
+                if !antigravity || profile.workspace_access() == WorkspaceAccess::ReadWrite
         ) || &*argv != runtime_adapter_argv(spec)?.as_slice()
         {
             bail!("native worker journal appender requires the exact qualified argv/profile");
@@ -1772,10 +1776,10 @@ fn bind_worker_journal_append_operation(
     }
     let command_prefix = binding.command_prefix()?;
     let prefix = serde_json::to_string(&command_prefix)?;
-    let examples = if codex {
+    let examples = if codex || antigravity {
         format!(
             "{}\n",
-            worker_journal_invocation_examples(&command_prefix, &spec.cwd)?
+            worker_journal_invocation_examples(&command_prefix, &spec.cwd, spec.invocation)?
         )
     } else {
         String::new()
@@ -1816,8 +1820,10 @@ fn bind_worker_journal_append_operation(
             // config after effective prompt staging, before process construction.
             SideEffectConfinementProfile::ExternalCodex(codex_profile.clone())
         }
-        Some(SideEffectConfinementProfile::ExternalCodex(codex_profile)) if deepseek => {
-            // DeepSeek receives the effective prompt on stdin. Expose only the
+        Some(SideEffectConfinementProfile::ExternalCodex(codex_profile))
+            if deepseek || antigravity =>
+        {
+            // The adapter receives the effective prompt on stdin. Expose only the
             // held appender image without changing its immutable native argv.
             SideEffectConfinementProfile::ExternalCodex(
                 codex_profile
@@ -2585,7 +2591,11 @@ impl ExternalAgentCommand {
 /// Copyable calls keep the execution tool cwd and the wrapper cwd identical.
 /// Quote each shell word separately, including paths containing apostrophes.
 #[cfg(target_os = "linux")]
-fn worker_journal_invocation_examples(prefix: &[String], cwd: &Path) -> Result<String> {
+fn worker_journal_invocation_examples(
+    prefix: &[String],
+    cwd: &Path,
+    invocation: ExternalAgentInvocation,
+) -> Result<String> {
     let cwd = cwd.to_str().context("worker journal cwd requires UTF-8")?;
     let mut base = prefix.to_vec();
     base.extend(["--cwd".into(), cwd.into(), "--auto-timestamps".into()]);
@@ -2598,14 +2608,23 @@ fn worker_journal_invocation_examples(prefix: &[String], cwd: &Path) -> Result<S
         "-lc".into(),
         "git diff --check".into(),
     ]);
-    let call = |argv: &[String]| -> Result<String> {
-        let cmd = argv
-            .iter()
+    let shell_command = |argv: &[String]| {
+        argv.iter()
             .map(|word| format!("'{}'", word.replace('\'', "'\\''")))
             .collect::<Vec<_>>()
-            .join(" ");
+            .join(" ")
+    };
+    if invocation == ExternalAgentInvocation::Antigravity {
+        return Ok(format!(
+            "- Set the run_command working directory to {} for every journal call.\n- Copyable run_command CommandLine for baseline and immediate post-edit observation (executes nothing):\n{}\n- Copyable run_command CommandLine for wrapped verification:\n{}",
+            serde_json::to_string(cwd)?,
+            shell_command(&observation),
+            shell_command(&wrapped),
+        ));
+    }
+    let call = |argv: &[String]| -> Result<String> {
         Ok(serde_json::to_string(
-            &serde_json::json!({"cmd": cmd, "workdir": cwd}),
+            &serde_json::json!({"cmd": shell_command(argv), "workdir": cwd}),
         )?)
     };
     Ok(format!(
@@ -2979,7 +2998,9 @@ mod worker_journal_append_binding_tests {
         assert!(prompt.starts_with("original prompt"));
         assert!(prompt.contains(&serde_json::to_string(&prefix).unwrap()));
         assert!(prompt.contains(&binding.helper_sha256));
-        assert!(prompt.contains(&worker_journal_invocation_examples(&prefix, &spec.cwd).unwrap()));
+        assert!(prompt.contains(
+            &worker_journal_invocation_examples(&prefix, &spec.cwd, spec.invocation).unwrap()
+        ));
         assert!(prompt
             .contains("WorkerJournalPrelaunchRejected (no command launched; journal unchanged)"));
         assert!(prompt.contains("retry that invocation ONCE through the same bound wrapper"));
@@ -3009,7 +3030,11 @@ mod worker_journal_append_binding_tests {
         fs::create_dir(&cwd)?;
         // A harmless argv recorder exercises the generated shell quoting.
         let prefix = ["/bin/sh", "-c", "printf '%s\\n' \"$@\"", "recorder"].map(str::to_owned);
-        let examples = worker_journal_invocation_examples(&prefix, &cwd)?;
+        let examples = worker_journal_invocation_examples(
+            &prefix,
+            &cwd,
+            ExternalAgentInvocation::CodexSupervisor,
+        )?;
         let lines = examples.lines().collect::<Vec<_>>();
         for (argv_line, call_line, tail) in [
             (1, 2, vec!["--observe-changes", "--", "true"]),
@@ -3235,6 +3260,278 @@ mod worker_journal_append_binding_tests {
             assert_eq!(mounted, original_profile);
             assert_eq!(argv, original_argv);
         }
+    }
+}
+
+fn verify_antigravity_mutation_target(path: &Path, cwd: &Path) -> Result<PathBuf> {
+    use crate::runtime_adapter::antigravity::verify_contained_source_path;
+
+    match fs::symlink_metadata(path) {
+        // Resolve existing entries, including symlinks with missing targets.
+        Ok(_) => verify_contained_source_path(path, cwd),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .context("Antigravity mutated path has no parent")?;
+            let name = path
+                .file_name()
+                .context("Antigravity mutated path has no file name")?;
+            Ok(verify_contained_source_path(parent, cwd)?.join(name))
+        }
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "could not inspect Antigravity mutated path {}",
+                path.display()
+            )
+        }),
+    }
+}
+
+#[cfg(test)]
+mod antigravity_capture_tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_passes_bare_and_fenced_worker_reports_through_to_schema_validation() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().canonicalize()?;
+        let model = "gemini-4-carbon-medium";
+        let spec = ExternalAgentCommand::codex(
+            "/usr/local/bin/agy",
+            &workspace,
+            workspace.join("prompt.md"),
+            workspace.join("events.jsonl"),
+            workspace.join("report.json"),
+            Duration::from_secs(30),
+        )
+        .with_runtime_adapter(
+            RuntimeId::Antigravity,
+            RuntimeAdapterConfig::defaults(RuntimeId::Antigravity)
+                .with_antigravity_writable_template(),
+        )
+        .with_model_selection(Some(model.into()), None);
+        let report = serde_json::json!({
+            "id": "worker",
+            "role": "worker",
+            "accepted": true,
+            "rejected": false,
+            "status": "succeeded",
+            "no_further_delegation": true,
+            "environment_failures": [],
+        })
+        .to_string();
+        for response in [report.clone(), format!("```json\n{report}\n```")] {
+            let stream = [
+                serde_json::json!({
+                    "event": "init",
+                    "conversation_id": "conv-worker",
+                    "init": { "model": model, "cwd": workspace }
+                }),
+                serde_json::json!({
+                    "event": "result",
+                    "result": {
+                        "conversation_id": "conv-worker",
+                        "status": "SUCCESS",
+                        "response": response
+                    }
+                }),
+            ]
+            .map(|value| value.to_string())
+            .join("\n");
+            assert_eq!(
+                runtime_adapter_captured_output(&spec, stream.as_bytes(), b"", true)?,
+                RuntimeAdapterCapturedOutput::Captured(response.into_bytes())
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_refuses_existing_and_dangling_symlink_mutation_targets_outside_worktree(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace)?;
+        let workspace = workspace.canonicalize()?;
+        let outside = temp.path().join("outside");
+        let link = workspace.join("link");
+        std::os::unix::fs::symlink(&outside, &link)?;
+        assert!(verify_antigravity_mutation_target(&link, &workspace).is_err());
+        fs::write(&outside, b"outside")?;
+        assert!(verify_antigravity_mutation_target(&link, &workspace).is_err());
+        let missing = workspace.join("deleted-file");
+        assert_eq!(
+            verify_antigravity_mutation_target(&missing, &workspace)?,
+            missing
+        );
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod antigravity_worker_journal_binding_tests {
+    use super::*;
+
+    fn fixture() -> Result<(
+        tempfile::TempDir,
+        ExternalAgentCommand,
+        ProtectedWorktreeControls,
+    )> {
+        let (temp, mut spec, controls) = worker_journal_append_binding_tests::fixture();
+        let model = "gemini-4-carbon-medium";
+        let adapter = RuntimeAdapterConfig::defaults(RuntimeId::Antigravity)
+            .with_antigravity_writable_template();
+        spec.program = adapter.binary_path().to_path_buf();
+        spec = spec
+            .with_runtime_adapter(RuntimeId::Antigravity, adapter)
+            .with_model_selection(Some(model.into()), None)
+            .with_writable_launch_target(WritableLaunchTarget::ManagedChildWorktree);
+        let grant = crate::mutation_taxonomy::admit_assignment_child_process_intent(
+            "run",
+            "worker",
+            1,
+            Path::new("codex"),
+            Some(model),
+            "antigravity-worker-duty",
+        )?;
+        spec = spec
+            .with_assignment_process_launch(AssignmentProcessLaunchKind::AssignmentChild, grant)
+            .with_writable_runtime_selection("worker", RuntimeId::Antigravity, true)?
+            .with_worktree_writable_confinement(WorktreeWritableAdmission {
+                version: WORKTREE_WRITABLE_ADMISSION_SCHEMA_VERSION,
+                assignment_id: "worker".into(),
+                attempt: 1,
+                target: WritableLaunchTarget::ManagedChildWorktree,
+                worktree: ManagedWorktreeAdmission {
+                    kind: ManagedWorktreeAdmissionKind::ManagedDisposable,
+                    worktree_id: "worker".into(),
+                },
+                claims: HeldPathClaimsAdmission {
+                    state: HeldPathClaimsAdmissionState::Held,
+                    token: 51,
+                    paths: vec![PathBuf::from("src")],
+                },
+                native_sandbox: NativeSandboxAdmission {
+                    runtime: RuntimeId::Antigravity,
+                    workspace_access: WorkspaceAccess::ReadWrite,
+                    side_effect_confinement: SideEffectConfinement::Verified,
+                },
+            });
+        Ok((temp, spec, controls))
+    }
+
+    #[test]
+    fn antigravity_admitted_worker_gets_bound_prompt_and_read_only_helper() -> Result<()> {
+        let (_temp, spec, controls) = fixture()?;
+        let original_argv = runtime_adapter_argv(&spec)?;
+        let mut argv = original_argv.clone();
+        let original_profile =
+            ExternalCodexProfile::read_write(&spec.cwd).with_antigravity_private_devpts();
+        let mut profile = Some(
+            ExternalProviderProfile::for_command(&spec, ClaudeProfileBinding::default())?.finish(),
+        );
+        assert_eq!(
+            profile,
+            Some(SideEffectConfinementProfile::ExternalCodex(
+                original_profile.clone()
+            ))
+        );
+        let mut prompt = b"original Worker prompt".to_vec();
+        let binding = bind_worker_journal_append_operation(
+            &spec,
+            &controls,
+            ExternalExecutionRuntime::Verified,
+            ExternalProgramTrust::ExplicitCustom,
+            &mut prompt,
+            &mut profile,
+            &mut argv,
+        )?
+        .context("expected admitted Antigravity journal binding")?;
+        assert_eq!(argv, original_argv);
+        assert_eq!(
+            profile,
+            Some(SideEffectConfinementProfile::ExternalCodex(
+                original_profile.with_visible_read_only_file(&binding.helper_path)
+            ))
+        );
+        let prefix = binding.command_prefix()?;
+        assert_eq!(&prefix[1..4], ["supervise", "journal-append", "--journal"]);
+        assert_eq!(
+            &prefix[5..],
+            [
+                "--device".to_owned(),
+                binding.journal.identity.device.to_string(),
+                "--inode".to_owned(),
+                binding.journal.identity.inode.to_string(),
+            ]
+        );
+        let rendered = std::str::from_utf8(&prompt)?;
+        assert!(rendered.starts_with("original Worker prompt"));
+        assert!(rendered.contains("Parent-bound Worker journal append operation"));
+        assert!(rendered.contains(&serde_json::to_string(&prefix)?));
+        assert!(rendered.contains(&binding.helper_sha256));
+        assert!(rendered.contains("run_command CommandLine"));
+        assert!(rendered.contains("'--auto-timestamps' '--observe-changes' '--' 'true'"));
+        assert!(rendered.contains("'--auto-timestamps' '--' 'bash' '-lc' 'git diff --check'"));
+        let StdinMode::Bytes(payload) = external_agent_stdin_mode(&spec, false, prompt.clone())?
+        else {
+            bail!("Antigravity must receive the effective prompt on stdin");
+        };
+        let event: serde_json::Value = serde_json::from_slice(&payload)?;
+        assert_eq!(event["message"]["content"], rendered);
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_journal_binding_refuses_unadmitted_or_substituted_launches() -> Result<()> {
+        let (_temp, spec, controls) = fixture()?;
+        let profile = Some(SideEffectConfinementProfile::ExternalCodex(
+            ExternalCodexProfile::read_write(&spec.cwd).with_antigravity_private_devpts(),
+        ));
+        let argv = runtime_adapter_argv(&spec)?;
+        let mut tampered_argv = argv.clone();
+        tampered_argv.push("--extra".into());
+        let mut unadmitted = spec.clone();
+        unadmitted.worktree_writable_confinement = None;
+        let mut read_only = spec.clone();
+        read_only.workspace_access = WorkspaceAccess::ReadOnly;
+        let read_only_profile = Some(SideEffectConfinementProfile::ExternalCodex(
+            ExternalCodexProfile::read_only(&spec.cwd),
+        ));
+        let wrong_profile = Some(SideEffectConfinementProfile::ExternalGrok(
+            ExternalGrokProfile::read_write(&spec.cwd),
+        ));
+        for (command, mut profile, mut args, expects_error) in [
+            (&spec, profile.clone(), tampered_argv, true),
+            (&spec, wrong_profile, argv.clone(), true),
+            (&spec, read_only_profile, argv.clone(), true),
+            (&unadmitted, profile.clone(), argv.clone(), true),
+            (&read_only, profile, argv, false),
+        ] {
+            let original_profile = profile.clone();
+            let original_args = args.clone();
+            let mut prompt = b"original".to_vec();
+            let binding = bind_worker_journal_append_operation(
+                command,
+                &controls,
+                ExternalExecutionRuntime::Verified,
+                ExternalProgramTrust::ExplicitCustom,
+                &mut prompt,
+                &mut profile,
+                &mut args,
+            );
+            if expects_error {
+                assert!(binding.is_err());
+            } else {
+                assert!(binding?.is_none());
+            }
+            assert_eq!(prompt, b"original");
+            assert_eq!(profile, original_profile);
+            assert_eq!(args, original_args);
+        }
+        Ok(())
     }
 }
 
@@ -6899,41 +7196,7 @@ impl ExternalAgentRun {
         parsed
             .mutated_paths
             .iter()
-            .map(|path| {
-                let target = if path.exists() {
-                    crate::runtime_adapter::antigravity::verify_contained_source_path(
-                        path,
-                        &canonical_spec_cwd,
-                    )?
-                } else {
-                    let parent = path.parent().with_context(|| {
-                        format!(
-                            "Antigravity mutated path {} has no parent directory",
-                            path.display()
-                        )
-                    })?;
-                    let canonical_parent =
-                        crate::runtime_adapter::antigravity::verify_contained_source_path(
-                            parent,
-                            &canonical_spec_cwd,
-                        )?;
-                    let file_name = path.file_name().with_context(|| {
-                        format!(
-                            "Antigravity mutated path {} has no file name",
-                            path.display()
-                        )
-                    })?;
-                    canonical_parent.join(file_name)
-                };
-                if !target.starts_with(&canonical_spec_cwd) {
-                    bail!(
-                        "Antigravity mutated path {} resolves outside workspace {}",
-                        path.display(),
-                        canonical_spec_cwd.display()
-                    );
-                }
-                Ok(target)
-            })
+            .map(|path| verify_antigravity_mutation_target(path, &canonical_spec_cwd))
             .collect()
     }
 
@@ -11162,6 +11425,7 @@ fn run_external_agent_runtime_inner(
             ExternalAgentInvocation::Vibe
                 | ExternalAgentInvocation::DeepSeek
                 | ExternalAgentInvocation::ClaudeCode
+                | ExternalAgentInvocation::Antigravity
         ) {
             // Output staging changes the pathname output argument. Authenticate
             // the original selected command, then deliver the held effective
@@ -11176,6 +11440,13 @@ fn run_external_agent_runtime_inner(
                     return report;
                 }
             };
+            if spec.invocation == ExternalAgentInvocation::Antigravity && argv != original_argv {
+                record_external_error(
+                    &mut report,
+                    "Antigravity output staging changed the immutable native argv".to_owned(),
+                );
+                return report;
+            }
             bind_worker_journal_append_operation(
                 spec,
                 &target_controls,
