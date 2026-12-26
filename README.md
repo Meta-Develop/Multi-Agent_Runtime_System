@@ -86,6 +86,21 @@ The durable report is `.mars/o2/runs/one-task/reports/supervisor-final.json`. `r
 
 For the complete implemented command surface, live steering, state migration, semantic coordination, and machine-global claim rules, see [Runtime, State, and Coordination Reference](docs/reference/RUNTIME_AND_STATE.md).
 
+Use `--allow-dirty-primary` only after reviewing the primary worktree's dirty
+state. The flag waives the clean-primary launch check. Managed Worker worktrees
+start from committed state, so uncommitted changes stay in the primary worktree.
+
+### macOS Lima with Claude Code
+
+On 2026-12-26, macOS arm64 qualified supervised execution with Claude Code
+`2.1.352` in the `mars-linux` guest. Both goal-file dispatch
+(`mars run --from-goal goal.md --runtime claude-code`) and bare-instruction
+dispatch (`mars -- --runtime claude-code '...'`) produced accepted, publishable
+candidates with complete usage reporting. See the [scripted Lima setup](docs/qualification/macos.md#scripted-lima-helpers)
+and [live qualification evidence](docs/qualification/live-runtime-evidence.md).
+Antigravity CLI, Cursor, and multi-workstream runs at depth > 2 remain pending
+live qualification.
+
 ## Repository Layout
 
 | Path | Responsibility |
