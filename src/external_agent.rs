@@ -10988,6 +10988,26 @@ fn run_external_agent_runtime_inner(
             return report;
         }
     }
+    if receives_worker_launch_settings(spec) {
+        match worker_cargo_home_setting().and_then(|home| {
+            if home != target_controls.worker_cargo_home {
+                bail!("Cargo home changed after read-only admission");
+            }
+            Ok(home)
+        }) {
+            Ok(home) => apply_worker_cargo_home(&mut external_environment, home.as_deref()),
+            Err(error) => {
+                report.duration_ms = duration_millis(started.elapsed());
+                record_environment_failure(
+                    &mut report,
+                    EnvironmentFailureCategory::ProbeFailed,
+                    None,
+                    format!("MARS_WORKER_CARGO_HOME refused: {error:#}"),
+                );
+                return report;
+            }
+        }
+    }
     if spec.invocation == ExternalAgentInvocation::DeepSeek {
         match crate::runtime_adapter::deepseek::privacy_environment(|key| std::env::var(key).ok()) {
             Ok(pairs) => {
