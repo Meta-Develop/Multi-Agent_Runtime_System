@@ -980,16 +980,24 @@ helpers mirroring the Windows WSL2 scripts (`scripts/wsl/mars-wsl-bootstrap.py` 
   channel, and records a `(boot_id, device, inode)` runtime-root identity sidecar.
   The guest release build uses one Cargo job and optimization level 1 to bound
   compilation memory on the default VM.
-  Apply also publishes the pinned Rust sysroot under `/opt/rust/toolchains`
-  and links its executables into `/usr/local/bin` for contained Workers.
-  Reapplying with `--no-build` refreshes the toolchain when guest MARS already
-  matches the source revision.
+  Apply assumes the guest user already has passwordless sudo. It pins the
+  toolchain version reported by rustup in the root-owned `/opt/rust/toolchains`
+  tree. The publication step shown by `--plan` links `cargo`, `rustc`, `rustdoc`,
+  `rustfmt`, `cargo-fmt`, `clippy-driver`, and `cargo-clippy` in the dedicated
+  root-owned `/opt/rust/bin` directory. A `--no-build` apply still runs
+  `rustup toolchain install` when guest MARS matches the source revision. This
+  can require network access if the pinned toolchain or the `clippy` or
+  `rustfmt` components are missing from the guest cache.
 - `python3 scripts/macos/mars-macos-run.py --plan|--execute --vm mars-linux --repo <guest-repo> -- <mars-args...>`
   validates guest isolation, resolved mount boundaries and path separation,
   symmetric two-manager unit clearance, and guest `mars` build identity before
-  launching `mars` inside a delegated `systemd-run --user --scope` unit. Child
-  `mars-process-*.service` containment remains owned by MARS's Linux
-  `process_runner`.
+  launching `mars` inside a delegated `systemd-run --user --scope` unit. When
+  `/opt/rust/bin` is present and passes the guest ownership and permissions
+  check, the launcher merges it into `MARS_WORKER_PATH_APPEND` for Workers and
+  executable probes and adds `/opt/rust` to the Workers' read-only roots for
+  access to the sysroot and its libraries. An unsafe publication directory
+  blocks launch. Child `mars-process-*.service` containment remains owned by
+  MARS's Linux `process_runner`.
 
 Run setup from a clean, committed MARS source checkout. Build or install the
 macOS binary from the same revision.

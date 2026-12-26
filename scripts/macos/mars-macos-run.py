@@ -39,6 +39,9 @@ RUN_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 VM_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 UNIT_PATTERNS = ('mars-macos-*', 'mars-process-*')
 SYSTEMCTL_LIST_FLAGS = ('--all', '--no-legend', '--no-pager', '--plain')
+GUEST_RUST_BIN = '/opt/rust/bin'
+WORKER_PATH_APPEND = 'MARS_WORKER_PATH_APPEND'
+WORKER_READ_ONLY_ROOTS = 'MARS_WORKER_READ_ONLY_ROOTS'
 
 
 class Refusal(ValueError):
@@ -496,6 +499,29 @@ if __name__ == '__main__':
     print(selected)
 '''
 
+GUEST_WORKER_RUST_PROBE = r'''
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+
+rust_bin = Path(sys.argv[1])
+try:
+    rust_bin.lstat()
+except FileNotFoundError:
+    rust_present = False
+else:
+    rust_present = True
+    # Refuse aliases and writable ancestors as well as an unsafe bin directory.
+    for path in (rust_bin, *rust_bin.parents):
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            sys.exit(f'unsafe guest Rust tool directory: {path}')
+
+print(json.dumps([rust_present, *(os.environ.get(key, '') for key in sys.argv[2:])]))
+'''
+
 SCOPE_SCRIPT = '''set -eu
 umask 077
 uid=$(/usr/bin/id -u)
@@ -509,6 +535,12 @@ export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 unit=$1
 repo=$2
 shift 2
+while :; do
+    case ${1-} in
+        MARS_WORKER_PATH_APPEND=*|MARS_WORKER_READ_ONLY_ROOTS=*) export "$1"; shift ;;
+        *) break ;;
+    esac
+done
 exec /usr/bin/systemd-run --user --scope --expand-environment=no --unit="$unit" --quiet -p Delegate=yes --working-directory="$repo" -- "$@"
 '''
 
@@ -668,6 +700,33 @@ def resolve_guest_mars(vm, repo, run):
     return executable(re.sub(r'\r?\n\Z', '', result.stdout))
 
 
+def guest_worker_settings(vm, run, env):
+    keys = (WORKER_PATH_APPEND, WORKER_READ_ONLY_ROOTS)
+    result = run(lima_shell_prefix(vm, '/') +
+                 ['/usr/bin/python3', '-I', '-c', GUEST_WORKER_RUST_PROBE, GUEST_RUST_BIN, *keys],
+                 capture=True, timeout=15)
+    require(result.returncode == 0 and isinstance(result.stdout, str),
+            'Guest Rust publication check failed: ' + (result.stderr or 'unknown').strip())
+    settings = json.loads(result.stdout)
+    require(isinstance(settings, list) and len(settings) == 3 and type(settings[0]) is bool
+            and all(isinstance(value, str) for value in settings[1:]),
+            'Guest Rust publication check returned invalid settings')
+    rust_present, path, roots = settings
+    # The isolated views need the symlink targets and libraries as well as bin.
+    rust_root = os.path.dirname(GUEST_RUST_BIN)
+    assignments = []
+    for key, guest_value, host_value, default in (
+        (WORKER_PATH_APPEND, path, env.get(WORKER_PATH_APPEND, ''), GUEST_RUST_BIN),
+        (WORKER_READ_ONLY_ROOTS, roots, '', rust_root),
+    ):
+        if rust_present or host_value:
+            values = (guest_value, host_value, default if rust_present else '')
+            entries = dict.fromkeys(entry for value in values if value for entry in value.split(':'))
+            require('' not in entries, f'{key} contains an empty path entry')
+            assignments.append(f'{key}=' + ':'.join(entries))
+    return assignments
+
+
 def version_identity(value):
     require(isinstance(value, str) and 0 < len(value) <= 4096,
             'MARS version is missing or too long')
@@ -811,15 +870,16 @@ def needs_delegated_scope(arguments):
             and not is_strict_help_invocation(arguments))
 
 
-def launch_command(vm, repo, mars, arguments, state_dir=None, scope_unit=None):
+def launch_command(vm, repo, mars, arguments, state_dir=None, scope_unit=None, worker_settings=()):
     prefix = lima_shell_prefix(vm, repo)
     global_arguments = [] if state_dir is None else ['--state-dir', state_dir]
+    guest_command = [mars] + global_arguments + arguments
     if needs_delegated_scope(arguments):
         role = 'doctor' if arguments[:1] == ['doctor'] else 'run'
         unit = scope_unit or make_scope_unit(role)
         return prefix + ['/bin/sh', '-c', SCOPE_SCRIPT, 'mars-macos-run',
-                         unit, repo, mars] + global_arguments + arguments
-    return prefix + [mars] + global_arguments + arguments
+                         unit, repo, *worker_settings] + guest_command
+    return prefix + guest_command
 
 
 def redact_plan_argv(argv, arguments):
@@ -971,20 +1031,23 @@ def main(argv=None, run=None, lock_manager=None, env=None, stdout=None, stderr=N
             if not stateless_help:
                 verify_guest_paths_and_separation(vm, repo, state_dir, authority, run)
 
+            if not read_only_low_load:
+                if '--machine-global-config' in authority and '--machine-global-runtime-root-id' in authority:
+                    verify_guest_runtime_identity(
+                        vm,
+                        authority['--machine-global-config'],
+                        authority['--machine-global-runtime-root-id'],
+                        run,
+                    )
+                elif arguments[:1] == ['machine-global'] and '--config' in authority:
+                    verify_guest_runtime_identity(vm, authority['--config'], 'runtime', run)
+                check_two_manager_clearance(vm, run)
+            settings = guest_worker_settings(vm, run, env) if scope_unit is not None else ()
+            launch = launch_command(vm, repo, guest_mars, arguments,
+                                    state_dir=state_dir, scope_unit=scope_unit,
+                                    worker_settings=settings)
             if read_only_low_load:
-                return run(launch_command(vm, repo, guest_mars, arguments,
-                                          state_dir=state_dir, scope_unit=scope_unit)).returncode
-
-            if '--machine-global-config' in authority and '--machine-global-runtime-root-id' in authority:
-                verify_guest_runtime_identity(
-                    vm,
-                    authority['--machine-global-config'],
-                    authority['--machine-global-runtime-root-id'],
-                    run,
-                )
-            elif arguments[:1] == ['machine-global'] and '--config' in authority:
-                verify_guest_runtime_identity(vm, authority['--config'], 'runtime', run)
-            check_two_manager_clearance(vm, run)
+                return run(launch).returncode
 
             create_marker_exclusive(active_marker, {
                 'schema': 1,
@@ -993,8 +1056,7 @@ def main(argv=None, run=None, lock_manager=None, env=None, stdout=None, stderr=N
                 'scope_unit': scope_unit,
                 'host_pid': os.getpid(),
             })
-            result = run(launch_command(vm, repo, guest_mars, arguments,
-                                        state_dir=state_dir, scope_unit=scope_unit))
+            result = run(launch)
             check_two_manager_clearance(vm, run)
             os.unlink(active_marker)
             return result.returncode
