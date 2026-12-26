@@ -8695,7 +8695,7 @@ impl std::fmt::Display for ConfirmedDirtyRepositoryError {
         }
         if self.label == "primary repository" {
             f.write_str(
-                ". Commit uncommitted changes on a task branch, or review the dirty primary worktree and pass `--allow-dirty-primary` to admit launch only. Managed Worker worktrees are created from committed state, so uncommitted changes stay in the primary worktree.",
+                ". Commit uncommitted changes on a task branch or set them aside before retrying.",
             )?;
         }
         Ok(())
