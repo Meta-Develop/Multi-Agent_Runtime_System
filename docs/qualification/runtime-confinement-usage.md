@@ -4,12 +4,17 @@ This document describes managed runtime lanes (including source-pinned lanes
 where declared) and their acceptance gates.
 Offline fixtures, source inspection and successful compilation cannot establish
 selected-account provider acceptance or Linux containment on the executing host.
-Real-provider acceptance remains pending for all active lanes covered here
-(Cursor, Claude Code, and Antigravity CLI). Gemini CLI live qualification is
-discontinued.
+On 2026-12-26 under #693, live Linux managed writable qualification passed for
+**Claude Code** at `ba441f1a` (`qual-macos-1222-r12` and
+`o2-1798257566649-1599005-0`, Claude Code `2.1.352` via Lima `mars-linux`) and
+for **Antigravity CLI (`antigravity` / `agy`)** in `qual-agy-693-5cc0-r1` at
+`5cc00010` (`agy` `1.6.0` via Lima `mars-linux`); see
+[live Linux runtime qualification evidence](live-runtime-evidence.md).
+Real-provider live managed writable acceptance remains pending for the
+**Cursor** lane covered here. Gemini CLI live qualification is discontinued.
 Under #693, **Antigravity CLI (`antigravity` / `agy`)** supersedes Gemini CLI as
-the active Google CLI qualification target. No live Linux managed writable run
-has passed for either Google CLI.
+the active and qualified Google CLI lane (no live Linux managed writable run
+passed for Gemini CLI before it was frozen).
 
 ## Shared admission and evidence boundaries
 
@@ -97,35 +102,72 @@ sources. Current public website redirects do not replace this local contract.
 
 ## Claude Code: pinned fresh managed stream lane
 
-- Pin: native **2.1.137** (`claude-code-2.1.137/bin/.claude-wrapped`),
-  SHA256 `404ef447ddea09867ba29f6c5aecccafd3951b6fd6021f118a49295bbae90238`.
-  A newer installed Windows executable does not satisfy this pin.
-- Selection: exactly `claude-sonnet-4-6` with explicit effort `low`, `medium`,
-  `high`, `xhigh` or `max`, absolute cwd, stdout capture and prompt on stdin.
-  The immutable fresh argv includes `-p --output-format stream-json --verbose
-  --include-partial-messages`, empty setting sources, strict MCP configuration,
-  disabled slash commands and only `Read,Glob,Grep,Edit,Write` tools.
+- Pin and executable capture: offline regression fixtures pin native **2.1.137**
+  (`claude-code-2.1.137/bin/.claude-wrapped`),
+  SHA256 `404ef447ddea09867ba29f6c5aecccafd3951b6fd6021f118a49295bbae90238`
+  (an unverified or Windows executable does not satisfy Linux managed
+  confinement). On Linux, writable Claude Worker launches bind the canonical
+  non-symlink Claude Code executable path and SHA-256 in
+  `WritableRuntimeSelectionEvidence` (while read-only launches use the verified
+  executable identity directly), re-verify byte identity before release, and
+  capture the binary into a sealed `PinnedDirectExecutable` (up to `512 MiB`)
+  for `ExternalClaude` execution.
+- Selection: validated Claude model ID (such as `claude-sonnet-4-6` in offline
+  fixtures or catalog-resolved `claude-haiku-5-5` / `claude-sonnet-5-6` in live
+  selection) with explicit effort `low`, `medium`, `high`, `xhigh` or `max`,
+  absolute cwd, stdout capture and prompt on stdin. The immutable fresh argv
+  includes `-p --output-format stream-json --verbose --include-partial-messages
+  --setting-sources= --strict-mcp-config --disable-slash-commands`. Writable
+  managed Workers admit only `Read,Glob,Grep,Edit,Write,Bash`
+  (`CLAUDE_NATIVE_TOOLS`, with `bind_worker_journal_append_operation` wired
+  inside strict `ExternalClaude` systemd confinement), whereas read-only roles
+  (`read_only_argument_template`) admit only `Read,Glob,Grep`
+  (`CLAUDE_READ_ONLY_TOOLS`). Claude Code `2.1.352`'s synthetic non-callable
+  `DeferredToolPlaceholder` declaration is admitted in broker/witness
+  declaration checks while remaining forbidden as an executable `tool_use` call,
+  and authenticated model/tool-qualified `POST /v1/messages/count_tokens`
+  requests are answered locally with HTTP `404` without upstream forwarding.
 - Authentication: bare API-key and managed OAuth are distinct contracts.
   The selected-account managed OAuth route removes `--bare` at its pinned
   transition, uses private settings/credentials, and relays the child's private
-  loopback connection through a parent-owned Unix socket. Parent binding covers
-  account, reservation, launch digest, nonce, deadline and registered helper
-  PID/start identity/cgroup. A bare key does not substitute for that OAuth lane.
-- Usage: raw message starts/deltas/stops, assistant fragments and final result
-  are reconciled by the collector, then checked against a parent-held whole-call
-  broker witness. Cumulative snapshots are not summed as separate calls.
-  Input/cache creation/cache read/output buckets remain separate until checked
-  aggregation. Missing counters, malformed order, duplicate/conflicting fields,
-  truncation, interrupted traffic or a missing witness cannot become complete
-  usage. Known floors can survive a refused result.
+  loopback connection through a parent-owned Unix socket in an owner-private
+  `0700` relay directory. Parent binding covers account, reservation, launch
+  digest, nonce, deadline and registered helper PID/start identity/cgroup. A
+  bare key does not substitute for that OAuth lane.
+- Usage: raw message starts/deltas/stops, assistant fragments, `2.1.352`
+  `system:status` / `system:thinking_tokens` frames, parallel `tool_use` turn
+  counts and final result are reconciled by the collector, then checked against
+  a parent-held whole-call broker witness. Cumulative snapshots are not summed
+  as separate calls. Input/cache creation/cache read/output buckets remain
+  separate until checked aggregation. Missing counters, malformed order,
+  duplicate/conflicting fields, truncation, interrupted traffic or a missing
+  witness cannot become complete usage. Known floors can survive a refused
+  result.
 - Identity: API response `message.model` is reconciled with assistant/result
   model evidence and captured broker responses. It must match the requested
   primary model. Init/configuration model and request effort are not served
   observations. Served effort remains unknown; existing publication policy
   records the exact bound requested effort and refuses a reported contradiction.
+- Live Linux managed writable qualification (2026-12-26, commit `ba441f1a`):
+  passed end-to-end on clean `mars 0.4.0`
+  (`source_revision=ba441f1a56aa022f1a34ef97f31006fa2eaa555c`,
+  `source_state=clean`, matched macOS arm64 host and Linux guest
+  `/usr/local/bin/mars` binaries) via Lima `mars-linux` (Ubuntu 26.04.1 LTS,
+  `aarch64`) with Claude Code `2.1.352`
+  (`/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe`).
+  Goal-driven Depth-1 run `qual-macos-1222-r12` (`1m49s`, exit `0`) and
+  bare-instruction run `o2-1798257566649-1599005-0` (`1m52s`, exit `0`) both
+  finalized with `status: "succeeded"`, `accepted: true`, `publishable: true`,
+  `usage_complete: true`, `environment_failures: []`, `process_observed` usage
+  (`396,292` and `278,399` aggregate tokens across Worker `claude-haiku-5-5` /
+  `low` and 3/3 accepting read-only auditors `claude-sonnet-5-6` / `high`),
+  clean host patch/test/merge integration on Run 1, and zero residual `mars-*`
+  systemd units. See
+  [live Linux runtime qualification evidence](live-runtime-evidence.md#live-end-to-end-qualification-pass-2026-12-26-commit-ba441f1a).
 
 Resume, fallback model switches, primary/auxiliary model confusion, delegated
-subagent attribution, MCP/delegation tools, shell/native command execution,
+subagent attribution, MCP/delegation tools, shell/native command execution on
+read-only roles (or outside confined writable `ExternalClaude` Worker custody),
 operator argv/environment drift, widened workspace authority and missing
 whole-call custody are refused for this lane. The broker's narrowly classified
 auxiliary traffic is included in whole-call accounting; it cannot impersonate
@@ -138,16 +180,58 @@ documents print mode and stream-json with partial messages; it does not qualify
 this pinned executable, OAuth transition or broker witness. CLI cost fields do
 not establish the actual provider bill.
 
-## Antigravity CLI: active Google CLI qualification target
+## Antigravity CLI: active Google CLI managed stream lane
 
 In [`capabilities.rs`](../../src/runtime_adapter/capabilities.rs),
 `RuntimeCapabilities::ANTIGRAVITY` keeps static managed-worktree admission
-closed and side-effect confinement unverified. The per-launch
-`RuntimeCapabilities::ANTIGRAVITY_MANAGED` descriptor applies after verification
-of the exact immutable writable launch contract and outer confinement.
-This lane has no CLI version or binary digest pin yet. The launch contract
-fixes the argument template and permits only the executable path to differ.
-Live Linux managed writable qualification is pending.
+closed (`side_effect_confinement: Unverified`) and primary-worktree admission
+refused. The per-launch `RuntimeCapabilities::ANTIGRAVITY_MANAGED` descriptor
+(`side_effect_confinement: Verified`, `session_resume: Unsupported`) applies
+only after verification of the exact immutable writable launch contract and
+outer Linux systemd confinement.
+
+- Launch and stream custody: this lane has no static CLI version or binary
+  digest pin in source; the launch contract fixes the argument template, stdin
+  JSON prompt event, `stream-json` stdout capture, absolute cwd and empty
+  environment passthrough, permitting only the executable path
+  (`MARS_ANTIGRAVITY_BIN` / `--runtime-bin`) to differ. Writable Workers use
+  `--mode accept-edits --sandbox --dangerously-skip-permissions --input-format
+  stream-json --output-format stream-json --no-server --model {model}` under
+  `AntigravityStreamMode::WritableWorktree`; read-only roles use `--mode plan`
+  under `AntigravityStreamMode::ReadOnly` (strict 5-tool read-only allowlist
+  with post-turn delegation/tool audit). Stream parsing enforces `init` ->
+  `step_update` -> unique `result` ordering, tracks conversation-id and model
+  contradictions, normalizes mutation paths, and checks optional terminal usage
+  (`input_tokens + output_tokens == total_tokens` when reported); downstream
+  checks enforce model agreement and workspace containment.
+- Confinement and journal binding (`5cc00010`, tip `c9931ac9`):
+  `bind_worker_journal_append_operation` binds admitted writable Antigravity
+  Workers to the read-only running `mars` journal helper and the exact
+  device/inode-bound `journal-append` prefix. The opt-in private `devpts`
+  launcher enables `agy`'s PTY-backed `run_command` under `PrivateDevices=yes`
+  and `PrivateUsers=yes` while preserving outer systemd confinement: it uses
+  `--user --mount --map-current-user --keep-caps`, mounts a `newinstance`
+  `devpts` and `/dev/ptmx`, drops all five capability sets via `setpriv` to
+  `0000000000000000`, and enforces a non-root UID, `NoNewPrivs=1`, and
+  `Seccomp=2`.
+- Live Linux managed writable qualification (2026-12-26, run
+  `qual-agy-693-5cc0-r1` at `5cc00010`): passed from macOS arm64 through Lima
+  `mars-linux` (Ubuntu 26.04.1 LTS, `aarch64`) on clean `mars 0.4.0`
+  (`source_revision=5cc000104b6c9881e5d0bd09be3c1d4110979372`,
+  `source_state=clean`, binary SHA-256
+  `66df43ec64ba2f3551fd335a2b482cb741764975a82c48e9043c75d9988a84b0`) with
+  guest `/usr/local/bin/agy` `1.6.0` (SHA-256
+  `12ee72800aa6af34334db51f37603a50f4b04c009bb62b1933115978938695ae`). Selected
+  Worker `gemini-4-carbon-medium` (`medium`) and Supervisor, GateClassifier, and
+  Auditor `gemini-4-neon-high` (`xhigh`) exited `0` in `4m23s` with
+  `status: succeeded`, `accepted: true`, `publishable: true`, `rejected: false`,
+  `usage_complete: true`, `files_changed: ["calc.py"]`, `gate_denials: []`, and
+  `environment_failures: []`. Observed usage totaled `197,780` tokens (`178,574`
+  input and `19,206` output: Worker `121,466`; 3/3 accepting independent
+  read-only Antigravity auditors `76,314` across `parent-acceptance` `42,773`,
+  `output-only` `18,221`, and `diff-only` `15,320`), with a clean candidate diff
+  limited to `calc.py` and zero residual `mars-*` systemd units. See
+  [live Linux runtime qualification evidence](live-runtime-evidence.md#antigravity-cli-managed-writable-qualification-693).
 
 ## Gemini CLI: legacy pinned private bootstrap and wire lane
 
@@ -219,10 +303,12 @@ Required containment uses the existing Linux user-systemd/cgroup-v2 backend,
 pre-execution start gates, namespace/mount verification, private runtime homes,
 sanitized environment, protected control paths, bounded resources and verified
 empty process-tree cleanup. Side-effect evidence and process-tree evidence are
-independent and both must pass. Claude uses `ExternalClaude`, Cursor uses
-`ExternalCursor`, and Gemini online uses `GeminiOnlineBridge` with its isolated
-host view and controlled resolver. Providerless offline profiles exercise their
-own exact scopes and do not qualify an online provider lane.
+independent and both must pass. Claude uses `ExternalClaude`, Cursor uses `ExternalCursor`, Antigravity CLI uses
+verified Linux systemd network/worktree confinement with the capability-dropped
+private `devpts` PTY launcher for writable Workers, and legacy Gemini online
+uses `GeminiOnlineBridge` with its isolated host view and controlled resolver.
+Providerless offline profiles exercise their own exact scopes and do not qualify
+an online provider lane.
 
 Windows Job Objects, Unix process groups, `TrustedBestEffort`, a successful exit
 or an SSH transport receipt cannot substitute for verified side-effect
@@ -241,11 +327,21 @@ Linux-only receiver and containment cases, before live qualification. Windows
 checks cover the portable source and fixtures. Linux checks cover the actual
 containment backend and its private receivers.
 
-Production acceptance for active lanes, including Antigravity CLI under #693,
-still needs an actual admitted selected-account run on the exact Linux host
-and any declared pins, substantive confined work, authentic usage and identity
-observations with unknowns retained, command/result journal, negative
-path/delegation/identity cases, verified cancellation/cleanup, independent
-non-authoring review and parent acceptance. Gemini CLI is frozen and its
-fail-closed lane is retained for legacy maintenance and offline regression
-coverage.
+Under #693, live Linux managed writable qualification passed on 2026-12-26 for
+**Claude Code** at `ba441f1a` (`qual-macos-1222-r12` and
+`o2-1798257566649-1599005-0`, Claude Code `2.1.352`) and for **Antigravity CLI**
+in `qual-agy-693-5cc0-r1` at `5cc00010` (`agy` `1.6.0`), with confined
+managed-worktree writes, bound Worker `journal-append` records, complete
+observed usage, broker-witnessed served-model verification for Claude Code
+and requested-model identity verification (retaining unknown served model and
+effort) for Antigravity CLI, 3/3 independent read-only auditor acceptance,
+and zero residual `mars-*` systemd units (see
+[live Linux runtime qualification evidence](live-runtime-evidence.md)).
+Production acceptance for remaining unaccepted lanes (including **Cursor** under
+#693) and re-qualification after host, pin, or contract changes still need an
+actual admitted selected-account run on the exact Linux host and any declared
+pins, substantive confined work, authentic usage and identity observations with
+unknowns retained, command/result journal, negative path/delegation/identity
+cases, verified cancellation/cleanup, independent non-authoring review and
+parent acceptance. Gemini CLI is frozen and its fail-closed lane is retained for
+legacy maintenance and offline regression coverage.
