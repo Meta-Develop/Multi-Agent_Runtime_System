@@ -56,11 +56,11 @@ OIDC session from the operator's `~/.vibe/` (`oidc_tokens.json`, owner-only
 0600) is supported; absent both, the adapter refuses the launch fail-closed
 before the Vibe process starts.
 
-Offline coverage proves argv, refusals, usage settlement and privacy. It does
-not prove installed-CLI behavior or live provider behavior. The live read-only
-qualification is **not yet run** (#879) and needs a Vibe credential
-(`MARS_VIBE_CREDENTIAL_FILE` dotenv or staged OIDC) provisioned through the approved credential workflow on an isolated Linux
-qualification host; never copy credential stores or login state into a guest.
+Offline coverage proves argv, refusals, usage settlement and privacy. The
+live read-only Researcher passed on 2026-12-26 (#879). For a repeat run,
+provision the dotenv file or staged OIDC session through the approved
+credential workflow on an isolated Linux qualification host. Never copy
+credential stores or login state into a guest.
 
 Host preflight (no provider call):
 
@@ -115,3 +115,43 @@ No Vibe public prior row is supported by the reviewed evidence. Import needs
 a launch-bound effort for the exact Vibe/Mistral model and a dated evaluation
 with a comparable eligible reference. Writable Worker and read-only
 Researcher live evidence remain separate qualification gates.
+
+## 2026-12-26 live qualification (#879, #1098)
+
+The clean `linux-aarch64` build of `mars 0.4.0` at
+`db87ff0101002185877d2add1f3d0a170174145f` had SHA-256
+`3f5fb8a6938786841251ddd9a83b3741853affe75bf4a0dede103a5c312c71d8`.
+The writable run used `784c59c3`. The CLIs were Codex CLI 0.179.0 and
+Mistral Vibe 3.2.4 (SHA-256
+`4c4dbcff2e124894d243a13725bb08264eb4146f0366042835f97d3d9d6bf4ec`).
+
+### Linux loopback HTTP 429 (#1098)
+
+On `db87ff01`, the ignored test
+`vibe_worker_loopback_http_429_retries_once_and_settles_reported_usage`
+passed 1/1 in 37.20s (exit 0) under `systemd-run --user --scope -p Delegate=yes`
+with `--ignored` after the assertion was aligned with `BudgetAction::Degrade`
+and `BudgetReason::MissingPricing`.
+
+### Live Worker and Researcher (#879)
+
+Both `run` and `collect` exited 0 for each lane. Both reported
+`status=succeeded`, `run_lifecycle=finalized`, `accepted=true`,
+`publishable=true` and `usage_complete=true`. In each run, 3/3 independent
+Codex `gpt-6.3-astra` auditors accepted and zero `mars-*` units remained.
+
+- Writable Worker `qual-vibe-879-rw-784c` (`784c59c3`, 1m49s) produced a
+  1,192 B candidate patch. All 5/5 unittest cases passed.
+- Read-only Researcher `qual-vibe-879-ro-glm-db87` (`db87ff01`, 251s or
+  4m11s) reported `files_changed=[]`.
+
+Both Vibe roles used `zai-glm-5-3` with requested effort `high`.
+The `process_observed` counts below show total tokens (input / output).
+
+| Lane | Vibe 3.2.4 | Auditors | Total tokens |
+| --- | ---: | ---: | ---: |
+| Worker | 82,167 (80,878 / 1,289) | 84,714 (83,675 / 1,039) | 166,881 |
+| Researcher | 43,307 (35,068 / 8,239) | 112,861 (108,073 / 4,788) | 156,168 |
+
+Checkbox 5 of #879 remains open. Dated public per-effort benchmark priors
+require evidence that the launch bound the requested effort.
