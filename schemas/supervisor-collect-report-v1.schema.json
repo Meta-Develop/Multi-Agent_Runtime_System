@@ -17279,6 +17279,43 @@
       },
       "type": "array"
     },
+    "primary_base_snapshot": {
+      "additionalProperties": false,
+      "properties": {
+        "captured_paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "included_untracked_paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "parent_oid": {
+          "pattern": "^[a-fA-F0-9]{40}$",
+          "type": "string"
+        },
+        "ref_name": {
+          "pattern": "^refs/mars/base-snapshots/[A-Za-z0-9_]([A-Za-z0-9_-]{0,62}[A-Za-z0-9_])?$",
+          "type": "string"
+        },
+        "snapshot_oid": {
+          "pattern": "^[a-fA-F0-9]{40}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshot_oid",
+        "parent_oid",
+        "ref_name",
+        "captured_paths",
+        "included_untracked_paths"
+      ],
+      "type": "object"
+    },
     "publishable": {
       "type": "boolean"
     },

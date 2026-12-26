@@ -3292,6 +3292,17 @@ pub struct OrchestratorReviewReport {
     pub next_safe_action: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PrimaryBaseSnapshotSummary {
+    pub snapshot_oid: String,
+    pub parent_oid: String,
+    pub ref_name: String,
+    #[serde(serialize_with = "serialize_paths")]
+    pub captured_paths: Vec<PathBuf>,
+    #[serde(serialize_with = "serialize_paths")]
+    pub included_untracked_paths: Vec<PathBuf>,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct SupervisorFinalReport {
     pub version: u32,
@@ -3314,6 +3325,8 @@ pub struct SupervisorFinalReport {
     pub run_lifecycle: SupervisorRunLifecycle,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_only_reaudit: Option<EvidenceOnlyReauditRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_base_snapshot: Option<PrimaryBaseSnapshotSummary>,
     #[serde(default, serialize_with = "serialize_paths")]
     pub assigned_paths: Vec<PathBuf>,
     #[serde(default)]
@@ -4473,6 +4486,7 @@ fn write_test_finalized_megafile_decomposition_evidence_with_binding(
         status: ReviewStatus::Succeeded,
         run_lifecycle: SupervisorRunLifecycle::Finalized,
         evidence_only_reaudit: None,
+        primary_base_snapshot: None,
         assigned_paths: files_changed.clone(),
         semantic_symbols: Vec::new(),
         semantic_modules: Vec::new(),

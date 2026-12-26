@@ -9617,6 +9617,7 @@ fn supervisor_collect_lifecycle_snapshot(
         status: ReviewStatus::Missing,
         run_lifecycle: lifecycle,
         evidence_only_reaudit: None,
+        primary_base_snapshot: None,
         assigned_paths: Vec::new(),
         semantic_symbols: Vec::new(),
         semantic_modules: Vec::new(),

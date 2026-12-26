@@ -16,6 +16,18 @@ pub(super) const MAX_ENVIRONMENT_FAILURE_DIAGNOSTIC_CHARS: usize = 1024;
 pub(super) const ENVIRONMENT_FAILURE_DIAGNOSTIC_TRUNCATION_MARKER: &str = "…<truncated>";
 const PRIMARY_BASE_SNAPSHOT_FINDING_PREFIX: &str = "Worker base snapshot ";
 
+impl From<&PrimaryBaseSnapshotRecord> for PrimaryBaseSnapshotSummary {
+    fn from(record: &PrimaryBaseSnapshotRecord) -> Self {
+        Self {
+            snapshot_oid: record.snapshot_commit_oid.clone(),
+            parent_oid: record.parent_commit_oid.clone(),
+            ref_name: record.ref_name.clone(),
+            captured_paths: record.captured_tracked_paths.clone(),
+            included_untracked_paths: record.captured_untracked_paths.clone(),
+        }
+    }
+}
+
 pub(super) fn primary_base_snapshot_evidence_finding(
     record: &PrimaryBaseSnapshotRecord,
 ) -> Finding {

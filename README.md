@@ -94,6 +94,14 @@ files while preserving the primary HEAD, index, and files. Repeat
 `--snapshot-include-untracked <PATH>` for each exact repo-relative untracked
 file to include. Git-ignored files are excluded.
 
+Any change during the run to a tracked file (including one that started clean),
+an index-only change, a change to a selected untracked file, or a move of
+primary HEAD blocks integration. Preserved Worker branches keep captured
+uncommitted changes and selected untracked files reachable after MARS removes
+the temporary snapshot ref. Before pushing a preserved Worker branch, review
+its history and remove any captured content that should stay local. Follow-up
+cascade runs require a clean primary and do not inherit snapshot mode.
+
 ### macOS Lima with Claude Code
 
 On 2026-12-26, macOS arm64 qualified supervised execution at commit `ba441f1a`
