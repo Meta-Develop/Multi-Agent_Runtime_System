@@ -457,6 +457,30 @@ fn observe_optional_live_vibe_catalog(
     .flatten()
 }
 
+/// Both the ambient cache and a managed model observation can advertise Claude.
+/// Filter them together once, before freezing live inputs for selection and retries.
+pub(super) fn admit_live_secondary_claude(
+    primary: SupervisorRuntime,
+    child_timeout_seconds: u64,
+    advertised: &mut AdvertisedCatalogSet,
+    accounts: &mut Vec<(SupervisorRuntime, AccountObserveResult)>,
+    ready: impl FnOnce(u64) -> bool,
+) {
+    let claude = SupervisorRuntime::ClaudeCode;
+    if primary == claude
+        || (advertised.claude.is_none() && !accounts.iter().any(|(runtime, _)| *runtime == claude))
+    {
+        return;
+    }
+    let deadline = crate::execution_backend::unix_millis()
+        .ok()
+        .and_then(|now| now.checked_add(child_timeout_seconds.checked_mul(1_000)?));
+    if !deadline.is_some_and(ready) {
+        advertised.claude = None;
+        accounts.retain(|(runtime, _)| *runtime != claude);
+    }
+}
+
 #[cfg(not(test))]
 fn observe_optional_live_claude_catalog(
     observed_at_unix_millis: u64,
@@ -10238,6 +10262,64 @@ pub(super) mod tests {
 
         assert!(error.to_string().contains("expected previous choice"));
         assert_eq!(manager_state, before);
+        Ok(())
+    }
+
+    #[test]
+    fn unready_secondary_claude_leaves_codex_as_the_selected_runtime() -> Result<()> {
+        let _policy = bind_fixture_routing_policy()?;
+        let mut plan = test_plan();
+        let mut advertised = AdvertisedCatalogSet {
+            claude: Some(
+                crate::runtime_adapter::claude::parse_claude_model_catalog_cache(
+                    br#"{"catalog":{"config":{"models":[{"id":"claude-haiku-5-5"}]}}}"#,
+                    1,
+                )?,
+            ),
+            ..Default::default()
+        };
+        #[cfg(target_os = "linux")]
+        let mut accounts = vec![(
+            SupervisorRuntime::ClaudeCode,
+            qualified_account_fixture("claude-code", "claude-sonnet-4-6", "high"),
+        )];
+        #[cfg(not(target_os = "linux"))]
+        let mut accounts = Vec::new();
+
+        admit_live_secondary_claude(
+            SupervisorRuntime::ClaudeCode,
+            plan.child_timeout_seconds,
+            &mut advertised,
+            &mut accounts,
+            |_| panic!("explicit Claude must reach launch-time validation"),
+        );
+        assert!(advertised.claude.is_some());
+        let now = crate::execution_backend::unix_millis()?;
+        admit_live_secondary_claude(
+            SupervisorRuntime::Codex,
+            plan.child_timeout_seconds,
+            &mut advertised,
+            &mut accounts,
+            |deadline| {
+                assert!(deadline >= now + plan.child_timeout_seconds * 1_000);
+                false
+            },
+        );
+        assert!(advertised.claude.is_none());
+        assert!(accounts.is_empty());
+        let resolution = initialize_supervisor_selection(
+            &mut plan,
+            SupervisorRuntime::Codex,
+            &codex_catalog()?,
+            &test_admission(),
+            &advertised,
+        )?;
+        assert!(resolution.selection_preflight_failure.is_none());
+        assert!(!resolution.decisions.is_empty());
+        for decision in resolution.decisions {
+            let choice = decision.provenance.choice.context("selected role")?;
+            assert_eq!(choice.candidate.runtime, "codex");
+        }
         Ok(())
     }
 
