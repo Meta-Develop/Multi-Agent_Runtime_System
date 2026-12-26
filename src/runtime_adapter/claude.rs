@@ -3163,6 +3163,9 @@ struct NativeCollector {
     result_model_usage: Option<BTreeMap<String, ClaudeUsageCounters>>,
     result_usage: Option<ClaudeUsageCounters>,
     result_text: Option<Vec<u8>>,
+    user_events: usize,
+    tool_use_ids: BTreeSet<String>,
+    result_begun_message_ids: Option<Vec<String>>,
 }
 
 impl Default for NativeCollector {
@@ -3186,6 +3189,9 @@ impl Default for NativeCollector {
             result_model_usage: None,
             result_usage: None,
             result_text: None,
+            user_events: 0,
+            tool_use_ids: BTreeSet::new(),
+            result_begun_message_ids: None,
         }
     }
 }
@@ -3351,6 +3357,15 @@ impl NativeCollector {
         if let Some(content) = message.get("content").and_then(Value::as_array) {
             for block in content {
                 check_content_block(Some(block), self.expected_tools, &mut self.failures);
+                if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    if let Some(id) = block
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.tool_use_ids.insert(id.to_string());
+                    }
+                }
             }
         }
         // One API message can produce multiple complete assistant wrappers,
@@ -3425,6 +3440,27 @@ impl NativeCollector {
         if self.result_turns.is_none() {
             self.fail(ClaudeCoverageFailure::TurnCountMissing);
         }
+        if let Some(begun_raw) = root.get("begun_message_ids") {
+            match begun_raw.as_array() {
+                Some(arr) => {
+                    let ids: Option<Vec<String>> = arr
+                        .iter()
+                        .map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+                        .collect();
+                    match ids {
+                        Some(ids) => {
+                            self.result_begun_message_ids = Some(ids);
+                        }
+                        None => {
+                            self.fail(ClaudeCoverageFailure::TurnCountConflict);
+                        }
+                    }
+                }
+                None => {
+                    self.fail(ClaudeCoverageFailure::TurnCountConflict);
+                }
+            }
+        }
         self.result_models = root
             .get("modelUsage")
             .and_then(Value::as_object)
@@ -3498,11 +3534,21 @@ impl NativeCollector {
         {
             self.fail(ClaudeCoverageFailure::AssistantWithoutRawMessage);
         }
-        if self
-            .result_turns
-            .is_some_and(|turns| usize::try_from(turns).ok() != Some(self.messages.len()))
-        {
-            self.fail(ClaudeCoverageFailure::TurnCountConflict);
+        if let Some(begun) = &self.result_begun_message_ids {
+            if begun != &self.message_order {
+                self.fail(ClaudeCoverageFailure::TurnCountConflict);
+            }
+        }
+        if let Some(turns) = self.result_turns {
+            let valid_turns = usize::try_from(turns).ok().is_some_and(|turns| {
+                turns == self.messages.len()
+                    || (turns == self.user_events.saturating_add(1)
+                        && self.user_events >= self.messages.len()
+                        && self.user_events <= self.tool_use_ids.len())
+            });
+            if !valid_turns {
+                self.fail(ClaudeCoverageFailure::TurnCountConflict);
+            }
         }
         if let Some(result_models) = &self.result_models {
             let observed = self.observed_model.iter().cloned().collect::<BTreeSet<_>>();
@@ -3687,6 +3733,9 @@ pub(crate) fn collect_native_stream_with_tools(
             }
             Some("user" | "tool_progress" | "auth_status" | "rate_limit_event") => {
                 collector.bind_session(root.get("session_id"));
+                if event_type == Some("user") {
+                    collector.user_events = collector.user_events.saturating_add(1);
+                }
                 if event_type == Some("tool_progress")
                     && !root
                         .get("tool_name")
