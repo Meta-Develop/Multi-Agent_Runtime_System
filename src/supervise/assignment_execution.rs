@@ -1250,6 +1250,7 @@ fn refuse_source_head_execution_base(
     artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
     assignment: &OrchestratorAssignment,
     journal_parent_id: &str,
+    creation: SupervisorWorktreeCreation<'_>,
     expected: Oid,
     observed: Oid,
 ) -> Result<()> {
@@ -1260,13 +1261,18 @@ fn refuse_source_head_execution_base(
         .denials
         .len()
         .saturating_add(1);
+    let (reason, base) = if creation.primary_base_snapshot().is_some() {
+        ("snapshot_not_execution_base", "recorded primary snapshot")
+    } else {
+        ("source_head_not_execution_base", "authenticated PR head")
+    };
     let denial = GateDenial::new(
         gate_correlation_id(&assignment.id, ordinal),
         GateDenialReason::MergeRemediation {
             blocker: GateApplyBlocker::StaleBase,
         },
         VerifiedGateContext::new(
-            "source_head_not_execution_base",
+            reason,
             GateCheckSource::ValidationBinding,
             &assignment.assigned_paths,
         )?,
@@ -1280,7 +1286,7 @@ fn refuse_source_head_execution_base(
     outcome.findings.push(Finding {
         severity: FindingSeverity::Error,
         message: format!(
-            "source_head_not_execution_base: authenticated PR head {expected} differs from managed child execution base {observed}; no model dispatch occurred for this refused attempt"
+            "{reason}: {base} {expected} differs from managed child execution base {observed}; no model dispatch occurred for this refused attempt"
         ),
         paths: assignment.assigned_paths.clone(),
     });
@@ -2577,6 +2583,9 @@ fn prepare_assignment_execution_with_claim<'a>(
     outcome.claim_tokens.push(claim.token);
     outcome.claimed_paths = claim.paths.clone();
     let current_primary_head = current_head_oid(repo)?;
+    if let Some(snapshot) = worktree_creation.primary_base_snapshot() {
+        crate::worktree::ensure_primary_snapshot_undiverged(repo, snapshot)?;
+    }
     let primary_scope_baseline = if matches!(
         worktree_creation,
         SupervisorWorktreeCreation::PrimaryWorktree
@@ -2633,6 +2642,9 @@ fn prepare_assignment_execution_with_claim<'a>(
                         worktree_agent_id
                     )
                 }),
+            SupervisorWorktreeCreation::Snapshot(record, _) => manager
+                .create_with_primary_base_snapshot_and_incarnation(create_options, record)
+                .context("failed to create snapshot-bound managed child worktree"),
             SupervisorWorktreeCreation::ExistingOnly => {
                 bail!("existing-only supervisor operation cannot create a child worktree")
             }
@@ -2815,6 +2827,7 @@ fn prepare_assignment_execution_with_claim<'a>(
                 artifacts,
                 &effective_assignment,
                 journal_parent_id,
+                *worktree_creation,
                 expected,
                 child_base_head,
             )?;
@@ -3619,6 +3632,7 @@ fn prepare_child_attempt_with_purpose<'a>(
                 artifacts,
                 assignment,
                 journal_parent_id,
+                context.worktree_creation,
                 expected,
                 observed,
             )?;
@@ -5362,9 +5376,13 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                 artifacts,
                 assignment,
                 journal_parent_id,
+                context.worktree_creation,
                 expected,
                 observed,
             )?;
+            if context.worktree_creation.primary_base_snapshot().is_some() {
+                bail!("snapshot_not_execution_base: managed child HEAD differs from the recorded primary snapshot immediately before invocation");
+            }
             bail!(
                 "source_head_not_execution_base: authenticated PR head differs from the leased child HEAD immediately before invocation"
             );
@@ -6464,9 +6482,13 @@ fn dispatch_and_capture_attached_parent_attempt<'budget, 'turn>(
                     context.artifacts,
                     assignment,
                     journal_parent_id,
+                    context.worktree_creation,
                     expected,
                     observed,
                 )?;
+                if context.worktree_creation.primary_base_snapshot().is_some() {
+                    bail!("snapshot_not_execution_base: managed child HEAD differs from the recorded primary snapshot immediately before invocation");
+                }
                 bail!(
                     "source_head_not_execution_base: authenticated PR head differs from the leased child HEAD immediately before invocation"
                 );
@@ -7334,6 +7356,9 @@ fn integrate_accepted_isolated_workers(
         {
             bail!("isolated child drifted at the exact materialization handoff");
         }
+        if let Some(snapshot) = context.worktree_creation.primary_base_snapshot() {
+            verify_primary_base_snapshot_before_integration(context.repo, snapshot)?;
+        }
         crate::external_agent::materialize_managed_child_git_commit(
             context.repo,
             worker.lease().path(),
@@ -7635,13 +7660,16 @@ fn collect_captured_child_attempt<'a>(
     }
     let managed_child_git_import = if materialization_gate.eligible() {
         if let Some(integrate) = before_materialization {
+            if let Some(snapshot) = context.worktree_creation.primary_base_snapshot() {
+                verify_primary_base_snapshot_before_integration(repo, snapshot)?;
+            }
             integrate(outcome, &attempt_report.files_changed)?;
         }
         let captured_primary_head = if context.worktree_creation.expected_source_head().is_some() {
             primary_before
                 .head
                 .target
-                .context("source-rooted child omitted its pre-invocation primary HEAD")?
+                .context("exact-base child omitted its pre-invocation primary HEAD")?
         } else {
             // Preserve ordinary managed-child admission: its primary and
             // child must still share the captured execution base.
@@ -7668,6 +7696,9 @@ fn collect_captured_child_attempt<'a>(
                 context.worktree_creation.expected_source_head(),
                 "the pre-materialization managed child candidate",
             )?;
+            if let Some(snapshot) = context.worktree_creation.primary_base_snapshot() {
+                verify_primary_base_snapshot_before_integration(repo, snapshot)?;
+            }
             outcome.previous_materialized_head =
                 crate::external_agent::materialize_managed_child_git_commit(
                     repo,

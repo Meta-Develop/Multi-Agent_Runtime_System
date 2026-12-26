@@ -987,6 +987,7 @@ pub(crate) struct RepositoryCleanlinessCapability {
 #[derive(Debug, Clone, Copy)]
 enum CreationCleanliness<'a> {
     Bound(&'a RepositoryCleanlinessCapability),
+    Snapshot(&'a PrimaryBaseSnapshotRecord),
     NonpublishableSimulation,
     #[cfg(test)]
     TestOnly,
@@ -3244,6 +3245,11 @@ impl WorktreeManager {
             bail!("managed worktree registry has no remaining operation capacity");
         }
         let commit = resolve_base_commit(&repo, options.base.as_deref())?;
+        if let CreationCleanliness::Snapshot(snapshot) = cleanliness {
+            if commit.id() != snapshot.commit_oid()? {
+                bail!("managed worktree base differs from the recorded primary snapshot");
+            }
+        }
         if let Some(exact_base_oid) = creation_policy.exact_base_oid() {
             if commit.id() != exact_base_oid {
                 bail!(
@@ -3288,6 +3294,11 @@ impl WorktreeManager {
 
         let branch_preexisting_oid =
             local_branch_oid(&repo, &branch_name)?.map(|oid| oid.to_string());
+        if matches!(cleanliness, CreationCleanliness::Snapshot(_))
+            && branch_preexisting_oid.is_some()
+        {
+            bail!("snapshot worktree creation requires a fresh branch; '{branch_name}' already exists");
+        }
         if creation_policy.is_neutral_fresh() && branch_preexisting_oid.is_some() {
             bail!(
                 "neutral worktree requires a fresh MARS-owned default branch; '{branch_name}' appeared before creation"
@@ -3627,21 +3638,28 @@ impl WorktreeManager {
             reserved.verify(&root)?;
             let _branch_guard = lock_branch_reference(&repo, &branch_name)?;
             verify_local_branch_oid(&repo, &branch_name, branch_oid)?;
-            let branch = repo
-                .find_branch(&branch_name, BranchType::Local)
-                .with_context(|| {
-                    format!("failed to reopen local branch '{branch_name}' for worktree creation")
-                })?;
-            let reference = branch.into_reference();
-            let mut add_options = WorktreeAddOptions::new();
-            add_options.reference(Some(&reference)).lock(true);
-            repo.worktree(&name, &staging_path, Some(&add_options))
-                .with_context(|| {
-                    format!(
-                        "failed to create worktree '{name}' at {}",
-                        staging_path.display()
-                    )
-                })?;
+            if let CreationCleanliness::Snapshot(snapshot) = cleanliness {
+                cleanliness.require_clean_for_repository(&registry_store.repository)?;
+                self.materialize_snapshot_worktree(&staging_path, snapshot, Some(&branch_name))?;
+            } else {
+                let branch = repo
+                    .find_branch(&branch_name, BranchType::Local)
+                    .with_context(|| {
+                        format!(
+                            "failed to reopen local branch '{branch_name}' for worktree creation"
+                        )
+                    })?;
+                let reference = branch.into_reference();
+                let mut add_options = WorktreeAddOptions::new();
+                add_options.reference(Some(&reference)).lock(true);
+                repo.worktree(&name, &staging_path, Some(&add_options))
+                    .with_context(|| {
+                        format!(
+                            "failed to create worktree '{name}' at {}",
+                            staging_path.display()
+                        )
+                    })?;
+            }
             ensure_creation_worktree_locked(&repo, &name)?;
             reserved.verify(&root)?;
             staging_reserved.verify(&root)?;

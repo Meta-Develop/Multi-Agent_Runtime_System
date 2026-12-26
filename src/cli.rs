@@ -2872,6 +2872,9 @@ fn run_supervise_command(
             if args.lima_cam_run_stdin && (existing.is_some() || goal_spec.is_none()) {
                 bail!("Lima CAM host execution requires a fresh normal-intake goal");
             }
+            if args.snapshot_dirty_primary && existing.is_some() {
+                bail!("--snapshot-dirty-primary requires a fresh supervise run");
+            }
             if existing.is_some() && args.objective_profile.is_some() {
                 bail!("--objective-profile cannot change an existing supervise run; resume uses its frozen objective profile");
             }
@@ -3331,7 +3334,7 @@ fn run_supervise_command(
             if let Some(runtime) = args.only_runtime {
                 supervise::require_only_runtime_binding(runtime)?;
             }
-            let outcome = (|| {
+            let launch_and_report = || {
                 #[cfg(all(test, target_os = "linux"))]
                 if prepared_plan.is_some() {
                     run_before_prepared_supervisor_dispatch_hook();
@@ -3389,17 +3392,26 @@ fn run_supervise_command(
                 };
                 print_query_report(&report, json)?;
                 if !report.follow_up_cascade_success {
-                    if let Some(finding) =
-                        report.source_report.findings.iter().find(|finding| {
-                            finding.message.starts_with("pre-claim viability parked '")
-                        })
-                    {
+                    if let Some(finding) = report.source_report.findings.iter().find(|finding| {
+                        finding.message.starts_with("pre-claim viability parked '")
+                            || finding.message.starts_with("primary base snapshot")
+                    }) {
                         bail!("supervise run failed: {}", finding.message);
                     }
                     bail!("supervise run failed");
                 }
                 Ok(())
-            })();
+            };
+            let outcome = if args.snapshot_dirty_primary {
+                supervise::with_primary_base_snapshot(
+                    &reap_repo,
+                    &resolved_run_id,
+                    args.snapshot_include_untracked,
+                    launch_and_report,
+                )
+            } else {
+                launch_and_report()
+            };
             finish_with_merged_worktree_reap(&reap_repo, json, outcome)
         }
         SuperviseSubcommand::Reaudit(args) => {
@@ -4108,6 +4120,12 @@ struct RunSuperviseArgs {
     /// without copying uncommitted changes.
     #[arg(long)]
     allow_dirty_primary: bool,
+    /// Capture primary working files as the base for a fresh verified managed run.
+    #[arg(long, conflicts_with_all = ["allow_dirty_primary", "allow_primary_worktree"])]
+    snapshot_dirty_primary: bool,
+    /// Include an exact untracked repo-relative file in the snapshot. Repeat for multiple files.
+    #[arg(long, value_name = "PATH", requires = "snapshot_dirty_primary")]
+    snapshot_include_untracked: Vec<PathBuf>,
     /// Launch even when another live run still targets this repository.
     /// Launch-only: grants no authority to kill, interrupt, revert, or discard another run.
     #[arg(long)]
@@ -9442,6 +9460,47 @@ mod cli_integration_tests {
         "--machine-global-runtime-root-id",
         "runtime",
     ];
+
+    #[test]
+    fn supervised_snapshot_flags_are_explicit_and_repeatable() {
+        for command in [vec!["mars", "run"], vec!["mars", "supervise", "run"]] {
+            let mut argv = command;
+            argv.push("plan.json");
+            argv.extend(LAUNCH_RETENTION);
+            argv.extend(["--snapshot-include-untracked", "one.txt"]);
+            let error = Cli::try_parse_from(&argv).expect_err("snapshot opt-in is required");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument
+            );
+            argv.extend([
+                "--snapshot-dirty-primary",
+                "--snapshot-include-untracked",
+                "two.txt",
+            ]);
+            let parsed = Cli::try_parse_from(&argv).expect("snapshot flags should parse");
+            let args = match parsed.command {
+                Command::Run(args) => *args,
+                Command::Supervise(command) => match command.command {
+                    SuperviseSubcommand::Run(args) => args,
+                    _ => panic!("expected supervise run"),
+                },
+                _ => panic!("expected run"),
+            };
+            assert!(args.snapshot_dirty_primary);
+            assert_eq!(
+                args.snapshot_include_untracked,
+                [PathBuf::from("one.txt"), PathBuf::from("two.txt")]
+            );
+            argv.push("--allow-dirty-primary");
+            assert_eq!(
+                Cli::try_parse_from(argv)
+                    .expect_err("conflicting flags")
+                    .kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+            );
+        }
+    }
 
     #[test]
     fn lima_cam_run_stdin_is_hidden_and_excludes_ambient_runtime_overrides() {

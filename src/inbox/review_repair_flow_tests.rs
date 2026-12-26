@@ -608,6 +608,7 @@ fn supervisor_report(run_id: &RunId, repo: &Path) -> SupervisorFinalReport {
         status: ReviewStatus::Succeeded,
         run_lifecycle: SupervisorRunLifecycle::Finalized,
         evidence_only_reaudit: None,
+        primary_base_snapshot: None,
         assigned_paths: vec![PathBuf::from("base.txt")],
         semantic_symbols: Vec::new(),
         semantic_modules: Vec::new(),

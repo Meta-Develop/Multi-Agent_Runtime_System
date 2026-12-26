@@ -1,4 +1,98 @@
 use super::*;
+use crate::worktree::base_snapshot::{
+    capture_primary_base_snapshot, cleanup_primary_base_snapshot, PrimaryBaseSnapshotOptions,
+    PrimaryBaseSnapshotRecord,
+};
+
+struct PrimaryBaseSnapshotRequest {
+    repo: PathBuf,
+    options: PrimaryBaseSnapshotOptions,
+}
+
+thread_local! {
+    static SNAPSHOT_REQUEST: RefCell<Option<PrimaryBaseSnapshotRequest>> = const { RefCell::new(None) };
+}
+
+/// Bind explicit launch input to one synchronous repository/run pair.
+pub(super) fn with_primary_base_snapshot_request<T>(
+    repo: &Path,
+    run_id: &RunId,
+    include_untracked_paths: Vec<PathBuf>,
+    run: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    struct RestoreRequest(Option<PrimaryBaseSnapshotRequest>);
+    impl Drop for RestoreRequest {
+        fn drop(&mut self) {
+            SNAPSHOT_REQUEST.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+
+    let request = PrimaryBaseSnapshotRequest {
+        repo: discover_repo_root(repo)?,
+        options: PrimaryBaseSnapshotOptions {
+            run_id: run_id.as_str().to_string(),
+            include_untracked_paths,
+            ..PrimaryBaseSnapshotOptions::default()
+        },
+    };
+    let _restore = RestoreRequest(SNAPSHOT_REQUEST.with(|slot| slot.replace(Some(request))));
+    run()
+}
+
+pub(super) fn primary_base_snapshot_request(
+    repo: &Path,
+    run_id: &RunId,
+) -> Option<PrimaryBaseSnapshotOptions> {
+    SNAPSHOT_REQUEST.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|request| request.repo == repo && request.options.run_id == run_id.as_str())
+            .map(|request| request.options.clone())
+    })
+}
+
+/// Owns the temporary ref from capture through synchronous run cleanup.
+pub(super) struct PrimaryBaseSnapshotGuard<'a> {
+    repo: &'a Path,
+    record: PrimaryBaseSnapshotRecord,
+    cleanup_attempted: bool,
+}
+
+impl<'a> PrimaryBaseSnapshotGuard<'a> {
+    pub(super) fn capture(repo: &'a Path, options: &PrimaryBaseSnapshotOptions) -> Result<Self> {
+        Ok(Self {
+            repo,
+            record: capture_primary_base_snapshot(repo, options)?,
+            cleanup_attempted: false,
+        })
+    }
+
+    pub(super) fn record(&self) -> &PrimaryBaseSnapshotRecord {
+        &self.record
+    }
+
+    pub(super) fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+        self.cleanup_attempted = true;
+        let cleanup = cleanup_primary_base_snapshot(self.repo, &self.record)
+            .with_context(|| format!("failed to retire snapshot ref {}", self.record.ref_name));
+        match (result, cleanup) {
+            (result, Ok(_)) => result,
+            (Ok(_), Err(error)) => Err(error),
+            (Err(launch), Err(cleanup)) => Err(launch.context(format!("{cleanup:#}"))),
+        }
+    }
+}
+
+impl Drop for PrimaryBaseSnapshotGuard<'_> {
+    fn drop(&mut self) {
+        if self.cleanup_attempted {
+            return;
+        }
+        if let Err(error) = cleanup_primary_base_snapshot(self.repo, &self.record) {
+            tracing::warn!(ref_name = %self.record.ref_name, %error, "snapshot ref cleanup failed");
+        }
+    }
+}
 
 const PRE_ACTION_INTENT_SUMMARY_MAX_BYTES: usize = 1024;
 const PRE_ACTION_INTENT_SUMMARY_FALLBACK: &str = "assigned work";

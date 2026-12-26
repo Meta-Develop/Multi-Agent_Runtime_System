@@ -3292,6 +3292,17 @@ pub struct OrchestratorReviewReport {
     pub next_safe_action: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PrimaryBaseSnapshotSummary {
+    pub snapshot_oid: String,
+    pub parent_oid: String,
+    pub ref_name: String,
+    #[serde(serialize_with = "serialize_paths")]
+    pub captured_paths: Vec<PathBuf>,
+    #[serde(serialize_with = "serialize_paths")]
+    pub included_untracked_paths: Vec<PathBuf>,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct SupervisorFinalReport {
     pub version: u32,
@@ -3314,6 +3325,8 @@ pub struct SupervisorFinalReport {
     pub run_lifecycle: SupervisorRunLifecycle,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_only_reaudit: Option<EvidenceOnlyReauditRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_base_snapshot: Option<PrimaryBaseSnapshotSummary>,
     #[serde(default, serialize_with = "serialize_paths")]
     pub assigned_paths: Vec<PathBuf>,
     #[serde(default)]
@@ -4022,23 +4035,24 @@ fn run_supervisor_plan_file_with_runner(
 ) -> Result<SupervisorFinalReport> {
     validate_max_concurrent_children(1)?;
     let repo = discover_repo_root(&options.repo)?;
-    let manager = WorktreeManager::new(&repo);
-    let cleanliness = manager.acquire_repository_cleanliness()?;
-    let loaded = load_supervisor_plan_file_with_consultant(&options.plan_file, Some(&repo))?;
-    let runtime_model_catalog = test_runtime_model_catalog(&loaded.plan, options.runtime)?;
-    let serialized_runner = Mutex::new(external_runner);
-    run_supervisor_plan_with_runner_and_creation(
-        loaded,
-        options,
-        1,
-        SupervisorExecutionRuntime::Verified,
-        SupervisorWorktreeCreation::Bound(&cleanliness),
-        Ok(runtime_model_catalog),
-        &|command, _cancellation, _review_runtime| match serialized_runner.lock() {
-            Ok(mut runner) => runner(command),
-            Err(poisoned) => poisoned.into_inner()(command),
-        },
-    )
+    let run_id = options.run_id.clone();
+    plan_api::run_with_supervisor_managed_base(&repo, &run_id, None, |creation| {
+        let loaded = load_supervisor_plan_file_with_consultant(&options.plan_file, Some(&repo))?;
+        let runtime_model_catalog = test_runtime_model_catalog(&loaded.plan, options.runtime)?;
+        let serialized_runner = Mutex::new(external_runner);
+        run_supervisor_plan_with_runner_and_creation(
+            loaded,
+            options,
+            1,
+            SupervisorExecutionRuntime::Verified,
+            creation,
+            Ok(runtime_model_catalog),
+            &|command, _cancellation, _review_runtime| match serialized_runner.lock() {
+                Ok(mut runner) => runner(command),
+                Err(poisoned) => poisoned.into_inner()(command),
+            },
+        )
+    })
 }
 
 #[cfg(test)]
@@ -4472,6 +4486,7 @@ fn write_test_finalized_megafile_decomposition_evidence_with_binding(
         status: ReviewStatus::Succeeded,
         run_lifecycle: SupervisorRunLifecycle::Finalized,
         evidence_only_reaudit: None,
+        primary_base_snapshot: None,
         assigned_paths: files_changed.clone(),
         semantic_symbols: Vec::new(),
         semantic_modules: Vec::new(),
@@ -4923,6 +4938,7 @@ enum ChildAttemptCorrection {
 enum SupervisorWorktreeCreation<'a> {
     Bound(&'a RepositoryCleanlinessCapability),
     BoundSourceHead(&'a RepositoryCleanlinessCapability, Oid),
+    Snapshot(&'a crate::worktree::PrimaryBaseSnapshotRecord, Oid),
     ExistingOnly,
     PrimaryWorktree,
     NonpublishableSimulation,
@@ -4962,13 +4978,29 @@ impl InboxPrSourceHeadMarker {
     }
 }
 
-impl SupervisorWorktreeCreation<'_> {
-    fn expected_source_head(self) -> Option<Oid> {
+impl<'a> SupervisorWorktreeCreation<'a> {
+    fn expected_inbox_pr_source_head(self) -> Option<Oid> {
         match self {
             Self::BoundSourceHead(_, head) => Some(head),
             _ => None,
         }
     }
+
+    /// Exact source commit from which worker candidates must be reviewed.
+    fn expected_source_head(self) -> Option<Oid> {
+        match self {
+            Self::Snapshot(_, base) => Some(base),
+            _ => self.expected_inbox_pr_source_head(),
+        }
+    }
+
+    fn primary_base_snapshot(self) -> Option<&'a crate::worktree::PrimaryBaseSnapshotRecord> {
+        match self {
+            Self::Snapshot(record, _) => Some(record),
+            _ => None,
+        }
+    }
+
     fn is_nonpublishable_simulation(self) -> bool {
         if matches!(self, Self::NonpublishableSimulation) {
             return true;

@@ -1758,6 +1758,14 @@ fn run_autopilot_with_profile_retention_and_dispatch(
     let source_dispatch_started = AtomicBool::new(false);
 
     let repo = discover_repo_root(&options.repo)?;
+    let snapshot_paths = supervise::primary_base_snapshot_untracked_paths(&repo, &options.run_id);
+    if snapshot_paths.is_some()
+        && (options.codex_bin.is_none()
+            || options.allow_dirty_primary
+            || matches!(source, AutopilotRunSource::InboxPrRepair { .. }))
+    {
+        bail!("--snapshot-dirty-primary requires a verified Autopilot run without --allow-dirty-primary or an external source base");
+    }
     let collision = crate::run_ops::refuse_live_run_collision(
         &repo,
         RunArtifactFamily::Autopilot,
@@ -1825,7 +1833,7 @@ fn run_autopilot_with_profile_retention_and_dispatch(
     let mut safety = safety_report(
         &repo,
         &options.run_id,
-        options.allow_dirty_primary,
+        options.allow_dirty_primary || snapshot_paths.is_some(),
         &plan.assigned_paths,
         selected_supervisor_runtime,
     )?;
@@ -1922,7 +1930,7 @@ fn run_autopilot_with_profile_retention_and_dispatch(
     let pre_dispatch_safety = safety_report(
         &repo,
         &options.run_id,
-        options.allow_dirty_primary,
+        options.allow_dirty_primary || snapshot_paths.is_some(),
         &plan.assigned_paths,
         selected_supervisor_runtime,
     )?;
@@ -2113,7 +2121,7 @@ fn run_autopilot_with_profile_retention_and_dispatch(
         runtime,
         // Autopilot's own authenticated artifacts are local runtime state. The
         // outer typed dirty-primary gate already handled operator worktree state.
-        allow_dirty_primary: true,
+        allow_dirty_primary: snapshot_paths.is_none(),
         allow_live_run_collision: options.allow_live_run_collision,
         development_codex_network: false,
         admission_overrides: crate::supervise::SupervisorAdmissionConfig::default(),
@@ -2145,7 +2153,7 @@ fn run_autopilot_with_profile_retention_and_dispatch(
         _ => supervise::verified_whole_primary_snapshot_sha256(&repo)?,
     };
     let error_evidence_source_run_id = supervisor_options.run_id.clone();
-    let supervisor_result = {
+    let dispatch_supervisor = || {
         let mut follow_up_profile_gate = |effective: &SupervisorPlan| {
             #[cfg(test)]
             let effective_override = run_autopilot_profile_callsite_hook(effective);
@@ -2255,6 +2263,15 @@ fn run_autopilot_with_profile_retention_and_dispatch(
                 *external_runner,
             ),
         }
+    };
+    let supervisor_result = match snapshot_paths {
+        Some(paths) => supervise::with_primary_base_snapshot(
+            &repo,
+            &error_evidence_source_run_id,
+            paths,
+            dispatch_supervisor,
+        ),
+        None => dispatch_supervisor(),
     };
     let command_primary_final = match runtime {
         SupervisorRuntime::Fake => {

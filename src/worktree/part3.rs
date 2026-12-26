@@ -4179,6 +4179,9 @@ fn recover_create_operation_in(
         ensure_creation_worktree_locked(repo, &operation.name)?;
         let _branch_guard = lock_branch_reference(repo, &operation.branch)?;
         let expected_branch_oid = verify_create_branch_exact(repo, &operation)?;
+        if let CreationCleanliness::Snapshot(snapshot) = cleanliness {
+            base_snapshot::verify_snapshot_ref(repo, &snapshot.ref_name, snapshot.commit_oid()?)?;
+        }
         verify_worktree_clean_at(
             &staging_path,
             &operation.branch,
@@ -8587,9 +8590,9 @@ impl RepositoryCleanlinessCapability {
         }
         let binding = RepositoryBindingGuard::bind(&repository.repository_workdir)
             .context("failed to rebind managed repository cleanliness capability")?;
-        self.verify_primary_association(repository, &binding)?;
+        Self::verify_primary_association(repository, &binding)?;
         require_bound_repository_clean(&binding, "primary repository", None)?;
-        self.verify_primary_association(repository, &binding)
+        Self::verify_primary_association(repository, &binding)
     }
 
     fn require_clean_related_worktree(
@@ -8599,7 +8602,7 @@ impl RepositoryCleanlinessCapability {
     ) -> Result<()> {
         let primary = RepositoryBindingGuard::bind(&self.repository.repository_workdir)
             .context("failed to rebind managed repository cleanliness capability")?;
-        self.verify_primary_association(&self.repository, &primary)?;
+        Self::verify_primary_association(&self.repository, &primary)?;
         let worktree = RepositoryBindingGuard::bind(path)
             .context("failed to bind created managed worktree cleanliness")?;
         if worktree.common_dir.path() != self.repository.common_dir
@@ -8611,11 +8614,10 @@ impl RepositoryCleanlinessCapability {
         }
         require_bound_repository_clean(&worktree, "created managed worktree", staging_root)?;
         primary.verify()?;
-        self.verify_primary_association(&self.repository, &primary)
+        Self::verify_primary_association(&self.repository, &primary)
     }
 
     fn verify_primary_association(
-        &self,
         repository: &ManagedRepositoryBinding,
         binding: &RepositoryBindingGuard,
     ) -> Result<()> {
@@ -8637,6 +8639,12 @@ impl CreationCleanliness<'_> {
     fn require_clean_for_repository(&self, repository: &ManagedRepositoryBinding) -> Result<()> {
         match self {
             Self::Bound(cleanliness) => cleanliness.require_clean_for_repository(repository),
+            Self::Snapshot(record) => {
+                let primary = RepositoryBindingGuard::bind(&repository.repository_workdir)?;
+                RepositoryCleanlinessCapability::verify_primary_association(repository, &primary)?;
+                base_snapshot::ensure_primary_snapshot_undiverged(primary.worktree.path(), record)?;
+                RepositoryCleanlinessCapability::verify_primary_association(repository, &primary)
+            }
             Self::NonpublishableSimulation => Ok(()),
             #[cfg(test)]
             Self::TestOnly => Ok(()),
@@ -8652,10 +8660,34 @@ impl CreationCleanliness<'_> {
             Self::Bound(cleanliness) => {
                 cleanliness.require_clean_related_worktree(path, staging_root)
             }
+            Self::Snapshot(_) => require_bound_repository_clean(
+                &RepositoryBindingGuard::bind(path)?,
+                "snapshot managed worktree",
+                staging_root,
+            ),
             Self::NonpublishableSimulation => Ok(()),
             #[cfg(test)]
             Self::TestOnly => Ok(()),
         }
+    }
+}
+
+impl WorktreeManager {
+    pub(crate) fn create_with_primary_base_snapshot_and_incarnation(
+        &self,
+        mut options: WorktreeCreateOptions,
+        record: &base_snapshot::PrimaryBaseSnapshotRecord,
+    ) -> Result<(WorktreeRecord, ManagedWorktreeIncarnationBinding)> {
+        let base = record.commit_oid()?.to_string();
+        if options.branch.is_some() || options.base.as_ref().is_some_and(|oid| oid != &base) {
+            bail!("snapshot worktree creation requires its own branch and recorded snapshot base");
+        }
+        options.base = Some(base);
+        self.create_disabled_legacy_with_incarnation(
+            options,
+            CreationCleanliness::Snapshot(record),
+            WorktreeCreationPolicy::Standard,
+        )
     }
 }
 
@@ -8697,7 +8729,11 @@ impl ConfirmedDirtyRepositoryError {
 
 impl std::fmt::Display for ConfirmedDirtyRepositoryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let path_noun = if self.path_count == 1 { "path" } else { "paths" };
+        let path_noun = if self.path_count == 1 {
+            "path"
+        } else {
+            "paths"
+        };
         write!(
             f,
             "{} is dirty; managed worktree creation requires clean repository state. {} dirty {path_noun}: {}",
