@@ -1399,6 +1399,17 @@ impl<'a> CreateRegistryContext<'a> {
         }
     }
 
+    fn lock_ref(&self) -> Result<&BoundStateLock> {
+        match self {
+            Self::Borrowed { lock, .. } => Ok(&lock.lock),
+            Self::Owned { state, .. } => Ok(&state
+                .as_ref()
+                .context("owned create registry lock is empty")?
+                .lock
+                .lock),
+        }
+    }
+
     fn registry_mut(&mut self) -> Result<&mut ManagedWorktreeRegistry> {
         match self {
             Self::Borrowed { registry, .. } => Ok(*registry),
@@ -4127,16 +4138,20 @@ fn recover_create_operation_in(
                     "delete_empty_pre_worktree_reservation_recovery",
                     reserved.path(),
                 );
-                remove_direct_child_tree(
+                drop(reserved);
+                remove_empty_direct_child_directory_under_lock(
                     &root,
+                    &store.state_root,
+                    ctx.lock_ref()?,
                     &operation.name,
-                    Some(prepared_identity),
-                    TreeLinkPolicy::UnlinkLinks,
+                    prepared_identity,
                 )?;
             }
             remove_staging_root_if_empty(
                 &root,
-                &staging_root,
+                &store.state_root,
+                ctx.lock_ref()?,
+                staging_root,
                 &staging_root_identity,
                 &operation.name,
             )?;
@@ -4275,7 +4290,7 @@ fn recover_create_operation_in(
                 final_reserved.path(),
             );
             let moved_identity =
-                replace_reserved_directory_from(&root, &final_reserved, &staging_root, &staged)?;
+                replace_reserved_directory_from(&root, final_reserved, &staging_root, staged)?;
             if &moved_identity != staged_identity {
                 bail!("staged worktree identity changed during final rename");
             }
@@ -4447,7 +4462,9 @@ fn recover_create_operation_in(
                 }
                 remove_staging_root_if_empty(
                     &root,
-                    &staging_root,
+                    &store.state_root,
+                    ctx.lock_ref()?,
+                    staging_root,
                     staging_root_identity,
                     &operation.name,
                 )?;
@@ -4512,7 +4529,9 @@ fn open_operation_staging_root(
 
 fn remove_staging_root_if_empty(
     managed_root: &SafeRoot,
-    staging_root: &SafeRoot,
+    lock_root: &SafeRoot,
+    lock: &BoundStateLock,
+    staging_root: SafeRoot,
     expected: &FileIdentity,
     actor: &str,
 ) -> Result<()> {
@@ -4525,18 +4544,15 @@ fn remove_staging_root_if_empty(
     let name = staging_root
         .path()
         .file_name()
-        .context("staging root has no final component")?;
+        .context("staging root has no final component")?
+        .to_os_string();
     record_pre_worktree_bypass(
         actor,
         "delete_empty_pre_worktree_staging_recovery_or_finalize",
         staging_root.path(),
     );
-    remove_direct_child_tree(
-        managed_root,
-        name,
-        Some(expected),
-        TreeLinkPolicy::UnlinkLinks,
-    )
+    drop(staging_root);
+    remove_empty_direct_child_directory_under_lock(managed_root, lock_root, lock, &name, expected)
 }
 
 fn record_pre_worktree_bypass(actor: &str, operation: &str, path: &Path) {
