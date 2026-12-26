@@ -106,10 +106,12 @@ sources. Current public website redirects do not replace this local contract.
   (`claude-code-2.1.137/bin/.claude-wrapped`),
   SHA256 `404ef447ddea09867ba29f6c5aecccafd3951b6fd6021f118a49295bbae90238`
   (an unverified or Windows executable does not satisfy Linux managed
-  confinement). On Linux, live managed launches bind the canonical non-symlink
-  Claude Code executable path and SHA-256 in `WritableRuntimeSelectionEvidence`,
-  re-verify byte identity before release, and capture the binary into a sealed
-  `PinnedDirectExecutable` (up to `512 MiB`) for `ExternalClaude` execution.
+  confinement). On Linux, writable Claude Worker launches bind the canonical
+  non-symlink Claude Code executable path and SHA-256 in
+  `WritableRuntimeSelectionEvidence` (while read-only launches use the verified
+  executable identity directly), re-verify byte identity before release, and
+  capture the binary into a sealed `PinnedDirectExecutable` (up to `512 MiB`)
+  for `ExternalClaude` execution.
 - Selection: validated Claude model ID (such as `claude-sonnet-4-6` in offline
   fixtures or catalog-resolved `claude-haiku-5-5` / `claude-sonnet-5-6` in live
   selection) with explicit effort `low`, `medium`, `high`, `xhigh` or `max`,
@@ -198,9 +200,10 @@ outer Linux systemd confinement.
   `AntigravityStreamMode::WritableWorktree`; read-only roles use `--mode plan`
   under `AntigravityStreamMode::ReadOnly` (strict 5-tool read-only allowlist
   with post-turn delegation/tool audit). Stream parsing enforces `init` ->
-  `step_update` -> unique `result` ordering, conversation-id and model
-  consistency, workspace-contained mutation paths, and checked terminal
-  `input_tokens + output_tokens == total_tokens` usage.
+  `step_update` -> unique `result` ordering, tracks conversation-id and model
+  contradictions, normalizes mutation paths, and checks optional terminal usage
+  (`input_tokens + output_tokens == total_tokens` when reported); downstream
+  checks enforce model agreement and workspace containment.
 - Confinement and journal binding (`5cc00010`, tip `c9931ac9`):
   `bind_worker_journal_append_operation` binds admitted writable Antigravity
   Workers to the read-only running `mars` journal helper and the exact
@@ -329,8 +332,10 @@ Under #693, live Linux managed writable qualification passed on 2026-12-26 for
 `o2-1798257566649-1599005-0`, Claude Code `2.1.352`) and for **Antigravity CLI**
 in `qual-agy-693-5cc0-r1` at `5cc00010` (`agy` `1.6.0`), with confined
 managed-worktree writes, bound Worker `journal-append` records, complete
-observed usage and identity verification, 3/3 independent read-only auditor
-acceptance, and zero residual `mars-*` systemd units (see
+observed usage, broker-witnessed served-model verification for Claude Code
+and requested-model identity verification (retaining unknown served model and
+effort) for Antigravity CLI, 3/3 independent read-only auditor acceptance,
+and zero residual `mars-*` systemd units (see
 [live Linux runtime qualification evidence](live-runtime-evidence.md)).
 Production acceptance for remaining unaccepted lanes (including **Cursor** under
 #693) and re-qualification after host, pin, or contract changes still need an
