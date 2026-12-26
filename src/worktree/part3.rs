@@ -8643,9 +8643,73 @@ impl CreationCleanliness<'_> {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct ConfirmedDirtyRepositoryError {
+    label: &'static str,
+    path_count: usize,
+    sample: Vec<String>,
+}
+
+impl ConfirmedDirtyRepositoryError {
+    fn new(label: &'static str, mut dirty: BoundedStatusPathRecords) -> Self {
+        const MAX_SAMPLE_PATHS: usize = 5;
+        const MAX_PATH_CHARS: usize = 80;
+
+        // The status parser has already validated that these paths are repository-relative.
+        dirty.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        dirty.dedup_by(|(left, _), (right, _)| left == right);
+        let sample = dirty
+            .iter()
+            .take(MAX_SAMPLE_PATHS)
+            .map(|(path, _)| {
+                let text = path.to_string_lossy();
+                let mut chars = text.chars();
+                let mut prefix: String = chars.by_ref().take(MAX_PATH_CHARS).collect();
+                if chars.next().is_some() {
+                    prefix.push('…');
+                }
+                format!("{prefix:?}")
+            })
+            .collect();
+        Self {
+            label,
+            path_count: dirty.len(),
+            sample,
+        }
+    }
+}
+
+impl std::fmt::Display for ConfirmedDirtyRepositoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let path_noun = if self.path_count == 1 { "path" } else { "paths" };
+        write!(
+            f,
+            "{} is dirty; managed worktree creation requires clean repository state. {} dirty {path_noun}: {}",
+            self.label,
+            self.path_count,
+            self.sample.join(", "),
+        )?;
+        let omitted = self.path_count - self.sample.len();
+        if omitted > 0 {
+            write!(f, " (+{omitted} more)")?;
+        }
+        if self.label == "primary repository" {
+            f.write_str(
+                ". Commit uncommitted changes on a task branch, or review the dirty primary worktree and pass `--allow-dirty-primary` to admit launch only. Managed Worker worktrees are created from committed state, so uncommitted changes stay in the primary worktree.",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ConfirmedDirtyRepositoryError {}
+
+#[cfg(test)]
+pub(crate) use tests::confirmed_dirty_primary_error_for_test;
+
 fn require_bound_repository_clean(
     binding: &RepositoryBindingGuard,
-    label: &str,
+    label: &'static str,
     staging_root: Option<&Path>,
 ) -> Result<()> {
     let (dirty, _, _) = bounded_repository_status_paths_bound_for_checkout(
@@ -8656,7 +8720,7 @@ fn require_bound_repository_clean(
         staging_root,
     )?;
     if !dirty.is_empty() {
-        bail!("{label} is dirty; managed worktree creation requires clean repository state");
+        return Err(ConfirmedDirtyRepositoryError::new(label, dirty).into());
     }
     binding.verify()
 }

@@ -8,6 +8,10 @@ command name as an instruction.
 For a literal goal, use `mars <instruction>`. If the first word matches a
 subcommand or starts with `-`, use `mars -- <instruction>`.
 
+Use `--allow-dirty-primary` to admit launch after reviewing the dirty primary
+worktree. Managed Worker worktrees are created from committed state, so
+uncommitted changes stay in the primary worktree.
+
 For a fresh goal without `--runtime`, automatic intake offers only runtimes
 whose configured executable passes the existing device identity and adapter
 qualification checks. It uses the selected CAM account's observed model and
