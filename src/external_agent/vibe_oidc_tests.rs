@@ -817,3 +817,24 @@ fn enforces_both_stored_subject_and_prior_id_subject() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn unwritable_directory_with_existing_locks_fails_before_exchange() -> Result<()> {
+    let dir = fixture(&tokens())?;
+    let path = dir.path().join(OIDC_TOKENS_FILE);
+    let before = fs::read(&path)?;
+    for name in [".oidc_tokens.json.refresh.lock", ".oidc_tokens.json.lock"] {
+        let lock = dir.path().join(name);
+        fs::write(&lock, "")?;
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500))?;
+    let result = mock(200, &grant(claims(now() + 900)).to_string(), |url| {
+        assert!(load(dir.path(), url).is_err());
+        Ok(())
+    });
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    assert!(result?.is_empty());
+    assert_eq!(fs::read(path)?, before);
+    Ok(())
+}
