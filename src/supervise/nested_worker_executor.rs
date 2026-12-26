@@ -219,7 +219,7 @@ impl NestedArtifactLayout {
     }
 }
 
-fn nested_scratch_index(
+pub(super) fn nested_scratch_index(
     plan: &SupervisorPlan,
     parent_index: usize,
     parent: &str,

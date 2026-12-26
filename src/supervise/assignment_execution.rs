@@ -2205,6 +2205,12 @@ fn execute_isolated_worker_capture(
     if candidate_before.inspection_problem().is_some() {
         bail!("isolated candidate snapshot is incomplete");
     }
+    let scratch_index = nested_worker_executor::nested_scratch_index(
+        parent.plan,
+        parent.index,
+        &parent_preflight.assignment.id,
+        &child.assignment.id,
+    )?;
     let mut capacity_retry_used = false;
     let (capture, journals, candidate_after) = loop {
         grant.revalidate(parent, parent_preflight)?;
@@ -2223,10 +2229,9 @@ fn execute_isolated_worker_capture(
                 .join("orchestrator-review-report.schema.json"),
             &child.dirs.schemas.join("worker-report.schema.json"),
             &child.dirs.schemas.join("auditor-report.schema.json"),
-            if capacity_retry_used {
-                ChildAttemptPurpose::CapacityRetry
-            } else {
-                ChildAttemptPurpose::Ordinary
+            ChildAttemptPurpose::IsolatedWorker {
+                scratch_index,
+                capacity_retry: capacity_retry_used,
             },
         )? {
             AssignmentExecutionDisposition::Continue(prepared) => prepared,
@@ -3291,7 +3296,10 @@ impl<'evidence> ParentContinuationLaunch<'evidence> {
 
 enum ChildAttemptPurpose<'a, 'e> {
     Ordinary,
-    CapacityRetry,
+    IsolatedWorker {
+        scratch_index: usize,
+        capacity_retry: bool,
+    },
     ManagedParentInitial,
     ManagedParentContinuation(&'a ParentContinuationLaunch<'e>),
     IsolatedParentContinuation(&'a ParentContinuationLaunch<'e>),
@@ -3304,6 +3312,26 @@ impl ChildAttemptPurpose<'_, '_> {
             Self::ManagedParentInitial
                 | Self::ManagedParentContinuation(_)
                 | Self::IsolatedParentContinuation(_)
+        )
+    }
+
+    fn scratch_index(&self, fallback: usize) -> usize {
+        match self {
+            Self::IsolatedWorker { scratch_index, .. } => *scratch_index,
+            Self::Ordinary
+            | Self::ManagedParentInitial
+            | Self::ManagedParentContinuation(_)
+            | Self::IsolatedParentContinuation(_) => fallback,
+        }
+    }
+
+    fn is_capacity_retry(&self) -> bool {
+        matches!(
+            self,
+            Self::IsolatedWorker {
+                capacity_retry: true,
+                ..
+            }
         )
     }
 }
@@ -3534,7 +3562,7 @@ fn prepare_child_attempt_with_purpose<'a>(
         ChildAttemptPurpose::ManagedParentContinuation(launch)
         | ChildAttemptPurpose::IsolatedParentContinuation(launch) => Some(launch),
         ChildAttemptPurpose::Ordinary
-        | ChildAttemptPurpose::CapacityRetry
+        | ChildAttemptPurpose::IsolatedWorker { .. }
         | ChildAttemptPurpose::ManagedParentInitial => None,
     };
     let managed_parent = purpose.is_managed_parent();
@@ -3652,15 +3680,19 @@ fn prepare_child_attempt_with_purpose<'a>(
         );
         return Ok(AssignmentExecutionDisposition::Complete);
     }
-    let (incoming_name, capture_name) =
-        invocation_scratch_names(*index, attempt, false, *concurrent_mode || managed_parent);
+    let (incoming_name, capture_name) = invocation_scratch_names(
+        purpose.scratch_index(*index),
+        attempt,
+        false,
+        *concurrent_mode || managed_parent,
+    );
     let (incoming_path, capture_path) = with_supervisor_artifacts(artifacts, |writer, _| {
         Ok((
             writer.supervisor_invocation_scratch_path(&incoming_name)?,
             writer.supervisor_invocation_scratch_path(&capture_name)?,
         ))
     })?;
-    let capacity_retry = matches!(purpose, ChildAttemptPurpose::CapacityRetry);
+    let capacity_retry = purpose.is_capacity_retry();
     let mut attempt_artifacts = child_attempt_artifacts(
         dirs,
         &incoming_path,
@@ -24800,5 +24832,157 @@ fn review_lens_scope_workspace_is_private() -> Result<()> {
 
     crate::safe_state::inspect_managed_directory_mode(workspace.path())?;
     crate::safe_state::inspect_managed_directory_mode(&workspace.path().join(".git"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn depth3_sibling_coordinators_assign_disjoint_isolated_worker_scratch_indices() -> Result<()> {
+    let make_worker = |id: &str, path: &str| {
+        serde_json::json!({
+            "id": id,
+            "role": "worker",
+            "phase": "execution",
+            "task": format!("Worker {id}"),
+            "assigned_paths": [path]
+        })
+    };
+
+    // Symmetric 3-assignment Depth-3 plan: [planning, exec-1(w1, w2), exec-2(w3, w4)].
+    let symmetric_plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+        "task": "Depth-3 symmetric sibling coordinators",
+        "assignments": [
+            {
+                "id": "planning",
+                "phase": "planning",
+                "task": "Plan work",
+                "assigned_paths": ["docs/plan.md"]
+            },
+            {
+                "id": "exec-1",
+                "role": "child_orchestrator",
+                "phase": "execution",
+                "task": "Coordinator 1",
+                "assigned_paths": ["src/a.rs", "src/b.rs"],
+                "worker_assignments": [
+                    make_worker("w1", "src/a.rs"),
+                    make_worker("w2", "src/b.rs")
+                ]
+            },
+            {
+                "id": "exec-2",
+                "role": "child_orchestrator",
+                "phase": "execution",
+                "task": "Coordinator 2",
+                "assigned_paths": ["src/c.rs", "src/d.rs"],
+                "worker_assignments": [
+                    make_worker("w3", "src/c.rs"),
+                    make_worker("w4", "src/d.rs")
+                ]
+            }
+        ]
+    }))?;
+
+    let w1 = nested_worker_executor::nested_scratch_index(&symmetric_plan, 1, "exec-1", "w1")?;
+    let w2 = nested_worker_executor::nested_scratch_index(&symmetric_plan, 1, "exec-1", "w2")?;
+    let w3 = nested_worker_executor::nested_scratch_index(&symmetric_plan, 2, "exec-2", "w3")?;
+    let w4 = nested_worker_executor::nested_scratch_index(&symmetric_plan, 2, "exec-2", "w4")?;
+    assert_eq!([w1, w2, w3, w4], [3, 4, 5, 6]);
+
+    assert_eq!(ChildAttemptPurpose::Ordinary.scratch_index(99), 99);
+    assert!(!ChildAttemptPurpose::Ordinary.is_capacity_retry());
+
+    let mut seen_incoming = std::collections::BTreeSet::new();
+    let mut seen_capture = std::collections::BTreeSet::new();
+    for (idx, scratch_index) in [w1, w2, w3, w4].into_iter().enumerate() {
+        let capacity_retry = idx % 2 == 1;
+        let purpose = ChildAttemptPurpose::IsolatedWorker {
+            scratch_index,
+            capacity_retry,
+        };
+        // Even when both coordinators pass the same colliding fallback schedule index (3),
+        // ChildAttemptPurpose::IsolatedWorker resolves to the globally unique nested_scratch_index.
+        assert_eq!(purpose.scratch_index(3), scratch_index);
+        assert_eq!(purpose.is_capacity_retry(), capacity_retry);
+        let (incoming, capture) =
+            invocation_scratch_names(purpose.scratch_index(3), 1, false, true);
+        assert!(
+            seen_incoming.insert(incoming.clone()),
+            "duplicate incoming scratch name: {}",
+            incoming.display()
+        );
+        assert!(
+            seen_capture.insert(capture.clone()),
+            "duplicate capture scratch name: {}",
+            capture.display()
+        );
+    }
+
+    // Asymmetric worker counts: 3 workers under parent 1 and 2 workers under parent 2.
+    let asymmetric_plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+        "task": "Depth-3 asymmetric sibling coordinators",
+        "assignments": [
+            {
+                "id": "planning",
+                "phase": "planning",
+                "task": "Plan work",
+                "assigned_paths": ["docs/plan.md"]
+            },
+            {
+                "id": "exec-1",
+                "role": "child_orchestrator",
+                "phase": "execution",
+                "task": "Coordinator 1",
+                "assigned_paths": ["src/a.rs", "src/b.rs", "src/c.rs"],
+                "worker_assignments": [
+                    make_worker("w1", "src/a.rs"),
+                    make_worker("w2", "src/b.rs"),
+                    make_worker("w3", "src/c.rs")
+                ]
+            },
+            {
+                "id": "exec-2",
+                "role": "child_orchestrator",
+                "phase": "execution",
+                "task": "Coordinator 2",
+                "assigned_paths": ["src/d.rs", "src/e.rs"],
+                "worker_assignments": [
+                    make_worker("w4", "src/d.rs"),
+                    make_worker("w5", "src/e.rs")
+                ]
+            }
+        ]
+    }))?;
+
+    let asym_indices = [
+        nested_worker_executor::nested_scratch_index(&asymmetric_plan, 1, "exec-1", "w1")?,
+        nested_worker_executor::nested_scratch_index(&asymmetric_plan, 1, "exec-1", "w2")?,
+        nested_worker_executor::nested_scratch_index(&asymmetric_plan, 1, "exec-1", "w3")?,
+        nested_worker_executor::nested_scratch_index(&asymmetric_plan, 2, "exec-2", "w4")?,
+        nested_worker_executor::nested_scratch_index(&asymmetric_plan, 2, "exec-2", "w5")?,
+    ];
+    assert_eq!(asym_indices, [3, 4, 5, 6, 7]);
+
+    let mut asym_incoming = std::collections::BTreeSet::new();
+    let mut asym_capture = std::collections::BTreeSet::new();
+    for scratch_index in asym_indices {
+        let purpose = ChildAttemptPurpose::IsolatedWorker {
+            scratch_index,
+            capacity_retry: false,
+        };
+        let (incoming, capture) =
+            invocation_scratch_names(purpose.scratch_index(3), 1, false, true);
+        assert!(
+            asym_incoming.insert(incoming.clone()),
+            "duplicate asymmetric incoming scratch name: {}",
+            incoming.display()
+        );
+        assert!(
+            asym_capture.insert(capture.clone()),
+            "duplicate asymmetric capture scratch name: {}",
+            capture.display()
+        );
+    }
+
     Ok(())
 }

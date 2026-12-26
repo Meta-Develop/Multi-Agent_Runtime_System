@@ -345,12 +345,16 @@ fn vibe_worker_loopback_http_429_retries_once_and_settles_reported_usage() -> Re
     assert_eq!(budget.consumed.tokens, 40);
     assert_eq!(budget.active_reservations, 0);
     assert!(budget.usage_complete);
+    // Unpriced token-only reservations intentionally record advisory
+    // MissingPricing / MissingActualCost under BudgetAction::Degrade without
+    // locking the run into OwnerEscalation.
+    assert_eq!(budget.action, BudgetAction::Degrade);
     assert!(budget.new_dispatch_allowed);
-    assert_ne!(budget.action, BudgetAction::OwnerEscalation);
-    assert!(!budget.reasons.contains(&BudgetReason::MissingPricing));
+    assert!(budget.reasons.contains(&BudgetReason::MissingPricing));
     assert!(!budget
         .reasons
         .contains(&BudgetReason::EstimatedProviderUsage));
+    assert!(!budget.reasons.contains(&BudgetReason::MissingProviderUsage));
 
     let events =
         fs::read_to_string(run_dir.join(crate::orchestration_event::ORCHESTRATION_EVENT_PATH))?;
