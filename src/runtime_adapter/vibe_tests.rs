@@ -776,6 +776,112 @@ fn vibe_read_only_template_and_stream_verifier_admit_only_read_file() {
 }
 
 #[test]
+fn vibe_3_2_4_namespaced_file_system_read_file_effects_are_admitted_and_extracted() {
+    let outer = tempfile::tempdir().unwrap();
+    let workspace = outer.path().join("ws");
+    let src_dir = workspace.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let rel_file = src_dir.join("rel.rs");
+    std::fs::write(&rel_file, "pub fn rel() {}\n").unwrap();
+    let abs_file = src_dir.join("abs.rs");
+    std::fs::write(&abs_file, "pub fn abs() {}\n").unwrap();
+    let blocked_file = src_dir.join("blocked.rs");
+    std::fs::write(&blocked_file, "pub fn blocked() {}\n").unwrap();
+
+    let canonical_rel = std::fs::canonicalize(&rel_file).unwrap();
+    let canonical_abs = std::fs::canonicalize(&abs_file).unwrap();
+
+    let abs_effect = serde_json::json!({
+        "type": "effect",
+        "title": "file_system.read_file",
+        "detail": {
+            "kind": "file_read",
+            "toolName": "file_system.read_file",
+            "input": { "filePath": abs_file.to_str().unwrap() }
+        },
+        "state": { "status": "completed" }
+    })
+    .to_string();
+
+    let valid_stream = vibe_stream(&[
+        r#"{"type":"effect","title":"file_system.read_file","detail":{"kind":"file_read","toolName":"file_system.read_file","input":{"filePath":"src/rel.rs"}},"state":{"status":"completed"}}"#,
+        abs_effect.as_str(),
+        r#"{"type":"message","role":"assistant","generationStatus":"completed","content":[{"type":"text","text":"{\"status\":\"ok\"}"}]}"#,
+    ]);
+    assert_eq!(
+        verify_read_only_stream(&valid_stream)
+            .expect("Vibe 3.2.4 file_system.read_file effect must be accepted"),
+        "{\"status\":\"ok\"}"
+    );
+    assert_eq!(
+        extract_read_only_inspected_paths(&valid_stream, &workspace),
+        std::collections::BTreeSet::from([canonical_rel, canonical_abs])
+    );
+
+    for bad_effect in [
+        r#"{"type":"effect","title":"file_system.write_file","detail":{"kind":"file_write","toolName":"file_system.write_file","input":{"filePath":"src/blocked.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","title":"file_system.write_file","detail":{"kind":"file_read","toolName":"file_system.write_file","input":{"filePath":"src/blocked.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","title":"file_system.edit","detail":{"kind":"file_edit","toolName":"file_system.edit","input":{"filePath":"src/blocked.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","title":"file_system.edit","detail":{"kind":"file_read","toolName":"file_system.edit","input":{"filePath":"src/blocked.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","title":"file_system.read_file","detail":{"kind":"file_read","toolName":"file_system.read_file","name":"bash","input":{"filePath":"src/blocked.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","title":"file_system.read_file","detail":{"kind":"file_read","toolName":"file_system.read_file","tool_name":"file_system.write_file","input":{"filePath":"src/blocked.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","title":"file_system.read_file","detail":{"kind":"file_write","toolName":"file_system.read_file","input":{"filePath":"src/blocked.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","title":"file_system.read_file","detail":{"kind":"shell","toolName":"file_system.read_file","input":{"filePath":"src/blocked.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","title":"file_system.read_file","detail":{"kind":"file_read","input":{"filePath":"src/blocked.rs"}},"state":{"status":"completed"}}"#,
+    ] {
+        let stream = vibe_stream(&[
+            bad_effect,
+            r#"{"type":"message","role":"assistant","generationStatus":"completed","content":[{"type":"text","text":"done"}]}"#,
+        ]);
+        assert!(
+            verify_read_only_stream(&stream).is_err(),
+            "disallowed namespaced effect must be refused: {bad_effect}"
+        );
+        assert!(
+            extract_read_only_inspected_paths(&stream, &workspace).is_empty(),
+            "disallowed namespaced effect must be ignored by path extraction: {bad_effect}"
+        );
+    }
+}
+
+#[test]
+fn extract_read_only_inspected_paths_rejects_conflicting_tool_aliases_and_effect_headers() {
+    let outer = tempfile::tempdir().unwrap();
+    let workspace = outer.path().join("ws");
+    let src_dir = workspace.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let target_file = src_dir.join("target.rs");
+    std::fs::write(&target_file, "pub fn target() {}\n").unwrap();
+
+    // Conflicting tool-name aliases on tool_call must not receive read credit
+    // even when followed by a successful tool_result with matching id.
+    let conflicting_tool_call = vibe_stream(&[
+        r#"{"type":"tool_call","id":"x","name":"file_system.read_file","tool_name":"bash","arguments":{"path":"src/target.rs"}}"#,
+        r#"{"type":"tool_result","id":"x","is_error":false}"#,
+    ]);
+    assert!(
+        extract_read_only_inspected_paths(&conflicting_tool_call, &workspace).is_empty(),
+        "tool_call with conflicting disallowed tool_name alias must not be credited"
+    );
+
+    // Completed effects with conflicting top-level kind or tool aliases must
+    // not receive read credit even when detail is a valid file_read.
+    for bad_effect in [
+        r#"{"type":"effect","kind":"file_write","detail":{"kind":"file_read","toolName":"file_system.read_file","input":{"filePath":"src/target.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","kind":null,"detail":{"kind":"file_read","toolName":"file_system.read_file","input":{"filePath":"src/target.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","toolName":"bash","detail":{"kind":"file_read","toolName":"file_system.read_file","input":{"filePath":"src/target.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","name":"bash","detail":{"kind":"file_read","toolName":"file_system.read_file","input":{"filePath":"src/target.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","tool_name":"bash","detail":{"kind":"file_read","toolName":"file_system.read_file","input":{"filePath":"src/target.rs"}},"state":{"status":"completed"}}"#,
+    ] {
+        let stream = vibe_stream(&[bad_effect]);
+        assert!(
+            extract_read_only_inspected_paths(&stream, &workspace).is_empty(),
+            "effect with conflicting top-level header must not be credited: {bad_effect}"
+        );
+    }
+}
+
+#[test]
 fn vibe_model_catalog_cache_selects_newest_entry_and_rejects_symlinks_or_traversal(
 ) -> anyhow::Result<()> {
     use super::{discover_vibe_model_catalog_from_home, parse_vibe_model_catalog_cache};

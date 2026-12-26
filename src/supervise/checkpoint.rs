@@ -171,7 +171,7 @@ struct SchedulerClosedCheckpoint {
 
 const _: () = assert!(
     <CheckpointJournalSpec as JournalSpec>::MAX_RECORD_BYTES
-        >= 2 * MAX_SUPERVISOR_REPORT_BYTES as u64 + 1024 * 1024,
+        >= 2 * MAX_SUPERVISOR_FINAL_REPORT_BYTES as u64 + 1024 * 1024,
 );
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

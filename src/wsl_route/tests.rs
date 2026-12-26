@@ -1671,8 +1671,9 @@ fn drvfs_boundary_matches_single_letter_mounts_only() {
 /// workload to the launcher lifetime, so it keeps the Python scope guards.
 #[test]
 fn python_launcher_shares_lookup_script_scope_guards_and_command_sets() {
-    let python = include_str!("../../scripts/wsl/mars-wsl-run.py");
-    assert!(python.contains(&format!("GUEST_MARS_LOOKUP = r'''\n{GUEST_MARS_LOOKUP}'''")));
+    let python = include_str!("../../scripts/wsl/mars-wsl-run.py").replace("\r\n", "\n");
+    let guest_lookup = GUEST_MARS_LOOKUP.replace("\r\n", "\n");
+    assert!(python.contains(&format!("GUEST_MARS_LOOKUP = r'''\n{guest_lookup}'''")));
     let scope = python
         .split_once("SCOPE_SCRIPT = '''")
         .and_then(|(_, rest)| rest.split_once("'''"))
