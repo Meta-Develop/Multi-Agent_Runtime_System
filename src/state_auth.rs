@@ -616,6 +616,17 @@ impl BoundStateLock {
         }
     }
 
+    pub(crate) fn is_exclusive(&self) -> bool {
+        if let Some(lock) = &self.lock {
+            return lock.is_exclusive();
+        }
+        #[cfg(target_os = "linux")]
+        if self.mount_lock.is_some() {
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn from_lock(root: &SafeRoot, lock: KernelStateLock) -> Result<Self> {
         let bound = Self {
             #[cfg(target_os = "linux")]
