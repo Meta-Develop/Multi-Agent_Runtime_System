@@ -1006,14 +1006,7 @@ mod oidc_refresh {
         if base_len + MIN_REFRESH_HEADROOM > CREDENTIAL_FILE_LIMIT_BYTES {
             bail!("insufficient space for Vibe OIDC refresh");
         }
-        update_entry(&mut document, |tokens| {
-            exchange(tokens, token_endpoint, deadline, MAX_REFRESH_RESPONSE_BYTES)
-        })?;
-        let updated = document.serialize()?;
-        // Validate the store before replacement. Launch freshness is separate:
-        // an omitted ID token must not cost us a single-use refresh rotation.
-        let session = parse_oidc_session(dir, &updated)?;
-
+        // Pre-create the replacement file before spending a potentially single-use grant.
         let mut temp = tempfile::Builder::new()
             .prefix(".oidc_tokens.")
             .make_in(dir, |path| {
@@ -1024,6 +1017,14 @@ mod oidc_refresh {
                     .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                     .open(path)
             })?;
+        update_entry(&mut document, |tokens| {
+            exchange(tokens, token_endpoint, deadline, MAX_REFRESH_RESPONSE_BYTES)
+        })?;
+        let updated = document.serialize()?;
+        // Validate the store before replacement. Launch freshness is separate:
+        // an omitted ID token must not cost us a single-use refresh rotation.
+        let session = parse_oidc_session(dir, &updated)?;
+
         temp.write_all(&updated)?;
         temp.as_file().sync_all()?;
         // Refuse to clobber a concurrent login/logout outside the CLI locks.
