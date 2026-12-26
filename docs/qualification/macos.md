@@ -1600,18 +1600,52 @@ Limitations and release rules for script-created VMs:
 
 ## What is prepared and what is qualified
 
-State as of 2026-12-24:
+State as of 2026-12-26:
 
 | Item | State |
 | --- | --- |
 | Darwin build, doctor, pre-spawn refusal | Configured in `macos-latest` CI; counts only when it passes on the submitted revision |
 | Trusted tool and state primitives | Unit tests configured for `macos-latest` (same condition); no physical-Mac account evidence |
 | Embedded Darwin VM Phase 5v-a through 5v-d host contracts, image firewall wiring, and Swift helper (`0.4.0`) | Host-side Rust contracts implemented (reproducible `mkfs.ext4` + `debugfs` image derivation with `nftables` + `/etc/mars/firewall.nft` + `/etc/mars/firewall-policy.json` + hardened `mars-guest-firewall.service`/`mars-guest-preflight.service`, isolated Ed25519 manifest signer, separated trust roots, monotonic revocation floor, `(dev, ino)` layout-bound launch plan, host-side `AF_VSOCK` frame codec/session tracker, 4 KiB sector-aligned ephemeral seed disk builder & destruction proof, six-class teardown + bounded freeze/thaw state machine, `Helper.swift` `seed_disk` + `max_freeze_secs` + transitional-state-safe stop + `SIGUSR1`/`SIGUSR2` pause/resume + `SIGPIPE`-safe scoped shredding). Still open: live guest `AF_VSOCK` agent daemon, guest seed-disk reader & dynamic `apple_nat` nftables loader, guest-side `GuestCgroupLimits` enforcement, host-side `AF_VSOCK` socket bridge in `Helper.swift`, and Phase 5v-e production Developer ID signing/notarization and signed physical Mac live VM qualification |
-| Scripted Lima route (arm64 Mac) | Live guest setup, tracked source transport and native CLI dispatch for both scoped entry points observed. Candidate review and integration remain open. |
+| Scripted Lima route (arm64 Mac) | **Qualified for Claude Code (`2.1.352`)** on `ba441f1a` (`2026-12-26`). `mars doctor` passed exit `0`; goal-driven run (`qual-macos-1222-r12`, Run 1) and bare-instruction dispatch (`o2-1798257566649-1599005-0`, Run 2) both finalized `succeeded` / `accepted` / `publishable`; 3-lens independent review accepted in both runs (`required_accepts: 3`, `validated_accepts: 3`, `rejected_lenses: 0`); candidate patches collected from macOS host; Run 1's candidate patch applied cleanly, `python3 -B -m unittest` passed `6/6` tests before and after `--no-ff` merge; host `.local-host-link` dangling symlink preserved untouched; zero residual `mars-*` systemd units after both runs. See receipt below. |
 | Manual VM and SSH runbooks | Documented. Live evidence above covers scripted Lima. |
 | Embedded Linux guest containment on a Mac (arm64 or x86_64) | Open (guest `AF_VSOCK` agent + seed reader + cgroup/firewall runtime enforcement, host vsock bridge, and Phase 5v-e live signed guest VM qualification + offline production release policy activation required) |
 | Supervised SSH executor | Candidate-only, not qualified |
 | Native Darwin writable containment | Refused (`MacOsHasNoReviewedProfile`; XNU lacks unprivileged aggregate ceilings and a race-free hold barrier) |
+
+### Live macOS Lima end-to-end qualification receipt (2026-12-26)
+
+Executed on `2026-12-26` against MARS `0.4.0` at commit `ba441f1a56aa022f1a34ef97f31006fa2eaa555c` (`source_state=clean`), with matching macOS arm64 host and Lima `mars-linux` guest (`/usr/local/bin/mars`) binaries and Claude Code CLI `2.1.352` at canonical `/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe`.
+
+**Guest OS:** Ubuntu 26.04.1 LTS (Resolute Raccoon), `aarch64`, Lima VM `mars-linux`.
+
+**Defects resolved between `ab912249` and `ba441f1a` (Defects 10–13):**
+
+- Defect 10a (`d544c24c`): `collect_native_stream_with_tools` now admits Claude Code `2.1.352` `system:status` and `system:thinking_tokens` telemetry without dropping session or compaction checks.
+- Defect 10b (`f59af090`): Cumulative echoed input counters corroborated; `output_tokens_details.thinking_tokens <= output_tokens` validated in `update_output_usage`.
+- Defect 11 (`f59af090`): `Bash` enabled in `CLAUDE_NATIVE_TOOLS`; `bind_worker_journal_append_operation` wired for writable Claude Workers inside strict `ExternalClaude` systemd confinement; `CLAUDE_READ_ONLY_TOOLS` kept strictly `["Read", "Glob", "Grep"]`.
+- Defect 12 (`a123847f`): `ClaudeParentBroker` handles authenticated `POST /v1/messages/count_tokens` (and `?beta=true`) locally with HTTP `404` without forwarding; `AuditorReport` required keys/types clarified in `parent_review_auditor_cacheable_prefix`.
+- Defect 13 (`42ebbede`, `ba441f1a`): Parallel `tool_use` turn accounting supported in `NativeCollector`; `WorkerReport` required top-level keys/types and `commands_run` rules clarified in `direct_terminal_worker_cacheable_prefix`.
+
+**Run 1 — Goal-driven Depth-1 (`qual-macos-1222-r12`, bridge session `35c72ef876844e52bca8a43235636e48`):**
+
+- Disposable repository: `src/math_utils.py`, `tests/test_math_utils.py`, `docs/notes.md`, `.gitignore`; host-only gitignored dangling symlink `.local-host-link -> /nonexistent-host-only-target`.
+- `mars doctor --repo <repo> --json`: exit `0`; `mars run --from-goal <goal-1222.md> --repo <repo> --run-id qual-macos-1222-r12 --runtime claude-code --only-runtime claude-code --runtime-bin /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe --json`: exit `0` (`1m49s`); `MARS_LIMA_SESSION=35c72ef876844e52bca8a43235636e48 mars collect qual-macos-1222-r12 --repo <repo> --json`: exit `0`.
+- Final report: `status: "succeeded"`, `run_lifecycle: "finalized"`, `success: true`, `accepted: true`, `rejected: false`, `publishable: true`, `usage_complete: true`, `environment_failures: []`, `files_changed: ["src/math_utils.py", "tests/test_math_utils.py"]`.
+- Review: `decision: "accept"`, `required_accepts: 3`, `validated_accepts: 3`, `rejected_lenses: 0`, `procedural_failures: 0`.
+- Token usage (`supervisor_aggregate`): `388,300` input / `7,992` output = `396,292` total (all `process_observed`); Worker (`claude-haiku-5-5` / `low`): `155,343` total; Auditors (`claude-sonnet-5-6` / `high`): `9,776` + `11,202` + `219,971` total.
+- Candidate patch: `1,438` bytes, `sha256: 4b2e658a046949c7dfbd5359d2206461cb3a18c68ebba766d9a9bf7a5b81da6f`, `diff_oid: 8a4d38a1d97251b13bfed1c2c240d29217f10e79`, `candidate_tree: 4233e9683297ff0f9fef26e38b6f547fe87d10ab`.
+- Optimizer: `selection_source: "automatic"`, `task_class: "localized_code_change"`, `risk: "low"`, `authority_role: "terminal_leaf"`, `verified_execution: true`, `parent_result: "accepted"`.
+- Hygiene: `.local-host-link` preserved (`readlink -> /nonexistent-host-only-target`); `systemctl --user list-units 'mars-*'` showed `0 loaded units listed`; patch applied cleanly; `python3 -B -m unittest discover -s tests -v` passed `6/6` before and after `--no-ff` merge.
+
+**Run 2 — Bare-instruction dispatch (`o2-1798257566649-1599005-0`, bridge session `96fdaa968c054e618b3a315baeef7a3e`):**
+
+- Command: `mars -- --runtime claude-code 'Update docs/notes.md: append one final line that reads exactly "Verified on macOS Lima." Do not change any other file.'`; exit `0` (`1m52s`); `mars collect o2-1798257566649-1599005-0 --repo <repo> --json` exit `0`.
+- Final report: `status: "succeeded"`, `run_lifecycle: "finalized"`, `success: true`, `accepted: true`, `rejected: false`, `publishable: true`, `usage_complete: true`, `environment_failures: []`, `assigned_paths: ["docs/notes.md"]`, `files_changed: ["docs/notes.md"]`.
+- Review: `decision: "accept"`, `required_accepts: 3`, `validated_accepts: 3`, `rejected_lenses: 0`, `procedural_failures: 0`.
+- Token usage (`supervisor_aggregate`): `270,196` input / `8,203` output = `278,399` total (all `process_observed`); Worker (`claude-haiku-5-5`): `97,384` total; Auditors (`claude-sonnet-5-6`): `8,934` + `12,614` + `159,467` total.
+- Candidate patch: `275` bytes, `sha256: b4396e756de86844ebed494d5e01fbf3533a66a22b14382503cf4451ca20da96`, `diff_oid: 9d683ab713b0e5f79054bcad4447a663c5428b4d`, `candidate_tree: f3fce9e3792cfa43d28f2031ea982f3ca1241a37`.
+- Residual units: `0 loaded units listed`.
 
 ### Embedded Linux micro-VM offline preflight and qualification boundary (Phase 5v-a)
 
