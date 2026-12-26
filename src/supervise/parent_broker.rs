@@ -29,6 +29,26 @@ struct ControlRequest {
     worker_id: String,
 }
 
+/// Unwraps input which is, apart from surrounding whitespace, exactly one
+/// bare or `json` Markdown code fence. Anything else is returned unchanged so
+/// the caller's strict JSON parser refuses it; prose is never searched.
+/// Callers bound the raw input length before calling this.
+pub(super) fn strip_exact_json_fence(bytes: &[u8]) -> &[u8] {
+    exact_json_fence_body(bytes).unwrap_or(bytes)
+}
+
+fn exact_json_fence_body(bytes: &[u8]) -> Option<&[u8]> {
+    let fenced = std::str::from_utf8(bytes).ok()?.trim();
+    let after_open = fenced.strip_prefix("```")?;
+    let after_info = after_open.strip_prefix("json").unwrap_or(after_open);
+    let body = after_info
+        .strip_prefix("\r\n")
+        .or_else(|| after_info.strip_prefix('\n'))?
+        .strip_suffix("```")?
+        .strip_suffix('\n')?;
+    (!body.contains("```")).then_some(body.as_bytes())
+}
+
 fn validate_envelope(
     bytes: &[u8],
     run_id: &str,
@@ -38,7 +58,7 @@ fn validate_envelope(
     if bytes.len() > MAX_CONTROL_ENVELOPE_BYTES {
         bail!("parent control envelope exceeds its descriptor-capture bound");
     }
-    let envelope: ControlEnvelope = serde_json::from_slice(bytes)
+    let envelope: ControlEnvelope = serde_json::from_slice(strip_exact_json_fence(bytes))
         .context("parent control requires one strict JSON envelope")?;
     if envelope.version != 1
         || envelope.outcome != "yield_workers"
@@ -146,6 +166,48 @@ mod tests {
         assert!(validate_envelope(&bytes, "run", &parent(), 1).is_ok());
         assert!(validate_envelope(&bytes, "another-run", &parent(), 1).is_err());
         assert!(validate_envelope(&bytes, "run", &parent(), 2).is_err());
+    }
+
+    #[test]
+    fn exact_single_json_fence_is_accepted() {
+        let body = envelope().to_string();
+        for bytes in [
+            format!("```json\n{body}\n```"),
+            format!("```\n{body}\n```"),
+            format!(" \n```json\r\n{body}\r\n```\r\n"),
+        ] {
+            assert!(
+                validate_envelope(bytes.as_bytes(), "run", &parent(), 1).is_ok(),
+                "{bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inexact_json_fences_are_refused() {
+        let body = envelope().to_string();
+        let block = format!("```json\n{body}\n```");
+        for bytes in [
+            format!("Here is the envelope:\n{block}"),
+            format!("{block}\nDone."),
+            format!("```text\n{body}\n```"),
+            format!("```JSON\n{body}\n```"),
+            format!("{block}\n{block}"),
+            format!("{block}\n```"),
+            format!("```json\n{body}```"),
+            format!("```json {body}\n```"),
+            format!("````json\n{body}\n````"),
+            format!("```json\n{body}\n"),
+            format!("```json\n{body} trailing\n```"),
+            format!("```json\n{body}\n{body}\n```"),
+        ] {
+            assert!(
+                validate_envelope(bytes.as_bytes(), "run", &parent(), 1).is_err(),
+                "{bytes:?}"
+            );
+        }
+        let oversized = format!("{block}{}", " ".repeat(MAX_CONTROL_ENVELOPE_BYTES));
+        assert!(validate_envelope(oversized.as_bytes(), "run", &parent(), 1).is_err());
     }
 
     #[test]

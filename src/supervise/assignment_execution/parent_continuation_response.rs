@@ -3,6 +3,7 @@
 //! invent workers, journals, runtime, or usage, or grant another launch.
 
 use super::*;
+use crate::supervise::parent_broker::strip_exact_json_fence;
 use serde::{Deserialize, Serialize};
 
 pub(in crate::supervise) const PARENT_CONTINUATION_VERSION: u64 = 2;
@@ -156,7 +157,7 @@ fn read_parent_continuation_final_report_bound(
         )
     })?;
     let envelope: ParentContinuationEnvelope =
-        serde_json::from_str(contents).with_context(|| {
+        serde_json::from_slice(strip_exact_json_fence(contents.as_bytes())).with_context(|| {
             format!(
                 "failed to parse parent continuation response {}",
                 display_path.display()
@@ -515,6 +516,29 @@ mod tests {
         prose.extend_from_slice(b" trailing prose");
         let trailing = parse_bytes(&prose, &completed).unwrap_err().to_string();
         assert!(trailing.contains("failed to parse"));
+    }
+
+    #[test]
+    fn accepts_only_an_exact_single_json_fence() {
+        let completed = workers();
+        let body = envelope(report_value()).to_string();
+        let block = format!("```json\n{body}\n```");
+        for bytes in [block.clone(), format!("```\n{body}\n```")] {
+            let parsed = parse_bytes(bytes.as_bytes(), &completed).unwrap();
+            assert!(!parsed.recovered);
+            assert_eq!(parsed.report.worker_reports, worker_reports());
+        }
+        for bytes in [
+            format!("Result:\n{block}"),
+            format!("{block}\nDone."),
+            format!("```text\n{body}\n```"),
+            format!("{block}\n{block}"),
+        ] {
+            let error = parse_bytes(bytes.as_bytes(), &completed)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("failed to parse"), "{bytes:?}: {error}");
+        }
     }
 
     #[test]
