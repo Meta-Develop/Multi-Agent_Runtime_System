@@ -76,6 +76,19 @@ class LibraryShardTests(unittest.TestCase):
         self.assertCountEqual(union, INVENTORY)
         self.assertEqual(len(union), len(set(union)))
 
+    def test_modules_moved_out_of_rest_match_only_their_exact_root_prefix(self):
+        budget = ["budget_ledger::new", "supervise_budget::new"]
+        worktree = ["repository_state::new", "state_migration::new"]
+        lookalikes = [
+            "budget_ledger_extra::new", "future::supervise_budget::new",
+            "repository_state_extra::new", "state_migration_extra::new",
+            "supervise_budget_extra::new",
+        ]
+        partitions = shards.partition_inventory([*budget, *worktree, *lookalikes])
+        self.assertEqual(partitions["supervise-fixtures-budget"], budget)
+        self.assertEqual(partitions["worktree"], worktree)
+        self.assertEqual(partitions["rest"], lookalikes)
+
     def test_inventory_refuses_malformed_duplicate_and_empty_inputs(self):
         for output in ["running 12 tests\n", "test: unknown\n", "x: test\nx: test\n"]:
             with self.subTest(output=output), self.assertRaises(ValueError):
@@ -811,6 +824,10 @@ mod external_agent {
     mod vibe_tests { #[test] fn new_journal_body() {} }
 }
 mod worktree { #[test] fn new_worktree_body() {} }
+mod budget_ledger { #[test] fn new_ledger_body() {} }
+mod supervise_budget { #[test] fn new_supervise_budget_body() {} }
+mod repository_state { #[test] fn new_repository_state_body() {} }
+mod state_migration { #[test] fn new_state_migration_body() {} }
 mod process_runner {
     mod tests {
         #[test] fn gemini_online_profile_projects_only_the_trusted_resolver_file() {}
@@ -831,7 +848,7 @@ mod runtime_adapter {
             subprocess.run(["rustc", "--test", str(fixture), "-o", str(binary)], check=True)
             runner = [str(binary)]
             inventory = shards.enumerate_tests(runner)
-            self.assertEqual(len(inventory), 31)
+            self.assertEqual(len(inventory), 35)
             partitions = shards.partition_inventory(inventory)
             observed = []
             for shard, names in partitions.items():
@@ -857,7 +874,7 @@ mod runtime_adapter {
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(f'"selected": "{shard}"', result.stdout)
-                self.assertIn('"total": 31', result.stdout)
+                self.assertIn('"total": 35', result.stdout)
 
 
 if __name__ == "__main__":

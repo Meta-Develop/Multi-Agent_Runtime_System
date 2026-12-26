@@ -29,13 +29,13 @@ nix develop . -c cargo test --locked --lib supervise::tests::budget::
 | `supervise::assignment_execution::nested_driver_tests`, `worker_dispatch_limits_tests`, `isolated_worker_evidence_tests`, `messaging_ipc_tests` | `lib supervise-nested-driver` |
 | Other assignment execution, except attached parent capture | `lib supervise-nested` |
 | Other `supervise`, including attached parent capture | `lib supervise-core` |
-| `supervise::tests::budget`, `prompts_gates` | `lib supervise-fixtures-budget` |
+| `supervise::tests::budget`, `prompts_gates`, `budget_ledger`, `supervise_budget` | `lib supervise-fixtures-budget` |
 | `supervise::tests::licensed_breakage` | `lib supervise-fixtures-licensed` |
 | `supervise::tests::plan_runtime`, `mixed_runtime`, `run_artifacts`, `qualification_handoff`, `reaudit` | `lib supervise-fixtures-runtime` |
 | Other `supervise::tests`, including new fixture modules | `lib supervise-fixtures` |
 | `external_agent::vibe_tests`, `grok_worker_journal_binding_tests`, `worker_journal_append_binding_tests` | `lib external-agent-journal` |
 | Other `external_agent` | `lib external-agent` |
-| `worktree` | `lib worktree` |
+| `worktree`, `repository_state`, `state_migration` | `lib worktree` |
 | Other library modules | `lib rest` |
 | `tests/merge_cli.rs`, `tests/pr_issue_cli.rs` | `non-lib merge` |
 | Other integration tests, binaries, examples and benchmarks | `non-lib other` |

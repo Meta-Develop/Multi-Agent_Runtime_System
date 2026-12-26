@@ -115,6 +115,40 @@ class LinuxCiLibraryShardTests(unittest.TestCase):
         self.assertEqual(parts["supervise-core"], [])
         self.assertEqual(parts["supervise-fixtures"], [])
 
+    def test_modules_moved_out_of_rest_use_exact_root_prefixes(self) -> None:
+        moved = {
+            "budget_ledger::new": "supervise-fixtures-budget",
+            "supervise_budget::new": "supervise-fixtures-budget",
+            "repository_state::new": "worktree",
+            "state_migration::new": "worktree",
+        }
+        kept = [
+            "budget_ledger_extra::new",
+            "supervise_budget_extra::new",
+            "repository_state_extra::new",
+            "state_migration_extra::new",
+            "future::supervise_budget::new",
+            "pinned_exec::new",
+            "process_runner::new",
+            "runtime_adapter::new",
+            *self.shards.REST_SAFETY_PREFLIGHTS,
+        ]
+        inventory = [
+            *self.shards.SUPERVISE_DIAGNOSTICS,
+            *self.shards.SUPERVISE_CAUSAL_DIAGNOSTICS,
+            *self.shards.SAFETY_PREFLIGHTS["supervise-core"],
+            *moved,
+            *kept,
+        ]
+        parts = self.shards.partition_inventory(inventory)
+        for name, shard in moved.items():
+            self.assertIn(name, parts[shard])
+        self.assertEqual(parts["rest"], sorted(kept))
+        self.assertCountEqual([n for group in parts.values() for n in group], inventory)
+        for shard, names in self.shards.SAFETY_PREFLIGHTS.items():
+            self.assertLessEqual(set(names), set(parts[shard]))
+        self.shards.validate_mandatory_supervise_ownership(inventory, parts)
+
     def test_fixture_split_preserves_diagnostics_and_future_modules(self) -> None:
         inventory = [
             *self.shards.SUPERVISE_DIAGNOSTICS,
