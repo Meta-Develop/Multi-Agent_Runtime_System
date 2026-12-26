@@ -4774,11 +4774,8 @@ fn unique_named_file(token: &str, files: &BTreeSet<PathBuf>) -> Option<PathBuf> 
     if path.as_os_str().is_empty() || is_excluded_planning_path(&path) {
         return None;
     }
-    if files.contains(&path) {
-        return Some(path);
-    }
     if path.components().count() > 1 {
-        return None;
+        return files.contains(&path).then_some(path);
     }
     let mut matching = files
         .iter()
@@ -4906,6 +4903,14 @@ fn extract_path_like_tokens(text: &str) -> Vec<String> {
     extract_path_tokens(text, None)
 }
 
+fn resolves_named_file(token: &str, files: &BTreeSet<PathBuf>) -> bool {
+    // Planning prefers an exact root path even when the basename is ambiguous.
+    (!token.ends_with('/')
+        && normalize_repo_relative_path(token)
+            .is_ok_and(|path| files.contains(&path) && !is_excluded_planning_path(&path)))
+        || unique_named_file(token, files).is_some()
+}
+
 fn extract_path_tokens(text: &str, files: Option<&BTreeSet<PathBuf>>) -> Vec<String> {
     const FILE_PARTICLES: [char; 3] = ['に', 'へ', 'の'];
     let mut tokens = BTreeSet::new();
@@ -4932,7 +4937,7 @@ fn extract_path_tokens(text: &str, files: Option<&BTreeSet<PathBuf>>) -> Vec<Str
                         after_file_particle,
                     ) {
                         let resolved =
-                            files.is_some_and(|files| unique_named_file(&token, files).is_some());
+                            files.is_some_and(|files| resolves_named_file(&token, files));
                         tokens.insert(token);
                         return resolved;
                     }
@@ -5789,6 +5794,21 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_root_filename_resolves_for_planning_but_is_not_explicit() {
+        let root = PathBuf::from("README.md");
+        let files = BTreeSet::from([root.clone(), PathBuf::from("docs/README.md")]);
+        let goal = "Update README.md";
+        assert!(!goal_explicitly_names_files(
+            goal,
+            &files,
+            std::slice::from_ref(&root),
+        ));
+        let named = match_named_paths_in_text(goal, &files);
+        assert_eq!(named.resolved, BTreeSet::from([root]));
+        assert!(named.unresolved.is_empty());
+    }
+
+    #[test]
     fn goal_names_files_only_by_exact_or_unique_unexcluded_tokens() {
         let files = [
             "README.md",
@@ -5849,8 +5869,8 @@ mod tests {
             ),
             ("Fix the bug in tools/report.py.", &["tools/report.py"]),
             (
-                "Fix guide.md and README.md",
-                &["README.md", "docs/guide.md"],
+                "Fix guide.md and docs/README.md",
+                &["docs/README.md", "docs/guide.md"],
             ),
             (
                 "Update scripts/deploy.sh to quote paths.",
