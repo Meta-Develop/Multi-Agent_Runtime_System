@@ -910,10 +910,8 @@ fn vibe_privacy_environment_pins_model_and_disables_extensions() {
     ] {
         assert_eq!(map.get(key).map(String::as_str), Some("false"), "{key}");
     }
-    assert_eq!(
-        map.get("VIBE_TEST_DISABLE_KEYRING").map(String::as_str),
-        Some("1")
-    );
+    // Shared with OIDC mode, which needs Vibe's file-backed token store.
+    assert!(!map.contains_key("VIBE_TEST_DISABLE_KEYRING"));
     assert_eq!(
         map.get("VIBE_ACTIVE_MODEL").map(String::as_str),
         Some("deepseek-v4-1-flash-1017")
@@ -1487,6 +1485,12 @@ fn vibe_apply_environment_injects_only_the_child_credential() {
         Some("abc123def456ghi789")
     );
     assert_eq!(
+        environment
+            .get("VIBE_TEST_DISABLE_KEYRING")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
         environment.get("VIBE_ACTIVE_MODEL").map(String::as_str),
         Some("deepseek-v4-1-flash-1017")
     );
@@ -1828,6 +1832,44 @@ fn captured_envelope_managed_parent_transport_and_env_isolation_for_claude_and_v
 
 #[cfg(unix)]
 #[test]
+fn vibe_cleanup_removes_read_only_entries_without_following_symlinks() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir()?;
+    let staging_dir = temp.path().join("staging");
+    fs::create_dir(&staging_dir)?;
+    fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700))?;
+    let mut root = SecureOutputRoot::open_private(&staging_dir)?;
+    let staged_output = staging_dir.join("last-message.raw");
+    let mut spec = vibe_command();
+    spec.model = Some("devstral-2".to_string());
+    let staging = vibe::stage(&spec, &mut root, &staged_output)?;
+    let home = staging.home.path().to_path_buf();
+
+    let external = temp.path().join("external");
+    fs::create_dir(&external)?;
+    fs::set_permissions(&external, fs::Permissions::from_mode(0o500))?;
+
+    let packages = home.join("logs/session/plugins/packages");
+    let nested = packages.join("nested");
+    fs::create_dir_all(&nested)?;
+    let file = nested.join("manifest.json");
+    fs::write(&file, "{}")?;
+    std::os::unix::fs::symlink(&external, nested.join("external-link"))?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444))?;
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o500))?;
+    fs::set_permissions(&packages, fs::Permissions::from_mode(0o500))?;
+
+    staging.cleanup()?;
+
+    assert!(!home.exists());
+    assert_eq!(fs::metadata(&external)?.permissions().mode() & 0o777, 0o500);
+    fs::set_permissions(&external, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn vibe_oidc_session_loader_enforces_owner_only_0600_and_stages_private_files() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1952,6 +1994,14 @@ fn vibe_oidc_session_loader_enforces_owner_only_0600_and_stages_private_files() 
     let mut oidc_env = BTreeMap::new();
     vibe::apply_environment_with_optional_credential(&staging, &mut oidc_env, None)?;
     assert!(!oidc_env.contains_key("MISTRAL_API_KEY"));
+    assert!(!oidc_env.contains_key("VIBE_TEST_DISABLE_KEYRING"));
+    for (key, value) in vibe::privacy_environment("devstral-2") {
+        assert_eq!(oidc_env.get(&key), Some(&value), "{key}");
+    }
+    assert_eq!(
+        oidc_env.get("VIBE_ENABLE_SUBAGENTS").map(String::as_str),
+        Some("false")
+    );
     assert_eq!(
         oidc_env.get("VIBE_HOME").map(String::as_str),
         Some(staging.home.path().to_str().unwrap())
