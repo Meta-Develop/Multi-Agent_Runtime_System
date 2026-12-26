@@ -616,6 +616,10 @@ fn runtime_environment_passthrough_allowed(invocation: ExternalAgentInvocation, 
             ) && !key.starts_with("VIBE_")
                 && !key.starts_with("XDG_")
         }
+        ExternalAgentInvocation::Antigravity => {
+            // The private home and file-backed OAuth selection are parent-owned.
+            !matches!(key, "HOME" | "TMPDIR" | "SSH_CONNECTION") && !key.starts_with("XDG_")
+        }
         _ => true,
     }
 }
@@ -7798,7 +7802,9 @@ fn external_side_effect_profile_with_claude_relay(
             let canonical_workspace = fs::canonicalize(&spec.cwd)?;
             if matches!(
                 spec.invocation,
-                ExternalAgentInvocation::Grok | ExternalAgentInvocation::DeepSeek
+                ExternalAgentInvocation::Grok
+                    | ExternalAgentInvocation::DeepSeek
+                    | ExternalAgentInvocation::Antigravity
             ) {
                 // ProtectHome hides custom installations. Expose the executable itself,
                 // not adjacent home files, and keep it read-only even inside the workspace.
