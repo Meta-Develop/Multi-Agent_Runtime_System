@@ -6,14 +6,32 @@ For single-flight ChatGPT credential refresh, see the
 For macOS hosts, see [macOS host qualification](macos.md), which documents an
 interim Linux route that has not been run on a physical Mac.
 
-For bounded live Linux probe results against `1ed85593` (Claude Code managed
-writable run, multi-workstream variable-depth planning, and Gemini CLI
-admission), see [live Linux runtime qualification evidence](live-runtime-evidence.md).
+For live Linux qualification evidence — from the initial bounded probes against
+`1ed85593` (Claude Code managed writable pre-launch probes, multi-workstream
+variable-depth planning, and Gemini CLI admission) through the accepted live
+Linux managed writable qualifications for Claude Code at `ba441f1a` and
+Antigravity CLI in `qual-agy-693-5cc0-r1` at `5cc00010` — see
+[live Linux runtime qualification evidence](live-runtime-evidence.md).
 
 **Antigravity CLI (`agy` / `RuntimeId::Antigravity`)** is the active Google CLI
-qualification track under #693. No live Linux managed writable run has passed.
-Gemini CLI live qualification is discontinued. The existing `gemini-cli` code
-is preserved in legacy maintenance with fail-closed admission.
+qualification track under #693 and passed live Linux managed writable
+qualification on 2026-12-26 in `qual-agy-693-5cc0-r1` at `5cc00010` (clean
+`mars 0.4.0` `5cc000104b6c9881e5d0bd09be3c1d4110979372` via Lima `mars-linux`,
+`/usr/local/bin/agy` `1.6.0`, Worker `gemini-4-carbon-medium` / `medium`,
+Supervisor/GateClassifier/Auditor `gemini-4-neon-high` / `xhigh`, exit `0`,
+`accepted: true`, `publishable: true`, `usage_complete: true`, `197,780`
+observed tokens, 3/3 independent read-only Antigravity auditors accepted, and
+zero residual `mars-*` systemd units). **Claude Code (`claude-code` /
+`RuntimeId::ClaudeCode`)** passed live Linux managed writable qualification
+under #693 on 2026-12-26 at `ba441f1a` (clean `mars 0.4.0`
+`ba441f1a56aa022f1a34ef97f31006fa2eaa555c` via the macOS -> `mars-linux` Lima
+bridge with Claude Code `2.1.352` in `qual-macos-1222-r12` and
+`o2-1798257566649-1599005-0`, Worker `claude-haiku-5-5` / `low` and 3/3
+accepting read-only auditors `claude-sonnet-5-6` / `high` under
+`ExternalClaude` systemd confinement, `accepted: true`, `publishable: true`,
+`usage_complete: true`, and zero residual `mars-*` systemd units). Gemini CLI
+live qualification is discontinued. The existing `gemini-cli` code is preserved
+in legacy maintenance with fail-closed admission.
 
 These fixtures prepare separate acceptance gates for [nested token control](nested-codex-budget.md),
 [read-only source inspection](researcher-source-input.md), a
