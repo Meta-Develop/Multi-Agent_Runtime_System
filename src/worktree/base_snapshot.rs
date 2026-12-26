@@ -639,8 +639,8 @@ fn check_snapshot_attribute_sources(
                 .context("resolve Git config core.attributesFile")?;
             if !path.as_os_str().is_empty() {
                 check_snapshot_attribute_file(&path)?;
-                // Git may run from the primary root while libgit2 resolves a
-                // relative configured path from the process working directory.
+                // Also check the repository workdir, where libgit2 resolves
+                // relative core.attributesFile paths.
                 if path.is_relative() {
                     check_snapshot_attribute_file(&workdir.path().join(path))?;
                 }
@@ -708,7 +708,22 @@ fn check_snapshot_attribute_patterns(bytes: &[u8], source: &str) -> Result<()> {
     // before querying attributes so no clean filter or EOL rule can be missed.
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     for (line_number, line) in bytes.split(|&byte| byte == b'\n').enumerate() {
+        ensure!(
+            !line.contains(&0),
+            "NUL byte in .gitattributes ({source}, line {})",
+            line_number + 1
+        );
         let first = line.iter().find(|&&byte| !byte.is_ascii_whitespace());
+        if first == Some(&b'#') {
+            continue;
+        }
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let backslashes = line.iter().rev().take_while(|&&byte| byte == b'\\').count();
+        ensure!(
+            backslashes % 2 == 0,
+            "odd number of trailing backslashes in .gitattributes ({source}, line {})",
+            line_number + 1
+        );
         ensure!(
             first != Some(&b'"'),
             "quoted .gitattributes patterns are not supported by opt-in primary base snapshots \
@@ -761,15 +776,17 @@ fn validate_snapshot_path(path: &Path) -> Result<PathBuf> {
         let Component::Normal(segment) = component else {
             bail!("snapshot path {path:?} must be strictly repository-relative");
         };
+        #[cfg(windows)]
+        ensure!(
+            !segment.as_encoded_bytes().contains(&b':'),
+            "snapshot path {path:?} contains a colon"
+        );
         let git_alias = segment.to_str().is_some_and(|segment| {
-            segment
-                .trim_end_matches(['.', ' '])
-                .eq_ignore_ascii_case(".git")
+            let trimmed = segment.trim_end_matches(['.', ' ']);
+            trimmed.eq_ignore_ascii_case(".git") || trimmed.eq_ignore_ascii_case("git~1")
         });
         ensure!(
-            !git_alias
-                && !segment.eq_ignore_ascii_case("git~1")
-                && !segment.as_encoded_bytes().contains(&0),
+            !git_alias && !segment.as_encoded_bytes().contains(&0),
             "snapshot path {path:?} overlaps Git metadata or contains a NUL"
         );
         normalized.push(segment);
@@ -1123,6 +1140,26 @@ mod tests {
     #[cfg(target_os = "linux")]
     use crate::worktree::ConfirmedDirtyRepositoryError;
     use crate::worktree::WorktreeCreateOptions;
+
+    #[test]
+    fn rejects_nul_bytes_even_in_attribute_comments() {
+        assert!(check_snapshot_attribute_patterns(b"* text\0", "test").is_err());
+        assert!(check_snapshot_attribute_patterns(b"# comment\0\n", "test").is_err());
+    }
+
+    #[test]
+    fn rejects_odd_trailing_backslashes_in_attribute_rules() {
+        assert!(check_snapshot_attribute_patterns(b"* text\\\n", "test").is_err());
+        assert!(check_snapshot_attribute_patterns(b"* text\\\\\\\r\n", "test").is_err());
+        assert!(check_snapshot_attribute_patterns(b"* text\\", "test").is_err());
+        assert!(check_snapshot_attribute_patterns(b"* text\\\\\n  # comment\\\n", "test").is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_colons_in_snapshot_components() {
+        assert!(validate_snapshot_path(Path::new("nested/file:stream")).is_err());
+    }
 
     struct Fixture {
         temp: tempfile::TempDir,
@@ -1706,6 +1743,8 @@ mod tests {
             ("nested/.GiT./payload", "overlaps Git metadata"),
             ("nested/.GiT /payload", "overlaps Git metadata"),
             ("nested/GiT~1/payload", "overlaps Git metadata"),
+            ("nested/git~1./payload", "overlaps Git metadata"),
+            ("nested/git~1 /payload", "overlaps Git metadata"),
         ] {
             options.include_untracked_paths = vec![invalid.into()];
             fixture.assert_capture_error(&options, expected);
