@@ -487,7 +487,9 @@ impl PrivateRuntimeDirectory {
             &self.directory_metadata,
         )?;
         #[cfg(unix)]
-        drop(self.lease.take());
+        if let Some(lease) = self.lease.take() {
+            let _ = lease.unlock();
+        }
         self.closed = true;
         Ok(())
     }
@@ -496,11 +498,19 @@ impl PrivateRuntimeDirectory {
 impl Drop for PrivateRuntimeDirectory {
     fn drop(&mut self) {
         if self.closed {
+            #[cfg(unix)]
+            if let Some(lease) = self.lease.take() {
+                let _ = lease.unlock();
+            }
             return;
         }
         let Ok(_runtime_lock) =
             PrivateRuntimeRootLock::acquire(&self.runtime_root, PrivateRuntimeLayout::Active)
         else {
+            #[cfg(unix)]
+            if let Some(lease) = self.lease.take() {
+                let _ = lease.unlock();
+            }
             return;
         };
         let _ = remove_owned_private_runtime_directory(
@@ -510,6 +520,10 @@ impl Drop for PrivateRuntimeDirectory {
             &self.owner,
             &self.directory_metadata,
         );
+        #[cfg(unix)]
+        if let Some(lease) = self.lease.take() {
+            let _ = lease.unlock();
+        }
     }
 }
 
@@ -648,7 +662,10 @@ fn private_runtime_lease_is_held(
     }
     validate_private_runtime_owner_file_metadata(&path, &opened, Some(&file))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(false)),
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(Some(false))
+        }
         Err(fs::TryLockError::WouldBlock) => Ok(Some(true)),
         Err(error) => Err(error).context("failed to probe private runtime lease"),
     }
