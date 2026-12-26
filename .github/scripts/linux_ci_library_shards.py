@@ -53,6 +53,12 @@ EXTERNAL_AGENT_JOURNAL_PREFIXES = (
     "external_agent::grok_worker_journal_binding_tests::",
     "external_agent::worker_journal_append_binding_tests::",
 )
+# The former rest job passed every executed test but hit its 45-minute limit
+# (45m15s, run 51885719381): budget_ledger+supervise_budget took about 8m and
+# repository_state+state_migration about 7m. Move them to shards that finished
+# in 15m06s (supervise-fixtures-budget) and 8m41s (worktree).
+REST_BUDGET_PREFIXES = ("budget_ledger::", "supervise_budget::")
+REST_WORKTREE_PREFIXES = ("repository_state::", "state_migration::")
 REST_SAFETY_PREFLIGHTS = (
     "process_runner::tests::gemini_online_profile_projects_only_the_trusted_resolver_file",
     "runtime_adapter::cursor_managed_parent::tests::offline_check_failure_diagnostic_keeps_untrusted_output_private",
@@ -167,7 +173,9 @@ def partition_inventory(names: Sequence[str]) -> dict[str, list[str]]:
             owner = "external-agent"
             if any(name.startswith(prefix) for prefix in EXTERNAL_AGENT_JOURNAL_PREFIXES):
                 owner = "external-agent-journal"
-        elif name.startswith("worktree::"):
+        elif name.startswith(REST_BUDGET_PREFIXES):
+            owner = "supervise-fixtures-budget"
+        elif name.startswith(("worktree::", *REST_WORKTREE_PREFIXES)):
             owner = "worktree"
         else:
             owner = "rest"
