@@ -1032,6 +1032,7 @@ impl RuntimeAdapterConfig {
             "--mode".into(),
             "plan".into(),
             "--sandbox".into(),
+            "--dangerously-skip-permissions".into(),
             "--input-format".into(),
             "stream-json".into(),
             "--output-format".into(),
@@ -1047,6 +1048,7 @@ impl RuntimeAdapterConfig {
             "--mode".into(),
             "accept-edits".into(),
             "--sandbox".into(),
+            "--dangerously-skip-permissions".into(),
             "--input-format".into(),
             "stream-json".into(),
             "--output-format".into(),
@@ -1082,7 +1084,7 @@ impl RuntimeAdapterConfig {
         if self != &expected {
             bail!(
                 "Antigravity launch contract refused: only MARS_ANTIGRAVITY_BIN may override the adapter; \
-                 argument template (--mode plan --sandbox), environment passthrough, stdin prompt, \
+                 argument template (--mode plan --sandbox --dangerously-skip-permissions), environment passthrough, stdin prompt, \
                  cwd flag, and output capture must stay at the immutable read-only Antigravity defaults"
             );
         }
@@ -1098,7 +1100,7 @@ impl RuntimeAdapterConfig {
         if self != &expected {
             bail!(
                 "Antigravity writable launch contract refused: only MARS_ANTIGRAVITY_BIN may override the adapter; \
-                 argument template (--mode accept-edits --sandbox), environment passthrough, stdin prompt, \
+                 argument template (--mode accept-edits --sandbox --dangerously-skip-permissions), environment passthrough, stdin prompt, \
                  cwd flag, and output capture must stay at the immutable writable Antigravity defaults"
             );
         }
@@ -3581,13 +3583,25 @@ mod tests {
             .validate_immutable_antigravity_read_only_descriptor()
             .is_err());
 
-        // Mutating argument template to strip --mode plan or --sandbox must fail closed
+        // Mutating argument template to strip --mode plan, --sandbox, or
+        // --dangerously-skip-permissions must fail closed
         let mut tampered = loaded.clone();
         tampered.argument_template.retain(|arg| arg != "--sandbox");
         assert!(tampered
             .validate_immutable_antigravity_descriptor()
             .is_err());
         assert!(tampered
+            .validate_immutable_antigravity_writable_descriptor()
+            .is_err());
+
+        let mut tampered_dsp = loaded.clone();
+        tampered_dsp
+            .argument_template
+            .retain(|arg| arg != "--dangerously-skip-permissions");
+        assert!(tampered_dsp
+            .validate_immutable_antigravity_descriptor()
+            .is_err());
+        assert!(tampered_dsp
             .validate_immutable_antigravity_writable_descriptor()
             .is_err());
 
@@ -3650,6 +3664,7 @@ mod tests {
                 "--mode",
                 "plan",
                 "--sandbox",
+                "--dangerously-skip-permissions",
                 "--input-format",
                 "stream-json",
                 "--output-format",
