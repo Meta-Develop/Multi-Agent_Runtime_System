@@ -18,6 +18,8 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use git2::Repository;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+#[cfg(any(target_os = "linux", test))]
+use std::path::Component;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -1786,7 +1788,7 @@ fn validate_linux_private_mount(root: &SafeRoot, admission: MountAdmission) -> R
     #[cfg(target_os = "linux")]
     {
         let bytes = read_mountinfo()?;
-        validate_private_mountinfo(&bytes, mount, admission)?;
+        validate_private_mountinfo(&bytes, mount, Some(root.path()), admission)?;
         let mounts = crate::host_storage::parse_mountinfo(&bytes)?;
         if crate::host_storage::mount_for(&mounts, root.path()).map(|m| m.mount_id) != Some(mount) {
             bail!("repository-state pathname and descriptor disagree on their visible mount");
@@ -1804,13 +1806,121 @@ fn validate_linux_private_mount(root: &SafeRoot, admission: MountAdmission) -> R
 /// Conservative alias rejection also covers whole-filesystem bind mounts.
 #[cfg(test)]
 fn validate_mountinfo(bytes: &[u8], mount_id: u64) -> Result<()> {
-    validate_private_mountinfo(bytes, mount_id, MountAdmission::ControlState)
+    validate_private_mountinfo(bytes, mount_id, None, MountAdmission::ControlState)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn path_has_clean_absolute_components(path: &Path) -> bool {
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+    #[cfg(not(unix))]
+    let Some(bytes) = path.to_str().map(str::as_bytes) else {
+        return false;
+    };
+    if bytes == b"/" {
+        return true;
+    }
+    bytes.starts_with(b"/")
+        && !bytes.ends_with(b"/")
+        && !bytes.contains(&0)
+        && bytes[1..]
+            .split(|&b| b == b'/')
+            .all(|segment| !segment.is_empty() && segment != b"." && segment != b"..")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn mount_roots_may_alias(a: &Path, b: &Path) -> bool {
+    if !path_has_clean_absolute_components(a) || !path_has_clean_absolute_components(b) {
+        return true;
+    }
+    let Some(segs_a) = a
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(segment) => Some(segment),
+            _ => None,
+        })
+        .map(|segment| segment.to_str().filter(|s| s.is_ascii()))
+        .collect::<Option<Vec<&str>>>()
+    else {
+        return true;
+    };
+    let Some(segs_b) = b
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(segment) => Some(segment),
+            _ => None,
+        })
+        .map(|segment| segment.to_str().filter(|s| s.is_ascii()))
+        .collect::<Option<Vec<&str>>>()
+    else {
+        return true;
+    };
+    segs_a
+        .iter()
+        .zip(segs_b.iter())
+        .all(|(seg_a, seg_b)| seg_a.eq_ignore_ascii_case(seg_b))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn decode_mountinfo_path(field: &[u8]) -> Result<PathBuf> {
+    let mut result = Vec::with_capacity(field.len());
+    let mut i = 0;
+    while i < field.len() {
+        if field[i] == b'\\' {
+            let escape = field
+                .get(i + 1..i + 4)
+                .context("invalid mountinfo path escape")?;
+            result.push(match escape {
+                b"040" => b' ',
+                b"011" => b'\t',
+                b"012" => b'\n',
+                b"134" => b'\\',
+                _ => bail!("invalid mountinfo path escape"),
+            });
+            i += 4;
+        } else {
+            result.push(field[i]);
+            i += 1;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Ok(PathBuf::from(std::ffi::OsString::from_vec(result)))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(PathBuf::from(
+            String::from_utf8(result).context("non-UTF-8 mountinfo path")?,
+        ))
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn mount_point_for_id(bytes: &[u8], mount_id: u64) -> Result<PathBuf> {
+    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let mut fields = line.split(|b| *b == b' ');
+        let Some(id_bytes) = fields.next() else {
+            continue;
+        };
+        let Ok(id_str) = std::str::from_utf8(id_bytes) else {
+            continue;
+        };
+        if id_str.parse::<u64>().ok() == Some(mount_id) {
+            let mount_point_field = fields
+                .nth(3)
+                .context("bound mount is missing its mount point in mountinfo")?;
+            return decode_mountinfo_path(mount_point_field);
+        }
+    }
+    bail!("bound mount is absent from mountinfo")
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn validate_private_mountinfo(
     bytes: &[u8],
     mount_id: u64,
+    target_path: Option<&Path>,
     admission: MountAdmission,
 ) -> Result<()> {
     let records = crate::host_storage::parse_mountinfo(bytes)?;
@@ -1855,10 +1965,31 @@ fn validate_private_mountinfo(
     {
         bail!("virtual, unsafe, or unsupported filesystem cannot hold authoritative repository control state");
     }
-    if selected.root != Path::new("/")
-        || records
-            .iter()
-            .any(|m| m.mount_id != mount_id && m.device == selected.device)
+    if !path_has_clean_absolute_components(&selected.root) || selected.root.as_os_str() != "/" {
+        bail!("repository-state root has an ambiguous bind-mount alias");
+    }
+    if let Some(path) = target_path {
+        let mount_point = mount_point_for_id(bytes, mount_id)?;
+        if !path_has_clean_absolute_components(path)
+            || !path_has_clean_absolute_components(&mount_point)
+        {
+            bail!("repository-state root has an ambiguous bind-mount alias");
+        }
+        let rel = path
+            .strip_prefix(&mount_point)
+            .context("repository-state path is outside its selected mount")?;
+        let target_fs_path = Path::new("/").join(rel);
+        if records.iter().any(|m| {
+            m.mount_id != mount_id
+                && m.device == selected.device
+                && (!path_has_clean_absolute_components(&m.root)
+                    || mount_roots_may_alias(&target_fs_path, &m.root))
+        }) {
+            bail!("repository-state root has an ambiguous bind-mount alias");
+        }
+    } else if records
+        .iter()
+        .any(|m| m.mount_id != mount_id && m.device == selected.device)
     {
         bail!("repository-state root has an ambiguous bind-mount alias");
     }
@@ -2072,12 +2203,13 @@ mod tests {
         assert!(validate_private_mountinfo(
             guarded.as_bytes(),
             2,
+            None,
             MountAdmission::SupervisorWorktree
         )
         .is_ok());
         // Control state and the private runtime stay on Linux filesystems.
         for admission in [MountAdmission::ControlState, MountAdmission::PrivateRuntime] {
-            let error = validate_private_mountinfo(guarded.as_bytes(), 2, admission)
+            let error = validate_private_mountinfo(guarded.as_bytes(), 2, None, admission)
                 .expect_err("DrvFs control or runtime");
             assert!(error.to_string().contains("DrvFs cannot hold"), "{error}");
         }
@@ -2103,6 +2235,7 @@ mod tests {
             let error = validate_private_mountinfo(
                 topology(options).as_bytes(),
                 2,
+                None,
                 MountAdmission::SupervisorWorktree,
             )
             .expect_err(options);
@@ -2118,17 +2251,207 @@ mod tests {
             "1 0 8:1 / / rw - ext4 disk rw\n2 1 0:2 / /mnt/i rw - 9p I: rw,aname=drvfs;metadata;umask=077\n3 1 0:2 / /mnt/wsl/i rw - 9p I: rw,aname=drvfs;metadata;umask=077\n",
         ] {
             assert!(
-                validate_private_mountinfo(alias.as_bytes(), 2, MountAdmission::SupervisorWorktree)
-                    .is_err(),
+                validate_private_mountinfo(
+                    alias.as_bytes(),
+                    2,
+                    None,
+                    MountAdmission::SupervisorWorktree
+                )
+                .is_err(),
                 "{alias}"
             );
         }
         // tmpfs remains admitted for worktrees and runtime, never control state.
         let tmpfs =
             b"1 0 8:1 / / rw - ext4 disk rw\n2 1 0:3 / /run/user/1000 rw - tmpfs tmpfs rw\n";
-        assert!(validate_private_mountinfo(tmpfs, 2, MountAdmission::SupervisorWorktree).is_ok());
-        assert!(validate_private_mountinfo(tmpfs, 2, MountAdmission::PrivateRuntime).is_ok());
-        assert!(validate_private_mountinfo(tmpfs, 2, MountAdmission::ControlState).is_err());
+        assert!(
+            validate_private_mountinfo(tmpfs, 2, None, MountAdmission::SupervisorWorktree).is_ok()
+        );
+        assert!(validate_private_mountinfo(tmpfs, 2, None, MountAdmission::PrivateRuntime).is_ok());
+        assert!(validate_private_mountinfo(tmpfs, 2, None, MountAdmission::ControlState).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wslg_disjoint_subtree_bind_mount_is_admitted_while_overlapping_aliases_are_refused() {
+        let wslg_mountinfo = concat!(
+            "60 44 8:48 / / rw,relatime - ext4 /dev/sdd rw,discard,errors=remount-ro,data=ordered\n",
+            "81 75 8:48 /mnt/wslg/run/user /run/user rw,relatime shared:12 - ext4 /dev/sdd rw,discard,errors=remount-ro,data=ordered\n",
+        );
+        let control_path = Path::new("/home/example-user/.maco-repository-state-registrations-v1");
+        assert!(validate_private_mountinfo(
+            wslg_mountinfo.as_bytes(),
+            60,
+            Some(control_path),
+            MountAdmission::ControlState
+        )
+        .is_ok());
+
+        for overlapping_target in [
+            "/mnt/wslg",
+            "/mnt/wslg/run/user",
+            "/mnt/wslg/run/user/sub",
+            "/MNT/WSLG/run/user/sub",
+        ] {
+            let error = validate_private_mountinfo(
+                wslg_mountinfo.as_bytes(),
+                60,
+                Some(Path::new(overlapping_target)),
+                MountAdmission::ControlState,
+            )
+            .expect_err(overlapping_target);
+            assert!(
+                error.to_string().contains("ambiguous bind-mount alias"),
+                "{overlapping_target}: {error}"
+            );
+        }
+
+        let with_other_root = |other_root: &str| {
+            format!(
+                "60 44 8:48 / / rw,relatime - ext4 /dev/sdd rw,discard,errors=remount-ro,data=ordered\n\
+                 81 75 8:48 {other_root} /run/other rw,relatime shared:12 - ext4 /dev/sdd rw,discard,errors=remount-ro,data=ordered\n"
+            )
+        };
+        for overlapping_root in [
+            "/",
+            "/home/example-user",
+            "/Home/Example-User",
+            "/home/example-user/.maco-repository-state-registrations-v1",
+            "/home/example-user/.maco-repository-state-registrations-v1/child",
+        ] {
+            let error = validate_private_mountinfo(
+                with_other_root(overlapping_root).as_bytes(),
+                60,
+                Some(control_path),
+                MountAdmission::ControlState,
+            )
+            .expect_err(overlapping_root);
+            assert!(
+                error.to_string().contains("ambiguous bind-mount alias"),
+                "{overlapping_root}: {error}"
+            );
+        }
+
+        // Case-variant mount root overlapping a lowercase target is refused.
+        let case_variant_error = validate_private_mountinfo(
+            with_other_root("/MNT/WSLG/run/user").as_bytes(),
+            60,
+            Some(Path::new("/mnt/wslg/run/user/sub")),
+            MountAdmission::ControlState,
+        )
+        .expect_err("case-variant mount root");
+        assert!(
+            case_variant_error
+                .to_string()
+                .contains("ambiguous bind-mount alias"),
+            "{case_variant_error}"
+        );
+
+        // Non-ASCII target or mount root fails closed even when prefixes differ.
+        let non_ascii_target_error = validate_private_mountinfo(
+            wslg_mountinfo.as_bytes(),
+            60,
+            Some(Path::new("/home/café")),
+            MountAdmission::ControlState,
+        )
+        .expect_err("non-ASCII target");
+        assert!(
+            non_ascii_target_error
+                .to_string()
+                .contains("ambiguous bind-mount alias"),
+            "{non_ascii_target_error}"
+        );
+
+        let non_ascii_root_error = validate_private_mountinfo(
+            with_other_root("/home/café").as_bytes(),
+            60,
+            Some(control_path),
+            MountAdmission::ControlState,
+        )
+        .expect_err("non-ASCII mount root");
+        assert!(
+            non_ascii_root_error
+                .to_string()
+                .contains("ambiguous bind-mount alias"),
+            "{non_ascii_root_error}"
+        );
+
+        // Component-boundary non-overlap: `/home/example` does not overlap `/home/example-user/...`.
+        assert!(validate_private_mountinfo(
+            with_other_root("/home/example").as_bytes(),
+            60,
+            Some(control_path),
+            MountAdmission::ControlState
+        )
+        .is_ok());
+
+        // Malformed non-normalized mount roots must fail closed before Path::components() normalization.
+        for malformed_root in [
+            "/unrelated/./subtree",
+            "/unrelated//subtree",
+            "/unrelated/subtree/",
+        ] {
+            assert!(!path_has_clean_absolute_components(Path::new(
+                malformed_root
+            )));
+            assert!(mount_roots_may_alias(
+                control_path,
+                Path::new(malformed_root)
+            ));
+            let error = validate_private_mountinfo(
+                with_other_root(malformed_root).as_bytes(),
+                60,
+                Some(control_path),
+                MountAdmission::ControlState,
+            )
+            .expect_err(malformed_root);
+            assert!(
+                error.to_string().contains("ambiguous bind-mount alias"),
+                "{malformed_root}: {error}"
+            );
+        }
+        let parent_traversal_root = "/unrelated/../subtree";
+        assert!(!path_has_clean_absolute_components(Path::new(
+            parent_traversal_root
+        )));
+        assert!(mount_roots_may_alias(
+            control_path,
+            Path::new(parent_traversal_root)
+        ));
+        let parent_traversal_error = validate_private_mountinfo(
+            with_other_root(parent_traversal_root).as_bytes(),
+            60,
+            Some(control_path),
+            MountAdmission::ControlState,
+        )
+        .expect_err(parent_traversal_root);
+        assert!(
+            parent_traversal_error
+                .to_string()
+                .contains("invalid bounded mountinfo")
+                || parent_traversal_error
+                    .to_string()
+                    .contains("ambiguous bind-mount alias"),
+            "{parent_traversal_root}: {parent_traversal_error}"
+        );
+
+        // Malformed selected mount roots that normalize to `/` must also fail closed.
+        for malformed_selected_root in ["//", "/./"] {
+            let malformed_selected = format!(
+                "60 44 8:48 {malformed_selected_root} / rw,relatime - ext4 /dev/sdd rw,discard,errors=remount-ro,data=ordered\n"
+            );
+            let error = validate_private_mountinfo(
+                malformed_selected.as_bytes(),
+                60,
+                Some(control_path),
+                MountAdmission::ControlState,
+            )
+            .expect_err(malformed_selected_root);
+            assert!(
+                error.to_string().contains("ambiguous bind-mount alias"),
+                "{malformed_selected_root}: {error}"
+            );
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
