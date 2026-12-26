@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- Prioritized Antigravity CLI (`agy`) as the active Google CLI qualification
+  target and froze legacy `gemini-cli`. Managed `agy` launches now stage a
+  private OAuth session and configure a headless environment. Live Linux
+  qualification is pending (Refs #693).
+
+- Clarified parent-turn prompts to require raw JSON and added support for an
+  exact single JSON fence in variable-depth supervision (Refs #830).
+
+- Kept the Vibe OIDC token store enabled and fixed cleanup of read-only staging
+  directories (Refs #879, #1098).
+
+- Qualified macOS arm64 through the `mars-linux` Lima bridge with Claude Code
+  `2.1.352` on 2026-12-26 at commit `ba441f1a`. Both goal-driven Depth-1 and
+  bare-instruction runs produced accepted, publishable candidates with complete
+  usage reporting, 3/3 independent read-only auditor accepts, and zero residual
+  units. The goal-driven Run 1 recorded automatic role-specific selection
+  (`selection_source: "automatic"`, `catalog_source: "runtime_advertised"`). Its
+  candidate was applied, tested, and merged on the host. Claude Defects 10–13
+  fixes cover stream events and usage accounting, writable Worker `Bash` and
+  `journal-append`, local `count_tokens` handling, parallel `tool_use` turn
+  accounting, and stricter `WorkerReport` and `AuditorReport` prompts
+  (Refs #1222, #1117, #1217, #829, #693).
+
+- Explicitly unlocked the `flock` lease on close and drop (Refs #183).
+
+- Fixed macOS Lima bridge preview-session leaks on pre-launch failures
+  (Refs #1217, #1117).
+
 - Fixed private `TempDir` creations for the source-input snapshot root, SSH
   trust snapshot, Gemini isolated root, Claude child OAuth home,
   review-lens workspace, Git metadata projection carrier, live planner
