@@ -1232,6 +1232,11 @@ mod oidc_refresh {
     }
 
     fn validate_prior_identity(tokens: &Value, client_id: &str) -> Result<PriorIdentity> {
+        let stored_subject = if tokens["subject"].is_null() {
+            None
+        } else {
+            Some(nonempty(&tokens["subject"]).context(INVALID_ID)?)
+        };
         let stored_nonce = if tokens["nonce"].is_null() {
             None
         } else {
@@ -1247,7 +1252,7 @@ mod oidc_refresh {
             let subject = nonempty(&prior["sub"]).context(INVALID_ID)?;
             if prior["iss"] != tokens["issuer"]
                 || !audience_matches(prior, client_id)
-                || (!tokens["subject"].is_null() && tokens["subject"] != subject)
+                || stored_subject.is_some_and(|stored| stored != subject)
             {
                 bail!(INVALID_ID);
             }
@@ -1257,7 +1262,9 @@ mod oidc_refresh {
             bail!(INVALID_ID);
         }
         Ok(PriorIdentity {
-            subject: subject.map(|s| Zeroizing::new(s.to_owned())),
+            subject: stored_subject
+                .or(subject)
+                .map(|s| Zeroizing::new(s.to_owned())),
             expected_nonce: stored_nonce
                 .or(prior_nonce)
                 .map(|s| Zeroizing::new(s.to_owned())),
