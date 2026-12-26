@@ -354,6 +354,30 @@ fn omitted_id_keeps_its_original_expiry_and_empty_rotation_keeps_refresh_token()
 }
 
 #[test]
+fn conflicting_nonces_block_access_only_refresh_before_exchange() -> Result<()> {
+    let mut original = tokens();
+    let exp = now() + 900;
+    let mut previous = claims(exp);
+    previous["nonce"] = json!("prior");
+    original["nonce"] = json!("stored");
+    original["expires_at"] = json!(1);
+    original["id_token_expires_at"] = json!(exp);
+    original["id_token"] = json!(jwt(json!({"alg": "RS256"}), previous));
+    let dir = fixture(&original)?;
+    let path = dir.path().join(OIDC_TOKENS_FILE);
+    let before = fs::read(&path)?;
+    let body = json!({"access_token": NEW_ACCESS, "expires_in": 3600, "refresh_token": ROTATED});
+    let requests = mock(200, &body.to_string(), |url| {
+        let error = load(dir.path(), url).err().context("expected refusal")?;
+        assert_eq!(error.to_string(), "invalid Vibe OIDC ID token");
+        Ok(())
+    })?;
+    assert!(requests.is_empty());
+    assert_eq!(fs::read(path)?, before);
+    Ok(())
+}
+
+#[test]
 fn bounded_writer_refuses_overflow_without_growing_or_partially_writing() -> Result<()> {
     let mut writer = BoundedZeroizingWriter::new();
     let capacity = writer.buf.capacity();
@@ -677,20 +701,20 @@ fn failed_exchange_never_rewrites_or_discloses_secrets() -> Result<()> {
 
 #[test]
 fn refresh_nonce_requires_consistent_evidence_and_allows_omission() -> Result<()> {
-    for (stored, prior, returned, accepted) in [
-        (Some("stored"), Some("prior"), Some(json!("stored")), false),
-        (Some("stored"), Some("prior"), Some(json!("prior")), false),
-        (Some("stored"), Some("prior"), None, false),
-        (Some("same"), Some("same"), Some(json!("same")), true),
-        (Some("stored"), None, Some(json!("stored")), true),
-        (None, Some("prior"), Some(json!("prior")), true),
-        (None, Some("prior"), Some(json!("unexpected")), false),
-        (None, None, Some(json!("unexpected")), false),
-        (Some("stored"), None, Some(Value::Null), false),
-        (Some(""), None, None, false),
-        (None, Some(" "), None, false),
-        (Some("stored"), None, None, true),
-        (None, Some("prior"), None, true),
+    for (stored, prior, returned, accepted, expected_requests) in [
+        (Some("saved"), Some("old"), Some(json!("saved")), false, 0),
+        (Some("saved"), Some("old"), Some(json!("old")), false, 0),
+        (Some("saved"), Some("old"), None, false, 0),
+        (Some(""), None, None, false, 0),
+        (None, Some(" "), None, false, 0),
+        (Some("same"), Some("same"), Some(json!("same")), true, 1),
+        (Some("stored"), None, Some(json!("stored")), true, 1),
+        (None, Some("prior"), Some(json!("prior")), true, 1),
+        (None, Some("prior"), Some(json!("unexpected")), false, 1),
+        (None, None, Some(json!("unexpected")), false, 1),
+        (Some("stored"), None, Some(Value::Null), false, 1),
+        (Some("stored"), None, None, true, 1),
+        (None, Some("prior"), None, true, 1),
     ] {
         let mut original = tokens();
         original["nonce"] = json!(stored);
@@ -716,7 +740,7 @@ fn refresh_nonce_requires_consistent_evidence_and_allows_omission() -> Result<()
             }
             Ok(())
         })?;
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), expected_requests);
     }
     Ok(())
 }
@@ -729,6 +753,7 @@ fn rejects_inconsistent_or_malformed_prior_claims() -> Result<()> {
         ("aud", Some(json!([CLIENT, "other-client"]))),
         ("azp", Some(json!("other-client"))),
         ("sub", None),
+        ("sub", Some(json!("different-subject"))),
         ("nonce", Some(Value::Null)),
     ] {
         let mut previous = claims(1);
@@ -747,7 +772,7 @@ fn rejects_inconsistent_or_malformed_prior_claims() -> Result<()> {
             assert_eq!(error.to_string(), "invalid Vibe OIDC ID token");
             Ok(())
         })?;
-        assert_eq!(requests.len(), 1);
+        assert!(requests.is_empty());
         assert!(fs::read(path)? == before);
     }
     Ok(())
