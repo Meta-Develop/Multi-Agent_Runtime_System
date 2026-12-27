@@ -160,6 +160,26 @@ impl CommandFactory for Cli {
 impl clap::FromArgMatches for Cli {
     fn from_arg_matches(matches: &clap::ArgMatches) -> std::result::Result<Self, clap::Error> {
         let args = CliArgs::from_arg_matches(matches)?;
+        // Clap's generic missing-argument message cannot describe the bootstrap alternative.
+        let run = match &args.command {
+            Command::Run(run) => Some(run.as_ref()),
+            Command::Supervise(command) => match &command.command {
+                SuperviseSubcommand::Run(run) => Some(run),
+                _ => None,
+            },
+            _ => None,
+        };
+        if run.is_some_and(|run| {
+            !run.default_machine_global
+                && run.literal_goal.is_none()
+                && run.machine_global_config.is_none()
+                && run.machine_global_runtime_root_id.is_none()
+        }) {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                MISSING_RUN_BINDING,
+            ));
+        }
         Ok(Self {
             state_dir: args.state_dir,
             command: args.command,
@@ -318,6 +338,8 @@ fn pin_cam_authority_socket(value: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+const MISSING_RUN_BINDING: &str = "explicit supervise run requires --machine-global-config and --machine-global-runtime-root-id, or use --default-machine-global after mars machine-global init";
+
 fn resolve_supervise_machine_global_binding(
     routed_literal: bool,
     config: Option<PathBuf>,
@@ -328,10 +350,7 @@ fn resolve_supervise_machine_global_binding(
         (None, None) if routed_literal => resolve_literal_machine_global_defaults().context(
             "failed to resolve default machine-global binding for routed literal instruction",
         ),
-        (None, None) => bail!(
-            "explicit supervise run requires --machine-global-config and \
-             --machine-global-runtime-root-id"
-        ),
+        (None, None) => bail!(MISSING_RUN_BINDING),
         (None, Some(_)) => bail!(
             "missing --machine-global-config; supply --machine-global-config and \
              --machine-global-runtime-root-id together"
@@ -2798,12 +2817,19 @@ fn run_supervise_command(
             validate_supervise_only_runtime(args.runtime, args.only_runtime)?;
             pin_cam_authority_socket(args.cam_authority_socket.as_deref())?;
             let routed_literal = args.literal_goal.is_some();
-            let (machine_global_config, machine_global_runtime_root_id) =
+            let (machine_global_config, machine_global_runtime_root_id) = if args
+                .default_machine_global
+            {
+                resolve_literal_machine_global_defaults().context(
+                        "cannot resolve --default-machine-global. Run mars machine-global init on Linux to create a missing config",
+                    )?
+            } else {
                 resolve_supervise_machine_global_binding(
                     routed_literal,
                     args.machine_global_config.clone(),
                     args.machine_global_runtime_root_id.clone(),
-                )?;
+                )?
+            };
             // Resolve the repository before loading explicit config contents,
             // preserving the command's original missing-repository error.
             let discovered_repo = artifacts::discover_repo_root(&args.repo)?;
@@ -4176,11 +4202,13 @@ struct RunSuperviseArgs {
     budget: RunBudgetArgs,
     #[command(flatten)]
     role_category_override: OperatorRoleCategoryArgs,
+    /// Use the default config and its unique trusted runtime root (see mars machine-global init).
+    #[arg(long, conflicts_with_all = ["machine_global_config", "machine_global_runtime_root_id"])]
+    default_machine_global: bool,
     /// Exact reviewed config used to gate private runtime output-staging cleanup.
     #[arg(
         long,
         env = "MARS_MACHINE_GLOBAL_CONFIG",
-        required_unless_present = "literal_goal",
         requires = "machine_global_runtime_root_id"
     )]
     machine_global_config: Option<PathBuf>,
@@ -4188,7 +4216,6 @@ struct RunSuperviseArgs {
     #[arg(
         long,
         env = "MARS_MACHINE_GLOBAL_RUNTIME_ROOT_ID",
-        required_unless_present = "literal_goal",
         requires = "machine_global_config"
     )]
     machine_global_runtime_root_id: Option<String>,
@@ -7256,6 +7283,15 @@ struct MachineGlobalCommand {
 impl MachineGlobalCommand {
     fn run(self) -> Result<()> {
         match self.command {
+            MachineGlobalSubcommand::Init(args) => {
+                let report = crate::machine_global::init(
+                    args.config,
+                    args.state_root,
+                    args.runtime_root,
+                    args.root_id,
+                )?;
+                print_query_report(&report, args.json)
+            }
             MachineGlobalSubcommand::Claim(args) => {
                 let store = MachineGlobalStore::open_config(&args.config)?;
                 let targets = machine_global_declared_coordinates(&args.root_id, args.paths)?;
@@ -7291,6 +7327,8 @@ impl MachineGlobalCommand {
 
 #[derive(Debug, Subcommand)]
 enum MachineGlobalSubcommand {
+    /// Initialize a private machine-global config on Linux without replacing existing settings.
+    Init(MachineGlobalInitArgs),
     /// Claim one or more paths beneath one configured machine-global root.
     Claim(MachineGlobalClaimArgs),
     /// Release one machine-global claim by token.
@@ -7301,6 +7339,23 @@ enum MachineGlobalSubcommand {
     Status(MachineGlobalStatusArgs),
     /// Quarantine, restore, or purge declared external directories.
     Retention(MachineGlobalRetentionCommand),
+}
+
+#[derive(Debug, Args)]
+struct MachineGlobalInitArgs {
+    /// Config file (defaults to the XDG config directory under mars).
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+    /// Private state directory (defaults to mars/state under the XDG data directory).
+    #[arg(long, value_name = "PATH")]
+    state_root: Option<PathBuf>,
+    /// Private directory inside the trusted Linux runtime root.
+    #[arg(long, value_name = "PATH")]
+    runtime_root: Option<PathBuf>,
+    #[arg(long, value_name = "ID", default_value = "runtime")]
+    root_id: String,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]

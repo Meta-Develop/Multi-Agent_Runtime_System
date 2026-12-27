@@ -1087,6 +1087,79 @@ fn supervise_development_codex_network_requires_an_explicit_flag() {
 }
 
 #[test]
+fn machine_global_init_parses_defaults_and_overrides() -> Result<()> {
+    let Command::MachineGlobal(command) =
+        Cli::try_parse_from(["mars", "machine-global", "init"])?.command
+    else {
+        panic!("expected machine-global")
+    };
+    let MachineGlobalSubcommand::Init(args) = command.command else {
+        panic!("expected init")
+    };
+    assert_eq!(args.root_id, "runtime");
+    assert!(args.config.is_none() && args.state_root.is_none() && args.runtime_root.is_none());
+    assert!(!args.json);
+    let Command::MachineGlobal(command) = Cli::try_parse_from([
+        "mars",
+        "machine-global",
+        "init",
+        "--config",
+        "/cfg",
+        "--state-root",
+        "/state",
+        "--runtime-root",
+        "/run/example",
+        "--root-id",
+        "custom",
+        "--json",
+    ])?
+    .command
+    else {
+        panic!("expected machine-global")
+    };
+    let MachineGlobalSubcommand::Init(args) = command.command else {
+        panic!("expected init")
+    };
+    assert_eq!(args.config.as_deref(), Some(Path::new("/cfg")));
+    assert_eq!(args.state_root.as_deref(), Some(Path::new("/state")));
+    assert_eq!(
+        args.runtime_root.as_deref(),
+        Some(Path::new("/run/example"))
+    );
+    assert_eq!(args.root_id, "custom");
+    assert!(args.json);
+    Ok(())
+}
+
+#[test]
+fn default_machine_global_is_explicit_and_exclusive() -> Result<()> {
+    for mut argv in [
+        vec!["mars", "run", "plan.json"],
+        vec!["mars", "supervise", "run", "plan.json"],
+    ] {
+        let error = Cli::try_parse_from(&argv)
+            .expect_err("missing binding")
+            .to_string();
+        assert!(
+            error.contains("--default-machine-global")
+                && error.contains("mars machine-global init"),
+            "{error}"
+        );
+        argv.push("--default-machine-global");
+        Cli::try_parse_from(&argv)?;
+        for option in [
+            "--machine-global-config=/cfg",
+            "--machine-global-runtime-root-id=runtime",
+        ] {
+            let error = Cli::try_parse_from(argv.iter().copied().chain([option]))
+                .expect_err("conflicting binding");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn supervise_run_requires_complete_machine_global_binding() {
     let complete = Cli::try_parse_from([
         "mars",

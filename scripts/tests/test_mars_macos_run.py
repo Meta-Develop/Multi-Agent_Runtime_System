@@ -99,6 +99,60 @@ class MarsMacosRunTests(unittest.TestCase):
         )
         return rc, out.getvalue(), err.getvalue()
 
+    def test_auto_config_is_offline_and_rejects_ambiguous_authority(self):
+        prefix = ['--repo', '/home/user/repo', '--auto-config', '--plan', '--']
+        for command in (['run'], ['supervise', 'run'], ['re-audit'], ['supervise', 're-audit']):
+            rc, out, err = self._run_cli(prefix + command + ['--', 'plan.json'], runner=self.fail)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)['argv'][-6:], [
+                '--machine-global-config', '/<guest-home>/mars-config/machine-global.json',
+                '--machine-global-runtime-root-id', 'runtime', '--', 'plan.json'])
+        for flag in ('--machine-global-config=/home/user/config', '--machine-global-runtime-root-id',
+                     '--default-machine-global'):
+            rc, _, err = self._run_cli(prefix + ['run', flag], runner=self.fail)
+            self.assertEqual(rc, 1)
+            self.assertIn('--auto-config conflicts', err)
+        for command in (['run', '--help'], ['run', '--dry-run', 'plan.json'], ['status']):
+            rc, out, err = self._run_cli(prefix + command, runner=self.fail)
+            self.assertEqual(rc, 0, err)
+            self.assertNotIn('--machine-global-config', json.loads(out)['argv'])
+
+    def test_auto_config_checks_guest_path_and_runtime_before_launch(self):
+        config = '/srv/guest/mars-config/machine-global.json'
+        checked = []
+
+        def runner(argv, **_kwargs):
+            if argv[-2:] == ['/bin/cat', '/etc/machine-id']:
+                return FakeResult(0, self.machine_id + '\n')
+            if MOD.GUEST_ISOLATION_PROBE in argv:
+                return FakeResult(0, 'ok\n')
+            if MOD.GUEST_HOME_PROBE in argv:
+                return FakeResult(0, '/srv/guest\n')
+            if argv[-1] == '--version':
+                return FakeResult(0, CLEAN_VERSION)
+            if argv[-1] == '--help':
+                return FakeResult(0, ROOT_HELP)
+            if MOD.GUEST_PATH_MOUNT_PROBE in argv:
+                paths = argv[argv.index('-c') + 2:]
+                self.assertIn(config, paths)
+                checked.append('paths')
+                return FakeResult(0, json.dumps([
+                    {'input': path, 'resolved': path, 'fstype': 'ext4', 'target': '/'}
+                    for path in paths]))
+            if MOD.GUEST_RUNTIME_IDENTITY_VERIFY in argv:
+                self.assertEqual(argv[-2:], [config, 'runtime'])
+                checked.append('identity')
+                return FakeResult(1, '', 'identity changed')
+            self.fail(argv)
+
+        rc, _, err = self._run_cli([
+            '--repo', '/home/user/repo', '--lock-dir', self.lock_dir,
+            '--guest-mars', '/usr/local/bin/mars', '--auto-config', '--execute', '--',
+            'run', 'plan.json'], runner=runner)
+        self.assertEqual(rc, 1)
+        self.assertIn('runtime identity verification failed', err)
+        self.assertEqual(checked, ['paths', 'identity'])
+
     def test_plan_is_offline_and_uses_explicit_workdir_and_scope(self):
         called = []
 
