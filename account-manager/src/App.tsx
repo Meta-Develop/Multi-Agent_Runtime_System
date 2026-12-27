@@ -61,7 +61,7 @@ export default function App() {
       }}
     >
       <AccountMutationProvider>
-        <div className="flex h-full flex-col bg-surface md:flex-row">
+        <div className="app-shell flex h-full flex-col bg-surface md:flex-row">
           <a
             className="skip-link"
             href="#main-content"
@@ -79,8 +79,10 @@ export default function App() {
             className="app-canvas min-h-0 min-w-0 flex-1 overflow-y-auto"
           >
             <div className="app-page">
-              <MutationNotice />
-              <Outlet />
+              <div className="mx-auto w-full max-w-[1440px]">
+                <MutationNotice />
+                <Outlet />
+              </div>
             </div>
           </main>
         </div>

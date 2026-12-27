@@ -16,21 +16,40 @@
 }
 
 @media (max-width: 640px) {
-  body:has(.workbench-page) nav[aria-label='Primary'] {
-    width: 3.5rem;
+  /* Compact icon-only rail: below `md` the shell stacks, so Workbench keeps
+     the navigation as a narrow left rail instead. */
+  body:has(.workbench-page) .app-shell {
+    flex-direction: row;
   }
 
-  body:has(.workbench-page) nav[aria-label='Primary'] > div {
+  body:has(.workbench-page) nav[aria-label='Primary'] {
+    width: 3.5rem;
+    border-right: 1px solid var(--color-border-subtle);
+    border-bottom: 0;
+  }
+
+  body:has(.workbench-page) nav[aria-label='Primary'] .sidebar-brand {
     justify-content: center;
     padding-inline: 0.5rem;
   }
 
-  body:has(.workbench-page) nav[aria-label='Primary'] > div > div {
+  body:has(.workbench-page) nav[aria-label='Primary'] .sidebar-brand > div,
+  body:has(.workbench-page) nav[aria-label='Primary'] .sidebar-label,
+  body:has(.workbench-page) nav[aria-label='Primary'] .sidebar-footer {
     display: none;
   }
 
-  body:has(.workbench-page) nav[aria-label='Primary'] ul {
+  body:has(.workbench-page) nav[aria-label='Primary'] .sidebar-groups {
+    flex: 1;
+    flex-direction: column;
+    gap: 0.75rem;
+    overflow-x: visible;
+    overflow-y: auto;
     padding-inline: 0.375rem;
+  }
+
+  body:has(.workbench-page) nav[aria-label='Primary'] .sidebar-groups ul {
+    display: block;
   }
 
   body:has(.workbench-page) nav[aria-label='Primary'] a {

@@ -1,6 +1,15 @@
+import {
+  AlertTriangle,
+  CheckCircle2,
+  CircleDashed,
+  Loader2,
+  ShieldAlert,
+  type LucideIcon,
+} from 'lucide-react'
 import { Link } from 'react-router-dom'
 import InitialMark from '@/components/InitialMark'
 import { useFreshSnapshots } from '@/lib/quotaExpiry'
+import { cn } from '@/lib/utils'
 import type {
   ProviderDescriptor,
   ProviderQuotaList,
@@ -44,23 +53,30 @@ export default function AccountQuotaCard({
   const plan = planLabel?.trim() ?? ''
   const freshSnapshots = useFreshSnapshots(snapshots)
   const nextReset = earliestFutureResetTimestamp(freshSnapshots)
+  const status = cardStatus({
+    snapshots: freshSnapshots,
+    result,
+    requestError,
+    authorityFailureGrouped,
+    loading,
+  })
 
   return (
     <article
       data-provider={provider.id}
       data-account={accountId}
-      className={`panel provider-block h-full p-4 ${
-        view === 'list'
-          ? 'lg:grid lg:grid-cols-[minmax(12rem,1.1fr)_minmax(12rem,1.4fr)_minmax(8rem,0.9fr)] lg:items-start lg:gap-6'
-          : ''
-      }`}
+      className={cn(
+        'panel provider-block h-full p-4 transition-shadow duration-150 hover:shadow-md',
+        view === 'list' &&
+          'lg:grid lg:grid-cols-[minmax(12rem,1.1fr)_minmax(12rem,1.4fr)_minmax(8rem,0.9fr)] lg:items-start lg:gap-6',
+      )}
       aria-label={`${displayName} quota`}
     >
       <header className="flex items-start gap-3">
         <InitialMark name={displayName} />
         <div className="min-w-0 break-words">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="break-all font-semibold tracking-tight">
+            <h3 className="font-semibold tracking-tight break-all">
               {displayName}
             </h3>
             <span className="provider-chip">{provider.displayName}</span>
@@ -71,12 +87,20 @@ export default function AccountQuotaCard({
             {isActive && <span className="chip">Tool reports active</span>}
           </div>
           <Link
-            className="mt-1 inline-block text-xs text-accent underline"
+            className="mt-1 inline-block rounded-sm text-xs font-medium text-accent underline-offset-2 hover:underline"
             to={`/accounts?provider=${encodeURIComponent(provider.id)}`}
           >
             Manage {provider.displayName} accounts
           </Link>
         </div>
+        <status.Icon
+          aria-hidden="true"
+          className={cn(
+            'ml-auto size-4 shrink-0',
+            status.tone,
+            status.spin && 'animate-spin',
+          )}
+        />
       </header>
       <div className={view === 'list' ? 'mt-3 lg:mt-0' : 'mt-3'}>
         <QuotaUsage
@@ -87,18 +111,65 @@ export default function AccountQuotaCard({
           loading={loading}
         />
       </div>
-      <p className={`text-sm ${view === 'list' ? 'mt-3 lg:mt-0' : 'mt-3'}`}>
+      <p
+        className={cn(
+          'text-sm tabular-nums',
+          view === 'list' ? 'mt-3 lg:mt-0' : 'mt-3',
+        )}
+      >
         <span className="text-ink-muted">Next reset </span>
         {loading ? (
           <span className="text-ink-muted">…</span>
         ) : nextReset === null ? (
           <>—</>
         ) : (
-          <Timestamp value={nextReset} />
+          <>
+            <Timestamp value={nextReset} />{' '}
+            <span className="chip chip-muted ml-1">
+              {formatCountdown(Date.parse(nextReset) - Date.now())}
+            </span>
+          </>
         )}
       </p>
     </article>
   )
+}
+
+type CardStatus = { Icon: LucideIcon; tone: string; spin?: boolean }
+
+/** Decorative status glyph; never replaces the textual state below. */
+function cardStatus({
+  snapshots,
+  result,
+  requestError,
+  authorityFailureGrouped,
+  loading,
+}: {
+  snapshots: QuotaSnapshot[]
+  result: ProviderQuotaList | undefined
+  requestError: string | null
+  authorityFailureGrouped: boolean
+  loading: boolean
+}): CardStatus {
+  if (loading) return { Icon: Loader2, tone: 'text-ink-subtle', spin: true }
+  if (authorityFailureGrouped) return { Icon: ShieldAlert, tone: 'text-warn' }
+  if (
+    requestError !== null ||
+    result === undefined ||
+    result.outcome.kind === 'failed'
+  ) {
+    return { Icon: AlertTriangle, tone: 'text-danger' }
+  }
+  if (result.outcome.kind === 'no-signal' || snapshots.length === 0) {
+    return { Icon: CircleDashed, tone: 'text-ink-subtle' }
+  }
+  const lowest = snapshots
+    .map((snapshot) => remainingPercent(snapshot.utilization))
+    .filter((value): value is number => value !== null)
+    .reduce<number>((min, value) => Math.min(min, value), 100)
+  if (lowest < 20) return { Icon: AlertTriangle, tone: 'text-danger' }
+  if (lowest < 50) return { Icon: AlertTriangle, tone: 'text-warn' }
+  return { Icon: CheckCircle2, tone: 'text-ok' }
 }
 
 function QuotaUsage({
@@ -121,7 +192,10 @@ function QuotaUsage({
     return (
       <p className="text-sm text-ink-muted">
         Quota unverified.{' '}
-        <a className="text-accent underline" href="#account-authority-heading">
+        <a
+          className="rounded-sm font-medium text-accent underline underline-offset-2"
+          href="#account-authority-heading"
+        >
           See account authority
         </a>
         .
@@ -146,7 +220,7 @@ function QuotaUsage({
   }
 
   return (
-    <ul className="space-y-3" aria-label="Sourced quota snapshots">
+    <ul className="space-y-4" aria-label="Sourced quota snapshots">
       {snapshots.map((snapshot, index) => (
         <li
           key={`${snapshot.accountId}-${snapshot.model ?? 'all'}-${snapshot.capturedAt}-${index}`}
@@ -167,13 +241,13 @@ function SnapshotUsage({ snapshot }: { snapshot: QuotaSnapshot }) {
   const windowLabel = snapshot.windowLabel?.trim() ?? ''
 
   return (
-    <div className="text-sm">
-      <p className="text-base font-semibold">
+    <div className="text-sm tabular-nums">
+      <p className="text-xl leading-7 font-semibold tracking-tight">
         {formatPercentage(remaining)} remaining
       </p>
       <RemainingBar remaining={remaining} />
       {windowLabel !== '' && (
-        <p className="mt-1 text-ink-muted">{windowLabel}</p>
+        <p className="mt-1.5 font-medium text-ink-muted">{windowLabel}</p>
       )}
       <p className="mt-1 text-xs text-ink-muted">
         {snapshot.resetsAt !== null && snapshot.resetsAt !== '' ? (
@@ -204,7 +278,7 @@ function RemainingBar({ remaining }: { remaining: number }) {
   const width = Math.min(100, Math.max(0, remaining))
   return (
     <div
-      className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-surface-sunken"
+      className="mt-2 h-2 overflow-hidden rounded-full bg-surface-sunken ring-1 ring-border-subtle ring-inset"
       role="progressbar"
       aria-label="Remaining quota"
       aria-valuemin={0}
@@ -212,7 +286,10 @@ function RemainingBar({ remaining }: { remaining: number }) {
       aria-valuenow={Math.round(width)}
     >
       <div
-        className={`h-full ${barTone(remaining)}`}
+        className={cn(
+          'h-full rounded-full transition-[width] duration-300 ease-out',
+          barTone(remaining),
+        )}
         style={{ width: `${width}%` }}
       />
     </div>
@@ -221,8 +298,15 @@ function RemainingBar({ remaining }: { remaining: number }) {
 
 function QuotaFailure({ message }: { message: string }) {
   return (
-    <p className="notice notice-danger" role="alert">
-      {message}
+    <p
+      className="notice notice-danger flex items-start gap-2 !shadow-none"
+      role="alert"
+    >
+      <AlertTriangle
+        aria-hidden="true"
+        className="mt-0.5 size-4 shrink-0 text-danger"
+      />
+      <span>{message}</span>
     </p>
   )
 }
@@ -237,6 +321,18 @@ function Timestamp({ value }: { value: string }) {
       {new Date(timestamp).toLocaleString()}
     </time>
   )
+}
+
+/** Compact relative duration such as `in 4h 59m` or `in 6d 3h`. */
+function formatCountdown(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return 'now'
+  const minutes = Math.floor(ms / 60_000)
+  const days = Math.floor(minutes / 1_440)
+  const hours = Math.floor((minutes % 1_440) / 60)
+  const mins = minutes % 60
+  if (days > 0) return `in ${days}d ${hours}h`
+  if (hours > 0) return `in ${hours}h ${mins}m`
+  return `in ${Math.max(1, mins)}m`
 }
 
 function earliestFutureResetTimestamp(
