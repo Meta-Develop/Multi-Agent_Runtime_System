@@ -26,10 +26,13 @@ const INSTALL_DIR_ENV: &str = "MARS_INSTALL_DIR";
 
 /// Adds `$env:MARS_INSTALL_DIR` to the user PATH when absent (case-insensitive,
 /// trailing-backslash-insensitive). Reads the raw, unexpanded registry value so other
-/// entries are preserved verbatim, and uses `SetEnvironmentVariable` so Windows
-/// broadcasts the change. Contains no double quotes so it survives command-line quoting.
+/// entries are preserved verbatim and writes it back as `REG_EXPAND_SZ` *first*.
+/// `SetEnvironmentVariable('Path', ...)` is deliberately never used: it writes `REG_SZ`
+/// and broadcasts synchronously, so Explorer would cache an unexpanded `PATH`. The
+/// `WM_SETTINGCHANGE` broadcast is triggered afterwards by setting and clearing a
+/// throwaway user variable. Contains no double quotes so it survives command-line quoting.
 #[cfg_attr(not(windows), allow(dead_code))]
-const ADD_TO_USER_PATH_SCRIPT: &str = r#"$ErrorActionPreference='Stop';$d=$env:MARS_INSTALL_DIR;if(!$d){exit 1};$n=$d.TrimEnd('\');$k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment',$true);$o=[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames;$c=[string]$k.GetValue('Path','',$o);$p=@($c.Split(';')|Where-Object{$_.Trim()});if($p|Where-Object{$_.Trim().TrimEnd('\') -ieq $n}){exit 0};$u=($p+$n) -join ';';[Environment]::SetEnvironmentVariable('Path',$u,'User');$k.SetValue('Path',$u,'ExpandString');$k.Close()"#;
+const ADD_TO_USER_PATH_SCRIPT: &str = r#"$ErrorActionPreference='Stop';$d=$env:MARS_INSTALL_DIR;if(!$d){exit 1};$n=$d.TrimEnd('\');$k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment',$true);$o=[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames;$c=[string]$k.GetValue('Path','',$o);$p=@($c.Split(';')|Where-Object{$_.Trim()});if($p|Where-Object{$_.Trim().TrimEnd('\') -ieq $n}){exit 0};$u=($p+$n) -join ';';$k.SetValue('Path',$u,'ExpandString');$k.Close();[Environment]::SetEnvironmentVariable('MARS_PATH_SYNC','1','User');[Environment]::SetEnvironmentVariable('MARS_PATH_SYNC',$null,'User')"#;
 
 /// Platform-specific part of the user-facing status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,8 +311,34 @@ fn install_with(
         refreshed.user_path = std::env::join_paths(entries).ok();
         return Ok(inspect(platform, &refreshed));
     }
+    if platform == Platform::Macos {
+        refuse_unstable_macos_location(&bundled)?;
+    }
     install_unix(env, &bundled, replace_existing)?;
     Ok(inspect(platform, env))
+}
+
+/// `true` when `path` lives on a mounted disk image or in a Gatekeeper App Translocation
+/// sandbox. A symlink into either breaks as soon as the image is ejected or the app is
+/// relaunched, so it must never be installed.
+fn is_unstable_macos_location(path: &Path) -> bool {
+    path.starts_with("/Volumes")
+        || path
+            .components()
+            .any(|part| part.as_os_str() == "AppTranslocation")
+}
+
+fn refuse_unstable_macos_location(bundled: &Path) -> Result<(), String> {
+    let resolved = fs::canonicalize(bundled).unwrap_or_else(|_| bundled.to_path_buf());
+    if is_unstable_macos_location(&resolved) {
+        return Err(
+            "MARS Desktop is running from a disk image or a temporary translocated location. \
+             Move `MARS Desktop.app` into /Applications, open it from there, and install the \
+             `mars` CLI again."
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -370,7 +399,7 @@ fn update_user_path(dir: &Path) -> Result<(), String> {
     use std::process::{Command, Stdio};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let output = Command::new(system_tool("WindowsPowerShell\\v1.0\\powershell.exe"))
+    let output = Command::new(system_tool("WindowsPowerShell\\v1.0\\powershell.exe")?)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -397,15 +426,27 @@ fn update_user_path(_dir: &Path) -> Result<(), String> {
     Err("Updating the user PATH is only supported on Windows.".to_owned())
 }
 
+/// Absolute path of a System32 tool. Fails closed: there is deliberately no fallback to a
+/// bare executable name, which would be resolved through the (user-writable) `PATH`.
 #[cfg(windows)]
-fn system_tool(relative: &str) -> PathBuf {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from("C:\\Windows"));
-    let candidate = PathBuf::from(root).join("System32").join(relative);
+fn system_tool(relative: &str) -> Result<PathBuf, String> {
+    let root = ["SystemRoot", "WINDIR"]
+        .iter()
+        .filter_map(|name| std::env::var_os(name))
+        .map(PathBuf::from)
+        .find(|root| root.is_absolute())
+        .ok_or_else(|| {
+            "Neither SystemRoot nor WINDIR is set, so the Windows system tools cannot be located."
+                .to_owned()
+        })?;
+    let candidate = root.join("System32").join(relative);
     if candidate.is_file() {
-        candidate
+        Ok(candidate)
     } else {
-        // Fall back to a PATH lookup of the bare executable name.
-        PathBuf::from(relative.rsplit('\\').next().unwrap_or(relative))
+        Err(format!(
+            "The Windows system tool {} was not found.",
+            candidate.display()
+        ))
     }
 }
 
@@ -416,7 +457,7 @@ fn read_user_path() -> Option<OsString> {
     use std::process::{Command, Stdio};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let output = Command::new(system_tool("reg.exe"))
+    let output = Command::new(system_tool("reg.exe").ok()?)
         .args(["query", "HKCU\\Environment", "/v", "Path"])
         .stdin(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
@@ -841,8 +882,59 @@ mod tests {
     fn powershell_script_is_command_line_safe_and_reads_the_environment() {
         assert!(!ADD_TO_USER_PATH_SCRIPT.contains('"'));
         assert!(ADD_TO_USER_PATH_SCRIPT.contains(&format!("$env:{INSTALL_DIR_ENV}")));
-        assert!(ADD_TO_USER_PATH_SCRIPT.contains("SetEnvironmentVariable('Path'"));
         assert!(ADD_TO_USER_PATH_SCRIPT.contains("DoNotExpandEnvironmentNames"));
+        assert!(
+            !ADD_TO_USER_PATH_SCRIPT.contains("SetEnvironmentVariable('Path'"),
+            "SetEnvironmentVariable('Path') would write REG_SZ and cache an unexpanded PATH"
+        );
+        let write = ADD_TO_USER_PATH_SCRIPT
+            .find("$k.SetValue('Path',$u,'ExpandString')")
+            .expect("PATH must be written as REG_EXPAND_SZ");
+        let close = ADD_TO_USER_PATH_SCRIPT.find("$k.Close()").unwrap();
+        let broadcast = ADD_TO_USER_PATH_SCRIPT
+            .find("SetEnvironmentVariable('MARS_PATH_SYNC','1','User')")
+            .expect("the change must be broadcast through a throwaway variable");
+        let cleanup = ADD_TO_USER_PATH_SCRIPT
+            .find("SetEnvironmentVariable('MARS_PATH_SYNC',$null,'User')")
+            .expect("the throwaway variable must be cleared");
+        assert!(write < close && close < broadcast && broadcast < cleanup);
+    }
+
+    #[test]
+    fn disk_image_and_translocated_locations_are_unstable() {
+        assert!(is_unstable_macos_location(Path::new(
+            "/Volumes/MARS Desktop/MARS Desktop.app/Contents/MacOS/mars"
+        )));
+        assert!(is_unstable_macos_location(Path::new(
+            "/private/var/folders/ab/T/AppTranslocation/1234/d/MARS Desktop.app/Contents/MacOS/mars"
+        )));
+        assert!(!is_unstable_macos_location(Path::new(
+            "/Applications/MARS Desktop.app/Contents/MacOS/mars"
+        )));
+        assert!(!is_unstable_macos_location(Path::new(
+            "/Users/me/Volumes/app/mars"
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_install_from_translocated_app_is_refused_with_guidance() {
+        let root = tempfile::tempdir().unwrap();
+        let app_dir = root.path().join("AppTranslocation").join("1234").join("d");
+        let home = root.path().join("home");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(app_dir.join("mars-workbench"), b"gui").unwrap();
+        fs::write(app_dir.join("mars"), b"cli").unwrap();
+        let env = HostEnv {
+            exe_path: Some(app_dir.join("mars-workbench")),
+            home_dir: Some(home.clone()),
+            ..HostEnv::default()
+        };
+
+        let error = install_with(Platform::Macos, &env, true, &no_windows_update).unwrap_err();
+        assert!(error.contains("/Applications"), "{error}");
+        assert!(!home.join(".local").exists(), "nothing may be created");
     }
 
     #[test]

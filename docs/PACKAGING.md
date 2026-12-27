@@ -322,13 +322,19 @@ stdlib-only, fail-closed entry point (Python 3.9+, macOS, Linux and Windows):
   stages the sidecar, runs `npx tauri build --ci --config src-tauri/tauri.suite.conf.json --features desktop --target <triple> --bundles <list> -- --locked`
   from `account-manager/` (after `npm ci`), checks that each requested bundle
   exists, and prints a JSON summary.
-- `install-macos [--target <triple>] [--applications-dir /Applications] [--bin-dir ~/.local/bin] [--mars-bin <path>] [--skip-build] [--remove-legacy-workbench]`
+- `install-macos [--target <triple>] [--applications-dir /Applications] [--bin-dir ~/.local/bin] [--mars-bin <path>] [--skip-build] [--remove-legacy-workbench] [--replace-existing-cli]`
   builds the `.app` for the host architecture, verifies
   `MARS Desktop.app/Contents/MacOS/mars` and its `--version`, installs the app
   by copying to a sibling staging directory and swapping it in (restoring the
   previous app if any later check fails), atomically points
   `<bin-dir>/mars` at the bundled CLI, and verifies `<bin-dir>/mars --version`.
-  It never overwrites a non-symlink `<bin-dir>/mars` and removes
+  An existing standalone regular file at `<bin-dir>/mars` (for example a prior
+  `cargo install` binary) is never overwritten unless `--replace-existing-cli`
+  is passed; with it the file is atomically replaced by the symlink. If the
+  post-install `mars --version` check fails, the previous app, and the previous
+  file or symlink target at `<bin-dir>/mars`, are restored.
+  It never overwrites a non-symlink `<bin-dir>/mars` without that flag (and never
+  a directory), and removes
   `MARS Workbench.app` only with `--remove-legacy-workbench`.
 - `print-version` prints the root package version.
 
@@ -368,8 +374,11 @@ Gatekeeper requires `xattr -cr "/Applications/MARS Desktop.app"` after copying
 the app, and Windows SmartScreen requires **More info**, **Run anyway**. Setting
 the `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`,
 `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID` repository secrets makes the
-macOS jobs sign and notarize; the Windows job builds unsigned unless the
-`WINDOWS_CERTIFICATE_THUMBPRINT` secret is set. Unsigned open-source builds are
+macOS jobs sign and notarize. The Windows job is always built with `--no-sign`:
+Tauri v2 does not read a bare certificate-thumbprint variable, so Windows
+signing needs a certificate-import step plus Tauri signing config, which is
+follow-up work. The draft-release job also fails closed if tag `vX.Y.Z` already
+exists on the remote at a commit other than `GITHUB_SHA`. Unsigned open-source builds are
 acceptable as long as the checksums are published beside them. The staging
 workflows `mars-cli-release.yml` and `account-manager-release.yml` are
 separate, manual-only and unsigned.

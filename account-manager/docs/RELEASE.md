@@ -89,9 +89,17 @@ not the `workbench-vX.Y.Z` tags above.
 - On macOS the CLI is `MARS Desktop.app/Contents/MacOS/mars`; on Linux the
   packages install `/usr/bin/mars`; on Windows `mars.exe` sits beside the app
   and the per-user installer adds that directory to the user `PATH` (open a
-  new terminal). `install-macos` links `~/.local/bin/mars` to the bundled CLI.
-- Installers are unsigned unless the optional `APPLE_*` secrets (macOS signing
-  and notarization) or `WINDOWS_CERTIFICATE_THUMBPRINT` are configured. Unsigned
+  new terminal). `install-macos` links `~/.local/bin/mars` to the bundled CLI (an existing
+  standalone `mars` is only replaced with `--replace-existing-cli`). The
+  in-app installer refuses to link a CLI that lives on a mounted DMG or in an
+  App Translocation location; move `MARS Desktop.app` into `/Applications`
+  first. The draft-release job fails closed when tag `vX.Y.Z` already exists on a
+  commit other than the workflow's `GITHUB_SHA`.
+- macOS disk images are signed and notarized only when the optional `APPLE_*`
+  secrets are configured; the Windows installer is always built unsigned
+  (`--no-sign`). Windows signing is follow-up work: it needs a certificate
+  import step plus Tauri signing configuration, because Tauri v2 does not read a
+  bare certificate-thumbprint variable. Unsigned
   builds need `xattr -cr "/Applications/MARS Desktop.app"` on macOS and the
   SmartScreen **Run anyway** prompt on Windows. For open-source distribution,
   unsigned installers with published checksums are acceptable; signing is an

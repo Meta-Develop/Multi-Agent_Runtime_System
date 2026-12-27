@@ -235,14 +235,37 @@ def stage_sidecar(src: Path, binaries_dir: Path, triple: str) -> Path:
     return dest
 
 
-def atomic_symlink(link: Path, target: Path) -> None:
-    """Point `link` at `target` atomically; refuse to clobber anything but a symlink."""
-    if link.is_symlink():
-        pass
-    elif link.exists():
-        raise SuiteError(f"refusing to replace existing non-symlink {link}; remove it manually first")
+class LinkReplacement:
+    """Previous state of a link path, kept until the new link is committed.
+
+    `previous_target` is set when a symlink was replaced; `backup` when a standalone
+    regular file was (an `os.link`/copy preserved before the atomic swap).
+    """
+
+    def __init__(self, link: Path, previous_target: Optional[str], backup: Optional[Path]):
+        self.link = link
+        self.previous_target = previous_target
+        self.backup = backup
+
+    def commit(self) -> None:
+        if self.backup is not None:
+            with contextlib.suppress(OSError):
+                self.backup.unlink()
+        self.backup = None
+
+    def rollback(self) -> None:
+        """Put back exactly what was at `link` before (or remove the new link)."""
+        if self.backup is not None:
+            os.replace(self.backup, self.link)
+            self.backup = None
+        elif self.previous_target is not None:
+            _replace_with_symlink(self.link, self.previous_target)
+        elif self.link.is_symlink():
+            self.link.unlink()
+
+
+def _replace_with_symlink(link: Path, target: "os.PathLike[str] | str") -> None:
     parent = link.parent
-    parent.mkdir(parents=True, exist_ok=True)
     tmp = parent / f".{link.name}.tmp-{os.getpid()}"
     with contextlib.suppress(FileNotFoundError):
         tmp.unlink()
@@ -253,6 +276,40 @@ def atomic_symlink(link: Path, target: Path) -> None:
         with contextlib.suppress(OSError):
             tmp.unlink()
         raise
+
+
+def atomic_symlink(link: Path, target: Path, *, replace_existing_file: bool = False) -> LinkReplacement:
+    """Point `link` at `target` atomically.
+
+    An existing symlink is always replaceable. A standalone regular file (for example a
+    previous `cargo install` binary) is only replaced with `replace_existing_file=True`;
+    anything else (directories, ...) is refused. The returned `LinkReplacement` remembers
+    the previous state so a failed post-install check can restore it.
+    """
+    previous_target: Optional[str] = None
+    backup: Optional[Path] = None
+    if link.is_symlink():
+        previous_target = os.readlink(link)
+    elif link.exists():
+        if not (replace_existing_file and link.is_file()):
+            hint = "; pass --replace-existing-cli to replace a standalone binary" if link.is_file() else ""
+            raise SuiteError(f"refusing to replace existing non-symlink {link}; remove it manually first{hint}")
+        backup = link.parent / f".{link.name}.backup-{os.getpid()}"
+        if backup.exists() or backup.is_symlink():
+            raise SuiteError(f"stale link backup exists, remove it first: {backup}")
+        try:
+            os.link(link, backup)
+        except OSError:
+            shutil.copy2(link, backup)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _replace_with_symlink(link, target)
+    except BaseException:
+        if backup is not None:
+            with contextlib.suppress(OSError):
+                backup.unlink()
+        raise
+    return LinkReplacement(link, previous_target, backup)
 
 
 def remove_legacy_workbench(applications_dir: Path) -> Optional[Path]:
@@ -465,6 +522,7 @@ def install_macos(
     mars_bin: Optional[Path],
     skip_build: bool,
     remove_legacy: bool,
+    replace_existing_cli: bool = False,
     copytree: CopyTree = default_copytree,
 ) -> Dict[str, object]:
     if sys.platform != "darwin":
@@ -498,13 +556,21 @@ def install_macos(
     installed_app = install.installed
     installed_cli = installed_app / "Contents" / "MacOS" / "mars"
     link = bin_dir / "mars"
+    replacement: Optional[LinkReplacement] = None
     try:
         verify_bundled_cli(installed_cli, version)
-        atomic_symlink(link, installed_cli)
+        replacement = atomic_symlink(link, installed_cli, replace_existing_file=replace_existing_cli)
         link_lines = run_mars_version(link, version)
     except BaseException:
+        if replacement is not None:
+            try:
+                replacement.rollback()
+            except OSError as exc:
+                log(f"warning: could not restore previous {link}: {exc}")
         install.rollback()
         raise
+    if replacement is not None:
+        replacement.commit()
     install.commit()
 
     removed_legacy: Optional[Path] = None
@@ -568,6 +634,12 @@ def build_parser() -> argparse.ArgumentParser:
     mac.add_argument("--mars-bin", type=Path)
     mac.add_argument("--skip-build", action="store_true")
     mac.add_argument("--remove-legacy-workbench", action="store_true", help="Also remove MARS Workbench.app.")
+    mac.add_argument(
+        "--replace-existing-cli",
+        action="store_true",
+        help="Replace an existing standalone <bin-dir>/mars file (e.g. a cargo-installed binary) with the "
+        "symlink; without this flag such a file is never overwritten.",
+    )
     return parser
 
 
@@ -599,6 +671,7 @@ def run(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> Dict[str, obje
             mars_bin=args.mars_bin,
             skip_build=args.skip_build,
             remove_legacy=args.remove_legacy_workbench,
+            replace_existing_cli=args.replace_existing_cli,
         )
     raise SuiteError(f"unknown command {args.command!r}")
 

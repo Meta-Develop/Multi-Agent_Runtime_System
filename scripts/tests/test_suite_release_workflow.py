@@ -115,7 +115,6 @@ class SuiteReleaseWorkflowTests(unittest.TestCase):
                     "APPLE_ID",
                     "APPLE_PASSWORD",
                     "APPLE_TEAM_ID",
-                    "WINDOWS_CERTIFICATE_THUMBPRINT",
                 ]
             ),
         )
@@ -160,12 +159,12 @@ class SuiteReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("TARGET: x86_64-pc-windows-msvc", job)
         self.assertIn("stage-cli --target \"${TARGET}\" --build", job)
         self.assertIn(
-            "--config src-tauri/tauri.suite.conf.json --bundles nsis --target x86_64-pc-windows-msvc --features desktop",
+            "--config src-tauri/tauri.suite.conf.json --no-sign --bundles nsis --target x86_64-pc-windows-msvc --features desktop",
             job,
         )
         self.assertIn('-- --locked', job)
-        self.assertIn('if [[ -z "${WINDOWS_CERTIFICATE_THUMBPRINT:-}" ]]', job)
-        self.assertIn("args+=(--no-sign)", job)
+        self.assertNotIn("WINDOWS_CERTIFICATE_THUMBPRINT", job)
+        self.assertNotIn("secrets.", job)
         self.assertIn("bundle/nsis/*-setup.exe", job)
         self.assertIn("-ne 1", job)
         self.assertIn("generate-checksums", job)
@@ -222,6 +221,13 @@ class SuiteReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("refusing to modify it", job)
         self.assertIn("xattr -cr", job)
         self.assertIn("SmartScreen", job)
+        self.assertIn("Windows code signing needs a certificate-import step", job)
+        self.assertIn("git/ref/tags/${tag}", job)
+        self.assertIn("refusing to attach these assets", job)
+        self.assertLess(
+            job.index("refusing to attach these assets"),
+            job.index("gh release create"),
+        )
         self.assertNotIn("--latest", job)
         self.assertNotRegex(job, r"gh release (?:edit|create)[^\n]*--draft=false")
 
@@ -232,6 +238,10 @@ class SuiteReleaseWorkflowTests(unittest.TestCase):
 
     def test_no_wildcard_or_pull_request_target_triggers(self):
         self.assertNotIn("pull_request_target", self.text)
+
+    def test_no_workflow_text_claims_windows_signing(self):
+        self.assertNotIn("THUMBPRINT", self.text)
+        self.assertNotRegex(self.text, r"(?i)signed only when a certificate")
 
     def test_existing_release_verifier_still_passes(self):
         if sys.version_info < (3, 11):
@@ -244,6 +254,85 @@ class SuiteReleaseWorkflowTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+NSIS_HOOKS = ROOT / "account-manager/src-tauri/windows/nsis-hooks.nsh"
+CLI_INSTALL_RS = ROOT / "account-manager/src-tauri/src/cli_install.rs"
+# Longest plausible $SYSDIR, so the check does not depend on a stock C:\Windows.
+LONG_SYSDIR = "C:\\Windows\\SysWOW64" + "x" * 40
+NSIS_LIMIT = 1024
+
+
+def parse_nsis_defines(text):
+    """Return {name: raw value} for single-line `!define NAME "value"` / `value` lines."""
+    defines = {}
+    for match in re.finditer(r"^!define\s+(\w+)\s+(?:\"(.*)\"|`(.*)`)\s*$", text, re.M):
+        defines[match.group(1)] = match.group(2) if match.group(2) is not None else match.group(3)
+    return defines
+
+
+def expand_nsis(value, defines):
+    previous = None
+    while previous != value:
+        previous = value
+        value = re.sub(r"\$\{(\w+)\}", lambda m: defines[m.group(1)], value)
+    return value.replace("$$", "\0").replace("$SYSDIR", LONG_SYSDIR).replace("\0", "$")
+
+
+class NsisPathHookTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.text = NSIS_HOOKS.read_text(encoding="utf-8")
+        cls.defines = parse_nsis_defines(cls.text)
+        cls.prefix = expand_nsis(cls.defines["MARS_PS_PREFIX"], cls.defines)
+        cls.scripts = {
+            "add": expand_nsis(cls.defines["MARS_PS_ADD"], cls.defines),
+            "remove": expand_nsis(cls.defines["MARS_PS_REMOVE"], cls.defines),
+        }
+
+    def test_expanded_command_lines_stay_under_the_nsis_limit(self):
+        for name, script in self.scripts.items():
+            command = self.prefix + script + '"'
+            self.assertLess(len(command), NSIS_LIMIT, f"{name}: {len(command)} chars")
+
+    def test_path_is_written_as_expand_string_before_the_broadcast(self):
+        for name, script in self.scripts.items():
+            self.assertNotIn("SetEnvironmentVariable('Path'", script, name)
+            write = script.index("$k.SetValue('Path',$u,'ExpandString')")
+            close = script.index("$k.Close()", write)
+            sync = script.index("SetEnvironmentVariable('MARS_PATH_SYNC','1','User')")
+            clear = script.index("SetEnvironmentVariable('MARS_PATH_SYNC',$null,'User')")
+            self.assertLess(write, close, name)
+            self.assertLess(close, sync, name)
+            self.assertLess(sync, clear, name)
+            self.assertNotIn("`", script)
+            self.assertNotIn('"', script)
+        self.assertIn("$k.DeleteValue('Path',$false)", self.scripts["remove"])
+        code = "\n".join(line for line in self.text.splitlines() if not line.lstrip().startswith(";"))
+        self.assertNotIn("SetEnvironmentVariable('Path'", code)
+
+    def test_powershell_is_addressed_through_sysdir_and_nsexec_preserves_r0(self):
+        self.assertTrue(
+            self.defines["MARS_PS_PREFIX"].startswith('"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" '),
+            self.defines["MARS_PS_PREFIX"],
+        )
+        self.assertNotRegex(self.text, r"(?m)^\s*nsExec::ExecToLog `powershell")
+        for macro in ("NSIS_HOOK_POSTINSTALL", "NSIS_HOOK_PREUNINSTALL"):
+            body = self.text.split(f"!macro {macro}")[1].split("!macroend")[0]
+            lines = [line.strip() for line in body.splitlines() if line.strip() and not line.strip().startswith(";")]
+            exec_at = next(i for i, line in enumerate(lines) if line.startswith("nsExec::ExecToLog"))
+            self.assertEqual(lines[exec_at - 1], "Push $0", macro)
+            self.assertEqual(lines[exec_at + 1 : exec_at + 3], ["Pop $0", "Pop $0"], macro)
+
+    def test_rust_installer_script_matches_the_nsis_contract(self):
+        source = CLI_INSTALL_RS.read_text(encoding="utf-8")
+        script = re.search(r'ADD_TO_USER_PATH_SCRIPT: &str = r#"(.*)"#;', source).group(1)
+        self.assertNotIn("SetEnvironmentVariable('Path'", script)
+        self.assertLess(
+            script.index("$k.SetValue('Path',$u,'ExpandString')"),
+            script.index("SetEnvironmentVariable('MARS_PATH_SYNC','1','User')"),
+        )
+        self.assertNotIn("\"powershell.exe\"", source)
 
 
 if __name__ == "__main__":

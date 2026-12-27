@@ -25,18 +25,20 @@ function MarsCliSection() {
 
   useEffect(() => {
     let active = true
-    cliInstallStatus().then(
-      (value) => {
-        if (!active) return
-        setStatus(value)
-        setLoading(false)
-      },
-      (cause: unknown) => {
-        if (!active) return
-        setError(errorMessage(cause))
-        setLoading(false)
-      },
-    )
+    Promise.resolve()
+      .then(cliInstallStatus)
+      .then(
+        (value) => {
+          if (!active) return
+          setStatus(value ?? null)
+          setLoading(false)
+        },
+        (cause: unknown) => {
+          if (!active) return
+          setError(errorMessage(cause))
+          setLoading(false)
+        },
+      )
     return () => {
       active = false
     }

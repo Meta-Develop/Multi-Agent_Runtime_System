@@ -399,7 +399,7 @@ class MacInstallTests(unittest.TestCase):
         with self.assertRaises(suite.SuiteError):
             suite.atomic_symlink(self.bin / "mars", target)
 
-    def run_install(self, *, remove_legacy=False, triple=None, skip_build=True):
+    def run_install(self, *, remove_legacy=False, triple=None, skip_build=True, replace_existing_cli=False):
         triple = triple or suite.host_macos_triple()
         (self.root / "repo").mkdir(exist_ok=True)
         repo = self.root / "repo"
@@ -417,8 +417,106 @@ class MacInstallTests(unittest.TestCase):
                 mars_bin=None,
                 skip_build=skip_build,
                 remove_legacy=remove_legacy,
+                replace_existing_cli=replace_existing_cli,
                 copytree=copy_tree_plain,
             )
+
+    def test_atomic_symlink_replaces_regular_file_only_when_opted_in_and_can_roll_back(self):
+        target = self.root / "t"
+        target.write_text("t")
+        self.bin.mkdir(parents=True)
+        link = self.bin / "mars"
+        link.write_text("cargo binary")
+        with self.assertRaises(suite.SuiteError) as ctx:
+            suite.atomic_symlink(link, target)
+        self.assertIn("--replace-existing-cli", str(ctx.exception))
+        self.assertEqual(link.read_text(), "cargo binary")
+
+        replacement = suite.atomic_symlink(link, target, replace_existing_file=True)
+        self.assertEqual(os.readlink(link), str(target))
+        replacement.rollback()
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(link.read_text(), "cargo binary")
+        self.assertEqual([p.name for p in self.bin.iterdir()], ["mars"])
+
+        replacement = suite.atomic_symlink(link, target, replace_existing_file=True)
+        replacement.commit()
+        self.assertEqual(os.readlink(link), str(target))
+        self.assertEqual([p.name for p in self.bin.iterdir()], ["mars"])
+
+    def test_atomic_symlink_rollback_restores_previous_symlink_target(self):
+        a = self.root / "a"
+        b = self.root / "b"
+        a.write_text("a")
+        b.write_text("b")
+        link = self.bin / "mars"
+        suite.atomic_symlink(link, a)
+        replacement = suite.atomic_symlink(link, b)
+        self.assertEqual(os.readlink(link), str(b))
+        replacement.rollback()
+        self.assertEqual(os.readlink(link), str(a))
+        fresh = self.bin / "fresh"
+        suite.atomic_symlink(fresh, a).rollback()
+        self.assertFalse(fresh.is_symlink())
+
+    def test_atomic_symlink_never_replaces_directory_even_when_opted_in(self):
+        target = self.root / "t"
+        target.write_text("t")
+        (self.bin / "mars").mkdir(parents=True)
+        with self.assertRaises(suite.SuiteError):
+            suite.atomic_symlink(self.bin / "mars", target, replace_existing_file=True)
+
+    def test_install_macos_refuses_existing_standalone_cli_by_default(self):
+        self.bin.mkdir(parents=True)
+        (self.bin / "mars").write_text("cargo binary")
+        with self.assertRaises(suite.SuiteError):
+            self.run_install()
+        self.assertEqual((self.bin / "mars").read_text(), "cargo binary")
+        self.assertFalse((self.bin / "mars").is_symlink())
+        self.assertFalse((self.apps / suite.APP_BUNDLE_NAME).exists(), "app install must roll back")
+
+    def test_install_macos_replace_existing_cli_swaps_in_symlink(self):
+        self.bin.mkdir(parents=True)
+        (self.bin / "mars").write_text("cargo binary")
+        summary = self.run_install(replace_existing_cli=True)
+        installed = self.apps / suite.APP_BUNDLE_NAME / "Contents" / "MacOS" / "mars"
+        self.assertEqual(os.readlink(self.bin / "mars"), str(installed))
+        self.assertEqual(summary["symlink_target"], str(installed))
+        self.assertEqual([p.name for p in self.bin.iterdir()], ["mars"])
+
+    def test_install_macos_failed_post_check_restores_previous_cli_and_app(self):
+        old = self.make_app(self.apps, "v1")
+        self.bin.mkdir(parents=True)
+        link = self.bin / "mars"
+        link.write_text("cargo binary")
+        real = suite.run_mars_version
+
+        def fail_through_link(binary, expected):
+            if Path(binary) == link:
+                raise suite.SuiteError("post-install mars --version failed")
+            return real(binary, expected)
+
+        with mock.patch.object(suite, "run_mars_version", side_effect=fail_through_link):
+            with self.assertRaises(suite.SuiteError):
+                self.run_install(replace_existing_cli=True)
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(link.read_text(), "cargo binary")
+        self.assertEqual((old / "Contents" / "marker").read_text(), "v1")
+        self.assertEqual([p.name for p in self.bin.iterdir()], ["mars"])
+
+        previous = self.root / "previous-mars"
+        write_fake_mars(previous)
+        link.unlink()
+        os.symlink(previous, link)
+        with mock.patch.object(suite, "run_mars_version", side_effect=fail_through_link):
+            with self.assertRaises(suite.SuiteError):
+                self.run_install()
+        self.assertEqual(os.readlink(link), str(previous))
+
+    def test_replace_existing_cli_flag_is_parsed(self):
+        parser = suite.build_parser()
+        self.assertFalse(parser.parse_args(["install-macos"]).replace_existing_cli)
+        self.assertTrue(parser.parse_args(["install-macos", "--replace-existing-cli"]).replace_existing_cli)
 
     def test_install_macos_end_to_end_in_tempdir(self):
         summary = self.run_install()

@@ -3,8 +3,10 @@ name: MARS Suite Release
 # Unified installers: MARS Desktop (GUI) with the `mars` CLI bundled as a sidecar.
 # Builds macOS (arm64 + x86_64 DMG), Windows (NSIS) and Linux (deb + rpm) installers,
 # checksums them, and (optionally) opens a DRAFT GitHub Release for human review.
-# Signing/notarization is optional and only active when the matching repository
-# secrets exist; otherwise the installers are unsigned.
+# macOS signing/notarization is optional and only active when the matching APPLE_*
+# repository secrets exist. Windows installers are always built with --no-sign: Tauri v2
+# does not read a bare certificate-thumbprint variable, so Windows signing needs a
+# certificate-import step plus Tauri signing config (follow-up work). Unsigned otherwise.
 
 on:
   push:
@@ -214,18 +216,11 @@ jobs:
       - name: Install locked frontend dependencies
         working-directory: account-manager
         run: npm ci
-      - name: Build MARS Desktop NSIS installer (signed only when a certificate thumbprint exists)
+      - name: Build MARS Desktop NSIS installer (always unsigned)
         working-directory: account-manager
-        env:
-          WINDOWS_CERTIFICATE_THUMBPRINT: ${{ secrets.WINDOWS_CERTIFICATE_THUMBPRINT }}
-        run: |
-          set -euo pipefail
-          args=(--ci --config src-tauri/tauri.suite.conf.json --bundles nsis --target x86_64-pc-windows-msvc --features desktop)
-          if [[ -z "${WINDOWS_CERTIFICATE_THUMBPRINT:-}" ]]; then
-            echo "WINDOWS_CERTIFICATE_THUMBPRINT is not set: building an unsigned installer" >&2
-            args+=(--no-sign)
-          fi
-          npx tauri build "${args[@]}" -- --locked
+        # Windows code signing needs a certificate import step and Tauri signing config,
+        # which this workflow does not have yet; never imply otherwise.
+        run: npx tauri build --ci --config src-tauri/tauri.suite.conf.json --no-sign --bundles nsis --target x86_64-pc-windows-msvc --features desktop -- --locked
       - name: Verify, rename and checksum NSIS installer
         run: |
           set -euo pipefail
@@ -338,6 +333,33 @@ jobs:
         with:
           path: ${{ runner.temp }}/suite-stage
           pattern: suite-stage-*
+      - name: Refuse to attach assets to an existing tag on a different commit
+        if: github.event_name == 'push' || inputs.publish_draft_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -I -B scripts/package-mars-suite.py print-version)"
+          tag="${RELEASE_TAG:-v${version}}"
+          errfile="${RUNNER_TEMP}/gh-tag-ref.err"
+          if ref="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq '.object.type + " " + .object.sha' 2>"${errfile}")"; then
+            read -r kind sha <<<"${ref}"
+            # Peel annotated tags down to the commit they point at.
+            while [[ "${kind}" == "tag" ]]; do
+              read -r kind sha < <(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq '.object.type + " " + .object.sha')
+            done
+            if [[ "${kind}" != "commit" || "${sha}" != "${GITHUB_SHA}" ]]; then
+              echo "Tag ${tag} already exists at ${sha} (${kind}), not at ${GITHUB_SHA}; refusing to attach these assets" >&2
+              exit 1
+            fi
+            echo "Tag ${tag} already points at ${GITHUB_SHA}"
+          elif grep -qE 'Not Found|HTTP 404' "${errfile}"; then
+            echo "Tag ${tag} does not exist yet; the draft release will create it at ${GITHUB_SHA}"
+          else
+            cat "${errfile}" >&2
+            exit 1
+          fi
       - name: Collect flat release assets and verify checksums
         run: |
           set -euo pipefail
@@ -406,8 +428,10 @@ jobs:
           MARS Desktop with the `mars` CLI bundled. Verify downloads against `SHA256SUMS.txt`
           (`shasum -a 256 -c SHA256SUMS.txt` on macOS, `sha256sum -c SHA256SUMS.txt` on Linux).
 
-          Installers are **unsigned** unless the release was built with signing secrets. Review the
-          draft before publishing.
+          The Windows installer is **unsigned** (Windows code signing needs a certificate-import step
+          and Tauri signing configuration that are not set up yet). macOS disk images are signed and
+          notarized only when the release was built with the `APPLE_*` signing secrets; otherwise they
+          are unsigned too. Review the draft before publishing.
 
           ## macOS
 
