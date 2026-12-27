@@ -143,6 +143,7 @@ function AppMark() {
         strokeLinecap="square"
         strokeLinejoin="miter"
       />
+      <circle cx="12" cy="16.9" r="1" fill="#E54837" />
     </svg>
   )
 }
