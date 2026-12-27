@@ -4,13 +4,17 @@
 //! and merges them with direct provider adapter observations without ever fabricating numbers.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use axum::http::{HeaderMap, StatusCode};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration as TimeDuration, OffsetDateTime};
 
+use crate::fsx;
 use crate::model::{QuotaSnapshot, QuotaSource};
+use crate::usage_ledger::UsageLedger;
 
 const MAX_CACHED_ENTRIES: usize = 512;
 /// Snapshots without an explicit `resets_at` timestamp stay eligible for at most
@@ -58,13 +62,79 @@ struct CacheState {
     entries: BTreeMap<CacheKey, QuotaSnapshot>,
     throttles: BTreeMap<ThrottleKey, OffsetDateTime>,
     credential_fingerprints: BTreeMap<CredentialFingerprintKey, [u8; 32]>,
+    /// Last ledger bytes written through, so unchanged state is not rewritten.
+    last_persisted: Option<Vec<u8>>,
 }
 
-/// Process-local, secret-free, disposable cache of observed quota snapshots
-/// and explicit upstream HTTP 429 `Retry-After` cooldown deadlines.
+/// Process-local, secret-free cache of observed quota snapshots and explicit
+/// upstream HTTP 429 `Retry-After` cooldown deadlines.
+///
+/// [`ObservedQuotaCache::new`] is disposable and purely in-memory.
+/// [`ObservedQuotaCache::with_persistence`] additionally writes registered
+/// (incarnation-bound) observations through to a secret-free usage ledger and
+/// reloads them on startup. Credential fingerprints are never persisted, so a
+/// reloaded entry is dropped by the first fingerprint reconciliation of its
+/// incarnation, exactly like any other unproven observation.
 #[derive(Debug, Default)]
 pub struct ObservedQuotaCache {
     state: Mutex<CacheState>,
+    persist_path: Option<PathBuf>,
+}
+
+/// Mutable cache lock that writes the usage ledger through when released.
+struct PersistingLock<'a> {
+    guard: MutexGuard<'a, CacheState>,
+    path: Option<&'a Path>,
+}
+
+impl Deref for PersistingLock<'_> {
+    type Target = CacheState;
+    fn deref(&self) -> &CacheState {
+        &self.guard
+    }
+}
+
+impl DerefMut for PersistingLock<'_> {
+    fn deref_mut(&mut self) -> &mut CacheState {
+        &mut self.guard
+    }
+}
+
+impl Drop for PersistingLock<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.path {
+            persist_state(&mut self.guard, path);
+        }
+    }
+}
+
+/// Best-effort write-through; a failed write never affects live routing.
+fn persist_state(state: &mut CacheState, path: &Path) {
+    let mut ledger = UsageLedger::new();
+    for (key, snapshot) in &state.entries {
+        if key.account_incarnation.is_some() {
+            ledger.record_snapshot(&key.provider_id, snapshot.clone());
+        }
+    }
+    for ((provider, account, incarnation), until) in &state.throttles {
+        if let Some(incarnation) = incarnation {
+            ledger.record_throttle(provider, account, incarnation, *until);
+        }
+    }
+    let Ok(bytes) = ledger.encode(OffsetDateTime::now_utc()) else {
+        return;
+    };
+    if state.last_persisted.as_deref() == Some(bytes.as_slice()) {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        if fsx::create_dir_all_private(parent).is_err() {
+            return;
+        }
+    }
+    if fsx::write_atomic(path, &bytes).is_ok() {
+        state.last_persisted = Some(bytes);
+    }
 }
 
 fn evict_incarnation_locked(
@@ -160,8 +230,92 @@ fn insert_snapshots_locked(
 }
 
 impl ObservedQuotaCache {
+    /// Disposable in-memory cache.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Cache backed by a durable secret-free usage ledger at `path`.
+    ///
+    /// Valid, non-expired incarnation-bound entries are loaded at startup; an
+    /// unreadable or malformed ledger starts empty and is rewritten on the
+    /// next change. Every later mutation writes through atomically.
+    pub fn with_persistence(path: PathBuf) -> Self {
+        let now = OffsetDateTime::now_utc();
+        let mut state = CacheState::default();
+        if let Ok(ledger) = UsageLedger::load(&path, now) {
+            for (provider_id, snapshot) in ledger.snapshots() {
+                let key = CacheKey {
+                    provider_id: provider_id.to_owned(),
+                    account_id: snapshot.account_id.clone(),
+                    account_incarnation: snapshot.account_incarnation.clone(),
+                    model: snapshot.model.clone(),
+                    window_label: snapshot.window_label.clone(),
+                };
+                state.entries.insert(key, snapshot.clone());
+            }
+            for (provider, account, incarnation, until) in ledger.throttles() {
+                state.throttles.insert(
+                    (
+                        provider.to_owned(),
+                        account.to_owned(),
+                        Some(incarnation.to_owned()),
+                    ),
+                    until,
+                );
+            }
+        }
+        Self {
+            state: Mutex::new(state),
+            persist_path: Some(path),
+        }
+    }
+
+    /// Mutating lock that writes the ledger through (when persistent) on release.
+    fn lock_persisting(&self) -> Option<PersistingLock<'_>> {
+        let guard = self.state.lock().ok()?;
+        Some(PersistingLock {
+            guard,
+            path: self.persist_path.as_deref(),
+        })
+    }
+
+    /// Evict entries, throttles and fingerprints of `provider_id` whose
+    /// `(account_id, incarnation)` is not in `live`. Unbound (incarnation-less)
+    /// entries are untouched.
+    pub fn prune_stale_incarnations(&self, provider_id: &str, live: &[(String, String)]) {
+        let Some(mut state) = self.lock_persisting() else {
+            return;
+        };
+        let is_live = |provider: &str, account: &str, incarnation: Option<&str>| {
+            provider != provider_id
+                || incarnation.is_none_or(|incarnation| {
+                    live.iter()
+                        .any(|(id, live_inc)| id == account && live_inc == incarnation)
+                })
+        };
+        state.entries.retain(|key, _| {
+            is_live(
+                &key.provider_id,
+                &key.account_id,
+                key.account_incarnation.as_deref(),
+            )
+        });
+        state
+            .throttles
+            .retain(|(provider, account, incarnation), _| {
+                is_live(provider, account, incarnation.as_deref())
+            });
+        state
+            .credential_fingerprints
+            .retain(|(provider, account, incarnation), _| {
+                is_live(provider, account, Some(incarnation))
+            });
+    }
+
+    /// Flush the current state to the ledger (no-op for an in-memory cache).
+    pub fn flush(&self) {
+        drop(self.lock_persisting());
     }
 
     /// Record validated snapshots for `provider_id` without an authority
@@ -189,7 +343,7 @@ impl ObservedQuotaCache {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        let Ok(mut state) = self.state.lock() else {
+        let Some(mut state) = self.lock_persisting() else {
             return;
         };
         insert_snapshots_locked(&mut state.entries, provider_id, incarnation, snapshots);
@@ -213,7 +367,7 @@ impl ObservedQuotaCache {
         {
             return false;
         }
-        let Ok(mut state) = self.state.lock() else {
+        let Some(mut state) = self.lock_persisting() else {
             return false;
         };
         let key = (
@@ -257,7 +411,7 @@ impl ObservedQuotaCache {
         {
             return VerifiedCredentialCommit::Invalidated;
         }
-        let Ok(mut state) = self.state.lock() else {
+        let Some(mut state) = self.lock_persisting() else {
             return VerifiedCredentialCommit::Invalidated;
         };
         let key = (
@@ -321,7 +475,7 @@ impl ObservedQuotaCache {
         {
             return false;
         }
-        let Ok(mut state) = self.state.lock() else {
+        let Some(mut state) = self.lock_persisting() else {
             return false;
         };
         let Some(live_fp) = current_fingerprint() else {
@@ -375,7 +529,7 @@ impl ObservedQuotaCache {
         if provider_id.trim().is_empty() {
             return (None, Vec::new());
         }
-        let Ok(mut state) = self.state.lock() else {
+        let Some(mut state) = self.lock_persisting() else {
             return (Some(VerifiedCredentialCommit::Invalidated), Vec::new());
         };
 
@@ -516,7 +670,7 @@ impl ObservedQuotaCache {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        let Ok(mut state) = self.state.lock() else {
+        let Some(mut state) = self.lock_persisting() else {
             return;
         };
         let key = (provider_id.to_owned(), account_id.to_owned(), incarnation);
@@ -604,7 +758,7 @@ impl ObservedQuotaCache {
         let incarnation = account_incarnation
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        let Ok(mut state) = self.state.lock() else {
+        let Some(mut state) = self.lock_persisting() else {
             return;
         };
         state.entries.retain(|key, _| {
@@ -626,7 +780,7 @@ impl ObservedQuotaCache {
         let incarnation = account_incarnation
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        let Ok(mut state) = self.state.lock() else {
+        let Some(mut state) = self.lock_persisting() else {
             return;
         };
         evict_incarnation_locked(&mut state, provider_id, account_id, incarnation, true);
@@ -644,7 +798,7 @@ impl ObservedQuotaCache {
         account_incarnation: &str,
         fingerprint: [u8; 32],
     ) {
-        let Ok(mut state) = self.state.lock() else {
+        let Some(mut state) = self.lock_persisting() else {
             return;
         };
         let key = (
@@ -805,7 +959,7 @@ impl ObservedQuotaCache {
 
     /// Clear all cached observations and throttle deadlines.
     pub fn clear(&self) {
-        if let Ok(mut state) = self.state.lock() {
+        if let Some(mut state) = self.lock_persisting() {
             state.entries.clear();
             state.throttles.clear();
             state.credential_fingerprints.clear();
@@ -1311,7 +1465,7 @@ fn parse_go_duration(raw: &str) -> Option<TimeDuration> {
     matched_any.then(|| TimeDuration::milliseconds(total_ms))
 }
 
-fn snapshot_is_valid(snapshot: &QuotaSnapshot) -> bool {
+pub(crate) fn snapshot_is_valid(snapshot: &QuotaSnapshot) -> bool {
     !snapshot.account_id.trim().is_empty()
         && snapshot.utilization.is_finite()
         && (0.0..=1.0).contains(&snapshot.utilization)
