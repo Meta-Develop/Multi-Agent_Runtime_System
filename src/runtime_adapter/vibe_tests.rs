@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 
 use super::{
     config_document, export_directory, extract_read_only_inspected_paths, final_assistant_text,
-    immutable_argument_template, parse_outcome, parse_usage, read_only_argument_template,
-    stop_message, validate_model, verify_read_only_stream, VibeUsage,
+    immutable_argument_template, insert_thinking_argument, parse_outcome, parse_usage,
+    read_only_argument_template, render_thinking_arguments, stop_message, validate_model,
+    validate_thinking_arguments, validate_thinking_level, verify_read_only_stream,
+    verify_thinking_arguments, VibeUsage,
 };
 
 const MODEL_A: &str = "deepseek-v4-1-flash-1017";
@@ -960,4 +962,477 @@ fn vibe_model_catalog_cache_selects_newest_entry_and_rejects_symlinks_or_travers
         assert!(discover_vibe_model_catalog_from_home(&symlink_home, 1_797_889_999_000).is_err());
     }
     Ok(())
+}
+
+fn rendered_vibe_argv_from_template(template: Vec<String>, model: &str) -> Vec<String> {
+    template
+        .into_iter()
+        .map(|arg| match arg.as_str() {
+            "{cwd}" => "/tmp/vibe-workdir".to_string(),
+            "{model}" => model.to_string(),
+            "{vibe_output_dir}" => "/tmp/vibe-export".to_string(),
+            "{prompt}" => "/tmp/vibe-prompt.md".to_string(),
+            _ => arg,
+        })
+        .collect()
+}
+
+#[test]
+fn vibe_validate_thinking_level_maps_every_valid_effort_and_rejects_invalid() {
+    for (effort, expected) in [
+        ("none", "off"),
+        ("off", "off"),
+        ("low", "low"),
+        ("medium", "medium"),
+        ("high", "high"),
+        ("xhigh", "xhigh"),
+        ("max", "max"),
+    ] {
+        assert_eq!(
+            validate_thinking_level(effort).expect("valid reasoning effort"),
+            expected,
+            "effort {effort:?} should map to {expected:?}"
+        );
+    }
+
+    for invalid in [
+        "",
+        "minimal",
+        "ultra",
+        "persistent",
+        "auto",
+        "default",
+        "on",
+        "true",
+        "false",
+        "0",
+        "1",
+        "NONE",
+        "None",
+        "OFF",
+        "Off",
+        "LOW",
+        "Medium",
+        "HIGH",
+        "XHIGH",
+        "MAX",
+        " off",
+        "off ",
+        " high ",
+        "high\n",
+        "\thigh",
+        "--off",
+        "--thinking",
+        "high --trust",
+    ] {
+        assert!(
+            validate_thinking_level(invalid).is_err(),
+            "invalid effort {invalid:?} must fail closed"
+        );
+    }
+}
+
+#[test]
+fn vibe_insert_and_render_thinking_arguments_place_flag_immediately_after_model(
+) -> anyhow::Result<()> {
+    for base in [
+        rendered_vibe_argv_from_template(immutable_argument_template(), MODEL_A),
+        rendered_vibe_argv_from_template(read_only_argument_template(), MODEL_B),
+    ] {
+        assert_eq!(validate_thinking_arguments(&base)?, None);
+        assert_eq!(verify_thinking_arguments(&base, None)?, None);
+        assert_eq!(render_thinking_arguments(base.clone(), None)?, base);
+
+        let expected_model = base[4].clone();
+        assert_eq!(base[3], "--model");
+        assert_eq!(base[5], "--agent");
+
+        for (effort, expected_level) in [
+            ("none", "off"),
+            ("off", "off"),
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+            ("xhigh", "xhigh"),
+            ("max", "max"),
+        ] {
+            let mut inserted = base.clone();
+            let level = insert_thinking_argument(&mut inserted, effort)?;
+            assert_eq!(level, expected_level);
+            assert_eq!(inserted.len(), base.len() + 2);
+            assert_eq!(&inserted[..5], &base[..5]);
+            assert_eq!(inserted[3], "--model");
+            assert_eq!(inserted[4], expected_model);
+            assert_eq!(inserted[5], "--thinking");
+            assert_eq!(inserted[6], expected_level);
+            assert_eq!(&inserted[7..], &base[5..]);
+
+            assert_eq!(
+                validate_thinking_arguments(&inserted)?,
+                Some(expected_level)
+            );
+            assert_eq!(
+                verify_thinking_arguments(&inserted, Some(effort))?,
+                Some(expected_level)
+            );
+            assert_eq!(
+                verify_thinking_arguments(&inserted, Some(expected_level))?,
+                Some(expected_level)
+            );
+            if expected_level == "off" {
+                assert_eq!(
+                    verify_thinking_arguments(&inserted, Some("none"))?,
+                    Some("off")
+                );
+                assert_eq!(
+                    verify_thinking_arguments(&inserted, Some("off"))?,
+                    Some("off")
+                );
+            }
+
+            let rendered = render_thinking_arguments(base.clone(), Some(effort))?;
+            assert_eq!(rendered, inserted);
+        }
+    }
+
+    // Verify OsString argv compatibility across journaled_worker_arguments tool stripping.
+    let base_os: Vec<std::ffi::OsString> =
+        rendered_vibe_argv_from_template(immutable_argument_template(), MODEL_A)
+            .into_iter()
+            .map(Into::into)
+            .collect();
+
+    let mut strip_then_insert = base_os.clone();
+    super::journaled_worker_arguments(&mut strip_then_insert);
+    assert_eq!(
+        insert_thinking_argument(&mut strip_then_insert, "xhigh")?,
+        "xhigh"
+    );
+
+    let mut insert_then_strip = base_os;
+    assert_eq!(
+        insert_thinking_argument(&mut insert_then_strip, "xhigh")?,
+        "xhigh"
+    );
+    super::journaled_worker_arguments(&mut insert_then_strip);
+
+    assert_eq!(strip_then_insert, insert_then_strip);
+    assert_eq!(
+        verify_thinking_arguments(&strip_then_insert, Some("xhigh"))?,
+        Some("xhigh")
+    );
+    let enabled_tools: Vec<&str> = strip_then_insert
+        .windows(2)
+        .filter(|pair| pair[0] == "--enabled-tools")
+        .map(|pair| pair[1].to_str().expect("utf8 tool name"))
+        .collect();
+    assert_eq!(enabled_tools, vec!["bash", "read_file"]);
+
+    Ok(())
+}
+
+#[test]
+fn vibe_thinking_argv_helpers_reject_duplicate_tampered_and_malformed_flags_fail_closed() {
+    let valid_base = rendered_vibe_argv_from_template(immutable_argument_template(), MODEL_A);
+
+    // Unsupported or malformed effort leaves argv untouched.
+    for bad_effort in ["", "minimal", "ultra", "HIGH", " off", "off "] {
+        let mut candidate = valid_base.clone();
+        assert!(insert_thinking_argument(&mut candidate, bad_effort).is_err());
+        assert_eq!(candidate, valid_base);
+        assert!(render_thinking_arguments(valid_base.clone(), Some(bad_effort)).is_err());
+        assert!(verify_thinking_arguments(&valid_base, Some(bad_effort)).is_err());
+    }
+
+    // Re-inserting into an argv that already carries --thinking fails closed without mutation.
+    let mut already_inserted = valid_base.clone();
+    assert_eq!(
+        insert_thinking_argument(&mut already_inserted, "high").expect("initial insert"),
+        "high"
+    );
+    let snapshot = already_inserted.clone();
+    assert!(insert_thinking_argument(&mut already_inserted, "high").is_err());
+    assert_eq!(already_inserted, snapshot);
+    assert!(insert_thinking_argument(&mut already_inserted, "off").is_err());
+    assert_eq!(already_inserted, snapshot);
+    assert!(render_thinking_arguments(already_inserted.clone(), Some("high")).is_err());
+    assert!(render_thinking_arguments(already_inserted.clone(), None).is_err());
+
+    // Expected effort mismatches are rejected by verify_thinking_arguments.
+    assert!(verify_thinking_arguments(&valid_base, Some("off")).is_err());
+    assert!(verify_thinking_arguments(&valid_base, Some("none")).is_err());
+    assert!(verify_thinking_arguments(&already_inserted, None).is_err());
+    assert!(verify_thinking_arguments(&already_inserted, Some("low")).is_err());
+
+    let malformed_argvs: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "duplicate --thinking adjacent",
+            vec![
+                "--workdir",
+                "/w",
+                "--trust",
+                "--model",
+                MODEL_A,
+                "--thinking",
+                "low",
+                "--thinking",
+                "high",
+            ],
+        ),
+        (
+            "duplicate --thinking separated",
+            vec![
+                "--workdir",
+                "/w",
+                "--trust",
+                "--model",
+                MODEL_A,
+                "--thinking",
+                "low",
+                "--agent",
+                "auto-approve",
+                "--thinking",
+                "low",
+            ],
+        ),
+        (
+            "inline --thinking=high",
+            vec![
+                "--workdir",
+                "/w",
+                "--trust",
+                "--model",
+                MODEL_A,
+                "--thinking=high",
+            ],
+        ),
+        (
+            "inline --thinking=off",
+            vec![
+                "--workdir",
+                "/w",
+                "--trust",
+                "--model",
+                MODEL_A,
+                "--thinking=off",
+            ],
+        ),
+        (
+            "inline empty --thinking=",
+            vec![
+                "--workdir",
+                "/w",
+                "--trust",
+                "--model",
+                MODEL_A,
+                "--thinking=",
+            ],
+        ),
+        (
+            "abbreviated --think",
+            vec![
+                "--workdir",
+                "/w",
+                "--trust",
+                "--model",
+                MODEL_A,
+                "--think",
+                "high",
+            ],
+        ),
+        (
+            "abbreviated --think=low",
+            vec![
+                "--workdir",
+                "/w",
+                "--trust",
+                "--model",
+                MODEL_A,
+                "--think=low",
+            ],
+        ),
+        (
+            "uppercase --THINKING",
+            vec![
+                "--workdir",
+                "/w",
+                "--trust",
+                "--model",
+                MODEL_A,
+                "--THINKING",
+                "high",
+            ],
+        ),
+        (
+            "single-dash -thinking",
+            vec![
+                "--workdir",
+                "/w",
+                "--trust",
+                "--model",
+                MODEL_A,
+                "-thinking",
+                "high",
+            ],
+        ),
+        (
+            "unmapped raw 'none' level in argv",
+            vec![
+                "--workdir",
+                "/w",
+                "--trust",
+                "--model",
+                MODEL_A,
+                "--thinking",
+                "none",
+            ],
+        ),
+        (
+            "unsupported 'minimal' level in argv",
+            vec![
+                "--workdir",
+                "/w",
+                "--trust",
+                "--model",
+                MODEL_A,
+                "--thinking",
+                "minimal",
+            ],
+        ),
+        (
+            "missing --thinking value at end of argv",
+            vec![
+                "--workdir",
+                "/w",
+                "--trust",
+                "--model",
+                MODEL_A,
+                "--thinking",
+            ],
+        ),
+        (
+            "--thinking value collides with next flag",
+            vec![
+                "--workdir",
+                "/w",
+                "--trust",
+                "--model",
+                MODEL_A,
+                "--thinking",
+                "--agent",
+                "auto-approve",
+            ],
+        ),
+        (
+            "misplaced --thinking before --model",
+            vec!["--workdir", "/w", "--thinking", "high", "--model", MODEL_A],
+        ),
+        (
+            "misplaced --thinking after --agent",
+            vec![
+                "--workdir",
+                "/w",
+                "--trust",
+                "--model",
+                MODEL_A,
+                "--agent",
+                "auto-approve",
+                "--thinking",
+                "high",
+            ],
+        ),
+        (
+            "--thinking after end-of-options separator",
+            vec![
+                "--workdir",
+                "/w",
+                "--model",
+                MODEL_A,
+                "--",
+                "--thinking",
+                "high",
+            ],
+        ),
+        (
+            "tampered --thinking=high after end-of-options separator",
+            vec![
+                "--workdir",
+                "/w",
+                "--model",
+                MODEL_A,
+                "--",
+                "--thinking=high",
+            ],
+        ),
+        ("missing --model", vec!["--workdir", "/w", "--trust"]),
+        (
+            "duplicate --model",
+            vec!["--workdir", "/w", "--model", MODEL_A, "--model", MODEL_B],
+        ),
+        (
+            "inline --model=...",
+            vec!["--workdir", "/w", "--model=deepseek-v4-1-flash-1017"],
+        ),
+        (
+            "short -m model flag",
+            vec!["--workdir", "/w", "-m", MODEL_A],
+        ),
+        (
+            "uppercase --MODEL flag",
+            vec!["--workdir", "/w", "--MODEL", MODEL_A],
+        ),
+        (
+            "--model missing value at end",
+            vec!["--workdir", "/w", "--model"],
+        ),
+        (
+            "--model value collides with flag",
+            vec!["--workdir", "/w", "--model", "--trust"],
+        ),
+        (
+            "--model has unrendered placeholder",
+            vec!["--workdir", "/w", "--model", "{model}"],
+        ),
+        (
+            "--model has path traversal",
+            vec!["--workdir", "/w", "--model", "../escape"],
+        ),
+        (
+            "--model after end-of-options separator",
+            vec!["--workdir", "/w", "--", "--model", MODEL_A],
+        ),
+    ];
+
+    for (label, raw_case) in malformed_argvs {
+        let owned: Vec<String> = raw_case.iter().map(|item| (*item).to_string()).collect();
+        assert!(
+            validate_thinking_arguments(&owned).is_err(),
+            "case {label:?} must be rejected by validate_thinking_arguments"
+        );
+        assert!(
+            verify_thinking_arguments(&owned, None).is_err(),
+            "case {label:?} must be rejected by verify_thinking_arguments(..., None)"
+        );
+        assert!(
+            verify_thinking_arguments(&owned, Some("high")).is_err(),
+            "case {label:?} must be rejected by verify_thinking_arguments(..., Some(\"high\"))"
+        );
+        assert!(
+            render_thinking_arguments(owned.clone(), None).is_err(),
+            "case {label:?} must be rejected by render_thinking_arguments(..., None)"
+        );
+        assert!(
+            render_thinking_arguments(owned.clone(), Some("high")).is_err(),
+            "case {label:?} must be rejected by render_thinking_arguments(..., Some(\"high\"))"
+        );
+        let mut untouched = owned.clone();
+        assert!(
+            insert_thinking_argument(&mut untouched, "high").is_err(),
+            "case {label:?} must be rejected by insert_thinking_argument"
+        );
+        assert_eq!(
+            untouched, owned,
+            "case {label:?} must not mutate argv on failure"
+        );
+    }
 }

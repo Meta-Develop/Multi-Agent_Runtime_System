@@ -446,6 +446,251 @@ pub(crate) fn validate_model(model: Option<&str>) -> Result<&str> {
     Ok(model)
 }
 
+fn canonical_vibe_thinking_flag_value(value: &str) -> Option<&'static str> {
+    match value {
+        "off" => Some("off"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
+/// Validate a MARS reasoning-effort selector and map it to Mistral Vibe 3.2.4's
+/// canonical `--thinking <LEVEL>` CLI flag value.
+///
+/// Maps `"none"` and `"off"` to `"off"`, and maps `"low"`, `"medium"`,
+/// `"high"`, `"xhigh"`, and `"max"` to their identical canonical values.
+/// Rejects unknown or unsupported values (including `"minimal"`, `"ultra"`,
+/// empty strings, surrounding whitespace, and non-lowercase spellings)
+/// fail-closed.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn validate_thinking_level(effort: &str) -> Result<&'static str> {
+    match effort {
+        "none" | "off" => Ok("off"),
+        "low" => Ok("low"),
+        "medium" => Ok("medium"),
+        "high" => Ok("high"),
+        "xhigh" => Ok("xhigh"),
+        "max" => Ok("max"),
+        _ => bail!(
+            "unsupported Vibe reasoning effort {effort:?}; expected one of none, off, low, medium, high, xhigh, max"
+        ),
+    }
+}
+
+fn is_tampered_thinking_flag(raw: &[u8]) -> bool {
+    if raw == b"--thinking" {
+        return false;
+    }
+    if raw.starts_with(b"--think") {
+        return true;
+    }
+    if let Some(rest) = raw.strip_prefix(b"--") {
+        let flag_name = rest.split(|byte| *byte == b'=').next().unwrap_or_default();
+        if flag_name.eq_ignore_ascii_case(b"thinking")
+            || (flag_name.len() >= 5 && b"thinking".starts_with(&flag_name.to_ascii_lowercase()))
+        {
+            return true;
+        }
+    } else if let Some(rest) = raw.strip_prefix(b"-") {
+        let flag_name = rest.split(|byte| *byte == b'=').next().unwrap_or_default();
+        if flag_name.eq_ignore_ascii_case(b"thinking") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_tampered_model_flag(raw: &[u8]) -> bool {
+    if raw == b"--model" {
+        return false;
+    }
+    if raw.starts_with(b"--model=") || raw == b"-m" || raw.starts_with(b"-m=") {
+        return true;
+    }
+    if let Some(rest) = raw.strip_prefix(b"--") {
+        let flag_name = rest.split(|byte| *byte == b'=').next().unwrap_or_default();
+        if flag_name.eq_ignore_ascii_case(b"model") {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_validated_vibe_model_and_thinking<T: AsRef<std::ffi::OsStr>>(
+    arguments: &[T],
+) -> Result<(usize, Option<&'static str>)> {
+    let mut model_indices = Vec::new();
+    let mut thinking_indices = Vec::new();
+    let mut end_of_options = None;
+
+    for (index, argument) in arguments.iter().enumerate() {
+        let os_arg = argument.as_ref();
+        let raw = os_arg.as_encoded_bytes();
+        if raw == b"--" {
+            if end_of_options.is_none() {
+                end_of_options = Some(index);
+            }
+            continue;
+        }
+        if raw == b"--thinking" {
+            thinking_indices.push(index);
+            continue;
+        }
+        if is_tampered_thinking_flag(raw) {
+            bail!(
+                "vibe argv contains tampered --thinking argument {:?}",
+                os_arg
+            );
+        }
+        if raw == b"--model" {
+            model_indices.push(index);
+            continue;
+        }
+        if is_tampered_model_flag(raw) {
+            bail!("vibe argv contains tampered --model argument {:?}", os_arg);
+        }
+    }
+
+    if thinking_indices.len() > 1 {
+        bail!(
+            "vibe argv contains duplicate --thinking flags ({} occurrences)",
+            thinking_indices.len()
+        );
+    }
+    if model_indices.is_empty() {
+        bail!("vibe argv is missing required --model <MODEL> pair");
+    }
+    if model_indices.len() > 1 {
+        bail!(
+            "vibe argv contains duplicate --model flags ({} occurrences)",
+            model_indices.len()
+        );
+    }
+    let model_index = model_indices[0];
+    if end_of_options.is_some_and(|stop| stop <= model_index) {
+        bail!("vibe argv --model flag appears after '--' end-of-options separator");
+    }
+    let Some(model_arg) = arguments.get(model_index + 1) else {
+        bail!("vibe argv --model flag is missing its model value");
+    };
+    let model_value = model_arg
+        .as_ref()
+        .to_str()
+        .context("vibe argv --model value must be valid UTF-8")?;
+    if model_value.starts_with('-') {
+        bail!("vibe argv --model flag is missing its model value; found flag {model_value:?}");
+    }
+    validate_model(Some(model_value))?;
+
+    let observed_thinking = if let [thinking_index] = thinking_indices.as_slice() {
+        if end_of_options.is_some_and(|stop| stop <= *thinking_index) {
+            bail!("vibe argv --thinking flag appears after '--' end-of-options separator");
+        }
+        let Some(level_arg) = arguments.get(thinking_index + 1) else {
+            bail!("vibe argv --thinking flag is missing its level value");
+        };
+        let level_value = level_arg
+            .as_ref()
+            .to_str()
+            .context("vibe argv --thinking value must be valid UTF-8")?;
+        if level_value.starts_with('-') {
+            bail!(
+                "vibe argv --thinking flag is missing its level value; found flag {level_value:?}"
+            );
+        }
+        let Some(canonical) = canonical_vibe_thinking_flag_value(level_value) else {
+            bail!(
+                "vibe argv contains invalid or unmapped --thinking level {level_value:?}; expected one of off, low, medium, high, xhigh, max"
+            );
+        };
+        if *thinking_index != model_index + 2 {
+            bail!(
+                "vibe argv --thinking flag at index {thinking_index} must appear immediately after --model <MODEL> (expected index {})",
+                model_index + 2
+            );
+        }
+        Some(canonical)
+    } else {
+        None
+    };
+
+    Ok((model_index, observed_thinking))
+}
+
+/// Verify that a Vibe argv slice contains a valid `--model <MODEL>` pair and
+/// no duplicate, misplaced, or tampered `--thinking` flags, returning the
+/// canonical `--thinking` level if one is present.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn validate_thinking_arguments<T: AsRef<std::ffi::OsStr>>(
+    arguments: &[T],
+) -> Result<Option<&'static str>> {
+    let (_, observed) = scan_validated_vibe_model_and_thinking(arguments)?;
+    Ok(observed)
+}
+
+/// Verify that a Vibe argv slice matches an optional requested reasoning effort
+/// with no duplicate or tampered `--thinking` flags.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn verify_thinking_arguments<T: AsRef<std::ffi::OsStr>>(
+    arguments: &[T],
+    expected_effort: Option<&str>,
+) -> Result<Option<&'static str>> {
+    let expected = expected_effort.map(validate_thinking_level).transpose()?;
+    let observed = validate_thinking_arguments(arguments)?;
+    if observed != expected {
+        bail!("vibe argv --thinking level mismatch: expected {expected:?}, observed {observed:?}");
+    }
+    Ok(observed)
+}
+
+/// Insert `--thinking <LEVEL>` immediately after `--model <MODEL>` in a Vibe
+/// argv vector (`Vec<String>` or `Vec<OsString>`), failing closed without
+/// mutating `arguments` if `effort` is invalid/unsupported, `--model <MODEL>`
+/// is missing/duplicated/invalid, or any `--thinking` flag is already present
+/// or tampered.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn insert_thinking_argument<T>(arguments: &mut Vec<T>, effort: &str) -> Result<&'static str>
+where
+    T: AsRef<std::ffi::OsStr> + for<'a> From<&'a str>,
+{
+    let level = validate_thinking_level(effort)?;
+    let (model_index, existing) = scan_validated_vibe_model_and_thinking(arguments)?;
+    if existing.is_some() {
+        bail!("vibe argv already contains a --thinking flag");
+    }
+    let insert_at = model_index + 2;
+    arguments.splice(
+        insert_at..insert_at,
+        [T::from("--thinking"), T::from(level)],
+    );
+    verify_thinking_arguments(arguments, Some(effort))?;
+    Ok(level)
+}
+
+/// Render a Vibe argv vector with an optional reasoning effort, inserting
+/// `--thinking <LEVEL>` immediately after `--model <MODEL>` when `effort` is
+/// `Some` and verifying no duplicate or tampered `--thinking` flags exist in
+/// either case.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn render_thinking_arguments<T>(mut arguments: Vec<T>, effort: Option<&str>) -> Result<Vec<T>>
+where
+    T: AsRef<std::ffi::OsStr> + for<'a> From<&'a str>,
+{
+    match effort {
+        Some(effort) => {
+            insert_thinking_argument(&mut arguments, effort)?;
+        }
+        None => {
+            verify_thinking_arguments(&arguments, None)?;
+        }
+    }
+    Ok(arguments)
+}
+
 /// Generated Vibe config document for a single managed model.
 ///
 /// The document pins one model, disables every optional subsystem that could
