@@ -593,7 +593,7 @@ function AccountTable({
                 Status
               </th>
               <th scope="col" className="py-2 pr-3">
-                Quota left
+                Quota used
               </th>
               {showExpires && (
                 <th scope="col" className={showActions ? 'py-2 pr-3' : 'py-2'}>
