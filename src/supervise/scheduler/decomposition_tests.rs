@@ -5735,6 +5735,7 @@ fn persist_retires_finalized_zero_commit_run_lane_after_finalize_and_checkpoint(
         Some(crate::artifacts::ArtifactScratchQuiescence::Verified),
         || Ok(()),
         Some((&repo, std::slice::from_ref(&incarnation))),
+        None,
     )
     .expect("persist and retire zero-commit lane");
 
@@ -5812,6 +5813,7 @@ fn persist_skips_retirement_when_artifact_finalize_or_checkpoint_fails() {
             None,
             || Ok(()),
             Some((&repo, std::slice::from_ref(&incarnation))),
+            None,
         )
         .expect_err("artifact finalize failure must fail persist");
         let err_msg = format!("{err:#}");
@@ -5921,6 +5923,7 @@ fn persist_skips_retirement_when_artifact_finalize_or_checkpoint_fails() {
             Some(crate::artifacts::ArtifactScratchQuiescence::Verified),
             || Ok(()),
             Some((&repo, std::slice::from_ref(&incarnation))),
+            None,
         )
         .expect_err("checkpoint.finalized failure must fail persist");
         let err_msg = format!("{err:#}");
@@ -5994,6 +5997,7 @@ fn persist_skips_retirement_when_artifact_finalize_or_checkpoint_fails() {
             Some(crate::artifacts::ArtifactScratchQuiescence::Verified),
             || Ok(()),
             Some((&repo, std::slice::from_ref(&incarnation))),
+            None,
         )
         .expect("persist without checkpoint succeeds");
         assert!(

@@ -2704,6 +2704,7 @@ impl DeletionFrame {
         expected_mount_id: u64,
         budget: &mut DeletionTreeBudget,
         deadline: Option<Instant>,
+        removing: bool,
     ) -> Result<Self> {
         ensure_before_deadline(deadline, "during recursive deletion")?;
         verify_linux_mount_for_fd(
@@ -2714,7 +2715,19 @@ impl DeletionFrame {
         if depth > max_depth {
             bail!("recursive deletion exceeded its maximum depth of {max_depth}");
         }
-        let names = directory_entries_until(directory.as_raw_fd(), &mut budget.entries, deadline)?;
+        let fd = directory.as_raw_fd();
+        // Audit frames share this traversal and must never change permissions.
+        if removing {
+            let stat = fstat(fd)?;
+            if stat.st_uid == unsafe { libc::geteuid() }
+                && stat.st_mode & 0o700 != 0o700
+                && unsafe { libc::fchmod(fd, (stat.st_mode & 0o7777) | 0o700) } != 0
+            {
+                return Err(std::io::Error::last_os_error())
+                    .context("failed to restore owner permissions during quarantine removal");
+            }
+        }
+        let names = directory_entries_until(fd, &mut budget.entries, deadline)?;
         Ok(Self {
             directory,
             depth,
@@ -2769,6 +2782,7 @@ fn audit_directory_unix(
             expected_mount_id,
             &mut budget,
             deadline,
+            false,
         )?,
         false,
     )];
@@ -2844,6 +2858,7 @@ fn audit_directory_unix(
                 expected_mount_id,
                 &mut budget,
                 deadline,
+                false,
             )?;
             stack.push((child, child_is_wrapper));
         }
@@ -2886,6 +2901,7 @@ fn remove_directory_contents_unix(
         expected_mount_id,
         &mut budget,
         deadline,
+        true,
     )?;
     root.prioritize_recovery_slots(expected_mount_id, deadline)?;
     let mut stack = vec![RemovalFrame {
@@ -2953,6 +2969,7 @@ fn remove_directory_contents_unix(
                 expected_mount_id,
                 &mut budget,
                 deadline,
+                true,
             )?;
             child.prioritize_recovery_slots(expected_mount_id, deadline)?;
             stack.push(RemovalFrame {

@@ -5329,6 +5329,7 @@ fn require_live_supervisor_final_profile_and_scores(report: &SupervisorFinalRepo
     Ok(())
 }
 
+#[cfg(test)]
 fn persist_supervisor_final_report(
     final_report: SupervisorFinalReport,
     orchestration_journal: &mut Option<OrchestrationEventJournal>,
@@ -5344,6 +5345,7 @@ fn persist_supervisor_final_report(
         checkpoint_writer,
         invocation_scratch_quiescence,
         release_after_terminal_record,
+        None,
         None,
     )
 }
@@ -5410,6 +5412,35 @@ pub(super) fn retire_finalized_run_lanes_with_checkpoint(
     }
 }
 
+fn purge_expired_machine_global_retention_best_effort(
+    binding: Option<&crate::machine_global::MachineGlobalRetentionBinding>,
+) {
+    let Some(binding) = binding else { return };
+    let result =
+        crate::machine_global::MachineGlobalStore::open_config(&binding.config).and_then(|store| {
+            store.purge_expired_for_owner(&binding.owner, &binding.correction_correlation_id)
+        });
+    match result {
+        Ok(summary) => {
+            if summary.purged > 0 {
+                tracing::info!(
+                    purged = summary.purged,
+                    "purged expired machine-global quarantines"
+                );
+            }
+            if summary.denied > 0 || summary.failed > 0 {
+                tracing::warn!(
+                    denied = summary.denied,
+                    failed = summary.failed,
+                    "expired machine-global quarantine sweep incomplete"
+                );
+            }
+        }
+        Err(_) => tracing::warn!("could not sweep expired machine-global quarantines"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn persist_supervisor_final_report_with_post_retirement(
     mut final_report: SupervisorFinalReport,
     orchestration_journal: &mut Option<OrchestrationEventJournal>,
@@ -5418,6 +5449,7 @@ fn persist_supervisor_final_report_with_post_retirement(
     invocation_scratch_quiescence: Option<crate::artifacts::ArtifactScratchQuiescence>,
     release_after_terminal_record: impl FnOnce() -> Result<()>,
     post_retirement: Option<(&Path, &[ManagedWorktreeIncarnationBinding])>,
+    retention: Option<&crate::machine_global::MachineGlobalRetentionBinding>,
 ) -> Result<SupervisorFinalReport> {
     if let Some(quiescence) = invocation_scratch_quiescence {
         // Incoming/capture trees are identity-bound reservations counted by the
@@ -5539,6 +5571,7 @@ fn persist_supervisor_final_report_with_post_retirement(
             );
         }
     }
+    purge_expired_machine_global_retention_best_effort(retention);
     Ok(final_report)
 }
 
@@ -9924,13 +9957,15 @@ fn persist_supervisor_predispatch_failure(
         .context("failed to establish predispatch failure report boundary")?;
     checkpoint_writer.scheduler_closed(binding, run_budget_report)?;
     let mut orchestration_journal = None;
-    persist_supervisor_final_report(
+    persist_supervisor_final_report_with_post_retirement(
         final_report,
         &mut orchestration_journal,
         artifact_writer,
         Some(checkpoint_writer),
         Some(crate::artifacts::ArtifactScratchQuiescence::Verified),
         || Ok(()),
+        None,
+        options.machine_global_retention.as_ref(),
     )
 }
 
@@ -11169,6 +11204,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             Ok(())
         },
         Some((&repo, &created_worktree_incarnations)),
+        options.machine_global_retention.as_ref(),
     )
 }
 
@@ -11301,6 +11337,16 @@ pub(super) fn finalize_paused_run_from_rejections(
     checkpoint: &mut SupervisorCheckpointWriter,
     snapshot: &SupervisorCheckpointSnapshot,
 ) -> Result<SupervisorFinalReport> {
+    finalize_paused_run_from_rejections_with_retention(repo, run_id, checkpoint, snapshot, None)
+}
+
+fn finalize_paused_run_from_rejections_with_retention(
+    repo: &Path,
+    run_id: &RunId,
+    checkpoint: &mut SupervisorCheckpointWriter,
+    snapshot: &SupervisorCheckpointSnapshot,
+    retention: Option<&crate::machine_global::MachineGlobalRetentionBinding>,
+) -> Result<SupervisorFinalReport> {
     let pause = snapshot
         .awaiting_human_pause
         .as_ref()
@@ -11417,6 +11463,7 @@ pub(super) fn finalize_paused_run_from_rejections(
         Some(crate::artifacts::ArtifactScratchQuiescence::Verified),
         || Ok(()),
         Some((repo, &paused_state.created_worktree_incarnations)),
+        retention,
     )
 }
 
@@ -11481,11 +11528,12 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         let manager = WorktreeManager::new(&repo);
         let _primary_cleanliness = snapshot.verify_primary_binding(&repo, &manager)?;
         snapshot.verify_completed_worktrees(&manager)?;
-        return finalize_paused_run_from_rejections(
+        return finalize_paused_run_from_rejections_with_retention(
             &repo,
             &run_id,
             &mut checkpoint_writer,
             &snapshot,
+            options.machine_global_retention.as_ref(),
         );
     }
 
@@ -12468,6 +12516,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             Ok(())
         },
         Some((&repo, &created_worktree_incarnations)),
+        options.machine_global_retention.as_ref(),
     )
 }
 
