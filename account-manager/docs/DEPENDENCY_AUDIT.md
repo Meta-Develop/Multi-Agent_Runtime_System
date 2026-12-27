@@ -3,6 +3,8 @@
 The desktop shell has a separate Cargo lockfile and supply-chain policy. The
 2026-10-22 update selects Tauri 2.12.5, tauri-build 2.7.4 and opener 2.7.2,
 including urlpattern 0.6.0. This removes the five unmaintained `unic-*` crates.
+The 2026-12-28 update replaces `tauri-plugin-opener` with a direct dependency on
+the `open` crate, removing the `zbus` 5 stack from the desktop lockfile.
 The root workspace and the explicit keyring-core/native-store migration keep
 separate, exception-free advisory policies.
 
@@ -22,7 +24,7 @@ three checks. `--check-only` validates exception scope without network access.
 
 ## Remaining upstream constraints
 
-Six desktop-only advisories have no compatible patched release in the current
+Three desktop-only advisories have no compatible patched release in the current
 Tauri stack. An unqualified audit of the desktop lockfile still reports them;
 the policy passes with these explicit dispositions, not with zero advisories.
 Their exact versions, rationale and removal conditions are in
@@ -43,21 +45,33 @@ enables it.
 | -------------------------------------------------------------------------- | ------------------------ | ---------------------------------------------------------------------------------------------------- |
 | [RUSTSEC-2024-0370](https://rustsec.org/advisories/RUSTSEC-2024-0370.html) | `proc-macro-error` 1.0.4 | Build-time dependency of GTK3/glib macros. Remove when Tauri drops this macro stack.                 |
 | [RUSTSEC-2024-0429](https://rustsec.org/advisories/RUSTSEC-2024-0429.html) | `glib` 0.18.5            | GTK3 0.18 cannot use patched glib >=0.20. Remove when Tauri supports compatible patched bindings.    |
-| [RUSTSEC-2026-0371](https://rustsec.org/advisories/RUSTSEC-2026-0371.html) | `zbus_names` 4.3.4       | Opener 2.7.2 requires zbus 5; name types moved into zbus 6. Remove when released opener migrates.    |
-| [RUSTSEC-2026-0370](https://rustsec.org/advisories/RUSTSEC-2026-0370.html) | `zvariant` 5.15.0        | Opener's zbus 5 serialization stack; replacement is in zbus 6. Remove when released opener migrates. |
-| [RUSTSEC-2026-0372](https://rustsec.org/advisories/RUSTSEC-2026-0372.html) | `zvariant_derive` 5.15.0 | Build-time derives for that serialization stack. Remove when released opener migrates.               |
 | [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) | `chrono` 0.4.45          | Unmaintained, no patched release. Lockfile-only via serde_with weak features; never compiled.        |
 
 Source inspection found no `VariantStrIter` or `array_iter_str` call in the
 application or inspected resolved GTK/Tauri dependents. This is a call-site
-inventory, not proof of runtime unreachability. Opener's zbus path implements
-Linux file-manager integration; the application's login command uses URL
-opening. No GUI or credential service is exercised by the supply-chain checks.
+inventory, not proof of runtime unreachability. No GUI or credential service is
+exercised by the supply-chain checks.
+
+The login command opens its validated authorization URL with
+`open::that_detached`, the call that opener used for URL opening. The desktop
+shell no longer registers the opener plugin, so it exposes no opener IPC commands
+and injects no link-click script into the webview. The app declared no Tauri
+capability permitting those commands, so the webview could not invoke them
+before this change either.
 
 The eliminated advisories are RUSTSEC-2025-0075 (`unic-char-range`),
 RUSTSEC-2025-0080 (`unic-common`), RUSTSEC-2025-0081 (`unic-char-property`),
 RUSTSEC-2025-0098 (`unic-ucd-version`) and RUSTSEC-2025-0100 (`unic-ucd-ident`),
 all formerly at 0.9.0.
+
+Removing `tauri-plugin-opener` 2.7.2 also eliminates these advisories:
+
+| Advisory                                                                   | Removed package          | Class                            |
+| -------------------------------------------------------------------------- | ------------------------ | -------------------------------- |
+| [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html) | `zbus` 5.19.0            | Vulnerability: denial of service |
+| [RUSTSEC-2026-0370](https://rustsec.org/advisories/RUSTSEC-2026-0370.html) | `zvariant` 5.15.0        | Unmaintained                     |
+| [RUSTSEC-2026-0371](https://rustsec.org/advisories/RUSTSEC-2026-0371.html) | `zbus_names` 4.3.4       | Unmaintained                     |
+| [RUSTSEC-2026-0372](https://rustsec.org/advisories/RUSTSEC-2026-0372.html) | `zvariant_derive` 5.15.0 | Unmaintained                     |
 
 ## Licenses and duplicate versions
 

@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use tauri::State;
-use tauri_plugin_opener::OpenerExt;
 
 use crate::account_authority::GeminiLoginPort;
 use crate::error::{Error, Result};
@@ -121,7 +120,7 @@ pub(crate) async fn login_cancel(
 /// The owner clicks an action for a live login, never supplies an arbitrary URL.
 #[tauri::command]
 pub(crate) async fn login_open_authorization<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
+    _app: tauri::AppHandle<R>,
     state: State<'_, ManagedLoginService>,
     handle: LoginHandle,
     binding: LoginAccountBinding,
@@ -134,12 +133,10 @@ pub(crate) async fn login_open_authorization<R: tauri::Runtime>(
     })
     .await
     .expect("login authorization worker")?;
-    app.opener()
-        .open_url(url, None::<&str>)
-        .map_err(|_| Error::ConfigRead {
-            provider: provider_id,
-            reason: "the owner browser could not be opened".to_string(),
-        })
+    open::that_detached(url).map_err(|_| Error::ConfigRead {
+        provider: provider_id,
+        reason: "the owner browser could not be opened".to_string(),
+    })
 }
 
 fn current_authorization_url(
