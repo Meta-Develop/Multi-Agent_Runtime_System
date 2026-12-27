@@ -71,6 +71,32 @@ no Apple, Windows, GPG, or Tauri signing secrets. Adding the workflow does not
 establish a successful CI run or real-Mac acceptance; installation, Keychain
 behavior, and account-authority verification remain open.
 
+## MARS Suite installers
+
+MARS Desktop also ships inside the unified MARS Suite: the desktop app built
+with `src-tauri/tauri.suite.conf.json`, which bundles the `mars` CLI as a
+sidecar. Suite releases follow the root `Cargo.toml` version and `vX.Y.Z` tags,
+not the `workbench-vX.Y.Z` tags above.
+
+- `scripts/package-mars-suite.py` stages the version-checked CLI as
+  `src-tauri/binaries/mars-<target-triple>` and runs `tauri build` for the
+  suite (`stage-cli`, `build`, `install-macos`). See
+  [`docs/PACKAGING.md`](../../docs/PACKAGING.md) for every option.
+- `.github/workflows/mars-suite-release.yml` builds macOS (`aarch64` and
+  `x86_64` `.dmg`), Windows (NSIS `-setup.exe`) and Linux (`.deb` and `.rpm`)
+  installers, generates and verifies `SHA256SUMS.txt`, and opens a draft
+  GitHub Release. Only its final job has `contents: write`.
+- On macOS the CLI is `MARS Desktop.app/Contents/MacOS/mars`; on Linux the
+  packages install `/usr/bin/mars`; on Windows `mars.exe` sits beside the app
+  and the per-user installer adds that directory to the user `PATH` (open a
+  new terminal). `install-macos` links `~/.local/bin/mars` to the bundled CLI.
+- Installers are unsigned unless the optional `APPLE_*` secrets (macOS signing
+  and notarization) or `WINDOWS_CERTIFICATE_THUMBPRINT` are configured. Unsigned
+  builds need `xattr -cr "/Applications/MARS Desktop.app"` on macOS and the
+  SmartScreen **Run anyway** prompt on Windows. For open-source distribution,
+  unsigned installers with published checksums are acceptable; signing is an
+  upgrade, not a requirement.
+
 ## Planned release steps
 
 Signed release publication and automated draft GitHub Release creation remain
