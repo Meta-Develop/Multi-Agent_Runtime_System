@@ -91,6 +91,9 @@ pub(super) struct AdvertisedCatalogSet {
     pub antigravity:
         Option<crate::runtime_adapter::antigravity::AntigravityAdvertisedCatalogObservation>,
     pub antigravity_usage: Option<crate::runtime_adapter::antigravity::AntigravityUsageObservation>,
+    pub codex_usage: Option<crate::runtime_adapter::codex_usage::CodexUsageObservation>,
+    pub claude_usage: Option<crate::runtime_adapter::claude::ClaudeUsageObservation>,
+    pub vibe_usage: Option<crate::runtime_adapter::vibe::VibeUsageObservation>,
     cursor_evidence_gap: Option<CursorCatalogEvidenceGap>,
 }
 
@@ -410,17 +413,36 @@ fn advertised_catalogs_from_live_runtimes(repo: &Path) -> Result<AdvertisedCatal
         )?
     };
     let vibe_binding = super::runtime_executables::catalog_program(repo, SupervisorRuntime::Vibe)?;
-    let vibe = if vibe_binding.as_ref().is_some_and(Option::is_none) {
-        None
+    let (vibe, vibe_usage) = if vibe_binding.as_ref().is_some_and(Option::is_none) {
+        (None, None)
     } else {
-        observe_optional_live_vibe_catalog(observed_at_unix_millis)
+        (
+            observe_optional_live_vibe_catalog(observed_at_unix_millis),
+            observe_optional_live_vibe_usage(observed_at_unix_millis),
+        )
     };
     let claude_binding =
         super::runtime_executables::catalog_program(repo, SupervisorRuntime::ClaudeCode)?;
-    let claude = if claude_binding.as_ref().is_some_and(Option::is_none) {
+    let (claude, claude_usage) = if claude_binding.as_ref().is_some_and(Option::is_none) {
+        (None, None)
+    } else {
+        (
+            observe_optional_live_claude_catalog(observed_at_unix_millis),
+            observe_optional_live_claude_usage(observed_at_unix_millis),
+        )
+    };
+    let codex_binding =
+        super::runtime_executables::catalog_program(repo, SupervisorRuntime::Codex)?;
+    let codex_usage = if codex_binding.as_ref().is_some_and(Option::is_none) {
         None
     } else {
-        observe_optional_live_claude_catalog(observed_at_unix_millis)
+        observe_optional_live_codex_usage(
+            repo,
+            observed_at_unix_millis,
+            codex_binding
+                .as_ref()
+                .and_then(|program| program.as_deref()),
+        )
     };
     let antigravity_binding =
         super::runtime_executables::catalog_program(repo, SupervisorRuntime::Antigravity)?;
@@ -450,8 +472,58 @@ fn advertised_catalogs_from_live_runtimes(repo: &Path) -> Result<AdvertisedCatal
         claude,
         antigravity,
         antigravity_usage,
+        codex_usage,
+        claude_usage,
+        vibe_usage,
         cursor_evidence_gap,
     })
+}
+
+#[cfg(not(test))]
+fn observe_optional_live_vibe_usage(
+    observed_at_unix_millis: u64,
+) -> Option<crate::runtime_adapter::vibe::VibeUsageObservation> {
+    let vibe_home = crate::runtime_adapter::vibe::resolve_vibe_home()?;
+    crate::runtime_adapter::vibe::discover_vibe_live_usage_from_home(
+        &vibe_home,
+        observed_at_unix_millis,
+    )
+    .ok()
+    .flatten()
+}
+
+#[cfg(not(test))]
+fn observe_optional_live_claude_usage(
+    observed_at_unix_millis: u64,
+) -> Option<crate::runtime_adapter::claude::ClaudeUsageObservation> {
+    let config_dir = crate::runtime_adapter::claude::resolve_claude_config_dir()?;
+    crate::runtime_adapter::claude::discover_claude_live_usage_from_config_dir(
+        &config_dir,
+        observed_at_unix_millis,
+    )
+    .ok()
+    .flatten()
+}
+
+#[cfg(not(test))]
+fn observe_optional_live_codex_usage(
+    repo: &Path,
+    observed_at_unix_millis: u64,
+    explicit_program: Option<&Path>,
+) -> Option<crate::runtime_adapter::codex_usage::CodexUsageObservation> {
+    let program = match explicit_program {
+        Some(program) => program.to_path_buf(),
+        None => std::env::var_os("MARS_CODEX_BIN")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("codex")),
+    };
+    crate::runtime_adapter::codex_usage::discover_codex_live_usage(
+        &program,
+        repo,
+        observed_at_unix_millis,
+    )
+    .ok()
+    .flatten()
 }
 
 #[cfg(not(test))]
@@ -478,7 +550,9 @@ pub(super) fn admit_live_secondary_claude(
 ) {
     let claude = SupervisorRuntime::ClaudeCode;
     if primary == claude
-        || (advertised.claude.is_none() && !accounts.iter().any(|(runtime, _)| *runtime == claude))
+        || (advertised.claude.is_none()
+            && advertised.claude_usage.is_none()
+            && !accounts.iter().any(|(runtime, _)| *runtime == claude))
     {
         return;
     }
@@ -487,6 +561,7 @@ pub(super) fn admit_live_secondary_claude(
         .and_then(|now| now.checked_add(child_timeout_seconds.checked_mul(1_000)?));
     if !deadline.is_some_and(ready) {
         advertised.claude = None;
+        advertised.claude_usage = None;
         accounts.retain(|(runtime, _)| *runtime != claude);
     }
 }
@@ -1752,11 +1827,7 @@ fn initialize_supervisor_selection_with_task_binding(
                         .collect();
                 }
             }
-            apply_antigravity_usage_pool(
-                &mut input.pools,
-                admission,
-                advertised.antigravity_usage.as_ref(),
-            );
+            apply_live_runtime_usage_pools(&mut input.pools, admission, advertised);
             constrain_depth_budget_runtimes(&mut input, role, quota_ledger)?;
             ensure_configured_secondary_quota_parity(&mut input, role, quota_context)?;
             role_base_forbidden = Some(input.constraints.forbidden_runtimes.clone());
@@ -2686,11 +2757,7 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
             }
         }
         if let Some(admission) = state.admission.as_ref() {
-            apply_antigravity_usage_pool(
-                &mut input.pools,
-                admission,
-                advertised.antigravity_usage.as_ref(),
-            );
+            apply_live_runtime_usage_pools(&mut input.pools, admission, &advertised);
         }
         input.constraints.allowed_runtimes = constructed
             .iter()
@@ -4827,7 +4894,7 @@ fn selection_input_for_role_with_assessment(
     let profile_version = profile.version;
     let primary_pool = primary_pool_for_selection(runtime_name, admission, account_observation)?;
     let mut pools = pools_for_constructed_catalogs(&catalogs, runtime_name, primary_pool);
-    apply_antigravity_usage_pool(&mut pools, admission, advertised.antigravity_usage.as_ref());
+    apply_live_runtime_usage_pools(&mut pools, admission, advertised);
     let allowed_runtimes = catalogs
         .iter()
         .map(|runtime_catalog| runtime_catalog.runtime.clone())
@@ -5029,11 +5096,7 @@ fn selection_input_for_role_with_assessment_and_accounts(
                 .insert(catalog.runtime.clone());
         }
     }
-    apply_antigravity_usage_pool(
-        &mut input.pools,
-        args.admission,
-        args.advertised.antigravity_usage.as_ref(),
-    );
+    apply_live_runtime_usage_pools(&mut input.pools, args.admission, args.advertised);
     if let Some(quota_context) = args.quota_context {
         ensure_configured_secondary_quota_parity(&mut input, args.role, Some(quota_context))?;
         apply_live_quota_selection_input(
@@ -6659,35 +6722,111 @@ fn observed_quota_pressure_and_reset_basis_points_at(
     quota: &QuotaObservation,
     now_unix_secs: i64,
 ) -> Option<(u16, Option<u16>)> {
-    quota
-        .snapshots
-        .iter()
-        .filter(|snapshot| {
-            quota_snapshot_is_fresh_at(
-                snapshot.resets_at.as_deref(),
-                &snapshot.captured_at,
-                now_unix_secs,
-            )
-        })
-        .map(|snapshot| {
-            let scaled = (f64::from(snapshot.utilization) * 10_000.0).round();
-            let raw_bp = if scaled.is_finite() {
-                scaled.clamp(0.0, 10_000.0) as u16
-            } else {
-                0
-            };
-            let reset_bp = snapshot_reset_remaining_basis_points_at(
+    struct FreshWindow {
+        raw_bp: u16,
+        remaining_bp: u16,
+        reset_secs: Option<i64>,
+        reset_bp: Option<u16>,
+        window_secs: Option<i64>,
+    }
+
+    let mut max_expired_window_secs: Option<i64> = None;
+    let mut fresh: Vec<FreshWindow> = Vec::new();
+    for snapshot in &quota.snapshots {
+        let window_secs = snapshot
+            .window_label
+            .as_deref()
+            .and_then(parse_quota_window_seconds);
+        if !quota_snapshot_is_fresh_at(
+            snapshot.resets_at.as_deref(),
+            &snapshot.captured_at,
+            now_unix_secs,
+        ) {
+            if let (Some(resets_at), Some(window_secs)) = (
+                snapshot
+                    .resets_at
+                    .as_deref()
+                    .and_then(parse_quota_rfc3339_seconds),
+                window_secs,
+            ) {
+                if resets_at <= now_unix_secs {
+                    max_expired_window_secs = Some(
+                        max_expired_window_secs.map_or(window_secs, |cur| cur.max(window_secs)),
+                    );
+                }
+            }
+            continue;
+        }
+        let scaled = (f64::from(snapshot.utilization) * 10_000.0).round();
+        let raw_bp = if scaled.is_finite() {
+            scaled.clamp(0.0, 10_000.0) as u16
+        } else {
+            0
+        };
+        fresh.push(FreshWindow {
+            raw_bp,
+            remaining_bp: 10_000 - raw_bp,
+            reset_secs: snapshot
+                .resets_at
+                .as_deref()
+                .and_then(parse_quota_rfc3339_seconds),
+            reset_bp: snapshot_reset_remaining_basis_points_at(
                 snapshot.resets_at.as_deref(),
                 &snapshot.captured_at,
                 snapshot.window_label.as_deref(),
                 now_unix_secs,
-            );
-            (raw_bp, reset_bp)
-        })
-        .max_by_key(|&(raw_bp, reset_bp)| effective_window_pressure_bp(raw_bp, reset_bp))
+            ),
+            window_secs,
+        });
+    }
+    if fresh.is_empty() {
+        return None;
+    }
+    if let Some(latest_exhausted) = fresh
+        .iter()
+        .filter(|window| window.raw_bp >= 10_000)
+        .max_by_key(|window| window.reset_secs.unwrap_or(i64::MAX))
+    {
+        return Some((10_000, latest_exhausted.reset_bp));
+    }
+    let longest = fresh
+        .iter()
+        .max_by_key(|window| (window.window_secs, window.reset_bp.unwrap_or(u16::MAX)))?;
+    let tightest = fresh.iter().min_by_key(|window| {
+        (
+            window.remaining_bp,
+            std::cmp::Reverse(window.reset_bp.unwrap_or(u16::MAX)),
+            std::cmp::Reverse(window.window_secs),
+        )
+    })?;
+    let longer_window_expired = max_expired_window_secs
+        .is_some_and(|expired| longest.window_secs.is_none_or(|active| expired > active));
+    if tightest.remaining_bp < 1_000 {
+        // A critically tight short window dominates; its reset horizon is
+        // clamped to the longest window's so it cannot trigger false burn-down.
+        let reset_bp = if longer_window_expired {
+            None
+        } else {
+            tightest
+                .reset_bp
+                .zip(longest.reset_bp)
+                .map(|(tight, long)| tight.max(long))
+        };
+        Some((tightest.raw_bp, reset_bp))
+    } else {
+        // Every active window has headroom: the longest window anchors pressure
+        // and reset so an expiring weekly surplus is burned down, while an
+        // already-renewed longer window never lets a short one trigger it.
+        let reset_bp = if longer_window_expired {
+            None
+        } else {
+            longest.reset_bp
+        };
+        Some((longest.raw_bp, reset_bp))
+    }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn effective_window_pressure_bp(raw_bp: u16, reset_bp: Option<u16>) -> u16 {
     match reset_bp {
         Some(reset) => ((u32::from(raw_bp) * u32::from(reset)) / 10_000).min(10_000) as u16,
@@ -7112,10 +7251,8 @@ fn runtime_catalog_from_claude_observation(
     )
 }
 
-fn antigravity_usage_now_unix_secs(
-    usage: &crate::runtime_adapter::antigravity::AntigravityUsageObservation,
-) -> i64 {
-    let observed_secs = i64::try_from(usage.observed_at_unix_millis / 1_000).unwrap_or(i64::MAX);
+fn live_usage_now_unix_secs(observed_at_unix_millis: u64) -> i64 {
+    let observed_secs = i64::try_from(observed_at_unix_millis / 1_000).unwrap_or(i64::MAX);
     #[cfg(test)]
     {
         observed_secs
@@ -7131,14 +7268,34 @@ fn antigravity_usage_now_unix_secs(
     }
 }
 
-fn antigravity_pool_from_usage(
-    admission: &SupervisorAdmissionPolicyInput,
+fn antigravity_usage_now_unix_secs(
     usage: &crate::runtime_adapter::antigravity::AntigravityUsageObservation,
-    now_unix_secs: i64,
-) -> Option<RuntimePoolState> {
-    let summary = usage.gemini_group_summary_at(now_unix_secs)?;
-    Some(RuntimePoolState {
-        runtime: "antigravity".to_string(),
+) -> i64 {
+    live_usage_now_unix_secs(usage.observed_at_unix_millis)
+}
+
+/// Runtime-neutral collapse of a live subscription usage summary.
+struct LiveUsageSummary {
+    remaining_basis_points: u16,
+    pressure_basis_points: u16,
+    reset_remaining_basis_points: Option<u16>,
+    exhausted: bool,
+}
+
+/// Project a live subscription usage summary onto a selector pool.
+///
+/// The pool deliberately carries no operator quota fields and never uses the
+/// CAM `account-observe-sha256:` revision prefix, so `selector::validate_input`
+/// accepts it and local-auth review guards never reject it.
+fn live_usage_pool_state(
+    runtime: &str,
+    admission: &SupervisorAdmissionPolicyInput,
+    summary: LiveUsageSummary,
+    observation_revision: String,
+    admission_provenance: &str,
+) -> RuntimePoolState {
+    RuntimePoolState {
+        runtime: runtime.to_string(),
         admission_open: admission.resolved_bound > 0 && !summary.exhausted,
         pool_reference: None,
         pool_kind: None,
@@ -7152,45 +7309,193 @@ fn antigravity_pool_from_usage(
         exhausted: summary.exhausted,
         exhaustion_behavior: None,
         authorized_alternatives: Vec::new(),
-        observation_revision: format!("antigravity-usage-sha256:{}", usage.source_sha256),
+        observation_revision,
         observation_source: None,
-        admission_provenance:
-            "Antigravity live usage observation supplies Gemini quota remaining and reset window"
-                .to_string(),
+        admission_provenance: admission_provenance.to_string(),
         failover_provenance: Some(
             "advertised runtime catalogs participate in selection; launch uses the selected pair"
                 .to_string(),
         ),
-    })
+    }
 }
 
+fn antigravity_pool_from_usage(
+    admission: &SupervisorAdmissionPolicyInput,
+    usage: &crate::runtime_adapter::antigravity::AntigravityUsageObservation,
+    now_unix_secs: i64,
+) -> Option<RuntimePoolState> {
+    let summary = usage.gemini_group_summary_at(now_unix_secs)?;
+    Some(live_usage_pool_state(
+        "antigravity",
+        admission,
+        LiveUsageSummary {
+            remaining_basis_points: summary.remaining_basis_points,
+            pressure_basis_points: summary.pressure_basis_points,
+            reset_remaining_basis_points: summary.reset_remaining_basis_points,
+            exhausted: summary.exhausted,
+        },
+        format!("antigravity-usage-sha256:{}", usage.source_sha256),
+        "Antigravity live usage observation supplies Gemini quota remaining and reset window",
+    ))
+}
+
+fn codex_pool_from_usage(
+    admission: &SupervisorAdmissionPolicyInput,
+    usage: &crate::runtime_adapter::codex_usage::CodexUsageObservation,
+    now_unix_secs: i64,
+) -> Option<RuntimePoolState> {
+    let summary = usage.summary_at(now_unix_secs)?;
+    Some(live_usage_pool_state(
+        "codex",
+        admission,
+        LiveUsageSummary {
+            remaining_basis_points: summary.remaining_basis_points,
+            pressure_basis_points: summary.pressure_basis_points,
+            reset_remaining_basis_points: summary.reset_remaining_basis_points,
+            exhausted: summary.exhausted,
+        },
+        format!("codex-usage-sha256:{}", usage.source_sha256),
+        "Codex live subscription usage observation supplies quota remaining and reset window",
+    ))
+}
+
+fn claude_pool_from_usage(
+    admission: &SupervisorAdmissionPolicyInput,
+    usage: &crate::runtime_adapter::claude::ClaudeUsageObservation,
+    now_unix_secs: i64,
+) -> Option<RuntimePoolState> {
+    let summary = usage.summary_at(now_unix_secs)?;
+    Some(live_usage_pool_state(
+        "claude-code",
+        admission,
+        LiveUsageSummary {
+            remaining_basis_points: summary.remaining_basis_points,
+            pressure_basis_points: summary.pressure_basis_points,
+            reset_remaining_basis_points: summary.reset_remaining_basis_points,
+            exhausted: summary.exhausted,
+        },
+        format!("claude-usage-sha256:{}", usage.source_sha256),
+        "Claude Code live subscription usage observation supplies quota remaining and reset window",
+    ))
+}
+
+fn vibe_pool_from_usage(
+    admission: &SupervisorAdmissionPolicyInput,
+    usage: &crate::runtime_adapter::vibe::VibeUsageObservation,
+    now_unix_secs: i64,
+) -> Option<RuntimePoolState> {
+    let summary = usage.summary_at(now_unix_secs)?;
+    Some(live_usage_pool_state(
+        "vibe",
+        admission,
+        LiveUsageSummary {
+            remaining_basis_points: summary.remaining_basis_points,
+            pressure_basis_points: summary.pressure_basis_points,
+            reset_remaining_basis_points: summary.reset_remaining_basis_points,
+            exhausted: summary.exhausted,
+        },
+        format!("vibe-usage-sha256:{}", usage.source_sha256),
+        "Vibe live billing observation supplies monthly budget remaining and reset window",
+    ))
+}
+
+/// Install (or retire) one runtime's usage-derived pool.
+///
+/// Operator-configured pools (`pool_reference`) and CAM account observations
+/// (`account-observe-sha256:`) are authoritative and never overwritten. When
+/// every observed window has reset (`usage_pool` is `None`), a previously
+/// installed usage pool reverts to the neutral admission pool.
+fn apply_runtime_usage_pool(
+    pools: &mut [RuntimePoolState],
+    admission: &SupervisorAdmissionPolicyInput,
+    runtime: &str,
+    usage_revision_prefix: &str,
+    usage_pool: Option<RuntimePoolState>,
+) {
+    let Some(existing) = pools
+        .iter_mut()
+        .find(|pool| pool.runtime == runtime && pool.pool_reference.is_none())
+    else {
+        return;
+    };
+    if existing
+        .observation_revision
+        .starts_with("account-observe-sha256:")
+    {
+        return;
+    }
+    if let Some(usage_pool) = usage_pool {
+        *existing = usage_pool;
+    } else if existing
+        .observation_revision
+        .starts_with(usage_revision_prefix)
+    {
+        // Every observed window has reset: drop the stale usage-derived discount
+        // or exhaustion instead of carrying it into reselection.
+        if let Ok(neutral_pool) = primary_pool_for_selection(runtime, admission, None) {
+            *existing = neutral_pool;
+        }
+    }
+}
+
+fn apply_live_runtime_usage_pools(
+    pools: &mut [RuntimePoolState],
+    admission: &SupervisorAdmissionPolicyInput,
+    advertised: &AdvertisedCatalogSet,
+) {
+    if let Some(usage) = advertised.antigravity_usage.as_ref() {
+        let now = antigravity_usage_now_unix_secs(usage);
+        apply_runtime_usage_pool(
+            pools,
+            admission,
+            "antigravity",
+            "antigravity-usage-sha256:",
+            antigravity_pool_from_usage(admission, usage, now),
+        );
+    }
+    if let Some(usage) = advertised.codex_usage.as_ref() {
+        let now = live_usage_now_unix_secs(usage.observed_at_unix_millis);
+        apply_runtime_usage_pool(
+            pools,
+            admission,
+            "codex",
+            "codex-usage-sha256:",
+            codex_pool_from_usage(admission, usage, now),
+        );
+    }
+    if let Some(usage) = advertised.claude_usage.as_ref() {
+        let now = live_usage_now_unix_secs(usage.observed_at_unix_millis);
+        apply_runtime_usage_pool(
+            pools,
+            admission,
+            "claude-code",
+            "claude-usage-sha256:",
+            claude_pool_from_usage(admission, usage, now),
+        );
+    }
+    if let Some(usage) = advertised.vibe_usage.as_ref() {
+        let now = live_usage_now_unix_secs(usage.observed_at_unix_millis);
+        apply_runtime_usage_pool(
+            pools,
+            admission,
+            "vibe",
+            "vibe-usage-sha256:",
+            vibe_pool_from_usage(admission, usage, now),
+        );
+    }
+}
+
+#[cfg(test)]
 fn apply_antigravity_usage_pool(
     pools: &mut [RuntimePoolState],
     admission: &SupervisorAdmissionPolicyInput,
     usage: Option<&crate::runtime_adapter::antigravity::AntigravityUsageObservation>,
 ) {
-    let Some(usage) = usage else {
-        return;
+    let advertised = AdvertisedCatalogSet {
+        antigravity_usage: usage.cloned(),
+        ..AdvertisedCatalogSet::default()
     };
-    let now_unix_secs = antigravity_usage_now_unix_secs(usage);
-    let Some(existing) = pools
-        .iter_mut()
-        .find(|pool| pool.runtime == "antigravity" && pool.pool_reference.is_none())
-    else {
-        return;
-    };
-    if let Some(usage_pool) = antigravity_pool_from_usage(admission, usage, now_unix_secs) {
-        *existing = usage_pool;
-    } else if existing
-        .observation_revision
-        .starts_with("antigravity-usage-sha256:")
-    {
-        // Every observed window has reset: drop the stale usage-derived discount
-        // or exhaustion instead of carrying it into reselection.
-        if let Ok(neutral_pool) = primary_pool_for_selection("antigravity", admission, None) {
-            *existing = neutral_pool;
-        }
-    }
+    apply_live_runtime_usage_pools(pools, admission, &advertised);
 }
 
 fn filter_exhausted_antigravity_third_party_models(
@@ -21826,6 +22131,418 @@ pub(super) mod tests {
         let choice = decision.choice.context("selected antigravity choice")?;
         assert_eq!(choice.candidate.runtime, "antigravity");
         assert!(choice.candidate.model.starts_with("gemini-"));
+        Ok(())
+    }
+
+    fn live_usage_test_now() -> Result<i64> {
+        parse_quota_rfc3339_seconds("2026-12-27T13:22:00Z").context("valid test timestamp")
+    }
+
+    fn live_vibe_usage(
+        remaining_bp: u16,
+        reset_time: &str,
+        observed_at_secs: i64,
+    ) -> crate::runtime_adapter::vibe::VibeUsageObservation {
+        crate::runtime_adapter::vibe::VibeUsageObservation {
+            remaining_basis_points: remaining_bp,
+            reset_time: Some(reset_time.to_string()),
+            window_seconds: 31 * 86_400,
+            payg_enabled: false,
+            plan_name: Some("pro".to_string()),
+            source_sha256: "5".repeat(64),
+            observed_at_unix_millis: (observed_at_secs as u64) * 1_000,
+        }
+    }
+
+    fn live_claude_usage(
+        five_hour: (u16, &str),
+        seven_day: (u16, &str),
+        observed_at_secs: i64,
+    ) -> crate::runtime_adapter::claude::ClaudeUsageObservation {
+        crate::runtime_adapter::claude::ClaudeUsageObservation {
+            windows: vec![
+                crate::runtime_adapter::claude::ClaudeUsageWindow {
+                    id: "five_hour".to_string(),
+                    window_seconds: 18_000,
+                    remaining_basis_points: five_hour.0,
+                    reset_time: Some(five_hour.1.to_string()),
+                },
+                crate::runtime_adapter::claude::ClaudeUsageWindow {
+                    id: "seven_day".to_string(),
+                    window_seconds: 604_800,
+                    remaining_basis_points: seven_day.0,
+                    reset_time: Some(seven_day.1.to_string()),
+                },
+            ],
+            extra_usage_enabled: false,
+            source_sha256: "6".repeat(64),
+            observed_at_unix_millis: (observed_at_secs as u64) * 1_000,
+        }
+    }
+
+    #[test]
+    fn multi_runtime_live_usage_weights_codex_claude_vibe_and_antigravity_pools() -> Result<()> {
+        let now = live_usage_test_now()?;
+        let observed_ms = (now as u64) * 1_000;
+        let admission = test_admission();
+
+        // 1. Exhausted Codex (usedPercent 100 + ordinaryUsageAllowed false) closes the pool.
+        let codex_body = format!(
+            r#"{{"id":2,"result":{{"ordinaryUsageAllowed":false,"rateLimits":{{"limitId":"codex","primary":{{"usedPercent":100,"windowDurationMins":10080,"resetsAt":{}}},"secondary":null,"credits":{{"hasCredits":false,"unlimited":false,"balance":"0"}},"planType":"pro"}}}}}}"#,
+            now + 100_000
+        );
+        let codex_usage = crate::runtime_adapter::codex_usage::parse_codex_rate_limits_response(
+            codex_body.as_bytes(),
+            observed_ms,
+        )?
+        .context("exhausted Codex usage observation")?;
+        let codex_pool =
+            codex_pool_from_usage(&admission, &codex_usage, now).context("exhausted Codex pool")?;
+        assert_eq!(codex_pool.runtime, "codex");
+        assert!(codex_pool.exhausted);
+        assert!(!codex_pool.admission_open);
+        assert_eq!(codex_pool.entitlement_remaining_units, 0);
+        assert_eq!(codex_pool.pool_pressure_basis_points, 10_000);
+        assert!(codex_pool
+            .observation_revision
+            .starts_with("codex-usage-sha256:"));
+        assert_eq!(
+            crate::selection::expiring_quota_burndown_bp(&codex_pool)?,
+            0
+        );
+
+        // Shared usage-pool invariants: no operator quota fields, no CAM provenance.
+        let vibe_high_pressure = live_vibe_usage(1_030, "2026-12-31T21:22:00Z", now); // 89.7% used, ~14% month left
+        let vibe_expiring = live_vibe_usage(4_000, "2026-12-28T04:14:00Z", now); // 40% left, ~2% month left
+        let vibe_pressure_pool = vibe_pool_from_usage(&admission, &vibe_high_pressure, now)
+            .context("high-pressure Vibe pool")?;
+        let vibe_expiring_pool =
+            vibe_pool_from_usage(&admission, &vibe_expiring, now).context("expiring Vibe pool")?;
+        for pool in [&codex_pool, &vibe_pressure_pool, &vibe_expiring_pool] {
+            assert!(pool.pool_reference.is_none());
+            assert!(pool.pool_kind.is_none());
+            assert!(pool.exhaustion_behavior.is_none());
+            assert!(pool.observation_source.is_none());
+            assert!(pool.authorized_alternatives.is_empty());
+            assert!(pool.entitlement_bounded);
+            assert_eq!(pool.entitlement_capacity_units, 10_000);
+            assert!(!pool
+                .observation_revision
+                .starts_with("account-observe-sha256:"));
+        }
+
+        // 2. Vibe: high pressure with a distant reset never burns down; an expiring
+        //    surplus does.
+        assert!(!vibe_pressure_pool.exhausted);
+        assert!(vibe_pressure_pool.admission_open);
+        assert_eq!(vibe_pressure_pool.entitlement_remaining_units, 1_030);
+        assert_eq!(vibe_pressure_pool.pool_pressure_basis_points, 8_970);
+        assert!(vibe_pressure_pool
+            .reset_remaining_basis_points
+            .is_some_and(|bp| (1_300..=1_500).contains(&bp)));
+        assert_eq!(
+            crate::selection::expiring_quota_burndown_bp(&vibe_pressure_pool)?,
+            0
+        );
+        assert_eq!(vibe_expiring_pool.entitlement_remaining_units, 4_000);
+        assert!(vibe_expiring_pool
+            .reset_remaining_basis_points
+            .is_some_and(|bp| bp <= 300));
+        assert!(
+            crate::selection::expiring_quota_burndown_bp(&vibe_expiring_pool)? > 0,
+            "expiring Vibe surplus must burn down"
+        );
+        assert!(vibe_expiring_pool
+            .observation_revision
+            .starts_with("vibe-usage-sha256:"));
+
+        // 3. Claude: expiring 7d (64% used, ~1% week left) + 10% used 5h burns down;
+        //    scarce 7d (85% used, 90% week left) + soon-resetting 5h does not.
+        let claude_expiring = live_claude_usage(
+            (9_000, "2026-12-27T17:31:00Z"),
+            (3_600, "2026-12-27T15:02:00Z"),
+            now,
+        );
+        let claude_scarce = live_claude_usage(
+            (9_000, "2026-12-27T14:22:00Z"),
+            (1_500, "2027-01-02T20:34:00Z"),
+            now,
+        );
+        let claude_expiring_pool = claude_pool_from_usage(&admission, &claude_expiring, now)
+            .context("expiring Claude pool")?;
+        let claude_scarce_pool = claude_pool_from_usage(&admission, &claude_scarce, now)
+            .context("scarce Claude pool")?;
+        assert_eq!(claude_expiring_pool.runtime, "claude-code");
+        assert_eq!(claude_expiring_pool.pool_pressure_basis_points, 6_400);
+        assert!(claude_expiring_pool
+            .reset_remaining_basis_points
+            .is_some_and(|bp| bp <= 150));
+        let claude_burndown = crate::selection::expiring_quota_burndown_bp(&claude_expiring_pool)?;
+        assert!(
+            claude_burndown > 0,
+            "expiring Claude weekly surplus must burn down"
+        );
+        assert_eq!(claude_scarce_pool.pool_pressure_basis_points, 8_500);
+        assert_eq!(claude_scarce_pool.reset_remaining_basis_points, Some(9_000));
+        assert_eq!(
+            crate::selection::expiring_quota_burndown_bp(&claude_scarce_pool)?,
+            0,
+            "scarce Claude 7d must not burn down because the 5h window resets soon"
+        );
+        assert!(claude_expiring_pool
+            .observation_revision
+            .starts_with("claude-usage-sha256:"));
+
+        // 4. Guards: operator-configured and CAM pools are never overwritten, and
+        //    expired usage pools revert to neutral admission.
+        let neutral_codex = primary_pool_for_selection("codex", &admission, None)?;
+        let neutral_claude = primary_pool_for_selection("claude-code", &admission, None)?;
+        let neutral_vibe = primary_pool_for_selection("vibe", &admission, None)?;
+        let advertised = AdvertisedCatalogSet {
+            codex_usage: Some(codex_usage.clone()),
+            claude_usage: Some(claude_expiring.clone()),
+            vibe_usage: Some(vibe_expiring.clone()),
+            ..AdvertisedCatalogSet::default()
+        };
+
+        let mut pools = vec![
+            neutral_codex.clone(),
+            neutral_claude.clone(),
+            neutral_vibe.clone(),
+        ];
+        apply_live_runtime_usage_pools(&mut pools, &admission, &advertised);
+        assert_eq!(pools[0], codex_pool);
+        assert_eq!(pools[1], claude_expiring_pool);
+        assert_eq!(pools[2], vibe_expiring_pool);
+
+        let mut configured_codex = neutral_codex.clone();
+        configured_codex.pool_reference = Some(crate::optimizer::quota_pools::PoolReference {
+            runtime: crate::optimizer::ids::RuntimeSlug::new("codex")?,
+            account: crate::optimizer::quota_pools::AccountId::new("operator-account")?,
+            window: crate::optimizer::quota_pools::ResetWindow::RollingHours { hours: 168 },
+        });
+        let mut cam_claude = neutral_claude.clone();
+        cam_claude.observation_revision = "account-observe-sha256:synthetic-cam".to_string();
+        let mut guarded = vec![
+            configured_codex.clone(),
+            cam_claude.clone(),
+            neutral_vibe.clone(),
+        ];
+        apply_live_runtime_usage_pools(&mut guarded, &admission, &advertised);
+        assert_eq!(
+            guarded[0], configured_codex,
+            "operator-configured Codex pool must not be overwritten"
+        );
+        assert_eq!(
+            guarded[1], cam_claude,
+            "CAM account-observation Claude pool must not be overwritten"
+        );
+        assert_eq!(guarded[2], vibe_expiring_pool);
+
+        // After every window has reset the neutral admission pool returns.
+        let after_resets = parse_quota_rfc3339_seconds("2027-01-10T00:00:00Z")
+            .context("valid post-reset timestamp")?;
+        let mut expired_codex = codex_usage.clone();
+        expired_codex.observed_at_unix_millis = (after_resets as u64) * 1_000;
+        let mut expired_claude = claude_expiring.clone();
+        expired_claude.observed_at_unix_millis = (after_resets as u64) * 1_000;
+        let mut expired_vibe = vibe_expiring.clone();
+        expired_vibe.observed_at_unix_millis = (after_resets as u64) * 1_000;
+        let expired_advertised = AdvertisedCatalogSet {
+            codex_usage: Some(expired_codex),
+            claude_usage: Some(expired_claude),
+            vibe_usage: Some(expired_vibe),
+            ..AdvertisedCatalogSet::default()
+        };
+        apply_live_runtime_usage_pools(&mut pools, &admission, &expired_advertised);
+        assert_eq!(pools[0], neutral_codex);
+        assert_eq!(pools[1], neutral_claude);
+        assert_eq!(pools[2], neutral_vibe);
+
+        // No live usage at all is a strict no-op.
+        let mut untouched = vec![neutral_codex.clone(), neutral_claude.clone()];
+        apply_live_runtime_usage_pools(&mut untouched, &admission, &AdvertisedCatalogSet::empty());
+        assert_eq!(untouched, vec![neutral_codex, neutral_claude]);
+
+        // 5. End to end: with Codex exhausted the selector picks the other available runtime,
+        //    and with expiring Claude weekly quota Claude beats fresh non-expiring runtimes.
+        let _policy = bind_fixture_routing_policy()?;
+        let claude_catalog = crate::runtime_adapter::claude::parse_claude_model_catalog_cache(
+            serde_json::to_vec(&serde_json::json!({
+                "version": 2,
+                "fetchedAt": observed_ms as i64,
+                "catalog": {
+                    "surface": "cc",
+                    "config": {
+                        "models": [
+                            {
+                                "id": "claude-opus-5-6",
+                                "section": "main",
+                                "thinking": {"type": "effort", "effort_options": [{"id": "high"}, {"id": "xhigh"}]},
+                                "runtime": {"max_input_tokens": 1_000_000u64}
+                            }
+                        ]
+                    }
+                }
+            }))?
+            .as_slice(),
+            observed_ms,
+        )?;
+        let mut codex_models = CodexRuntimeModelCatalog::from_slugs(["gpt-6.3-astra"])?;
+        codex_models.client_version = Some("0.179.0".to_string());
+        let codex_catalog = RuntimeModelCatalog::Codex(codex_models);
+        let exhausted_advertised = AdvertisedCatalogSet {
+            claude: Some(claude_catalog.clone()),
+            codex_usage: Some(codex_usage),
+            ..AdvertisedCatalogSet::default()
+        };
+        let objective = crate::objective_profile::default_resolved_objective_profile()?;
+        let input = selection_input_for_role(SelectionInputForRoleArgs {
+            role: AgentRole::Worker,
+            runtime: SupervisorRuntime::Codex,
+            catalog: &codex_catalog,
+            advertised: &exhausted_advertised,
+            admission: &admission,
+            resolved_objective_profile: &objective,
+            quota_context: None,
+            quota_ledger: None,
+            account_observation: None,
+            signals: DynamicSignals {
+                retry_count: 0,
+                budget_signal: BudgetSignal::Continue,
+                previous_choice: None,
+                prior_failed_choices: Vec::new(),
+                previous_catalog_digest: None,
+                environment_rejections: Vec::new(),
+                review_author_runtime: None,
+                accepted_task_cost_context: None,
+                accepted_task_cost_observations: Vec::new(),
+            },
+            debug_override: None,
+            history: None,
+        })?;
+        assert!(input.quota_source.is_none());
+        let selected_codex_pool = input
+            .pools
+            .iter()
+            .find(|pool| pool.runtime == "codex")
+            .context("codex pool in SelectionInput")?;
+        assert!(selected_codex_pool.exhausted);
+        let decision = selection::select(&input)?;
+        assert_eq!(decision.status, DecisionStatus::Selected);
+        let choice = decision.choice.context("selected non-Codex choice")?;
+        assert_eq!(choice.candidate.runtime, "claude-code");
+
+        // With Codex healthy and Claude weekly quota expiring (36% left, ~1% week remaining),
+        // Claude's burn-down discount causes Claude to win over fresh Codex.
+        let expiring_claude_advertised = AdvertisedCatalogSet {
+            claude: Some(claude_catalog),
+            claude_usage: Some(claude_expiring),
+            ..AdvertisedCatalogSet::default()
+        };
+        let burn_input = selection_input_for_role(SelectionInputForRoleArgs {
+            role: AgentRole::Worker,
+            runtime: SupervisorRuntime::Codex,
+            catalog: &codex_catalog,
+            advertised: &expiring_claude_advertised,
+            admission: &admission,
+            resolved_objective_profile: &objective,
+            quota_context: None,
+            quota_ledger: None,
+            account_observation: None,
+            signals: DynamicSignals {
+                retry_count: 0,
+                budget_signal: BudgetSignal::Continue,
+                previous_choice: None,
+                prior_failed_choices: Vec::new(),
+                previous_catalog_digest: None,
+                environment_rejections: Vec::new(),
+                review_author_runtime: None,
+                accepted_task_cost_context: None,
+                accepted_task_cost_observations: Vec::new(),
+            },
+            debug_override: None,
+            history: None,
+        })?;
+        let burn_decision = selection::select(&burn_input)?;
+        assert_eq!(burn_decision.status, DecisionStatus::Selected);
+        let burn_choice = burn_decision.choice.context("selected expiring Claude")?;
+        assert_eq!(burn_choice.candidate.runtime, "claude-code");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn observed_quota_pressure_burns_down_expiring_weekly_and_respects_scarcity() -> Result<()> {
+        use coding_agent_manager_lib::model::{QuotaSnapshot, QuotaSource};
+
+        let now = live_usage_test_now()?;
+        let captured_at = "2026-12-27T13:22:00Z";
+        let snapshot = |utilization: f32, window: &str, resets_at: &str| QuotaSnapshot {
+            account_id: "work".to_string(),
+            model: None,
+            utilization,
+            window_label: Some(window.to_string()),
+            resets_at: Some(resets_at.to_string()),
+            captured_at: captured_at.to_string(),
+            source: QuotaSource::LocalFile,
+            account_incarnation: None,
+        };
+        let observe = |snapshots: Vec<QuotaSnapshot>| {
+            observed_quota_pressure_and_reset_basis_points_at(
+                &QuotaObservation {
+                    snapshots,
+                    plan_label: None,
+                },
+                now,
+            )
+        };
+
+        // Expiring 7d (64% used, ~1% left) beside a fresher 5h: weekly anchors burn-down.
+        assert_eq!(
+            observe(vec![
+                snapshot(0.10, "5h", "2026-12-27T17:31:00Z"),
+                snapshot(0.64, "7d", "2026-12-27T15:02:00Z"),
+            ]),
+            Some((6_400, Some(99)))
+        );
+        // Scarce 7d (85% used, 90% left) with a soon-resetting 5h: no false burn-down.
+        assert_eq!(
+            observe(vec![
+                snapshot(0.10, "5h", "2026-12-27T14:22:00Z"),
+                snapshot(0.85, "7d", "2027-01-02T20:34:00Z"),
+            ]),
+            Some((8_500, Some(9_000)))
+        );
+        // Expired 7d plus an active 5h: renewed week pace is unknown, so no burn-down.
+        assert_eq!(
+            observe(vec![
+                snapshot(0.30, "5h", "2026-12-27T17:31:00Z"),
+                snapshot(0.99, "7d", "2026-12-27T13:00:00Z"),
+            ]),
+            Some((3_000, None))
+        );
+        // Critically tight 5h (95% used) is respected without a false burn-down.
+        assert_eq!(
+            observe(vec![
+                snapshot(0.95, "5h", "2026-12-27T14:22:00Z"),
+                snapshot(0.40, "7d", "2027-01-02T03:46:00Z"),
+            ]),
+            Some((9_500, Some(8_000)))
+        );
+        // A fully exhausted window dominates regardless of the other window.
+        assert_eq!(
+            observe(vec![
+                snapshot(1.0, "5h", "2026-12-27T14:22:00Z"),
+                snapshot(0.20, "7d", "2027-01-02T03:46:00Z"),
+            ]),
+            Some((10_000, Some(2_000)))
+        );
+        // Every window expired: no fresh evidence.
+        assert_eq!(
+            observe(vec![snapshot(0.50, "5h", "2026-12-27T13:00:00Z")]),
+            None
+        );
         Ok(())
     }
 }

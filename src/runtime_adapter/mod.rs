@@ -8,6 +8,7 @@
 pub(crate) mod antigravity;
 mod capabilities;
 pub(crate) mod claude;
+pub mod codex_usage;
 pub mod cursor;
 #[cfg(target_os = "linux")]
 #[path = "cursor/managed_parent.rs"]

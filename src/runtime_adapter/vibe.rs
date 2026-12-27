@@ -275,6 +275,505 @@ pub fn discover_vibe_model_catalog_from_home(
     parse_vibe_model_catalog_cache(&bytes, observed_at_unix_millis).map(Some)
 }
 
+/// Maximum accepted size of a live billing response or local auth/whoami file.
+const MAX_LIVE_USAGE_BYTES: usize = 64 * 1024;
+/// Default Vibe API base when `whoami_cache.json` does not advertise one.
+const DEFAULT_VIBE_API_BASE: &str = "https://api.mistral.ai";
+/// Total wall-clock budget for the live billing probe.
+const VIBE_USAGE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+/// Fallback monthly window when `reset_at` is absent or unparseable.
+const DEFAULT_VIBE_WINDOW_SECONDS: i64 = 30 * 86_400;
+/// Vibe's OIDC token entry key inside `oidc_tokens.json` envelopes.
+const VIBE_OIDC_TOKENS_ENTRY: &str = "cli-oidc:v1:tokens";
+
+/// Immutable snapshot of one live Vibe monthly subscription budget observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VibeUsageObservation {
+    /// Remaining monthly budget in basis points (`0..=10_000`).
+    pub remaining_basis_points: u16,
+    /// RFC3339 instant at which the monthly budget resets.
+    pub reset_time: Option<String>,
+    /// Exact calendar-month duration ending at `reset_time` (fallback 30 days).
+    pub window_seconds: i64,
+    /// Whether pay-as-you-go overage is enabled for the account.
+    pub payg_enabled: bool,
+    pub plan_name: Option<String>,
+    pub source_sha256: String,
+    pub observed_at_unix_millis: u64,
+}
+
+/// Selection-facing summary of a live Vibe monthly budget at an instant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VibeQuotaSummary {
+    pub remaining_basis_points: u16,
+    pub pressure_basis_points: u16,
+    pub reset_remaining_basis_points: Option<u16>,
+    pub exhausted: bool,
+}
+
+impl VibeUsageObservation {
+    /// Summarize the observation at `now_unix_secs`.
+    ///
+    /// Returns `None` once the advertised reset instant has passed, so an
+    /// expired snapshot reverts to the neutral pool instead of being trusted.
+    pub fn summary_at(&self, now_unix_secs: i64) -> Option<VibeQuotaSummary> {
+        let mut reset_remaining_basis_points = None;
+        if let Some(reset_secs) = self
+            .reset_time
+            .as_deref()
+            .and_then(|reset| crate::live_claim::parse_timestamp_seconds(reset).ok())
+        {
+            if reset_secs <= now_unix_secs {
+                return None;
+            }
+            if self.window_seconds > 0 {
+                let remaining = i128::from(reset_secs - now_unix_secs);
+                let scaled = remaining * 10_000 / i128::from(self.window_seconds);
+                reset_remaining_basis_points =
+                    Some(u16::try_from(scaled.clamp(0, 10_000)).unwrap_or(10_000));
+            }
+        }
+        if self.remaining_basis_points == 0 && !self.payg_enabled {
+            return Some(VibeQuotaSummary {
+                remaining_basis_points: 0,
+                pressure_basis_points: 10_000,
+                reset_remaining_basis_points,
+                exhausted: true,
+            });
+        }
+        Some(VibeQuotaSummary {
+            remaining_basis_points: self.remaining_basis_points,
+            pressure_basis_points: 10_000_u16.saturating_sub(self.remaining_basis_points),
+            reset_remaining_basis_points,
+            exhausted: false,
+        })
+    }
+}
+
+fn parse_bounded_json_object(
+    bytes: &[u8],
+    label: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    if bytes.is_empty() {
+        bail!("{label} is empty");
+    }
+    if bytes.len() > MAX_LIVE_USAGE_BYTES {
+        bail!(
+            "{label} exceeds {MAX_LIVE_USAGE_BYTES} bytes: {} bytes",
+            bytes.len()
+        );
+    }
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        bail!("{label} must be a JSON object");
+    }
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(serde_json::Value::Object(map)) => Ok(map),
+        Ok(_) => bail!("{label} must be a JSON object"),
+        Err(_) => bail!("{label} is not valid JSON"),
+    }
+}
+
+fn finite_number(value: Option<&serde_json::Value>, label: &str) -> Result<f64> {
+    let number = value
+        .and_then(serde_json::Value::as_f64)
+        .with_context(|| format!("{label} is missing or not a number"))?;
+    if !number.is_finite() {
+        bail!("{label} must be finite");
+    }
+    Ok(number)
+}
+
+fn gregorian_month_days(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
+/// Exact length in seconds of the calendar month preceding `reset_at`'s month.
+fn previous_calendar_month_seconds(reset_at: &str) -> Option<i64> {
+    crate::live_claim::parse_timestamp_seconds(reset_at).ok()?;
+    let bytes = reset_at.as_bytes();
+    if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return None;
+    }
+    let year: i64 = reset_at.get(0..4)?.parse().ok()?;
+    let month: i64 = reset_at.get(5..7)?.parse().ok()?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let (prev_year, prev_month) = if month == 1 {
+        (year - 1, 12)
+    } else {
+        (year, month - 1)
+    };
+    Some(gregorian_month_days(prev_year, prev_month) * 86_400)
+}
+
+/// Parse Vibe's `/v1/billing/budget` (and optional `/v1/billing/subscription`)
+/// responses into a bounded monthly-budget observation.
+///
+/// Returns `Ok(None)` when the account has no monthly Vibe budget.
+pub fn parse_vibe_billing_budget_response(
+    budget_bytes: &[u8],
+    subscription_bytes: Option<&[u8]>,
+    observed_at_unix_millis: u64,
+) -> Result<Option<VibeUsageObservation>> {
+    if observed_at_unix_millis == 0 {
+        bail!("Vibe billing observation requires a non-zero timestamp");
+    }
+    let root = parse_bounded_json_object(budget_bytes, "Vibe billing budget response")?;
+    let budget = match root.get("vibe_budget") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::Object(budget)) => budget,
+        Some(_) => bail!("Vibe billing vibe_budget must be a JSON object"),
+    };
+    let initial_budget =
+        finite_number(budget.get("initial_budget"), "Vibe billing initial_budget")?;
+    if initial_budget <= 0.0 {
+        return Ok(None);
+    }
+    let usage_percentage = finite_number(
+        budget.get("usage_percentage"),
+        "Vibe billing usage_percentage",
+    )?;
+    if usage_percentage < 0.0 {
+        bail!("Vibe billing usage_percentage must not be negative");
+    }
+    let used_basis_points = (usage_percentage.clamp(0.0, 100.0) * 100.0).round() as u16;
+    let remaining_basis_points = 10_000_u16.saturating_sub(used_basis_points);
+
+    let reset_time = budget
+        .get("reset_at")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 64)
+        .map(str::to_string);
+    let window_seconds = reset_time
+        .as_deref()
+        .and_then(previous_calendar_month_seconds)
+        .unwrap_or(DEFAULT_VIBE_WINDOW_SECONDS);
+
+    let detail_payg = budget
+        .get("payg_enabled")
+        .and_then(serde_json::Value::as_bool);
+    let mut plan_name = None;
+    let mut subscription_payg = None;
+    if let Some(subscription_bytes) = subscription_bytes {
+        let subscription =
+            parse_bounded_json_object(subscription_bytes, "Vibe billing subscription response")?;
+        plan_name = subscription
+            .get("plan_name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && value.len() <= 64)
+            .map(str::to_string);
+        subscription_payg = subscription
+            .get("vibe_payg_enabled")
+            .and_then(serde_json::Value::as_bool);
+    }
+
+    Ok(Some(VibeUsageObservation {
+        remaining_basis_points,
+        reset_time,
+        window_seconds,
+        payg_enabled: detail_payg.or(subscription_payg).unwrap_or(false),
+        plan_name,
+        source_sha256: crate::artifacts::state_auth::sha256_hex(budget_bytes),
+        observed_at_unix_millis,
+    }))
+}
+
+/// Read a bounded regular non-symlink file, returning `None` when absent.
+/// The buffer is zeroized on drop because it may hold bearer tokens.
+fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    use std::io::Read;
+
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to inspect {label} {}", path.display()));
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        bail!(
+            "{label} {} must be a regular non-symlink file",
+            path.display()
+        );
+    }
+    if usize::try_from(metadata.len()).map_or(true, |len| len > max_bytes) {
+        bail!("{label} {} exceeds {max_bytes} bytes", path.display());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("failed to open {label} {}", path.display()))?;
+    let opened = file
+        .metadata()
+        .with_context(|| format!("failed to stat opened {label} {}", path.display()))?;
+    if !opened.is_file() {
+        bail!("{label} {} is not a regular file", path.display());
+    }
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read {label} {}", path.display()))?;
+    if bytes.len() > max_bytes {
+        bail!("{label} {} exceeds {max_bytes} bytes", path.display());
+    }
+    Ok(Some(bytes))
+}
+
+/// Validate an advertised API base: `https://`, no userinfo/query/fragment.
+fn validate_vibe_api_base(raw: &str) -> Result<String> {
+    let url = url::Url::parse(raw.trim()).context("Vibe whoami api_base is not a valid URL")?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("Vibe whoami api_base must be an https URL without userinfo, query, or fragment");
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+fn whoami_api_base(root: &serde_json::Value) -> Option<&str> {
+    if let Some(base) = root
+        .get("payload")
+        .and_then(|payload| payload.get("api_base"))
+        .and_then(serde_json::Value::as_str)
+    {
+        return Some(base);
+    }
+    // Account-keyed cache layout: pick the newest entry deterministically.
+    root.as_object()?
+        .iter()
+        .filter_map(|(key, entry)| {
+            let base = entry.get("payload")?.get("api_base")?.as_str()?;
+            let stored_at = entry
+                .get("stored_at_timestamp")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(i64::MIN);
+            Some((stored_at, key.as_str(), base))
+        })
+        .max()
+        .map(|(_, _, base)| base)
+}
+
+/// Bearer token plus optional expiry (seconds) read from `oidc_tokens.json`.
+struct VibeBearer {
+    token: zeroize::Zeroizing<String>,
+    expires_at_secs: Option<f64>,
+}
+
+fn bearer_from_token_object(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Option<VibeBearer> {
+    let token = object
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let expires_at_secs = object
+        .get("expires_at")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|value| value.is_finite())
+        // Tolerate millisecond epochs.
+        .map(|value| {
+            if value > 1.0e11 {
+                value / 1000.0
+            } else {
+                value
+            }
+        });
+    Some(VibeBearer {
+        token: zeroize::Zeroizing::new(token.to_string()),
+        expires_at_secs,
+    })
+}
+
+fn bearer_from_candidate(value: &serde_json::Value) -> Option<VibeBearer> {
+    match value {
+        serde_json::Value::Object(object) => bearer_from_token_object(object),
+        serde_json::Value::String(text) => {
+            let text = zeroize::Zeroizing::new(text.clone());
+            match serde_json::from_str::<serde_json::Value>(&text).ok()? {
+                serde_json::Value::Object(object) => bearer_from_token_object(&object),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extract the bearer token from a flat document or a Vibe envelope. Never
+/// logs or returns token text in errors.
+fn extract_vibe_bearer(root: &serde_json::Value) -> Option<VibeBearer> {
+    if let Some(bearer) = root.as_object().and_then(bearer_from_token_object) {
+        return Some(bearer);
+    }
+    root.get(VIBE_OIDC_TOKENS_ENTRY)
+        .and_then(bearer_from_candidate)
+        .or_else(|| {
+            root.get("entries")
+                .and_then(|entries| entries.get(VIBE_OIDC_TOKENS_ENTRY))
+                .and_then(bearer_from_candidate)
+        })
+}
+
+fn http_get_bounded(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    authorization: &reqwest::header::HeaderValue,
+    deadline: std::time::Instant,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+    let response = client
+        .get(url)
+        .timeout(remaining)
+        .header(reqwest::header::AUTHORIZATION, authorization.clone())
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .ok()?;
+    if response.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    let mut body = Vec::new();
+    response
+        .take(MAX_LIVE_USAGE_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .ok()?;
+    (body.len() <= MAX_LIVE_USAGE_BYTES).then_some(body)
+}
+
+/// Fetch the budget (and, best effort, subscription) bodies on a dedicated
+/// thread so blocking reqwest never runs inside a Tokio runtime. Every failure
+/// is reported as `None`.
+fn fetch_vibe_billing(
+    api_base: String,
+    token: zeroize::Zeroizing<String>,
+) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let deadline = std::time::Instant::now() + VIBE_USAGE_PROBE_TIMEOUT;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("vibe-usage-probe".into())
+        .spawn(move || {
+            let result = (|| {
+                let header = zeroize::Zeroizing::new(format!("Bearer {}", token.as_str()));
+                let mut authorization = reqwest::header::HeaderValue::from_str(&header).ok()?;
+                authorization.set_sensitive(true);
+                let client = reqwest::blocking::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .build()
+                    .ok()?;
+                let budget = http_get_bounded(
+                    &client,
+                    &format!("{api_base}/v1/billing/budget"),
+                    &authorization,
+                    deadline,
+                )?;
+                let subscription = http_get_bounded(
+                    &client,
+                    &format!("{api_base}/v1/billing/subscription"),
+                    &authorization,
+                    deadline,
+                );
+                Some((budget, subscription))
+            })();
+            let _ = tx.send(result);
+        })
+        .ok()?;
+    rx.recv_timeout(VIBE_USAGE_PROBE_TIMEOUT + std::time::Duration::from_millis(500))
+        .ok()
+        .flatten()
+}
+
+/// Observe live Vibe monthly subscription usage from `vibe_home`.
+///
+/// Read-only with respect to `oidc_tokens.json`: the token is never refreshed,
+/// rewritten, or deleted. Returns `Ok(None)` when no usable unexpired token is
+/// present or when the network probe fails, times out, or is rejected.
+pub fn discover_vibe_live_usage_from_home(
+    vibe_home: &Path,
+    observed_at_unix_millis: u64,
+) -> Result<Option<VibeUsageObservation>> {
+    if observed_at_unix_millis == 0 {
+        bail!("Vibe live usage observation requires a non-zero timestamp");
+    }
+    let Some(token_bytes) = read_bounded_regular_file(
+        &vibe_home.join("oidc_tokens.json"),
+        MAX_LIVE_USAGE_BYTES,
+        "Vibe OIDC token file",
+    )?
+    else {
+        return Ok(None);
+    };
+    let Ok(token_root) = serde_json::from_slice::<serde_json::Value>(&token_bytes) else {
+        return Ok(None);
+    };
+    drop(token_bytes);
+    let Some(bearer) = extract_vibe_bearer(&token_root) else {
+        return Ok(None);
+    };
+    drop(token_root);
+    if let Some(expires_at) = bearer.expires_at_secs {
+        if expires_at <= (observed_at_unix_millis / 1000) as f64 {
+            return Ok(None);
+        }
+    }
+
+    let api_base = match read_bounded_regular_file(
+        &vibe_home.join("whoami_cache.json"),
+        MAX_LIVE_USAGE_BYTES,
+        "Vibe whoami cache",
+    )? {
+        Some(bytes) => {
+            let root: serde_json::Value =
+                serde_json::from_slice(&bytes).context("parse Vibe whoami_cache.json")?;
+            match whoami_api_base(&root) {
+                Some(raw) => validate_vibe_api_base(raw)?,
+                None => DEFAULT_VIBE_API_BASE.to_string(),
+            }
+        }
+        None => DEFAULT_VIBE_API_BASE.to_string(),
+    };
+
+    let Some((budget, subscription)) = fetch_vibe_billing(api_base, bearer.token) else {
+        return Ok(None);
+    };
+    // A malformed optional subscription body must not discard a valid budget.
+    match parse_vibe_billing_budget_response(
+        &budget,
+        subscription.as_deref(),
+        observed_at_unix_millis,
+    ) {
+        Ok(observation) => Ok(observation),
+        Err(_) if subscription.is_some() => {
+            parse_vibe_billing_budget_response(&budget, None, observed_at_unix_millis)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Tools explicitly permitted during read-only Vibe runs.
 ///
 /// Vibe CLI `--enabled-tools` accepts `read_file`, while Vibe 3.2.4 streaming
@@ -1039,6 +1538,330 @@ pub(crate) fn extract_read_only_inspected_paths(
             .map(|(_, path)| path),
     );
     verified_reads
+}
+
+#[cfg(test)]
+mod live_usage_tests {
+    use super::*;
+
+    const REAL_BUDGET: &str = r#"{
+      "vibe_budget": {
+        "usage_percentage": 89.706447284,
+        "initial_budget": 150.0,
+        "reset_at": "2027-01-01T00:00:00Z",
+        "payg_enabled": false
+      }
+    }"#;
+    const REAL_SUBSCRIPTION: &str = r#"{"plan_name": "EDU", "vibe_payg_enabled": false}"#;
+    const OBSERVED_MS: u64 = 1_798_000_000_000;
+
+    fn budget_json(usage: &str, reset_at: &str, payg: Option<bool>) -> String {
+        let payg = payg.map_or(String::new(), |value| {
+            format!(r#","payg_enabled": {value}"#)
+        });
+        format!(
+            r#"{{"vibe_budget":{{"usage_percentage":{usage},"initial_budget":150.0,"reset_at":"{reset_at}"{payg}}}}}"#
+        )
+    }
+
+    fn parse_budget(json: &str) -> Result<Option<VibeUsageObservation>> {
+        parse_vibe_billing_budget_response(json.as_bytes(), None, OBSERVED_MS)
+    }
+
+    fn unix_secs(value: &str) -> Result<i64> {
+        crate::live_claim::parse_timestamp_seconds(value)
+    }
+
+    #[test]
+    fn real_observed_payload_maps_remaining_pressure_and_reset() -> Result<()> {
+        let observation = parse_vibe_billing_budget_response(
+            REAL_BUDGET.as_bytes(),
+            Some(REAL_SUBSCRIPTION.as_bytes()),
+            OBSERVED_MS,
+        )?
+        .context("monthly budget expected")?;
+        assert_eq!(observation.remaining_basis_points, 1_029);
+        assert_eq!(observation.window_seconds, 31 * 86_400);
+        assert_eq!(observation.window_seconds, 2_678_400);
+        assert_eq!(
+            observation.reset_time.as_deref(),
+            Some("2027-01-01T00:00:00Z")
+        );
+        assert_eq!(observation.plan_name.as_deref(), Some("EDU"));
+        assert!(!observation.payg_enabled);
+        assert_eq!(
+            observation.source_sha256,
+            crate::artifacts::state_auth::sha256_hex(REAL_BUDGET.as_bytes())
+        );
+
+        let summary = observation
+            .summary_at(unix_secs("2026-12-27T15:00:00Z")?)
+            .context("summary expected")?;
+        assert_eq!(summary.remaining_basis_points, 1_029);
+        assert_eq!(summary.pressure_basis_points, 8_971);
+        // 4d 9h = 378_000s of 2_678_400s.
+        assert_eq!(summary.reset_remaining_basis_points, Some(1_411));
+        assert!(!summary.exhausted);
+        Ok(())
+    }
+
+    #[test]
+    fn fully_used_budget_is_exhausted_unless_payg_is_enabled() -> Result<()> {
+        let now = unix_secs("2026-12-27T15:00:00Z")?;
+        let exhausted = parse_budget(&budget_json("100.0", "2027-01-01T00:00:00Z", Some(false)))?
+            .context("budget expected")?
+            .summary_at(now)
+            .context("summary expected")?;
+        assert!(exhausted.exhausted);
+        assert_eq!(exhausted.remaining_basis_points, 0);
+        assert_eq!(exhausted.pressure_basis_points, 10_000);
+
+        let payg = parse_budget(&budget_json("100.0", "2027-01-01T00:00:00Z", Some(true)))?
+            .context("budget expected")?
+            .summary_at(now)
+            .context("summary expected")?;
+        assert!(!payg.exhausted);
+        assert_eq!(payg.pressure_basis_points, 10_000);
+
+        let subscription = parse_vibe_billing_budget_response(
+            budget_json("120.0", "2027-01-01T00:00:00Z", None).as_bytes(),
+            Some(br#"{"plan_name":"  ","vibe_payg_enabled":true}"#),
+            OBSERVED_MS,
+        )?
+        .context("budget expected")?;
+        assert!(subscription.payg_enabled);
+        assert_eq!(subscription.plan_name, None);
+        assert_eq!(subscription.remaining_basis_points, 0);
+        let summary = subscription.summary_at(now).context("summary expected")?;
+        assert!(!summary.exhausted);
+
+        // Budget-level payg_enabled wins over the subscription flag.
+        let detail_wins = parse_vibe_billing_budget_response(
+            budget_json("10.0", "2027-01-01T00:00:00Z", Some(false)).as_bytes(),
+            Some(br#"{"vibe_payg_enabled":true}"#),
+            OBSERVED_MS,
+        )?
+        .context("budget expected")?;
+        assert!(!detail_wins.payg_enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn absent_or_zero_budget_is_not_a_monthly_subscription() -> Result<()> {
+        assert_eq!(parse_budget(r#"{"vibe_budget": null}"#)?, None);
+        assert_eq!(parse_budget(r#"{}"#)?, None);
+        assert_eq!(
+            parse_budget(
+                r#"{"vibe_budget":{"usage_percentage":0.0,"initial_budget":0.0,"reset_at":"2027-01-01T00:00:00Z"}}"#
+            )?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn window_is_the_exact_previous_calendar_month() -> Result<()> {
+        for (reset_at, days) in [
+            ("2027-01-01T00:00:00Z", 31),
+            ("2026-03-01T00:00:00Z", 28),
+            ("2028-03-01T00:00:00Z", 29),
+            ("2026-05-01T00:00:00Z", 30),
+        ] {
+            let observation =
+                parse_budget(&budget_json("10.0", reset_at, None))?.context("budget expected")?;
+            assert_eq!(observation.window_seconds, days * 86_400, "{reset_at}");
+        }
+        let fallback =
+            parse_budget(r#"{"vibe_budget":{"usage_percentage":10.0,"initial_budget":1.0}}"#)?
+                .context("budget expected")?;
+        assert_eq!(fallback.window_seconds, 30 * 86_400);
+        assert_eq!(fallback.reset_time, None);
+        let unparseable =
+            parse_budget(&budget_json("10.0", "soon", None))?.context("budget expected")?;
+        assert_eq!(unparseable.window_seconds, 30 * 86_400);
+        let summary = unparseable.summary_at(1).context("summary expected")?;
+        assert_eq!(summary.reset_remaining_basis_points, None);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_reset_reverts_to_neutral() -> Result<()> {
+        let observation = parse_budget(REAL_BUDGET)?.context("budget expected")?;
+        let reset = unix_secs("2027-01-01T00:00:00Z")?;
+        assert_eq!(observation.summary_at(reset), None);
+        assert_eq!(observation.summary_at(reset + 1), None);
+        assert!(observation.summary_at(reset - 1).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_negative_nan_and_oversized_payloads_are_rejected() {
+        assert!(parse_vibe_billing_budget_response(b"", None, OBSERVED_MS).is_err());
+        assert!(parse_vibe_billing_budget_response(REAL_BUDGET.as_bytes(), None, 0).is_err());
+        assert!(parse_budget("[]").is_err());
+        assert!(parse_budget("not json").is_err());
+        assert!(parse_budget(r#"{"vibe_budget": 7}"#).is_err());
+        assert!(parse_budget(
+            r#"{"vibe_budget":{"usage_percentage":-1.0,"initial_budget":150.0}}"#
+        )
+        .is_err());
+        assert!(
+            parse_budget(r#"{"vibe_budget":{"usage_percentage":NaN,"initial_budget":150.0}}"#)
+                .is_err()
+        );
+        assert!(parse_budget(
+            r#"{"vibe_budget":{"usage_percentage":1e999,"initial_budget":150.0}}"#
+        )
+        .is_err());
+        assert!(
+            parse_budget(r#"{"vibe_budget":{"usage_percentage":"9","initial_budget":150.0}}"#)
+                .is_err()
+        );
+        assert!(parse_budget(r#"{"vibe_budget":{"initial_budget":150.0}}"#).is_err());
+        assert!(parse_vibe_billing_budget_response(
+            REAL_BUDGET.as_bytes(),
+            Some(b"[]"),
+            OBSERVED_MS
+        )
+        .is_err());
+        let oversized = format!(
+            r#"{{"vibe_budget":null,"pad":"{}"}}"#,
+            "x".repeat(MAX_LIVE_USAGE_BYTES)
+        );
+        assert!(parse_budget(&oversized).is_err());
+        let oversized_subscription = vec![b' '; MAX_LIVE_USAGE_BYTES + 1];
+        assert!(parse_vibe_billing_budget_response(
+            REAL_BUDGET.as_bytes(),
+            Some(&oversized_subscription),
+            OBSERVED_MS
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn usage_over_one_hundred_percent_is_clamped() -> Result<()> {
+        let observation = parse_budget(&budget_json("240.5", "2027-01-01T00:00:00Z", None))?
+            .context("budget expected")?;
+        assert_eq!(observation.remaining_basis_points, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn api_base_must_be_plain_https() -> Result<()> {
+        assert_eq!(
+            validate_vibe_api_base("https://api.mistral.ai/")?,
+            "https://api.mistral.ai"
+        );
+        for rejected in [
+            "http://api.mistral.ai",
+            "https://user:pass@api.mistral.ai",
+            "https://api.mistral.ai?x=1",
+            "https://api.mistral.ai#frag",
+            "api.mistral.ai",
+        ] {
+            assert!(validate_vibe_api_base(rejected).is_err(), "{rejected}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bearer_extraction_supports_flat_and_envelope_layouts() -> Result<()> {
+        let flat = serde_json::json!({"access_token": "tok-flat", "expires_at": 4_000_000_000_i64});
+        let bearer = extract_vibe_bearer(&flat).context("flat bearer")?;
+        assert_eq!(bearer.token.as_str(), "tok-flat");
+        assert_eq!(bearer.expires_at_secs, Some(4_000_000_000.0));
+
+        let inner = serde_json::json!({"access_token": "tok-env", "expires_at": 1.5}).to_string();
+        let top_level = serde_json::json!({ "cli-oidc:v1:tokens": inner });
+        assert_eq!(
+            extract_vibe_bearer(&top_level)
+                .context("envelope bearer")?
+                .token
+                .as_str(),
+            "tok-env"
+        );
+        let entries = serde_json::json!({"version": 1, "entries": {"cli-oidc:v1:tokens": inner}});
+        assert_eq!(
+            extract_vibe_bearer(&entries)
+                .context("entries bearer")?
+                .token
+                .as_str(),
+            "tok-env"
+        );
+        let nested = serde_json::json!({"cli-oidc:v1:tokens": {"access_token": "tok-nested"}});
+        assert_eq!(
+            extract_vibe_bearer(&nested)
+                .context("nested bearer")?
+                .expires_at_secs,
+            None
+        );
+        assert!(extract_vibe_bearer(&serde_json::json!({"access_token": "  "})).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn expired_oidc_tokens_return_none_offline_without_mutation() -> Result<()> {
+        let observed_ms = 2_000_000_000_000_u64;
+        let flat =
+            serde_json::json!({"access_token": "expired-flat", "expires_at": 1_000}).to_string();
+        let inner =
+            serde_json::json!({"access_token": "expired-env", "expires_at": 1_000}).to_string();
+        let envelope =
+            serde_json::json!({"version": 1, "entries": {"cli-oidc:v1:tokens": inner}}).to_string();
+        for contents in [flat, envelope] {
+            let home = tempfile::tempdir()?;
+            let path = home.path().join("oidc_tokens.json");
+            std::fs::write(&path, &contents)?;
+            // An unroutable api_base proves no request is attempted.
+            std::fs::write(
+                home.path().join("whoami_cache.json"),
+                r#"{"payload":{"api_base":"https://127.0.0.1:9"}}"#,
+            )?;
+            assert_eq!(
+                discover_vibe_live_usage_from_home(home.path(), observed_ms)?,
+                None
+            );
+            assert_eq!(std::fs::read_to_string(&path)?, contents);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_tokens_or_zero_timestamp_are_handled_without_network() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        assert_eq!(
+            discover_vibe_live_usage_from_home(home.path(), OBSERVED_MS)?,
+            None
+        );
+        assert!(discover_vibe_live_usage_from_home(home.path(), 0).is_err());
+        std::fs::write(
+            home.path().join("oidc_tokens.json"),
+            "{\"unrelated\": true}",
+        )?;
+        assert_eq!(
+            discover_vibe_live_usage_from_home(home.path(), OBSERVED_MS)?,
+            None
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_or_oversized_token_files_fail_closed() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let target = home.path().join("real.json");
+        std::fs::write(&target, r#"{"access_token":"x","expires_at":1}"#)?;
+        std::os::unix::fs::symlink(&target, home.path().join("oidc_tokens.json"))?;
+        assert!(discover_vibe_live_usage_from_home(home.path(), OBSERVED_MS).is_err());
+
+        let big = tempfile::tempdir()?;
+        std::fs::write(
+            big.path().join("oidc_tokens.json"),
+            vec![b' '; MAX_LIVE_USAGE_BYTES + 1],
+        )?;
+        assert!(discover_vibe_live_usage_from_home(big.path(), OBSERVED_MS).is_err());
+        Ok(())
+    }
 }
 
 #[cfg(test)]
