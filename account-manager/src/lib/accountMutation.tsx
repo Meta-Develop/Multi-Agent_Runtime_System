@@ -850,7 +850,7 @@ function progressMessage(
   authKind?: AuthKind,
 ): string {
   if (kind === 'add') {
-    if (provider.id === 'gemini-cli' && authKind === 'api-key') {
+    if (importsParentApiKey(provider, authKind)) {
       return `Importing API key for ${accountId} from the native parent process into CredentialStore…`
     }
     if (provider.id === 'gemini-cli') {
@@ -858,6 +858,9 @@ function progressMessage(
     }
     if (provider.id === 'grok-cli') {
       return `Signing in to ${provider.displayName} as ${accountId}. The vendor window or terminal completes OAuth and will write a retained isolated home; leaving this page does not cancel it.`
+    }
+    if (provider.id === 'antigravity-cli' || provider.id === 'vibe-cli') {
+      return `Signing in to ${provider.displayName} as ${accountId}. The vendor CLI completes sign-in in a retained isolated home so this account can be ranked alongside your other ${provider.displayName} accounts; leaving this page does not cancel it.`
     }
     return `Signing in to ${provider.displayName} as ${accountId}. The vendor window or terminal completes OAuth; this window will update when it finishes. Closing this window does not cancel that sign-in, and this application cannot cancel it either.`
   }
@@ -884,7 +887,7 @@ function successMessage(
   authKind?: AuthKind,
 ): string {
   if (kind === 'add') {
-    if (provider.id === 'gemini-cli' && authKind === 'api-key') {
+    if (importsParentApiKey(provider, authKind)) {
       return `Imported API key for ${accountId}.`
     }
     return `Signed in to ${provider.displayName} as ${accountId}.`
@@ -912,7 +915,7 @@ function failureLead(
   authKind?: AuthKind,
 ): string {
   if (kind === 'add') {
-    if (provider.id === 'gemini-cli' && authKind === 'api-key') {
+    if (importsParentApiKey(provider, authKind)) {
       return `Could not import API key for ${accountId}:`
     }
     return `Could not sign in to ${provider.displayName} as ${accountId}:`
@@ -932,13 +935,26 @@ function failureLead(
   return `Could not delete ${accountName}:`
 }
 
+/** Providers whose API key is imported from the native parent process environment. */
+function importsParentApiKey(
+  provider: ProviderDescriptor,
+  authKind?: AuthKind,
+): boolean {
+  return (
+    authKind === 'api-key' &&
+    (provider.id === 'gemini-cli' || provider.id === 'vibe-cli')
+  )
+}
+
 function retainsVendorHome(
   provider: ProviderDescriptor,
   authKind?: AuthKind,
 ): boolean {
   return (
     provider.id === 'grok-cli' ||
-    (provider.id === 'gemini-cli' && authKind === 'oauth')
+    provider.id === 'antigravity-cli' ||
+    (provider.id === 'gemini-cli' && authKind === 'oauth') ||
+    (provider.id === 'vibe-cli' && authKind === 'oauth')
   )
 }
 

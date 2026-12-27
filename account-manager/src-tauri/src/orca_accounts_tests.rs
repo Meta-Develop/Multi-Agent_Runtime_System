@@ -261,6 +261,10 @@ fn production_registry_keeps_account_state_and_all_existing_handlers() {
         "login_commands::login_open_authorization",
         "observe_commands::observe_account",
         "observe_commands::selected_account_binding",
+        "usage_commands::list_account_usage",
+        "usage_commands::refresh_account_usage",
+        "usage_commands::get_selection_policy",
+        "usage_commands::set_selection_policy",
     ];
     let expected_set = expected.into_iter().collect();
     assert_eq!(actual, expected_set, "production command surface changed");

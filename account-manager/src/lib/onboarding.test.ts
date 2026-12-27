@@ -123,6 +123,23 @@ describe('onboarding helpers', () => {
       cliLoginCommand: 'agy login --no-browser',
       note: 'Recommended Google CLI for personal Google AI Pro/Ultra and Workspace plans. In-app GUI OAuth is not yet registered for Antigravity.',
     })
+    expect(providerOnboardingGuide('antigravity-cli')).toMatchObject({
+      providerId: 'antigravity-cli',
+      cliInstallCommand:
+        'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+      cliLoginCommand: 'agy login --no-browser',
+    })
+    expect(providerOnboardingGuide('antigravity-cli')?.note).toMatch(
+      /ranks them by verified/i,
+    )
+    expect(providerOnboardingGuide('vibe-cli')).toMatchObject({
+      providerId: 'vibe-cli',
+      cliInstallCommand: 'uv tool install mistral-vibe',
+      cliLoginCommand: 'vibe --setup',
+    })
+    expect(providerOnboardingGuide('vibe-cli')?.note).toMatch(
+      /OAuth and API-key accounts/,
+    )
     expect(providerOnboardingGuide('unknown-provider')).toBeNull()
     expect(providerOnboardingGuide('constructor')).toBeNull()
     expect(providerOnboardingGuide('toString')).toBeNull()
