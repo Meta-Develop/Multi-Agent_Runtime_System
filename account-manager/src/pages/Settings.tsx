@@ -1,5 +1,4 @@
 /// <reference types="vite/client" />
-import { useState } from 'react'
 import AccountAuthorityNotice from '@/components/AccountAuthorityNotice'
 import PageHeader from '@/components/PageHeader'
 import NotImplemented from '@/components/NotImplemented'
@@ -11,7 +10,7 @@ import {
   CardTitle,
   ThemeToggle,
 } from '@/components/ui'
-import { readThemePreference, type ThemePreference } from '@/lib/theme'
+import { useThemePreference, type ThemePreference } from '@/lib/theme'
 import thirdPartyNotice from '../../NOTICE?raw'
 
 const THEME_DESCRIPTION: Record<ThemePreference, string> = {
@@ -21,7 +20,7 @@ const THEME_DESCRIPTION: Record<ThemePreference, string> = {
 }
 
 export default function Settings() {
-  const [theme, setTheme] = useState<ThemePreference>(readThemePreference)
+  const theme = useThemePreference()
   return (
     <>
       <PageHeader
@@ -37,7 +36,7 @@ export default function Settings() {
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle pt-3">
-            <ThemeToggle showLabels onChange={setTheme} />
+            <ThemeToggle showLabels />
             <p className="text-[13px] text-ink-muted" role="status">
               {THEME_DESCRIPTION[theme]}
             </p>

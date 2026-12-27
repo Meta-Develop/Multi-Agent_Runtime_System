@@ -115,4 +115,29 @@ describe('ThemeToggle', () => {
     await user.click(screen.getByRole('button', { name: 'System' }))
     expect(document.documentElement).not.toHaveAttribute('data-theme')
   })
+
+  it('keeps every mounted toggle in sync', async () => {
+    const user = userEvent.setup()
+    render(
+      <>
+        <ThemeToggle />
+        <ThemeToggle />
+      </>,
+    )
+    const nth = (name: string, index: number): HTMLElement => {
+      const button = screen.getAllByRole('button', { name })[index]
+      if (!button) throw new Error(`Missing ${name} button ${index}`)
+      return button
+    }
+    const pressed = (name: string) =>
+      screen
+        .getAllByRole('button', { name })
+        .map((button) => button.getAttribute('aria-pressed'))
+    await user.click(nth('Dark', 0))
+    expect(pressed('Dark')).toEqual(['true', 'true'])
+    expect(pressed('System')).toEqual(['false', 'false'])
+    await user.click(nth('System', 1))
+    expect(pressed('System')).toEqual(['true', 'true'])
+    expect(pressed('Dark')).toEqual(['false', 'false'])
+  })
 })

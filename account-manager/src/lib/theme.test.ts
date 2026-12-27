@@ -11,6 +11,7 @@ describe('theme preference', () => {
   beforeEach(() => {
     window.localStorage.clear()
     document.documentElement.removeAttribute('data-theme')
+    initTheme()
   })
   afterEach(() => {
     vi.restoreAllMocks()

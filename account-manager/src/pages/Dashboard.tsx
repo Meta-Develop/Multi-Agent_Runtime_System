@@ -649,7 +649,7 @@ function WorkOverview() {
                   : 'Unknown — load planning questions in this run’s Sessions view.'}
               </p>
             )}
-            <h3 className="mt-4 text-xs font-semibold tracking-wide text-ink-muted uppercase">
+            <h3 className="mt-4 text-[11px] font-medium tracking-[0.05em] text-ink-muted uppercase">
               Validation
             </h3>
             {boundEvidence?.preview ? (

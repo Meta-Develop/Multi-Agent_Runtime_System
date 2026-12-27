@@ -1,8 +1,7 @@
 import { Monitor, Moon, Sun, type LucideIcon } from 'lucide-react'
-import { useState } from 'react'
 import {
-  readThemePreference,
   setThemePreference,
+  useThemePreference,
   type ThemePreference,
 } from '@/lib/theme'
 import { cn } from '@/lib/utils'
@@ -30,10 +29,9 @@ export function ThemeToggle({
   showLabels = false,
   onChange,
 }: ThemeToggleProps) {
-  const [value, setValue] = useState<ThemePreference>(readThemePreference)
+  const value = useThemePreference()
 
   function select(next: ThemePreference) {
-    setValue(next)
     setThemePreference(next)
     onChange?.(next)
   }
