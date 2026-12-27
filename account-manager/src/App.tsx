@@ -7,10 +7,9 @@ import type {
   PlanningQuestions,
   CandidatePreview,
 } from '@/lib/sessions'
-import type { WorkbenchProject, WorkbenchWorktree } from '@/types/workbench'
 
 // In-window observations from the existing pages. No credentials, new disk
-// cache, or implicit connection: a cold start has no workspace/run observation.
+// cache, or implicit connection: a cold start has no run observation.
 export type OverviewSession = {
   run: SessionRun
   route: string
@@ -29,13 +28,6 @@ export type OverviewEvidence = {
   > | null
 }
 export const OverviewContext = createContext({
-  workspace: null as {
-    project: WorkbenchProject
-    tree: WorkbenchWorktree
-  } | null,
-  setWorkspace: (
-    _value: { project: WorkbenchProject; tree: WorkbenchWorktree } | null,
-  ) => {},
   session: null as OverviewSession | null,
   setSession: (_value: OverviewSession | null) => {},
   evidence: null as OverviewEvidence | null,
@@ -43,17 +35,11 @@ export const OverviewContext = createContext({
 })
 
 export default function App() {
-  const [workspace, setWorkspace] = useState<{
-    project: WorkbenchProject
-    tree: WorkbenchWorktree
-  } | null>(null)
   const [session, setSession] = useState<OverviewSession | null>(null)
   const [evidence, setEvidence] = useState<OverviewEvidence | null>(null)
   return (
     <OverviewContext.Provider
       value={{
-        workspace,
-        setWorkspace,
         session,
         setSession,
         evidence,

@@ -35,8 +35,8 @@ command-program conditions; the repaired mirror uses the current functions.
 Cargo runs offline with locked dependencies and the installed Nix native
 compiler. The mirror's dependency versions/checksums match the workspace, and
 the workspace lockfile remains unchanged. The temporary transformation and
-parity checks are in `/tmp/orca-intake-admission-focused.py`; its manifest and
-verification record are under `/tmp/orca-intake-admission-focused/`.
+parity checks are were kept in a temporary script outside the repository; its manifest and
+verification record were kept in a temporary directory and are not retained.
 
 ## Execution observations
 
@@ -50,10 +50,8 @@ verification record are under `/tmp/orca-intake-admission-focused/`.
 | Repaired CLI target in the actual workspace | Timed out after 120 seconds while compiling the application crate, exit 124. No CLI test body ran. |
 
 The CLI attempts selected the three independent `normal_intake_cli_` cases and
-`supervise_run_without_loadable_plan_requires_runtime`. Logs are retained as
-`/tmp/orca-intake-admission-cli-before.log` and
-`/tmp/orca-intake-admission-cli-after.log`. The workspace formatting log is
-`/tmp/orca-intake-admission-final-fmt.log`.
+`supervise_run_without_loadable_plan_requires_runtime`. The baseline, repaired and workspace formatting logs were temporary and are
+not retained in the repository.
 
 Worker/Auditor preparation, alternative-account scoring, and native helper
 execution remain unverified. These build attempts do not constitute passing

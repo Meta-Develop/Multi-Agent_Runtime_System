@@ -218,14 +218,13 @@ Cursor managed writable qualification remains pending (#693).
 ## Roadmap
 
 The product target is an everyday multi-agent environment for coding, research,
-documents, and operations, with Orca's desktop, remote and mobile workflows,
-plus MARS's role selection, path claims and exact-candidate review. Compatibility
-with Orca's protocols is optional.
+documents, and operations, with native desktop, remote and mobile workflows,
+plus MARS's role selection, path claims and exact-candidate review.
 
 | Priority | Deliverable                                                                                                                                                                                                     | Release evidence                                                                                                                                                                                                                       |
 | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | P0       | Submit one issue from Windows to a persistent server run. Show progress, questions, account selection, stop/retry, diff feedback, validation and guarded apply.                                                 | Disconnect the client, reconnect from another device to the same run, answer a question, request a revision, and apply the exact reviewed and tested candidate. Record the outcome on a real issue without manual SSH or state repair. |
-| P1       | Complete the daily workbench across desktop and mobile: chat, terminal, editor, browser, concurrent worktrees, account usage and switching, GitHub/Linear intake, CI feedback, notifications and reusable bots. | Replay representative Orca workflows on the supported clients, including returning failed CI to its worker and reviewing the revision.                                                                                                 |
+| P1       | Complete the daily workbench across desktop and mobile: chat, terminal, editor, browser, concurrent worktrees, account usage and switching, GitHub/Linear intake, CI feedback, notifications and reusable bots. | Replay representative daily workflows on the supported clients, including returning failed CI to its worker and reviewing the revision.                                                                                                 |
 | P2       | Improve allocation and integration on the same work.                                                                                                                                                            | Compare matched tasks from identical commits with the same eligible models and budget. Report human interventions per accepted change, completion rate, quality, elapsed time, cost and failures.                                      |
 
 **P0 delivery order.** Start with provider accounts, selection and quota in
@@ -265,5 +264,5 @@ Local read and planning commands run portably across Linux, macOS, and Windows. 
 - **Guides and Runbooks:**
   - [Operator Quickstart](docs/OPERATOR_QUICKSTART.md) · [Interactive Sessions](docs/INTERACTIVE_SESSIONS.md) · [First-Run Setup](docs/FIRST_RUN_SETUP.md) · [Packaging](docs/PACKAGING.md) · [Versioning](docs/VERSIONING.md) · [Testing](docs/TESTING.md) · [State Recovery](docs/STATE_RECOVERY.md)
   - [Qualification Plans](docs/qualification/README.md) · [Run-Scoped Orchestration](docs/RUN_SCOPED_ORCHESTRATION.md) · [Remote Executor Plan](docs/REMOTE_EXECUTOR_PLAN.md) · [Mutation Reversibility](docs/MUTATION_REVERSIBILITY.md)
-  - [Workbench Sessions](docs/WORKBENCH_SESSIONS.md) · [Workbench Operator V1](docs/WORKBENCH_OPERATOR_V1.md) · [Workbench Comparison](docs/WORKBENCH_COMPARISON.md) · [Mobile Scope Operator](docs/mobile-scope-operator.md)
+  - [Workbench Sessions](docs/WORKBENCH_SESSIONS.md) · [Workbench Operator V1](docs/WORKBENCH_OPERATOR_V1.md) · [Mobile Scope Operator](docs/mobile-scope-operator.md)
   - [Contributing](CONTRIBUTING.md) · [Release Notes](RELEASE_NOTES.md) · [Security](SECURITY.md)

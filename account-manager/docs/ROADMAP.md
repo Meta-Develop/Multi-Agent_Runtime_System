@@ -315,9 +315,7 @@ of Cursor mutation and [Beyond v1](#beyond-v1), as described in the
 [provider matrix](PROVIDER_MATRIX.md).
 
 The Providers page already shows `agy` installation and sign-in guidance without
-Orca. Saved-account management is currently available only through the Orca
-Accounts UI, which requires a supported Orca installation. Physical acceptance
-remains pending. See [`WORKBENCH.md`](WORKBENCH.md#first-run-without-account-authority).
+other tooling. Physical acceptance remains pending.
 
 ---
 

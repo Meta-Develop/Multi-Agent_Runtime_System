@@ -38,8 +38,10 @@ export default function AccountWindow({
   if (result?.outcome.kind !== 'available') return <>Unknown</>
   if (!tightest) return <>Unknown</>
 
-  // Orca rounds usage before complementing so the meter and label agree.
-  const remaining = 100 - Math.round(tightest.utilization * 100)
+  // Round the used share first, then derive the remainder, so the meter and
+  // the percentage label always add up to exactly 100.
+  const usedPercent = Math.round(tightest.utilization * 100)
+  const remaining = 100 - usedPercent
   const label = [tightest.model, tightest.windowLabel]
     .filter(Boolean)
     .join(' · ')

@@ -18,7 +18,6 @@ use crate::model::{
     QuotaListOutcome, QuotaSnapshot, RelaySettings, RelayStatus, RouteRule, StoredAccountMetadata,
     StoredAccountState,
 };
-use crate::orca_accounts_commands;
 use crate::providers;
 use crate::providers::claude_code::ClaudeCodeAdapter;
 use crate::providers::codex_cli::CodexCliAdapter;
@@ -26,7 +25,6 @@ use crate::providers::{ActivationMechanism, ProviderAdapter};
 use crate::relay;
 use crate::router::{self, RouteError, RouteRuleField};
 use crate::storage;
-use crate::workbench_commands;
 use coding_agent_manager_core::quota_cache;
 
 use crate::account_authority::{LaunchOperationStatus, OperationHandle};
@@ -1464,28 +1462,11 @@ pub async fn relay_status() -> Result<RelayStatus> {
 pub fn invoke_handler<R: tauri::Runtime>(
 ) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
-        orca_accounts_commands::orca_accounts_runtimes,
-        orca_accounts_commands::orca_accounts_list,
-        orca_accounts_commands::orca_accounts_select,
-        orca_accounts_commands::orca_accounts_open_sign_in,
-        orca_accounts_commands::orca_accounts_invalidate,
-        orca_accounts_commands::orca_accounts_review_removal,
-        orca_accounts_commands::orca_accounts_remove,
         crate::session_client::session_request,
         crate::session_routes::session_routes,
         crate::session_prepared::session_setup,
         crate::session_prepared::session_wsl_readiness,
         crate::vm_cam::vm_cam_readiness,
-        workbench_commands::workbench_runtimes,
-        workbench_commands::workbench_connect,
-        workbench_commands::workbench_projects,
-        workbench_commands::workbench_worktrees,
-        workbench_commands::workbench_enter,
-        workbench_commands::workbench_management,
-        workbench_commands::workbench_daily,
-        workbench_commands::workbench_inbox,
-        workbench_commands::workbench_inbox_workflow,
-        workbench_commands::workbench_daily_action,
         account_authority_state,
         list_providers,
         list_accounts,
@@ -1515,8 +1496,6 @@ pub fn invoke_handler<R: tauri::Runtime>(
 /// Install app-owned states without discovering account authority or connecting a runtime.
 /// The mock-runtime smoke uses this same setup to guard independent first-run navigation.
 pub fn manage_native_states<R: tauri::Runtime>(app: &tauri::App<R>) {
-    app.manage(crate::workbench::WorkbenchState::default());
-    app.manage(crate::orca_accounts::OrcaAccountsState::default());
     app.manage(crate::session_routes::SessionState::default());
     app.manage(ManagedLaunchService::lazy());
     app.manage(login_commands::build_lazy_managed_login_service());

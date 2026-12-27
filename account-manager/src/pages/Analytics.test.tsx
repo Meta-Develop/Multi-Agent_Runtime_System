@@ -220,8 +220,6 @@ describe('Analytics page', () => {
     render(
       <OverviewContext.Provider
         value={{
-          workspace: null,
-          setWorkspace: () => {},
           session: overviewSession,
           setSession: () => {},
           evidence: null,

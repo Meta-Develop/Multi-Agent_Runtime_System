@@ -151,14 +151,11 @@ export default function Dashboard() {
       <PageHeader
         compact
         title="Overview"
-        description="Workspace, account quota and the last observed session."
+        description="Account quota and the last observed session."
       />
       <div className="mb-5 flex flex-wrap gap-2">
         <Link className="btn" to="/accounts">
           Open Accounts
-        </Link>
-        <Link className="btn" to="/workbench">
-          Open Workbench
         </Link>
         <button
           type="button"
@@ -285,8 +282,8 @@ export default function Dashboard() {
               Account quota
             </h2>
             <p className="mt-1 text-sm text-ink-muted">
-              Provider selections below are independent of the workspace and
-              session. Quota is a recorded observation, not a live balance.
+              Provider selections below are independent of the session. Quota is
+              a recorded observation, not a live balance.
             </p>
           </div>
           <div
@@ -395,7 +392,7 @@ export default function Dashboard() {
 }
 
 function WorkOverview() {
-  const { workspace, session, evidence } = useContext(OverviewContext)
+  const { session, evidence } = useContext(OverviewContext)
   const [saved] = useState(() => {
     try {
       return { run: rememberedRun(), failed: false }
@@ -421,46 +418,6 @@ function WorkOverview() {
       : undefined
   return (
     <div className="mb-5 grid min-w-0 gap-4 lg:grid-cols-2">
-      <section
-        className="panel min-w-0 p-4"
-        aria-labelledby="workspace-heading"
-      >
-        <h2 id="workspace-heading" className="font-semibold">
-          Selected workspace
-        </h2>
-        {workspace ? (
-          <dl className="mt-3 space-y-2 text-sm">
-            <div>
-              <dt className="text-ink-muted">Project</dt>
-              <dd>{workspace.project.name}</dd>
-            </div>
-            <div>
-              <dt className="text-ink-muted">Worktree</dt>
-              <dd>
-                {workspace.tree.name} ·{' '}
-                {workspace.tree.branch ?? 'Detached HEAD'}
-              </dd>
-              <dd className="fs-path">{workspace.tree.path}</dd>
-            </div>
-          </dl>
-        ) : (
-          <p className="mt-3 text-sm text-ink-muted">
-            No workspace selected in this window. Open Workbench, connect to
-            local Orca, and choose a project and worktree.
-          </p>
-        )}
-        {workspace && (
-          <p className="mt-3 text-xs text-ink-muted">
-            Last selected in Workbench. Runtime activation is a separate action.
-          </p>
-        )}
-        <Link
-          className="mt-3 inline-block text-sm text-accent underline"
-          to="/workbench"
-        >
-          Choose workspace in Workbench
-        </Link>
-      </section>
       <section className="panel min-w-0 p-4" aria-labelledby="session-heading">
         <h2 id="session-heading" className="font-semibold">
           Session progress

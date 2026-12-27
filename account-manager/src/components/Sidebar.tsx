@@ -2,7 +2,6 @@ import { NavLink } from 'react-router-dom'
 
 const NAV = [
   { to: '/', label: 'Overview', end: true, glyph: 'dashboard' },
-  { to: '/workbench', label: 'Workbench', end: false, glyph: 'workbench' },
   { to: '/sessions', label: 'Sessions', end: false, glyph: 'sessions' },
   { to: '/analytics', label: 'Analytics', end: false, glyph: 'analytics' },
   { to: '/accounts', label: 'Accounts', end: false, glyph: 'accounts' },
@@ -114,12 +113,6 @@ function NavGlyph({ name }: { name: (typeof NAV)[number]['glyph'] }) {
           <rect x="8.8" y="2" width="5.2" height="5.2" rx="1" />
           <rect x="2" y="8.8" width="5.2" height="5.2" rx="1" />
           <rect x="8.8" y="8.8" width="5.2" height="5.2" rx="1" />
-        </>
-      )}
-      {name === 'workbench' && (
-        <>
-          <rect x="2" y="3" width="12" height="10" rx="1.5" />
-          <path d="m4 6 2 2-2 2M8 10h3" />
         </>
       )}
       {name === 'sessions' && (

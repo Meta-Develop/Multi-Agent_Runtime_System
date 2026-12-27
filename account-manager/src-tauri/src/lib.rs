@@ -13,10 +13,6 @@ pub mod launch_client;
 mod login_client;
 mod login_ipc;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
-pub mod orca_accounts;
-#[cfg(feature = "desktop")]
-mod orca_accounts_commands;
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub mod session_client;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub mod session_prepared;
@@ -24,9 +20,6 @@ pub mod session_prepared;
 pub mod session_routes;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub mod vm_cam;
-pub mod workbench;
-#[cfg(feature = "desktop")]
-mod workbench_commands;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub mod wsl_path;
 

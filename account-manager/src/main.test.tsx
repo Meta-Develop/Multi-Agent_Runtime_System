@@ -9,7 +9,7 @@ vi.mock('react-dom/client', async (importOriginal) => {
   return { ...original, createRoot: vi.fn(original.createRoot) }
 })
 
-it('boots the real hash-router entry point and keeps Sessions, Workbench, and existing routes reachable', async () => {
+it('boots the real hash-router entry point and keeps Sessions and existing routes reachable', async () => {
   localStorage.clear()
   window.location.hash = '#/sessions'
   vi.mocked(invoke).mockImplementation(async (command) => {
@@ -28,8 +28,6 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
         }
       case 'session_request':
         return { runs: [], capabilities: { start: true, cancel: true } }
-      case 'orca_accounts_runtimes':
-      case 'workbench_runtimes':
       case 'list_providers':
       case 'list_accounts':
       case 'list_quota':
@@ -73,7 +71,6 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
     expect(screen.getByRole('main')).toHaveFocus()
     expect(window.location.hash).toBe('#/sessions')
     for (const [label, path, heading] of [
-      ['Workbench', 'workbench', 'Workbench'],
       ['Accounts', 'accounts', 'Accounts'],
       ['Providers', 'providers', 'Providers'],
       ['Relay', 'relay', 'Relay'],
@@ -97,7 +94,6 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
       ).toBeVisible()
       expect(window.location.hash).toBe(`#/${path}`)
     }
-    expect(invoke).toHaveBeenCalledWith('workbench_runtimes')
     expect(
       vi
         .mocked(invoke)
@@ -106,8 +102,6 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
             'account_authority_state',
             'session_request',
             'session_routes',
-            'orca_accounts_runtimes',
-            'workbench_runtimes',
             'list_providers',
             'list_accounts',
             'list_quota',

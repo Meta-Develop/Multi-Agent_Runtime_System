@@ -152,16 +152,7 @@ export default function Providers() {
         </table>
       </div>
 
-      <p className="text-xs text-ink-muted">
-        {CLI_LOGIN_DISCLOSURE} For Orca-managed OAuth accounts, open{' '}
-        <Link
-          to="/accounts"
-          className="font-medium text-accent underline underline-offset-2 hover:opacity-80"
-        >
-          Accounts
-        </Link>
-        .
-      </p>
+      <p className="text-xs text-ink-muted">{CLI_LOGIN_DISCLOSURE}</p>
 
       {(() => {
         const antigravity = providerOnboardingGuide('antigravity')

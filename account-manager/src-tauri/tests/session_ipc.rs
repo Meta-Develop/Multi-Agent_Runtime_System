@@ -34,7 +34,7 @@ mod tests {
         struct UnrelatedState(&'static str);
 
         // The production state setup must stay inert: no account discovery,
-        // credential files, Orca command, WSL guest, SSH connection or GUI.
+        // credential files, WSL guest, SSH connection or GUI.
         let app = mock_builder()
             .manage(UnrelatedState("already registered"))
             .invoke_handler(invoke_handler())
@@ -44,12 +44,6 @@ mod tests {
         // setup hook explicitly without entering the runtime's event loop.
         manage_native_states(&app);
 
-        assert!(app
-            .try_state::<coding_agent_manager_desktop_lib::workbench::WorkbenchState>()
-            .is_some());
-        assert!(app
-            .try_state::<coding_agent_manager_desktop_lib::orca_accounts::OrcaAccountsState>()
-            .is_some());
         assert!(app
             .try_state::<coding_agent_manager_desktop_lib::session_routes::SessionState>()
             .is_some());
@@ -88,24 +82,8 @@ mod tests {
         // Missing arguments/state deliberately avoid executing existing handlers.
         // An unregistered command would instead return "Command ... not found".
         for command in [
-            "orca_accounts_runtimes",
-            "orca_accounts_list",
-            "orca_accounts_select",
-            "orca_accounts_open_sign_in",
-            "orca_accounts_invalidate",
-            "orca_accounts_review_removal",
-            "orca_accounts_remove",
             "session_routes",
             "session_setup",
-            "workbench_runtimes",
-            "workbench_connect",
-            "workbench_projects",
-            "workbench_worktrees",
-            "workbench_enter",
-            "workbench_daily",
-            "workbench_daily_action",
-            "workbench_inbox",
-            "workbench_inbox_workflow",
             "add_account",
             "activate_account",
             "delete_account",
@@ -126,46 +104,9 @@ mod tests {
                 "{command}: {error}"
             );
         }
-        app.manage(coding_agent_manager_desktop_lib::workbench::WorkbenchState::default());
-        for (command, body) in [
-            ("workbench_daily", json!({"worktreeHandle":"expired"})),
-            (
-                "workbench_daily_action",
-                json!({"worktreeHandle":"expired", "action":"createTerminal"}),
-            ),
-        ] {
-            let error = call(command, body).unwrap_err();
-            assert_eq!(error["code"], "staleSelection", "{command}: {error}");
-        }
         app.manage(coding_agent_manager_desktop_lib::session_routes::SessionState::default());
 
         let observation = format!("ci-{}", "a".repeat(64));
-        let binding = json!({"route":{"kind":"ssh"},"service_id":format!("s-{}", "a".repeat(64))});
-        for action in [
-            json!({"command":"scan"}),
-            json!({"command":"revision","observation_id":observation,"request_id":observation,"binding":binding}),
-        ] {
-            let error = call(
-                "workbench_inbox_workflow",
-                json!({"projectHandle":"expired","route":{"handle":"unknown"},"action":action}),
-            )
-            .unwrap_err();
-            assert_eq!(error["code"], "stale_project", "{error}");
-        }
-        for action in [
-            json!({"command":"revision","observation_id":observation,"request_id":observation}),
-            json!({"command":"revision","observation_id":observation,"request_id":observation,"binding":null}),
-            json!({"command":"revision","observation_id":observation,"request_id":observation,"binding":binding,"run_id":"arbitrary"}),
-            json!({"command":"scan","program":"anything"}),
-            json!({"command":"exec","args":["anything"]}),
-        ] {
-            let error = call(
-                "workbench_inbox_workflow",
-                json!({"projectHandle":"expired","route":{"handle":"unknown"},"action":action}),
-            )
-            .unwrap_err();
-            assert!(error.as_str().unwrap().contains("invalid args"), "{error}");
-        }
 
         // These reach the async native function, then fail BEFORE spawning SSH.
         for request in [

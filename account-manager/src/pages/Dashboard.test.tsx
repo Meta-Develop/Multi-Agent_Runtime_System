@@ -720,9 +720,6 @@ describe('Dashboard quota visibility', () => {
     )
     render(<Dashboard />, { wrapper: MemoryRouter })
     expect(screen.getByRole('heading', { name: 'Overview' })).toBeVisible()
-    expect(
-      screen.getByText(/No workspace selected in this window/),
-    ).toBeVisible()
     expect(screen.getByText(/No session observed in this window/)).toBeVisible()
     expect(screen.getByText(/Unknown — load planning questions/)).toBeVisible()
     expect(
@@ -735,9 +732,6 @@ describe('Dashboard quota visibility', () => {
       'href',
       '/accounts',
     )
-    expect(
-      screen.getByRole('link', { name: 'Open Workbench' }),
-    ).toHaveAttribute('href', '/workbench')
     expect(screen.getByRole('link', { name: 'Open Sessions' })).toHaveAttribute(
       'href',
       '/sessions',
@@ -786,9 +780,6 @@ describe('Dashboard quota visibility', () => {
     expect(screen.queryByText(/No accounts are listed/)).not.toBeInTheDocument()
     expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(
-      screen.getByRole('link', { name: 'Open Workbench' }),
-    ).toHaveAttribute('href', '/workbench')
     expect(screen.getByRole('link', { name: 'Open Sessions' })).toHaveAttribute(
       'href',
       '/sessions',
@@ -1170,18 +1161,8 @@ describe('Dashboard quota visibility', () => {
       },
     }
     const value = {
-      workspace: {
-        project: { handle: 'p', name: 'MARS', path: 'C:/code/mars' },
-        tree: {
-          handle: 't',
-          name: 'Daily work',
-          path: 'C:/code/mars/daily',
-          branch: 'daily',
-        },
-      },
       session,
       evidence,
-      setWorkspace: vi.fn(),
       setSession: vi.fn(),
       setEvidence: vi.fn(),
     }
@@ -1192,8 +1173,6 @@ describe('Dashboard quota visibility', () => {
         </OverviewContext.Provider>
       </MemoryRouter>,
     )
-    expect(screen.getByText('Daily work · daily')).toBeVisible()
-    expect(screen.getByText('C:/code/mars/daily')).toBeVisible()
     expect(screen.getByText('Which verification target?')).toBeVisible()
     expect(screen.getByText(/candidate pending; native failed/)).toBeVisible()
     expect(screen.getByText(/Saved service snapshot/)).toHaveTextContent(
