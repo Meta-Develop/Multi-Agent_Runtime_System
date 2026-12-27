@@ -432,7 +432,7 @@ fn update_user_path(_dir: &Path) -> Result<(), String> {
 fn system_tool(relative: &str) -> Result<PathBuf, String> {
     let root = ["SystemRoot", "WINDIR"]
         .iter()
-        .filter_map(|name| std::env::var_os(name))
+        .filter_map(std::env::var_os)
         .map(PathBuf::from)
         .find(|root| root.is_absolute())
         .ok_or_else(|| {
@@ -589,6 +589,7 @@ mod tests {
             self.local_bin().join("mars")
         }
 
+        #[cfg(unix)]
         fn bundled(&self) -> PathBuf {
             fs::canonicalize(self.app_dir.join("mars")).unwrap()
         }
