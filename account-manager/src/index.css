@@ -1,23 +1,28 @@
 @import 'tailwindcss';
 
 /*
- * Design tokens: flat, achromatic precision palette (Linear / Vercel / Zed
- * discipline). Every neutral surface, border and ink has zero chroma, so the
- * light theme reads as porcelain/graphite and the dark theme as carbon.
- * Colour is reserved for real semantics: OK, warning, danger, the restrained
- * focus ring and provider identity. `accent` is the monochrome ink used by
- * primary actions. Light values live in `@theme`; dark values re-assign the
- * same custom properties for the OS preference and for an explicit
- * `data-theme='dark'` (see src/lib/theme.ts).
+ * Design tokens: a near-achromatic, three-tier depth system (Linear / Cursor /
+ * macOS Pro discipline). Chrome (window frame + sidebar) sits recessed behind
+ * the elevated workspace sheet; cards and wells layer on top of the sheet with
+ * crisp hairlines. Colour is reserved for real semantics: OK, warning, danger,
+ * the restrained focus ring and provider identity. `accent` is the monochrome
+ * ink used by primary actions. Light values live in `@theme`; dark values
+ * re-assign the same custom properties for the OS preference and for an
+ * explicit `data-theme='dark'` (see src/lib/theme.ts).
  */
 @theme static {
-  --color-surface: oklch(0.982 0 0);
+  --color-surface: oklch(0.952 0.002 260);
+  --color-surface-chrome: oklch(0.952 0.002 260);
+  --color-surface-sheet: oklch(1 0 0);
   --color-surface-card: oklch(1 0 0);
   --color-surface-elevated: oklch(1 0 0);
-  --color-surface-raised: oklch(0.965 0 0);
-  --color-surface-sunken: oklch(0.945 0 0);
-  --color-border-subtle: oklch(0.922 0 0);
-  --color-border-strong: oklch(0.86 0 0);
+  --color-surface-raised: oklch(0.976 0.002 260);
+  --color-surface-sunken: oklch(0.96 0.002 260);
+  --color-border-subtle: oklch(0.89 0.002 260);
+  --color-border-strong: oklch(0.84 0.002 260);
+  --color-border-sheet: oklch(0.89 0.002 260);
+  --color-nav-active: oklch(1 0 0);
+  --color-nav-active-border: oklch(0.89 0.002 260);
   --color-ink: oklch(0.18 0 0);
   --color-ink-muted: oklch(0.42 0 0);
   --color-ink-subtle: oklch(0.5 0 0);
@@ -34,6 +39,8 @@
   --color-provider-cursor: oklch(0.5 0.19 305);
   --shadow-xs: 0 1px 1px 0 oklch(0 0 0 / 0.03);
   --shadow-sm: 0 1px 2px 0 oklch(0 0 0 / 0.04), 0 0 0 0.5px oklch(0 0 0 / 0.02);
+  --shadow-sheet:
+    0 1px 2px 0 oklch(0 0 0 / 0.05), 0 4px 16px -6px oklch(0 0 0 / 0.08);
   --radius-panel: 0.5rem;
   --radius-control: 0.375rem;
   --font-mono:
@@ -41,16 +48,26 @@
     monospace;
 }
 
+/* Inline chevron used by native selects (stroke colour cannot read tokens). */
+:root {
+  --chevron-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%2371717a' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5 6 7.5l3-3'/%3E%3C/svg%3E");
+}
+
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) {
     color-scheme: dark;
-    --color-surface: oklch(0.15 0 0);
-    --color-surface-card: oklch(0.185 0 0);
-    --color-surface-elevated: oklch(0.215 0 0);
-    --color-surface-raised: oklch(0.13 0 0);
-    --color-surface-sunken: oklch(0.115 0 0);
-    --color-border-subtle: oklch(0.27 0 0);
-    --color-border-strong: oklch(0.37 0 0);
+    --color-surface: oklch(0.12 0.004 260);
+    --color-surface-chrome: oklch(0.12 0.004 260);
+    --color-surface-sheet: oklch(0.158 0.004 260);
+    --color-surface-card: oklch(0.195 0.005 260);
+    --color-surface-elevated: oklch(0.225 0.005 260);
+    --color-surface-raised: oklch(0.178 0.004 260);
+    --color-surface-sunken: oklch(0.138 0.004 260);
+    --color-border-subtle: oklch(1 0 0 / 0.095);
+    --color-border-strong: oklch(1 0 0 / 0.17);
+    --color-border-sheet: oklch(1 0 0 / 0.08);
+    --color-nav-active: oklch(1 0 0 / 0.08);
+    --color-nav-active-border: oklch(1 0 0 / 0.08);
     --color-ink: oklch(0.975 0 0);
     --color-ink-muted: oklch(0.78 0 0);
     --color-ink-subtle: oklch(0.68 0 0);
@@ -68,18 +85,27 @@
     --shadow-xs: 0 1px 1px 0 oklch(0 0 0 / 0.3);
     --shadow-sm:
       0 1px 2px 0 oklch(0 0 0 / 0.35), 0 0 0 0.5px oklch(1 0 0 / 0.03);
+    --shadow-sheet:
+      inset 0 1px 0 oklch(1 0 0 / 0.04), 0 1px 3px 0 oklch(0 0 0 / 0.4),
+      0 8px 24px -8px oklch(0 0 0 / 0.35);
+    --chevron-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23a1a1aa' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5 6 7.5l3-3'/%3E%3C/svg%3E");
   }
 }
 
 :root[data-theme='dark'] {
   color-scheme: dark;
-  --color-surface: oklch(0.15 0 0);
-  --color-surface-card: oklch(0.185 0 0);
-  --color-surface-elevated: oklch(0.215 0 0);
-  --color-surface-raised: oklch(0.13 0 0);
-  --color-surface-sunken: oklch(0.115 0 0);
-  --color-border-subtle: oklch(0.27 0 0);
-  --color-border-strong: oklch(0.37 0 0);
+  --color-surface: oklch(0.12 0.004 260);
+  --color-surface-chrome: oklch(0.12 0.004 260);
+  --color-surface-sheet: oklch(0.158 0.004 260);
+  --color-surface-card: oklch(0.195 0.005 260);
+  --color-surface-elevated: oklch(0.225 0.005 260);
+  --color-surface-raised: oklch(0.178 0.004 260);
+  --color-surface-sunken: oklch(0.138 0.004 260);
+  --color-border-subtle: oklch(1 0 0 / 0.095);
+  --color-border-strong: oklch(1 0 0 / 0.17);
+  --color-border-sheet: oklch(1 0 0 / 0.08);
+  --color-nav-active: oklch(1 0 0 / 0.08);
+  --color-nav-active-border: oklch(1 0 0 / 0.08);
   --color-ink: oklch(0.975 0 0);
   --color-ink-muted: oklch(0.78 0 0);
   --color-ink-subtle: oklch(0.68 0 0);
@@ -96,6 +122,10 @@
   --color-provider-cursor: oklch(0.79 0.12 300);
   --shadow-xs: 0 1px 1px 0 oklch(0 0 0 / 0.3);
   --shadow-sm: 0 1px 2px 0 oklch(0 0 0 / 0.35), 0 0 0 0.5px oklch(1 0 0 / 0.03);
+  --shadow-sheet:
+    inset 0 1px 0 oklch(1 0 0 / 0.04), 0 1px 3px 0 oklch(0 0 0 / 0.4),
+    0 8px 24px -8px oklch(0 0 0 / 0.35);
+  --chevron-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23a1a1aa' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5 6 7.5l3-3'/%3E%3C/svg%3E");
 }
 
 :root[data-theme='light'] {
@@ -142,6 +172,30 @@ body {
   :focus-visible {
     outline: 2px solid var(--color-focus);
     outline-offset: 2px;
+  }
+
+  /*
+   * Programmatic focus targets (the main landmark, status and alert banners)
+   * use tabindex="-1" and are focused from script. Chromium reports those as
+   * :focus-visible, which painted a heavy box around the whole region. Interactive
+   * controls keep their ring; only non-interactive containers are exempt.
+   */
+  :where(
+      div,
+      section,
+      main,
+      article,
+      aside,
+      header,
+      p,
+      h1,
+      h2,
+      h3,
+      h4,
+      ul,
+      ol
+    )[tabindex='-1']:focus-visible {
+    outline: none;
   }
 }
 
@@ -269,7 +323,7 @@ meter::-moz-meter-bar {
   }
 
   .app-canvas {
-    background: var(--color-surface);
+    background: var(--color-surface-sheet);
   }
 
   .app-page {
@@ -450,6 +504,23 @@ meter::-moz-meter-bar {
     opacity: 0.5;
   }
 
+  /* Crisp, uniform chevron instead of the raw platform arrow. */
+  select.field {
+    appearance: none;
+    padding-right: 2rem;
+    background-image: var(--chevron-image);
+    background-repeat: no-repeat;
+    background-position: right 0.625rem center;
+    background-size: 0.75rem 0.75rem;
+    text-overflow: ellipsis;
+  }
+
+  select.field[multiple],
+  select.field[size]:not([size='1']) {
+    padding-right: 0.625rem;
+    background-image: none;
+  }
+
   .panel {
     border: 1px solid var(--color-border-subtle);
     border-radius: var(--radius-panel);
@@ -477,12 +548,13 @@ meter::-moz-meter-bar {
   .notice-danger {
     border-color: color-mix(
       in oklch,
-      var(--color-danger) 38%,
+      var(--color-danger) 25%,
       var(--color-border-subtle)
     );
+    border-left: 3px solid var(--color-danger);
     background: color-mix(
       in oklch,
-      var(--color-danger) 5%,
+      var(--color-danger) 6%,
       var(--color-surface-card)
     );
     color: var(--color-ink);
@@ -491,12 +563,13 @@ meter::-moz-meter-bar {
   .notice-warn {
     border-color: color-mix(
       in oklch,
-      var(--color-warn) 40%,
+      var(--color-warn) 25%,
       var(--color-border-subtle)
     );
+    border-left: 3px solid var(--color-warn);
     background: color-mix(
       in oklch,
-      var(--color-warn) 6%,
+      var(--color-warn) 7%,
       var(--color-surface-card)
     );
   }

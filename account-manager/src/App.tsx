@@ -1,6 +1,8 @@
-import { Outlet } from 'react-router-dom'
+import { Outlet, useLocation } from 'react-router-dom'
 import { createContext, useState, type SetStateAction } from 'react'
+import { Search } from 'lucide-react'
 import Sidebar from '@/components/Sidebar'
+import { CommandPalette } from '@/components/ui'
 import { AccountMutationProvider, MutationNotice } from '@/lib/accountMutation'
 import type {
   SessionRun,
@@ -42,7 +44,48 @@ export const OverviewContext = createContext({
   setEvidence: (_value: SetStateAction<OverviewEvidence | null>) => {},
 })
 
+/** `/` is Overview; every other route slug is its first path segment. */
+function routeSlug(pathname: string): string {
+  return pathname.split('/').find(Boolean) ?? 'overview'
+}
+
+function shortcutLabel(): string {
+  const platform =
+    typeof navigator === 'undefined'
+      ? ''
+      : `${navigator.platform} ${navigator.userAgent}`
+  return /Mac|iPhone|iPad/i.test(platform) ? '⌘K' : 'Ctrl K'
+}
+
+/** Sticky 44px utility strip at the top of the workspace sheet. */
+function TopBar({ onOpenPalette }: { onOpenPalette: () => void }) {
+  const { pathname } = useLocation()
+  return (
+    <div
+      data-slot="top-bar"
+      className="sticky top-0 z-10 flex h-11 shrink-0 items-center justify-between border-b border-border-subtle bg-surface-sheet/90 px-6 backdrop-blur-sm md:px-8"
+    >
+      <span className="truncate font-mono text-xs text-ink-subtle">
+        ~/{routeSlug(pathname)}
+      </span>
+      <button
+        type="button"
+        aria-label="Open command palette"
+        onClick={onOpenPalette}
+        className="inline-flex h-7 items-center gap-2 rounded-control border border-border-subtle bg-surface-raised pr-1.5 pl-2 text-xs text-ink-muted transition-[background-color,border-color,color] duration-120 hover:border-border-strong hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+      >
+        <Search aria-hidden="true" className="size-3.5" />
+        Jump to…
+        <kbd className="rounded-[4px] border border-border-subtle bg-surface-sheet px-1 py-px font-mono text-[10px] leading-3 text-ink-subtle">
+          {shortcutLabel()}
+        </kbd>
+      </button>
+    </div>
+  )
+}
+
 export default function App() {
+  const [paletteOpen, setPaletteOpen] = useState(false)
   const [workspace, setWorkspace] = useState<{
     project: WorkbenchProject
     tree: WorkbenchWorktree
@@ -61,7 +104,7 @@ export default function App() {
       }}
     >
       <AccountMutationProvider>
-        <div className="app-shell flex h-full flex-col bg-surface md:flex-row">
+        <div className="app-shell flex h-full flex-col bg-surface-chrome md:flex-row">
           <a
             className="skip-link"
             href="#main-content"
@@ -76,8 +119,9 @@ export default function App() {
           <main
             id="main-content"
             tabIndex={-1}
-            className="app-canvas min-h-0 min-w-0 flex-1 overflow-y-auto"
+            className="app-canvas min-h-0 min-w-0 flex-1 overflow-y-auto bg-surface-sheet outline-none md:my-2 md:mr-2 md:rounded-[11px] md:border md:border-border-sheet md:shadow-sheet"
           >
+            <TopBar onOpenPalette={() => setPaletteOpen(true)} />
             <div className="app-page">
               <div className="mx-auto w-full max-w-[1440px]">
                 <MutationNotice />
@@ -85,6 +129,7 @@ export default function App() {
               </div>
             </div>
           </main>
+          <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
         </div>
       </AccountMutationProvider>
     </OverviewContext.Provider>

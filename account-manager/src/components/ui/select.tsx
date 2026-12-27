@@ -9,7 +9,7 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(
     <select
       ref={ref}
       data-slot="select"
-      className={cn('field h-8 pr-8', className)}
+      className={cn('field h-8', className)}
       {...props}
     />
   ),

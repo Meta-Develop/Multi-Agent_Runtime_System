@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   CircleDashed,
   FolderGit2,
@@ -200,14 +201,14 @@ export default function Dashboard() {
         actions={
           <>
             <Link
-              className={buttonVariants({ variant: 'default', size: 'sm' })}
+              className={buttonVariants({ variant: 'ghost', size: 'sm' })}
               to="/accounts"
             >
               <Users aria-hidden="true" />
               Open Accounts
             </Link>
             <Link
-              className={buttonVariants({ variant: 'default', size: 'sm' })}
+              className={buttonVariants({ variant: 'ghost', size: 'sm' })}
               to="/workbench"
             >
               <FolderGit2 aria-hidden="true" />
@@ -376,7 +377,7 @@ export default function Dashboard() {
             </p>
           </div>
           <div
-            className="inline-flex items-center gap-px rounded-control border border-border-subtle bg-surface-sunken p-px"
+            className="inline-flex items-center gap-0.5 rounded-[7px] border border-border-subtle bg-surface-sunken p-0.5"
             role="group"
             aria-label="Quota view"
           >
@@ -521,7 +522,11 @@ function WorkOverview() {
       : undefined
   return (
     <div className="mb-4 grid min-w-0 gap-3 lg:grid-cols-2">
-      <Card role="region" aria-labelledby="workspace-heading">
+      <Card
+        role="region"
+        aria-labelledby="workspace-heading"
+        className="flex-1 justify-between"
+      >
         <CardHeader>
           <CardTitle id="workspace-heading">Selected workspace</CardTitle>
           <CardAction>
@@ -530,7 +535,7 @@ function WorkOverview() {
             </Badge>
           </CardAction>
         </CardHeader>
-        <CardContent>
+        <CardContent className="flex-1">
           {workspace ? (
             <dl className="space-y-2.5 text-[13px]">
               <div>
@@ -561,14 +566,21 @@ function WorkOverview() {
             </p>
           )}
         </CardContent>
-        <Link
-          className="inline-block w-fit rounded-sm text-[13px] font-medium text-ink underline decoration-border-strong underline-offset-4 hover:decoration-ink"
-          to="/workbench"
-        >
-          Choose workspace in Workbench
-        </Link>
+        <div className="border-t border-border-subtle pt-3">
+          <Link
+            className="inline-flex items-center gap-1 rounded-sm text-[13px] font-medium text-ink-muted transition-colors hover:text-ink"
+            to="/workbench"
+          >
+            Choose workspace in Workbench
+            <ArrowRight aria-hidden="true" className="size-3.5" />
+          </Link>
+        </div>
       </Card>
-      <Card role="region" aria-labelledby="session-heading">
+      <Card
+        role="region"
+        aria-labelledby="session-heading"
+        className="flex-1 justify-between"
+      >
         <CardHeader>
           <CardTitle id="session-heading">Session progress</CardTitle>
           <CardAction>
@@ -577,7 +589,7 @@ function WorkOverview() {
             </Badge>
           </CardAction>
         </CardHeader>
-        <CardContent>
+        <CardContent className="flex-1">
           {session ? (
             <>
               <p className="font-mono text-xs break-all text-ink-muted">
@@ -683,16 +695,19 @@ function WorkOverview() {
             </p>
           )}
         </CardContent>
-        <Link
-          className="inline-block w-fit rounded-sm text-[13px] font-medium break-all text-ink underline decoration-border-strong underline-offset-4 hover:decoration-ink"
-          to={
-            offeredRun
-              ? `/sessions?run=${encodeURIComponent(offeredRun)}`
-              : '/sessions'
-          }
-        >
-          {offeredRun ? `Open run ${offeredRun}` : 'Open Sessions'}
-        </Link>
+        <div className="border-t border-border-subtle pt-3">
+          <Link
+            className="inline-flex items-center gap-1 rounded-sm text-[13px] font-medium break-all text-ink-muted transition-colors hover:text-ink"
+            to={
+              offeredRun
+                ? `/sessions?run=${encodeURIComponent(offeredRun)}`
+                : '/sessions'
+            }
+          >
+            {offeredRun ? `Open run ${offeredRun}` : 'Open Sessions'}
+            <ArrowRight aria-hidden="true" className="size-3.5 shrink-0" />
+          </Link>
+        </div>
       </Card>
     </div>
   )
@@ -713,7 +728,7 @@ function ViewButton({
     <button
       type="button"
       className={cn(
-        'inline-flex h-6 items-center gap-1.5 rounded-[calc(var(--radius-control)-1px)] border px-2.5 text-[13px] transition-[background-color,color,box-shadow] duration-120 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus',
+        'inline-flex h-6 items-center gap-1.5 rounded-[5px] border px-2.5 text-[13px] transition-[background-color,color,box-shadow] duration-120 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus',
         selected
           ? 'border-border-subtle bg-surface-card font-medium text-ink shadow-xs'
           : 'border-transparent text-ink-muted hover:text-ink',

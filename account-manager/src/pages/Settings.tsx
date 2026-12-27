@@ -29,17 +29,19 @@ export default function Settings() {
       />
       <div className="grid max-w-[880px] gap-4">
         <Card role="region" aria-labelledby="appearance-heading">
-          <CardHeader>
-            <CardTitle id="appearance-heading">Appearance</CardTitle>
-            <CardDescription>
-              Choose how MARS Desktop looks on this device.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle pt-3">
+          <CardContent className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+            <div className="min-w-0">
+              <h2
+                id="appearance-heading"
+                className="text-[13px] leading-5 font-semibold"
+              >
+                Appearance
+              </h2>
+              <p className="text-xs leading-5 text-ink-muted" role="status">
+                {THEME_DESCRIPTION[theme]}
+              </p>
+            </div>
             <ThemeToggle showLabels />
-            <p className="text-[13px] text-ink-muted" role="status">
-              {THEME_DESCRIPTION[theme]}
-            </p>
           </CardContent>
         </Card>
 

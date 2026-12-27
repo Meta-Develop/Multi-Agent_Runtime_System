@@ -823,7 +823,7 @@ function SessionsPage({
           ref={errorFocus}
           tabIndex={-1}
           variant="danger"
-          className="mb-4"
+          className="mb-4 focus:outline-none focus-visible:outline-none"
           role="alert"
         >
           <CircleAlert />
@@ -945,7 +945,7 @@ function SessionsPage({
           >
             <h2
               id="start-session"
-              className="text-sm font-semibold tracking-tight"
+              className="text-[15px] leading-6 font-semibold tracking-[-0.01em]"
             >
               Start a session
             </h2>
@@ -975,7 +975,7 @@ function SessionsPage({
                   ))}
                 </select>
               </label>
-              <p className="text-sm text-ink-muted">
+              <p className="text-xs leading-relaxed text-ink-subtle">
                 {template?.description ?? 'Use the ordinary Sessions inputs.'} A
                 template is reusable; each deliberate Start session creates a
                 normal MARS run instance. The selected route owns the configured
@@ -983,11 +983,14 @@ function SessionsPage({
                 and acceptance remain in this run.
               </p>
               {template?.guidance && (
-                <p className="text-sm" aria-label="Template instructions">
+                <p
+                  className="text-[13px] leading-relaxed"
+                  aria-label="Template instructions"
+                >
                   {template.guidance}
                 </p>
               )}
-              <p className="text-xs text-ink-muted">
+              <p className="text-xs leading-relaxed text-ink-subtle">
                 Only the template choice can be remembered in app storage
                 outside the target repository. Goals and issue inputs are not
                 template preferences. Pending starts use normal session
@@ -1345,7 +1348,7 @@ function SessionsPage({
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
             <h2
               id="remote-sessions"
-              className="text-sm font-semibold tracking-tight"
+              className="text-[15px] leading-6 font-semibold tracking-[-0.01em]"
             >
               Workbench sessions
             </h2>
@@ -1383,12 +1386,12 @@ function SessionsPage({
               </p>
             )}
           </div>
-          <p className="mt-2 text-sm text-ink-muted">
+          <p className="text-xs leading-relaxed text-ink-subtle">
             Run instances · Select the real run to inspect its attempts and
             acceptance. A failed attempt stays attached to that run.
           </p>
           {observedAt && (
-            <p className="mt-2 text-xs text-ink-muted">
+            <p className="text-xs leading-relaxed text-ink-subtle">
               Last observed locally:{' '}
               <time dateTime={observedAt}>
                 {new Date(observedAt).toLocaleString()}
@@ -1415,7 +1418,7 @@ function SessionsPage({
               }
             }}
           >
-            <label className="min-w-0 flex-1 text-sm">
+            <label className="min-w-0 flex-1 text-xs font-medium text-ink-muted">
               Run ID
               <input
                 className="field mt-1"

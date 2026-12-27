@@ -195,7 +195,7 @@ export default function Analytics() {
           aria-labelledby="analytics-runtime-heading"
           className="panel p-4"
         >
-          <div className="flex items-start justify-between gap-2">
+          <div className="flex items-start justify-between gap-2 border-b border-border-subtle bg-surface-sunken/40 px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[7px]">
             <div>
               <h2
                 id="analytics-runtime-heading"
@@ -288,16 +288,18 @@ export default function Analytics() {
           aria-labelledby="analytics-outcomes-heading"
           className="panel p-4"
         >
-          <h2
-            id="analytics-outcomes-heading"
-            className="text-[13px] font-semibold text-ink"
-          >
-            Run &amp; Independent Review Outcomes
-          </h2>
-          <p className="mt-0.5 text-xs text-ink-muted">
-            Confirmed report success is separated from unconfirmed exits and
-            unqualified or procedural reviews.
-          </p>
+          <div className="border-b border-border-subtle bg-surface-sunken/40 px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[7px]">
+            <h2
+              id="analytics-outcomes-heading"
+              className="text-[13px] font-semibold text-ink"
+            >
+              Run &amp; Independent Review Outcomes
+            </h2>
+            <p className="mt-0.5 text-xs text-ink-muted">
+              Confirmed report success is separated from unconfirmed exits and
+              unqualified or procedural reviews.
+            </p>
+          </div>
 
           {runsLoading ? (
             <p className="mt-4 text-[13px] text-ink-muted" role="status">
@@ -387,7 +389,7 @@ export default function Analytics() {
           aria-labelledby="analytics-model-heading"
           className="panel p-4"
         >
-          <div className="flex items-start justify-between gap-2">
+          <div className="flex items-start justify-between gap-2 border-b border-border-subtle bg-surface-sunken/40 px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[7px]">
             <div>
               <h2
                 id="analytics-model-heading"
@@ -491,16 +493,18 @@ export default function Analytics() {
         </section>
 
         <section aria-labelledby="analytics-cost-heading" className="panel p-4">
-          <h2
-            id="analytics-cost-heading"
-            className="text-[13px] font-semibold text-ink"
-          >
-            API-Equivalent Cost &amp; Token Usage
-          </h2>
-          <p className="mt-0.5 text-xs text-ink-muted">
-            Run-level totals reflect reported finalized figures only; withheld
-            aggregate costs are never reconstructed from role rows.
-          </p>
+          <div className="border-b border-border-subtle bg-surface-sunken/40 px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[7px]">
+            <h2
+              id="analytics-cost-heading"
+              className="text-[13px] font-semibold text-ink"
+            >
+              API-Equivalent Cost &amp; Token Usage
+            </h2>
+            <p className="mt-0.5 text-xs text-ink-muted">
+              Run-level totals reflect reported finalized figures only; withheld
+              aggregate costs are never reconstructed from role rows.
+            </p>
+          </div>
 
           {runsLoading ? (
             <p className="mt-4 text-[13px] text-ink-muted" role="status">
@@ -589,7 +593,7 @@ export default function Analytics() {
 
       {/* Contract Quota Utilization & Reset Timing */}
       <section aria-labelledby="analytics-quota-heading" className="panel p-4">
-        <div className="flex items-start justify-between gap-2">
+        <div className="flex items-start justify-between gap-2 border-b border-border-subtle bg-surface-sunken/40 px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[7px]">
           <div>
             <h2
               id="analytics-quota-heading"

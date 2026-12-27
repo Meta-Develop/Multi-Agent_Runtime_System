@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import InitialMark from '@/components/InitialMark'
 import PageHeader from '@/components/PageHeader'
+import { Button } from '@/components/ui'
 import {
   CLI_LOGIN_DISCLOSURE,
   HOST_SETUP_GUIDES,
@@ -13,6 +14,56 @@ import {
 } from '@/lib/onboarding'
 import { listProviders } from '@/lib/tauri'
 import type { ProviderDescriptor } from '@/types'
+
+type CopyFeedback = 'copied' | 'failed' | undefined
+
+function StepPill({ index }: { index: number }) {
+  return (
+    <span
+      aria-hidden="true"
+      className="mt-px inline-flex size-5 shrink-0 items-center justify-center rounded-full border border-border-subtle bg-surface-sunken font-mono text-[11px] leading-none text-ink-muted tabular-nums"
+    >
+      {index}
+    </span>
+  )
+}
+
+/** Recessed monospace command bar with a right-aligned Copy action. */
+function CommandBar({
+  command,
+  feedback,
+  onCopy,
+}: {
+  command: string
+  feedback: CopyFeedback
+  onCopy: () => void
+}) {
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between gap-3 rounded-control border border-border-subtle bg-surface-sunken px-3 py-2">
+        <div className="flex min-w-0 flex-1 items-baseline gap-2">
+          <span
+            aria-hidden="true"
+            className="font-mono text-xs text-ink-subtle select-none"
+          >
+            $
+          </span>
+          <code className="min-w-0 font-mono text-xs break-all text-ink">
+            {command}
+          </code>
+        </div>
+        <Button size="xs" onClick={onCopy}>
+          {feedback === 'copied' ? 'Copied' : 'Copy'}
+        </Button>
+      </div>
+      {feedback === 'failed' && (
+        <p className="text-xs text-warn" role="status">
+          Clipboard unavailable; copy the command manually.
+        </p>
+      )}
+    </div>
+  )
+}
 
 const PLATFORMS: readonly HostPlatform[] = ['macos', 'windows', 'linux']
 
@@ -177,27 +228,55 @@ export default function Providers() {
             >
               Additional Supported CLI Runtimes
             </h2>
-            <div className="mt-2 space-y-1 text-ink-muted">
+            <div className="mt-3 space-y-3 text-ink-muted">
               <p className="font-medium text-ink">
-                Antigravity CLI (<code className="font-mono">agy</code>)
+                Antigravity CLI (
+                <code className="rounded-[4px] border border-border-subtle bg-surface-sunken px-1 py-px font-mono">
+                  agy
+                </code>
+                )
               </p>
-              {antigravity.cliInstallCommand && (
-                <p>
-                  Install:{' '}
-                  <code className="font-mono text-ink">
-                    {antigravity.cliInstallCommand}
-                  </code>
-                </p>
+              <ol className="space-y-3">
+                {antigravity.cliInstallCommand && (
+                  <li className="flex items-start gap-3">
+                    <StepPill index={1} />
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <p className="font-medium text-ink">Install</p>
+                      <CommandBar
+                        command={antigravity.cliInstallCommand}
+                        feedback={copyFeedback['agy-install']}
+                        onCopy={() => {
+                          void handleCopy(
+                            'agy-install',
+                            antigravity.cliInstallCommand!,
+                          )
+                        }}
+                      />
+                    </div>
+                  </li>
+                )}
+                {antigravity.cliLoginCommand && (
+                  <li className="flex items-start gap-3">
+                    <StepPill index={antigravity.cliInstallCommand ? 2 : 1} />
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <p className="font-medium text-ink">CLI sign-in</p>
+                      <CommandBar
+                        command={antigravity.cliLoginCommand}
+                        feedback={copyFeedback['agy-login']}
+                        onCopy={() => {
+                          void handleCopy(
+                            'agy-login',
+                            antigravity.cliLoginCommand!,
+                          )
+                        }}
+                      />
+                    </div>
+                  </li>
+                )}
+              </ol>
+              {antigravity.note && (
+                <p className="leading-relaxed">{antigravity.note}</p>
               )}
-              {antigravity.cliLoginCommand && (
-                <p>
-                  CLI sign-in:{' '}
-                  <code className="font-mono text-ink">
-                    {antigravity.cliLoginCommand}
-                  </code>
-                </p>
-              )}
-              {antigravity.note && <p>{antigravity.note}</p>}
             </div>
           </section>
         )
@@ -255,37 +334,27 @@ export default function Providers() {
           className="mt-4 space-y-3"
         >
           <p className="text-xs text-ink-muted">{guide.summary}</p>
-          <ol className="list-decimal space-y-3 pl-5 text-[13px] marker:text-ink-subtle marker:tabular-nums">
-            {guide.steps.map((step) => {
-              const feedback = copyFeedback[step.id]
-              return (
-                <li key={step.id} className="space-y-1">
+          <ol className="space-y-4 text-[13px]">
+            {guide.steps.map((step, index) => (
+              <li key={step.id} className="flex items-start gap-3">
+                <StepPill index={index + 1} />
+                <div className="min-w-0 flex-1 space-y-1.5">
                   <p className="font-medium text-ink">{step.title}</p>
                   {step.command !== null && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <code className="rounded-control border border-border-subtle bg-surface-sunken px-2 py-1 font-mono text-xs text-ink">
-                        {step.command}
-                      </code>
-                      <button
-                        type="button"
-                        className="btn text-xs"
-                        onClick={() => {
-                          void handleCopy(step.id, step.command!)
-                        }}
-                      >
-                        {feedback === 'copied' ? 'Copied' : 'Copy'}
-                      </button>
-                      {feedback === 'failed' && (
-                        <span className="text-xs text-warn" role="status">
-                          Clipboard unavailable; copy the command manually.
-                        </span>
-                      )}
-                    </div>
+                    <CommandBar
+                      command={step.command}
+                      feedback={copyFeedback[step.id]}
+                      onCopy={() => {
+                        void handleCopy(step.id, step.command!)
+                      }}
+                    />
                   )}
-                  <p className="text-xs text-ink-muted">{step.detail}</p>
-                </li>
-              )
-            })}
+                  <p className="text-xs leading-relaxed text-ink-muted">
+                    {step.detail}
+                  </p>
+                </div>
+              </li>
+            ))}
           </ol>
         </div>
       </section>

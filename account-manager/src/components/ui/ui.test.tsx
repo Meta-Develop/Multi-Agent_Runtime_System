@@ -1,6 +1,8 @@
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { Inbox } from 'lucide-react'
+import { useState } from 'react'
+import { MemoryRouter, useLocation } from 'react-router-dom'
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
   Alert,
@@ -13,6 +15,7 @@ import {
   CardDescription,
   CardHeader,
   CardTitle,
+  CommandPalette,
   EmptyState,
   Input,
   Select,
@@ -139,5 +142,164 @@ describe('ThemeToggle', () => {
     await user.click(nth('System', 1))
     expect(pressed('System')).toEqual(['true', 'true'])
     expect(pressed('Dark')).toEqual(['false', 'false'])
+  })
+})
+
+function PaletteHarness() {
+  const [open, setOpen] = useState(false)
+  const { pathname } = useLocation()
+  return (
+    <>
+      <button type="button" onClick={() => setOpen(true)}>
+        Launcher
+      </button>
+      <output aria-label="Current path">{pathname}</output>
+      <CommandPalette open={open} onOpenChange={setOpen} />
+    </>
+  )
+}
+
+function renderPalette() {
+  return render(
+    <MemoryRouter initialEntries={['/']}>
+      <PaletteHarness />
+    </MemoryRouter>,
+  )
+}
+
+describe('CommandPalette', () => {
+  beforeEach(() => {
+    window.localStorage.clear()
+    document.documentElement.removeAttribute('data-theme')
+  })
+
+  it('opens with Ctrl+K and Meta+K and closes with Escape, restoring focus', async () => {
+    const user = userEvent.setup()
+    renderPalette()
+    const launcher = screen.getByRole('button', { name: 'Launcher' })
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+
+    launcher.focus()
+    await user.keyboard('{Control>}k{/Control}')
+    expect(
+      screen.getByRole('dialog', { name: 'Command palette' }),
+    ).toBeVisible()
+    expect(
+      screen.getByRole('combobox', { name: 'Search commands' }),
+    ).toHaveFocus()
+
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(launcher).toHaveFocus()
+
+    await user.keyboard('{Meta>}k{/Meta}')
+    expect(screen.getByRole('dialog')).toBeVisible()
+    await user.keyboard('{Control>}k{/Control}')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('lists all nine routes and the theme commands', async () => {
+    const user = userEvent.setup()
+    renderPalette()
+    await user.click(screen.getByRole('button', { name: 'Launcher' }))
+    const names = screen
+      .getAllByRole('option')
+      .map((option) => option.querySelector('span')?.textContent)
+    expect(names).toEqual([
+      'Overview',
+      'Workbench',
+      'Sessions',
+      'Analytics',
+      'Accounts',
+      'Providers',
+      'Relay',
+      'Router',
+      'Settings',
+      'Theme: System',
+      'Theme: Light',
+      'Theme: Dark',
+    ])
+  })
+
+  it('filters commands as you type and reports an empty state', async () => {
+    const user = userEvent.setup()
+    renderPalette()
+    await user.click(screen.getByRole('button', { name: 'Launcher' }))
+    const input = screen.getByRole('combobox', { name: 'Search commands' })
+    await user.type(input, 'providers')
+    const options = screen.getAllByRole('option')
+    expect(options).toHaveLength(1)
+    expect(within(options[0]!).getByText('Providers')).toBeVisible()
+
+    await user.clear(input)
+    await user.type(input, 'zzzz-nothing')
+    expect(screen.queryAllByRole('option')).toHaveLength(0)
+    expect(screen.getByText('No matching commands.')).toBeVisible()
+  })
+
+  it('navigates with arrow keys and Enter, then closes', async () => {
+    const user = userEvent.setup()
+    renderPalette()
+    await user.click(screen.getByRole('button', { name: 'Launcher' }))
+    const input = screen.getByRole('combobox', { name: 'Search commands' })
+    expect(screen.getAllByRole('option')[0]).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+
+    await user.keyboard('{ArrowDown}{ArrowDown}')
+    const active = screen
+      .getAllByRole('option')
+      .find((option) => option.getAttribute('aria-selected') === 'true')
+    expect(active).toHaveTextContent('Sessions')
+    expect(input).toHaveAttribute('aria-activedescendant', active!.id)
+
+    await user.keyboard('{ArrowUp}')
+    await user.keyboard('{Enter}')
+    expect(screen.getByLabelText('Current path')).toHaveTextContent(
+      '/workbench',
+    )
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('selects with the mouse and navigates on click', async () => {
+    const user = userEvent.setup()
+    renderPalette()
+    await user.click(screen.getByRole('button', { name: 'Launcher' }))
+    const settings = screen.getByRole('option', { name: /Settings/ })
+    await user.hover(settings)
+    expect(settings).toHaveAttribute('aria-selected', 'true')
+    await user.click(settings)
+    expect(screen.getByLabelText('Current path')).toHaveTextContent('/settings')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('switches the theme from the palette', async () => {
+    const user = userEvent.setup()
+    renderPalette()
+    await user.click(screen.getByRole('button', { name: 'Launcher' }))
+    await user.type(
+      screen.getByRole('combobox', { name: 'Search commands' }),
+      'theme dark',
+    )
+    await user.keyboard('{Enter}')
+    expect(document.documentElement).toHaveAttribute('data-theme', 'dark')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Launcher' }))
+    await user.click(screen.getByRole('option', { name: /Theme: System/ }))
+    expect(document.documentElement).not.toHaveAttribute('data-theme')
+  })
+
+  it('closes when the backdrop is pressed and keeps Tab inside', async () => {
+    const user = userEvent.setup()
+    renderPalette()
+    await user.click(screen.getByRole('button', { name: 'Launcher' }))
+    await user.tab()
+    expect(
+      screen.getByRole('combobox', { name: 'Search commands' }),
+    ).toHaveFocus()
+    await user.click(screen.getByRole('dialog').parentElement!)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 })

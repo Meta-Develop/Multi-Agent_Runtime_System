@@ -3,14 +3,15 @@ import { forwardRef, type HTMLAttributes } from 'react'
 import { cn } from '@/lib/utils'
 
 export const alertVariants = cva(
-  'relative grid w-full grid-cols-[0_minmax(0,1fr)] items-start gap-y-0.5 rounded-control border px-3.5 py-3 text-[13px] has-[>svg]:grid-cols-[1rem_minmax(0,1fr)] has-[>svg]:gap-x-2.5 [&>svg]:size-4 [&>svg]:translate-y-px [&>svg]:text-current',
+  'relative grid w-full grid-cols-[0_minmax(0,1fr)] items-start gap-y-0.5 rounded-control border px-3.5 py-3 text-[13px] outline-none has-[>svg]:grid-cols-[1rem_minmax(0,1fr)] has-[>svg]:gap-x-2.5 [&>svg]:size-4 [&>svg]:translate-y-px [&>svg]:text-current',
   {
     variants: {
       variant: {
         default: 'border-border-subtle bg-surface-card text-ink',
-        warn: 'border-warn/35 bg-warn/6 text-ink [&>svg]:text-warn',
-        danger: 'border-danger/35 bg-danger/5 text-ink [&>svg]:text-danger',
-        ok: 'border-ok/30 bg-ok/6 text-ink [&>svg]:text-ok',
+        warn: 'border-warn/25 border-l-[3px] border-l-warn bg-warn/[0.07] text-ink [&>svg]:text-warn',
+        danger:
+          'border-danger/25 border-l-[3px] border-l-danger bg-danger/[0.06] text-ink [&>svg]:text-danger',
+        ok: 'border-ok/25 border-l-[3px] border-l-ok bg-ok/[0.07] text-ink [&>svg]:text-ok',
       },
     },
     defaultVariants: { variant: 'default' },

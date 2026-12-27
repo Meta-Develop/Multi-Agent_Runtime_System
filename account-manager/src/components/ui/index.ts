@@ -10,6 +10,8 @@ export {
   CardHeader,
   CardTitle,
 } from './card'
+export { CommandPalette, PALETTE_COMMANDS } from './command-palette'
+export type { CommandPaletteProps } from './command-palette'
 export { EmptyState } from './empty-state'
 export { Input } from './input'
 export { Select } from './select'
