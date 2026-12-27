@@ -6992,3 +6992,32 @@ fn subscription_wins_exact_score_ties_over_other_pool_kinds() -> anyhow::Result<
     );
     Ok(())
 }
+
+#[test]
+fn subscription_execution_cost_applies_reset_horizon_once_and_fails_safe() -> anyhow::Result<()> {
+    let mut sub = configured_pool("vibe", Some(PoolKind::SubscriptionIncluded), true);
+    sub.entitlement_remaining_units = 50;
+    sub.reset_remaining_basis_points = None;
+    assert_eq!(
+        super::selector::effective_pool_execution_cost_microunits(100_000, Some(&sub))?,
+        50_000
+    );
+    sub.reset_remaining_basis_points = Some(5_000);
+    assert_eq!(
+        super::selector::effective_pool_execution_cost_microunits(100_000, Some(&sub))?,
+        25_000
+    );
+    let mut exhausted = sub.clone();
+    exhausted.exhausted = true;
+    assert_eq!(
+        super::selector::effective_pool_execution_cost_microunits(100_000, Some(&exhausted))?,
+        100_000
+    );
+    let mut empty = sub;
+    empty.entitlement_remaining_units = 0;
+    assert_eq!(
+        super::selector::effective_pool_execution_cost_microunits(100_000, Some(&empty))?,
+        100_000
+    );
+    Ok(())
+}

@@ -2548,6 +2548,10 @@ fn automatic_choice(
             .max_by(|left, right| {
                 prior_strength(input, left)
                     .cmp(&prior_strength(input, right))
+                    .then_with(|| {
+                        billing_pool_preference_rank(input, &right.candidate)
+                            .cmp(&billing_pool_preference_rank(input, &left.candidate))
+                    })
                     .then_with(|| right.candidate.cmp(&left.candidate))
             })
         {
@@ -2908,7 +2912,7 @@ fn is_windowed_subscription_pool(pool: &RuntimePoolState) -> bool {
 /// execution cost by `reset_remaining_basis_points` so imminent resets prefer the
 /// highest-quality model inside that expiring subscription rather than downgrading
 /// to a weaker sibling.
-fn effective_pool_execution_cost_microunits(
+pub(super) fn effective_pool_execution_cost_microunits(
     raw_api_cost: u64,
     pool: Option<&RuntimePoolState>,
 ) -> Result<u64, SelectionError> {
@@ -2916,11 +2920,11 @@ fn effective_pool_execution_cost_microunits(
         return Ok(raw_api_cost);
     };
     // An unexhausted SubscriptionIncluded pool with remaining capacity is a
-    // sunk entitlement: its marginal execution cost shrinks with the effective
-    // usage scarcity headroom (pool pressure and entitlement scarcity), so a
-    // fresh subscription is nearly free while a nearly spent one approaches
-    // the raw metered price. A known reset horizon combines with that
-    // scarcity the same way pressure and entitlement scarcity already do.
+    // sunk entitlement: its marginal execution cost scales with the effective
+    // usage scarcity (pool pressure and entitlement scarcity, each of which
+    // already incorporates reset_remaining_basis_points once). A pool with
+    // headroom stays cheaper than metered cash cost and rises to the raw price
+    // as quota tightens or exhausts.
     if pool.pool_kind == Some(PoolKind::SubscriptionIncluded)
         && !pool.exhausted
         && !(pool.entitlement_bounded && pool.entitlement_remaining_units == 0)
@@ -2928,15 +2932,9 @@ fn effective_pool_execution_cost_microunits(
         let usage_scarcity_bp = effective_pool_pressure_bp(pool)
             .max(effective_entitlement_scarcity_bp(pool)?)
             .min(10_000);
-        let combined_bp = match pool.reset_remaining_basis_points {
-            Some(reset_bp) => ((u128::from(usage_scarcity_bp) * u128::from(reset_bp.min(10_000)))
-                / 10_000)
-                .min(10_000) as u16,
-            None => usage_scarcity_bp,
-        };
         return scale_basis_points(
             raw_api_cost,
-            combined_bp,
+            usage_scarcity_bp,
             "subscription-included execution cost",
         );
     }
