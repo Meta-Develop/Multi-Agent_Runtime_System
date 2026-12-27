@@ -287,6 +287,17 @@ identity is the one recorded at compile time.
 Enforcement of a repository minimum or required orchestrator version stays
 deferred and is not part of this identity surface.
 
+### Unsigned CLI release staging
+
+Run [MARS CLI Unsigned Release Staging](../.github/workflows/mars-cli-release.yml)
+manually with `workflow_dispatch`. The optional `release_tag` must match `v`
+followed by the package version in `Cargo.toml`. Each run checks the binary's
+version and clean source revision against the selected commit, then uploads
+unsigned archives for Linux x86_64 and macOS arm64 (`.tar.gz`) and Windows
+x86_64 (`.zip`). Each artifact includes a verified `SHA256SUMS` beside the
+archive. The archive contains the CLI, license, README, and
+`staging-receipt.json`. The workflow does not publish a release.
+
 ## macOS embedded Linux VM distribution (Phase 5v-a contracts)
 
 The embedded macOS containment architecture runs one headless,

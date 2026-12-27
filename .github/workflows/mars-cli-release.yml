@@ -1,0 +1,151 @@
+name: MARS CLI Unsigned Release Staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional expected tag (vX.Y.Z) to check against Cargo.toml
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mars-cli-release-staging-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Refuse signing credentials in preflight
+        run: |
+          if compgen -e | LC_ALL=C grep -E '^(APPLE_|TAURI_SIGNING_|WINDOWS_SIGNING_|GPG_)' >/dev/null; then
+            echo 'Unsigned staging job must not receive signing variables' >&2
+            exit 1
+          fi
+      - name: Verify repository portability
+        run: python3 -I -B scripts/ci/check_repository_portability.py
+      - name: Check optional release tag
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          python3 -I -B - <<'PY'
+          import os
+          import tomllib
+
+          with open("Cargo.toml", "rb") as manifest:
+              expected = "v" + tomllib.load(manifest)["package"]["version"]
+          if os.environ["RELEASE_TAG"] not in ("", expected):
+              raise SystemExit(f"Expected release tag {expected}")
+          PY
+
+  stage-cli:
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-14
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+    env:
+      TARGET: ${{ matrix.target }}
+      PYTHON: ${{ matrix.os == 'windows-latest' && 'python' || 'python3' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Refuse signing credentials in unsigned staging
+        run: |
+          if compgen -e | LC_ALL=C grep -E '^(APPLE_|TAURI_SIGNING_|WINDOWS_SIGNING_|GPG_)' >/dev/null; then
+            echo 'Unsigned staging job must not receive signing variables' >&2
+            exit 1
+          fi
+      - name: Install Linux build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdbus-1-dev
+      - name: Install repository Rust toolchain and build CLI
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+          cargo build --locked --release --bin mars --target "$TARGET"
+      - name: Verify CLI identity and package unsigned archive
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          "$PYTHON" -I -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import tomllib
+
+          target = os.environ["TARGET"]
+          commit = os.environ["GITHUB_SHA"]
+          binary = Path("target", target, "release", "mars.exe" if os.name == "nt" else "mars")
+          with open("Cargo.toml", "rb") as manifest:
+              version = tomllib.load(manifest)["package"]["version"]
+          lines = subprocess.check_output([binary, "--version"], text=True).splitlines()
+          if not re.fullmatch(r"[0-9a-f]{40}", commit) or lines != [
+              f"mars {version}",
+              f"package_version={version}",
+              f"source_revision={commit}",
+              "source_state=clean",
+          ]:
+              raise SystemExit(f"Unexpected mars --version output: {lines!r}")
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          payload = root / "mars-cli"
+          stage = root / "mars-cli-staging"
+          payload.mkdir()
+          stage.mkdir()
+          for source in (binary, "LICENSE", "README.md"):
+              shutil.copy2(source, payload)
+          receipt = {
+              "schema_version": 1,
+              "component": "mars-cli",
+              "target": target,
+              "source_commit": commit,
+              "signed": False,
+              "published": False,
+          }
+          (payload / "staging-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          fmt = {"tar.gz": "gztar", "zip": "zip"}[os.environ["ARCHIVE"]]
+          shutil.make_archive(str(stage / f"mars-{version}-{target}"), fmt, payload)
+          PY
+      - name: Generate and verify SHA256SUMS
+        run: |
+          stage="$RUNNER_TEMP/mars-cli-staging"
+          "$PYTHON" -I -B scripts/ci/verify_workbench_release.py generate-checksums --dir "$stage" --output SHA256SUMS
+          "$PYTHON" -I -B scripts/ci/verify_workbench_release.py verify-checksums --dir "$stage" --manifest SHA256SUMS
+      - name: Upload unsigned CLI archive and checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staging-mars-cli-${{ matrix.target }}
+          path: ${{ runner.temp }}/mars-cli-staging
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
