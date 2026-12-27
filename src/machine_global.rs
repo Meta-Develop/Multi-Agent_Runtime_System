@@ -1219,6 +1219,12 @@ impl MachineGlobalStore {
                             .targets
                             .iter()
                             .any(|target| target.state == RetentionTargetState::Quarantined)
+                        && operation.targets.iter().all(|target| {
+                            matches!(
+                                target.state,
+                                RetentionTargetState::Quarantined | RetentionTargetState::Purged
+                            )
+                        })
                 })
                 .map(|operation| (operation.id, operation.token))
                 .collect::<Vec<_>>()
