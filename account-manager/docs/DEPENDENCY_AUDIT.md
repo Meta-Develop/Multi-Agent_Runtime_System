@@ -41,11 +41,11 @@ checker passes such an exception only to `cargo audit` and requires it to be
 absent from the deny ignore list, so `cargo deny` fails if a dependency later
 enables it.
 
-| Advisory                                                                   | Exact package            | Constraint and removal condition                                                                     |
-| -------------------------------------------------------------------------- | ------------------------ | ---------------------------------------------------------------------------------------------------- |
-| [RUSTSEC-2024-0370](https://rustsec.org/advisories/RUSTSEC-2024-0370.html) | `proc-macro-error` 1.0.4 | Build-time dependency of GTK3/glib macros. Remove when Tauri drops this macro stack.                 |
-| [RUSTSEC-2024-0429](https://rustsec.org/advisories/RUSTSEC-2024-0429.html) | `glib` 0.18.5            | GTK3 0.18 cannot use patched glib >=0.20. Remove when Tauri supports compatible patched bindings.    |
-| [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) | `chrono` 0.4.45          | Unmaintained, no patched release. Lockfile-only via serde_with weak features; never compiled.        |
+| Advisory                                                                   | Exact package            | Constraint and removal condition                                                                  |
+| -------------------------------------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------- |
+| [RUSTSEC-2024-0370](https://rustsec.org/advisories/RUSTSEC-2024-0370.html) | `proc-macro-error` 1.0.4 | Build-time dependency of GTK3/glib macros. Remove when Tauri drops this macro stack.              |
+| [RUSTSEC-2024-0429](https://rustsec.org/advisories/RUSTSEC-2024-0429.html) | `glib` 0.18.5            | GTK3 0.18 cannot use patched glib >=0.20. Remove when Tauri supports compatible patched bindings. |
+| [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) | `chrono` 0.4.45          | Unmaintained, no patched release. Lockfile-only via serde_with weak features; never compiled.     |
 
 Source inspection found no `VariantStrIter` or `array_iter_str` call in the
 application or inspected resolved GTK/Tauri dependents. This is a call-site
