@@ -6742,18 +6742,12 @@ fn observed_quota_pressure_and_reset_basis_points_at(
             &snapshot.captured_at,
             now_unix_secs,
         ) {
-            if let (Some(resets_at), Some(window_secs)) = (
-                snapshot
-                    .resets_at
-                    .as_deref()
-                    .and_then(parse_quota_rfc3339_seconds),
-                window_secs,
-            ) {
-                if resets_at <= now_unix_secs {
-                    max_expired_window_secs = Some(
-                        max_expired_window_secs.map_or(window_secs, |cur| cur.max(window_secs)),
-                    );
-                }
+            // Any stale window (expired reset or resetless and too old) proves
+            // its horizon renewed or is unknown, so it suppresses burn-down
+            // anchored to a shorter window.
+            if let Some(window_secs) = window_secs {
+                max_expired_window_secs =
+                    Some(max_expired_window_secs.map_or(window_secs, |cur| cur.max(window_secs)));
             }
             continue;
         }
@@ -6789,9 +6783,16 @@ fn observed_quota_pressure_and_reset_basis_points_at(
     {
         return Some((10_000, latest_exhausted.reset_bp));
     }
-    let longest = fresh
-        .iter()
-        .max_by_key(|window| (window.window_secs, window.reset_bp.unwrap_or(u16::MAX)))?;
+    // Break window-length ties on the most constrained window so a scarce
+    // sibling bucket (for example `codex:7d` beside `codex_mini:7d`) is never
+    // hidden behind a fresher one.
+    let longest = fresh.iter().max_by_key(|window| {
+        (
+            window.window_secs,
+            std::cmp::Reverse(window.remaining_bp),
+            window.reset_bp.unwrap_or(u16::MAX),
+        )
+    })?;
     let tightest = fresh.iter().min_by_key(|window| {
         (
             window.remaining_bp,
@@ -6801,29 +6802,23 @@ fn observed_quota_pressure_and_reset_basis_points_at(
     })?;
     let longer_window_expired = max_expired_window_secs
         .is_some_and(|expired| longest.window_secs.is_none_or(|active| expired > active));
-    if tightest.remaining_bp < 1_000 {
+    // Pressure is always the tightest active window's, so no scarce bucket is
+    // masked. Only the reset horizon is anchored to the longest window so an
+    // expiring weekly surplus is burned down while an already-renewed longer
+    // window never lets a short one trigger it.
+    let reset_bp = if longer_window_expired {
+        None
+    } else if tightest.remaining_bp < 1_000 {
         // A critically tight short window dominates; its reset horizon is
         // clamped to the longest window's so it cannot trigger false burn-down.
-        let reset_bp = if longer_window_expired {
-            None
-        } else {
-            tightest
-                .reset_bp
-                .zip(longest.reset_bp)
-                .map(|(tight, long)| tight.max(long))
-        };
-        Some((tightest.raw_bp, reset_bp))
+        tightest
+            .reset_bp
+            .zip(longest.reset_bp)
+            .map(|(tight, long)| tight.max(long))
     } else {
-        // Every active window has headroom: the longest window anchors pressure
-        // and reset so an expiring weekly surplus is burned down, while an
-        // already-renewed longer window never lets a short one trigger it.
-        let reset_bp = if longer_window_expired {
-            None
-        } else {
-            longest.reset_bp
-        };
-        Some((longest.raw_bp, reset_bp))
-    }
+        longest.reset_bp
+    };
+    Some((10_000 - tightest.remaining_bp, reset_bp))
 }
 
 #[cfg(test)]
@@ -7274,6 +7269,9 @@ fn antigravity_usage_now_unix_secs(
     live_usage_now_unix_secs(usage.observed_at_unix_millis)
 }
 
+const LIVE_USAGE_FAILOVER_PROVENANCE: &str =
+    "advertised runtime catalogs participate in selection; launch uses the selected pair";
+
 /// Runtime-neutral collapse of a live subscription usage summary.
 struct LiveUsageSummary {
     remaining_basis_points: u16,
@@ -7294,6 +7292,33 @@ fn live_usage_pool_state(
     observation_revision: String,
     admission_provenance: &str,
 ) -> RuntimePoolState {
+    // Subscription allowance is spent but paid overage (Claude `extra_usage`,
+    // Vibe pay-as-you-go, Codex credits) keeps the runtime usable. Model it as
+    // an unbounded full-pressure pool: it stays eligible, earns no burn-down,
+    // and is priced at full raw cost instead of being rejected as exhausted.
+    let paid_overage = summary.remaining_basis_points == 0 && !summary.exhausted;
+    if paid_overage {
+        return RuntimePoolState {
+            runtime: runtime.to_string(),
+            admission_open: admission.resolved_bound > 0,
+            pool_reference: None,
+            pool_kind: None,
+            entitlement_bounded: false,
+            entitlement_capacity_units: 0,
+            entitlement_remaining_units: 0,
+            pool_pressure_basis_points: 10_000,
+            reset_remaining_basis_points: None,
+            observed_consumption_units: 0,
+            marginal_cost_microunits: 0,
+            exhausted: false,
+            exhaustion_behavior: None,
+            authorized_alternatives: Vec::new(),
+            observation_revision,
+            observation_source: None,
+            admission_provenance: admission_provenance.to_string(),
+            failover_provenance: Some(LIVE_USAGE_FAILOVER_PROVENANCE.to_string()),
+        };
+    }
     RuntimePoolState {
         runtime: runtime.to_string(),
         admission_open: admission.resolved_bound > 0 && !summary.exhausted,
@@ -7312,10 +7337,7 @@ fn live_usage_pool_state(
         observation_revision,
         observation_source: None,
         admission_provenance: admission_provenance.to_string(),
-        failover_provenance: Some(
-            "advertised runtime catalogs participate in selection; launch uses the selected pair"
-                .to_string(),
-        ),
+        failover_provenance: Some(LIVE_USAGE_FAILOVER_PROVENANCE.to_string()),
     }
 }
 
@@ -18094,8 +18116,10 @@ pub(super) mod tests {
         };
         let (raw_bp, reset_bp) = observed_quota_pressure_and_reset_basis_points(&observation)
             .context("fresh observed quota snapshots")?;
-        // 80% used with ~90% of 7d left (~72% effective) must beat 90% used with ~10% of 5h left (~9% effective).
-        assert_eq!(raw_bp, 8_000);
+        // The tightest active window (5h, 90% used) reports pressure while the
+        // reset horizon is anchored to the 7d window (~90% left), so the
+        // 5h window cannot trigger burn-down of a mostly fresh weekly pool.
+        assert_eq!(raw_bp, 9_000);
         assert!(reset_bp.is_some_and(|bp| (8_500..=9_500).contains(&bp)));
         Ok(())
     }
@@ -22436,7 +22460,7 @@ pub(super) mod tests {
         // With Codex healthy and Claude weekly quota expiring (36% left, ~1% week remaining),
         // Claude's burn-down discount causes Claude to win over fresh Codex.
         let expiring_claude_advertised = AdvertisedCatalogSet {
-            claude: Some(claude_catalog),
+            claude: Some(claude_catalog.clone()),
             claude_usage: Some(claude_expiring),
             ..AdvertisedCatalogSet::default()
         };
@@ -22468,6 +22492,138 @@ pub(super) mod tests {
         assert_eq!(burn_decision.status, DecisionStatus::Selected);
         let burn_choice = burn_decision.choice.context("selected expiring Claude")?;
         assert_eq!(burn_choice.candidate.runtime, "claude-code");
+
+        // 6. Paid overage: an empty subscription allowance with pay-as-you-go
+        //    (Codex credits, Claude `extra_usage`, Vibe `payg_enabled`) is an
+        //    unbounded full-pressure pool. It stays selectable, never burns
+        //    down, and is not rejected as an exhausted entitlement.
+        let overage_codex_body = format!(
+            r#"{{"id":2,"result":{{"ordinaryUsageAllowed":false,"rateLimits":{{"limitId":"codex","primary":{{"usedPercent":100,"windowDurationMins":10080,"resetsAt":{}}},"secondary":null,"credits":{{"hasCredits":true,"unlimited":false,"balance":"25"}},"planType":"pro"}}}}}}"#,
+            now + 100_000
+        );
+        let overage_codex = crate::runtime_adapter::codex_usage::parse_codex_rate_limits_response(
+            overage_codex_body.as_bytes(),
+            observed_ms,
+        )?
+        .context("Codex credits usage observation")?;
+        let mut overage_claude = live_claude_usage(
+            (9_000, "2026-12-27T17:31:00Z"),
+            (0, "2026-12-30T15:02:00Z"),
+            now,
+        );
+        overage_claude.extra_usage_enabled = true;
+        let mut overage_vibe = live_vibe_usage(0, "2026-12-28T04:14:00Z", now);
+        overage_vibe.payg_enabled = true;
+        let vibe_catalog = crate::runtime_adapter::vibe::parse_vibe_model_catalog_cache(
+            serde_json::to_vec(&serde_json::json!({
+                "oidc:v1:acc": {
+                    "stored_at_timestamp": now,
+                    "payload": {
+                        "models": [{
+                            "id": "mistral-5-0-flash",
+                            "publisher": "mistral",
+                            "max_context_length": 1_048_576u64,
+                            "parameters": {"reasoning": ["low", "high", "max"]}
+                        }]
+                    }
+                }
+            }))?
+            .as_slice(),
+            observed_ms,
+        )?;
+        let overage_cases: [(
+            &str,
+            SupervisorRuntime,
+            &RuntimeModelCatalog,
+            AdvertisedCatalogSet,
+        ); 3] = [
+            (
+                "codex",
+                SupervisorRuntime::Codex,
+                &codex_catalog,
+                AdvertisedCatalogSet {
+                    codex_usage: Some(overage_codex),
+                    ..AdvertisedCatalogSet::default()
+                },
+            ),
+            (
+                "claude-code",
+                SupervisorRuntime::ClaudeCode,
+                &RuntimeModelCatalog::OperatorDeclared,
+                AdvertisedCatalogSet {
+                    claude: Some(claude_catalog),
+                    claude_usage: Some(overage_claude),
+                    ..AdvertisedCatalogSet::default()
+                },
+            ),
+            (
+                "vibe",
+                SupervisorRuntime::Vibe,
+                &RuntimeModelCatalog::OperatorDeclared,
+                AdvertisedCatalogSet {
+                    vibe: Some(vibe_catalog),
+                    vibe_usage: Some(overage_vibe),
+                    ..AdvertisedCatalogSet::default()
+                },
+            ),
+        ];
+        for (runtime, primary_runtime, primary_catalog, overage_advertised) in &overage_cases {
+            let overage_input = selection_input_for_role(SelectionInputForRoleArgs {
+                role: AgentRole::Worker,
+                runtime: *primary_runtime,
+                catalog: primary_catalog,
+                advertised: overage_advertised,
+                admission: &admission,
+                resolved_objective_profile: &objective,
+                quota_context: None,
+                quota_ledger: None,
+                account_observation: None,
+                signals: DynamicSignals {
+                    retry_count: 0,
+                    budget_signal: BudgetSignal::Continue,
+                    previous_choice: None,
+                    prior_failed_choices: Vec::new(),
+                    previous_catalog_digest: None,
+                    environment_rejections: Vec::new(),
+                    review_author_runtime: None,
+                    accepted_task_cost_context: None,
+                    accepted_task_cost_observations: Vec::new(),
+                },
+                debug_override: None,
+                history: None,
+            })?;
+            let overage_pool = overage_input
+                .pools
+                .iter()
+                .find(|pool| pool.runtime == *runtime)
+                .with_context(|| format!("{runtime} pool in SelectionInput"))?;
+            assert!(!overage_pool.exhausted, "{runtime}");
+            assert!(overage_pool.admission_open, "{runtime}");
+            assert!(!overage_pool.entitlement_bounded, "{runtime}");
+            assert_eq!(overage_pool.entitlement_capacity_units, 0, "{runtime}");
+            assert_eq!(overage_pool.entitlement_remaining_units, 0, "{runtime}");
+            assert_eq!(overage_pool.pool_pressure_basis_points, 10_000, "{runtime}");
+            assert_eq!(overage_pool.reset_remaining_basis_points, None, "{runtime}");
+            assert_eq!(
+                crate::selection::expiring_quota_burndown_bp(overage_pool)?,
+                0,
+                "{runtime} overage pool must not trigger burn-down"
+            );
+            let overage_decision = selection::select(&overage_input)?;
+            assert_eq!(
+                overage_decision.status,
+                DecisionStatus::Selected,
+                "{runtime} overage pool must remain selectable"
+            );
+            assert_eq!(
+                overage_decision
+                    .choice
+                    .as_ref()
+                    .map(|choice| choice.candidate.runtime.as_str()),
+                Some(*runtime),
+                "{runtime} overage pool must select {runtime}"
+            );
+        }
         Ok(())
     }
 
@@ -22543,6 +22699,51 @@ pub(super) mod tests {
             observe(vec![snapshot(0.50, "5h", "2026-12-27T13:00:00Z")]),
             None
         );
+
+        // A stale resetless weekly snapshot also suppresses 5h-anchored burn-down.
+        let mut stale_weekly = snapshot(0.99, "7d", "2026-12-27T13:00:00Z");
+        stale_weekly.resets_at = None;
+        stale_weekly.captured_at = "2026-12-27T10:00:00Z".to_string();
+        assert_eq!(
+            observe(vec![
+                snapshot(0.30, "5h", "2026-12-27T17:31:00Z"),
+                stale_weekly
+            ]),
+            Some((3_000, None))
+        );
+
+        // Burn-down of the pool a `(raw_bp, reset_bp)` observation would produce.
+        let burndown = |observed: Option<(u16, Option<u16>)>| -> Result<u16> {
+            let (raw_bp, reset_bp) = observed.context("fresh observed quota")?;
+            let mut pool = primary_pool_for_selection("codex", &test_admission(), None)?;
+            pool.pool_pressure_basis_points = raw_bp;
+            pool.reset_remaining_basis_points = reset_bp;
+            Ok(crate::selection::expiring_quota_burndown_bp(&pool)?)
+        };
+
+        // Audit counterexample 1: scarce `codex:7d` (85% used, 20% left) must not
+        // be hidden behind a fresher sibling `codex_mini:7d` (5% used, 30% left).
+        let scarce_sibling = observe(vec![
+            snapshot(0.85, "7d", "2026-12-28T22:58:00Z"),
+            snapshot(0.05, "7d", "2026-12-29T15:46:00Z"),
+        ]);
+        assert_eq!(scarce_sibling.map(|(raw_bp, _)| raw_bp), Some(8_500));
+        assert_eq!(burndown(scarce_sibling)?, 0);
+        // Same result regardless of snapshot order.
+        let scarce_sibling_reversed = observe(vec![
+            snapshot(0.05, "7d", "2026-12-29T15:46:00Z"),
+            snapshot(0.85, "7d", "2026-12-28T22:58:00Z"),
+        ]);
+        assert_eq!(scarce_sibling_reversed, scarce_sibling);
+
+        // Audit counterexample 2: a tight 5h (89% used, 90% left) beside a roomy
+        // 7d (10% used, 20% left) reports the 5h pressure and never burns down.
+        let tight_short = observe(vec![
+            snapshot(0.89, "5h", "2026-12-27T17:52:00Z"),
+            snapshot(0.10, "7d", "2026-12-28T22:58:00Z"),
+        ]);
+        assert_eq!(tight_short.map(|(raw_bp, _)| raw_bp), Some(8_900));
+        assert_eq!(burndown(tight_short)?, 0);
         Ok(())
     }
 }

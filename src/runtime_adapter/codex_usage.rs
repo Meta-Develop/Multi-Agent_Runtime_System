@@ -222,10 +222,11 @@ fn parse_window(id: &str, value: Option<&Value>) -> Result<Option<CodexQuotaWind
     let Some(used) = value.get("usedPercent").and_then(Value::as_f64) else {
         bail!("Codex rate-limit window {id} lacks a numeric usedPercent");
     };
-    if !used.is_finite() || !(0.0..=100.0).contains(&used) {
+    if !used.is_finite() || used < 0.0 {
         bail!("Codex rate-limit window {id} usedPercent is out of range");
     }
-    let used_bp = (used * 100.0).round().clamp(0.0, f64::from(FULL_BP)) as u16;
+    // An overspent window (> 100%) is exhausted, not malformed.
+    let used_bp = (used.min(100.0) * 100.0).round() as u16;
     let Some(mins) = value
         .get("windowDurationMins")
         .and_then(Value::as_i64)
@@ -591,8 +592,12 @@ mod tests {
         let wrap = |window: &str| {
             format!("{{\"id\":2,\"result\":{{\"rateLimits\":{{\"primary\":{window}}}}}}}\n")
         };
+        let clamped = wrap(r#"{"usedPercent":100.5,"windowDurationMins":300}"#);
+        let observation = parse_codex_rate_limits_response(clamped.as_bytes(), 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(observation.windows[0].remaining_basis_points, 0);
         for window in [
-            r#"{"usedPercent":100.5,"windowDurationMins":300}"#,
             r#"{"usedPercent":-1,"windowDurationMins":300}"#,
             r#"{"usedPercent":"50","windowDurationMins":300}"#,
             r#"{"windowDurationMins":300}"#,

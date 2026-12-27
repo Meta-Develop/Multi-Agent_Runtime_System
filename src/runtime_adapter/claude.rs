@@ -379,11 +379,12 @@ pub fn discover_claude_model_catalog_from_config_dir(
 }
 
 const MAX_CLAUDE_USAGE_BYTES: usize = 64 * 1024;
+#[cfg(unix)]
 const MAX_CLAUDE_CREDENTIALS_BYTES: usize = 64 * 1024;
 const CLAUDE_USAGE_CRITICAL_REMAINING_BP: u16 = 1_000;
-#[cfg(not(test))]
+#[cfg(all(unix, not(test)))]
 const CLAUDE_OAUTH_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
-#[cfg(not(test))]
+#[cfg(all(unix, not(test)))]
 const CLAUDE_USAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// One Claude Code subscription usage window (`five_hour` or `seven_day`).
@@ -431,10 +432,11 @@ fn parse_claude_usage_window(
         .ok_or_else(|| {
             anyhow::anyhow!("Claude Code usage window {id} has no numeric utilization")
         })?;
-    if !utilization.is_finite() || !(0.0..=100.0).contains(&utilization) {
+    if !utilization.is_finite() || utilization < 0.0 {
         anyhow::bail!("Claude Code usage window {id} utilization is out of range");
     }
-    let used_bp = (utilization * 100.0).round().clamp(0.0, 10_000.0) as u16;
+    // An overspent window (> 100%) is exhausted, not malformed.
+    let used_bp = (utilization.min(100.0) * 100.0).round() as u16;
     let reset_time = object
         .get("resets_at")
         .and_then(Value::as_str)
@@ -594,6 +596,7 @@ impl ClaudeUsageObservation {
 
 /// Extract a non-expired OAuth access token from `.credentials.json` bytes.
 /// Returns `None` on any parse problem or when `expiresAt` has already passed.
+#[cfg(unix)]
 fn claude_oauth_access_token_from_credentials(
     bytes: &[u8],
     observed_at_unix_millis: u64,
@@ -632,6 +635,7 @@ fn claude_oauth_access_token_from_credentials(
     Some(token)
 }
 
+#[cfg(unix)]
 fn read_claude_oauth_access_token(
     config_dir: &Path,
     observed_at_unix_millis: u64,
@@ -668,12 +672,12 @@ fn read_claude_oauth_access_token(
 }
 
 /// Offline builds of the test harness never touch the network.
-#[cfg(test)]
+#[cfg(all(unix, test))]
 fn fetch_claude_oauth_usage(_token: zeroize::Zeroizing<String>) -> Option<Vec<u8>> {
     None
 }
 
-#[cfg(not(test))]
+#[cfg(all(unix, not(test)))]
 fn fetch_claude_oauth_usage(token: zeroize::Zeroizing<String>) -> Option<Vec<u8>> {
     use std::io::Read;
 
@@ -719,6 +723,7 @@ fn fetch_claude_oauth_usage(token: zeroize::Zeroizing<String>) -> Option<Vec<u8>
 
 /// Observe live Claude Code subscription usage using the local OAuth credentials.
 /// Every failure (missing/expired credentials, network, HTTP, parse) is fail-safe `Ok(None)`.
+#[cfg(unix)]
 pub fn discover_claude_live_usage_from_config_dir(
     config_dir: &Path,
     observed_at_unix_millis: u64,
@@ -730,6 +735,18 @@ pub fn discover_claude_live_usage_from_config_dir(
         return Ok(None);
     };
     Ok(parse_claude_oauth_usage_response(&body, observed_at_unix_millis).ok())
+}
+
+/// Non-Unix builds have no live usage probe and never observe usage.
+#[cfg(not(unix))]
+pub fn discover_claude_live_usage_from_config_dir(
+    _config_dir: &Path,
+    observed_at_unix_millis: u64,
+) -> anyhow::Result<Option<ClaudeUsageObservation>> {
+    if observed_at_unix_millis == 0 {
+        anyhow::bail!("Claude Code usage observation requires a non-zero timestamp");
+    }
+    Ok(None)
 }
 
 /// Validates that a Claude model identifier is syntactically safe for argv
@@ -4647,11 +4664,14 @@ mod tests {
                 1
             )
             .is_err());
-            assert!(parse_claude_oauth_usage_response(
-                br#"{"five_hour":{"utilization":100.5}}"#,
-                1
-            )
-            .is_err());
+            let clamped =
+                parse_claude_oauth_usage_response(br#"{"five_hour":{"utilization":100.5}}"#, 1)
+                    .unwrap();
+            assert_eq!(clamped.windows[0].remaining_basis_points, 0);
+            assert!(
+                parse_claude_oauth_usage_response(br#"{"five_hour":{"utilization":NaN}}"#, 1)
+                    .is_err()
+            );
             assert!(
                 parse_claude_oauth_usage_response(br#"{"seven_day":{"utilization":-1.0}}"#, 1)
                     .is_err()
@@ -4664,6 +4684,7 @@ mod tests {
             assert!(parse_claude_oauth_usage_response(&oversized, 1).is_err());
         }
 
+        #[cfg(unix)]
         #[test]
         fn credentials_gate_is_offline_and_fail_safe() {
             let dir = tempfile::tempdir().unwrap();

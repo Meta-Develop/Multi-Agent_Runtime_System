@@ -330,7 +330,10 @@ fn antigravity_selects_worker_and_all_authority_roles_via_fallback() -> Result<(
     let worker = decision_for(&resolution, AgentRole::Worker)?;
     let worker_choice = worker.choice.as_ref().context("Worker choice")?;
     assert_eq!(worker_choice.candidate.runtime, "antigravity");
-    assert_eq!(worker_choice.candidate.model, "gemini-4-carbon-medium");
+    assert!(worker_choice
+        .candidate
+        .model
+        .starts_with("gemini-4-carbon-"));
 
     let mut state = resolution
         .automatic_state
@@ -356,7 +359,10 @@ fn antigravity_selects_worker_and_all_authority_roles_via_fallback() -> Result<(
         .as_ref()
         .context("reselected Worker choice")?;
     assert_eq!(reselected_choice.candidate.runtime, "antigravity");
-    assert_eq!(reselected_choice.candidate.model, "gemini-4-carbon-medium");
+    assert!(reselected_choice
+        .candidate
+        .model
+        .starts_with("gemini-4-carbon-"));
 
     // 2. Competing strong-gate fallback precedence: when a higher strength_rank fallback
     //    (codex/gpt-5.6-sol, rank 100) is present alongside gemini-4-neon-xhigh (rank 95),

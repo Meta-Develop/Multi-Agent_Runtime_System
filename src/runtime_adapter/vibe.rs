@@ -278,12 +278,15 @@ pub fn discover_vibe_model_catalog_from_home(
 /// Maximum accepted size of a live billing response or local auth/whoami file.
 const MAX_LIVE_USAGE_BYTES: usize = 64 * 1024;
 /// Default Vibe API base when `whoami_cache.json` does not advertise one.
+#[cfg(unix)]
 const DEFAULT_VIBE_API_BASE: &str = "https://api.mistral.ai";
 /// Total wall-clock budget for the live billing probe.
+#[cfg(unix)]
 const VIBE_USAGE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 /// Fallback monthly window when `reset_at` is absent or unparseable.
 const DEFAULT_VIBE_WINDOW_SECONDS: i64 = 30 * 86_400;
 /// Vibe's OIDC token entry key inside `oidc_tokens.json` envelopes.
+#[cfg(unix)]
 const VIBE_OIDC_TOKENS_ENTRY: &str = "cli-oidc:v1:tokens";
 
 /// Immutable snapshot of one live Vibe monthly subscription budget observation.
@@ -488,6 +491,7 @@ pub fn parse_vibe_billing_budget_response(
 
 /// Read a bounded regular non-symlink file, returning `None` when absent.
 /// The buffer is zeroized on drop because it may hold bearer tokens.
+#[cfg(unix)]
 fn read_bounded_regular_file(
     path: &Path,
     max_bytes: usize,
@@ -538,21 +542,38 @@ fn read_bounded_regular_file(
     Ok(Some(bytes))
 }
 
-/// Validate an advertised API base: `https://`, no userinfo/query/fragment.
+/// Canonical Mistral API origins the live billing probe may contact.
+const VIBE_ALLOWED_API_ORIGINS: [&str; 3] = [
+    "https://api.mistral.ai",
+    "https://api.eu.mistral.ai",
+    "https://api.us.mistral.ai",
+];
+
+/// Validate an advertised API base against the canonical Mistral API origins.
+///
+/// Only the exact origins in [`VIBE_ALLOWED_API_ORIGINS`] are accepted (host
+/// and scheme case-insensitive, optional trailing `/`, `/v1`, or `/v1/`), so a
+/// tampered `whoami_cache.json` can never redirect the bearer token to another
+/// host, port, or path. Returns the canonical origin without a trailing slash.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn validate_vibe_api_base(raw: &str) -> Result<String> {
-    let url = url::Url::parse(raw.trim()).context("Vibe whoami api_base is not a valid URL")?;
-    if url.scheme() != "https"
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        bail!("Vibe whoami api_base must be an https URL without userinfo, query, or fragment");
+    const SCHEME: &str = "https://";
+    let trimmed = raw.trim();
+    if let Some((scheme, rest)) = trimmed.split_at_checked(SCHEME.len()) {
+        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        if scheme.eq_ignore_ascii_case(SCHEME) && matches!(path, "" | "/" | "/v1" | "/v1/") {
+            if let Some(origin) = VIBE_ALLOWED_API_ORIGINS
+                .iter()
+                .find(|origin| origin[SCHEME.len()..].eq_ignore_ascii_case(host))
+            {
+                return Ok((*origin).to_string());
+            }
+        }
     }
-    Ok(url.as_str().trim_end_matches('/').to_string())
+    bail!("Vibe whoami api_base must be an official Mistral API origin")
 }
 
+#[cfg(unix)]
 fn whoami_api_base(root: &serde_json::Value) -> Option<&str> {
     if let Some(base) = root
         .get("payload")
@@ -577,11 +598,13 @@ fn whoami_api_base(root: &serde_json::Value) -> Option<&str> {
 }
 
 /// Bearer token plus optional expiry (seconds) read from `oidc_tokens.json`.
+#[cfg(unix)]
 struct VibeBearer {
     token: zeroize::Zeroizing<String>,
     expires_at_secs: Option<f64>,
 }
 
+#[cfg(unix)]
 fn bearer_from_token_object(
     object: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<VibeBearer> {
@@ -608,6 +631,7 @@ fn bearer_from_token_object(
     })
 }
 
+#[cfg(unix)]
 fn bearer_from_candidate(value: &serde_json::Value) -> Option<VibeBearer> {
     match value {
         serde_json::Value::Object(object) => bearer_from_token_object(object),
@@ -624,6 +648,7 @@ fn bearer_from_candidate(value: &serde_json::Value) -> Option<VibeBearer> {
 
 /// Extract the bearer token from a flat document or a Vibe envelope. Never
 /// logs or returns token text in errors.
+#[cfg(unix)]
 fn extract_vibe_bearer(root: &serde_json::Value) -> Option<VibeBearer> {
     if let Some(bearer) = root.as_object().and_then(bearer_from_token_object) {
         return Some(bearer);
@@ -637,6 +662,7 @@ fn extract_vibe_bearer(root: &serde_json::Value) -> Option<VibeBearer> {
         })
 }
 
+#[cfg(unix)]
 fn http_get_bounded(
     client: &reqwest::blocking::Client,
     url: &str,
@@ -667,6 +693,7 @@ fn http_get_bounded(
 /// Fetch the budget (and, best effort, subscription) bodies on a dedicated
 /// thread so blocking reqwest never runs inside a Tokio runtime. Every failure
 /// is reported as `None`.
+#[cfg(unix)]
 fn fetch_vibe_billing(
     api_base: String,
     token: zeroize::Zeroizing<String>,
@@ -712,6 +739,10 @@ fn fetch_vibe_billing(
 /// Read-only with respect to `oidc_tokens.json`: the token is never refreshed,
 /// rewritten, or deleted. Returns `Ok(None)` when no usable unexpired token is
 /// present or when the network probe fails, times out, or is rejected.
+///
+/// Live observation needs the Unix-only HTTPS stack; other platforms validate
+/// the timestamp and report no observation.
+#[cfg(unix)]
 pub fn discover_vibe_live_usage_from_home(
     vibe_home: &Path,
     observed_at_unix_millis: u64,
@@ -772,6 +803,18 @@ pub fn discover_vibe_live_usage_from_home(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Non-Unix builds have no live billing probe and never observe usage.
+#[cfg(not(unix))]
+pub fn discover_vibe_live_usage_from_home(
+    _vibe_home: &Path,
+    observed_at_unix_millis: u64,
+) -> Result<Option<VibeUsageObservation>> {
+    if observed_at_unix_millis == 0 {
+        bail!("Vibe live usage observation requires a non-zero timestamp");
+    }
+    Ok(None)
 }
 
 /// Tools explicitly permitted during read-only Vibe runs.
@@ -1747,23 +1790,43 @@ mod live_usage_tests {
     }
 
     #[test]
-    fn api_base_must_be_plain_https() -> Result<()> {
-        assert_eq!(
-            validate_vibe_api_base("https://api.mistral.ai/")?,
-            "https://api.mistral.ai"
-        );
+    fn api_base_accepts_only_canonical_mistral_origins() -> Result<()> {
+        for (raw, canonical) in [
+            ("https://api.mistral.ai", "https://api.mistral.ai"),
+            ("https://api.mistral.ai/", "https://api.mistral.ai"),
+            ("https://api.mistral.ai/v1", "https://api.mistral.ai"),
+            ("https://API.Mistral.AI/v1/", "https://api.mistral.ai"),
+            ("  https://api.eu.mistral.ai  ", "https://api.eu.mistral.ai"),
+            ("https://api.eu.mistral.ai/v1", "https://api.eu.mistral.ai"),
+            ("https://api.us.mistral.ai/", "https://api.us.mistral.ai"),
+            ("https://api.us.mistral.ai/v1/", "https://api.us.mistral.ai"),
+        ] {
+            assert_eq!(validate_vibe_api_base(raw)?, canonical, "{raw}");
+        }
         for rejected in [
             "http://api.mistral.ai",
             "https://user:pass@api.mistral.ai",
             "https://api.mistral.ai?x=1",
             "https://api.mistral.ai#frag",
+            "https://api.mistral.ai/v1?x=1",
+            "https://api.mistral.ai/v1/extra",
+            "https://api.mistral.ai/other",
             "api.mistral.ai",
+            "https://attacker.example",
+            "https://127.0.0.1:9",
+            "https://api.mistral.ai:8443",
+            "https://api.mistral.ai.evil.com",
+            "https://evil-api.mistral.ai",
+            "https://api.mistral.ai@attacker.example",
+            "https://attacker.example/api.mistral.ai",
+            "",
         ] {
             assert!(validate_vibe_api_base(rejected).is_err(), "{rejected}");
         }
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn bearer_extraction_supports_flat_and_envelope_layouts() -> Result<()> {
         let flat = serde_json::json!({"access_token": "tok-flat", "expires_at": 4_000_000_000_i64});
