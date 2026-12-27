@@ -57,6 +57,196 @@ pub struct MachineGlobalConfig {
     pub roots: Vec<DeclaredGlobalRootConfig>,
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct InitReport {
+    config: PathBuf,
+    state_root: PathBuf,
+    runtime_root: PathBuf,
+    root_id: String,
+    created: bool,
+    already_configured: bool,
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn init(
+    _config: Option<PathBuf>,
+    _state_root: Option<PathBuf>,
+    _runtime_root: Option<PathBuf>,
+    _root_id: String,
+) -> Result<InitReport> {
+    bail!("machine-global init requires Linux. Use scripts/macos/mars-macos-setup.py on macOS or scripts/wsl/mars-wsl-setup.ps1 on Windows")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn init(
+    config: Option<PathBuf>,
+    state_root: Option<PathBuf>,
+    runtime_root: Option<PathBuf>,
+    root_id: String,
+) -> Result<InitReport> {
+    let trusted = crate::process_runner::trusted_linux_runtime_root()?;
+    let state_root = match state_root {
+        Some(path) => path,
+        None => {
+            let data = std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .filter(|v| !v.is_empty())
+                        .map(|home| PathBuf::from(home).join(".local/share"))
+                })
+                .context("set XDG_DATA_HOME or HOME, or pass --state-root")?;
+            data.join("mars/state")
+        }
+    };
+    init_at(
+        config.map_or_else(repository_state_config_path, Ok)?,
+        state_root,
+        runtime_root.unwrap_or_else(|| trusted.join("mars-runtime")),
+        root_id,
+        &trusted,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn init_at(
+    config: PathBuf,
+    state_root: PathBuf,
+    runtime_root: PathBuf,
+    root_id: String,
+    trusted: &Path,
+) -> Result<InitReport> {
+    use crate::safe_state::BoundedTreeEntryKind;
+    validate_declared_root_id(&root_id)?;
+    for path in [&config, &state_root, &runtime_root] {
+        if !path.is_absolute()
+            || path.components().any(|c| c == Component::ParentDir)
+            || path.components().collect::<PathBuf>().as_os_str() != path.as_os_str()
+        {
+            bail!("expected an absolute canonical path: {}", path.display());
+        }
+    }
+    if !runtime_root.starts_with(trusted) || runtime_root == trusted {
+        bail!("--runtime-root must be inside {}", trusted.display());
+    }
+    if paths_intersect(&state_root, &runtime_root) {
+        bail!("--state-root and --runtime-root must not overlap");
+    }
+    if paths_intersect(&config, &state_root) || paths_intersect(&config, &runtime_root) {
+        bail!("--config must not overlap --state-root or --runtime-root");
+    }
+
+    let name = config.file_name().context("--config requires a filename")?;
+    let directory = config.parent().context("missing config parent")?;
+    for path in [directory, &state_root, &runtime_root] {
+        // Validate the existing prefix before creating anything below it.
+        for ancestor in path.ancestors() {
+            match SafeRoot::check_safe_scratch_base(ancestor) {
+                Ok(()) => break,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    continue
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    let parent = SafeRoot::open_or_create(directory)
+        .context("machine-global config directory must be owner-private")?;
+    let created = match parent.direct_child_kind_pinned(name)? {
+        Some(BoundedTreeEntryKind::RegularFile) => false,
+        Some(_) => bail!("--config must be a regular file without symlinks"),
+        None => {
+            let requested = MachineGlobalConfig {
+                version: CONFIG_VERSION,
+                state_root: state_root.clone(),
+                repository_state_root: None,
+                supervisor_worktree_root: None,
+                roots: vec![DeclaredGlobalRootConfig {
+                    id: root_id.clone(),
+                    path: runtime_root.clone(),
+                    protected_paths: Vec::new(),
+                    quarantine_grace_seconds: 86400,
+                }],
+            };
+            let bytes = serde_json::to_vec_pretty(&requested)?;
+            SafeRoot::open_or_create(&state_root).context("unsafe --state-root")?;
+            SafeRoot::open_or_create(&runtime_root).context("unsafe --runtime-root")?;
+            publish_config(&parent, name, &bytes)?;
+            true
+        }
+    };
+    let store = MachineGlobalStore::open_config(&config).with_context(|| {
+        format!(
+            "cannot validate {}. Check the config and its declared directories",
+            config.display()
+        )
+    })?;
+    if store.state_root.path() != state_root
+        || store.roots.len() != 1
+        || store
+            .roots
+            .get(&root_id)
+            .is_none_or(|root| root.safe.path() != runtime_root)
+    {
+        bail!("{} differs from the requested state or runtime root. Use matching flags or choose another --config path", config.display());
+    }
+    if !created {
+        SafeRoot::open_existing_owner_private_with_safe_ancestors(&runtime_root)
+            .context("unsafe --runtime-root")?;
+    }
+    Ok(InitReport {
+        config,
+        state_root,
+        runtime_root,
+        root_id,
+        created,
+        already_configured: !created,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn publish_config(parent: &SafeRoot, name: &OsStr, bytes: &[u8]) -> Result<()> {
+    use crate::safe_state::DirectChildType::SingleLinkRegularFile;
+    use std::io::Write;
+    let temp = parent.random_direct_child_name(".machine-global-init-")?;
+    let mut file = parent.create_private_direct_child_file_held(&temp, &[])?;
+    let metadata = file.metadata()?;
+    let identity = FileIdentity {
+        device: metadata.dev(),
+        file: metadata.ino(),
+    };
+    let binding = parent.bind_owned_direct_child(&temp, &identity, SingleLinkRegularFile)?;
+    let publish = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        // Check physical mount aliases and store policy before making the config visible.
+        MachineGlobalStore::open_config(parent.path().join(&temp))?;
+        binding.verify(parent)?;
+        parent.rename_direct_child_noreplace_to(&temp, parent, name)?;
+        Ok(())
+    })();
+    if let Err(error) = publish {
+        let _ = binding.unlink_fenced(parent);
+        return Err(error).context("could not publish machine-global config without replacement");
+    }
+    parent.bind_owned_direct_child(name, &identity, SingleLinkRegularFile)?;
+    Ok(())
+}
+
+fn validate_declared_root_id(id: &str) -> Result<()> {
+    let probe = DeclaredPathCoordinate::new(id, "__config_validation__")
+        .with_context(|| format!("declared root id {id} is invalid"))?;
+    if probe.root_id() != id {
+        bail!("declared root id is not canonical");
+    }
+    Ok(())
+}
+
 /// A selection read from one owner-controlled physical configuration authority.
 /// The account-scoped registry is independent of config-path and XDG overrides.
 #[derive(Debug, Clone)]
@@ -718,11 +908,7 @@ impl MachineGlobalStore {
                     );
                 }
             }
-            let id_probe = DeclaredPathCoordinate::new(&configured.id, "__config_validation__")
-                .with_context(|| format!("declared root id {} is invalid", configured.id))?;
-            if id_probe.root_id() != configured.id {
-                bail!("declared root id is not canonical");
-            }
+            validate_declared_root_id(&configured.id)?;
             if roots
                 .insert(
                     configured.id.clone(),
@@ -2295,6 +2481,21 @@ fn run_before_recovery_mutation_hook() {
     });
 }
 
+#[cfg(all(test, not(target_os = "linux")))]
+#[test]
+fn init_requires_linux_and_identifies_setup_scripts() {
+    let message = init(None, None, None, "runtime".into())
+        .expect_err("unsupported host")
+        .to_string();
+    for hint in [
+        "Linux",
+        "scripts/macos/mars-macos-setup.py",
+        "scripts/wsl/mars-wsl-setup.ps1",
+    ] {
+        assert!(message.contains(hint));
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
@@ -2555,6 +2756,85 @@ mod tests {
         thread,
     };
     use tempfile::TempDir;
+
+    #[test]
+    fn init_is_private_idempotent_and_preserves_existing_authority() -> Result<()> {
+        let temp = TempDir::new()?;
+        let base = temp.path().canonicalize()?;
+        let config = base.join("cfg/machine-global.json");
+        let state = base.join("data/state");
+        let runtime = base.join("run/mars-runtime");
+        let initialize = |id: &str| {
+            init_at(
+                config.clone(),
+                state.clone(),
+                runtime.clone(),
+                id.into(),
+                &base.join("run"),
+            )
+        };
+        let report = initialize("runtime")?;
+        assert!(report.created && !report.already_configured);
+        for dir in ["cfg", "data", "data/state", "run", "run/mars-runtime"] {
+            assert_eq!(fs::metadata(base.join(dir))?.mode() & 0o777, 0o700);
+        }
+        assert_eq!(fs::metadata(&config)?.mode() & 0o777, 0o600);
+        let original = machine_global_config_content_binding(&config)?;
+        let parsed: MachineGlobalConfig = serde_json::from_slice(&fs::read(&config)?)?;
+        assert_eq!(parsed.version, 1);
+        assert!(parsed.roots[0].protected_paths.is_empty());
+        assert_eq!(parsed.roots[0].quarantine_grace_seconds, 86400);
+        let report = initialize("runtime")?;
+        assert!(!report.created && report.already_configured);
+        assert!(initialize("other").is_err());
+        assert_eq!(original, machine_global_config_content_binding(&config)?);
+        fs::write(&config, b"invalid")?;
+        assert!(initialize("runtime").is_err());
+        assert_eq!(fs::read(config)?, b"invalid");
+        Ok(())
+    }
+
+    #[test]
+    fn init_refuses_unsafe_paths_and_ids() -> Result<()> {
+        let temp = TempDir::new()?;
+        let base = temp.path().canonicalize()?;
+        let initialize = |state: &str, runtime: &str, id: &str| {
+            init_at(
+                base.join("cfg/config"),
+                base.join(state),
+                base.join(runtime),
+                id.into(),
+                &base.join("run"),
+            )
+        };
+        symlink(&base, base.join("link"))?;
+        for (state, runtime, id) in [
+            ("state", "run/runtime", "../bad"),
+            ("run", "run/runtime", "runtime"),
+            ("run/runtime/state", "run/runtime", "runtime"),
+            ("state", "outside", "runtime"),
+            ("state", "run/../outside", "runtime"),
+            ("link/state", "run/runtime", "runtime"),
+        ] {
+            assert!(initialize(state, runtime, id).is_err());
+        }
+        for bad_config in ["state/config.json", "run/runtime/config.json"] {
+            assert!(init_at(
+                base.join(bad_config),
+                base.join("state"),
+                base.join("run/runtime"),
+                "runtime".into(),
+                &base.join("run"),
+            )
+            .is_err());
+        }
+        assert!(!base.join("state").exists());
+        let cfg = SafeRoot::open_or_create(base.join("cfg"))?;
+        symlink(base.join("absent"), cfg.path().join("config"))?;
+        assert!(initialize("state", "run/runtime", "runtime").is_err());
+        assert!(!base.join("absent").exists());
+        Ok(())
+    }
 
     struct Fixture {
         _temp: TempDir,

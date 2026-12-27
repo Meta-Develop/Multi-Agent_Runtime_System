@@ -301,6 +301,18 @@ def diagnostic_command(arguments, repo):
     return False
 
 
+GUEST_HOME_PROBE = 'import os, pwd; print(pwd.getpwuid(os.geteuid()).pw_dir)'
+
+
+def with_guest_config(arguments, home):
+    home = linux_private_path(home, 'Guest home', persistent=True)
+    # Insert immediately after the command, before any forwarded end-of-options marker.
+    start = 2 if arguments[0] == 'supervise' else 1
+    flags = ['--machine-global-config', home + '/mars-config/machine-global.json',
+             '--machine-global-runtime-root-id', 'runtime']
+    return arguments[:start] + flags + arguments[start:]
+
+
 def check_arguments(arguments, repo, state_dir):
     require(bool(arguments) and arguments[0] in EXPLICIT_COMMANDS,
             'Pass an explicit MARS command after --. For a goal, use mars run --from-goal FILE')
@@ -975,6 +987,8 @@ def main(argv=None, run=None, lock_manager=None, env=None, stdout=None, stderr=N
                         help='Persistent guest-private repository-state root')
     parser.add_argument('--lock-dir',
                         help='Host directory for per-VM lock and state markers (default: $HOME)')
+    parser.add_argument('--auto-config', action='store_true',
+                        help='Use the guest setup config and runtime root for runs and re-audits')
     parser.add_argument('--allow-version-mismatch', action='store_true',
                         help='Diagnostic only: allow differing valid clean build identities')
     modes = parser.add_mutually_exclusive_group(required=True)
@@ -994,7 +1008,19 @@ def main(argv=None, run=None, lock_manager=None, env=None, stdout=None, stderr=N
         require(not args.allow_version_mismatch or diagnostic_command(arguments, repo),
                 '--allow-version-mismatch is restricted to read-only diagnostics '
                 '(doctor, --version, --help)')
-        authority = check_arguments(arguments, repo, state_dir)
+        if args.auto_config:
+            require(not any(arg.partition('=')[0] in (
+                '--machine-global-config', '--machine-global-runtime-root-id', '--default-machine-global'
+            ) for arg in arguments), '--auto-config conflicts with explicit machine-global options')
+        auto_config = args.auto_config and requires_machine_global_flags(arguments)
+        if auto_config:
+            # Keep plans offline. Repeat argument checks with the authenticated guest path below.
+            planned_arguments = with_guest_config(arguments, '/<guest-home>')
+            authority = check_arguments(planned_arguments, repo, state_dir)
+            if args.plan:
+                arguments = planned_arguments
+        else:
+            authority = check_arguments(arguments, repo, state_dir)
         read_only_low_load = is_managed_low_load_command(arguments, repo)
         scope_unit = (make_scope_unit('doctor' if arguments[:1] == ['doctor'] else 'run')
                       if needs_delegated_scope(arguments) else None)
@@ -1036,6 +1062,11 @@ def main(argv=None, run=None, lock_manager=None, env=None, stdout=None, stderr=N
 
             verify_vm_ownership(lock_dir, vm, run)
             verify_guest_isolation(vm, run)
+            if auto_config:
+                home = probe_output(run, lima_shell_prefix(vm, '/') +
+                                    ['/usr/bin/python3', '-I', '-c', GUEST_HOME_PROBE])
+                arguments = with_guest_config(arguments, home.removesuffix('\n'))
+                authority = check_arguments(arguments, repo, state_dir)
             if guest_mars is None:
                 guest_mars = resolve_guest_mars(vm, repo, run)
             guest_ver_raw = probe_guest_version(vm, guest_mars, run)
