@@ -139,7 +139,7 @@ Satisfies: `FR-5`, `NFR-8`.
 - Dashboard with list and grid views, plan labels, reset times, error states.
 - Explicit "no quota signal available" rendering — never a fabricated number.
 
-Verified signals are limited to two sources:
+Verified signals are limited to these sources:
 
 - Codex CLI: a bounded rate-limit probe of the user's `codex` binary (primary
   and secondary windows plus a plan label), keyed to the managed or ambient
@@ -149,6 +149,16 @@ Verified signals are limited to two sources:
   `anthropic-ratelimit-*` response headers, recorded as `header`-sourced
   snapshots. Conflicting or malformed header sets are discarded rather than
   partially trusted.
+- Antigravity CLI: a bounded `agy usage --json` run in each managed account's
+  own `HOME`, one snapshot per enabled quota bucket and window. Empty on a
+  missing binary, non-zero exit, timeout, oversize or unparseable output.
+- Mistral Vibe: the monthly budget from Mistral's billing API for OAuth
+  accounts, read with the account's own `oidc_tokens.json` bearer and sent only
+  to pinned Mistral origins. Empty on any failure.
+
+The last two are ported from the orchestrator crate's parsers
+`[verified-source]` and are tested against fixtures and fake transports only;
+no live vendor run has qualified them.
 
 Gemini CLI has a parser for the Code Assist quota response, but the shipped
 adapter has no production probe runner, so it reports no signal unless one is
@@ -307,17 +317,33 @@ and complete a switch. Not met.
 
 ---
 
-## Antigravity CLI
+## Antigravity CLI and Mistral Vibe
 
-**Antigravity CLI (`agy`)** is the active Google CLI successor. MARS Desktop has
-no native Antigravity account adapter yet. A native CAM adapter is planned ahead
-of Cursor mutation and [Beyond v1](#beyond-v1), as described in the
-[provider matrix](PROVIDER_MATRIX.md).
+**Antigravity CLI (`agy`)** is the active Google CLI successor. Its native CAM
+adapter (`antigravity-cli`, Experimental) is implemented: each account is an
+isolated `HOME` that `agy login` populates under `.gemini/antigravity-cli/`,
+selection sets only `HOME` for an app-owned child, and forgetting metadata
+retains the home. The operator's own session may list as a read-only
+`antigravity-cli-on-disk` row. Live quota comes from a bounded
+`agy usage --json` run in the account's home.
 
-The Providers page already shows `agy` installation and sign-in guidance without
-Orca. Saved-account management is currently available only through the Orca
-Accounts UI, which requires a supported Orca installation. Physical acceptance
-remains pending. See [`WORKBENCH.md`](WORKBENCH.md#first-run-without-account-authority).
+**Mistral Vibe (`vibe`)** has a native adapter (`vibe-cli`, Experimental) with
+two account kinds. OAuth accounts are an isolated `VIBE_HOME` (launch sets it
+and removes inherited `MISTRAL_API_KEY`); API-key accounts live only in the
+credential store and are injected as `MISTRAL_API_KEY` at spawn time. Live quota
+is the monthly billing budget for OAuth accounts.
+
+Both are covered by the shared adapter-contract, quota-visibility and
+launch-contract suites and by dedicated `antigravity_accounts` and
+`vibe_accounts` suites that use only fixtures, a fake `agy`, and an injected
+billing transport. They are **not** qualified against a real vendor account:
+isolation, login flags, and usage/billing shapes are `[verified-source]` only.
+Physical acceptance remains pending.
+
+The Providers page also shows `agy` installation and sign-in guidance without
+Orca. Saved-account management through the Orca Accounts UI still requires a
+supported Orca installation. See
+[`WORKBENCH.md`](WORKBENCH.md#first-run-without-account-authority).
 
 ---
 

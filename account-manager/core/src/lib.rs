@@ -47,6 +47,8 @@ mod tests {
                 "grok-cli",
                 "gemini-cli",
                 "github-copilot",
+                "antigravity-cli",
+                "vibe-cli",
             ]
         );
     }
