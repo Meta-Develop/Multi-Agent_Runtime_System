@@ -957,6 +957,7 @@ impl AntigravityUsageObservation {
         }
 
         let mut active = Vec::new();
+        let mut max_expired_window_secs: Option<i64> = None;
         for group in self
             .groups
             .iter()
@@ -966,11 +967,16 @@ impl AntigravityUsageObservation {
                 if bucket.disabled {
                     continue;
                 }
+                let window_secs = parse_antigravity_window_seconds(&bucket.window);
                 let parsed_reset_secs = bucket
                     .reset_time
                     .as_deref()
                     .and_then(parse_rfc3339_unix_seconds);
                 if parsed_reset_secs.is_some_and(|reset_secs| reset_secs <= now_unix_secs) {
+                    if let Some(secs) = window_secs {
+                        max_expired_window_secs =
+                            Some(max_expired_window_secs.map_or(secs, |cur| cur.max(secs)));
+                    }
                     continue;
                 }
                 let remaining_bp = bucket.remaining_basis_points.min(10_000);
@@ -981,7 +987,7 @@ impl AntigravityUsageObservation {
                     remaining_bp,
                     reset_secs: parsed_reset_secs,
                     reset_bp,
-                    window_secs: parse_antigravity_window_seconds(&bucket.window),
+                    window_secs,
                 });
             }
         }
@@ -1020,7 +1026,17 @@ impl AntigravityUsageObservation {
                 bucket.id,
             )
         })?;
-        let reset_bp = if tightest.remaining_bp < ANTIGRAVITY_CRITICAL_REMAINING_BP {
+        let longer_window_expired = max_expired_window_secs.is_some_and(|expired| {
+            longest
+                .window_secs
+                .is_none_or(|active_secs| expired > active_secs)
+        });
+        let reset_bp = if longer_window_expired {
+            // Once a longer window (e.g. weekly) has reset since this snapshot was
+            // captured, its renewed pace is unknown; never let a shorter remaining
+            // window (e.g. 5h) trigger burn-down on a freshly renewed week.
+            None
+        } else if tightest.remaining_bp < ANTIGRAVITY_CRITICAL_REMAINING_BP {
             // A critically tight bucket sets the headroom, but its reset must not
             // look sooner than the longest window's: otherwise a short window
             // about to reset could burn down a scarce or on-pace long window.
@@ -2215,7 +2231,8 @@ mod tests {
             parse_rfc3339_unix_seconds("2026-12-27T14:55:25Z").expect("valid timestamp");
         assert!(!obs.third_party_group_exhausted_at(after_3p_reset));
 
-        // After weekly reset (14:54:52Z) but before 5h reset (17:31:31Z), only 5h stays active.
+        // After weekly reset (14:54:52Z) but before 5h reset (17:31:31Z), only 5h stays active;
+        // reset_remaining_basis_points must be None so 5h cannot trigger burn-down on a renewed week.
         let between_resets =
             parse_rfc3339_unix_seconds("2026-12-27T15:00:00Z").expect("valid timestamp");
         let mid_summary = obs
@@ -2223,7 +2240,32 @@ mod tests {
             .expect("5h bucket still active");
         assert_eq!(mid_summary.remaining_basis_points, 9_095);
         assert_eq!(mid_summary.pressure_basis_points, 905);
+        assert_eq!(mid_summary.reset_remaining_basis_points, None);
         assert!(!mid_summary.exhausted);
+        let mid_pool = crate::selection::RuntimePoolState {
+            runtime: "antigravity".to_string(),
+            admission_open: true,
+            pool_reference: None,
+            pool_kind: None,
+            entitlement_bounded: true,
+            entitlement_capacity_units: 10_000,
+            entitlement_remaining_units: u64::from(mid_summary.remaining_basis_points),
+            pool_pressure_basis_points: mid_summary.pressure_basis_points,
+            reset_remaining_basis_points: mid_summary.reset_remaining_basis_points,
+            observed_consumption_units: 0,
+            marginal_cost_microunits: 0,
+            exhausted: false,
+            exhaustion_behavior: None,
+            authorized_alternatives: Vec::new(),
+            observation_revision: "antigravity-usage-test".to_string(),
+            observation_source: None,
+            admission_provenance: "test".to_string(),
+            failover_provenance: None,
+        };
+        assert_eq!(
+            crate::selection::expiring_quota_burndown_bp(&mid_pool).expect("burndown"),
+            0
+        );
 
         // After both Gemini resets pass, summary returns None.
         let after_all_resets =
