@@ -133,8 +133,8 @@ fn init_at(
     if paths_intersect(&state_root, &runtime_root) {
         bail!("--state-root and --runtime-root must not overlap");
     }
-    if state_root.starts_with(&config) || runtime_root.starts_with(&config) {
-        bail!("--config cannot be a directory containing a requested root");
+    if paths_intersect(&config, &state_root) || paths_intersect(&config, &runtime_root) {
+        bail!("--config must not overlap --state-root or --runtime-root");
     }
 
     let name = config.file_name().context("--config requires a filename")?;
@@ -2817,6 +2817,16 @@ mod tests {
             ("link/state", "run/runtime", "runtime"),
         ] {
             assert!(initialize(state, runtime, id).is_err());
+        }
+        for bad_config in ["state/config.json", "run/runtime/config.json"] {
+            assert!(init_at(
+                base.join(bad_config),
+                base.join("state"),
+                base.join("run/runtime"),
+                "runtime".into(),
+                &base.join("run"),
+            )
+            .is_err());
         }
         assert!(!base.join("state").exists());
         let cfg = SafeRoot::open_or_create(base.join("cfg"))?;

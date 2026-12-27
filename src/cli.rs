@@ -338,7 +338,7 @@ fn pin_cam_authority_socket(value: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-const MISSING_RUN_BINDING: &str = "explicit supervise run requires --machine-global-config and --machine-global-runtime-root-id, or use --default-machine-global after mars machine-global init";
+const MISSING_RUN_BINDING: &str = "mars run and supervise run require --machine-global-config and --machine-global-runtime-root-id, or use --default-machine-global after mars machine-global init";
 
 fn resolve_supervise_machine_global_binding(
     routed_literal: bool,
