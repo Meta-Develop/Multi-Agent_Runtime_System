@@ -28,7 +28,7 @@ function OfficialSignIn({
 }) {
   const providerName = orcaProviders.find((p) => p.id === provider)?.label
   return (
-    <details className="rounded border border-border-subtle p-3 text-sm">
+    <details className="rounded-control border border-border-subtle bg-surface-raised p-3 text-[13px]">
       <summary className="cursor-pointer font-medium">
         Official Orca sign-in
       </summary>
@@ -298,20 +298,23 @@ export default function OrcaAccounts() {
   return (
     <section
       role="group"
-      className="account-window my-8 space-y-4 rounded border border-border-subtle bg-surface-raised p-5"
+      className="account-window panel my-6 space-y-3 p-4"
       aria-labelledby={`${id}-heading`}
       aria-busy={busy}
     >
-      <h2 id={`${id}-heading`} className="text-lg font-semibold">
+      <h2
+        id={`${id}-heading`}
+        className="text-[15px] leading-6 font-semibold tracking-[-0.01em]"
+      >
         Local Orca provider accounts
       </h2>
-      <p className="text-sm text-ink-muted">
+      <p className="text-[13px] text-ink-muted">
         Choose the account future LOCAL ORCA launches use on this computer. Orca
         owns these accounts and this selection. MARS’s accounts, MARS launch
         selection, and native provider usage are separate. This is not the Orca
         app subscription account.
       </p>
-      <p className="text-sm text-ink-muted">
+      <p className="text-[13px] text-ink-muted">
         Start Orca 1.4.282 first. Check Orca for existing session behavior.
         Antigravity also changes its native login when selected.
       </p>
@@ -336,7 +339,7 @@ export default function OrcaAccounts() {
         <>
           <div className="flex flex-wrap items-end gap-3">
             <label className="space-y-1" htmlFor={`${id}-runtime`}>
-              <span className="block text-sm font-medium">
+              <span className="block text-[13px] font-medium">
                 Local Orca installation
               </span>
               <select
@@ -358,7 +361,9 @@ export default function OrcaAccounts() {
               </select>
             </label>
             <label className="space-y-1" htmlFor={`${id}-provider`}>
-              <span className="block text-sm font-medium">Orca provider</span>
+              <span className="block text-[13px] font-medium">
+                Orca provider
+              </span>
               <select
                 id={`${id}-provider`}
                 className="field"
@@ -390,7 +395,7 @@ export default function OrcaAccounts() {
           </div>
           {listing && (
             <div className="space-y-3">
-              <p className="text-sm font-medium">
+              <p className="text-[13px] font-medium">
                 Selected for future local Orca {providerName} launches:{' '}
                 {selected?.label ?? 'No saved account selected'}
                 {selected?.detail && ` · ${selected.detail}`}
@@ -398,7 +403,7 @@ export default function OrcaAccounts() {
               {provider === 'antigravity' &&
                 selected &&
                 !selected.isCurrentLogin && (
-                  <p className="text-sm text-ink-muted">
+                  <p className="text-[13px] text-ink-muted">
                     The current Antigravity login differs from the saved Orca
                     selection. Explicitly reapply the saved account to change
                     the native login. Launching does not confirm or restore this
@@ -406,7 +411,7 @@ export default function OrcaAccounts() {
                   </p>
                 )}
               {!listing.choices.some((row) => !row.isSystem) && (
-                <p className="text-sm text-ink-muted">
+                <p className="text-[13px] text-ink-muted">
                   No managed {providerName} accounts saved in Orca.{' '}
                   {provider === 'antigravity'
                     ? 'Save an account in Orca Settings to select it here.'
@@ -416,7 +421,7 @@ export default function OrcaAccounts() {
               {listing.choices.length > 0 && (
                 <>
                   <label
-                    className="block text-sm font-medium"
+                    className="block text-[13px] font-medium"
                     htmlFor={`${id}-choice`}
                   >
                     {providerName} account for Orca
@@ -456,7 +461,7 @@ export default function OrcaAccounts() {
                       </option>
                     ))}
                   </select>
-                  <p className="text-sm text-ink-muted">
+                  <p className="text-[13px] text-ink-muted">
                     {provider === 'antigravity'
                       ? 'Antigravity has no system default. Its current native login and saved selection are checked separately; launching is not a selection confirmation.'
                       : 'System default uses the provider’s own sign-in outside Orca.'}{' '}
@@ -466,7 +471,7 @@ export default function OrcaAccounts() {
                   {listing.choices.some(
                     (row) => row.unavailableReason !== null,
                   ) && (
-                    <p className="text-sm text-ink-muted">
+                    <p className="text-[13px] text-ink-muted">
                       WSL accounts are out of scope for this Windows CLI. Use
                       Orca Settings → AI Provider Accounts to select the exact
                       distro. Supported Windows host accounts remain available
@@ -474,7 +479,7 @@ export default function OrcaAccounts() {
                     </p>
                   )}
                   {listing.choices.some((row) => row.needsSignIn) && (
-                    <p className="text-sm text-ink-muted">
+                    <p className="text-[13px] text-ink-muted">
                       Some managed accounts need sign-in again in Orca Settings
                       → AI Provider Accounts before selection.
                     </p>
@@ -519,7 +524,7 @@ export default function OrcaAccounts() {
                     Review removal of saved profile
                   </button>
                   {choice?.isCurrentLogin && (
-                    <p className="text-sm text-ink-muted">
+                    <p className="text-[13px] text-ink-muted">
                       The current agy login is protected and cannot be removed.
                       Its native login is separate from Orca’s saved selection.
                     </p>
@@ -612,7 +617,7 @@ export default function OrcaAccounts() {
         </>
       )}
       {notice && (
-        <p role="status" className="text-sm text-ink-muted">
+        <p role="status" className="text-[13px] text-ink-muted">
           {notice}
         </p>
       )}

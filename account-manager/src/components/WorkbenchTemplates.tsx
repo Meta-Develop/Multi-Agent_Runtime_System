@@ -1,40 +1,65 @@
 import { useContext } from 'react'
+import { ArrowUpRight, FileCode2 } from 'lucide-react'
 import { OverviewContext } from '@/App'
+import {
+  buttonVariants,
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from '@/components/ui'
 import { taskTemplates } from '@/lib/taskTemplates'
 
 export default function WorkbenchTemplates() {
   const { session } = useContext(OverviewContext)
   return (
-    <section
-      className="panel mb-6 space-y-3 p-5"
+    <Card
+      role="region"
       aria-label="Reusable task templates"
+      className="gap-3 p-4"
     >
-      <h2 className="text-lg font-semibold">Reusable task templates</h2>
-      <p className="text-sm text-ink-muted">
-        Templates are recipes, separate from run instances. Prepare one in
-        Sessions, choose the existing repository route and issue or scoped goal,
-        then deliberately Start session. MARS retains planning, assigned paths
-        and acceptance. The Orca workspace selected below does not select a
-        Sessions repository.
-      </p>
-      <ul className="grid gap-3 sm:grid-cols-2">
-        {taskTemplates.map((template) => (
-          <li
-            key={template.id}
-            className="rounded-lg border border-border-subtle p-3"
-          >
-            <h3 className="font-semibold">{template.name}</h3>
-            <p className="my-2 text-sm">{template.description}</p>
-            <a className="btn" href={`#/sessions?template=${template.id}`}>
-              Prepare {template.name}
-            </a>
-          </li>
-        ))}
-      </ul>
-      <p className="text-sm">
+      <CardHeader>
+        <CardTitle>
+          <FileCode2 className="size-4 text-ink-muted" aria-hidden />
+          Reusable task templates
+        </CardTitle>
+        <CardDescription className="text-xs">
+          Templates are recipes, separate from run instances. Prepare one in
+          Sessions, choose the existing repository route and issue or scoped
+          goal, then deliberately Start session. MARS retains planning, assigned
+          paths and acceptance. The Orca workspace selected below does not
+          select a Sessions repository.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <ul className="divide-y divide-border-subtle rounded-control border border-border-subtle">
+          {taskTemplates.map((template) => (
+            <li
+              key={template.id}
+              className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3 py-2.5"
+            >
+              <div className="min-w-0 flex-1 basis-56">
+                <h3 className="text-sm font-semibold">{template.name}</h3>
+                <p className="text-xs leading-5 text-ink-muted">
+                  {template.description}
+                </p>
+              </div>
+              <a
+                className={buttonVariants({ size: 'sm' })}
+                href={`#/sessions?template=${template.id}`}
+              >
+                Prepare {template.name}
+                <ArrowUpRight />
+              </a>
+            </li>
+          ))}
+        </ul>
+      </CardContent>
+      <p className="border-t border-border-subtle pt-3 text-xs leading-5 text-ink-muted">
         Run instances:{' '}
         <a
-          className="underline"
+          className="text-ink underline underline-offset-2"
           href={session ? `#/sessions?run=${session.run.run_id}` : '#/sessions'}
         >
           {session
@@ -44,6 +69,6 @@ export default function WorkbenchTemplates() {
         . Failed attempts remain with their run; preparing a template does not
         retry one.
       </p>
-    </section>
+    </Card>
   )
 }

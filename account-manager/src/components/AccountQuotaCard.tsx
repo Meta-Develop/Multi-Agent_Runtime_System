@@ -66,7 +66,7 @@ export default function AccountQuotaCard({
       data-provider={provider.id}
       data-account={accountId}
       className={cn(
-        'panel provider-block h-full p-4 transition-shadow duration-150 hover:shadow-md',
+        'panel provider-block h-full p-4',
         view === 'list' &&
           'lg:grid lg:grid-cols-[minmax(12rem,1.1fr)_minmax(12rem,1.4fr)_minmax(8rem,0.9fr)] lg:items-start lg:gap-6',
       )}
@@ -76,7 +76,7 @@ export default function AccountQuotaCard({
         <InitialMark name={displayName} />
         <div className="min-w-0 break-words">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="font-semibold tracking-tight break-all">
+            <h3 className="text-[13px] font-semibold break-all">
               {displayName}
             </h3>
             <span className="provider-chip">{provider.displayName}</span>
@@ -87,7 +87,7 @@ export default function AccountQuotaCard({
             {isActive && <span className="chip">Tool reports active</span>}
           </div>
           <Link
-            className="mt-1 inline-block rounded-sm text-xs font-medium text-accent underline-offset-2 hover:underline"
+            className="mt-0.5 inline-block rounded-sm text-xs text-ink-muted underline decoration-border-strong underline-offset-4 hover:text-ink hover:decoration-ink"
             to={`/accounts?provider=${encodeURIComponent(provider.id)}`}
           >
             Manage {provider.displayName} accounts
@@ -113,7 +113,7 @@ export default function AccountQuotaCard({
       </div>
       <p
         className={cn(
-          'text-sm tabular-nums',
+          'text-[13px] tabular-nums',
           view === 'list' ? 'mt-3 lg:mt-0' : 'mt-3',
         )}
       >
@@ -186,14 +186,14 @@ function QuotaUsage({
   loading: boolean
 }) {
   if (loading) {
-    return <p className="text-sm text-ink-muted">Checking quota signal…</p>
+    return <p className="text-[13px] text-ink-muted">Checking quota signal…</p>
   }
   if (authorityFailureGrouped) {
     return (
-      <p className="text-sm text-ink-muted">
+      <p className="text-[13px] text-ink-muted">
         Quota unverified.{' '}
         <a
-          className="rounded-sm font-medium text-accent underline underline-offset-2"
+          className="rounded-sm font-medium text-ink underline underline-offset-2"
           href="#account-authority-heading"
         >
           See account authority
@@ -216,11 +216,13 @@ function QuotaUsage({
     )
   }
   if (result.outcome.kind === 'no-signal' || snapshots.length === 0) {
-    return <p className="text-sm text-ink-muted">No quota signal available</p>
+    return (
+      <p className="text-[13px] text-ink-muted">No quota signal available</p>
+    )
   }
 
   return (
-    <ul className="space-y-4" aria-label="Sourced quota snapshots">
+    <ul className="space-y-3" aria-label="Sourced quota snapshots">
       {snapshots.map((snapshot, index) => (
         <li
           key={`${snapshot.accountId}-${snapshot.model ?? 'all'}-${snapshot.capturedAt}-${index}`}
@@ -241,13 +243,13 @@ function SnapshotUsage({ snapshot }: { snapshot: QuotaSnapshot }) {
   const windowLabel = snapshot.windowLabel?.trim() ?? ''
 
   return (
-    <div className="text-sm tabular-nums">
-      <p className="text-xl leading-7 font-semibold tracking-tight">
+    <div className="text-[13px] tabular-nums">
+      <p className="text-lg leading-7 font-semibold tracking-[-0.02em]">
         {formatPercentage(remaining)} remaining
       </p>
       <RemainingBar remaining={remaining} />
       {windowLabel !== '' && (
-        <p className="mt-1.5 font-medium text-ink-muted">{windowLabel}</p>
+        <p className="mt-1.5 text-ink-muted">{windowLabel}</p>
       )}
       <p className="mt-1 text-xs text-ink-muted">
         {snapshot.resetsAt !== null && snapshot.resetsAt !== '' ? (
@@ -259,7 +261,7 @@ function SnapshotUsage({ snapshot }: { snapshot: QuotaSnapshot }) {
         )}
       </p>
       {snapshot.model && (
-        <p className="mt-1 break-words text-xs text-ink-muted">
+        <p className="mt-1 font-mono text-xs break-words text-ink-muted">
           Model: {snapshot.model}
         </p>
       )}
@@ -278,7 +280,7 @@ function RemainingBar({ remaining }: { remaining: number }) {
   const width = Math.min(100, Math.max(0, remaining))
   return (
     <div
-      className="mt-2 h-2 overflow-hidden rounded-full bg-surface-sunken ring-1 ring-border-subtle ring-inset"
+      className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-surface-sunken"
       role="progressbar"
       aria-label="Remaining quota"
       aria-valuemin={0}
@@ -298,10 +300,7 @@ function RemainingBar({ remaining }: { remaining: number }) {
 
 function QuotaFailure({ message }: { message: string }) {
   return (
-    <p
-      className="notice notice-danger flex items-start gap-2 !shadow-none"
-      role="alert"
-    >
+    <p className="notice notice-danger flex items-start gap-2" role="alert">
       <AlertTriangle
         aria-hidden="true"
         className="mt-0.5 size-4 shrink-0 text-danger"

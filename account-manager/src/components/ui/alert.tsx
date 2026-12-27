@@ -3,14 +3,14 @@ import { forwardRef, type HTMLAttributes } from 'react'
 import { cn } from '@/lib/utils'
 
 export const alertVariants = cva(
-  'relative grid w-full grid-cols-[0_minmax(0,1fr)] items-start gap-y-0.5 rounded-control border px-4 py-3 text-sm has-[>svg]:grid-cols-[1.25rem_minmax(0,1fr)] has-[>svg]:gap-x-3 [&>svg]:size-5 [&>svg]:translate-y-px [&>svg]:text-current',
+  'relative grid w-full grid-cols-[0_minmax(0,1fr)] items-start gap-y-0.5 rounded-control border px-3.5 py-3 text-[13px] has-[>svg]:grid-cols-[1rem_minmax(0,1fr)] has-[>svg]:gap-x-2.5 [&>svg]:size-4 [&>svg]:translate-y-px [&>svg]:text-current',
   {
     variants: {
       variant: {
-        default: 'border-border-subtle bg-surface-card text-ink shadow-xs',
-        warn: 'border-warn/40 bg-warn/8 text-ink [&>svg]:text-warn',
-        danger: 'border-danger/40 bg-danger/7 text-ink [&>svg]:text-danger',
-        ok: 'border-ok/35 bg-ok/8 text-ink [&>svg]:text-ok',
+        default: 'border-border-subtle bg-surface-card text-ink',
+        warn: 'border-warn/35 bg-warn/6 text-ink [&>svg]:text-warn',
+        danger: 'border-danger/35 bg-danger/5 text-ink [&>svg]:text-danger',
+        ok: 'border-ok/30 bg-ok/6 text-ink [&>svg]:text-ok',
       },
     },
     defaultVariants: { variant: 'default' },
@@ -39,10 +39,7 @@ export const AlertTitle = forwardRef<
   <h2
     ref={ref}
     data-slot="alert-title"
-    className={cn(
-      'col-start-2 text-sm leading-5 font-semibold tracking-tight',
-      className,
-    )}
+    className={cn('col-start-2 text-[13px] leading-5 font-semibold', className)}
     {...props}
   >
     {children}
@@ -58,7 +55,7 @@ export const AlertDescription = forwardRef<
     ref={ref}
     data-slot="alert-description"
     className={cn(
-      'col-start-2 grid justify-items-start gap-1 text-sm leading-5 text-ink-muted [&_p]:leading-relaxed',
+      'col-start-2 grid justify-items-start gap-1 text-[13px] leading-5 text-ink-muted [&_p]:leading-relaxed',
       className,
     )}
     {...props}

@@ -162,7 +162,7 @@ export default function Relay() {
         description="Local HTTP endpoint that adapts between OpenAI, Anthropic, and Gemini wire formats."
       />
       {loading && (
-        <p className="text-sm text-ink-muted" role="status">
+        <p className="text-[13px] text-ink-muted" role="status">
           Loading relay state…
         </p>
       )}
@@ -185,21 +185,18 @@ export default function Relay() {
         </button>
       )}
       {status !== null && (
-        <div className="space-y-6">
+        <div className="max-w-[880px] space-y-4">
           <section
-            className="panel p-6"
+            className="panel p-5"
             aria-labelledby="relay-status-heading"
             aria-busy={pending !== null}
           >
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
-                <h2
-                  id="relay-status-heading"
-                  className="text-base font-semibold"
-                >
+                <h2 id="relay-status-heading" className="text-sm font-semibold">
                   Listener status
                 </h2>
-                <p className="mt-2 text-sm" aria-live="polite">
+                <p className="mt-1.5 text-[13px]" aria-live="polite">
                   {pending === null ? (
                     <span
                       className={
@@ -233,16 +230,18 @@ export default function Relay() {
               </button>
             </div>
 
-            <dl className="mt-6 grid gap-4 text-sm sm:grid-cols-2">
+            <dl className="mt-5 grid gap-4 border-t border-border-subtle pt-4 text-[13px] sm:grid-cols-2">
               <div>
-                <dt className="font-medium">Configured address</dt>
-                <dd className="mt-1 text-ink-muted">
-                  <code className="font-mono">{relayOrigin(status)}</code>
+                <dt className="text-xs text-ink-muted">Configured address</dt>
+                <dd className="mt-1">
+                  <code className="rounded-control border border-border-subtle bg-surface-sunken px-1.5 py-0.5 font-mono text-xs tabular-nums">
+                    {relayOrigin(status)}
+                  </code>
                 </dd>
               </div>
               <div>
-                <dt className="font-medium">Network exposure</dt>
-                <dd className="mt-1 text-ink-muted">
+                <dt className="text-xs text-ink-muted">Network exposure</dt>
+                <dd className="mt-1">
                   {isLoopback(status.bindAddress)
                     ? 'Loopback only'
                     : 'Non-loopback, authentication required by the relay core'}
@@ -250,18 +249,18 @@ export default function Relay() {
               </div>
             </dl>
 
-            <h3 className="mt-6 text-sm font-medium">
+            <h3 className="mt-5 text-xs font-medium text-ink-muted">
               Configured path prefixes
             </h3>
             {status.prefixes.length === 0 ? (
-              <p className="mt-2 text-sm text-ink-muted">
+              <p className="mt-2 text-[13px] text-ink-muted">
                 No path prefixes are configured.
               </p>
             ) : (
-              <ul className="mt-2 space-y-2">
+              <ul className="mt-2 space-y-1.5">
                 {status.prefixes.map((prefix) => (
                   <li key={prefix}>
-                    <code className="font-mono text-sm">{prefix}</code>
+                    <code className="font-mono text-xs">{prefix}</code>
                   </li>
                 ))}
               </ul>
@@ -269,16 +268,13 @@ export default function Relay() {
           </section>
 
           <section
-            className="panel p-6"
+            className="panel p-5"
             aria-labelledby="relay-reasoning-heading"
           >
-            <h2
-              id="relay-reasoning-heading"
-              className="text-base font-semibold"
-            >
+            <h2 id="relay-reasoning-heading" className="text-sm font-semibold">
               Default reasoning budget
             </h2>
-            <p className="mt-1 text-sm text-ink-muted">
+            <p className="mt-1 text-[13px] text-ink-muted">
               Applied when neither the inbound request nor the matched routing
               rule sets a reasoning budget. Precedence: request field &gt;
               per-route override &gt; default.
@@ -294,7 +290,7 @@ export default function Relay() {
                 <div>
                   <label
                     htmlFor="relay-default-reasoning-mode"
-                    className="block text-sm font-medium"
+                    className="block text-[13px] font-medium"
                   >
                     Default mode
                   </label>
@@ -319,7 +315,7 @@ export default function Relay() {
                   <div>
                     <label
                       htmlFor="relay-default-reasoning-effort"
-                      className="block text-sm font-medium"
+                      className="block text-[13px] font-medium"
                     >
                       Effort level
                     </label>
@@ -349,7 +345,7 @@ export default function Relay() {
                   <div>
                     <label
                       htmlFor="relay-default-reasoning-tokens"
-                      className="block text-sm font-medium"
+                      className="block text-[13px] font-medium"
                     >
                       Thinking token budget
                     </label>
@@ -372,10 +368,10 @@ export default function Relay() {
                 )}
               </div>
 
-              <div className="rounded-md border border-border p-4">
+              <div className="rounded-control border border-border-subtle bg-surface-raised p-3">
                 <label
                   htmlFor="relay-allow-managed-api-keys"
-                  className="flex items-start gap-3 text-sm"
+                  className="flex items-start gap-3 text-[13px]"
                 >
                   <input
                     id="relay-allow-managed-api-keys"
@@ -420,7 +416,7 @@ export default function Relay() {
                 </p>
               )}
               {settingsStatus !== null && (
-                <p className="text-sm text-ink-muted" role="status">
+                <p className="text-[13px] text-ink-muted" role="status">
                   {settingsStatus}
                 </p>
               )}

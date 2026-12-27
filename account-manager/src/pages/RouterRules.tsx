@@ -134,7 +134,7 @@ export default function RouterRules() {
         description="Ordered model mappings that select a provider and upstream model."
       />
 
-      <p className="mb-6 text-sm text-ink-muted">
+      <p className="mb-5 max-w-[48rem] text-[13px] leading-5 text-ink-muted">
         Rules are tried strictly from top to bottom. There is no default route;
         a request errors when every matching rule is ineligible or no rule
         matches. Saved changes apply when the relay next starts. If it is
@@ -142,7 +142,7 @@ export default function RouterRules() {
       </p>
 
       {loading && (
-        <p className="text-sm text-ink-muted" role="status">
+        <p className="text-[13px] text-ink-muted" role="status">
           Loading routing rules…
         </p>
       )}
@@ -176,13 +176,13 @@ export default function RouterRules() {
             </p>
           )}
 
-          <ol className="space-y-4" aria-label="Ordered routing rules">
+          <ol className="space-y-3" aria-label="Ordered routing rules">
             {rules.map((rule, index) => {
               const id = `route-rule-${rule.key}`
               return (
                 <li key={rule.key}>
                   <fieldset disabled={saving} className="panel p-4">
-                    <legend className="px-1 text-sm font-semibold">
+                    <legend className="px-1 text-xs font-medium tracking-[0.02em] text-ink-muted tabular-nums">
                       Rule {index + 1}
                     </legend>
 
@@ -190,7 +190,7 @@ export default function RouterRules() {
                       <div>
                         <label
                           htmlFor={`${id}-match-model`}
-                          className="block text-sm font-medium"
+                          className="block text-[13px] font-medium"
                         >
                           Model pattern
                         </label>
@@ -221,7 +221,7 @@ export default function RouterRules() {
                       <div>
                         <label
                           htmlFor={`${id}-provider`}
-                          className="block text-sm font-medium"
+                          className="block text-[13px] font-medium"
                         >
                           Provider
                         </label>
@@ -255,7 +255,7 @@ export default function RouterRules() {
                       <div>
                         <label
                           htmlFor={`${id}-target-model`}
-                          className="block text-sm font-medium"
+                          className="block text-[13px] font-medium"
                         >
                           Upstream model
                         </label>
@@ -277,7 +277,7 @@ export default function RouterRules() {
                       <div>
                         <label
                           htmlFor={`${id}-max-utilization`}
-                          className="block text-sm font-medium"
+                          className="block text-[13px] font-medium"
                         >
                           Maximum utilization (%)
                         </label>
@@ -308,7 +308,7 @@ export default function RouterRules() {
                       <div>
                         <label
                           htmlFor={`${id}-reasoning-mode`}
-                          className="block text-sm font-medium"
+                          className="block text-[13px] font-medium"
                         >
                           Reasoning override
                         </label>
@@ -333,7 +333,7 @@ export default function RouterRules() {
                         <div>
                           <label
                             htmlFor={`${id}-reasoning-effort`}
-                            className="block text-sm font-medium"
+                            className="block text-[13px] font-medium"
                           >
                             Route reasoning effort
                           </label>
@@ -361,7 +361,7 @@ export default function RouterRules() {
                         <div>
                           <label
                             htmlFor={`${id}-reasoning-tokens`}
-                            className="block text-sm font-medium"
+                            className="block text-[13px] font-medium"
                           >
                             Route thinking token budget
                           </label>
@@ -424,7 +424,7 @@ export default function RouterRules() {
             })}
           </ol>
 
-          <div className="mt-4 flex flex-wrap gap-3">
+          <div className="mt-4 flex flex-wrap gap-2">
             <button
               type="button"
               disabled={saving}
@@ -451,7 +451,7 @@ export default function RouterRules() {
             </p>
           )}
           {saveStatus !== null && (
-            <p className="mt-4 text-sm text-ink-muted" role="status">
+            <p className="mt-4 text-[13px] text-ink-muted" role="status">
               {saveStatus}
             </p>
           )}

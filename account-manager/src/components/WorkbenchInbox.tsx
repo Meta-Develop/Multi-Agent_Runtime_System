@@ -18,6 +18,19 @@ import type {
   PendingInboxRevision,
 } from '@/lib/tauri'
 import { useEffect, useRef, useState } from 'react'
+import { Inbox, RefreshCw, Search } from 'lucide-react'
+import {
+  Alert,
+  AlertDescription,
+  Button,
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+  Select,
+} from '@/components/ui'
 import { workbenchInbox } from '@/lib/tauri'
 import type { WorkbenchProjectInbox } from '@/types/workbench'
 
@@ -56,69 +69,91 @@ export default function ProjectInbox({
     }
   }
   return (
-    <section aria-label="Project Inbox" className="card space-y-3">
-      <div className="flex flex-wrap items-center gap-3">
-        <h2 className="text-lg font-semibold">Project Inbox</h2>
-        <button
-          className="btn"
-          disabled={disabled || pending}
-          onClick={() => void refresh()}
-        >
-          {pending ? 'Reading Inbox…' : 'Refresh Inbox'}
-        </button>
-      </div>
-      <p>
-        Stored GitHub and Linear references in this project’s local worktrees.
-        Link only; attachment does not establish intake or a responsible worker.
-      </p>
-      {failure && (
-        <p role="alert">
-          Inbox unavailable. Refresh the project and reconnect to the pinned
-          Orca runtime.
-        </p>
-      )}
-      {!snapshot && !failure && !pending && <p>Inbox has not been read.</p>}
-      {snapshot && (
-        <>
-          <p>
-            {snapshot.worktrees} worktrees inspected · {snapshot.links.length}{' '}
-            known links
-          </p>
-          <p>
-            Known actors: {snapshot.actors.working} working ·{' '}
-            {snapshot.actors.blocked} blocked · {snapshot.actors.waiting}{' '}
-            waiting · {snapshot.actors.done} done. Presence does not establish
-            assignment ownership.
-          </p>
-          {snapshot.linksUnavailable > 0 && (
-            <p role="status">
-              References unavailable for {snapshot.linksUnavailable} worktrees;
-              the link count is incomplete.
+    <Card role="region" aria-label="Project Inbox" className="gap-3 p-4">
+      <CardHeader>
+        <CardTitle>
+          <Inbox className="size-4 text-ink-muted" aria-hidden />
+          Project Inbox
+        </CardTitle>
+        <CardDescription className="text-xs">
+          Stored GitHub and Linear references in this project’s local worktrees.
+          Link only; attachment does not establish intake or a responsible
+          worker.
+        </CardDescription>
+        <CardAction>
+          <Button
+            size="sm"
+            disabled={disabled || pending}
+            onClick={() => void refresh()}
+          >
+            <RefreshCw className={pending ? 'animate-spin' : undefined} />
+            {pending ? 'Reading Inbox…' : 'Refresh Inbox'}
+          </Button>
+        </CardAction>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        {failure && (
+          <Alert variant="danger" role="alert">
+            <AlertDescription>
+              Inbox unavailable. Refresh the project and reconnect to the pinned
+              Orca runtime.
+            </AlertDescription>
+          </Alert>
+        )}
+        {!snapshot && !failure && !pending && (
+          <p className="text-sm text-ink-muted">Inbox has not been read.</p>
+        )}
+        {snapshot && (
+          <>
+            <p className="tnum text-sm">
+              {snapshot.worktrees} worktrees inspected · {snapshot.links.length}{' '}
+              known links
             </p>
-          )}
-          {snapshot.actorsUnavailable > 0 && (
-            <p role="status">
-              Actors unavailable for {snapshot.actorsUnavailable} worktrees;
-              actor counts are incomplete.
+            <p className="tnum text-xs leading-5 text-ink-muted">
+              Known actors: {snapshot.actors.working} working ·{' '}
+              {snapshot.actors.blocked} blocked · {snapshot.actors.waiting}{' '}
+              waiting · {snapshot.actors.done} done. Presence does not establish
+              assignment ownership.
             </p>
-          )}
-          <ul className="space-y-2">
-            {snapshot.links.map((link, index) => (
-              <li key={`${index}:${link.url}`}>
-                <a href={link.url} target="_blank" rel="noreferrer">
-                  {link.provider === 'github' ? 'GitHub' : 'Linear'} {link.kind}{' '}
-                  {link.label}
-                </a>
-                {' · '}
-                {link.worktree}
-                {' · Link only'}
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
+            {snapshot.linksUnavailable > 0 && (
+              <p role="status" className="text-xs text-warn">
+                References unavailable for {snapshot.linksUnavailable}{' '}
+                worktrees; the link count is incomplete.
+              </p>
+            )}
+            {snapshot.actorsUnavailable > 0 && (
+              <p role="status" className="text-xs text-warn">
+                Actors unavailable for {snapshot.actorsUnavailable} worktrees;
+                actor counts are incomplete.
+              </p>
+            )}
+            {snapshot.links.length > 0 && (
+              <ul className="divide-y divide-border-subtle rounded-control border border-border-subtle text-sm">
+                {snapshot.links.map((link, index) => (
+                  <li key={`${index}:${link.url}`} className="px-3 py-2">
+                    <a
+                      className="font-medium underline underline-offset-2"
+                      href={link.url}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {link.provider === 'github' ? 'GitHub' : 'Linear'}{' '}
+                      {link.kind} {link.label}
+                    </a>
+                    {' · '}
+                    <span className="font-mono text-xs text-ink-muted">
+                      {link.worktree}
+                    </span>
+                    {' · Link only'}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
+        )}
+      </CardContent>
       <FailedCIInbox projectHandle={projectHandle} disabled={disabled} />
-    </section>
+    </Card>
   )
 }
 
@@ -244,99 +279,125 @@ export function FailedCIInbox({
     }
   }
   return (
-    <div className="space-y-3" aria-label="Failed CI revision">
-      <p>
+    <div
+      className="space-y-3 border-t border-border-subtle pt-3"
+      aria-label="Failed CI revision"
+    >
+      <p className="text-xs leading-5 text-ink-muted">
         Read failed CI through the operator’s authenticated MARS service. Linear
         remains link only.
       </p>
-      <button
-        className="btn"
-        disabled={disabled || pending || submitted !== null}
-        onClick={() => void perform(discover)}
-      >
-        Find CI service routes
-      </button>
-      {routes && (
-        <>
-          <label>
-            CI service route
-            <select
-              aria-label="CI service route"
-              value={route}
-              disabled={pending || submitted !== null}
-              onChange={(e) => {
-                setRoute(e.target.value)
-                setObservation(null)
-                setRevision(null)
-                setReason('')
-              }}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          size="sm"
+          disabled={disabled || pending || submitted !== null}
+          onClick={() => void perform(discover)}
+        >
+          <Search />
+          Find CI service routes
+        </Button>
+        {routes && (
+          <>
+            <label className="flex items-center gap-2 text-xs font-medium text-ink-muted">
+              CI service route
+              <Select
+                aria-label="CI service route"
+                className="h-8 w-auto min-w-40 text-xs"
+                value={route}
+                disabled={pending || submitted !== null}
+                onChange={(e) => {
+                  setRoute(e.target.value)
+                  setObservation(null)
+                  setRevision(null)
+                  setReason('')
+                }}
+              >
+                <option value="">Choose a route</option>
+                {routes.routes.map((r) => (
+                  <option key={r.route.handle} value={r.route.handle}>
+                    {r.label}
+                  </option>
+                ))}
+              </Select>
+            </label>
+            <Button
+              size="sm"
+              disabled={disabled || pending || !route}
+              onClick={() => void perform(read)}
             >
-              <option value="">Choose a route</option>
-              {routes.routes.map((r) => (
-                <option key={r.route.handle} value={r.route.handle}>
-                  {r.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button
-            className="btn"
-            disabled={disabled || pending || !route}
-            onClick={() => void perform(read)}
-          >
-            Refresh CI checks
-          </button>
-        </>
+              <RefreshCw />
+              Refresh CI checks
+            </Button>
+          </>
+        )}
+      </div>
+      {pending && (
+        <p role="status" className="text-sm text-ink-muted">
+          Reading CI service…
+        </p>
       )}
-      {pending && <p role="status">Reading CI service…</p>}
-      {reason && <p role="alert">{reason}</p>}
+      {reason && (
+        <Alert variant="warn" role="alert">
+          <AlertDescription>{reason}</AlertDescription>
+        </Alert>
+      )}
       {!observation && (
-        <>
-          <p>No verified failed check is bound to an owning run.</p>
-          <button
-            className="btn"
-            disabled
-            title="Read verified failed checks first"
-          >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-sm text-ink-muted">
+            No verified failed check is bound to an owning run.
+          </p>
+          <Button size="sm" disabled title="Read verified failed checks first">
             Prepare revision
-          </button>
-        </>
+          </Button>
+        </div>
       )}
       {observation && (
         <>
-          <p>
+          <p className="font-mono text-xs">
             {observation.repository} · {observation.project_path}
           </p>
           {!observation.items.length && (
-            <p>No PRs in the read-only Inbox scan.</p>
+            <p className="text-sm text-ink-muted">
+              No PRs in the read-only Inbox scan.
+            </p>
           )}
-          <ul>
+          <ul className="divide-y divide-border-subtle rounded-control border border-border-subtle">
             {observation.items.map((item) => (
-              <li key={item.pr}>
-                <p>
-                  PR #{item.pr}
-                  {item.head_sha && (
-                    <>
-                      {' '}
-                      · head <code>{item.head_sha}</code>
-                    </>
+              <li
+                key={item.pr}
+                className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 px-3 py-2.5"
+              >
+                <div className="min-w-0 flex-1 basis-64 space-y-1 text-sm">
+                  <p className="tnum font-medium">
+                    PR #{item.pr}
+                    {item.head_sha && (
+                      <>
+                        {' '}
+                        · head{' '}
+                        <code className="font-mono text-xs">
+                          {item.head_sha}
+                        </code>
+                      </>
+                    )}
+                  </p>
+                  {item.checks?.map((check) => (
+                    <p key={check.id} className="tnum text-xs text-ink-muted">
+                      Check #{check.id}: {check.conclusion}
+                    </p>
+                  ))}
+                  {item.requestable ? (
+                    <p className="tnum font-mono text-xs text-ink-muted">
+                      Source {item.run_id} · native {item.native_run_id} ·
+                      attempt {item.attempt} · assignment {item.assignment_id}
+                    </p>
+                  ) : (
+                    <p className="text-xs text-ink-muted">
+                      {ciReason(item.reason)}
+                    </p>
                   )}
-                </p>
-                {item.checks?.map((check) => (
-                  <p key={check.id}>
-                    Check #{check.id}: {check.conclusion}
-                  </p>
-                ))}
-                {item.requestable ? (
-                  <p>
-                    Source {item.run_id} · native {item.native_run_id} · attempt{' '}
-                    {item.attempt} · assignment {item.assignment_id}
-                  </p>
-                ) : (
-                  <p>{ciReason(item.reason)}</p>
-                )}
-                <button
-                  className="btn"
+                </div>
+                <Button
+                  size="sm"
                   disabled={
                     disabled ||
                     pending ||
@@ -354,66 +415,76 @@ export function FailedCIInbox({
                   {submitted && submitted.observation_id === item.observation_id
                     ? 'Reconcile revision request'
                     : 'Request revision'}
-                </button>
+                </Button>
               </li>
             ))}
           </ul>
         </>
       )}
-      {submitted &&
-        observation &&
-        !observation.items.some(
-          (i) => i.observation_id === submitted.observation_id,
-        ) && (
-          <button
-            className="btn"
-            disabled={disabled || pending || !route || !binding}
-            onClick={() =>
-              void perform(() => request(submitted.observation_id))
-            }
+      <div className="flex flex-wrap items-center gap-2">
+        {submitted &&
+          observation &&
+          !observation.items.some(
+            (i) => i.observation_id === submitted.observation_id,
+          ) && (
+            <Button
+              size="sm"
+              disabled={disabled || pending || !route || !binding}
+              onClick={() =>
+                void perform(() => request(submitted.observation_id))
+              }
+            >
+              Reconcile original revision request
+            </Button>
+          )}
+        {(revision || refused) && observation && (
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={pending}
+            onClick={() => {
+              forgetInboxRevision(observation)
+              setSubmitted(null)
+              setRevision(null)
+              setRefused(false)
+            }}
           >
-            Reconcile original revision request
-          </button>
+            Clear displayed request
+          </Button>
         )}
+      </div>
       {submitted && refused && (
-        <p role="status">Request refused; no new admission was dispatched.</p>
+        <p role="status" className="text-sm text-danger">
+          Request refused; no new admission was dispatched.
+        </p>
       )}
       {submitted && !revision && !refused && (
-        <p role="status">
+        <p role="status" className="text-sm text-warn">
           Revision request outcome unconfirmed. Reconcile the original request.
         </p>
       )}
-      {(revision || refused) && observation && (
-        <button
-          className="btn"
-          disabled={pending}
-          onClick={() => {
-            forgetInboxRevision(observation)
-            setSubmitted(null)
-            setRevision(null)
-            setRefused(false)
-          }}
-        >
-          Clear displayed request
-        </button>
-      )}
       {revision && (
-        <div role="status">
-          <p>
+        <div
+          role="status"
+          className="space-y-1 rounded-control border border-border-subtle bg-surface-raised px-3 py-2 text-sm"
+        >
+          <p className="tnum font-medium">
             Revision submitted, acceptance unconfirmed · {revision.run.run_id}
           </p>
-          <p>
+          <p className="tnum text-xs">
             {runOutcome(revision.run)} · attempt {revision.run.attempt} · native{' '}
             {revision.run.native_run_id ?? 'unconfirmed'}
           </p>
-          <p>MARS lifecycle: {revision.run.mars.lifecycle ?? 'unavailable'}</p>
-          <p>
+          <p className="text-xs">
+            MARS lifecycle: {revision.run.mars.lifecycle ?? 'unavailable'}
+          </p>
+          <p className="text-xs text-ink-muted">
             Inspect this run in Sessions for candidate preview, exact validation
             and evidence-only review.
           </p>
         </div>
       )}
-      <p>
+      <p className="text-xs leading-5 text-ink-muted">
         A submitted service request is separate from an accepted or reviewed
         revision. Normal admission, correction, validation and review gates
         retain their authority.

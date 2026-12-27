@@ -51,7 +51,7 @@ export default function Providers() {
   const guide = HOST_SETUP_GUIDES[platform]
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <PageHeader
         title="Providers"
         description="Agent tools this application knows how to manage, whether each was detected on this machine, and OS-specific setup and sign-in guidance."
@@ -109,12 +109,12 @@ export default function Providers() {
                       {provider.installState}
                     </span>
                   </td>
-                  <td className="space-y-1.5 text-xs">
+                  <td className="space-y-1 py-2.5 text-xs">
                     {canGuiOAuth && (
                       <div>
                         <Link
                           to={`/accounts?provider=${encodeURIComponent(provider.id)}`}
-                          className="font-medium text-accent underline underline-offset-2 hover:opacity-80"
+                          className="font-medium text-ink underline decoration-border-strong underline-offset-4 hover:decoration-ink"
                         >
                           Sign in (GUI OAuth)
                         </Link>
@@ -156,7 +156,7 @@ export default function Providers() {
         {CLI_LOGIN_DISCLOSURE} For Orca-managed OAuth accounts, open{' '}
         <Link
           to="/accounts"
-          className="font-medium text-accent underline underline-offset-2 hover:opacity-80"
+          className="font-medium text-ink underline decoration-border-strong underline-offset-4 hover:decoration-ink"
         >
           Accounts
         </Link>
@@ -169,11 +169,11 @@ export default function Providers() {
         return (
           <section
             aria-labelledby="additional-cli-runtimes-heading"
-            className="rounded-lg border border-border-subtle bg-surface-raised p-4 text-xs"
+            className="panel p-4 text-xs"
           >
             <h2
               id="additional-cli-runtimes-heading"
-              className="text-sm font-semibold text-ink"
+              className="text-[13px] font-semibold text-ink"
             >
               Additional Supported CLI Runtimes
             </h2>
@@ -205,13 +205,13 @@ export default function Providers() {
 
       <section
         aria-labelledby="environment-setup-heading"
-        className="rounded-lg border border-border-subtle bg-surface-raised p-5"
+        className="panel p-4"
       >
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2
               id="environment-setup-heading"
-              className="text-sm font-semibold text-ink"
+              className="text-[13px] font-semibold text-ink"
             >
               Environment Setup &amp; Prerequisites
             </h2>
@@ -222,7 +222,7 @@ export default function Providers() {
           <div
             role="tablist"
             aria-label="Target operating system"
-            className="inline-flex rounded-md border border-border-subtle bg-surface p-0.5 text-xs"
+            className="inline-flex rounded-control border border-border-subtle bg-surface-sunken p-px text-xs"
           >
             {PLATFORMS.map((item) => {
               const selected = platform === item
@@ -237,8 +237,8 @@ export default function Providers() {
                   onClick={() => setPlatform(item)}
                   className={
                     selected
-                      ? 'rounded px-2.5 py-1 font-medium bg-surface-raised text-ink shadow-xs'
-                      : 'rounded px-2.5 py-1 text-ink-muted hover:text-ink'
+                      ? 'rounded-[calc(var(--radius-control)-1px)] border border-border-subtle bg-surface-card px-2.5 py-1 font-medium text-ink shadow-xs'
+                      : 'rounded-[calc(var(--radius-control)-1px)] border border-transparent px-2.5 py-1 text-ink-muted hover:text-ink'
                   }
                 >
                   {HOST_SETUP_GUIDES[item].label}
@@ -255,7 +255,7 @@ export default function Providers() {
           className="mt-4 space-y-3"
         >
           <p className="text-xs text-ink-muted">{guide.summary}</p>
-          <ol className="list-decimal space-y-3 pl-5 text-sm">
+          <ol className="list-decimal space-y-3 pl-5 text-[13px] marker:text-ink-subtle marker:tabular-nums">
             {guide.steps.map((step) => {
               const feedback = copyFeedback[step.id]
               return (
@@ -263,7 +263,7 @@ export default function Providers() {
                   <p className="font-medium text-ink">{step.title}</p>
                   {step.command !== null && (
                     <div className="flex flex-wrap items-center gap-2">
-                      <code className="rounded bg-surface px-2 py-1 font-mono text-xs text-ink">
+                      <code className="rounded-control border border-border-subtle bg-surface-sunken px-2 py-1 font-mono text-xs text-ink">
                         {step.command}
                       </code>
                       <button

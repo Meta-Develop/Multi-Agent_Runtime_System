@@ -7,7 +7,7 @@ export const Card = forwardRef<HTMLDivElement, HTMLAttributes<HTMLDivElement>>(
       ref={ref}
       data-slot="card"
       className={cn(
-        'flex min-w-0 flex-col gap-4 rounded-panel border border-border-subtle bg-surface-card p-5 text-ink shadow-sm',
+        'flex min-w-0 flex-col gap-3 rounded-panel border border-border-subtle bg-surface-card p-4 text-ink shadow-xs',
         className,
       )}
       {...props}
@@ -40,7 +40,7 @@ export const CardTitle = forwardRef<
     ref={ref}
     data-slot="card-title"
     className={cn(
-      'col-start-1 flex items-center gap-2 text-sm leading-6 font-semibold tracking-tight',
+      'col-start-1 flex items-center gap-2 text-[13px] leading-6 font-semibold',
       className,
     )}
     {...props}
@@ -57,7 +57,10 @@ export const CardDescription = forwardRef<
   <p
     ref={ref}
     data-slot="card-description"
-    className={cn('col-start-1 text-sm leading-5 text-ink-muted', className)}
+    className={cn(
+      'col-start-1 text-[13px] leading-5 text-ink-muted',
+      className,
+    )}
     {...props}
   />
 ))
@@ -100,7 +103,7 @@ export const CardFooter = forwardRef<
     ref={ref}
     data-slot="card-footer"
     className={cn(
-      'flex flex-wrap items-center gap-2 border-t border-border-subtle pt-4',
+      'flex flex-wrap items-center gap-2 border-t border-border-subtle pt-3',
       className,
     )}
     {...props}

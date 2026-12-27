@@ -71,8 +71,8 @@ export default function AddAccountForm({
         void handleSubmit(event)
       }}
     >
-      <h3 className="text-sm font-semibold tracking-tight">{flow.heading}</h3>
-      <ol className="mt-3 list-decimal space-y-4 pl-5 text-sm">
+      <h3 className="text-[13px] font-semibold">{flow.heading}</h3>
+      <ol className="mt-3 list-decimal space-y-4 pl-5 text-[13px]">
         <li>
           <label htmlFor={nameId} className="block font-medium">
             Nickname
@@ -119,11 +119,9 @@ export default function AddAccountForm({
       </ol>
       {isGemini && (
         <div className="mt-6">
-          <h3 className="text-sm font-semibold tracking-tight">
-            Import API key
-          </h3>
+          <h3 className="text-[13px] font-semibold">Import API key</h3>
           <ol
-            className="mt-3 list-decimal space-y-4 pl-5 text-sm"
+            className="mt-3 list-decimal space-y-4 pl-5 text-[13px]"
             start={flow.steps.length + 2}
           >
             <li className="text-ink-muted">
@@ -152,12 +150,12 @@ export default function AddAccountForm({
         </div>
       )}
       {validation !== null && (
-        <p id={errorId} className="mt-3 text-sm text-danger" role="alert">
+        <p id={errorId} className="mt-3 text-[13px] text-danger" role="alert">
           {validation}
         </p>
       )}
       {cliLoginCommand !== null && (
-        <div className="mt-5 rounded border border-border-subtle bg-surface px-3 py-2.5 text-xs text-ink-muted">
+        <div className="mt-5 rounded-control border border-border-subtle bg-surface-raised px-3 py-2.5 text-xs text-ink-muted">
           <p className="font-medium text-ink">Prefer CLI sign-in?</p>
           <p className="mt-1">
             Run <code className="font-mono text-ink">{cliLoginCommand}</code> in

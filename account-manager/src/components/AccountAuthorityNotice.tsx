@@ -85,7 +85,7 @@ export default function AccountAuthorityNotice({
 
   return (
     <section
-      className={cn(alertVariants({ variant }), 'mb-4 p-4')}
+      className={cn(alertVariants({ variant }), 'mb-4 p-3.5')}
       aria-labelledby="account-authority-heading"
     >
       <Icon
@@ -94,11 +94,11 @@ export default function AccountAuthorityNotice({
       />
       <h2
         id="account-authority-heading"
-        className="col-start-2 text-sm leading-5 font-semibold tracking-tight"
+        className="col-start-2 text-[13px] leading-5 font-semibold"
       >
         Account authority
       </h2>
-      <div className="col-start-2 grid justify-items-start gap-1.5 text-sm leading-5">
+      <div className="col-start-2 grid justify-items-start gap-1.5 text-[13px] leading-5">
         <p role="status">
           {loading
             ? 'Checking account authority…'

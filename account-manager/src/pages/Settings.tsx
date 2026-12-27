@@ -1,5 +1,4 @@
 /// <reference types="vite/client" />
-import { FileText, HardDrive, Palette } from 'lucide-react'
 import { useState } from 'react'
 import AccountAuthorityNotice from '@/components/AccountAuthorityNotice'
 import PageHeader from '@/components/PageHeader'
@@ -29,20 +28,17 @@ export default function Settings() {
         title="Settings"
         description="Credential storage backend, backup retention, relay binding, and diagnostics."
       />
-      <div className="grid gap-5">
+      <div className="grid max-w-[880px] gap-4">
         <Card role="region" aria-labelledby="appearance-heading">
           <CardHeader>
-            <CardTitle id="appearance-heading">
-              <Palette aria-hidden="true" className="size-4 text-ink-subtle" />
-              Appearance
-            </CardTitle>
+            <CardTitle id="appearance-heading">Appearance</CardTitle>
             <CardDescription>
               Choose how MARS Desktop looks on this device.
             </CardDescription>
           </CardHeader>
-          <CardContent className="flex flex-wrap items-center justify-between gap-3">
+          <CardContent className="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle pt-3">
             <ThemeToggle showLabels onChange={setTheme} />
-            <p className="text-sm text-ink-muted" role="status">
+            <p className="text-[13px] text-ink-muted" role="status">
               {THEME_DESCRIPTION[theme]}
             </p>
           </CardContent>
@@ -53,10 +49,6 @@ export default function Settings() {
           <Card role="region" aria-labelledby="storage-heading">
             <CardHeader>
               <CardTitle id="storage-heading">
-                <HardDrive
-                  aria-hidden="true"
-                  className="size-4 text-ink-subtle"
-                />
                 Storage &amp; diagnostics
               </CardTitle>
               <CardDescription>
@@ -75,7 +67,6 @@ export default function Settings() {
         <Card role="region" aria-labelledby="third-party-notices-heading">
           <CardHeader>
             <CardTitle id="third-party-notices-heading">
-              <FileText aria-hidden="true" className="size-4 text-ink-subtle" />
               Third-party notices
             </CardTitle>
             <CardDescription>
@@ -83,7 +74,7 @@ export default function Settings() {
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <pre className="max-h-96 overflow-auto rounded-control border border-border-subtle bg-surface-raised p-4 font-mono text-xs leading-5 break-words whitespace-pre-wrap text-ink-muted">
+            <pre className="max-h-96 overflow-auto rounded-control border border-border-subtle bg-surface-raised p-3 font-mono text-xs leading-5 break-words whitespace-pre-wrap text-ink-muted">
               {thirdPartyNotice}
             </pre>
           </CardContent>

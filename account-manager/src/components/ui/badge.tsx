@@ -3,18 +3,18 @@ import { forwardRef, type HTMLAttributes } from 'react'
 import { cn } from '@/lib/utils'
 
 export const badgeVariants = cva(
-  'inline-flex w-fit shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-xs leading-4 font-semibold whitespace-nowrap [&_svg]:pointer-events-none [&_svg]:size-3 [&_svg]:shrink-0',
+  'inline-flex w-fit shrink-0 items-center gap-1 rounded-full border px-2 py-px text-xs leading-4 font-medium whitespace-nowrap [&_svg]:pointer-events-none [&_svg]:size-3 [&_svg]:shrink-0',
   {
     variants: {
       variant: {
-        default: 'border-transparent bg-ink text-surface-card',
+        default: 'border-transparent bg-ink text-surface',
         secondary:
           'border-border-subtle bg-surface-raised font-medium text-ink-muted',
         outline: 'border-border-strong bg-transparent text-ink',
-        ok: 'border-ok/35 bg-ok/10 text-ok',
-        warn: 'border-warn/40 bg-warn/10 text-warn',
-        danger: 'border-danger/40 bg-danger/10 text-danger',
-        accent: 'border-accent/35 bg-accent/10 text-accent',
+        ok: 'border-ok/30 bg-ok/8 text-ok',
+        warn: 'border-warn/35 bg-warn/8 text-warn',
+        danger: 'border-danger/35 bg-danger/8 text-danger',
+        accent: 'border-transparent bg-accent text-accent-foreground',
       },
     },
     defaultVariants: { variant: 'secondary' },

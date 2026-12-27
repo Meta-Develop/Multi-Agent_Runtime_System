@@ -3,13 +3,11 @@ import {
   CheckCircle2,
   CircleDashed,
   FolderGit2,
-  Gauge,
   LayoutGrid,
   List,
   Loader2,
   RefreshCw,
   ShieldAlert,
-  Terminal,
   Users,
   Wrench,
   type LucideIcon,
@@ -234,7 +232,7 @@ export default function Dashboard() {
       <section
         className={cn(
           alertVariants({ variant: authorityTone.variant }),
-          'mb-5 p-4',
+          'mb-4 p-3.5',
         )}
         aria-labelledby="account-authority-heading"
       >
@@ -246,11 +244,11 @@ export default function Dashboard() {
         />
         <h2
           id="account-authority-heading"
-          className="col-start-2 text-sm leading-5 font-semibold tracking-tight"
+          className="col-start-2 text-[13px] leading-5 font-semibold"
         >
           Account authority
         </h2>
-        <div className="col-start-2 grid justify-items-start gap-1.5 text-sm leading-5">
+        <div className="col-start-2 grid justify-items-start gap-1.5 text-[13px] leading-5">
           <p role="status">
             {authorityLoading
               ? 'Checking account authority…'
@@ -275,7 +273,7 @@ export default function Dashboard() {
             <p className="text-ink-muted">
               Open{' '}
               <Link
-                className="rounded-sm font-medium text-accent underline underline-offset-2"
+                className="rounded-sm font-medium text-ink underline underline-offset-2"
                 to="/settings"
               >
                 Settings → Account authority
@@ -323,7 +321,7 @@ export default function Dashboard() {
         </div>
       </section>
       {summaryLoading && (
-        <p className="mb-4 text-sm text-ink-muted" role="status">
+        <p className="mb-4 text-[13px] text-ink-muted" role="status">
           Loading summary…
         </p>
       )}
@@ -368,18 +366,17 @@ export default function Dashboard() {
           <div>
             <h2
               id="quota-heading"
-              className="flex items-center gap-2 text-lg leading-7 font-semibold tracking-tight"
+              className="flex items-center gap-2 text-[15px] leading-6 font-semibold tracking-[-0.01em]"
             >
-              <Gauge aria-hidden="true" className="size-4 text-ink-subtle" />
               Account quota
             </h2>
-            <p className="mt-1 max-w-[42rem] text-sm leading-5 text-ink-muted">
+            <p className="mt-0.5 max-w-[42rem] text-[13px] leading-5 text-ink-muted">
               Provider selections below are independent of the workspace and
               session. Quota is a recorded observation, not a live balance.
             </p>
           </div>
           <div
-            className="inline-flex items-center gap-0.5 rounded-control border border-border-subtle bg-surface-sunken p-0.5"
+            className="inline-flex items-center gap-px rounded-control border border-border-subtle bg-surface-sunken p-px"
             role="group"
             aria-label="Quota view"
           >
@@ -401,7 +398,7 @@ export default function Dashboard() {
         </div>
 
         {quotaLoading && (
-          <p className="mt-4 text-sm text-ink-muted" role="status">
+          <p className="mt-4 text-[13px] text-ink-muted" role="status">
             Loading quota…
           </p>
         )}
@@ -436,8 +433,8 @@ export default function Dashboard() {
           <ul
             className={
               quotaView === 'grid'
-                ? 'mt-4 grid gap-4 md:grid-cols-2 2xl:grid-cols-3'
-                : 'mt-4 space-y-3'
+                ? 'mt-3 grid gap-3 md:grid-cols-2 2xl:grid-cols-3'
+                : 'mt-3 space-y-2'
             }
             aria-label={quotaView === 'grid' ? 'Quota grid' : 'Quota list'}
           >
@@ -523,13 +520,10 @@ function WorkOverview() {
         )
       : undefined
   return (
-    <div className="mb-5 grid min-w-0 gap-4 lg:grid-cols-2">
+    <div className="mb-4 grid min-w-0 gap-3 lg:grid-cols-2">
       <Card role="region" aria-labelledby="workspace-heading">
         <CardHeader>
-          <CardTitle id="workspace-heading">
-            <FolderGit2 aria-hidden="true" className="size-4 text-ink-subtle" />
-            Selected workspace
-          </CardTitle>
+          <CardTitle id="workspace-heading">Selected workspace</CardTitle>
           <CardAction>
             <Badge variant={workspace ? 'ok' : 'secondary'}>
               {workspace ? 'In use' : 'None'}
@@ -538,14 +532,14 @@ function WorkOverview() {
         </CardHeader>
         <CardContent>
           {workspace ? (
-            <dl className="space-y-3 text-sm">
+            <dl className="space-y-2.5 text-[13px]">
               <div>
-                <dt className="text-xs font-medium text-ink-muted">Project</dt>
-                <dd className="font-semibold">{workspace.project.name}</dd>
+                <dt className="text-xs text-ink-muted">Project</dt>
+                <dd className="font-medium">{workspace.project.name}</dd>
               </div>
               <div>
-                <dt className="text-xs font-medium text-ink-muted">Worktree</dt>
-                <dd className="font-semibold">
+                <dt className="text-xs text-ink-muted">Worktree</dt>
+                <dd className="font-medium">
                   {workspace.tree.name} ·{' '}
                   {workspace.tree.branch ?? 'Detached HEAD'}
                 </dd>
@@ -555,7 +549,7 @@ function WorkOverview() {
               </div>
             </dl>
           ) : (
-            <p className="text-sm leading-5 text-ink-muted">
+            <p className="text-[13px] leading-5 text-ink-muted">
               No workspace selected in this window. Open Workbench, connect to
               local Orca, and choose a project and worktree.
             </p>
@@ -568,7 +562,7 @@ function WorkOverview() {
           )}
         </CardContent>
         <Link
-          className="inline-block w-fit rounded-sm text-sm font-medium text-accent underline-offset-2 hover:underline"
+          className="inline-block w-fit rounded-sm text-[13px] font-medium text-ink underline decoration-border-strong underline-offset-4 hover:decoration-ink"
           to="/workbench"
         >
           Choose workspace in Workbench
@@ -576,10 +570,7 @@ function WorkOverview() {
       </Card>
       <Card role="region" aria-labelledby="session-heading">
         <CardHeader>
-          <CardTitle id="session-heading">
-            <Terminal aria-hidden="true" className="size-4 text-ink-subtle" />
-            Session progress
-          </CardTitle>
+          <CardTitle id="session-heading">Session progress</CardTitle>
           <CardAction>
             <Badge variant={session ? 'accent' : 'secondary'}>
               {session ? 'Observed' : 'No data'}
@@ -592,10 +583,10 @@ function WorkOverview() {
               <p className="font-mono text-xs break-all text-ink-muted">
                 {session.run.run_id}
               </p>
-              <p className="mt-2 text-sm font-semibold">
+              <p className="mt-2 text-[13px] font-medium">
                 {runOutcome(session.run)}
               </p>
-              <p className="mt-2 text-sm">
+              <p className="mt-2 text-[13px] tabular-nums">
                 Attempt {session.run.attempt} ·{' '}
                 {session.run.mars.lifecycle ?? session.run.state}. Assignment
                 progress is not reported.
@@ -630,14 +621,14 @@ function WorkOverview() {
               )}
             </>
           ) : (
-            <p className="text-sm leading-5 text-ink-muted">
+            <p className="text-[13px] leading-5 text-ink-muted">
               {offeredRun
                 ? 'A run ID is saved; current progress has not been observed in this window.'
                 : 'No session observed in this window. Open Sessions and connect a prepared route to inspect or start work.'}
             </p>
           )}
-          <div className="mt-4 border-t border-border-subtle pt-4 text-sm">
-            <h3 className="text-xs font-semibold tracking-wide text-ink-muted uppercase">
+          <div className="mt-3 border-t border-border-subtle pt-3 text-[13px]">
+            <h3 className="text-[11px] font-medium tracking-[0.05em] text-ink-muted uppercase">
               Outstanding questions
             </h3>
             {eligible && eligible.length > 0 ? (
@@ -693,7 +684,7 @@ function WorkOverview() {
           )}
         </CardContent>
         <Link
-          className="inline-block w-fit rounded-sm text-sm font-medium break-all text-accent underline-offset-2 hover:underline"
+          className="inline-block w-fit rounded-sm text-[13px] font-medium break-all text-ink underline decoration-border-strong underline-offset-4 hover:decoration-ink"
           to={
             offeredRun
               ? `/sessions?run=${encodeURIComponent(offeredRun)}`
@@ -722,10 +713,10 @@ function ViewButton({
     <button
       type="button"
       className={cn(
-        'inline-flex h-7 items-center gap-1.5 rounded-[calc(var(--radius-control)-2px)] px-2.5 text-sm transition-[background-color,color,box-shadow] duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent',
+        'inline-flex h-6 items-center gap-1.5 rounded-[calc(var(--radius-control)-1px)] border px-2.5 text-[13px] transition-[background-color,color,box-shadow] duration-120 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus',
         selected
-          ? 'bg-surface-card font-medium text-ink shadow-xs'
-          : 'text-ink-muted hover:text-ink',
+          ? 'border-border-subtle bg-surface-card font-medium text-ink shadow-xs'
+          : 'border-transparent text-ink-muted hover:text-ink',
       )}
       aria-pressed={selected}
       onClick={onClick}

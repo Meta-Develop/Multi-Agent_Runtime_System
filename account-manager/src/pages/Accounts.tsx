@@ -155,7 +155,7 @@ export default function Accounts() {
       <LaunchOperations />
       <OrcaAccounts key={location.key} />
       {loading && (
-        <p className="text-sm text-ink-muted" role="status">
+        <p className="text-[13px] text-ink-muted" role="status">
           Loading accounts…
         </p>
       )}
@@ -165,17 +165,17 @@ export default function Accounts() {
         </p>
       )}
       {!loading && error === null && (
-        <div className="space-y-10" aria-busy={busy}>
+        <div className="space-y-8" aria-busy={busy}>
           {providers.length === 0 && (
-            <p className="text-sm text-ink-muted">
+            <p className="text-[13px] text-ink-muted">
               No providers were returned.
             </p>
           )}
           {providers.length > 1 && (
-            <label className="flex items-center gap-3 text-sm font-medium">
+            <label className="flex items-center gap-3 text-[13px] font-medium">
               Provider
               <select
-                className="rounded border border-border-subtle bg-surface-raised px-3 py-2"
+                className="field h-8 w-auto min-w-44"
                 value={selected?.id ?? ''}
                 disabled={busy || pending !== null}
                 onChange={(event) => {
@@ -300,7 +300,7 @@ function ProviderAccounts({
           <div className="flex flex-wrap items-center gap-2">
             <h2
               id={headingId}
-              className="text-base font-semibold tracking-tight"
+              className="text-[15px] leading-6 font-semibold tracking-[-0.01em]"
             >
               {provider.displayName}
             </h2>
@@ -326,7 +326,7 @@ function ProviderAccounts({
         onConfirmPending,
       })}
       {canAdd && listingHasUnstored(listing) && (
-        <p className="mt-3 text-sm text-ink-muted">
+        <p className="mt-3 text-[13px] text-ink-muted">
           {canLaunch
             ? "The tool's current identity is not stored here, so this application cannot select it for an app-owned launch."
             : "The tool's current identity is not stored here, so this application cannot switch back to it."}
@@ -385,7 +385,7 @@ function listingBody({
 }): ReactElement {
   if (listing === undefined) {
     return (
-      <p className="mt-3 text-sm text-ink-muted">
+      <p className="mt-3 text-[13px] text-ink-muted">
         No listing was returned for this provider.
       </p>
     )
@@ -414,7 +414,7 @@ function listingBody({
     case 'listed':
       if (listing.accounts.length === 0) {
         return (
-          <p className="mt-3 text-sm text-ink-muted">
+          <p className="mt-3 text-[13px] text-ink-muted">
             Nothing is configured for this provider on this machine.
           </p>
         )
@@ -448,7 +448,7 @@ function listingBody({
           {listing.accounts.length > 0 ? (
             table(listing.accounts)
           ) : (
-            <p className="mt-3 text-sm text-ink-muted">
+            <p className="mt-3 text-[13px] text-ink-muted">
               No stored copy is available to switch over the damaged file.
             </p>
           )}
@@ -501,7 +501,7 @@ function DamagedLiveFileNote({
 function LimitationNote({ children }: { children: React.ReactNode }) {
   return (
     <div className="notice notice-empty mt-3">
-      <p className="text-sm">{children}</p>
+      <p className="text-[13px]">{children}</p>
     </div>
   )
 }
@@ -559,13 +559,13 @@ function AccountTable({
   return (
     <>
       {!activeKnown && (
-        <p id={unknownActiveId} className="mt-3 text-sm text-ink-muted">
+        <p id={unknownActiveId} className="mt-3 text-[13px] text-ink-muted">
           Active account is not known for this provider.
         </p>
       )}
       <div className="table-frame mt-3 w-0 min-w-full overflow-x-auto">
         <table
-          className="accounts-table text-left text-sm"
+          className="accounts-table text-left text-[13px]"
           aria-labelledby={headingId}
           aria-describedby={activeKnown ? undefined : unknownActiveId}
         >
@@ -578,7 +578,7 @@ function AccountTable({
             {showExpires && <col className="col-expires" />}
             {showActions && <col className="col-actions" />}
           </colgroup>
-          <thead className="text-xs uppercase tracking-wide text-ink-muted">
+          <thead className="text-[11px] font-medium tracking-[0.05em] text-ink-muted uppercase">
             <tr>
               <th scope="col" className="py-2 pr-3 pl-3">
                 Label

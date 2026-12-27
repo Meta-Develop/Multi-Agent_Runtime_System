@@ -9,7 +9,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
       ref={ref}
       type={type}
       data-slot="input"
-      className={cn('field h-9', className)}
+      className={cn('field h-8', className)}
       {...props}
     />
   ),

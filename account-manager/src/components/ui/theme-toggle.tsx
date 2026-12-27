@@ -43,7 +43,7 @@ export function ThemeToggle({
       role="group"
       aria-label="Theme"
       className={cn(
-        'inline-flex items-center gap-0.5 rounded-control border border-border-subtle bg-surface-sunken p-0.5',
+        'inline-flex items-center gap-0.5 rounded-control border border-border-subtle bg-surface-sunken p-px',
         className,
       )}
     >
@@ -58,11 +58,11 @@ export function ThemeToggle({
             title={label}
             onClick={() => select(option)}
             className={cn(
-              'inline-flex h-7 items-center justify-center gap-1.5 rounded-[calc(var(--radius-control)-2px)] text-xs font-medium transition-[background-color,color,box-shadow] duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent',
-              showLabels ? 'px-3' : 'w-7',
+              'inline-flex h-6 items-center justify-center gap-1.5 rounded-[calc(var(--radius-control)-1px)] text-xs font-medium transition-[background-color,color,box-shadow] duration-120 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus',
+              showLabels ? 'px-2.5' : 'w-6',
               selected
-                ? 'bg-surface-card text-ink shadow-xs'
-                : 'text-ink-muted hover:text-ink',
+                ? 'border border-border-subtle bg-surface-card text-ink shadow-xs'
+                : 'border border-transparent text-ink-muted hover:text-ink',
             )}
           >
             <Icon className="size-3.5" aria-hidden="true" />

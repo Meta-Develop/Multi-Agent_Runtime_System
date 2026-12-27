@@ -9,10 +9,38 @@
 }
 
 .workbench-page select,
+.workbench-page button,
 .workbench-page .btn {
   min-width: 0;
   max-width: 100%;
   white-space: normal;
+}
+
+/* Long project, branch and worktree paths wrap instead of widening the page. */
+.workbench-page option {
+  font-family: var(--font-mono);
+}
+
+.workbench-page dd {
+  min-width: 0;
+}
+
+.workbench-page [data-slot='card-header'] {
+  /* Stack the header action under the title once the viewport is narrow. */
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+@media (max-width: 640px) {
+  .workbench-page [data-slot='card-header'] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .workbench-page [data-slot='card-action'] {
+    grid-column: 1;
+    grid-row: auto;
+    justify-self: start;
+    margin-top: 0.5rem;
+  }
 }
 
 @media (max-width: 640px) {
