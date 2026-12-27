@@ -879,6 +879,10 @@ pub struct ScoreBreakdown {
     /// family than the author of the diff under review.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub cross_family_audit_discount_microunits: u64,
+    /// Multiplicative cost discount granted when an unexhausted windowed
+    /// subscription pool has surplus remaining quota about to evaporate at reset.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub expiring_quota_burndown_discount_microunits: u64,
     /// Source-compatible scalar mirror of `switch_cost_estimate.class`.
     pub switch_transition: TransitionClass,
     pub switch_cost_origin: SwitchCostEvidenceOrigin,

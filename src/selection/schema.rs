@@ -683,6 +683,7 @@ fn score_breakdown() -> Value {
     );
     schema["properties"]["trait_risk_cost_microunits"] = nonnegative_integer();
     schema["properties"]["cross_family_audit_discount_microunits"] = nonnegative_integer();
+    schema["properties"]["expiring_quota_burndown_discount_microunits"] = nonnegative_integer();
     schema["properties"]["pool_opportunity_cost_microunits"] = nonnegative_integer();
     schema
 }
@@ -1055,6 +1056,7 @@ mod tests {
                         &[
                             "trait_risk_cost_microunits",
                             "cross_family_audit_discount_microunits",
+                            "expiring_quota_burndown_discount_microunits",
                             "pool_opportunity_cost_microunits",
                         ][..]
                     } else if path == "$/properties/provenance/properties/normalized_input/properties/signals" {

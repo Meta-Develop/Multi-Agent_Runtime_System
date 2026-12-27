@@ -14,6 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
@@ -82,6 +83,13 @@ impl AntigravityCatalogCommandSpec {
             ]),
             capture_limit_bytes: ANTIGRAVITY_CATALOG_MAX_BYTES,
             timeout: ANTIGRAVITY_CATALOG_TIMEOUT,
+        }
+    }
+
+    pub fn new_usage(current_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            args: vec![OsString::from("usage"), OsString::from("--json")],
+            ..Self::new(current_dir)
         }
     }
 
@@ -366,6 +374,681 @@ pub fn discover_antigravity_model_catalog(
         );
     }
     parse_antigravity_model_catalog(&output.stdout, observed_at)
+}
+
+/// One quota bucket reported by `agy usage --json` (or tabular `agy usage`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntigravityQuotaBucket {
+    pub id: String,
+    pub name: String,
+    pub window: String,
+    pub remaining_basis_points: u16,
+    pub reset_time: Option<String>,
+    pub disabled: bool,
+}
+
+/// One quota group (e.g. "Gemini Models", "Claude and GPT models") reported by `agy usage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntigravityQuotaGroup {
+    pub name: String,
+    pub buckets: Vec<AntigravityQuotaBucket>,
+}
+
+/// Immutable snapshot of one successful Antigravity usage observation (`agy usage --json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntigravityUsageObservation {
+    pub groups: Vec<AntigravityQuotaGroup>,
+    pub source_sha256: String,
+    pub observed_at_unix_millis: u64,
+}
+
+/// Summarized active quota state for the Gemini group at a point in time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntigravityGroupQuotaSummary {
+    pub remaining_basis_points: u16,
+    pub pressure_basis_points: u16,
+    pub reset_remaining_basis_points: Option<u16>,
+    pub exhausted: bool,
+}
+
+const ANTIGRAVITY_CRITICAL_REMAINING_BP: u16 = 1_000;
+
+pub(crate) fn parse_rfc3339_unix_seconds(value: &str) -> Option<i64> {
+    let trimmed = value.trim();
+    let (date_part, rest) = trimmed
+        .split_once('T')
+        .or_else(|| trimmed.split_once('t'))?;
+    let mut date_iter = date_part.split('-');
+    let year_str = date_iter.next()?;
+    let month_str = date_iter.next()?;
+    let day_str = date_iter.next()?;
+    if date_iter.next().is_some()
+        || year_str.len() != 4
+        || month_str.len() != 2
+        || day_str.len() != 2
+        || !year_str.bytes().all(|b| b.is_ascii_digit())
+        || !month_str.bytes().all(|b| b.is_ascii_digit())
+        || !day_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: i64 = year_str.parse().ok()?;
+    let month: u32 = month_str.parse().ok()?;
+    let day: u32 = day_str.parse().ok()?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let (time_core, tz_offset_seconds) =
+        if let Some(core) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
+            (core, 0_i64)
+        } else if let Some((core, tz)) = rest.rsplit_once('+') {
+            let (h_str, m_str) = tz.split_once(':')?;
+            if h_str.len() != 2
+                || m_str.len() != 2
+                || !h_str.bytes().all(|b| b.is_ascii_digit())
+                || !m_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let h: i64 = h_str.parse().ok()?;
+            let m: i64 = m_str.parse().ok()?;
+            if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+                return None;
+            }
+            (core, h.checked_mul(3_600)?.checked_add(m.checked_mul(60)?)?)
+        } else if let Some((core, tz)) = rest.rsplit_once('-') {
+            let (h_str, m_str) = tz.split_once(':')?;
+            if h_str.len() != 2
+                || m_str.len() != 2
+                || !h_str.bytes().all(|b| b.is_ascii_digit())
+                || !m_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let h: i64 = h_str.parse().ok()?;
+            let m: i64 = m_str.parse().ok()?;
+            if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+                return None;
+            }
+            let mag = h.checked_mul(3_600)?.checked_add(m.checked_mul(60)?)?;
+            (core, mag.checked_neg()?)
+        } else {
+            return None;
+        };
+    let time_no_frac = if let Some((base, frac)) = time_core.split_once('.') {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        base
+    } else {
+        time_core
+    };
+    let mut time_iter = time_no_frac.split(':');
+    let hour_str = time_iter.next()?;
+    let minute_str = time_iter.next()?;
+    let second_str = time_iter.next()?;
+    if time_iter.next().is_some()
+        || hour_str.len() != 2
+        || minute_str.len() != 2
+        || second_str.len() != 2
+        || !hour_str.bytes().all(|b| b.is_ascii_digit())
+        || !minute_str.bytes().all(|b| b.is_ascii_digit())
+        || !second_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hour: i64 = hour_str.parse().ok()?;
+    let minute: i64 = minute_str.parse().ok()?;
+    let second: i64 = second_str.parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
+        return None;
+    }
+    let adj_year = year - i64::from(month <= 2);
+    let era = adj_year.div_euclid(400);
+    let yoe = adj_year.rem_euclid(400);
+    let m_adj = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m_adj + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)?;
+    days.checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)?
+        .checked_sub(tz_offset_seconds)
+}
+
+fn parse_antigravity_window_seconds(window: &str) -> Option<i64> {
+    let normalized = window.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "weekly" | "7d" | "1w" => return Some(604_800),
+        "5h" => return Some(18_000),
+        "daily" | "1d" | "24h" => return Some(86_400),
+        _ => {}
+    }
+    let (digits, multiplier) = if let Some(v) = normalized.strip_suffix('m') {
+        (v, 60_i64)
+    } else if let Some(v) = normalized.strip_suffix('h') {
+        (v, 3_600_i64)
+    } else if let Some(v) = normalized.strip_suffix('d') {
+        (v, 86_400_i64)
+    } else if let Some(v) = normalized.strip_suffix('w') {
+        (v, 604_800_i64)
+    } else {
+        return None;
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let count = digits.parse::<i64>().ok()?;
+    (count > 0).then(|| count.checked_mul(multiplier)).flatten()
+}
+
+fn infer_window_from_label(label: &str) -> String {
+    let lower = label.trim().to_ascii_lowercase();
+    if lower.contains("weekly") || lower.contains("7d") || lower.contains("1w") {
+        return "weekly".to_string();
+    }
+    if lower.contains("five hour") || lower.contains("5 hour") || lower.contains("5h") {
+        return "5h".to_string();
+    }
+    if lower.contains("daily") || lower.contains("24h") || lower.contains("1d") {
+        return "daily".to_string();
+    }
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if parse_antigravity_window_seconds(token).is_some() {
+            return token.to_string();
+        }
+    }
+    lower
+}
+
+fn synthesize_text_bucket_id(group_name: &str, window: &str) -> String {
+    let lower = group_name.trim().to_ascii_lowercase();
+    let prefix = if lower.contains("gemini") {
+        "gemini".to_string()
+    } else if lower.contains("claude") || lower.contains("gpt") {
+        "3p".to_string()
+    } else {
+        let slug: String = lower
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+            .collect();
+        let trimmed = slug.trim_matches('-');
+        if trimmed.is_empty() {
+            "group".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    format!("{prefix}-{window}")
+}
+
+fn split_multi_space_columns(line: &str) -> Vec<&str> {
+    let mut columns = Vec::new();
+    let mut start = None;
+    let mut space_run = 0usize;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b' ' {
+            if start.is_some() {
+                space_run += 1;
+                if space_run == 2 {
+                    if let Some(col_start) = start.take() {
+                        let col_end = i - 1;
+                        let col = line[col_start..col_end].trim();
+                        if !col.is_empty() {
+                            columns.push(col);
+                        }
+                    }
+                }
+            }
+        } else {
+            if start.is_none() {
+                start = Some(i);
+            }
+            space_run = 0;
+        }
+        i += 1;
+    }
+    if let Some(col_start) = start {
+        let col = line[col_start..].trim();
+        if !col.is_empty() {
+            columns.push(col);
+        }
+    }
+    columns
+}
+
+fn parse_antigravity_usage_json(trimmed: &str) -> Result<Vec<AntigravityQuotaGroup>> {
+    let value: Value =
+        serde_json::from_str(trimmed).context("failed to parse JSON Antigravity usage output")?;
+    if let Some(status) = value.get("status").and_then(Value::as_str) {
+        if !status.eq_ignore_ascii_case("SUCCESS") {
+            bail!("Antigravity usage JSON reported non-success status '{status}'");
+        }
+    }
+    let raw_groups = value
+        .get("command")
+        .and_then(|command| command.get("data"))
+        .and_then(|data| data.get("groups"))
+        .and_then(Value::as_array)
+        .or_else(|| {
+            value
+                .get("data")
+                .and_then(|data| data.get("groups"))
+                .and_then(Value::as_array)
+        })
+        .or_else(|| value.get("groups").and_then(Value::as_array))
+        .context("JSON Antigravity usage output is missing 'groups' array")?;
+
+    let mut groups = Vec::with_capacity(raw_groups.len());
+    for raw_group in raw_groups {
+        let group_obj = raw_group
+            .as_object()
+            .context("JSON Antigravity usage group entry must be an object")?;
+        let group_name = group_obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .context("JSON Antigravity usage group is missing non-empty string 'name'")?
+            .to_string();
+        let raw_buckets = group_obj
+            .get("buckets")
+            .and_then(Value::as_array)
+            .context("JSON Antigravity usage group is missing 'buckets' array")?;
+        let mut buckets = Vec::with_capacity(raw_buckets.len());
+        for raw_bucket in raw_buckets {
+            let bucket_obj = raw_bucket
+                .as_object()
+                .context("JSON Antigravity usage bucket entry must be an object")?;
+            let id = bucket_obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .context("JSON Antigravity usage bucket is missing non-empty string 'id'")?
+                .to_string();
+            let name = match bucket_obj.get("name") {
+                None | Some(Value::Null) => id.clone(),
+                Some(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        id.clone()
+                    } else {
+                        trimmed.to_string()
+                    }
+                }
+                Some(_) => bail!("JSON Antigravity usage bucket 'name' must be a string"),
+            };
+            let window = match bucket_obj.get("window") {
+                None | Some(Value::Null) => infer_window_from_label(&name),
+                Some(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        infer_window_from_label(&name)
+                    } else {
+                        trimmed.to_string()
+                    }
+                }
+                Some(_) => bail!("JSON Antigravity usage bucket 'window' must be a string"),
+            };
+            let disabled = match bucket_obj.get("disabled") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(flag)) => *flag,
+                Some(_) => bail!("JSON Antigravity usage bucket 'disabled' must be a boolean"),
+            };
+            let remaining_basis_points = match bucket_obj.get("remaining_fraction") {
+                Some(raw_fraction) => {
+                    let fraction = raw_fraction.as_f64().context(
+                        "JSON Antigravity usage bucket 'remaining_fraction' must be a number",
+                    )?;
+                    if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
+                        bail!(
+                            "JSON Antigravity usage bucket '{id}' has out-of-range remaining_fraction: {fraction}"
+                        );
+                    }
+                    (fraction * 10_000.0).round().clamp(0.0, 10_000.0) as u16
+                }
+                None if disabled => 10_000,
+                None => bail!(
+                    "JSON Antigravity usage bucket '{id}' is missing numeric 'remaining_fraction'"
+                ),
+            };
+            let reset_time = match bucket_obj.get("reset_time") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                Some(_) => {
+                    bail!("JSON Antigravity usage bucket '{id}' reset_time must be string or null")
+                }
+            };
+            buckets.push(AntigravityQuotaBucket {
+                id,
+                name,
+                window,
+                remaining_basis_points,
+                reset_time,
+                disabled,
+            });
+        }
+        groups.push(AntigravityQuotaGroup {
+            name: group_name,
+            buckets,
+        });
+    }
+    Ok(groups)
+}
+
+fn parse_antigravity_usage_text(cleaned: &str) -> Vec<AntigravityQuotaGroup> {
+    let mut groups: Vec<AntigravityQuotaGroup> = Vec::new();
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("---") || line.starts_with("===") {
+            continue;
+        }
+        let columns: Vec<&str> = if line.contains('\t') {
+            line.split('\t').map(str::trim).collect()
+        } else {
+            split_multi_space_columns(line)
+        };
+        if columns.len() < 3 {
+            continue;
+        }
+        let group_name = columns[0];
+        let bucket_name = columns[1];
+        let status_cell = columns[2];
+        if group_name.is_empty() || bucket_name.is_empty() || status_cell.is_empty() {
+            continue;
+        }
+        let (disabled, remaining_basis_points) = if status_cell.eq_ignore_ascii_case("disabled") {
+            (true, 10_000_u16)
+        } else if let Some(pct_raw) = status_cell.strip_suffix('%') {
+            let Ok(pct) = pct_raw.trim().parse::<f64>() else {
+                continue;
+            };
+            if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+                continue;
+            }
+            (false, (pct * 100.0).round().clamp(0.0, 10_000.0) as u16)
+        } else {
+            continue;
+        };
+        let reset_time = columns
+            .get(3)
+            .copied()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let window = infer_window_from_label(bucket_name);
+        let id = synthesize_text_bucket_id(group_name, &window);
+        let bucket = AntigravityQuotaBucket {
+            id,
+            name: bucket_name.to_string(),
+            window,
+            remaining_basis_points,
+            reset_time,
+            disabled,
+        };
+        if let Some(existing) = groups.iter_mut().find(|group| group.name == group_name) {
+            existing.buckets.push(bucket);
+        } else {
+            groups.push(AntigravityQuotaGroup {
+                name: group_name.to_string(),
+                buckets: vec![bucket],
+            });
+        }
+    }
+    groups
+}
+
+/// Parse bounded `agy usage --json` (or tabular `agy usage`) stdout into quota groups.
+pub fn parse_antigravity_usage(
+    bytes: &[u8],
+    observed_at_unix_millis: u64,
+) -> Result<AntigravityUsageObservation> {
+    if observed_at_unix_millis == 0 {
+        bail!("Antigravity usage observation requires a non-zero timestamp");
+    }
+    if bytes.is_empty() {
+        bail!("Antigravity usage output is empty");
+    }
+    if bytes.len() > ANTIGRAVITY_CATALOG_MAX_BYTES {
+        bail!(
+            "Antigravity usage output exceeds {ANTIGRAVITY_CATALOG_MAX_BYTES} bytes: {} bytes",
+            bytes.len()
+        );
+    }
+    let text = std::str::from_utf8(bytes).context("Antigravity usage output is not valid UTF-8")?;
+    let cleaned = strip_ansi_sequences(text);
+    let trimmed = cleaned.trim();
+
+    let groups = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        parse_antigravity_usage_json(trimmed)?
+    } else {
+        parse_antigravity_usage_text(&cleaned)
+    };
+
+    if groups.iter().all(|group| group.buckets.is_empty()) {
+        bail!("Antigravity usage output contained no valid quota buckets");
+    }
+
+    Ok(AntigravityUsageObservation {
+        groups,
+        source_sha256: sha256_hex(bytes),
+        observed_at_unix_millis,
+    })
+}
+
+/// Discover Antigravity's live quota usage through a screened `agy usage --json` runner.
+pub fn discover_antigravity_usage(
+    runner: &dyn AntigravityCatalogCommandRunner,
+    spec: &AntigravityCatalogCommandSpec,
+    observed_at_unix_millis: Option<u64>,
+) -> Result<AntigravityUsageObservation> {
+    let observed_at = observed_at_unix_millis
+        .filter(|value| *value != 0)
+        .context("Antigravity usage observation requires a non-zero timestamp")?;
+    let output = runner
+        .run(spec)
+        .context("failed to execute Antigravity usage command")?;
+    if output.timed_out {
+        bail!("Antigravity usage command timed out");
+    }
+    if output.stdout_truncated || output.stderr_truncated {
+        bail!("Antigravity usage output was truncated");
+    }
+    if !matches!(output.process_tree, ProcessTreeEvidence::VerifiedEmpty(_)) {
+        bail!("Antigravity usage process tree was not verified empty");
+    }
+    if !matches!(
+        output.side_effects,
+        SideEffectConfinementEvidence::Verified(
+            SideEffectConfinementProfileKind::TrustedFixedNetwork
+        )
+    ) {
+        bail!("Antigravity usage side-effect confinement was not verified");
+    }
+    if output.status != Some(0) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "Antigravity usage command failed with exit status {:?}: {}",
+            output.status,
+            stderr.trim()
+        );
+    }
+    parse_antigravity_usage(&output.stdout, observed_at)
+}
+
+impl AntigravityUsageObservation {
+    fn group_matches_gemini(group: &AntigravityQuotaGroup) -> bool {
+        group.name.to_ascii_lowercase().contains("gemini")
+            || group
+                .buckets
+                .iter()
+                .any(|bucket| bucket.id.to_ascii_lowercase().starts_with("gemini-"))
+    }
+
+    fn group_matches_third_party(group: &AntigravityQuotaGroup) -> bool {
+        let lower_name = group.name.to_ascii_lowercase();
+        lower_name.contains("claude")
+            || lower_name.contains("gpt")
+            || group
+                .buckets
+                .iter()
+                .any(|bucket| bucket.id.to_ascii_lowercase().starts_with("3p-"))
+    }
+
+    fn bucket_reset_remaining_bp(
+        bucket: &AntigravityQuotaBucket,
+        parsed_reset_secs: Option<i64>,
+        now_unix_secs: i64,
+    ) -> Option<u16> {
+        let reset_secs = parsed_reset_secs?;
+        let window_secs = parse_antigravity_window_seconds(&bucket.window)?;
+        if window_secs <= 0 {
+            return None;
+        }
+        let remaining_secs = reset_secs.saturating_sub(now_unix_secs).max(0);
+        let ratio = (remaining_secs as f64 / window_secs as f64) * 10_000.0;
+        ratio
+            .is_finite()
+            .then_some(ratio.round().clamp(0.0, 10_000.0) as u16)
+    }
+
+    /// Summarize the active Gemini quota group at `now_unix_secs`.
+    pub fn gemini_group_summary_at(
+        &self,
+        now_unix_secs: i64,
+    ) -> Option<AntigravityGroupQuotaSummary> {
+        struct ActiveBucket<'a> {
+            id: &'a str,
+            remaining_bp: u16,
+            pressure_bp: u16,
+            reset_bp: Option<u16>,
+        }
+
+        let mut active = Vec::new();
+        for group in self
+            .groups
+            .iter()
+            .filter(|group| Self::group_matches_gemini(group))
+        {
+            for bucket in &group.buckets {
+                if bucket.disabled {
+                    continue;
+                }
+                let parsed_reset_secs = bucket
+                    .reset_time
+                    .as_deref()
+                    .and_then(parse_rfc3339_unix_seconds);
+                if parsed_reset_secs.is_some_and(|reset_secs| reset_secs <= now_unix_secs) {
+                    continue;
+                }
+                let remaining_bp = bucket.remaining_basis_points.min(10_000);
+                let pressure_bp = 10_000_u16.saturating_sub(remaining_bp);
+                let reset_bp =
+                    Self::bucket_reset_remaining_bp(bucket, parsed_reset_secs, now_unix_secs);
+                active.push(ActiveBucket {
+                    id: bucket.id.as_str(),
+                    remaining_bp,
+                    pressure_bp,
+                    reset_bp,
+                });
+            }
+        }
+
+        if active.is_empty() {
+            return None;
+        }
+
+        if active.iter().any(|bucket| bucket.remaining_bp == 0) {
+            let min_reset_bp = active
+                .iter()
+                .filter(|bucket| bucket.remaining_bp == 0)
+                .filter_map(|bucket| bucket.reset_bp)
+                .min()
+                .or_else(|| active.iter().filter_map(|bucket| bucket.reset_bp).min());
+            return Some(AntigravityGroupQuotaSummary {
+                remaining_basis_points: 0,
+                pressure_basis_points: 10_000,
+                reset_remaining_basis_points: min_reset_bp,
+                exhausted: true,
+            });
+        }
+
+        let chosen = if active
+            .iter()
+            .any(|bucket| bucket.remaining_bp < ANTIGRAVITY_CRITICAL_REMAINING_BP)
+        {
+            active.iter().min_by_key(|bucket| {
+                (
+                    bucket.remaining_bp,
+                    bucket.reset_bp.unwrap_or(u16::MAX),
+                    bucket.id,
+                )
+            })?
+        } else {
+            active.iter().min_by_key(|bucket| {
+                (
+                    bucket.reset_bp.unwrap_or(u16::MAX),
+                    bucket.remaining_bp,
+                    bucket.id,
+                )
+            })?
+        };
+
+        Some(AntigravityGroupQuotaSummary {
+            remaining_basis_points: chosen.remaining_bp,
+            pressure_basis_points: chosen.pressure_bp,
+            reset_remaining_basis_points: chosen.reset_bp,
+            exhausted: false,
+        })
+    }
+
+    /// Return true when any active (non-disabled, non-expired) bucket in the
+    /// third-party (Claude/GPT / `3p-*`) quota group is exhausted (`0%` remaining).
+    pub fn third_party_group_exhausted_at(&self, now_unix_secs: i64) -> bool {
+        self.groups
+            .iter()
+            .filter(|group| Self::group_matches_third_party(group))
+            .flat_map(|group| group.buckets.iter())
+            .filter(|bucket| !bucket.disabled)
+            .filter(|bucket| {
+                bucket
+                    .reset_time
+                    .as_deref()
+                    .and_then(parse_rfc3339_unix_seconds)
+                    .is_none_or(|reset_secs| reset_secs > now_unix_secs)
+            })
+            .any(|bucket| bucket.remaining_basis_points == 0)
+    }
 }
 
 /// Tools explicitly permitted during read-only Antigravity runs.
@@ -1443,6 +2126,237 @@ mod tests {
             Some(1_797_889_999_000),
         )?;
         assert_eq!(discovered, parsed);
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_usage_parses_real_json_and_projects_multi_window_summary() -> Result<()> {
+        let real_json = br#"{
+          "conversation_id": "",
+          "status": "SUCCESS",
+          "response": "Gemini Models\tWeekly Limit Remaining\t36%\t2026-12-27T14:54:52Z\nGemini Models\tFive Hour Limit Remaining\t91%\t2026-12-27T17:31:31Z\nClaude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-27T14:55:25Z\nClaude and GPT models\tFive Hour Limit Remaining\tdisabled\t\n",
+          "command": {
+            "name": "usage",
+            "data": {
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {
+                      "id": "gemini-weekly",
+                      "name": "Weekly Limit Remaining",
+                      "window": "weekly",
+                      "remaining_fraction": 0.36300674080848694,
+                      "reset_time": "2026-12-27T14:54:52Z"
+                    },
+                    {
+                      "id": "gemini-5h",
+                      "name": "Five Hour Limit Remaining",
+                      "window": "5h",
+                      "remaining_fraction": 0.9094554781913757,
+                      "reset_time": "2026-12-27T17:31:31Z"
+                    }
+                  ]
+                },
+                {
+                  "name": "Claude and GPT models",
+                  "buckets": [
+                    {
+                      "id": "3p-weekly",
+                      "name": "Weekly Limit Remaining",
+                      "window": "weekly",
+                      "remaining_fraction": 0,
+                      "reset_time": "2026-12-27T14:55:25Z"
+                    },
+                    {
+                      "id": "3p-5h",
+                      "name": "Five Hour Limit Remaining",
+                      "window": "5h",
+                      "disabled": true,
+                      "remaining_fraction": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }"#;
+
+        let now = parse_rfc3339_unix_seconds("2026-12-27T13:22:00Z").expect("valid timestamp");
+        let obs = parse_antigravity_usage(real_json, (now as u64) * 1_000)?;
+        assert_eq!(obs.groups.len(), 2);
+        assert_eq!(obs.groups[0].buckets[0].remaining_basis_points, 3_630);
+        assert_eq!(obs.groups[0].buckets[1].remaining_basis_points, 9_095);
+        assert_eq!(obs.groups[1].buckets[0].remaining_basis_points, 0);
+        assert!(!obs.groups[1].buckets[0].disabled);
+        assert!(obs.groups[1].buckets[1].disabled);
+
+        // Both active Gemini buckets have >=10% headroom, so the imminent weekly reset
+        // (~92 bp remaining) wins over the 5h window (~8317 bp remaining).
+        let summary = obs.gemini_group_summary_at(now).expect("gemini summary");
+        assert_eq!(summary.remaining_basis_points, 3_630);
+        assert_eq!(summary.pressure_basis_points, 6_370);
+        assert_eq!(summary.reset_remaining_basis_points, Some(92));
+        assert!(!summary.exhausted);
+
+        // 3P weekly bucket is at 0% before its reset timestamp.
+        assert!(obs.third_party_group_exhausted_at(now));
+
+        // After 3P weekly reset, 3P is no longer marked exhausted (3p-5h is disabled).
+        let after_3p_reset =
+            parse_rfc3339_unix_seconds("2026-12-27T14:55:25Z").expect("valid timestamp");
+        assert!(!obs.third_party_group_exhausted_at(after_3p_reset));
+
+        // After weekly reset (14:54:52Z) but before 5h reset (17:31:31Z), only 5h stays active.
+        let between_resets =
+            parse_rfc3339_unix_seconds("2026-12-27T15:00:00Z").expect("valid timestamp");
+        let mid_summary = obs
+            .gemini_group_summary_at(between_resets)
+            .expect("5h bucket still active");
+        assert_eq!(mid_summary.remaining_basis_points, 9_095);
+        assert_eq!(mid_summary.pressure_basis_points, 905);
+        assert!(!mid_summary.exhausted);
+
+        // After both Gemini resets pass, summary returns None.
+        let after_all_resets =
+            parse_rfc3339_unix_seconds("2026-12-27T18:00:00Z").expect("valid timestamp");
+        assert_eq!(obs.gemini_group_summary_at(after_all_resets), None);
+
+        // Runner discovery checks `usage --json` args and confinement.
+        struct FakeUsageRunner(Vec<u8>);
+        impl AntigravityCatalogCommandRunner for FakeUsageRunner {
+            fn run(
+                &self,
+                spec: &AntigravityCatalogCommandSpec,
+            ) -> Result<AntigravityCatalogCommandOutput> {
+                assert_eq!(
+                    spec.args(),
+                    &[OsString::from("usage"), OsString::from("--json")]
+                );
+                Ok(AntigravityCatalogCommandOutput {
+                    status: Some(0),
+                    stdout: self.0.clone(),
+                    stderr: Vec::new(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    timed_out: false,
+                    process_tree: ProcessTreeEvidence::VerifiedEmpty(
+                        crate::process_runner::ContainmentBackend::DirectChild,
+                    ),
+                    side_effects: SideEffectConfinementEvidence::Verified(
+                        SideEffectConfinementProfileKind::TrustedFixedNetwork,
+                    ),
+                })
+            }
+        }
+        let spec = AntigravityCatalogCommandSpec::new_usage("/workspace");
+        let discovered = discover_antigravity_usage(
+            &FakeUsageRunner(real_json.to_vec()),
+            &spec,
+            Some((now as u64) * 1_000),
+        )?;
+        assert_eq!(discovered, obs);
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_usage_handles_text_fallback_tight_5h_and_exhausted_gemini() -> Result<()> {
+        let tabular = b"\x1b[32mGemini Models\x1b[0m\tWeekly Limit Remaining\t36%\t2026-12-27T14:54:52Z\nGemini Models\tFive Hour Limit Remaining\t91%\t2026-12-27T17:31:31Z\nClaude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-27T14:55:25Z\nClaude and GPT models\tFive Hour Limit Remaining\tdisabled\t\n";
+        let now = parse_rfc3339_unix_seconds("2026-12-27T13:22:00Z").expect("valid timestamp");
+        let text_obs = parse_antigravity_usage(tabular, (now as u64) * 1_000)?;
+        let text_summary = text_obs
+            .gemini_group_summary_at(now)
+            .expect("tabular gemini summary");
+        assert_eq!(text_summary.remaining_basis_points, 3_600);
+        assert_eq!(text_summary.pressure_basis_points, 6_400);
+        assert_eq!(text_summary.reset_remaining_basis_points, Some(92));
+        assert!(!text_summary.exhausted);
+        assert!(text_obs.third_party_group_exhausted_at(now));
+
+        // Multi-space tabular fallback also parses cleanly.
+        let spaced = b"Gemini Models   Weekly Limit Remaining   40%   2026-12-27T14:54:52Z\n";
+        let spaced_obs = parse_antigravity_usage(spaced, (now as u64) * 1_000)?;
+        assert_eq!(
+            spaced_obs
+                .gemini_group_summary_at(now)
+                .expect("spaced summary")
+                .remaining_basis_points,
+            4_000
+        );
+
+        // Critically tight 5h bucket (<10% remaining) overrides imminent weekly reset.
+        let tight_5h_json = br#"{
+          "groups": [{
+            "name": "Gemini Models",
+            "buckets": [
+              {
+                "id": "gemini-weekly",
+                "name": "Weekly Limit Remaining",
+                "window": "weekly",
+                "remaining_fraction": 0.40,
+                "reset_time": "2026-12-27T14:54:52Z"
+              },
+              {
+                "id": "gemini-5h",
+                "name": "Five Hour Limit Remaining",
+                "window": "5h",
+                "remaining_fraction": 0.05,
+                "reset_time": "2026-12-27T17:31:31Z"
+              }
+            ]
+          }]
+        }"#;
+        let tight_obs = parse_antigravity_usage(tight_5h_json, (now as u64) * 1_000)?;
+        let tight_summary = tight_obs
+            .gemini_group_summary_at(now)
+            .expect("tight 5h summary");
+        assert_eq!(tight_summary.remaining_basis_points, 500);
+        assert_eq!(tight_summary.pressure_basis_points, 9_500);
+        assert!(!tight_summary.exhausted);
+
+        // Exhausted Gemini bucket reports exhausted=true with full pressure.
+        let exhausted_json = br#"{
+          "data": {
+            "groups": [{
+              "name": "Gemini Models",
+              "buckets": [
+                {
+                  "id": "gemini-weekly",
+                  "name": "Weekly Limit Remaining",
+                  "window": "weekly",
+                  "remaining_fraction": 0.36,
+                  "reset_time": "2026-12-27T14:54:52Z"
+                },
+                {
+                  "id": "gemini-5h",
+                  "name": "Five Hour Limit Remaining",
+                  "window": "5h",
+                  "remaining_fraction": 0,
+                  "reset_time": "2026-12-27T15:22:00Z"
+                }
+              ]
+            }]
+          }
+        }"#;
+        let exhausted_obs = parse_antigravity_usage(exhausted_json, (now as u64) * 1_000)?;
+        let exhausted_summary = exhausted_obs
+            .gemini_group_summary_at(now)
+            .expect("exhausted summary");
+        assert_eq!(exhausted_summary.remaining_basis_points, 0);
+        assert_eq!(exhausted_summary.pressure_basis_points, 10_000);
+        assert_eq!(exhausted_summary.reset_remaining_basis_points, Some(4_000));
+        assert!(exhausted_summary.exhausted);
+
+        // Invalid inputs fail closed.
+        assert!(parse_antigravity_usage(b"", 1).is_err());
+        assert!(parse_antigravity_usage(tabular, 0).is_err());
+        assert!(parse_antigravity_usage(b"Not authenticated", 1).is_err());
+        assert!(parse_antigravity_usage(br#"{"groups":[]}"#, 1).is_err());
+        assert!(parse_antigravity_usage(
+            br#"{"groups":[{"name":"Gemini","buckets":[{"id":"gemini-5h","name":"5h","window":"5h","remaining_fraction":1.5}]}]}"#,
+            1
+        )
+        .is_err());
         Ok(())
     }
 }

@@ -90,6 +90,7 @@ pub(super) struct AdvertisedCatalogSet {
     pub claude: Option<crate::runtime_adapter::claude::ClaudeAdvertisedCatalogObservation>,
     pub antigravity:
         Option<crate::runtime_adapter::antigravity::AntigravityAdvertisedCatalogObservation>,
+    pub antigravity_usage: Option<crate::runtime_adapter::antigravity::AntigravityUsageObservation>,
     cursor_evidence_gap: Option<CursorCatalogEvidenceGap>,
 }
 
@@ -423,23 +424,32 @@ fn advertised_catalogs_from_live_runtimes(repo: &Path) -> Result<AdvertisedCatal
     };
     let antigravity_binding =
         super::runtime_executables::catalog_program(repo, SupervisorRuntime::Antigravity)?;
-    let antigravity = if antigravity_binding.as_ref().is_some_and(Option::is_none) {
-        None
-    } else {
-        observe_optional_live_antigravity_catalog(
-            repo,
-            observed_at_unix_millis,
-            antigravity_binding
+    let (antigravity, antigravity_usage) =
+        if antigravity_binding.as_ref().is_some_and(Option::is_none) {
+            (None, None)
+        } else {
+            let explicit_program = antigravity_binding
                 .as_ref()
-                .and_then(|program| program.as_deref()),
-        )
-    };
+                .and_then(|program| program.as_deref());
+            let catalog = observe_optional_live_antigravity_catalog(
+                repo,
+                observed_at_unix_millis,
+                explicit_program,
+            );
+            let usage = observe_optional_live_antigravity_usage(
+                repo,
+                observed_at_unix_millis,
+                explicit_program,
+            );
+            (catalog, usage)
+        };
     Ok(AdvertisedCatalogSet {
         cursor,
         grok,
         vibe,
         claude,
         antigravity,
+        antigravity_usage,
         cursor_evidence_gap,
     })
 }
@@ -507,6 +517,27 @@ fn observe_optional_live_antigravity_catalog(
         spec = spec.with_program(program);
     }
     crate::runtime_adapter::antigravity::discover_antigravity_model_catalog(
+        &ScreenedAntigravityCatalogRunner { repo },
+        &spec,
+        Some(observed_at_unix_millis),
+    )
+    .ok()
+}
+
+#[cfg(not(test))]
+fn observe_optional_live_antigravity_usage(
+    repo: &Path,
+    observed_at_unix_millis: u64,
+    explicit_program: Option<&Path>,
+) -> Option<crate::runtime_adapter::antigravity::AntigravityUsageObservation> {
+    let mut spec =
+        crate::runtime_adapter::antigravity::AntigravityCatalogCommandSpec::new_usage(repo);
+    if let Some(program) = explicit_program {
+        spec = spec.with_program(program);
+    } else if let Some(program) = std::env::var_os("MARS_ANTIGRAVITY_BIN") {
+        spec = spec.with_program(program);
+    }
+    crate::runtime_adapter::antigravity::discover_antigravity_usage(
         &ScreenedAntigravityCatalogRunner { repo },
         &spec,
         Some(observed_at_unix_millis),
@@ -750,11 +781,16 @@ impl crate::runtime_adapter::antigravity::AntigravityCatalogCommandRunner
                 program.display()
             )
         })?;
-        let environment = optional_cli_catalog_environment(
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut environment = optional_cli_catalog_environment(
             &program,
             spec.environment(),
             &["HOME", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"],
         );
+        #[cfg(target_os = "linux")]
+        environment
+            .entry("SSH_CONNECTION".to_string())
+            .or_insert_with(|| "1".to_string());
         let process_spec = ProcessSpec::direct(
             "Antigravity runtime model catalog",
             &program,
@@ -876,6 +912,7 @@ pub(super) struct SupervisorAutomaticSelectionState {
     decisions: BTreeMap<AgentRole, SelectionProvenance>,
     base_forbidden_runtimes: BTreeMap<AgentRole, BTreeSet<String>>,
     base_pools: BTreeMap<AgentRole, Vec<RuntimePoolState>>,
+    admission: Option<SupervisorAdmissionPolicyInput>,
     planning_researcher_assignments: BTreeSet<String>,
     planning_worker_assignments: BTreeSet<String>,
     unmanaged_child_orchestrator_assignments: BTreeSet<String>,
@@ -896,6 +933,7 @@ impl PartialEq for SupervisorAutomaticSelectionState {
         self.decisions == other.decisions
             && self.base_forbidden_runtimes == other.base_forbidden_runtimes
             && self.base_pools == other.base_pools
+            && self.admission == other.admission
             && self.planning_researcher_assignments == other.planning_researcher_assignments
             && self.planning_worker_assignments == other.planning_worker_assignments
             && self.unmanaged_child_orchestrator_assignments
@@ -1684,6 +1722,7 @@ fn initialize_supervisor_selection_with_task_binding(
                     &input.task,
                     &input.priors,
                     advertised.antigravity.as_ref(),
+                    advertised.antigravity_usage.as_ref(),
                 )?;
                 if input.catalogs.len() != rebuilt_count {
                     if let Some(primary_pool) = input
@@ -1713,6 +1752,11 @@ fn initialize_supervisor_selection_with_task_binding(
                         .collect();
                 }
             }
+            apply_antigravity_usage_pool(
+                &mut input.pools,
+                admission,
+                advertised.antigravity_usage.as_ref(),
+            );
             constrain_depth_budget_runtimes(&mut input, role, quota_ledger)?;
             ensure_configured_secondary_quota_parity(&mut input, role, quota_context)?;
             role_base_forbidden = Some(input.constraints.forbidden_runtimes.clone());
@@ -1910,6 +1954,7 @@ fn initialize_supervisor_selection_with_task_binding(
     if let Some(state) = automatic_state.as_mut() {
         state.base_forbidden_runtimes = base_forbidden_runtimes;
         state.base_pools = base_pools;
+        state.admission = Some(admission.clone());
         state.planning_researcher_assignments = planning_researcher_assignments;
         state.planning_worker_assignments = planning_worker_assignments;
         state.unmanaged_child_orchestrator_assignments = unmanaged_child_orchestrator_assignments;
@@ -1970,6 +2015,7 @@ impl SupervisorAutomaticSelectionState {
             decisions: by_role,
             base_forbidden_runtimes: BTreeMap::new(),
             base_pools: BTreeMap::new(),
+            admission: None,
             planning_researcher_assignments: BTreeSet::new(),
             planning_worker_assignments: BTreeSet::new(),
             unmanaged_child_orchestrator_assignments: BTreeSet::new(),
@@ -2582,6 +2628,7 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
             &input.task,
             &input.priors,
             advertised.antigravity.as_ref(),
+            advertised.antigravity_usage.as_ref(),
         )?;
         if let Some(base_pools) = state.base_pools.get(&role) {
             for pool in base_pools {
@@ -2637,6 +2684,13 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
                     }
                 }
             }
+        }
+        if let Some(admission) = state.admission.as_ref() {
+            apply_antigravity_usage_pool(
+                &mut input.pools,
+                admission,
+                advertised.antigravity_usage.as_ref(),
+            );
         }
         input.constraints.allowed_runtimes = constructed
             .iter()
@@ -3856,6 +3910,7 @@ fn evaluate_whole_plan_role_input_with_secondaries_and_quota(
         &input.priors,
         lookup_secondary(SupervisorRuntime::Antigravity),
         None,
+        None,
     )?;
     append_vibe_catalog_with_program(
         &mut input.catalogs,
@@ -4761,6 +4816,7 @@ fn selection_input_for_role_with_assessment(
             &task,
             &priors,
             advertised.antigravity.as_ref(),
+            advertised.antigravity_usage.as_ref(),
         )?;
     }
     let profile = priors
@@ -4770,7 +4826,8 @@ fn selection_input_for_role_with_assessment(
     let profile_name = profile.name.clone();
     let profile_version = profile.version;
     let primary_pool = primary_pool_for_selection(runtime_name, admission, account_observation)?;
-    let pools = pools_for_constructed_catalogs(&catalogs, runtime_name, primary_pool);
+    let mut pools = pools_for_constructed_catalogs(&catalogs, runtime_name, primary_pool);
+    apply_antigravity_usage_pool(&mut pools, admission, advertised.antigravity_usage.as_ref());
     let allowed_runtimes = catalogs
         .iter()
         .map(|runtime_catalog| runtime_catalog.runtime.clone())
@@ -4942,6 +4999,7 @@ fn selection_input_for_role_with_assessment_and_accounts(
         &input.task,
         &input.priors,
         args.advertised.antigravity.as_ref(),
+        args.advertised.antigravity_usage.as_ref(),
     )?;
     append_deepseek_worker_catalog(
         &mut input.catalogs,
@@ -4971,6 +5029,11 @@ fn selection_input_for_role_with_assessment_and_accounts(
                 .insert(catalog.runtime.clone());
         }
     }
+    apply_antigravity_usage_pool(
+        &mut input.pools,
+        args.admission,
+        args.advertised.antigravity_usage.as_ref(),
+    );
     if let Some(quota_context) = args.quota_context {
         ensure_configured_secondary_quota_parity(&mut input, args.role, Some(quota_context))?;
         apply_live_quota_selection_input(
@@ -5251,9 +5314,20 @@ fn constructed_selection_catalogs(
         }
     } else if runtime == SupervisorRuntime::Antigravity {
         if let Some(observation) = &advertised.antigravity {
-            runtime_catalog_from_antigravity_observation(observation, task, priors)?
+            runtime_catalog_from_antigravity_observation_with_usage(
+                observation,
+                advertised.antigravity_usage.as_ref(),
+                task,
+                priors,
+            )?
         } else {
-            runtime_catalog_from_priors(runtime_name(runtime), catalog, task, priors)?
+            let mut runtime_catalog =
+                runtime_catalog_from_priors(runtime_name(runtime), catalog, task, priors)?;
+            filter_exhausted_antigravity_third_party_models(
+                &mut runtime_catalog,
+                advertised.antigravity_usage.as_ref(),
+            );
+            runtime_catalog
         }
     } else {
         runtime_catalog_from_priors(runtime_name(runtime), catalog, task, priors)?
@@ -5496,6 +5570,7 @@ fn append_antigravity_catalog(
     task: &TaskProfile,
     priors: &selection::PriorDataset,
     observed: Option<&crate::runtime_adapter::antigravity::AntigravityAdvertisedCatalogObservation>,
+    usage: Option<&crate::runtime_adapter::antigravity::AntigravityUsageObservation>,
 ) -> Result<()> {
     append_antigravity_catalog_with_program(
         catalogs,
@@ -5505,6 +5580,7 @@ fn append_antigravity_catalog(
         priors,
         super::runtime_executables::bound_catalog_program(SupervisorRuntime::Antigravity),
         observed,
+        usage,
     )
 }
 
@@ -5517,6 +5593,7 @@ fn append_antigravity_catalog_with_program(
     priors: &selection::PriorDataset,
     program: Option<PathBuf>,
     observed: Option<&crate::runtime_adapter::antigravity::AntigravityAdvertisedCatalogObservation>,
+    usage: Option<&crate::runtime_adapter::antigravity::AntigravityUsageObservation>,
 ) -> Result<()> {
     if debug_override.is_some_and(|request| request.candidate.runtime != "antigravity")
         || catalogs
@@ -5530,15 +5607,22 @@ fn append_antigravity_catalog_with_program(
     };
     super::runtime_executables::validate_executable(&program)?;
     let mut catalog = match observed {
-        Some(observation) => {
-            runtime_catalog_from_antigravity_observation(observation, task, priors)?
-        }
-        None => runtime_catalog_from_priors(
-            "antigravity",
-            &RuntimeModelCatalog::OperatorDeclared,
+        Some(observation) => runtime_catalog_from_antigravity_observation_with_usage(
+            observation,
+            usage,
             task,
             priors,
         )?,
+        None => {
+            let mut runtime_catalog = runtime_catalog_from_priors(
+                "antigravity",
+                &RuntimeModelCatalog::OperatorDeclared,
+                task,
+                priors,
+            )?;
+            filter_exhausted_antigravity_third_party_models(&mut runtime_catalog, usage);
+            runtime_catalog
+        }
     };
     if !catalog.models.is_empty() {
         let binding = serde_json::to_vec(&program)?;
@@ -7028,18 +7112,139 @@ fn runtime_catalog_from_claude_observation(
     )
 }
 
+fn antigravity_usage_now_unix_secs(
+    usage: &crate::runtime_adapter::antigravity::AntigravityUsageObservation,
+) -> i64 {
+    let observed_secs = i64::try_from(usage.observed_at_unix_millis / 1_000).unwrap_or(i64::MAX);
+    #[cfg(test)]
+    {
+        observed_secs
+    }
+    #[cfg(not(test))]
+    {
+        let wall_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|dur| i64::try_from(dur.as_secs()).ok())
+            .unwrap_or(observed_secs);
+        wall_secs.max(observed_secs)
+    }
+}
+
+fn antigravity_pool_from_usage(
+    admission: &SupervisorAdmissionPolicyInput,
+    usage: &crate::runtime_adapter::antigravity::AntigravityUsageObservation,
+    now_unix_secs: i64,
+) -> Option<RuntimePoolState> {
+    let summary = usage.gemini_group_summary_at(now_unix_secs)?;
+    Some(RuntimePoolState {
+        runtime: "antigravity".to_string(),
+        admission_open: admission.resolved_bound > 0 && !summary.exhausted,
+        pool_reference: None,
+        pool_kind: None,
+        entitlement_bounded: true,
+        entitlement_capacity_units: 10_000,
+        entitlement_remaining_units: u64::from(summary.remaining_basis_points),
+        pool_pressure_basis_points: summary.pressure_basis_points,
+        reset_remaining_basis_points: summary.reset_remaining_basis_points,
+        observed_consumption_units: 0,
+        marginal_cost_microunits: 0,
+        exhausted: summary.exhausted,
+        exhaustion_behavior: None,
+        authorized_alternatives: Vec::new(),
+        observation_revision: format!("antigravity-usage-sha256:{}", usage.source_sha256),
+        observation_source: None,
+        admission_provenance:
+            "Antigravity live usage observation supplies Gemini quota remaining and reset window"
+                .to_string(),
+        failover_provenance: Some(
+            "advertised runtime catalogs participate in selection; launch uses the selected pair"
+                .to_string(),
+        ),
+    })
+}
+
+fn apply_antigravity_usage_pool(
+    pools: &mut [RuntimePoolState],
+    admission: &SupervisorAdmissionPolicyInput,
+    usage: Option<&crate::runtime_adapter::antigravity::AntigravityUsageObservation>,
+) {
+    let Some(usage) = usage else {
+        return;
+    };
+    let now_unix_secs = antigravity_usage_now_unix_secs(usage);
+    let Some(usage_pool) = antigravity_pool_from_usage(admission, usage, now_unix_secs) else {
+        return;
+    };
+    if let Some(existing) = pools
+        .iter_mut()
+        .find(|pool| pool.runtime == "antigravity" && pool.pool_reference.is_none())
+    {
+        *existing = usage_pool;
+    }
+}
+
+fn filter_exhausted_antigravity_third_party_models(
+    catalog: &mut RuntimeCatalog,
+    usage: Option<&crate::runtime_adapter::antigravity::AntigravityUsageObservation>,
+) {
+    let Some(usage) = usage else {
+        return;
+    };
+    let now_unix_secs = antigravity_usage_now_unix_secs(usage);
+    if usage.third_party_group_exhausted_at(now_unix_secs) {
+        catalog
+            .models
+            .retain(|model| model.model.starts_with("gemini-"));
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn runtime_catalog_from_antigravity_observation(
     observation: &crate::runtime_adapter::antigravity::AntigravityAdvertisedCatalogObservation,
     task: &TaskProfile,
     priors: &selection::PriorDataset,
 ) -> Result<RuntimeCatalog> {
+    runtime_catalog_from_antigravity_observation_with_usage(observation, None, task, priors)
+}
+
+fn runtime_catalog_from_antigravity_observation_with_usage(
+    observation: &crate::runtime_adapter::antigravity::AntigravityAdvertisedCatalogObservation,
+    usage: Option<&crate::runtime_adapter::antigravity::AntigravityUsageObservation>,
+    task: &TaskProfile,
+    priors: &selection::PriorDataset,
+) -> Result<RuntimeCatalog> {
+    let now_unix_secs = usage.map(antigravity_usage_now_unix_secs);
+    runtime_catalog_from_antigravity_observation_with_usage_at(
+        observation,
+        usage,
+        now_unix_secs,
+        task,
+        priors,
+    )
+}
+
+fn runtime_catalog_from_antigravity_observation_with_usage_at(
+    observation: &crate::runtime_adapter::antigravity::AntigravityAdvertisedCatalogObservation,
+    usage: Option<&crate::runtime_adapter::antigravity::AntigravityUsageObservation>,
+    now_unix_secs: Option<i64>,
+    task: &TaskProfile,
+    priors: &selection::PriorDataset,
+) -> Result<RuntimeCatalog> {
+    let exclude_third_party = usage
+        .zip(now_unix_secs)
+        .is_some_and(|(u, now)| u.third_party_group_exhausted_at(now));
     runtime_catalog_from_scanned_models(
         "antigravity",
-        observation.models().iter().map(|model| ScannedModelEntry {
-            model_id: model.id.as_str(),
-            observed_efforts: &model.supported_efforts,
-            long_context_hint: false,
-        }),
+        observation
+            .models()
+            .iter()
+            .filter(|model| !exclude_third_party || model.id.starts_with("gemini-"))
+            .map(|model| ScannedModelEntry {
+                model_id: model.id.as_str(),
+                observed_efforts: &model.supported_efforts,
+                long_context_hint: false,
+            }),
         format!(
             "antigravity-advertised-sha256:{}",
             observation.source_sha256()
@@ -21374,6 +21579,233 @@ pub(super) mod tests {
                 .collect::<Vec<_>>(),
             vec!["gemini-4-carbon-medium"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_usage_projects_pool_state_and_filters_exhausted_third_party_models() -> Result<()>
+    {
+        let usage_json = br#"{
+          "conversation_id": "",
+          "status": "SUCCESS",
+          "command": {
+            "name": "usage",
+            "data": {
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {
+                      "id": "gemini-weekly",
+                      "name": "Weekly Limit Remaining",
+                      "window": "weekly",
+                      "remaining_fraction": 0.36300674080848694,
+                      "reset_time": "2026-12-27T14:54:52Z"
+                    },
+                    {
+                      "id": "gemini-5h",
+                      "name": "Five Hour Limit Remaining",
+                      "window": "5h",
+                      "remaining_fraction": 0.9094554781913757,
+                      "reset_time": "2026-12-27T17:31:31Z"
+                    }
+                  ]
+                },
+                {
+                  "name": "Claude and GPT models",
+                  "buckets": [
+                    {
+                      "id": "3p-weekly",
+                      "name": "Weekly Limit Remaining",
+                      "window": "weekly",
+                      "remaining_fraction": 0,
+                      "reset_time": "2026-12-27T14:55:25Z"
+                    },
+                    {
+                      "id": "3p-5h",
+                      "name": "Five Hour Limit Remaining",
+                      "window": "5h",
+                      "disabled": true,
+                      "remaining_fraction": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }"#;
+        let now =
+            parse_quota_rfc3339_seconds("2026-12-27T13:22:00Z").context("valid test timestamp")?;
+        let usage = crate::runtime_adapter::antigravity::parse_antigravity_usage(
+            usage_json,
+            (now as u64) * 1_000,
+        )?;
+        let admission = test_admission();
+
+        // 1. antigravity_pool_from_usage projects Gemini remaining, pressure, and reset horizon
+        //    without setting operator quota fields or CAM account-observe provenance.
+        let pool = antigravity_pool_from_usage(&admission, &usage, now)
+            .context("expected Antigravity usage pool")?;
+        assert_eq!(pool.runtime, "antigravity");
+        assert!(pool.admission_open);
+        assert!(pool.pool_reference.is_none());
+        assert!(pool.pool_kind.is_none());
+        assert!(pool.exhaustion_behavior.is_none());
+        assert!(pool.observation_source.is_none());
+        assert!(pool.authorized_alternatives.is_empty());
+        assert!(pool.entitlement_bounded);
+        assert_eq!(pool.entitlement_capacity_units, 10_000);
+        assert_eq!(pool.entitlement_remaining_units, 3_630);
+        assert_eq!(pool.pool_pressure_basis_points, 6_370);
+        assert_eq!(pool.reset_remaining_basis_points, Some(92));
+        assert!(!pool.exhausted);
+        assert!(pool
+            .observation_revision
+            .starts_with("antigravity-usage-sha256:"));
+        assert!(!pool
+            .observation_revision
+            .starts_with("account-observe-sha256:"));
+
+        // Exhausted Gemini bucket closes admission and marks exhausted=true.
+        let exhausted_usage = crate::runtime_adapter::antigravity::parse_antigravity_usage(
+            br#"{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0,"reset_time":"2026-12-27T14:54:52Z"}]}]}"#,
+            (now as u64) * 1_000,
+        )?;
+        let exhausted_pool = antigravity_pool_from_usage(&admission, &exhausted_usage, now)
+            .context("expected exhausted Antigravity pool")?;
+        assert!(!exhausted_pool.admission_open);
+        assert!(exhausted_pool.exhausted);
+        assert_eq!(exhausted_pool.entitlement_remaining_units, 0);
+        assert_eq!(exhausted_pool.pool_pressure_basis_points, 10_000);
+
+        // 2. apply_antigravity_usage_pool replaces legacy antigravity pool, preserves non-antigravity
+        //    pools, is a no-op when usage is None, and never overwrites operator-configured pools.
+        let codex_pool = primary_pool_for_selection("codex", &admission, None)?;
+        let legacy_agy_pool = primary_pool_for_selection("antigravity", &admission, None)?;
+        let mut pools = vec![codex_pool.clone(), legacy_agy_pool.clone()];
+        apply_antigravity_usage_pool(&mut pools, &admission, None);
+        assert_eq!(pools[1], legacy_agy_pool);
+
+        apply_antigravity_usage_pool(&mut pools, &admission, Some(&usage));
+        assert_eq!(pools[0], codex_pool);
+        assert_eq!(pools[1], pool);
+
+        let configured_ref = crate::optimizer::quota_pools::PoolReference {
+            runtime: crate::optimizer::ids::RuntimeSlug::new("antigravity")?,
+            account: crate::optimizer::quota_pools::AccountId::new("operator-account")?,
+            window: crate::optimizer::quota_pools::ResetWindow::RollingHours { hours: 168 },
+        };
+        let mut configured_agy_pool = legacy_agy_pool.clone();
+        configured_agy_pool.pool_reference = Some(configured_ref);
+        let mut configured_pools = vec![configured_agy_pool.clone()];
+        apply_antigravity_usage_pool(&mut configured_pools, &admission, Some(&usage));
+        assert_eq!(
+            configured_pools[0], configured_agy_pool,
+            "operator-configured Antigravity quota pool must not be overwritten"
+        );
+
+        // 3. Exhausted 3P group excludes non-Gemini models from advertised Antigravity catalog.
+        let priors = selection::built_in_prior_dataset()?;
+        let task = task_profile_for_role(AgentRole::Worker);
+        let agy_catalog_obs = crate::runtime_adapter::antigravity::parse_antigravity_model_catalog(
+            br#"{"models":[{"id":"gemini-4-neon-high","thinking_levels":["high","xhigh"]},{"id":"claude-opus-4-6-thinking","thinking_levels":["high"]},{"id":"gpt-oss-120b","thinking_levels":["medium"]}]}"#,
+            (now as u64) * 1_000,
+        )?;
+        let unfiltered = runtime_catalog_from_antigravity_observation_with_usage_at(
+            &agy_catalog_obs,
+            None,
+            Some(now),
+            &task,
+            &priors,
+        )?;
+        assert!(
+            unfiltered
+                .models
+                .iter()
+                .any(|m| m.model == "claude-opus-4-6-thinking"),
+            "without usage observation, 3P models with efforts remain advertised"
+        );
+
+        let filtered = runtime_catalog_from_antigravity_observation_with_usage_at(
+            &agy_catalog_obs,
+            Some(&usage),
+            Some(now),
+            &task,
+            &priors,
+        )?;
+        assert_eq!(
+            filtered
+                .models
+                .iter()
+                .map(|m| m.model.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gemini-4-neon-high"]
+        );
+
+        // After 3P weekly reset, 3P models are no longer excluded.
+        let after_3p_reset = parse_quota_rfc3339_seconds("2026-12-27T14:55:25Z")
+            .context("valid post-reset timestamp")?;
+        let post_reset = runtime_catalog_from_antigravity_observation_with_usage_at(
+            &agy_catalog_obs,
+            Some(&usage),
+            Some(after_3p_reset),
+            &task,
+            &priors,
+        )?;
+        assert!(
+            post_reset
+                .models
+                .iter()
+                .any(|m| m.model == "claude-opus-4-6-thinking"),
+            "after 3P reset timestamp, 3P models become eligible again"
+        );
+
+        // 4. End-to-end SelectionInput built with AdvertisedCatalogSet.antigravity_usage
+        //    validates and selects cleanly through selection::select without quota_source.
+        let _policy = bind_fixture_routing_policy()?;
+        let advertised = AdvertisedCatalogSet {
+            antigravity: Some(agy_catalog_obs),
+            antigravity_usage: Some(usage),
+            ..AdvertisedCatalogSet::default()
+        };
+        let objective = crate::objective_profile::default_resolved_objective_profile()?;
+        let input = selection_input_for_role(SelectionInputForRoleArgs {
+            role: AgentRole::Worker,
+            runtime: SupervisorRuntime::Antigravity,
+            catalog: &RuntimeModelCatalog::OperatorDeclared,
+            advertised: &advertised,
+            admission: &admission,
+            resolved_objective_profile: &objective,
+            quota_context: None,
+            quota_ledger: None,
+            account_observation: None,
+            signals: DynamicSignals {
+                retry_count: 0,
+                budget_signal: BudgetSignal::Continue,
+                previous_choice: None,
+                prior_failed_choices: Vec::new(),
+                previous_catalog_digest: None,
+                environment_rejections: Vec::new(),
+                review_author_runtime: None,
+                accepted_task_cost_context: None,
+                accepted_task_cost_observations: Vec::new(),
+            },
+            debug_override: None,
+            history: None,
+        })?;
+        assert!(input.quota_source.is_none());
+        let agy_pool = input
+            .pools
+            .iter()
+            .find(|p| p.runtime == "antigravity")
+            .context("antigravity pool in SelectionInput")?;
+        assert_eq!(agy_pool.entitlement_remaining_units, 3_630);
+        assert_eq!(agy_pool.reset_remaining_basis_points, Some(92));
+        let decision = selection::select(&input)?;
+        assert_eq!(decision.status, DecisionStatus::Selected);
+        let choice = decision.choice.context("selected antigravity choice")?;
+        assert_eq!(choice.candidate.runtime, "antigravity");
+        assert!(choice.candidate.model.starts_with("gemini-"));
         Ok(())
     }
 }

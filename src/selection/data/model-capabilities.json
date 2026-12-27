@@ -74,6 +74,97 @@
       "as_of": "2026-12-19"
     },
     {
+      "model": "gemini-4-neon-xhigh",
+      "capability": "critical_judgment",
+      "eligible": true,
+      "evidence": "agy models 2026-12-27: Antigravity Gemini 4 Neon (XHigh) frontier all-role model; provisional pricing-proxy prior until calibrated by outcome ledger",
+      "as_of": "2026-12-27"
+    },
+    {
+      "model": "gemini-4-neon-medium",
+      "capability": "critical_judgment",
+      "eligible": true,
+      "evidence": "agy models 2026-12-27: Antigravity Gemini 4 Neon (Medium) high-capability model; provisional pricing-proxy prior until calibrated by outcome ledger",
+      "as_of": "2026-12-27"
+    },
+    {
+      "model": "gemini-4-neon-low",
+      "capability": "general_judgment",
+      "eligible": true,
+      "evidence": "agy models 2026-12-27: Antigravity Gemini 4 Neon (Low) fast bounded model; provisional pricing-proxy prior until calibrated by outcome ledger",
+      "as_of": "2026-12-27"
+    },
+    {
+      "model": "gemini-4-carbon-high",
+      "capability": "general_judgment",
+      "eligible": true,
+      "evidence": "agy models 2026-12-27: Antigravity Gemini 4 Carbon (High) cost-effective bounded model; provisional pricing-proxy prior until calibrated by outcome ledger",
+      "as_of": "2026-12-27"
+    },
+    {
+      "model": "gemini-4-carbon-low",
+      "capability": "general_judgment",
+      "eligible": true,
+      "evidence": "agy models 2026-12-27: Antigravity Gemini 4 Carbon (Low) lightweight bounded model; provisional pricing-proxy prior until calibrated by outcome ledger",
+      "as_of": "2026-12-27"
+    },
+    {
+      "model": "gemini-4-hydrogen-xhigh",
+      "capability": "critical_judgment",
+      "eligible": true,
+      "evidence": "agy models 2026-12-27: Antigravity Gemini 4 Hydrogen (XHigh) frontier all-role model; provisional pricing-proxy prior until calibrated by outcome ledger",
+      "as_of": "2026-12-27"
+    },
+    {
+      "model": "gemini-4-hydrogen-high",
+      "capability": "critical_judgment",
+      "eligible": true,
+      "evidence": "agy models 2026-12-27: Antigravity Gemini 4 Hydrogen (High) all-role model; provisional pricing-proxy prior until calibrated by outcome ledger",
+      "as_of": "2026-12-27"
+    },
+    {
+      "model": "gemini-4-hydrogen-medium",
+      "capability": "general_judgment",
+      "eligible": true,
+      "evidence": "agy models 2026-12-27: Antigravity Gemini 4 Hydrogen (Medium) bounded model; provisional pricing-proxy prior until calibrated by outcome ledger",
+      "as_of": "2026-12-27"
+    },
+    {
+      "model": "gemini-4-hydrogen-low",
+      "capability": "general_judgment",
+      "eligible": true,
+      "evidence": "agy models 2026-12-27: Antigravity Gemini 4 Hydrogen (Low) lightweight bounded model; provisional pricing-proxy prior until calibrated by outcome ledger",
+      "as_of": "2026-12-27"
+    },
+    {
+      "model": "gemini-helium-xhigh",
+      "capability": "critical_judgment",
+      "eligible": true,
+      "evidence": "agy models 2026-12-27: Antigravity Gemini Helium (XHigh) all-role model; provisional pricing-proxy prior until calibrated by outcome ledger",
+      "as_of": "2026-12-27"
+    },
+    {
+      "model": "gemini-helium-high",
+      "capability": "critical_judgment",
+      "eligible": true,
+      "evidence": "agy models 2026-12-27: Antigravity Gemini Helium (High) all-role model; provisional pricing-proxy prior until calibrated by outcome ledger",
+      "as_of": "2026-12-27"
+    },
+    {
+      "model": "gemini-helium-medium",
+      "capability": "general_judgment",
+      "eligible": true,
+      "evidence": "agy models 2026-12-27: Antigravity Gemini Helium (Medium) bounded model; provisional pricing-proxy prior until calibrated by outcome ledger",
+      "as_of": "2026-12-27"
+    },
+    {
+      "model": "gemini-helium-low",
+      "capability": "general_judgment",
+      "eligible": true,
+      "evidence": "agy models 2026-12-27: Antigravity Gemini Helium (Low) lightweight bounded model; provisional pricing-proxy prior until calibrated by outcome ledger",
+      "as_of": "2026-12-27"
+    },
+    {
       "model": "claude-sonnet-4-6",
       "capability": "critical_judgment",
       "eligible": true,

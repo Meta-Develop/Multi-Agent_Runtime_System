@@ -1456,7 +1456,7 @@ fn built_in_data_is_dated_and_keeps_policy_in_data() {
     assert_eq!(priors.revision, "2026-12-22.1");
     assert_eq!(priors.published_on, "2026-10-29");
     assert_eq!(priors.schema_version, 2);
-    assert_eq!(priors.models.len(), 41);
+    assert_eq!(priors.models.len(), 54);
     assert_eq!(priors.objective_profiles[0].version, 3);
     assert_eq!(priors.objective_profiles[0].effective_date, "2026-08-26");
     assert!(priors.models.iter().any(|prior| prior.prohibited));
@@ -7019,5 +7019,394 @@ fn subscription_execution_cost_applies_reset_horizon_once_and_fails_safe() -> an
         super::selector::effective_pool_execution_cost_microunits(100_000, Some(&empty))?,
         100_000
     );
+    Ok(())
+}
+
+#[test]
+fn expiring_quota_burndown_prefers_expiring_antigravity_across_worker_researcher_and_auditor(
+) -> anyhow::Result<()> {
+    let make_input = |task_class: &str, authority: AuthorityRole| {
+        let mut input = base_input();
+        input.task = TaskProfile {
+            task_class: task_class.to_string(),
+            risk: RiskLevel::Medium,
+            boundedness: Boundedness::Bounded,
+            context: ContextSize::Medium,
+            horizon: TaskHorizon::Medium,
+            authority_role: authority,
+        };
+        input.catalogs = vec![
+            catalog(
+                "antigravity",
+                "agy-1.0.0",
+                task_class,
+                authority,
+                &[
+                    (
+                        "gemini-4-neon-high",
+                        &[ReasoningEffort::High, ReasoningEffort::Xhigh],
+                        true,
+                    ),
+                    (
+                        "gemini-4-carbon-medium",
+                        &[ReasoningEffort::Medium, ReasoningEffort::High],
+                        true,
+                    ),
+                ],
+            ),
+            catalog(
+                "codex",
+                "codex-0.179.0",
+                task_class,
+                authority,
+                &[(
+                    "gpt-6.3-astra",
+                    &[
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                        ReasoningEffort::Xhigh,
+                    ],
+                    true,
+                )],
+            ),
+            catalog(
+                "claude-code",
+                "claude-2.0.0",
+                task_class,
+                authority,
+                &[(
+                    "claude-opus-5-6",
+                    &[
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                        ReasoningEffort::Xhigh,
+                    ],
+                    true,
+                )],
+            ),
+        ];
+
+        // Antigravity: 36% weekly quota remaining, ~1.5h left out of 7d (92 bp).
+        let mut expiring_agy = pool("antigravity", 6_400);
+        expiring_agy.entitlement_bounded = true;
+        expiring_agy.entitlement_capacity_units = 100;
+        expiring_agy.entitlement_remaining_units = 36;
+        expiring_agy.reset_remaining_basis_points = Some(92);
+
+        // Codex and Claude: fresh non-expiring subscription pools.
+        let mut fresh_codex = pool("codex", 1_000);
+        fresh_codex.entitlement_bounded = true;
+        fresh_codex.entitlement_capacity_units = 100;
+        fresh_codex.entitlement_remaining_units = 90;
+        fresh_codex.reset_remaining_basis_points = Some(9_000);
+
+        let mut fresh_claude = pool("claude-code", 1_000);
+        fresh_claude.entitlement_bounded = true;
+        fresh_claude.entitlement_capacity_units = 100;
+        fresh_claude.entitlement_remaining_units = 90;
+        fresh_claude.reset_remaining_basis_points = Some(9_000);
+
+        input.pools = vec![expiring_agy, fresh_codex, fresh_claude];
+        input
+    };
+
+    // 1. Worker (localized_code_change) — both legacy selector and loaded routing policy.
+    let worker_input = make_input("localized_code_change", AuthorityRole::TerminalLeaf);
+    let worker_decision = select(&worker_input)?;
+    let worker_choice = worker_decision.choice.as_ref().expect("worker choice");
+    assert_eq!(worker_choice.candidate.runtime, "antigravity");
+    assert_eq!(worker_choice.candidate.model, "gemini-4-neon-high");
+    let worker_score = worker_decision
+        .candidate_set
+        .iter()
+        .find(|eval| eval.candidate == worker_choice.candidate)
+        .and_then(|eval| eval.score.as_ref())
+        .expect("worker score");
+    assert!(
+        worker_score.expiring_quota_burndown_discount_microunits > 0,
+        "expiring Antigravity candidate must record a positive burn-down discount"
+    );
+
+    // Verify strict JSON schema accepts the populated optional burn-down discount field.
+    let schema_id = "https://example.invalid/burndown-selection-provenance";
+    let mut compiler = boon::Compiler::new();
+    compiler.set_default_draft(boon::Draft::V2020_12);
+    compiler
+        .add_resource(
+            schema_id,
+            super::schema::selection_provenance_schema_value(),
+        )
+        .expect("register schema");
+    let mut schemas = boon::Schemas::new();
+    let index = compiler
+        .compile(schema_id, &mut schemas)
+        .expect("compile schema");
+    let worker_wire = serde_json::to_value(&worker_decision)?;
+    schemas
+        .validate(&worker_wire, index)
+        .unwrap_or_else(|error| panic!("burndown provenance rejected by strict schema: {error:#}"));
+
+    let mut receipt = loaded_policy_test_receipt()?;
+    receipt.role = "worker".to_string();
+    receipt.features.complexity = 3_500;
+    let loaded_worker = select_with_loaded_routing_policy(&worker_input, &[], Some(&receipt))?;
+    let loaded_choice = loaded_worker.choice.as_ref().expect("loaded worker choice");
+    assert_eq!(loaded_choice.candidate.runtime, "antigravity");
+    assert_eq!(loaded_choice.candidate.model, "gemini-4-neon-high");
+    let loaded_score = loaded_worker
+        .candidate_set
+        .iter()
+        .find(|eval| eval.candidate == loaded_choice.candidate)
+        .and_then(|eval| eval.score.as_ref())
+        .expect("loaded worker score");
+    assert!(loaded_score.expiring_quota_burndown_discount_microunits > 0);
+
+    // 2. Researcher (research_synthesis).
+    let researcher_input = make_input("research_synthesis", AuthorityRole::TerminalLeaf);
+    let researcher_decision = select(&researcher_input)?;
+    let researcher_choice = researcher_decision
+        .choice
+        .as_ref()
+        .expect("researcher choice");
+    assert_eq!(researcher_choice.candidate.runtime, "antigravity");
+    assert_eq!(researcher_choice.candidate.model, "gemini-4-neon-high");
+
+    // 3. Auditor (review_gate, strong_gate_fallback).
+    let auditor_input = make_input("review_gate", AuthorityRole::ReviewAuditor);
+    let auditor_decision = select(&auditor_input)?;
+    let auditor_choice = auditor_decision.choice.as_ref().expect("auditor choice");
+    assert_eq!(
+        auditor_choice.reason,
+        ChoiceReason::StrongestNoEvidenceJudgmentFallback
+    );
+    assert_eq!(auditor_choice.candidate.runtime, "antigravity");
+    assert_eq!(auditor_choice.candidate.model, "gemini-4-neon-high");
+    assert_eq!(auditor_choice.candidate.effort, ReasoningEffort::Xhigh);
+
+    // When Antigravity only offers a non-frontier model (strength_rank < 45),
+    // it must NOT displace frontier codex/claude in strong_gate_fallback.
+    let mut non_frontier_auditor = auditor_input.clone();
+    non_frontier_auditor.catalogs[0]
+        .models
+        .retain(|model| model.model == "gemini-4-carbon-medium");
+    let non_frontier_decision = select(&non_frontier_auditor)?;
+    let non_frontier_choice = non_frontier_decision
+        .choice
+        .as_ref()
+        .expect("non-frontier auditor choice");
+    assert_eq!(non_frontier_choice.candidate.runtime, "codex");
+    assert_eq!(non_frontier_choice.candidate.model, "gpt-6.3-astra");
+
+    // When Antigravity is NOT expiring, strong_gate_fallback preserves normal strength ranking.
+    let mut non_expiring_auditor = auditor_input;
+    non_expiring_auditor.pools[0].reset_remaining_basis_points = None;
+    let non_expiring_decision = select(&non_expiring_auditor)?;
+    let non_expiring_choice = non_expiring_decision
+        .choice
+        .as_ref()
+        .expect("non-expiring auditor choice");
+    assert_eq!(non_expiring_choice.candidate.runtime, "codex");
+    assert_eq!(non_expiring_choice.candidate.model, "gpt-6.3-astra");
+
+    Ok(())
+}
+
+#[test]
+fn expiring_pool_preserves_intra_pool_quality_ordering_without_zero_tie() -> anyhow::Result<()> {
+    let mut input = base_input();
+    input.task = TaskProfile {
+        task_class: "localized_code_change".to_string(),
+        risk: RiskLevel::Medium,
+        boundedness: Boundedness::Bounded,
+        context: ContextSize::Medium,
+        horizon: TaskHorizon::Medium,
+        authority_role: AuthorityRole::TerminalLeaf,
+    };
+    input.catalogs = vec![catalog(
+        "antigravity",
+        "agy-1.0.0",
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        &[
+            (
+                "gemini-4-neon-high",
+                &[ReasoningEffort::High, ReasoningEffort::Xhigh],
+                true,
+            ),
+            (
+                "gemini-4-carbon-medium",
+                &[ReasoningEffort::Medium, ReasoningEffort::High],
+                true,
+            ),
+        ],
+    )];
+
+    let mut expiring_agy = pool("antigravity", 6_400);
+    expiring_agy.entitlement_bounded = true;
+    expiring_agy.entitlement_capacity_units = 100;
+    expiring_agy.entitlement_remaining_units = 36;
+    expiring_agy.reset_remaining_basis_points = Some(92);
+    input.pools = vec![expiring_agy];
+
+    let decision = select(&input)?;
+    let chosen = decision.choice.as_ref().expect("chosen candidate");
+    assert_eq!(chosen.candidate.runtime, "antigravity");
+    assert_eq!(chosen.candidate.model, "gemini-4-neon-high");
+
+    let best_neon_score = decision
+        .candidate_set
+        .iter()
+        .filter(|eval| eval.eligible && eval.candidate.model == "gemini-4-neon-high")
+        .filter_map(|eval| eval.score.as_ref())
+        .min_by_key(|score| score.total_score_microunits)
+        .expect("neon score");
+    let best_carbon_score = decision
+        .candidate_set
+        .iter()
+        .filter(|eval| eval.eligible && eval.candidate.model == "gemini-4-carbon-medium")
+        .filter_map(|eval| eval.score.as_ref())
+        .min_by_key(|score| score.total_score_microunits)
+        .expect("carbon score");
+
+    assert!(best_neon_score.expiring_quota_burndown_discount_microunits > 0);
+    assert!(best_carbon_score.expiring_quota_burndown_discount_microunits > 0);
+    assert!(
+        best_neon_score.total_score_microunits > 0,
+        "burn-down discount must stay multiplicative and never clamp scores to zero"
+    );
+    assert!(
+        best_neon_score.total_score_microunits < best_carbon_score.total_score_microunits,
+        "higher-quality gemini-4-neon-high ({}) must strictly beat weaker sibling gemini-4-carbon-medium ({})",
+        best_neon_score.total_score_microunits,
+        best_carbon_score.total_score_microunits
+    );
+    Ok(())
+}
+
+#[test]
+fn exhausted_pool_at_zero_reset_has_zero_burndown_and_stays_ineligible() -> anyhow::Result<()> {
+    let mut exhausted = pool("antigravity", 10_000);
+    exhausted.entitlement_bounded = true;
+    exhausted.entitlement_capacity_units = 100;
+    exhausted.entitlement_remaining_units = 0;
+    exhausted.exhausted = true;
+    exhausted.reset_remaining_basis_points = Some(0);
+    assert_eq!(super::selector::expiring_quota_burndown_bp(&exhausted)?, 0);
+
+    // Explicitly exhausted pool with non-zero remaining units also gets 0.
+    let mut explicitly_exhausted = exhausted.clone();
+    explicitly_exhausted.entitlement_remaining_units = 36;
+    explicitly_exhausted.pool_pressure_basis_points = 6_400;
+    assert_eq!(
+        super::selector::expiring_quota_burndown_bp(&explicitly_exhausted)?,
+        0
+    );
+
+    // Metered pool never gets burn-down discount even with reset_remaining_basis_points set.
+    let mut metered = configured_pool("codex", Some(PoolKind::Metered), false);
+    metered.reset_remaining_basis_points = Some(92);
+    assert_eq!(super::selector::expiring_quota_burndown_bp(&metered)?, 0);
+
+    // Invalid entitlement (remaining > capacity) returns InvalidInput.
+    let mut invalid_pool = pool("antigravity", 0);
+    invalid_pool.entitlement_bounded = true;
+    invalid_pool.entitlement_capacity_units = 100;
+    invalid_pool.entitlement_remaining_units = 101;
+    invalid_pool.reset_remaining_basis_points = Some(92);
+    assert!(matches!(
+        super::selector::expiring_quota_burndown_bp(&invalid_pool),
+        Err(SelectionError::InvalidInput(_))
+    ));
+
+    // Full selector run keeps exhausted pool ineligible even with reset_remaining_basis_points = Some(0).
+    let mut input = base_input();
+    input.catalogs = vec![catalog(
+        "antigravity",
+        "agy-1.0.0",
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        &[(
+            "gemini-4-neon-high",
+            &[ReasoningEffort::High, ReasoningEffort::Xhigh],
+            true,
+        )],
+    )];
+    input.pools = vec![exhausted];
+    let decision = select(&input)?;
+    assert!(decision.choice.is_none());
+    assert!(decision.candidate_set.iter().all(|eval| !eval.eligible));
+    Ok(())
+}
+
+#[test]
+fn on_pace_and_fresh_pools_receive_zero_burndown_discount() -> anyhow::Result<()> {
+    // 50% remaining with 50% window left -> remaining_quota_bp == reset_bp -> 0 bp.
+    let mut on_pace = pool("antigravity", 5_000);
+    on_pace.entitlement_bounded = true;
+    on_pace.entitlement_capacity_units = 100;
+    on_pace.entitlement_remaining_units = 50;
+    on_pace.reset_remaining_basis_points = Some(5_000);
+    assert_eq!(super::selector::expiring_quota_burndown_bp(&on_pace)?, 0);
+
+    // 100% remaining with 100% window left -> fresh pool -> 0 bp.
+    let mut fresh = pool("antigravity", 0);
+    fresh.entitlement_bounded = true;
+    fresh.entitlement_capacity_units = 100;
+    fresh.entitlement_remaining_units = 100;
+    fresh.reset_remaining_basis_points = Some(10_000);
+    assert_eq!(super::selector::expiring_quota_burndown_bp(&fresh)?, 0);
+
+    // Behind pace (30% remaining with 50% window left) -> 0 bp.
+    let mut behind_pace = pool("antigravity", 7_000);
+    behind_pace.entitlement_bounded = true;
+    behind_pace.entitlement_capacity_units = 100;
+    behind_pace.entitlement_remaining_units = 30;
+    behind_pace.reset_remaining_basis_points = Some(5_000);
+    assert_eq!(
+        super::selector::expiring_quota_burndown_bp(&behind_pace)?,
+        0
+    );
+
+    // Missing reset timing -> 0 bp.
+    let mut unknown_reset = pool("antigravity", 0);
+    unknown_reset.reset_remaining_basis_points = None;
+    assert_eq!(
+        super::selector::expiring_quota_burndown_bp(&unknown_reset)?,
+        0
+    );
+
+    // Full selector run confirms discount is 0 and omitted from serialized JSON.
+    for pool_state in [on_pace, fresh, behind_pace, unknown_reset] {
+        let mut input = base_input();
+        input.catalogs = vec![catalog(
+            "antigravity",
+            "agy-1.0.0",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[(
+                "gemini-4-neon-high",
+                &[ReasoningEffort::High, ReasoningEffort::Xhigh],
+                true,
+            )],
+        )];
+        input.pools = vec![pool_state];
+        let decision = select(&input)?;
+        let chosen = decision.choice.as_ref().expect("chosen candidate");
+        let eval = decision
+            .candidate_set
+            .iter()
+            .find(|entry| entry.candidate == chosen.candidate)
+            .expect("chosen evaluation");
+        let score = eval.score.as_ref().expect("chosen score");
+        assert_eq!(score.expiring_quota_burndown_discount_microunits, 0);
+        let wire = serde_json::to_value(score)?;
+        assert!(
+            wire.get("expiring_quota_burndown_discount_microunits")
+                .is_none(),
+            "zero burn-down discount must be omitted from JSON for backward wire compatibility"
+        );
+    }
     Ok(())
 }

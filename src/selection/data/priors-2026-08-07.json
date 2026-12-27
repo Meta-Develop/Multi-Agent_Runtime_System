@@ -1832,7 +1832,7 @@
       "strong_gate_fallback_efforts": [
         "xhigh"
       ],
-      "strength_rank": 45,
+      "strength_rank": 90,
       "api_pricing": {
         "input_microusd_per_mtok": 2500000,
         "cached_input_microusd_per_mtok": 625000,
@@ -1842,7 +1842,7 @@
         {
           "task_class": "localized_code_change",
           "effort": "high",
-          "quality_basis_points": 9450,
+          "quality_basis_points": 9500,
           "sample_size": 1,
           "execution_cost_microunits": 0,
           "review_cost_microunits": 0,
@@ -1852,7 +1852,7 @@
         {
           "task_class": "localized_code_change",
           "effort": "xhigh",
-          "quality_basis_points": 9700,
+          "quality_basis_points": 9750,
           "sample_size": 1,
           "execution_cost_microunits": 0,
           "review_cost_microunits": 0,
@@ -1862,7 +1862,7 @@
         {
           "task_class": "review_gate",
           "effort": "high",
-          "quality_basis_points": 9450,
+          "quality_basis_points": 9500,
           "sample_size": 1,
           "execution_cost_microunits": 0,
           "review_cost_microunits": 0,
@@ -1872,7 +1872,7 @@
         {
           "task_class": "review_gate",
           "effort": "xhigh",
-          "quality_basis_points": 9700,
+          "quality_basis_points": 9750,
           "sample_size": 1,
           "execution_cost_microunits": 0,
           "review_cost_microunits": 0,
@@ -1882,7 +1882,7 @@
         {
           "task_class": "architecture_planning",
           "effort": "high",
-          "quality_basis_points": 9450,
+          "quality_basis_points": 9500,
           "sample_size": 1,
           "execution_cost_microunits": 0,
           "review_cost_microunits": 0,
@@ -1892,7 +1892,7 @@
         {
           "task_class": "architecture_planning",
           "effort": "xhigh",
-          "quality_basis_points": 9700,
+          "quality_basis_points": 9750,
           "sample_size": 1,
           "execution_cost_microunits": 0,
           "review_cost_microunits": 0,
@@ -1902,7 +1902,7 @@
         {
           "task_class": "precision_implementation",
           "effort": "high",
-          "quality_basis_points": 9450,
+          "quality_basis_points": 9500,
           "sample_size": 1,
           "execution_cost_microunits": 0,
           "review_cost_microunits": 0,
@@ -1912,7 +1912,7 @@
         {
           "task_class": "precision_implementation",
           "effort": "xhigh",
-          "quality_basis_points": 9700,
+          "quality_basis_points": 9750,
           "sample_size": 1,
           "execution_cost_microunits": 0,
           "review_cost_microunits": 0,
@@ -1922,7 +1922,7 @@
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "high",
-          "quality_basis_points": 9450,
+          "quality_basis_points": 9500,
           "sample_size": 1,
           "execution_cost_microunits": 0,
           "review_cost_microunits": 0,
@@ -1932,7 +1932,7 @@
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "xhigh",
-          "quality_basis_points": 9700,
+          "quality_basis_points": 9750,
           "sample_size": 1,
           "execution_cost_microunits": 0,
           "review_cost_microunits": 0,
@@ -1942,7 +1942,7 @@
         {
           "task_class": "research_synthesis",
           "effort": "high",
-          "quality_basis_points": 9450,
+          "quality_basis_points": 9500,
           "sample_size": 1,
           "execution_cost_microunits": 0,
           "review_cost_microunits": 0,
@@ -1952,7 +1952,7 @@
         {
           "task_class": "research_synthesis",
           "effort": "xhigh",
-          "quality_basis_points": 9700,
+          "quality_basis_points": 9750,
           "sample_size": 1,
           "execution_cost_microunits": 0,
           "review_cost_microunits": 0,
@@ -1962,7 +1962,7 @@
         {
           "task_class": "strict_audit_gate",
           "effort": "high",
-          "quality_basis_points": 9450,
+          "quality_basis_points": 9500,
           "sample_size": 1,
           "execution_cost_microunits": 0,
           "review_cost_microunits": 0,
@@ -1972,7 +1972,7 @@
         {
           "task_class": "strict_audit_gate",
           "effort": "xhigh",
-          "quality_basis_points": 9700,
+          "quality_basis_points": 9750,
           "sample_size": 1,
           "execution_cost_microunits": 0,
           "review_cost_microunits": 0,
@@ -2152,6 +2152,2191 @@
           "task_class": "strict_audit_gate",
           "effort": "high",
           "quality_basis_points": 9150,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "antigravity",
+      "model": "gemini-4-neon-xhigh",
+      "observed_on": "2026-12-27",
+      "source_id": "dated-pricing-proxy-antigravity-gemini-4-neon-xhigh-prior-2026-12-27",
+      "prior_scope": "provisional operator class-fit prior for Antigravity Gemini 4 Neon (XHigh) across all roles and xhigh no-evidence judgment fallback",
+      "limitations": [
+        "provisional operator proxy values scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "specialized task classes (architecture_planning, precision_implementation, bounded_mechanical_edit, research_synthesis, strict_audit_gate) start as neutral sample_size=1 copies of the model baseline until updated by public benchmarks or observed outcomes"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "xhigh"
+      ],
+      "strength_rank": 95,
+      "api_pricing": {
+        "input_microusd_per_mtok": 2500000,
+        "cached_input_microusd_per_mtok": 625000,
+        "output_microusd_per_mtok": 15000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "xhigh",
+          "quality_basis_points": 9850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "high",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "xhigh",
+          "quality_basis_points": 9850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "xhigh",
+          "quality_basis_points": 9850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "xhigh",
+          "quality_basis_points": 9850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "xhigh",
+          "quality_basis_points": 9850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "antigravity",
+      "model": "gemini-4-neon-medium",
+      "observed_on": "2026-12-27",
+      "source_id": "dated-pricing-proxy-antigravity-gemini-4-neon-medium-prior-2026-12-27",
+      "prior_scope": "provisional operator class-fit prior for Antigravity Gemini 4 Neon (Medium) across high-risk and long-context roles",
+      "limitations": [
+        "provisional operator proxy values scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "specialized task classes (architecture_planning, precision_implementation, bounded_mechanical_edit, research_synthesis, strict_audit_gate) start as neutral sample_size=1 copies of the model baseline until updated by public benchmarks or observed outcomes"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "high",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "high"
+      ],
+      "strength_rank": 75,
+      "api_pricing": {
+        "input_microusd_per_mtok": 2500000,
+        "cached_input_microusd_per_mtok": 625000,
+        "output_microusd_per_mtok": 15000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "medium",
+          "quality_basis_points": 9300,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "medium",
+          "quality_basis_points": 9300,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "medium",
+          "quality_basis_points": 9300,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "medium",
+          "quality_basis_points": 9300,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "medium",
+          "quality_basis_points": 9300,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "medium",
+          "quality_basis_points": 9300,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "medium",
+          "quality_basis_points": 9300,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "antigravity",
+      "model": "gemini-4-neon-low",
+      "observed_on": "2026-12-27",
+      "source_id": "dated-pricing-proxy-antigravity-gemini-4-neon-low-prior-2026-12-27",
+      "prior_scope": "provisional operator class-fit prior for Antigravity Gemini 4 Neon (Low) across bounded Worker, Researcher, and review roles",
+      "limitations": [
+        "provisional operator proxy values scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "specialized task classes (architecture_planning, precision_implementation, bounded_mechanical_edit, research_synthesis, strict_audit_gate) start as neutral sample_size=1 copies of the model baseline until updated by public benchmarks or observed outcomes"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "medium",
+        "maximum_context": "large",
+        "maximum_horizon": "medium"
+      },
+      "strong_gate_fallback_efforts": [],
+      "strength_rank": 60,
+      "api_pricing": {
+        "input_microusd_per_mtok": 2500000,
+        "cached_input_microusd_per_mtok": 625000,
+        "output_microusd_per_mtok": 15000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "low",
+          "quality_basis_points": 9050,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "medium",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "low",
+          "quality_basis_points": 9050,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "medium",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "low",
+          "quality_basis_points": 9050,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "medium",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "low",
+          "quality_basis_points": 9050,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "medium",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "low",
+          "quality_basis_points": 9050,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "medium",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "low",
+          "quality_basis_points": 9050,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "medium",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "low",
+          "quality_basis_points": 9050,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "medium",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "antigravity",
+      "model": "gemini-4-carbon-high",
+      "observed_on": "2026-12-27",
+      "source_id": "dated-pricing-proxy-antigravity-gemini-4-carbon-high-prior-2026-12-27",
+      "prior_scope": "provisional operator class-fit prior for Antigravity Gemini 4 Carbon (High) across bounded high-risk Worker, Researcher, and review roles",
+      "limitations": [
+        "provisional operator proxy values scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "specialized task classes (architecture_planning, precision_implementation, bounded_mechanical_edit, research_synthesis, strict_audit_gate) start as neutral sample_size=1 copies of the model baseline until updated by public benchmarks or observed outcomes"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "high",
+        "maximum_context": "large",
+        "maximum_horizon": "medium"
+      },
+      "strong_gate_fallback_efforts": [
+        "high"
+      ],
+      "strength_rank": 50,
+      "api_pricing": {
+        "input_microusd_per_mtok": 500000,
+        "cached_input_microusd_per_mtok": 125000,
+        "output_microusd_per_mtok": 3000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9150,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "high",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9150,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "antigravity",
+      "model": "gemini-4-carbon-low",
+      "observed_on": "2026-12-27",
+      "source_id": "dated-pricing-proxy-antigravity-gemini-4-carbon-low-prior-2026-12-27",
+      "prior_scope": "provisional operator class-fit prior for Antigravity Gemini 4 Carbon (Low) across low-cost bounded Worker, Researcher, and review roles",
+      "limitations": [
+        "provisional operator proxy values scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "specialized task classes (architecture_planning, precision_implementation, bounded_mechanical_edit, research_synthesis, strict_audit_gate) start as neutral sample_size=1 copies of the model baseline until updated by public benchmarks or observed outcomes"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "medium",
+        "maximum_context": "large",
+        "maximum_horizon": "medium"
+      },
+      "strong_gate_fallback_efforts": [],
+      "strength_rank": 30,
+      "api_pricing": {
+        "input_microusd_per_mtok": 500000,
+        "cached_input_microusd_per_mtok": 125000,
+        "output_microusd_per_mtok": 3000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "low",
+          "quality_basis_points": 8800,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "low",
+          "quality_basis_points": 8800,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "low",
+          "quality_basis_points": 8800,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "low",
+          "quality_basis_points": 8800,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "low",
+          "quality_basis_points": 8800,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "low",
+          "quality_basis_points": 8800,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "low",
+          "quality_basis_points": 8800,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "antigravity",
+      "model": "gemini-4-hydrogen-xhigh",
+      "observed_on": "2026-12-27",
+      "source_id": "dated-pricing-proxy-antigravity-gemini-4-hydrogen-xhigh-prior-2026-12-27",
+      "prior_scope": "provisional operator class-fit prior for Antigravity Gemini 4 Hydrogen (XHigh) across all roles and xhigh no-evidence judgment fallback",
+      "limitations": [
+        "provisional operator proxy values scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "specialized task classes (architecture_planning, precision_implementation, bounded_mechanical_edit, research_synthesis, strict_audit_gate) start as neutral sample_size=1 copies of the model baseline until updated by public benchmarks or observed outcomes"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "xhigh"
+      ],
+      "strength_rank": 92,
+      "api_pricing": {
+        "input_microusd_per_mtok": 2000000,
+        "cached_input_microusd_per_mtok": 500000,
+        "output_microusd_per_mtok": 12000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9550,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "xhigh",
+          "quality_basis_points": 9750,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9550,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9750,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "high",
+          "quality_basis_points": 9550,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "xhigh",
+          "quality_basis_points": 9750,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9550,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "xhigh",
+          "quality_basis_points": 9750,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 9550,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "xhigh",
+          "quality_basis_points": 9750,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9550,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "xhigh",
+          "quality_basis_points": 9750,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9550,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9750,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "antigravity",
+      "model": "gemini-4-hydrogen-high",
+      "observed_on": "2026-12-27",
+      "source_id": "dated-pricing-proxy-antigravity-gemini-4-hydrogen-high-prior-2026-12-27",
+      "prior_scope": "provisional operator class-fit prior for Antigravity Gemini 4 Hydrogen (High) across all roles and xhigh no-evidence judgment fallback",
+      "limitations": [
+        "provisional operator proxy values scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "specialized task classes (architecture_planning, precision_implementation, bounded_mechanical_edit, research_synthesis, strict_audit_gate) start as neutral sample_size=1 copies of the model baseline until updated by public benchmarks or observed outcomes"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "xhigh"
+      ],
+      "strength_rank": 85,
+      "api_pricing": {
+        "input_microusd_per_mtok": 2000000,
+        "cached_input_microusd_per_mtok": 500000,
+        "output_microusd_per_mtok": 12000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "xhigh",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "xhigh",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "xhigh",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "xhigh",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "xhigh",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "antigravity",
+      "model": "gemini-4-hydrogen-medium",
+      "observed_on": "2026-12-27",
+      "source_id": "dated-pricing-proxy-antigravity-gemini-4-hydrogen-medium-prior-2026-12-27",
+      "prior_scope": "provisional operator class-fit prior for Antigravity Gemini 4 Hydrogen (Medium) across bounded high-risk Worker, Researcher, and review roles",
+      "limitations": [
+        "provisional operator proxy values scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "specialized task classes (architecture_planning, precision_implementation, bounded_mechanical_edit, research_synthesis, strict_audit_gate) start as neutral sample_size=1 copies of the model baseline until updated by public benchmarks or observed outcomes"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "high",
+        "maximum_context": "large",
+        "maximum_horizon": "medium"
+      },
+      "strong_gate_fallback_efforts": [
+        "high"
+      ],
+      "strength_rank": 70,
+      "api_pricing": {
+        "input_microusd_per_mtok": 2000000,
+        "cached_input_microusd_per_mtok": 500000,
+        "output_microusd_per_mtok": 12000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "medium",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9350,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "medium",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9350,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "medium",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "high",
+          "quality_basis_points": 9350,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "medium",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9350,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "medium",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 9350,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "medium",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9350,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "medium",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9350,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "antigravity",
+      "model": "gemini-4-hydrogen-low",
+      "observed_on": "2026-12-27",
+      "source_id": "dated-pricing-proxy-antigravity-gemini-4-hydrogen-low-prior-2026-12-27",
+      "prior_scope": "provisional operator class-fit prior for Antigravity Gemini 4 Hydrogen (Low) across bounded Worker, Researcher, and review roles",
+      "limitations": [
+        "provisional operator proxy values scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "specialized task classes (architecture_planning, precision_implementation, bounded_mechanical_edit, research_synthesis, strict_audit_gate) start as neutral sample_size=1 copies of the model baseline until updated by public benchmarks or observed outcomes"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "medium",
+        "maximum_context": "large",
+        "maximum_horizon": "medium"
+      },
+      "strong_gate_fallback_efforts": [],
+      "strength_rank": 55,
+      "api_pricing": {
+        "input_microusd_per_mtok": 2000000,
+        "cached_input_microusd_per_mtok": 500000,
+        "output_microusd_per_mtok": 12000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "low",
+          "quality_basis_points": 8950,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "medium",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "low",
+          "quality_basis_points": 8950,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "medium",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "low",
+          "quality_basis_points": 8950,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "medium",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "low",
+          "quality_basis_points": 8950,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "medium",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "low",
+          "quality_basis_points": 8950,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "medium",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "low",
+          "quality_basis_points": 8950,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "medium",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "low",
+          "quality_basis_points": 8950,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "medium",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "antigravity",
+      "model": "gemini-helium-xhigh",
+      "observed_on": "2026-12-27",
+      "source_id": "dated-pricing-proxy-antigravity-gemini-helium-xhigh-prior-2026-12-27",
+      "prior_scope": "provisional operator class-fit prior for Antigravity Gemini Helium (XHigh) across all roles and xhigh no-evidence judgment fallback",
+      "limitations": [
+        "provisional operator proxy values scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "specialized task classes (architecture_planning, precision_implementation, bounded_mechanical_edit, research_synthesis, strict_audit_gate) start as neutral sample_size=1 copies of the model baseline until updated by public benchmarks or observed outcomes"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "xhigh"
+      ],
+      "strength_rank": 88,
+      "api_pricing": {
+        "input_microusd_per_mtok": 1500000,
+        "cached_input_microusd_per_mtok": 375000,
+        "output_microusd_per_mtok": 9000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "xhigh",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "xhigh",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "xhigh",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "xhigh",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "xhigh",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "antigravity",
+      "model": "gemini-helium-high",
+      "observed_on": "2026-12-27",
+      "source_id": "dated-pricing-proxy-antigravity-gemini-helium-high-prior-2026-12-27",
+      "prior_scope": "provisional operator class-fit prior for Antigravity Gemini Helium (High) across all roles and xhigh no-evidence judgment fallback",
+      "limitations": [
+        "provisional operator proxy values scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "specialized task classes (architecture_planning, precision_implementation, bounded_mechanical_edit, research_synthesis, strict_audit_gate) start as neutral sample_size=1 copies of the model baseline until updated by public benchmarks or observed outcomes"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "xhigh"
+      ],
+      "strength_rank": 80,
+      "api_pricing": {
+        "input_microusd_per_mtok": 1500000,
+        "cached_input_microusd_per_mtok": 375000,
+        "output_microusd_per_mtok": 9000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9350,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "xhigh",
+          "quality_basis_points": 9550,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9350,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9550,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "high",
+          "quality_basis_points": 9350,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "xhigh",
+          "quality_basis_points": 9550,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9350,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "xhigh",
+          "quality_basis_points": 9550,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 9350,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "xhigh",
+          "quality_basis_points": 9550,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9350,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "xhigh",
+          "quality_basis_points": 9550,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9350,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9550,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "antigravity",
+      "model": "gemini-helium-medium",
+      "observed_on": "2026-12-27",
+      "source_id": "dated-pricing-proxy-antigravity-gemini-helium-medium-prior-2026-12-27",
+      "prior_scope": "provisional operator class-fit prior for Antigravity Gemini Helium (Medium) across bounded high-risk Worker, Researcher, and review roles",
+      "limitations": [
+        "provisional operator proxy values scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "specialized task classes (architecture_planning, precision_implementation, bounded_mechanical_edit, research_synthesis, strict_audit_gate) start as neutral sample_size=1 copies of the model baseline until updated by public benchmarks or observed outcomes"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "high",
+        "maximum_context": "large",
+        "maximum_horizon": "medium"
+      },
+      "strong_gate_fallback_efforts": [
+        "high"
+      ],
+      "strength_rank": 65,
+      "api_pricing": {
+        "input_microusd_per_mtok": 1500000,
+        "cached_input_microusd_per_mtok": 375000,
+        "output_microusd_per_mtok": 9000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "medium",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9250,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "medium",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9250,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "medium",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "high",
+          "quality_basis_points": 9250,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "medium",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9250,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "medium",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 9250,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "medium",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9250,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "medium",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9250,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "antigravity",
+      "model": "gemini-helium-low",
+      "observed_on": "2026-12-27",
+      "source_id": "dated-pricing-proxy-antigravity-gemini-helium-low-prior-2026-12-27",
+      "prior_scope": "provisional operator class-fit prior for Antigravity Gemini Helium (Low) across bounded Worker, Researcher, and review roles",
+      "limitations": [
+        "provisional operator proxy values scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "specialized task classes (architecture_planning, precision_implementation, bounded_mechanical_edit, research_synthesis, strict_audit_gate) start as neutral sample_size=1 copies of the model baseline until updated by public benchmarks or observed outcomes"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "medium",
+        "maximum_context": "large",
+        "maximum_horizon": "medium"
+      },
+      "strong_gate_fallback_efforts": [],
+      "strength_rank": 45,
+      "api_pricing": {
+        "input_microusd_per_mtok": 1500000,
+        "cached_input_microusd_per_mtok": 375000,
+        "output_microusd_per_mtok": 9000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "low",
+          "quality_basis_points": 8850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "medium",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "low",
+          "quality_basis_points": 8850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "medium",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "low",
+          "quality_basis_points": 8850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "medium",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "low",
+          "quality_basis_points": 8850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "medium",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "low",
+          "quality_basis_points": 8850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "medium",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "low",
+          "quality_basis_points": 8850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "medium",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "low",
+          "quality_basis_points": 8850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "medium",
+          "quality_basis_points": 9000,
           "sample_size": 1,
           "execution_cost_microunits": 0,
           "review_cost_microunits": 0,
