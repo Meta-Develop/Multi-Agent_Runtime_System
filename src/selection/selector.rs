@@ -3,7 +3,7 @@ use std::{cmp::Ordering, collections::BTreeSet};
 use crate::objective_profile::ObjectiveProfile as RoutingObjectiveProfile;
 use serde::Serialize;
 
-use crate::optimizer::quota_pools::{ConsumptionSource, ExhaustionBehavior};
+use crate::optimizer::quota_pools::{ConsumptionSource, ExhaustionBehavior, PoolKind};
 
 use super::types::*;
 
@@ -385,7 +385,7 @@ pub fn select_with_loaded_routing_policy(
                         candidate,
                     )
             })
-            .min_by(candidate_score_order)
+            .min_by(|left, right| candidate_score_order(&normalized, left, right))
             .map(|candidate| selected_choice(candidate, ChoiceReason::LoadedRoutingPolicy))
             .transpose()?
     } else {
@@ -427,7 +427,7 @@ pub fn select_with_loaded_routing_policy(
         };
     }
 
-    let runner_up_scores = runner_ups(&candidate_set, choice.as_ref())?;
+    let runner_up_scores = runner_ups(&normalized, &candidate_set, choice.as_ref())?;
     let status = if choice.is_some() {
         DecisionStatus::Selected
     } else {
@@ -2539,7 +2539,7 @@ fn automatic_choice(
         if let Some(candidate) = eligible
             .clone()
             .filter(|candidate| !candidate.strong_gate_fallback)
-            .min_by(candidate_score_order)
+            .min_by(|left, right| candidate_score_order(input, left, right))
         {
             return selected_choice(candidate, automatic_score_choice_reason(input)).map(Some);
         }
@@ -2548,6 +2548,10 @@ fn automatic_choice(
             .max_by(|left, right| {
                 prior_strength(input, left)
                     .cmp(&prior_strength(input, right))
+                    .then_with(|| {
+                        billing_pool_preference_rank(input, &right.candidate)
+                            .cmp(&billing_pool_preference_rank(input, &left.candidate))
+                    })
                     .then_with(|| right.candidate.cmp(&left.candidate))
             })
         {
@@ -2557,7 +2561,7 @@ fn automatic_choice(
         return Ok(None);
     }
     eligible
-        .min_by(candidate_score_order)
+        .min_by(|left, right| candidate_score_order(input, left, right))
         .map(|candidate| selected_choice(candidate, automatic_score_choice_reason(input)))
         .transpose()
 }
@@ -2659,6 +2663,7 @@ fn selected_choice(
 }
 
 fn runner_ups(
+    input: &SelectionInput,
     candidates: &[CandidateEvaluation],
     choice: Option<&SelectedChoice>,
 ) -> Result<Vec<RankedScore>, SelectionError> {
@@ -2677,6 +2682,10 @@ fn runner_ups(
         left.1
             .total_score_microunits
             .cmp(&right.1.total_score_microunits)
+            .then_with(|| {
+                billing_pool_preference_rank(input, &left.0)
+                    .cmp(&billing_pool_preference_rank(input, &right.0))
+            })
             .then_with(|| left.0.cmp(&right.0))
     });
     let mut ranked = Vec::with_capacity(scored.len());
@@ -2700,10 +2709,43 @@ fn runner_ups(
     Ok(ranked)
 }
 
-fn candidate_score_order(left: &&CandidateEvaluation, right: &&CandidateEvaluation) -> Ordering {
+fn candidate_score_order(
+    input: &SelectionInput,
+    left: &&CandidateEvaluation,
+    right: &&CandidateEvaluation,
+) -> Ordering {
     evaluation_score(left)
         .cmp(&evaluation_score(right))
+        .then_with(|| {
+            billing_pool_preference_rank(input, &left.candidate)
+                .cmp(&billing_pool_preference_rank(input, &right.candidate))
+        })
         .then_with(|| left.candidate.cmp(&right.candidate))
+}
+
+/// Exact total-score ties are broken by billing pool preference before the
+/// canonical CandidateKey order: unexhausted SubscriptionIncluded pools come
+/// first, unexhausted PrepaidCredits second, unspecified kinds third, and
+/// Metered or exhausted pools last.
+fn billing_pool_preference_rank(input: &SelectionInput, candidate: &CandidateKey) -> u8 {
+    input
+        .pools
+        .iter()
+        .find(|pool| pool.runtime == candidate.runtime)
+        .map(|pool| {
+            if pool.exhausted || (pool.entitlement_bounded && pool.entitlement_remaining_units == 0)
+            {
+                3
+            } else {
+                match pool.pool_kind {
+                    Some(PoolKind::SubscriptionIncluded) => 0,
+                    Some(PoolKind::PrepaidCredits) => 1,
+                    Some(PoolKind::Metered) => 3,
+                    None => 2,
+                }
+            }
+        })
+        .unwrap_or(2)
 }
 
 fn evaluation_score(candidate: &CandidateEvaluation) -> u64 {
@@ -2870,13 +2912,32 @@ fn is_windowed_subscription_pool(pool: &RuntimePoolState) -> bool {
 /// execution cost by `reset_remaining_basis_points` so imminent resets prefer the
 /// highest-quality model inside that expiring subscription rather than downgrading
 /// to a weaker sibling.
-fn effective_pool_execution_cost_microunits(
+pub(super) fn effective_pool_execution_cost_microunits(
     raw_api_cost: u64,
     pool: Option<&RuntimePoolState>,
 ) -> Result<u64, SelectionError> {
     let Some(pool) = pool else {
         return Ok(raw_api_cost);
     };
+    // An unexhausted SubscriptionIncluded pool with remaining capacity is a
+    // sunk entitlement: its marginal execution cost scales with the effective
+    // usage scarcity (pool pressure and entitlement scarcity, each of which
+    // already incorporates reset_remaining_basis_points once). A pool with
+    // headroom stays cheaper than metered cash cost and rises to the raw price
+    // as quota tightens or exhausts.
+    if pool.pool_kind == Some(PoolKind::SubscriptionIncluded)
+        && !pool.exhausted
+        && !(pool.entitlement_bounded && pool.entitlement_remaining_units == 0)
+    {
+        let usage_scarcity_bp = effective_pool_pressure_bp(pool)
+            .max(effective_entitlement_scarcity_bp(pool)?)
+            .min(10_000);
+        return scale_basis_points(
+            raw_api_cost,
+            usage_scarcity_bp,
+            "subscription-included execution cost",
+        );
+    }
     if !is_windowed_subscription_pool(pool)
         || pool.exhausted
         || (pool.entitlement_bounded && pool.entitlement_remaining_units == 0)
