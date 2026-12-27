@@ -330,3 +330,32 @@ export interface QuotaObservation {
   snapshots: QuotaSnapshot[]
   planLabel?: string
 }
+
+export type DependencyCategory = 'providerCli' | 'hostPrerequisite'
+
+/** Live detection of a provider CLI or host prerequisite the installer knows. */
+export interface DependencyStatus {
+  /** Matches the provider id for provider CLIs (e.g. `codex-cli`). */
+  id: string
+  displayName: string
+  category: DependencyCategory
+  installed: boolean
+  canAutoInstall: boolean
+  /** Exact command the installer runs; shown verbatim in the UI. */
+  installCommandDisplay: string | null
+  /** Set only when `canAutoInstall` is false. */
+  manualNote: string | null
+  resolvedPath: string | null
+}
+
+export interface InstallItemResult {
+  id: string
+  displayName: string
+  commandDisplay: string
+  succeeded: boolean
+  installedAfter: boolean
+  exitCode: number | null
+  /** Bounded combined stdout/stderr. */
+  outputSummary: string
+  error: string | null
+}

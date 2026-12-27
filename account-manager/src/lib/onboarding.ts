@@ -1,4 +1,4 @@
-import type { ProviderDescriptor } from '@/types'
+import type { DependencyStatus, ProviderDescriptor } from '@/types'
 
 export type HostPlatform = 'macos' | 'windows' | 'linux'
 
@@ -235,4 +235,20 @@ export function supportsGuiOAuth(
 
 export function macosGuestCliCommand(cliLoginCommand: string): string {
   return `limactl shell --workdir / mars-linux -- ${cliLoginCommand}`
+}
+
+/** Dependencies that are missing and can be installed without manual steps. */
+export function missingAutoInstallable(
+  dependencies: readonly DependencyStatus[],
+): DependencyStatus[] {
+  return dependencies.filter(
+    (dependency) => !dependency.installed && dependency.canAutoInstall,
+  )
+}
+
+export function findDependency(
+  dependencies: readonly DependencyStatus[],
+  id: string,
+): DependencyStatus | undefined {
+  return dependencies.find((dependency) => dependency.id === id)
 }

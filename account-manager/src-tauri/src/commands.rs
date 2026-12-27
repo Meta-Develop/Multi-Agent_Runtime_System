@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::account_authority::SelectedAccountBinding;
 use crate::error::{Error, Result};
+use crate::installer;
 use crate::model::{
-    Account, AccountListError, AccountListErrorKind, AccountListOutcome, AuthKind,
+    Account, AccountListError, AccountListErrorKind, AccountListOutcome, AuthKind, InstallState,
     ProviderAccountList, ProviderDescriptor, ProviderQuotaList, QuotaListError, QuotaListErrorKind,
     QuotaListOutcome, QuotaSnapshot, RelaySettings, RelayStatus, RouteRule, StoredAccountMetadata,
     StoredAccountState,
@@ -87,7 +88,46 @@ pub fn list_providers() -> Vec<ProviderDescriptor> {
     providers::registry()
         .iter()
         .map(|adapter| adapter.descriptor())
+        .filter(|descriptor| descriptor.id != "gemini-cli")
+        .map(|mut descriptor| {
+            if descriptor.install_state != InstallState::Installed
+                && installer::is_dependency_installed(&descriptor.id)
+            {
+                descriptor.install_state = InstallState::Installed;
+            }
+            descriptor
+        })
         .collect()
+}
+
+/// Live detection of provider CLIs and host prerequisites the installer knows.
+#[tauri::command]
+pub async fn list_dependencies() -> Vec<installer::DependencyStatus> {
+    tauri::async_runtime::spawn_blocking(installer::list_dependencies)
+        .await
+        .unwrap_or_default()
+}
+
+/// Install one allowlisted dependency. Only catalog ids are accepted.
+#[tauri::command]
+pub async fn install_dependency(
+    target_id: String,
+) -> std::result::Result<installer::InstallItemResult, String> {
+    tauri::async_runtime::spawn_blocking(move || installer::install_dependency(&target_id))
+        .await
+        .map_err(|error| format!("Installer worker failed: {error}"))?
+}
+
+/// Install the listed dependencies, or every missing auto-installable one when null.
+#[tauri::command]
+pub async fn install_missing_dependencies(
+    target_ids: Option<Vec<String>>,
+) -> std::result::Result<Vec<installer::InstallItemResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        installer::install_missing_dependencies(target_ids)
+    })
+    .await
+    .map_err(|error| format!("Installer worker failed: {error}"))?
 }
 
 /// Accounts for one provider, or for every provider when `provider_id` is null.
@@ -1488,6 +1528,9 @@ pub fn invoke_handler<R: tauri::Runtime>(
         workbench_commands::workbench_daily_action,
         account_authority_state,
         list_providers,
+        list_dependencies,
+        install_dependency,
+        install_missing_dependencies,
         list_accounts,
         add_account,
         activate_account,
@@ -1539,6 +1582,13 @@ pub fn run() {
 mod tests {
     use super::*;
     use crate::model::{Account, AuthKind, QuotaSource, StoredAccountMaterial};
+
+    #[test]
+    fn list_providers_excludes_retired_gemini_cli() {
+        assert!(list_providers()
+            .iter()
+            .all(|descriptor| descriptor.id != "gemini-cli"));
+    }
 
     #[test]
     fn unavailable_authority_listings_preserve_typed_actionable_failures() {

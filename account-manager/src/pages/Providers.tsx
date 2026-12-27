@@ -1,19 +1,43 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  CircleCheck,
+  Download,
+  LoaderCircle,
+  RefreshCw,
+  TriangleAlert,
+} from 'lucide-react'
 import { Link } from 'react-router-dom'
 import InitialMark from '@/components/InitialMark'
 import PageHeader from '@/components/PageHeader'
-import { Button } from '@/components/ui'
+import {
+  Alert,
+  AlertDescription,
+  AlertTitle,
+  Badge,
+  Button,
+} from '@/components/ui'
 import {
   CLI_LOGIN_DISCLOSURE,
   HOST_SETUP_GUIDES,
   MANUAL_INSTALL_DISCLOSURE,
   detectHostPlatform,
+  findDependency,
+  missingAutoInstallable,
   providerOnboardingGuide,
   supportsGuiOAuth,
   type HostPlatform,
 } from '@/lib/onboarding'
-import { listProviders } from '@/lib/tauri'
-import type { ProviderDescriptor } from '@/types'
+import {
+  installDependency,
+  installMissingDependencies,
+  listDependencies,
+  listProviders,
+} from '@/lib/tauri'
+import type {
+  DependencyStatus,
+  InstallItemResult,
+  ProviderDescriptor,
+} from '@/types'
 
 type CopyFeedback = 'copied' | 'failed' | undefined
 
@@ -67,13 +91,155 @@ function CommandBar({
 
 const PLATFORMS: readonly HostPlatform[] = ['macos', 'windows', 'linux']
 
+/** Which install is running: every missing item, or specific dependency ids. */
+type InstallTarget = 'all' | readonly string[]
+
+interface InstallReportState {
+  results: InstallItemResult[]
+  /** Set when the install call itself failed (no per-item results). */
+  failure: string | null
+}
+
+function InstallStatusPill({ installed }: { installed: boolean }) {
+  return (
+    <span className={installed ? 'chip chip-ok' : 'chip chip-muted'}>
+      {installed ? 'installed' : 'not-installed'}
+    </span>
+  )
+}
+
+/** Install button with a live spinner while its own target is running. */
+function InstallButton({
+  name,
+  busy,
+  disabled,
+  onInstall,
+}: {
+  name: string
+  busy: boolean
+  disabled: boolean
+  onInstall: () => void
+}) {
+  return (
+    <Button
+      size="xs"
+      variant="primary"
+      aria-label={busy ? `Installing ${name}` : `Install ${name}`}
+      disabled={disabled}
+      onClick={onInstall}
+    >
+      {busy ? (
+        <>
+          <LoaderCircle className="size-3 animate-spin" aria-hidden="true" />
+          Installing…
+        </>
+      ) : (
+        'Install'
+      )}
+    </Button>
+  )
+}
+
+function InstallReport({
+  report,
+  disabled,
+  onRetry,
+  onDismiss,
+}: {
+  report: InstallReportState
+  disabled: boolean
+  onRetry: (ids: string[]) => void
+  onDismiss: () => void
+}) {
+  const failed = report.results.filter((item) => !item.succeeded)
+  const ok = report.failure === null && failed.length === 0
+  const title = report.failure
+    ? 'Installation failed'
+    : report.results.length === 0
+      ? 'Nothing to install'
+      : ok
+        ? `Installed ${report.results.length} of ${report.results.length}`
+        : `Installed ${report.results.length - failed.length} of ${report.results.length}`
+  return (
+    <Alert
+      variant={ok ? 'ok' : 'danger'}
+      role={ok ? 'status' : 'alert'}
+      aria-label="Install result"
+    >
+      {ok ? (
+        <CircleCheck aria-hidden="true" />
+      ) : (
+        <TriangleAlert aria-hidden="true" />
+      )}
+      <AlertTitle>{title}</AlertTitle>
+      <AlertDescription>
+        {report.failure !== null && <p>{report.failure}</p>}
+        <ul className="w-full space-y-2">
+          {report.results.map((item) => (
+            <li key={item.id} className="space-y-1">
+              <p className="text-ink">
+                <span className="font-medium">{item.displayName}</span>{' '}
+                <span className="text-ink-muted">
+                  {item.succeeded ? 'installed' : 'failed'}
+                </span>
+                {item.error !== null && (
+                  <span className="text-ink-muted"> — {item.error}</span>
+                )}
+              </p>
+              {!item.succeeded && item.commandDisplay !== '' && (
+                <p className="text-xs text-ink-muted">
+                  Command:{' '}
+                  <code className="font-mono text-ink">
+                    {item.commandDisplay}
+                  </code>
+                </p>
+              )}
+              {!item.succeeded && item.outputSummary !== '' && (
+                <pre
+                  tabIndex={0}
+                  aria-label={`${item.displayName} installer output`}
+                  className="max-h-40 overflow-auto rounded-control border border-border-subtle bg-surface-sunken px-3 py-2 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap text-ink"
+                >
+                  {item.outputSummary}
+                </pre>
+              )}
+            </li>
+          ))}
+        </ul>
+        <div className="mt-1 flex items-center gap-2">
+          {failed.length > 0 && (
+            <Button
+              size="xs"
+              disabled={disabled}
+              onClick={() => onRetry(failed.map((item) => item.id))}
+            >
+              Retry failed
+            </Button>
+          )}
+          <Button size="xs" variant="ghost" onClick={onDismiss}>
+            Dismiss
+          </Button>
+        </div>
+      </AlertDescription>
+    </Alert>
+  )
+}
+
 /**
  * Lists managed agent providers, their detection status, OS-specific MARS
  * prerequisite setup commands, and dual GUI-OAuth / CLI sign-in entry points.
  */
 export default function Providers() {
   const [providers, setProviders] = useState<ProviderDescriptor[]>([])
+  const [dependencies, setDependencies] = useState<DependencyStatus[] | null>(
+    null,
+  )
+  const [refreshing, setRefreshing] = useState(false)
+  const [installing, setInstalling] = useState<InstallTarget | null>(null)
+  const [runningCommands, setRunningCommands] = useState<string[]>([])
+  const [report, setReport] = useState<InstallReportState | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const mounted = useRef(true)
   const [platform, setPlatform] = useState<HostPlatform>(() =>
     detectHostPlatform(),
   )
@@ -81,11 +247,74 @@ export default function Providers() {
     Record<string, 'copied' | 'failed'>
   >({})
 
-  useEffect(() => {
-    listProviders()
-      .then(setProviders)
-      .catch((cause: unknown) => setError(String(cause)))
+  /** Re-run live detection. Dependency failures degrade silently (non-Tauri preview). */
+  const refresh = useCallback(async () => {
+    setRefreshing(true)
+    const [providerResult, dependencyResult] = await Promise.allSettled([
+      listProviders(),
+      listDependencies(),
+    ])
+    if (!mounted.current) return
+    if (providerResult.status === 'fulfilled') {
+      setProviders(providerResult.value)
+      setError(null)
+    } else {
+      setError(String(providerResult.reason))
+    }
+    setDependencies(
+      dependencyResult.status === 'fulfilled' &&
+        Array.isArray(dependencyResult.value)
+        ? dependencyResult.value
+        : null,
+    )
+    setRefreshing(false)
   }, [])
+
+  useEffect(() => {
+    mounted.current = true
+    void refresh()
+    return () => {
+      mounted.current = false
+    }
+  }, [refresh])
+
+  async function runInstall(target: InstallTarget, commands: string[]) {
+    if (installing !== null) return
+    setInstalling(target)
+    setRunningCommands(commands)
+    setReport(null)
+    try {
+      let results: InstallItemResult[]
+      if (target === 'all') {
+        results = await installMissingDependencies()
+      } else if (target.length === 1) {
+        results = [await installDependency(target[0]!)]
+      } else {
+        results = await installMissingDependencies([...target])
+      }
+      if (mounted.current) setReport({ results, failure: null })
+    } catch (cause) {
+      if (mounted.current) {
+        setReport({ results: [], failure: String(cause) })
+      }
+    }
+    await refresh()
+    if (mounted.current) {
+      setInstalling(null)
+      setRunningCommands([])
+    }
+  }
+
+  function installIds(ids: readonly string[]) {
+    const commands = ids.flatMap((id) => {
+      const command = findDependency(
+        dependencies ?? [],
+        id,
+      )?.installCommandDisplay
+      return command ? [command] : []
+    })
+    void runInstall(ids, commands)
+  }
 
   async function handleCopy(stepId: string, command: string) {
     try {
@@ -100,17 +329,102 @@ export default function Providers() {
   }
 
   const guide = HOST_SETUP_GUIDES[platform]
+  const visibleProviders = providers.filter(
+    (provider) => provider.id !== 'gemini-cli',
+  )
+  const installable = missingAutoInstallable(dependencies ?? [])
+  const missingCount = (dependencies ?? []).filter(
+    (dependency) => !dependency.installed && dependency.id !== 'gemini-cli',
+  ).length
+  const busy = installing !== null
+  const isInstalling = (id: string) =>
+    installing !== null && installing !== 'all' && installing.includes(id)
+  const hostPrerequisites = (dependencies ?? []).filter(
+    (dependency) => dependency.category === 'hostPrerequisite',
+  )
+  const antigravityDependency = findDependency(
+    dependencies ?? [],
+    'antigravity',
+  )
 
   return (
     <div className="space-y-5">
       <PageHeader
         title="Providers"
         description="Agent tools this application knows how to manage, whether each was detected on this machine, and OS-specific setup and sign-in guidance."
+        actions={
+          <>
+            {dependencies !== null && (
+              <Badge variant={missingCount === 0 ? 'ok' : 'secondary'}>
+                {missingCount === 0
+                  ? 'All installed'
+                  : `${missingCount} missing`}
+              </Badge>
+            )}
+            <Button
+              size="sm"
+              variant="default"
+              disabled={busy || refreshing}
+              onClick={() => void refresh()}
+            >
+              <RefreshCw
+                className={refreshing ? 'animate-spin' : undefined}
+                aria-hidden="true"
+              />
+              Refresh
+            </Button>
+            {(installable.length > 0 || installing === 'all') && (
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={busy}
+                onClick={() =>
+                  void runInstall(
+                    'all',
+                    installable.flatMap((item) =>
+                      item.installCommandDisplay
+                        ? [item.installCommandDisplay]
+                        : [],
+                    ),
+                  )
+                }
+              >
+                {installing === 'all' ? (
+                  <LoaderCircle className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <Download aria-hidden="true" />
+                )}
+                {installing === 'all'
+                  ? 'Installing…'
+                  : `Install all missing (${installable.length})`}
+              </Button>
+            )}
+          </>
+        }
       />
       {error !== null && (
         <p className="notice notice-danger mb-4">
           Failed to load providers: {error}
         </p>
+      )}
+      {busy && runningCommands.length > 0 && (
+        <p role="status" className="text-xs text-ink-muted">
+          Running, in order:{' '}
+          {runningCommands.map((command, index) => (
+            <span key={command}>
+              {index > 0 && ' → '}
+              <code className="font-mono text-ink">{command}</code>
+            </span>
+          ))}
+        </p>
+      )}
+      {report !== null && (
+        <InstallReport
+          report={report}
+          disabled={busy}
+          onRetry={installIds}
+          onDismiss={() => setReport(null)}
+        />
       )}
       <div className="table-frame">
         <table className="data-table">
@@ -125,10 +439,16 @@ export default function Providers() {
             </tr>
           </thead>
           <tbody>
-            {providers.map((provider) => {
+            {visibleProviders.map((provider) => {
               const onboarding = providerOnboardingGuide(provider.id)
               const canGuiOAuth = supportsGuiOAuth(provider)
               const needsInstall = provider.installState !== 'installed'
+              const dependency = findDependency(dependencies ?? [], provider.id)
+              const showInstallButton =
+                needsInstall &&
+                dependency !== undefined &&
+                !dependency.installed &&
+                dependency.canAutoInstall
               return (
                 <tr
                   key={provider.id}
@@ -148,16 +468,26 @@ export default function Providers() {
                   </td>
                   <td className="text-ink-muted">{provider.maturity}</td>
                   <td>
-                    <span
-                      className={
-                        provider.installState === 'installed'
-                          ? 'chip chip-ok'
-                          : provider.installState === 'unknown'
-                            ? 'chip chip-warn'
-                            : 'chip chip-muted'
-                      }
-                    >
-                      {provider.installState}
+                    <span className="inline-flex items-center gap-2">
+                      <span
+                        className={
+                          provider.installState === 'installed'
+                            ? 'chip chip-ok'
+                            : provider.installState === 'unknown'
+                              ? 'chip chip-warn'
+                              : 'chip chip-muted'
+                        }
+                      >
+                        {provider.installState}
+                      </span>
+                      {showInstallButton && (
+                        <InstallButton
+                          name={provider.displayName}
+                          busy={isInstalling(provider.id)}
+                          disabled={busy}
+                          onInstall={() => installIds([provider.id])}
+                        />
+                      )}
                     </span>
                   </td>
                   <td className="space-y-1 py-2.5 text-xs">
@@ -214,6 +544,60 @@ export default function Providers() {
         .
       </p>
 
+      {hostPrerequisites.length > 0 && (
+        <section
+          aria-labelledby="host-prerequisites-heading"
+          className="panel p-4 text-xs"
+        >
+          <h2
+            id="host-prerequisites-heading"
+            className="text-[13px] font-semibold text-ink"
+          >
+            Host Prerequisites
+          </h2>
+          <ul className="mt-3 divide-y divide-border-subtle">
+            {hostPrerequisites.map((item) => (
+              <li
+                key={item.id}
+                data-dependency={item.id}
+                className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2.5 first:pt-0 last:pb-0"
+              >
+                <div className="min-w-0 space-y-1">
+                  <p className="inline-flex items-center gap-2 text-[13px] font-medium text-ink">
+                    {item.displayName}
+                    <InstallStatusPill installed={item.installed} />
+                  </p>
+                  {!item.installed && item.canAutoInstall && (
+                    <p className="text-ink-muted">
+                      Runs{' '}
+                      <code className="font-mono text-ink">
+                        {item.installCommandDisplay}
+                      </code>
+                    </p>
+                  )}
+                  {!item.installed && !item.canAutoInstall && (
+                    <p className="text-ink-muted">{item.manualNote}</p>
+                  )}
+                  {item.installed && item.resolvedPath !== null && (
+                    <p className="font-mono break-all text-ink-subtle">
+                      {item.resolvedPath}
+                    </p>
+                  )}
+                </div>
+                {!item.installed && item.canAutoInstall && (
+                  <InstallButton
+                    name={item.displayName}
+                    busy={isInstalling(item.id)}
+                    disabled={busy}
+                    onInstall={() => installIds([item.id])}
+                  />
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       {(() => {
         const antigravity = providerOnboardingGuide('antigravity')
         if (!antigravity) return null
@@ -229,13 +613,32 @@ export default function Providers() {
               Additional Supported CLI Runtimes
             </h2>
             <div className="mt-3 space-y-3 text-ink-muted">
-              <p className="font-medium text-ink">
-                Antigravity CLI (
-                <code className="rounded-[4px] border border-border-subtle bg-surface-sunken px-1 py-px font-mono">
-                  agy
-                </code>
-                )
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="inline-flex items-center gap-2 font-medium text-ink">
+                  <span>
+                    Antigravity CLI (
+                    <code className="rounded-[4px] border border-border-subtle bg-surface-sunken px-1 py-px font-mono">
+                      agy
+                    </code>
+                    )
+                  </span>
+                  {antigravityDependency !== undefined && (
+                    <InstallStatusPill
+                      installed={antigravityDependency.installed}
+                    />
+                  )}
+                </p>
+                {antigravityDependency !== undefined &&
+                  !antigravityDependency.installed &&
+                  antigravityDependency.canAutoInstall && (
+                    <InstallButton
+                      name={antigravityDependency.displayName}
+                      busy={isInstalling('antigravity')}
+                      disabled={busy}
+                      onInstall={() => installIds(['antigravity'])}
+                    />
+                  )}
+              </div>
               <ol className="space-y-3">
                 {antigravity.cliInstallCommand && (
                   <li className="flex items-start gap-3">

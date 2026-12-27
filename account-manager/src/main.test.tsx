@@ -109,6 +109,7 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
             'orca_accounts_runtimes',
             'workbench_runtimes',
             'list_providers',
+            'list_dependencies',
             'list_accounts',
             'list_quota',
             'list_route_rules',

@@ -17,6 +17,8 @@ import type {
   AccountObserveRequest,
   AccountObserveResult,
   AuthKind,
+  DependencyStatus,
+  InstallItemResult,
   LaunchedProcess,
   LaunchOperationStatus,
   LoginAccountBinding,
@@ -78,6 +80,25 @@ export function accountAuthorityState(): Promise<AccountAuthorityState> {
 
 export function listProviders(): Promise<ProviderDescriptor[]> {
   return invoke<ProviderDescriptor[]>('list_providers')
+}
+
+export function listDependencies(): Promise<DependencyStatus[]> {
+  return invoke<DependencyStatus[]>('list_dependencies')
+}
+
+export function installDependency(
+  targetId: string,
+): Promise<InstallItemResult> {
+  return invoke<InstallItemResult>('install_dependency', { targetId })
+}
+
+/** Install the given dependency ids, or every missing auto-installable one. */
+export function installMissingDependencies(
+  targetIds?: string[],
+): Promise<InstallItemResult[]> {
+  return invoke<InstallItemResult[]>('install_missing_dependencies', {
+    targetIds: targetIds ?? null,
+  })
 }
 
 export function listAccounts(

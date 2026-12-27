@@ -1,17 +1,24 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import AddAccountForm from '@/components/AddAccountForm'
 import Providers from '@/pages/Providers'
 import * as tauri from '@/lib/tauri'
-import type { ProviderDescriptor } from '@/types'
+import type {
+  DependencyStatus,
+  InstallItemResult,
+  ProviderDescriptor,
+} from '@/types'
 
 vi.mock('@/lib/tauri', async () => {
   const actual = await vi.importActual<typeof tauri>('@/lib/tauri')
   return {
     ...actual,
     listProviders: vi.fn(),
+    listDependencies: vi.fn(),
+    installDependency: vi.fn(),
+    installMissingDependencies: vi.fn(),
   }
 })
 
@@ -58,6 +65,10 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     vi.mocked(tauri.listProviders).mockResolvedValue(SAMPLE_PROVIDERS)
+    // Non-Tauri preview: dependency detection is unavailable.
+    vi.mocked(tauri.listDependencies).mockRejectedValue(
+      new Error('not running in Tauri'),
+    )
   })
 
   it('gates GUI OAuth links strictly on capabilities and shows install/CLI hints', async () => {
@@ -80,6 +91,9 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
       'href',
       '/accounts?provider=codex-cli',
     )
+
+    // retired legacy gemini-cli is never rendered, even if a stale fixture includes it
+    expect(screen.queryByText('Gemini CLI')).not.toBeInTheDocument()
 
     // not-installed codex-cli shows install hint + CLI login
     expect(screen.getByText('npm install -g @openai/codex')).toBeInTheDocument()
@@ -225,5 +239,265 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
       />,
     )
     expect(screen.queryByText('Prefer CLI sign-in?')).not.toBeInTheDocument()
+  })
+})
+
+function dependency(
+  overrides: Partial<DependencyStatus> & Pick<DependencyStatus, 'id'>,
+): DependencyStatus {
+  return {
+    displayName: overrides.id,
+    category: 'providerCli',
+    installed: false,
+    canAutoInstall: true,
+    installCommandDisplay: `install ${overrides.id}`,
+    manualNote: null,
+    resolvedPath: null,
+    ...overrides,
+  }
+}
+
+function installResult(
+  overrides: Partial<InstallItemResult> & Pick<InstallItemResult, 'id'>,
+): InstallItemResult {
+  return {
+    displayName: overrides.id,
+    commandDisplay: `install ${overrides.id}`,
+    succeeded: true,
+    installedAfter: true,
+    exitCode: 0,
+    outputSummary: '',
+    error: null,
+    ...overrides,
+  }
+}
+
+const MISSING_NODE = dependency({
+  id: 'node',
+  displayName: 'Node.js & npm',
+  category: 'hostPrerequisite',
+  installCommandDisplay: 'brew install node',
+})
+const MISSING_CODEX = dependency({
+  id: 'codex-cli',
+  displayName: 'Codex CLI',
+  installCommandDisplay: 'npm install -g @openai/codex',
+})
+const MISSING_MARS = dependency({
+  id: 'mars',
+  displayName: 'MARS CLI',
+  category: 'hostPrerequisite',
+  canAutoInstall: false,
+  installCommandDisplay: null,
+  manualNote: 'Install with cargo install --locked --path . --bin mars.',
+})
+
+function renderProviders() {
+  return render(
+    <MemoryRouter>
+      <Providers />
+    </MemoryRouter>,
+  )
+}
+
+describe('Providers one-button dependency installer', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(tauri.listProviders).mockResolvedValue(SAMPLE_PROVIDERS)
+  })
+
+  it('installs a single missing provider CLI from its row and refreshes status', async () => {
+    const user = userEvent.setup()
+    vi.mocked(tauri.listDependencies)
+      .mockResolvedValueOnce([MISSING_NODE, MISSING_CODEX, MISSING_MARS])
+      .mockResolvedValue([
+        { ...MISSING_NODE, installed: true },
+        { ...MISSING_CODEX, installed: true, resolvedPath: '/bin/codex' },
+        MISSING_MARS,
+      ])
+    let finish: (result: InstallItemResult) => void = () => undefined
+    vi.mocked(tauri.installDependency).mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve
+      }),
+    )
+    renderProviders()
+
+    const install = await screen.findByRole('button', {
+      name: 'Install Codex CLI',
+    })
+    // Only the not-installed, auto-installable provider gets a row button.
+    expect(
+      screen.queryByRole('button', { name: 'Install Claude Code' }),
+    ).not.toBeInTheDocument()
+    expect(screen.getByText('3 missing')).toBeInTheDocument()
+    await user.click(install)
+
+    expect(tauri.installDependency).toHaveBeenCalledWith('codex-cli')
+    expect(
+      await screen.findByRole('button', { name: 'Installing Codex CLI' }),
+    ).toBeDisabled()
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'npm install -g @openai/codex',
+    )
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeDisabled()
+
+    finish(
+      installResult({
+        id: 'codex-cli',
+        displayName: 'Codex CLI',
+        commandDisplay: 'npm install -g @openai/codex',
+      }),
+    )
+
+    const result = await screen.findByRole('status', {
+      name: 'Install result',
+    })
+    expect(result).toHaveTextContent('Installed 1 of 1')
+    expect(result).toHaveTextContent('Codex CLI installed')
+    expect(tauri.listProviders).toHaveBeenCalledTimes(2)
+    expect(tauri.listDependencies).toHaveBeenCalledTimes(2)
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('button', { name: /Install Codex CLI/ }),
+      ).not.toBeInTheDocument()
+    })
+    expect(screen.queryByRole('button', { name: 'Installing…' })).toBeNull()
+  })
+
+  it('installs everything missing in one click and surfaces failures with retry', async () => {
+    const user = userEvent.setup()
+    vi.mocked(tauri.listDependencies).mockResolvedValue([
+      MISSING_NODE,
+      MISSING_CODEX,
+      MISSING_MARS,
+    ])
+    let finish: (results: InstallItemResult[]) => void = () => undefined
+    vi.mocked(tauri.installMissingDependencies).mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve
+      }),
+    )
+    renderProviders()
+
+    const all = await screen.findByRole('button', {
+      name: 'Install all missing (2)',
+    })
+    await user.click(all)
+
+    expect(tauri.installMissingDependencies).toHaveBeenCalledWith()
+    const installing = await screen.findByRole('button', {
+      name: 'Installing…',
+    })
+    expect(installing).toBeDisabled()
+    expect(
+      screen.getByRole('button', { name: 'Install Codex CLI' }),
+    ).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeDisabled()
+
+    finish([
+      installResult({
+        id: 'node',
+        displayName: 'Node.js & npm',
+        commandDisplay: 'brew install node',
+      }),
+      installResult({
+        id: 'codex-cli',
+        displayName: 'Codex CLI',
+        commandDisplay: 'npm install -g @openai/codex',
+        succeeded: false,
+        installedAfter: false,
+        exitCode: 243,
+        outputSummary: 'npm error code EACCES',
+        error: 'Installer exited with code 243',
+      }),
+    ])
+
+    const alert = await screen.findByRole('alert', { name: 'Install result' })
+    expect(alert).toHaveTextContent('Installed 1 of 2')
+    expect(alert).toHaveTextContent('Installer exited with code 243')
+    expect(
+      within(alert).getByLabelText('Codex CLI installer output'),
+    ).toHaveTextContent('npm error code EACCES')
+    expect(tauri.listProviders).toHaveBeenCalledTimes(2)
+    expect(tauri.listDependencies).toHaveBeenCalledTimes(2)
+
+    // Retry re-runs only the failed item through the allowlisted single install.
+    vi.mocked(tauri.installDependency).mockResolvedValue(
+      installResult({ id: 'codex-cli', displayName: 'Codex CLI' }),
+    )
+    await user.click(
+      within(alert).getByRole('button', { name: 'Retry failed' }),
+    )
+    expect(tauri.installDependency).toHaveBeenCalledWith('codex-cli')
+    expect(
+      await screen.findByRole('status', { name: 'Install result' }),
+    ).toHaveTextContent('Installed 1 of 1')
+  })
+
+  it('reports an install call failure and lists host prerequisites with manual notes', async () => {
+    const user = userEvent.setup()
+    vi.mocked(tauri.listDependencies).mockResolvedValue([
+      MISSING_NODE,
+      MISSING_MARS,
+      dependency({
+        id: 'antigravity',
+        displayName: 'Antigravity CLI (agy)',
+        installed: true,
+        resolvedPath: '/usr/local/bin/agy',
+      }),
+    ])
+    vi.mocked(tauri.installMissingDependencies).mockRejectedValue(
+      new Error('Another installation is already running.'),
+    )
+    renderProviders()
+
+    const panel = await screen.findByRole('region', {
+      name: 'Host Prerequisites',
+    })
+    expect(within(panel).getByText('brew install node')).toBeInTheDocument()
+    expect(
+      within(panel).getByText(
+        'Install with cargo install --locked --path . --bin mars.',
+      ),
+    ).toBeInTheDocument()
+    // MARS CLI has no automated installer, so no button for it.
+    expect(
+      within(panel).queryByRole('button', { name: 'Install MARS CLI' }),
+    ).not.toBeInTheDocument()
+    // Antigravity status lives with its existing setup steps.
+    expect(screen.getAllByText('installed').length).toBeGreaterThan(0)
+    expect(
+      screen.getAllByText(
+        'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+      ),
+    ).toHaveLength(1)
+
+    await user.click(
+      within(panel).getByRole('button', { name: 'Install Node.js & npm' }),
+    )
+    expect(tauri.installDependency).toHaveBeenCalledWith('node')
+  })
+
+  it('shows All installed once nothing is missing and hides Install all', async () => {
+    vi.mocked(tauri.listDependencies).mockResolvedValue([
+      { ...MISSING_NODE, installed: true },
+    ])
+    renderProviders()
+    expect(await screen.findByText('All installed')).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /Install all missing/ }),
+    ).not.toBeInTheDocument()
+  })
+
+  it('stays quiet about dependencies when detection is unavailable', async () => {
+    vi.mocked(tauri.listDependencies).mockRejectedValue(new Error('no tauri'))
+    vi.mocked(tauri.listProviders).mockRejectedValue(new Error('boom'))
+    renderProviders()
+    expect(
+      await screen.findByText(/Failed to load providers: Error: boom/),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/no tauri/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/missing/)).not.toBeInTheDocument()
   })
 })
