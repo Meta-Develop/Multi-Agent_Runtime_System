@@ -34,6 +34,83 @@ reviewable and recoverable:
 
 ## Current Status
 
+### Quickstart by OS (3 steps)
+
+Run setup scripts from the MARS checkout. Replace example paths and distro names
+with your own. Writable tasks run on Linux, including inside Lima and WSL2.
+
+#### Linux (native systemd user manager and cgroup v2)
+
+1. Install MARS with Nix or build it from this checkout. Install and sign in to
+   at least one supported CLI (Codex, Claude Code, Antigravity CLI, or Mistral Vibe).
+
+   ```bash
+   nix profile install github:Meta-Develop/Multi-Agent_Runtime_System#mars
+   # Or, from the MARS checkout:
+   # cargo install --locked --path . --bin mars
+   ```
+
+2. Create the directories and save the [reviewed configuration below](#quickstart-one-supervised-codex-task-on-linux)
+   at `$config`, replacing `1000` with your UID. From your target repository, run
+   the diagnostic after saving the file.
+
+   ```bash
+   config="${XDG_CONFIG_HOME:-$HOME/.config}/mars/machine-global.json"
+   mkdir -p -m 700 "$(dirname "$config")" "/run/user/$(id -u)/mars-task/"{state,runtime}
+   # Save the reviewed JSON at "$config" before continuing.
+   mars doctor --repo .
+   ```
+
+3. Give MARS a literal instruction or run a goal file in the same shell.
+
+   ```bash
+   mars "Fix the bug in foo.py"
+   ```
+
+   ```bash
+   mars run --repo . --from-goal goal.md --machine-global-config "$config" --machine-global-runtime-root-id runtime --json
+   ```
+
+#### macOS ([Lima Linux VM](docs/qualification/macos.md#scripted-lima-helpers))
+
+1. Install Lima and provision the isolated `mars-linux` VM.
+
+   ```bash
+   brew install lima
+   python3 scripts/macos/mars-macos-setup.py --apply
+   ```
+
+2. Enter the VM with `limactl shell mars-linux`. Sign in to your provider CLI,
+   prepare the repository and goal file inside the guest, then run `exit`.
+3. Submit from macOS using absolute guest paths. Replace `/home/example` with
+   the guest user's home directory.
+
+   ```bash
+   python3 scripts/macos/mars-macos-run.py --repo /path/in/guest/repo --execute -- \
+     run --repo /path/in/guest/repo --from-goal /path/in/guest/goal.md \
+     --machine-global-config /home/example/mars-config/machine-global.json \
+     --machine-global-runtime-root-id runtime --json
+   ```
+
+#### Windows ([WSL2](docs/OPERATOR_QUICKSTART.md#windows--wsl2-end-to-end-route))
+
+1. Stop active work in your installed WSL2 distro. From PowerShell, provision
+   systemd (setup may restart the distro). Install matching `mars` builds on
+   Windows and inside WSL2.
+
+   ```powershell
+   powershell -NoProfile -File scripts/wsl/mars-wsl-setup.ps1 -Distro ExampleLinux -Apply
+   ```
+
+2. Enter WSL2 with `wsl -d ExampleLinux`, sign in to your provider CLI, and
+   configure machine-global state as in Linux step 2. Run `exit` to return to PowerShell.
+3. Run the guest diagnostic from Windows. Follow the [end-to-end route](docs/OPERATOR_QUICKSTART.md#windows--wsl2-end-to-end-route)
+   to launch a task after the check passes.
+
+   ```powershell
+   mars wsl exec --distro ExampleLinux --repo C:\projects\example -- doctor --repo . --json
+   ```
+
 ### Quickstart: one supervised Codex task on Linux
 
 `mars run` needs a Linux execution environment with a delegated systemd user manager (`user@<uid>.service` on the unified cgroup v2 hierarchy). macOS operators can launch it through [an isolated Lima guest](docs/qualification/macos.md#scripted-lima-helpers). `mars init`, `mars repo`, and `mars llm` stay local, including on Windows. Native macOS and Windows refuse writable-runtime admission before spawn.
