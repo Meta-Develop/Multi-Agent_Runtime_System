@@ -7173,14 +7173,23 @@ fn apply_antigravity_usage_pool(
         return;
     };
     let now_unix_secs = antigravity_usage_now_unix_secs(usage);
-    let Some(usage_pool) = antigravity_pool_from_usage(admission, usage, now_unix_secs) else {
-        return;
-    };
-    if let Some(existing) = pools
+    let Some(existing) = pools
         .iter_mut()
         .find(|pool| pool.runtime == "antigravity" && pool.pool_reference.is_none())
-    {
+    else {
+        return;
+    };
+    if let Some(usage_pool) = antigravity_pool_from_usage(admission, usage, now_unix_secs) {
         *existing = usage_pool;
+    } else if existing
+        .observation_revision
+        .starts_with("antigravity-usage-sha256:")
+    {
+        // Every observed window has reset: drop the stale usage-derived discount
+        // or exhaustion instead of carrying it into reselection.
+        if let Ok(neutral_pool) = primary_pool_for_selection("antigravity", admission, None) {
+            *existing = neutral_pool;
+        }
     }
 }
 
@@ -21689,6 +21698,17 @@ pub(super) mod tests {
         apply_antigravity_usage_pool(&mut pools, &admission, Some(&usage));
         assert_eq!(pools[0], codex_pool);
         assert_eq!(pools[1], pool);
+
+        // Once every observed window has reset, the neutral admission pool returns.
+        let after_all_resets =
+            parse_quota_rfc3339_seconds("2026-12-27T18:00:00Z").context("valid test timestamp")?;
+        let expired_usage = crate::runtime_adapter::antigravity::parse_antigravity_usage(
+            usage_json,
+            (after_all_resets as u64) * 1_000,
+        )?;
+        apply_antigravity_usage_pool(&mut pools, &admission, Some(&expired_usage));
+        assert_eq!(pools[0], codex_pool);
+        assert_eq!(pools[1], legacy_agy_pool);
 
         let configured_ref = crate::optimizer::quota_pools::PoolReference {
             runtime: crate::optimizer::ids::RuntimeSlug::new("antigravity")?,

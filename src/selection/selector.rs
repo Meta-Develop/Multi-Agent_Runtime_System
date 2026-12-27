@@ -2787,8 +2787,12 @@ fn prior_strength(input: &SelectionInput, candidate: &CandidateEvaluation) -> u1
         .unwrap_or_default()
 }
 
+/// Minimum prior `strength_rank` for a candidate to be promoted by the
+/// expiring-quota burn-down tier under a frontier/strong gate.
+const FRONTIER_STRONG_GATE_BURNDOWN_MIN_STRENGTH_RANK: u16 = 45;
+
 fn strong_gate_burndown_tier(input: &SelectionInput, candidate: &CandidateEvaluation) -> u8 {
-    if prior_strength(input, candidate) < 45 {
+    if prior_strength(input, candidate) < FRONTIER_STRONG_GATE_BURNDOWN_MIN_STRENGTH_RANK {
         return 0;
     }
     let Some(pool) = input
@@ -3428,7 +3432,7 @@ pub(super) fn effective_entitlement_scarcity_bp(
     })
 }
 
-pub(super) fn expiring_quota_burndown_bp(pool: &RuntimePoolState) -> Result<u16, SelectionError> {
+pub(crate) fn expiring_quota_burndown_bp(pool: &RuntimePoolState) -> Result<u16, SelectionError> {
     if !is_windowed_subscription_pool(pool)
         || pool.exhausted
         || (pool.entitlement_bounded && pool.entitlement_remaining_units == 0)

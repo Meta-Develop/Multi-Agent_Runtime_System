@@ -8,6 +8,7 @@
 //! - [`AntigravityStreamMode::WritableWorktree`]: read-only tools plus bounded
 //!   workspace edit/command tools with normalized mutation-path recording.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -950,8 +951,9 @@ impl AntigravityUsageObservation {
         struct ActiveBucket<'a> {
             id: &'a str,
             remaining_bp: u16,
-            pressure_bp: u16,
+            reset_secs: Option<i64>,
             reset_bp: Option<u16>,
+            window_secs: Option<i64>,
         }
 
         let mut active = Vec::new();
@@ -972,14 +974,14 @@ impl AntigravityUsageObservation {
                     continue;
                 }
                 let remaining_bp = bucket.remaining_basis_points.min(10_000);
-                let pressure_bp = 10_000_u16.saturating_sub(remaining_bp);
                 let reset_bp =
                     Self::bucket_reset_remaining_bp(bucket, parsed_reset_secs, now_unix_secs);
                 active.push(ActiveBucket {
                     id: bucket.id.as_str(),
                     remaining_bp,
-                    pressure_bp,
+                    reset_secs: parsed_reset_secs,
                     reset_bp,
+                    window_secs: parse_antigravity_window_seconds(&bucket.window),
                 });
             }
         }
@@ -988,46 +990,52 @@ impl AntigravityUsageObservation {
             return None;
         }
 
-        if active.iter().any(|bucket| bucket.remaining_bp == 0) {
-            let min_reset_bp = active
-                .iter()
-                .filter(|bucket| bucket.remaining_bp == 0)
-                .filter_map(|bucket| bucket.reset_bp)
-                .min()
-                .or_else(|| active.iter().filter_map(|bucket| bucket.reset_bp).min());
+        // The group only recovers once its latest exhausted window resets. An
+        // unknown reset time sorts last so the recovery horizon stays unknown.
+        if let Some(latest_exhausted) = active
+            .iter()
+            .filter(|bucket| bucket.remaining_bp == 0)
+            .max_by_key(|bucket| (bucket.reset_secs.unwrap_or(i64::MAX), bucket.id))
+        {
             return Some(AntigravityGroupQuotaSummary {
                 remaining_basis_points: 0,
                 pressure_basis_points: 10_000,
-                reset_remaining_basis_points: min_reset_bp,
+                reset_remaining_basis_points: latest_exhausted.reset_bp,
                 exhausted: true,
             });
         }
 
-        let chosen = if active
-            .iter()
-            .any(|bucket| bucket.remaining_bp < ANTIGRAVITY_CRITICAL_REMAINING_BP)
-        {
-            active.iter().min_by_key(|bucket| {
-                (
-                    bucket.remaining_bp,
-                    bucket.reset_bp.unwrap_or(u16::MAX),
-                    bucket.id,
-                )
-            })?
+        let longest = active.iter().max_by_key(|bucket| {
+            (
+                bucket.window_secs,
+                bucket.reset_bp.unwrap_or(u16::MAX),
+                bucket.id,
+            )
+        })?;
+        let tightest = active.iter().min_by_key(|bucket| {
+            (
+                bucket.remaining_bp,
+                Reverse(bucket.reset_bp.unwrap_or(u16::MAX)),
+                Reverse(bucket.window_secs),
+                bucket.id,
+            )
+        })?;
+        let reset_bp = if tightest.remaining_bp < ANTIGRAVITY_CRITICAL_REMAINING_BP {
+            // A critically tight bucket sets the headroom, but its reset must not
+            // look sooner than the longest window's: otherwise a short window
+            // about to reset could burn down a scarce or on-pace long window.
+            tightest
+                .reset_bp
+                .zip(longest.reset_bp)
+                .map(|(tight, long)| tight.max(long))
         } else {
-            active.iter().min_by_key(|bucket| {
-                (
-                    bucket.reset_bp.unwrap_or(u16::MAX),
-                    bucket.remaining_bp,
-                    bucket.id,
-                )
-            })?
+            longest.reset_bp
         };
 
         Some(AntigravityGroupQuotaSummary {
-            remaining_basis_points: chosen.remaining_bp,
-            pressure_basis_points: chosen.pressure_bp,
-            reset_remaining_basis_points: chosen.reset_bp,
+            remaining_basis_points: tightest.remaining_bp,
+            pressure_basis_points: 10_000_u16.saturating_sub(tightest.remaining_bp),
+            reset_remaining_basis_points: reset_bp,
             exhausted: false,
         })
     }
@@ -2191,8 +2199,8 @@ mod tests {
         assert!(!obs.groups[1].buckets[0].disabled);
         assert!(obs.groups[1].buckets[1].disabled);
 
-        // Both active Gemini buckets have >=10% headroom, so the imminent weekly reset
-        // (~92 bp remaining) wins over the 5h window (~8317 bp remaining).
+        // Both active Gemini buckets have >=10% headroom, so the summary anchors to
+        // the longest (weekly) window and its imminent reset (~92 bp remaining).
         let summary = obs.gemini_group_summary_at(now).expect("gemini summary");
         assert_eq!(summary.remaining_basis_points, 3_630);
         assert_eq!(summary.pressure_basis_points, 6_370);
@@ -2357,6 +2365,103 @@ mod tests {
             1
         )
         .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_usage_short_window_never_burns_down_a_scarce_or_on_pace_week() -> Result<()> {
+        let now = parse_rfc3339_unix_seconds("2026-12-27T00:00:00Z").expect("valid timestamp");
+        // Each window is (remaining fraction, reset timestamp).
+        let summarize = |weekly: (f64, &str),
+                         five_hour: (f64, &str)|
+         -> Result<AntigravityGroupQuotaSummary> {
+            let bytes = serde_json::to_vec(&json!({"groups": [{
+                "name": "Gemini Models",
+                "buckets": [
+                    {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+                     "remaining_fraction": weekly.0, "reset_time": weekly.1},
+                    {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+                     "remaining_fraction": five_hour.0, "reset_time": five_hour.1}
+                ]
+            }]}))?;
+            parse_antigravity_usage(&bytes, (now as u64) * 1_000)?
+                .gemini_group_summary_at(now)
+                .context("expected Gemini summary")
+        };
+        let burndown_bp = |summary: &AntigravityGroupQuotaSummary| {
+            crate::selection::expiring_quota_burndown_bp(&crate::selection::RuntimePoolState {
+                runtime: "antigravity".to_string(),
+                admission_open: !summary.exhausted,
+                pool_reference: None,
+                pool_kind: None,
+                entitlement_bounded: true,
+                entitlement_capacity_units: 10_000,
+                entitlement_remaining_units: u64::from(summary.remaining_basis_points),
+                pool_pressure_basis_points: summary.pressure_basis_points,
+                reset_remaining_basis_points: summary.reset_remaining_basis_points,
+                observed_consumption_units: 0,
+                marginal_cost_microunits: 0,
+                exhausted: summary.exhausted,
+                exhaustion_behavior: None,
+                authorized_alternatives: Vec::new(),
+                observation_revision: "antigravity-usage-sha256:test".to_string(),
+                observation_source: None,
+                admission_provenance: "test fixture".to_string(),
+                failover_provenance: None,
+            })
+        };
+        let check = |summary: AntigravityGroupQuotaSummary, remaining: u16, reset: u16| {
+            assert_eq!(summary.remaining_basis_points, remaining);
+            assert_eq!(summary.pressure_basis_points, 10_000 - remaining);
+            assert_eq!(summary.reset_remaining_basis_points, Some(reset));
+        };
+
+        // Expiring week with a healthy 5h window: strong burn-down.
+        let expiring = summarize(
+            (0.363, "2026-12-27T01:32:44Z"),
+            (0.909, "2026-12-27T04:10:00Z"),
+        )?;
+        assert!(burndown_bp(&expiring)? >= 5_000);
+        check(expiring, 3_630, 92);
+
+        // Scarce week with a soon-resetting 5h window: no burn-down.
+        let scarce = summarize(
+            (0.15, "2027-01-02T07:12:00Z"),
+            (0.90, "2026-12-27T01:00:00Z"),
+        )?;
+        assert_eq!(burndown_bp(&scarce)?, 0);
+        check(scarce, 1_500, 9_000);
+
+        // On-pace week with a soon-resetting 5h window: no burn-down.
+        let on_pace = summarize(
+            (0.80, "2027-01-01T14:24:00Z"),
+            (0.90, "2026-12-27T01:00:00Z"),
+        )?;
+        assert_eq!(burndown_bp(&on_pace)?, 0);
+        check(on_pace, 8_000, 8_000);
+
+        // A critically tight 5h window wins over an expiring week.
+        let tight = summarize(
+            (0.363, "2026-12-27T01:32:44Z"),
+            (0.05, "2026-12-27T04:00:00Z"),
+        )?;
+        assert_eq!(burndown_bp(&tight)?, 0);
+        check(tight, 500, 8_000);
+
+        // A critically tight 5h window about to reset still cannot burn down a scarce week.
+        let tight_resetting = summarize(
+            (0.15, "2027-01-02T07:12:00Z"),
+            (0.09, "2026-12-27T00:03:00Z"),
+        )?;
+        assert_eq!(burndown_bp(&tight_resetting)?, 0);
+        check(tight_resetting, 900, 9_000);
+
+        // Both exhausted: the later weekly reset (595 bp of a week) gates recovery,
+        // even though the 5h window has the larger basis-point value (8000).
+        let exhausted = summarize((0.0, "2026-12-27T10:00:00Z"), (0.0, "2026-12-27T04:00:00Z"))?;
+        assert!(exhausted.exhausted);
+        assert_eq!(burndown_bp(&exhausted)?, 0);
+        check(exhausted, 0, 595);
         Ok(())
     }
 }
