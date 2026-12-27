@@ -1,7 +1,7 @@
 import { snapshotMatchesAccount, useFreshSnapshots } from '@/lib/quotaExpiry'
 import type { ProviderQuotaList, QuotaSnapshot } from '@/types'
 
-/** A compact gauge for the most consumed reported window of this account. */
+/** Peak quota utilization reported for this account, shown as used share. */
 export default function AccountWindow({
   accountId,
   accountIncarnation,
@@ -25,39 +25,37 @@ export default function AccountWindow({
       : []
   const fresh = useFreshSnapshots(candidates)
 
-  let tightest: QuotaSnapshot | undefined
+  // Peak utilization across the fresh snapshots of this account.
+  let peak: QuotaSnapshot | undefined
   for (const snapshot of fresh) {
-    if (!tightest || snapshot.utilization > tightest.utilization) {
-      tightest = snapshot
-    }
+    if (!peak || snapshot.utilization > peak.utilization) peak = snapshot
   }
 
   if (state === 'loading') return <>Loading…</>
   if (state === 'failed' || result?.outcome.kind === 'failed')
     return <>Unavailable</>
   if (result?.outcome.kind !== 'available') return <>Unknown</>
-  if (!tightest) return <>Unknown</>
+  if (!peak) return <>Unknown</>
 
-  // Round the used share first, then derive the remainder, so the meter and
-  // the percentage label always add up to exactly 100.
-  const usedPercent = Math.round(tightest.utilization * 100)
-  const remaining = 100 - usedPercent
-  const label = [tightest.model, tightest.windowLabel]
-    .filter(Boolean)
-    .join(' · ')
+  const usedPercent = Math.round(peak.utilization * 100)
+  const detail = [peak.model, peak.windowLabel].filter(Boolean).join(' · ')
   return (
-    <div className="min-w-20 text-xs">
-      <div className="flex items-center gap-2">
-        <meter
-          className="w-12"
-          aria-label="Remaining quota"
-          min={0}
-          max={100}
-          value={remaining}
+    <div className="min-w-24 text-xs">
+      <span className="font-medium tabular-nums">{usedPercent}% used</span>
+      <div
+        className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-surface-sunken"
+        role="progressbar"
+        aria-label="Quota usage"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={usedPercent}
+      >
+        <div
+          className="h-full bg-accent"
+          style={{ width: `${usedPercent}%` }}
         />
-        <span className="font-medium tabular-nums">{remaining}%</span>
       </div>
-      {label && <span className="text-ink-muted">{label}</span>}
+      {detail !== '' && <span className="text-ink-muted">{detail}</span>}
     </div>
   )
 }

@@ -35,7 +35,7 @@ command-program conditions; the repaired mirror uses the current functions.
 Cargo runs offline with locked dependencies and the installed Nix native
 compiler. The mirror's dependency versions/checksums match the workspace, and
 the workspace lockfile remains unchanged. The temporary transformation and
-parity checks are were kept in a temporary script outside the repository; its manifest and
+parity checks were kept in a temporary script outside the repository; its manifest and
 verification record were kept in a temporary directory and are not retained.
 
 ## Execution observations
