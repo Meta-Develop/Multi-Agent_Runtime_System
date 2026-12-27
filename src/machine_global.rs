@@ -540,6 +540,15 @@ pub struct RetentionOperation {
     pub targets: Vec<RetentionTarget>,
 }
 
+/// Operation counts for one owner-scoped expired quarantine sweep.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct ExpiredRetentionPurgeSummary {
+    pub checked: usize,
+    pub purged: usize,
+    pub denied: usize,
+    pub failed: usize,
+}
+
 /// Redacted retention view. The bearer operation token is replaced by a non-authorizing digest.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1177,6 +1186,66 @@ impl MachineGlobalStore {
         Ok(GateOutcome::Allowed(operation))
     }
 
+    /// Revalidate and purge each expired quarantine independently for this owner.
+    pub fn purge_expired_for_owner(
+        &self,
+        owner: impl AsRef<str>,
+        correction_correlation_id: impl AsRef<str>,
+    ) -> Result<ExpiredRetentionPurgeSummary> {
+        self.purge_expired_for_owner_at(
+            owner.as_ref(),
+            correction_correlation_id.as_ref(),
+            trusted_now_epoch_seconds()?,
+        )
+    }
+
+    fn purge_expired_for_owner_at(
+        &self,
+        owner: &str,
+        correction_correlation_id: &str,
+        now_epoch_seconds: u64,
+    ) -> Result<ExpiredRetentionPurgeSummary> {
+        let owner = validate_owner_and_correlation(owner, correction_correlation_id)?;
+        // Drop the snapshot lock before purge_at takes its own lock for fresh preflight.
+        let candidates = {
+            let lock = self.acquire_lock()?;
+            self.load_state(&lock)?
+                .retention_operations
+                .into_values()
+                .filter(|operation| {
+                    operation.owner == owner
+                        && operation.purge_after_epoch_seconds <= now_epoch_seconds
+                        && operation
+                            .targets
+                            .iter()
+                            .any(|target| target.state == RetentionTargetState::Quarantined)
+                })
+                .map(|operation| (operation.id, operation.token))
+                .collect::<Vec<_>>()
+        };
+        let mut summary = ExpiredRetentionPurgeSummary {
+            checked: candidates.len(),
+            ..Default::default()
+        };
+        for (id, token) in candidates {
+            match self.purge_at(
+                &owner,
+                correction_correlation_id,
+                id,
+                &token,
+                now_epoch_seconds,
+            ) {
+                Ok(GateOutcome::Allowed(_)) => summary.purged += 1,
+                Ok(GateOutcome::Denied(_)) => summary.denied += 1,
+                Err(_) => {
+                    summary.failed += 1;
+                    tracing::warn!(operation_id = id.get(), "expired quarantine purge failed");
+                }
+            }
+        }
+        Ok(summary)
+    }
+
     /// Permanently removes quarantined trees only after grace and a fresh full preflight.
     pub fn purge(
         &self,
@@ -1230,6 +1299,10 @@ impl MachineGlobalStore {
             )
         }) {
             bail!("retention operation is not fully quarantined; refusing purge");
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(claim) = PURGE_RECHECK_CLAIM.take() {
+            state.claims.insert(claim.token.clone(), claim);
         }
         let coordinates = operation_mutation_coordinates(&operation)?;
         if let Some(denial) = self.destructive_intersection_denial(
@@ -2257,6 +2330,8 @@ fn trusted_now_epoch_seconds() -> Result<u64> {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg(target_os = "linux")]
+    static PURGE_RECHECK_CLAIM: std::cell::Cell<Option<MachineGlobalClaim>> = const { std::cell::Cell::new(None) };
     static AFTER_RETENTION_PREFLIGHT_HOOK:
         std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static BEFORE_RECOVERY_MUTATION_HOOK:
@@ -2358,7 +2433,7 @@ mod tests {
         else {
             bail!("quarantine was denied before protection was reapplied");
         };
-        let store = MachineGlobalStore::open_config(&config_path)?;
+        let mut store = MachineGlobalStore::open_config(&config_path)?;
         assert!(matches!(
             store.restore("cleanup", "protected-restore", operation.id)?,
             GateOutcome::Denied(_)
@@ -2379,6 +2454,33 @@ mod tests {
                     .join("data")
             )?,
             b"retained"
+        );
+        assert_eq!(
+            store.purge_expired_for_owner_at("cleanup", "protected-sweep", 130)?,
+            ExpiredRetentionPurgeSummary {
+                checked: 1,
+                denied: 1,
+                ..Default::default()
+            }
+        );
+        store
+            .roots
+            .get_mut("external")
+            .context("fixture root")?
+            .protected_paths
+            .clear();
+        assert_eq!(
+            store
+                .purge_expired_for_owner_at("cleanup", "unprotected-sweep", 130)?
+                .purged,
+            1
+        );
+        assert!(!root
+            .join(&operation.targets[0].quarantine_name)
+            .try_exists()?);
+        assert_eq!(
+            store.purge_expired_for_owner("cleanup", "repeat")?,
+            ExpiredRetentionPurgeSummary::default()
         );
         Ok(())
     }
@@ -3222,6 +3324,132 @@ mod tests {
             fs::read_to_string(outside.join("valuable")).expect("outside survives"),
             "keep"
         );
+    }
+
+    fn quarantine_for_sweep(
+        fixture: &Fixture,
+        owner: &str,
+        name: &str,
+        created: u64,
+    ) -> Result<PathBuf> {
+        fixture.directory(name);
+        let operation = allowed_operation(fixture.store().quarantine_at(
+            owner,
+            "prepare-sweep",
+            vec![declared(name)],
+            created,
+        )?);
+        Ok(fixture
+            .external_root
+            .join(&operation.targets[0].quarantine_name))
+    }
+
+    #[test]
+    fn expired_sweep_removes_read_only_directories_once() -> Result<()> {
+        let fixture = Fixture::new(&[], 30);
+        let cache = fixture.directory("runtime/plugins/cache");
+        fs::write(cache.join("entry"), "cached")?;
+        for path in [&cache, &fixture.external_root.join("runtime/plugins")] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o500))?;
+        }
+        let path = quarantine_for_sweep(&fixture, "cleanup-agent", "runtime", 100)?;
+        assert!(path.is_dir());
+        let summary = fixture
+            .store()
+            .purge_expired_for_owner_at("cleanup-agent", "sweep", 130)?;
+        assert_eq!(
+            summary,
+            ExpiredRetentionPurgeSummary {
+                checked: 1,
+                purged: 1,
+                ..Default::default()
+            }
+        );
+        assert!(!path.try_exists()?);
+        let status = fixture.store().status()?;
+        assert_eq!(
+            status.retention_operations[0].targets[0].state,
+            RetentionTargetState::Purged
+        );
+        assert_eq!(
+            fixture
+                .store()
+                .purge_expired_for_owner_at("cleanup-agent", "repeat", 131)?,
+            ExpiredRetentionPurgeSummary::default()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn expired_sweep_skips_future_and_other_owner_operations() -> Result<()> {
+        let fixture = Fixture::new(&[], 30);
+        let future = quarantine_for_sweep(&fixture, "cleanup-agent", "future", 101)?;
+        let other = quarantine_for_sweep(&fixture, "other-agent", "other", 100)?;
+        assert_eq!(
+            fixture
+                .store()
+                .purge_expired_for_owner_at("cleanup-agent", "sweep", 130)?,
+            ExpiredRetentionPurgeSummary::default()
+        );
+        assert!(future.is_dir() && other.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn expired_sweep_continues_after_active_claim_denial() -> Result<()> {
+        let fixture = Fixture::new(&[], 30);
+        let blocked = quarantine_for_sweep(&fixture, "cleanup-agent", "blocked", 100)?;
+        let eligible = quarantine_for_sweep(&fixture, "cleanup-agent", "eligible", 100)?;
+        // Durable validation forbids overlapping claims and reservations. Inject the
+        // conflict only into the first purge's freshly loaded preflight state.
+        PURGE_RECHECK_CLAIM.set(Some(MachineGlobalClaim {
+            token: MachineGlobalClaimToken::new(random_identifier()?)?,
+            owner: "repair-agent".to_string(),
+            targets: vec![coordinate("blocked")],
+        }));
+        let summary = fixture
+            .store()
+            .purge_expired_for_owner_at("cleanup-agent", "sweep", 130)?;
+        assert_eq!(
+            summary,
+            ExpiredRetentionPurgeSummary {
+                checked: 2,
+                purged: 1,
+                denied: 1,
+                failed: 0
+            }
+        );
+        assert!(blocked.is_dir());
+        assert!(!eligible.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_sweep_failed_audit_preserves_permissions_and_continues() -> Result<()> {
+        let fixture = Fixture::new(&[], 30);
+        let cache = fixture.directory("blocked/cache");
+        symlink("missing", cache.join("link"))?;
+        let directory = fs::File::open(&cache)?;
+        directory.set_permissions(fs::Permissions::from_mode(0o500))?;
+        let blocked = quarantine_for_sweep(&fixture, "cleanup-agent", "blocked", 100)?;
+        let eligible = quarantine_for_sweep(&fixture, "cleanup-agent", "eligible", 100)?;
+        let summary = fixture
+            .store()
+            .purge_expired_for_owner_at("cleanup-agent", "sweep", 130)?;
+        assert_eq!(
+            summary,
+            ExpiredRetentionPurgeSummary {
+                checked: 2,
+                purged: 1,
+                denied: 0,
+                failed: 1
+            }
+        );
+        assert_eq!(directory.metadata()?.mode() & 0o777, 0o500);
+        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+        assert!(blocked.is_dir());
+        assert!(!eligible.try_exists()?);
+        Ok(())
     }
 
     #[test]
