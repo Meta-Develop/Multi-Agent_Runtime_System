@@ -6749,3 +6749,246 @@ fn imminent_reset_subscription_prefers_flagship_over_weaker_sibling() -> anyhow:
     );
     Ok(())
 }
+
+fn configured_pool(runtime: &str, kind: Option<PoolKind>, bounded: bool) -> RuntimePoolState {
+    let mut state = pool(runtime, 0);
+    state.pool_reference = Some(pool_reference(runtime));
+    state.pool_kind = kind;
+    state.entitlement_bounded = bounded;
+    state.entitlement_capacity_units = if bounded { 100 } else { 0 };
+    state.entitlement_remaining_units = if bounded { 100 } else { 0 };
+    state.exhaustion_behavior = Some(ExhaustionBehavior::FailClosed);
+    state.observation_source = Some(ConsumptionSource::LocalObserved);
+    state.observation_revision = format!("{runtime}-configured-pool-r1");
+    state
+}
+
+fn same_model_two_pool_input(
+    subscription_runtime: &str,
+    other_runtime: &str,
+    other_pool: RuntimePoolState,
+    model: &str,
+) -> SelectionInput {
+    let mut input = base_input();
+    input.catalogs = vec![
+        catalog(
+            subscription_runtime,
+            "subscription-r1",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[(model, &[ReasoningEffort::High], true)],
+        ),
+        catalog(
+            other_runtime,
+            "other-r1",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[(model, &[ReasoningEffort::High], true)],
+        ),
+    ];
+    input.pools = vec![
+        configured_pool(
+            subscription_runtime,
+            Some(PoolKind::SubscriptionIncluded),
+            true,
+        ),
+        other_pool,
+    ];
+    input.quota_source = Some(pool_reference(subscription_runtime));
+    let template = input
+        .priors
+        .models
+        .iter()
+        .find(|prior| prior.runtime == "codex" && prior.model == model)
+        .expect("template model prior")
+        .clone();
+    for runtime in [subscription_runtime, other_runtime] {
+        let mut prior = template.clone();
+        prior.runtime = runtime.to_string();
+        input.priors.models.push(prior);
+    }
+    input
+}
+
+#[test]
+fn unexhausted_subscription_pool_beats_metered_without_reset_remaining() -> anyhow::Result<()> {
+    let input = same_model_two_pool_input(
+        "zz-subscription",
+        "aa-metered",
+        configured_pool("aa-metered", Some(PoolKind::Metered), false),
+        "gpt-5.6-sol",
+    );
+    let decision = select(&input)?;
+    let choice = decision.choice.as_ref().expect("selectable choice");
+    assert_eq!(choice.candidate.runtime, "zz-subscription");
+    let subscription_score = decision
+        .candidate_set
+        .iter()
+        .find(|entry| entry.candidate.runtime == "zz-subscription")
+        .and_then(|entry| entry.score.as_ref())
+        .expect("subscription score");
+    let metered_score = decision
+        .candidate_set
+        .iter()
+        .find(|entry| entry.candidate.runtime == "aa-metered")
+        .and_then(|entry| entry.score.as_ref())
+        .expect("metered score");
+    assert!(
+        subscription_score.total_score_microunits < metered_score.total_score_microunits,
+        "unexhausted SubscriptionIncluded headroom must discount the execution cost below Metered"
+    );
+    Ok(())
+}
+
+#[test]
+fn exhausted_or_near_exhausted_subscription_shifts_to_metered() -> anyhow::Result<()> {
+    let mut exhausted = same_model_two_pool_input(
+        "zz-subscription",
+        "aa-metered",
+        configured_pool("aa-metered", Some(PoolKind::Metered), false),
+        "gpt-5.6-sol",
+    );
+    let subscription = exhausted
+        .pools
+        .iter_mut()
+        .find(|pool| pool.runtime == "zz-subscription")
+        .expect("subscription pool");
+    subscription.entitlement_remaining_units = 0;
+    subscription.exhausted = true;
+    subscription.exhaustion_behavior = Some(ExhaustionBehavior::Degrade);
+    subscription.authorized_alternatives = vec![pool_reference("aa-metered")];
+    let decision = select(&exhausted)?;
+    assert_eq!(
+        decision
+            .choice
+            .as_ref()
+            .expect("exhausted subscription still leaves a choice")
+            .candidate
+            .runtime,
+        "aa-metered"
+    );
+
+    let mut near_exhausted = same_model_two_pool_input(
+        "zz-subscription",
+        "aa-metered",
+        configured_pool("aa-metered", Some(PoolKind::Metered), false),
+        "gpt-5.6-sol",
+    );
+    near_exhausted
+        .pools
+        .iter_mut()
+        .find(|pool| pool.runtime == "zz-subscription")
+        .expect("subscription pool")
+        .entitlement_remaining_units = 1;
+    let decision = select(&near_exhausted)?;
+    assert_eq!(
+        decision
+            .choice
+            .as_ref()
+            .expect("near-exhaustion still selects")
+            .candidate
+            .runtime,
+        "aa-metered"
+    );
+    let subscription_score = decision
+        .candidate_set
+        .iter()
+        .find(|entry| entry.candidate.runtime == "zz-subscription")
+        .and_then(|entry| entry.score.as_ref())
+        .expect("still-eligible near-exhausted subscription score");
+    let metered_score = decision
+        .candidate_set
+        .iter()
+        .find(|entry| entry.candidate.runtime == "aa-metered")
+        .and_then(|entry| entry.score.as_ref())
+        .expect("metered score");
+    assert!(
+        metered_score.total_score_microunits < subscription_score.total_score_microunits,
+        "near-exhausted subscription scarcity must make the Metered pool cheaper"
+    );
+    Ok(())
+}
+
+#[test]
+fn subscription_wins_exact_score_ties_over_other_pool_kinds() -> anyhow::Result<()> {
+    let mut input = base_input();
+    let runtimes = [
+        (
+            "zz-subscription",
+            Some(PoolKind::SubscriptionIncluded),
+            true,
+        ),
+        ("mm-prepaid", Some(PoolKind::PrepaidCredits), false),
+        ("kk-unspecified", None, true),
+        ("aa-metered", Some(PoolKind::Metered), false),
+    ];
+    input.catalogs = runtimes
+        .iter()
+        .map(|(runtime, _, _)| {
+            catalog(
+                runtime,
+                "tie-r1",
+                "localized_code_change",
+                AuthorityRole::TerminalLeaf,
+                &[("tie-model-sol", &[ReasoningEffort::High], true)],
+            )
+        })
+        .collect();
+    input.pools = runtimes
+        .iter()
+        .map(|(runtime, kind, bounded)| {
+            if kind.is_none() {
+                pool(runtime, 0)
+            } else {
+                configured_pool(runtime, *kind, *bounded)
+            }
+        })
+        .collect();
+    input.quota_source = Some(pool_reference("zz-subscription"));
+    let template = input
+        .priors
+        .models
+        .iter()
+        .find(|prior| prior.runtime == "codex" && prior.model == "gpt-5.6-sol")
+        .expect("template model prior")
+        .clone();
+    for (runtime, _, _) in runtimes {
+        let mut prior = template.clone();
+        prior.runtime = runtime.to_string();
+        prior.model = "tie-model-sol".to_string();
+        prior.api_pricing = None;
+        input.priors.models.push(prior);
+    }
+    let decision = select(&input)?;
+    let eligible_scores = decision
+        .candidate_set
+        .iter()
+        .filter(|entry| entry.eligible)
+        .map(|entry| {
+            entry
+                .score
+                .as_ref()
+                .expect("eligible score")
+                .total_score_microunits
+        })
+        .collect::<Vec<_>>();
+    assert!(eligible_scores.windows(2).all(|pair| pair[0] == pair[1]));
+    assert_eq!(
+        decision
+            .choice
+            .as_ref()
+            .expect("tied choice")
+            .candidate
+            .runtime,
+        "zz-subscription"
+    );
+    assert_eq!(
+        decision
+            .runner_up_scores
+            .iter()
+            .map(|ranked| ranked.candidate.runtime.as_str())
+            .collect::<Vec<_>>(),
+        vec!["mm-prepaid", "kk-unspecified", "aa-metered"]
+    );
+    Ok(())
+}
