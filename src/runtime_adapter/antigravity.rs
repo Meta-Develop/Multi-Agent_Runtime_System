@@ -2243,6 +2243,7 @@ mod tests {
         assert_eq!(mid_summary.reset_remaining_basis_points, None);
         assert!(!mid_summary.exhausted);
         let mid_pool = crate::selection::RuntimePoolState {
+            account_id: None,
             runtime: "antigravity".to_string(),
             admission_open: true,
             pool_reference: None,
@@ -2432,6 +2433,7 @@ mod tests {
         };
         let burndown_bp = |summary: &AntigravityGroupQuotaSummary| {
             crate::selection::expiring_quota_burndown_bp(&crate::selection::RuntimePoolState {
+                account_id: None,
                 runtime: "antigravity".to_string(),
                 admission_open: !summary.exhausted,
                 pool_reference: None,

@@ -1103,6 +1103,7 @@ fn live_catalog_selection_input(
         let catalog_revision = runtime_catalog.revision.clone();
         runtime_catalogs.push(runtime_catalog);
         pools.push(RuntimePoolState {
+            account_id: None,
             runtime: runtime_id.to_string(),
             admission_open: true,
             pool_reference: None,
@@ -1311,6 +1312,7 @@ pub(super) fn select_executable_researcher_codex(
                     .iter()
                     .filter(|effort| !listed.contains(selector_effort_as_str(**effort)))
                     .map(|effort| CandidateKey {
+                        account_id: None,
                         runtime: entry.runtime.clone(),
                         model: model.model.clone(),
                         effort: *effort,
@@ -3593,6 +3595,7 @@ fn debug_override_for_role(
     })?;
     Ok(DebugOverride {
         candidate: CandidateKey {
+            account_id: None,
             runtime: runtime_name(runtime).to_string(),
             model,
             effort,
@@ -6605,7 +6608,7 @@ fn primary_pool_for_selection(
         .context("provider inflight bound does not fit selector pool units")?;
     let admission_bytes = serde_json::to_vec(admission)
         .context("failed to normalize supervisor admission input for selection")?;
-    Ok(RuntimePoolState {
+    Ok(RuntimePoolState { account_id: None,
         runtime: runtime_name.to_string(),
         admission_open: admission.resolved_bound > 0,
         pool_reference: None,
@@ -7057,7 +7060,7 @@ fn pools_for_constructed_catalogs(
                 // Local-auth non-CAM secondaries must never inherit CAM account
                 // observation provenance (`account-observe-sha256:`), which the
                 // local-auth review guard rejects fail-closed.
-                RuntimePoolState {
+                RuntimePoolState { account_id: None,
                     runtime: runtime_catalog.runtime.clone(),
                     admission_open: primary_pool.admission_open,
                     pool_reference: None,
@@ -7299,6 +7302,7 @@ fn live_usage_pool_state(
     let paid_overage = summary.remaining_basis_points == 0 && !summary.exhausted;
     if paid_overage {
         return RuntimePoolState {
+            account_id: None,
             runtime: runtime.to_string(),
             admission_open: admission.resolved_bound > 0,
             pool_reference: None,
@@ -7320,6 +7324,7 @@ fn live_usage_pool_state(
         };
     }
     RuntimePoolState {
+        account_id: None,
         runtime: runtime.to_string(),
         admission_open: admission.resolved_bound > 0 && !summary.exhausted,
         pool_reference: None,
@@ -8064,6 +8069,7 @@ impl LiveSwitchCostSession {
                     };
                     evidence.push(CandidateSwitchCostEvidence {
                         candidate: CandidateKey {
+                            account_id: None,
                             runtime: catalog.runtime.clone(),
                             model: listed.model.clone(),
                             effort: *effort,
@@ -8394,6 +8400,7 @@ fn live_router_candidates(input: &SelectionInput) -> Result<Vec<PolicyGraph>> {
         for listed in &catalog.models {
             for effort in &listed.supported_efforts {
                 let key = CandidateKey {
+                    account_id: None,
                     runtime: catalog.runtime.clone(),
                     model: listed.model.clone(),
                     effort: *effort,
@@ -10792,6 +10799,7 @@ pub(super) mod tests {
             .normalized_input
             .signals
             .previous_choice = Some(CandidateKey {
+            account_id: None,
             runtime: "codex".to_string(),
             model: "tampered-chain".to_string(),
             effort: SelectorEffort::Low,
@@ -12031,6 +12039,7 @@ pub(super) mod tests {
             })
         })?;
         let requested = CandidateKey {
+            account_id: None,
             runtime: runtime_name(SupervisorRuntime::Codex).to_string(),
             model: prior.model.clone(),
             effort: SelectorEffort::High,
@@ -13897,6 +13906,7 @@ pub(super) mod tests {
             },
             debug_override: Some(DebugOverride {
                 candidate: CandidateKey {
+                    account_id: None,
                     runtime: "grok".to_string(),
                     model: "grok-4.7".to_string(),
                     effort: SelectorEffort::Xhigh,
@@ -15386,6 +15396,7 @@ pub(super) mod tests {
             .context("worker decision")?;
         let mut input = worker.provenance.normalized_input.clone();
         let previous = crate::selection::CandidateKey {
+            account_id: None,
             runtime: "codex".to_string(),
             model: "gpt-5.6-sol".to_string(),
             effort: crate::selection::ReasoningEffort::High,
@@ -19482,6 +19493,7 @@ pub(super) mod tests {
             // still mark `"deepseek"` forbidden on non-Researcher roles.
             let ds_worker_override = DebugOverride {
                 candidate: CandidateKey {
+                    account_id: None,
                     runtime: "deepseek".into(),
                     model: "deepseek-v4-1-flash-quota".into(),
                     effort: SelectorEffort::High,
@@ -19619,6 +19631,7 @@ pub(super) mod tests {
             };
             let codex_worker_override = DebugOverride {
                 candidate: CandidateKey {
+                    account_id: None,
                     runtime: "codex".into(),
                     model: FRONTIER_PROFILE_MODEL.into(),
                     effort: SelectorEffort::High,
