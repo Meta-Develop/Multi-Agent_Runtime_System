@@ -20136,6 +20136,10 @@
                                       "minimum": 0,
                                       "type": "integer"
                                     },
+                                    "expiring_quota_burndown_discount_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
                                     "human_review_adjustment_microunits": {
                                       "minimum": 0,
                                       "type": "integer"

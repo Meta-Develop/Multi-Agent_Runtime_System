@@ -1875,8 +1875,16 @@ fn evaluate_loaded_policy_candidate(
             ],
             "loaded routing objective",
         )?;
-        let legacy_baseline_score_microunits =
+        let after_audit_microunits =
             raw_baseline_score_microunits.saturating_sub(cross_family_audit_discount_microunits);
+        let burndown_bp = expiring_quota_burndown_bp(pool)?;
+        let expiring_quota_burndown_discount_microunits = scale_basis_points(
+            after_audit_microunits,
+            burndown_bp,
+            "expiring-quota burn-down discount",
+        )?;
+        let legacy_baseline_score_microunits =
+            after_audit_microunits.saturating_sub(expiring_quota_burndown_discount_microunits);
         let total = checked_sum_costs(
             [
                 legacy_baseline_score_microunits,
@@ -1899,6 +1907,7 @@ fn evaluate_loaded_policy_candidate(
             degrade_cost_microunits: effort_penalty,
             trait_risk_cost_microunits,
             cross_family_audit_discount_microunits,
+            expiring_quota_burndown_discount_microunits,
             switch_transition: switch.estimate.class,
             switch_cost_origin: switch.origin,
             switch_cost_estimate: switch.estimate,
@@ -2371,8 +2380,16 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         ],
         "total candidate score",
     )?;
-    let legacy_baseline_score_microunits =
+    let after_audit_microunits =
         raw_baseline_score_microunits.saturating_sub(cross_family_audit_discount_microunits);
+    let burndown_bp = expiring_quota_burndown_bp(pool)?;
+    let expiring_quota_burndown_discount_microunits = scale_basis_points(
+        after_audit_microunits,
+        burndown_bp,
+        "expiring-quota burn-down discount",
+    )?;
+    let legacy_baseline_score_microunits =
+        after_audit_microunits.saturating_sub(expiring_quota_burndown_discount_microunits);
     let retry_rework_cost_proxy_microunits = checked_sum_costs(
         [
             expected_retry_rework_cost_per_accepted_task_microunits,
@@ -2421,6 +2438,7 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         degrade_cost_microunits,
         trait_risk_cost_microunits,
         cross_family_audit_discount_microunits,
+        expiring_quota_burndown_discount_microunits,
         switch_transition,
         switch_cost_origin: switch.origin,
         switch_cost_estimate: switch.estimate,
@@ -2546,8 +2564,9 @@ fn automatic_choice(
         if let Some(candidate) = eligible
             .filter(|candidate| candidate.strong_gate_fallback)
             .max_by(|left, right| {
-                prior_strength(input, left)
-                    .cmp(&prior_strength(input, right))
+                strong_gate_burndown_tier(input, left)
+                    .cmp(&strong_gate_burndown_tier(input, right))
+                    .then_with(|| prior_strength(input, left).cmp(&prior_strength(input, right)))
                     .then_with(|| {
                         billing_pool_preference_rank(input, &right.candidate)
                             .cmp(&billing_pool_preference_rank(input, &left.candidate))
@@ -2766,6 +2785,27 @@ fn prior_strength(input: &SelectionInput, candidate: &CandidateEvaluation) -> u1
         })
         .map(|prior| prior.strength_rank)
         .unwrap_or_default()
+}
+
+/// Minimum prior `strength_rank` for a candidate to be promoted by the
+/// expiring-quota burn-down tier under a frontier/strong gate.
+const FRONTIER_STRONG_GATE_BURNDOWN_MIN_STRENGTH_RANK: u16 = 45;
+
+fn strong_gate_burndown_tier(input: &SelectionInput, candidate: &CandidateEvaluation) -> u8 {
+    if prior_strength(input, candidate) < FRONTIER_STRONG_GATE_BURNDOWN_MIN_STRENGTH_RANK {
+        return 0;
+    }
+    let Some(pool) = input
+        .pools
+        .iter()
+        .find(|pool| pool.runtime == candidate.candidate.runtime)
+    else {
+        return 0;
+    };
+    match expiring_quota_burndown_bp(pool) {
+        Ok(bp) if bp >= 5_000 => 1,
+        _ => 0,
+    }
 }
 
 fn ledger_summary(
@@ -3390,6 +3430,40 @@ pub(super) fn effective_entitlement_scarcity_bp(
         }
         _ => raw_scarcity_bp,
     })
+}
+
+pub(crate) fn expiring_quota_burndown_bp(pool: &RuntimePoolState) -> Result<u16, SelectionError> {
+    if !is_windowed_subscription_pool(pool)
+        || pool.exhausted
+        || (pool.entitlement_bounded && pool.entitlement_remaining_units == 0)
+    {
+        return Ok(0);
+    }
+    let Some(reset_remaining_bp) = pool.reset_remaining_basis_points else {
+        return Ok(0);
+    };
+    let reset_bp = reset_remaining_bp.min(10_000);
+    let pressure_rem_bp = 10_000u16.saturating_sub(pool.pool_pressure_basis_points.min(10_000));
+    let remaining_quota_bp = if pool.entitlement_bounded && pool.entitlement_capacity_units > 0 {
+        if pool.entitlement_remaining_units > pool.entitlement_capacity_units {
+            return invalid("remaining entitlement exceeds capacity while scoring");
+        }
+        let entitlement_rem_bp = ((u128::from(pool.entitlement_remaining_units) * 10_000)
+            / u128::from(pool.entitlement_capacity_units))
+        .min(10_000) as u16;
+        entitlement_rem_bp.min(pressure_rem_bp)
+    } else {
+        pressure_rem_bp
+    };
+    let surplus_bp = remaining_quota_bp.saturating_sub(reset_bp);
+    if surplus_bp == 0 {
+        return Ok(0);
+    }
+    let imminence_bp = 10_000u16.saturating_sub(reset_bp);
+    let burn_rate_pressure_bp =
+        ((u128::from(surplus_bp) * 10_000) / u128::from(reset_bp.max(500))).min(10_000);
+    let raw_burndown_bp = ((burn_rate_pressure_bp * u128::from(imminence_bp)) / 10_000).min(10_000);
+    Ok(((raw_burndown_bp * 8_500) / 10_000).min(8_500) as u16)
 }
 
 fn expected_cost_per_accepted(

@@ -378,6 +378,377 @@ pub fn discover_claude_model_catalog_from_config_dir(
     Ok(freshest)
 }
 
+const MAX_CLAUDE_USAGE_BYTES: usize = 64 * 1024;
+#[cfg(unix)]
+const MAX_CLAUDE_CREDENTIALS_BYTES: usize = 64 * 1024;
+const CLAUDE_USAGE_CRITICAL_REMAINING_BP: u16 = 1_000;
+#[cfg(all(unix, not(test)))]
+const CLAUDE_OAUTH_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+#[cfg(all(unix, not(test)))]
+const CLAUDE_USAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// One Claude Code subscription usage window (`five_hour` or `seven_day`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClaudeUsageWindow {
+    pub id: String,
+    pub window_seconds: i64,
+    pub remaining_basis_points: u16,
+    pub reset_time: Option<String>,
+}
+
+/// Immutable snapshot of one successful `GET /api/oauth/usage` observation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClaudeUsageObservation {
+    pub windows: Vec<ClaudeUsageWindow>,
+    pub extra_usage_enabled: bool,
+    pub source_sha256: String,
+    pub observed_at_unix_millis: u64,
+}
+
+/// Summarized active subscription quota state at a point in time.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClaudeQuotaSummary {
+    pub remaining_basis_points: u16,
+    pub pressure_basis_points: u16,
+    pub reset_remaining_basis_points: Option<u16>,
+    pub exhausted: bool,
+}
+
+fn parse_claude_usage_window(
+    root: &Value,
+    id: &str,
+    window_seconds: i64,
+) -> anyhow::Result<Option<ClaudeUsageWindow>> {
+    let Some(raw) = root.get(id).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let object = raw
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("Claude Code usage window {id} must be a JSON object"))?;
+    let utilization = object
+        .get("utilization_precise")
+        .and_then(Value::as_f64)
+        .or_else(|| object.get("utilization").and_then(Value::as_f64))
+        .ok_or_else(|| {
+            anyhow::anyhow!("Claude Code usage window {id} has no numeric utilization")
+        })?;
+    if !utilization.is_finite() || utilization < 0.0 {
+        anyhow::bail!("Claude Code usage window {id} utilization is out of range");
+    }
+    // An overspent window (> 100%) is exhausted, not malformed.
+    let used_bp = (utilization.min(100.0) * 100.0).round() as u16;
+    let reset_time = object
+        .get("resets_at")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Ok(Some(ClaudeUsageWindow {
+        id: id.to_owned(),
+        window_seconds,
+        remaining_basis_points: 10_000_u16.saturating_sub(used_bp),
+        reset_time,
+    }))
+}
+
+/// Parse one Claude Code `GET /api/oauth/usage` response body via bounded validation.
+pub fn parse_claude_oauth_usage_response(
+    bytes: &[u8],
+    observed_at_unix_millis: u64,
+) -> anyhow::Result<ClaudeUsageObservation> {
+    if observed_at_unix_millis == 0 {
+        anyhow::bail!("Claude Code usage observation requires a non-zero timestamp");
+    }
+    if bytes.is_empty() {
+        anyhow::bail!("Claude Code usage response is empty");
+    }
+    if bytes.len() > MAX_CLAUDE_USAGE_BYTES {
+        anyhow::bail!("Claude Code usage response exceeds {MAX_CLAUDE_USAGE_BYTES} bytes");
+    }
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        anyhow::bail!("Claude Code usage response must be a JSON object");
+    }
+    let root: Value = serde_json::from_slice(bytes)
+        .map_err(|error| anyhow::anyhow!("failed to parse Claude Code usage JSON: {error}"))?;
+    let mut windows = Vec::new();
+    for (id, window_seconds) in [("five_hour", 18_000_i64), ("seven_day", 604_800_i64)] {
+        if let Some(window) = parse_claude_usage_window(&root, id, window_seconds)? {
+            windows.push(window);
+        }
+    }
+    if windows.is_empty() {
+        anyhow::bail!("Claude Code usage response contains no subscription windows");
+    }
+    let extra_usage_enabled = root
+        .get("extra_usage")
+        .and_then(|value| value.get("is_enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(ClaudeUsageObservation {
+        windows,
+        extra_usage_enabled,
+        source_sha256: crate::artifacts::state_auth::sha256_hex(bytes),
+        observed_at_unix_millis,
+    })
+}
+
+impl ClaudeUsageObservation {
+    /// Summarize the active subscription quota at `now_unix_secs`.
+    pub fn summary_at(&self, now_unix_secs: i64) -> Option<ClaudeQuotaSummary> {
+        use std::cmp::Reverse;
+
+        struct Active<'a> {
+            id: &'a str,
+            window_seconds: i64,
+            remaining_bp: u16,
+            reset_secs: Option<i64>,
+            reset_bp: Option<u16>,
+        }
+
+        let mut active = Vec::new();
+        let mut max_expired_window_secs: Option<i64> = None;
+        for window in &self.windows {
+            let reset_secs = window
+                .reset_time
+                .as_deref()
+                .and_then(super::antigravity::parse_rfc3339_unix_seconds);
+            if reset_secs.is_some_and(|reset| reset <= now_unix_secs) {
+                max_expired_window_secs = Some(
+                    max_expired_window_secs
+                        .map_or(window.window_seconds, |cur| cur.max(window.window_seconds)),
+                );
+                continue;
+            }
+            let reset_bp = reset_secs.and_then(|reset| {
+                if window.window_seconds <= 0 {
+                    return None;
+                }
+                let remaining = reset.saturating_sub(now_unix_secs).max(0);
+                let ratio = (remaining as f64 / window.window_seconds as f64) * 10_000.0;
+                ratio
+                    .is_finite()
+                    .then_some(ratio.round().clamp(0.0, 10_000.0) as u16)
+            });
+            active.push(Active {
+                id: window.id.as_str(),
+                window_seconds: window.window_seconds,
+                remaining_bp: window.remaining_basis_points.min(10_000),
+                reset_secs,
+                reset_bp,
+            });
+        }
+        if active.is_empty() {
+            return None;
+        }
+
+        if !self.extra_usage_enabled {
+            if let Some(latest_exhausted) = active
+                .iter()
+                .filter(|window| window.remaining_bp == 0)
+                .max_by_key(|window| (window.reset_secs.unwrap_or(i64::MAX), window.id))
+            {
+                return Some(ClaudeQuotaSummary {
+                    remaining_basis_points: 0,
+                    pressure_basis_points: 10_000,
+                    reset_remaining_basis_points: latest_exhausted.reset_bp,
+                    exhausted: true,
+                });
+            }
+        }
+
+        let longest = active.iter().max_by_key(|window| {
+            (
+                window.window_seconds,
+                window.reset_bp.unwrap_or(u16::MAX),
+                window.id,
+            )
+        })?;
+        let tightest = active.iter().min_by_key(|window| {
+            (
+                window.remaining_bp,
+                Reverse(window.reset_bp.unwrap_or(u16::MAX)),
+                Reverse(window.window_seconds),
+                window.id,
+            )
+        })?;
+        let longer_window_expired =
+            max_expired_window_secs.is_some_and(|expired| expired > longest.window_seconds);
+        let reset_bp = if longer_window_expired {
+            // The renewed pace of an expired longer window is unknown; never let
+            // the shorter window trigger burn-down against a freshly renewed week.
+            None
+        } else if tightest.remaining_bp < CLAUDE_USAGE_CRITICAL_REMAINING_BP {
+            tightest
+                .reset_bp
+                .zip(longest.reset_bp)
+                .map(|(tight, long)| tight.max(long))
+        } else {
+            longest.reset_bp
+        };
+        Some(ClaudeQuotaSummary {
+            remaining_basis_points: tightest.remaining_bp,
+            pressure_basis_points: 10_000_u16.saturating_sub(tightest.remaining_bp),
+            reset_remaining_basis_points: reset_bp,
+            exhausted: false,
+        })
+    }
+}
+
+/// Extract a non-expired OAuth access token from `.credentials.json` bytes.
+/// Returns `None` on any parse problem or when `expiresAt` has already passed.
+#[cfg(unix)]
+fn claude_oauth_access_token_from_credentials(
+    bytes: &[u8],
+    observed_at_unix_millis: u64,
+) -> Option<zeroize::Zeroizing<String>> {
+    #[derive(Deserialize)]
+    struct Credentials {
+        #[serde(rename = "claudeAiOauth")]
+        oauth: Option<OAuth>,
+    }
+    #[derive(Deserialize)]
+    struct OAuth {
+        #[serde(rename = "accessToken")]
+        access_token: Option<String>,
+        #[serde(rename = "expiresAt")]
+        expires_at: Option<Number>,
+    }
+    let credentials: Credentials = serde_json::from_slice(bytes).ok()?;
+    let oauth = credentials.oauth?;
+    let token = zeroize::Zeroizing::new(oauth.access_token?);
+    if let Some(expires_at) = oauth.expires_at.and_then(|number| {
+        number
+            .as_u64()
+            .or_else(|| number.as_f64().map(|f| f as u64))
+    }) {
+        if expires_at <= observed_at_unix_millis {
+            return None;
+        }
+    }
+    let trimmed = token.trim();
+    if trimmed.is_empty()
+        || trimmed.len() != token.len()
+        || token.bytes().any(|b| b.is_ascii_control())
+    {
+        return None;
+    }
+    Some(token)
+}
+
+#[cfg(unix)]
+fn read_claude_oauth_access_token(
+    config_dir: &Path,
+    observed_at_unix_millis: u64,
+) -> Option<zeroize::Zeroizing<String>> {
+    use std::io::Read;
+
+    let path = config_dir.join(".credentials.json");
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() as usize > MAX_CLAUDE_CREDENTIALS_BYTES
+    {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = options.open(&path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    file.take((MAX_CLAUDE_CREDENTIALS_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_CLAUDE_CREDENTIALS_BYTES {
+        return None;
+    }
+    claude_oauth_access_token_from_credentials(&bytes, observed_at_unix_millis)
+}
+
+/// Offline builds of the test harness never touch the network.
+#[cfg(all(unix, test))]
+fn fetch_claude_oauth_usage(_token: zeroize::Zeroizing<String>) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(all(unix, not(test)))]
+fn fetch_claude_oauth_usage(token: zeroize::Zeroizing<String>) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("claude-usage-probe".into())
+        .spawn(move || {
+            let result = (|| -> Option<Vec<u8>> {
+                let client = reqwest::blocking::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .timeout(CLAUDE_USAGE_TIMEOUT)
+                    .build()
+                    .ok()?;
+                let authorization = zeroize::Zeroizing::new(format!("Bearer {}", &*token));
+                let mut header =
+                    reqwest::header::HeaderValue::from_str(authorization.as_str()).ok()?;
+                header.set_sensitive(true);
+                let response = client
+                    .get(CLAUDE_OAUTH_USAGE_URL)
+                    .header(reqwest::header::AUTHORIZATION, header)
+                    .header("anthropic-beta", "oauth-2025-04-20")
+                    .header(reqwest::header::ACCEPT, "application/json")
+                    .send()
+                    .ok()?;
+                if response.status() != reqwest::StatusCode::OK {
+                    return None;
+                }
+                let mut body = Vec::new();
+                response
+                    .take((MAX_CLAUDE_USAGE_BYTES + 1) as u64)
+                    .read_to_end(&mut body)
+                    .ok()?;
+                (body.len() <= MAX_CLAUDE_USAGE_BYTES).then_some(body)
+            })();
+            let _ = tx.send(result);
+        })
+        .ok()?;
+    rx.recv_timeout(CLAUDE_USAGE_TIMEOUT + std::time::Duration::from_secs(1))
+        .ok()
+        .flatten()
+}
+
+/// Observe live Claude Code subscription usage using the local OAuth credentials.
+/// Every failure (missing/expired credentials, network, HTTP, parse) is fail-safe `Ok(None)`.
+#[cfg(unix)]
+pub fn discover_claude_live_usage_from_config_dir(
+    config_dir: &Path,
+    observed_at_unix_millis: u64,
+) -> anyhow::Result<Option<ClaudeUsageObservation>> {
+    let Some(token) = read_claude_oauth_access_token(config_dir, observed_at_unix_millis) else {
+        return Ok(None);
+    };
+    let Some(body) = fetch_claude_oauth_usage(token) else {
+        return Ok(None);
+    };
+    Ok(parse_claude_oauth_usage_response(&body, observed_at_unix_millis).ok())
+}
+
+/// Non-Unix builds have no live usage probe and never observe usage.
+#[cfg(not(unix))]
+pub fn discover_claude_live_usage_from_config_dir(
+    _config_dir: &Path,
+    observed_at_unix_millis: u64,
+) -> anyhow::Result<Option<ClaudeUsageObservation>> {
+    if observed_at_unix_millis == 0 {
+        anyhow::bail!("Claude Code usage observation requires a non-zero timestamp");
+    }
+    Ok(None)
+}
+
 /// Validates that a Claude model identifier is syntactically safe for argv
 /// and broker binding without hardcoding a single model slug. Rejects
 /// surrounding whitespace so argv and broker model identity match byte-for-byte.
@@ -4134,6 +4505,241 @@ mod stream_regressions;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    mod claude_live_usage {
+        use super::*;
+        use crate::runtime_adapter::antigravity::parse_rfc3339_unix_seconds;
+
+        fn now() -> i64 {
+            parse_rfc3339_unix_seconds("2026-12-27T15:00:00+00:00").unwrap()
+        }
+
+        fn usage_json(
+            five: Option<(f64, &str)>,
+            seven: Option<(f64, &str)>,
+            extra: bool,
+        ) -> Vec<u8> {
+            let window = |entry: Option<(f64, &str)>| match entry {
+                Some((used, reset)) => {
+                    json!({"utilization": used.round(), "utilization_precise": used, "resets_at": reset})
+                }
+                None => Value::Null,
+            };
+            serde_json::to_vec(&json!({
+                "five_hour": window(five),
+                "seven_day": window(seven),
+                "seven_day_opus": null,
+                "seven_day_sonnet": null,
+                "extra_usage": {"is_enabled": extra, "monthly_limit": null, "used_credits": null, "utilization": null}
+            }))
+            .unwrap()
+        }
+
+        #[test]
+        fn parses_real_observed_payload_and_summarizes() {
+            let bytes = br#"{"five_hour":{"utilization":11.0,"utilization_precise":10.2,"resets_at":"2026-12-27T18:00:00+00:00"},"seven_day":{"utilization":61.0,"utilization_precise":60.8,"resets_at":"2026-12-31T10:00:00+00:00"},"seven_day_opus":null,"seven_day_sonnet":null,"extra_usage":{"is_enabled":false,"monthly_limit":null,"used_credits":null,"utilization":null}}"#;
+            let obs = parse_claude_oauth_usage_response(bytes, 42).unwrap();
+            assert_eq!(obs.windows.len(), 2);
+            assert_eq!(obs.windows[0].id, "five_hour");
+            assert_eq!(obs.windows[0].window_seconds, 18_000);
+            assert_eq!(obs.windows[0].remaining_basis_points, 8_980);
+            assert_eq!(obs.windows[1].id, "seven_day");
+            assert_eq!(obs.windows[1].window_seconds, 604_800);
+            assert_eq!(obs.windows[1].remaining_basis_points, 3_920);
+            assert!(!obs.extra_usage_enabled);
+            assert_eq!(obs.observed_at_unix_millis, 42);
+            assert_eq!(obs.source_sha256.len(), 64);
+            let summary = obs.summary_at(now()).unwrap();
+            assert_eq!(summary.remaining_basis_points, 3_920);
+            assert_eq!(summary.pressure_basis_points, 6_080);
+            assert_eq!(summary.reset_remaining_basis_points, Some(5_417));
+            assert!(!summary.exhausted);
+            // Fallback to coarse `utilization` when no precise value is present.
+            let coarse = parse_claude_oauth_usage_response(
+                br#"{"five_hour":{"utilization":11.0,"resets_at":" "}}"#,
+                1,
+            )
+            .unwrap();
+            assert_eq!(coarse.windows[0].remaining_basis_points, 8_900);
+            assert_eq!(coarse.windows[0].reset_time, None);
+        }
+
+        #[test]
+        fn scarce_week_anchors_to_seven_day_with_no_burn_down() {
+            let bytes = usage_json(
+                Some((10.0, "2026-12-27T16:00:00Z")),
+                Some((85.0, "2027-01-02T22:12:00Z")),
+                false,
+            );
+            let summary = parse_claude_oauth_usage_response(&bytes, 1)
+                .unwrap()
+                .summary_at(now())
+                .unwrap();
+            assert_eq!(summary.remaining_basis_points, 1_500);
+            assert_eq!(summary.reset_remaining_basis_points, Some(9_000));
+            assert!(!summary.exhausted);
+        }
+
+        #[test]
+        fn expiring_week_with_fresh_five_hour_burns_down() {
+            let bytes = usage_json(
+                Some((10.0, "2026-12-27T18:00:00Z")),
+                Some((64.0, "2026-12-27T16:40:48Z")),
+                false,
+            );
+            let summary = parse_claude_oauth_usage_response(&bytes, 1)
+                .unwrap()
+                .summary_at(now())
+                .unwrap();
+            assert_eq!(summary.remaining_basis_points, 3_600);
+            assert_eq!(summary.pressure_basis_points, 6_400);
+            assert_eq!(summary.reset_remaining_basis_points, Some(100));
+        }
+
+        #[test]
+        fn expired_week_never_lets_five_hour_trigger_burn_down() {
+            let bytes = usage_json(
+                Some((20.0, "2026-12-27T16:00:00Z")),
+                Some((64.0, "2026-12-27T14:59:00Z")),
+                false,
+            );
+            let obs = parse_claude_oauth_usage_response(&bytes, 1).unwrap();
+            let summary = obs.summary_at(now()).unwrap();
+            assert_eq!(summary.remaining_basis_points, 8_000);
+            assert_eq!(summary.reset_remaining_basis_points, None);
+            assert!(!summary.exhausted);
+            // Everything expired -> no summary.
+            assert_eq!(obs.summary_at(now() + 86_400), None);
+        }
+
+        #[test]
+        fn exhausted_week_depends_on_extra_usage() {
+            let reset = "2026-12-31T10:00:00Z";
+            let off = parse_claude_oauth_usage_response(
+                &usage_json(
+                    Some((10.0, "2026-12-27T18:00:00Z")),
+                    Some((100.0, reset)),
+                    false,
+                ),
+                1,
+            )
+            .unwrap()
+            .summary_at(now())
+            .unwrap();
+            assert_eq!(
+                off,
+                ClaudeQuotaSummary {
+                    remaining_basis_points: 0,
+                    pressure_basis_points: 10_000,
+                    reset_remaining_basis_points: Some(5_417),
+                    exhausted: true,
+                }
+            );
+            let on = parse_claude_oauth_usage_response(
+                &usage_json(
+                    Some((10.0, "2026-12-27T18:00:00Z")),
+                    Some((100.0, reset)),
+                    true,
+                ),
+                1,
+            )
+            .unwrap();
+            assert!(on.extra_usage_enabled);
+            let on = on.summary_at(now()).unwrap();
+            assert_eq!(on.remaining_basis_points, 0);
+            assert_eq!(on.pressure_basis_points, 10_000);
+            assert!(!on.exhausted);
+        }
+
+        #[test]
+        fn rejects_malformed_out_of_range_and_oversized_payloads() {
+            let ok = br#"{"five_hour":{"utilization":1.0}}"#;
+            assert!(parse_claude_oauth_usage_response(ok, 0).is_err());
+            assert!(parse_claude_oauth_usage_response(b"", 1).is_err());
+            assert!(parse_claude_oauth_usage_response(b"[1]", 1).is_err());
+            assert!(parse_claude_oauth_usage_response(b"{not json", 1).is_err());
+            assert!(parse_claude_oauth_usage_response(b"{}", 1).is_err());
+            assert!(parse_claude_oauth_usage_response(
+                br#"{"five_hour":null,"seven_day":null}"#,
+                1
+            )
+            .is_err());
+            let clamped =
+                parse_claude_oauth_usage_response(br#"{"five_hour":{"utilization":100.5}}"#, 1)
+                    .unwrap();
+            assert_eq!(clamped.windows[0].remaining_basis_points, 0);
+            assert!(
+                parse_claude_oauth_usage_response(br#"{"five_hour":{"utilization":NaN}}"#, 1)
+                    .is_err()
+            );
+            assert!(
+                parse_claude_oauth_usage_response(br#"{"seven_day":{"utilization":-1.0}}"#, 1)
+                    .is_err()
+            );
+            assert!(parse_claude_oauth_usage_response(br#"{"seven_day":{}}"#, 1).is_err());
+            assert!(parse_claude_oauth_usage_response(br#"{"seven_day":[]}"#, 1).is_err());
+            let mut oversized = br#"{"five_hour":{"utilization":1.0},"pad":""#.to_vec();
+            oversized.extend(std::iter::repeat_n(b'a', MAX_CLAUDE_USAGE_BYTES));
+            oversized.extend_from_slice(b"\"}");
+            assert!(parse_claude_oauth_usage_response(&oversized, 1).is_err());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn credentials_gate_is_offline_and_fail_safe() {
+            let dir = tempfile::tempdir().unwrap();
+            // Missing file.
+            assert_eq!(
+                discover_claude_live_usage_from_config_dir(dir.path(), 2_000).unwrap(),
+                None
+            );
+            let creds = dir.path().join(".credentials.json");
+            std::fs::write(
+                &creds,
+                r#"{"claudeAiOauth":{"accessToken":"secret-token","expiresAt":1000}}"#,
+            )
+            .unwrap();
+            // Expired -> no token, no network.
+            assert!(read_claude_oauth_access_token(dir.path(), 2_000).is_none());
+            assert_eq!(
+                discover_claude_live_usage_from_config_dir(dir.path(), 2_000).unwrap(),
+                None
+            );
+            // Unexpired -> token extracted; test builds never reach the network.
+            let token = read_claude_oauth_access_token(dir.path(), 500).unwrap();
+            assert_eq!(token.as_str(), "secret-token");
+            assert_eq!(
+                discover_claude_live_usage_from_config_dir(dir.path(), 500).unwrap(),
+                None
+            );
+            // Malformed / tokenless credentials.
+            assert!(claude_oauth_access_token_from_credentials(b"{", 1).is_none());
+            assert!(
+                claude_oauth_access_token_from_credentials(br#"{"claudeAiOauth":{}}"#, 1).is_none()
+            );
+            assert!(claude_oauth_access_token_from_credentials(
+                br#"{"claudeAiOauth":{"accessToken":" "}}"#,
+                1
+            )
+            .is_none());
+            // No expiry field is accepted.
+            assert!(claude_oauth_access_token_from_credentials(
+                br#"{"claudeAiOauth":{"accessToken":"t"}}"#,
+                1
+            )
+            .is_some());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn credentials_symlink_is_not_followed() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("real.json");
+            std::fs::write(&target, r#"{"claudeAiOauth":{"accessToken":"t"}}"#).unwrap();
+            std::os::unix::fs::symlink(&target, dir.path().join(".credentials.json")).unwrap();
+            assert!(read_claude_oauth_access_token(dir.path(), 1).is_none());
+        }
+    }
 
     fn line(value: Value) -> String {
         serde_json::to_string(&value).unwrap()

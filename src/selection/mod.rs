@@ -30,6 +30,9 @@ pub use selector::{
 pub use types::*;
 
 #[cfg(test)]
+pub(crate) use selector::expiring_quota_burndown_bp;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

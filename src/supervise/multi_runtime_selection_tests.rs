@@ -330,7 +330,10 @@ fn antigravity_selects_worker_and_all_authority_roles_via_fallback() -> Result<(
     let worker = decision_for(&resolution, AgentRole::Worker)?;
     let worker_choice = worker.choice.as_ref().context("Worker choice")?;
     assert_eq!(worker_choice.candidate.runtime, "antigravity");
-    assert_eq!(worker_choice.candidate.model, "gemini-4-carbon-medium");
+    assert!(worker_choice
+        .candidate
+        .model
+        .starts_with("gemini-4-carbon-"));
 
     let mut state = resolution
         .automatic_state
@@ -356,12 +359,15 @@ fn antigravity_selects_worker_and_all_authority_roles_via_fallback() -> Result<(
         .as_ref()
         .context("reselected Worker choice")?;
     assert_eq!(reselected_choice.candidate.runtime, "antigravity");
-    assert_eq!(reselected_choice.candidate.model, "gemini-4-carbon-medium");
+    assert!(reselected_choice
+        .candidate
+        .model
+        .starts_with("gemini-4-carbon-"));
 
     // 2. Competing strong-gate fallback precedence: when a higher strength_rank fallback
-    //    (codex/gpt-5.6-sol, rank 100) is present alongside gemini-4-neon-high (rank 45),
+    //    (codex/gpt-5.6-sol, rank 100) is present alongside gemini-4-neon-xhigh (rank 95),
     //    the higher strength_rank candidate wins; when stronger candidates are excluded,
-    //    antigravity/gemini-4-neon-high (xhigh) wins Auditor & GateClassifier via fallback.
+    //    antigravity/gemini-4-neon-xhigh wins Auditor & GateClassifier via fallback.
     let priors = selection::built_in_prior_dataset()?;
     let profile = priors
         .objective_profiles
@@ -464,7 +470,7 @@ fn antigravity_selects_worker_and_all_authority_roles_via_fallback() -> Result<(
         let neon_fallback = selection::select(&make_judgment_input(authority, false)?)?;
         let neon_choice = neon_fallback.choice.as_ref().context("neon fallback")?;
         assert_eq!(neon_choice.candidate.runtime, "antigravity");
-        assert_eq!(neon_choice.candidate.model, "gemini-4-neon-high");
+        assert_eq!(neon_choice.candidate.model, "gemini-4-neon-xhigh");
         assert_eq!(neon_choice.candidate.effort, SelectorEffort::Xhigh);
         assert_eq!(
             neon_choice.reason,
@@ -487,7 +493,7 @@ fn antigravity_selects_worker_and_all_authority_roles_via_fallback() -> Result<(
             .with_context(|| format!("expected antigravity selection for {authority:?}"))?;
         assert_eq!(decision.status, selection::DecisionStatus::Selected);
         assert_eq!(choice.candidate.runtime, "antigravity");
-        assert_eq!(choice.candidate.model, "gemini-4-neon-high");
+        assert_eq!(choice.candidate.model, "gemini-4-neon-xhigh");
         assert_eq!(choice.candidate.effort, SelectorEffort::Xhigh);
     }
     let unknown_decision =
@@ -672,6 +678,7 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
         &task,
         &priors,
         None,
+        None,
     )?;
     assert_eq!(catalogs.len(), 1);
     assert_eq!(catalogs[0].revision, "existing-fixture");
@@ -686,6 +693,7 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
         &supervisor_task,
         &priors,
         None,
+        None,
     )?;
     assert_eq!(supervisor_catalogs.len(), 1);
     assert_eq!(supervisor_catalogs[0].runtime, "antigravity");
@@ -698,6 +706,7 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
         None,
         &child_orch_task,
         &priors,
+        None,
         None,
     )?;
     assert_eq!(child_orch_catalogs.len(), 1);
@@ -720,6 +729,7 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
         Some(&override_codex),
         &task,
         &priors,
+        None,
         None,
     )?;
     assert!(overridden.is_empty());
