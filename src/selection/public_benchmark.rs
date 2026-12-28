@@ -578,6 +578,7 @@ impl PriorDataset {
             .filter(|effort| {
                 self.relative_public_prior(
                     &CandidateKey {
+                        account_id: None,
                         runtime: runtime.into(),
                         model: model.into(),
                         effort: *effort,
@@ -653,6 +654,7 @@ pub(crate) mod tests {
             weight_bp: 10_000,
             calibration_only: false,
             reference_lane: Some(CandidateKey {
+                account_id: None,
                 runtime: "codex".into(),
                 model: "synthetic-reference".into(),
                 effort: ReasoningEffort::Low,
@@ -677,6 +679,7 @@ pub(crate) mod tests {
 
     fn key() -> CandidateKey {
         CandidateKey {
+            account_id: None,
             runtime: "codex".into(),
             model: "synthetic-worker".into(),
             effort: ReasoningEffort::Low,
@@ -687,6 +690,7 @@ pub(crate) mod tests {
     fn follow_up_1_missing_candidate_rows_stay_in_public_task_scope() -> anyhow::Result<()> {
         let mut input = input();
         let candidate = CandidateKey {
+            account_id: None,
             runtime: "grok".into(),
             model: "grok-4.7".into(),
             effort: ReasoningEffort::Xhigh,

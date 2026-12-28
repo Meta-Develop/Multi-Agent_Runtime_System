@@ -490,6 +490,11 @@ pub(super) fn load_credential() -> Result<Option<String>> {
     if super::vibe_tests::loopback_fixture_active() {
         return Ok(Some(super::vibe_tests::LOOPBACK_FIXTURE_KEY.to_owned()));
     }
+    // A managed account home always wins: never fall back to the operator key.
+    #[cfg(unix)]
+    if assigned_account_home().is_some() {
+        return Ok(None);
+    }
     let source = match std::env::var_os(CREDENTIAL_FILE_ENV) {
         Some(source) => source,
         None => return Ok(None),
@@ -1318,7 +1323,59 @@ mod oidc_refresh {
 }
 
 #[cfg(unix)]
+thread_local! {
+    /// Managed account `VIBE_HOME` assigned to the launches staged on this thread.
+    static ASSIGNED_ACCOUNT_HOME: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the previously assigned managed account home when dropped.
+#[cfg(unix)]
+#[must_use = "the assignment ends when the guard is dropped"]
+pub(crate) struct AssignedVibeAccountHome {
+    previous: Option<PathBuf>,
+}
+
+#[cfg(unix)]
+impl Drop for AssignedVibeAccountHome {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        ASSIGNED_ACCOUNT_HOME.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+/// Source the staged OIDC session from a managed multi-account `VIBE_HOME`
+/// instead of the ambient `$HOME/.vibe` while the returned guard is alive.
+///
+/// The override is scoped to the calling thread, so concurrent assignments
+/// bound to different accounts never observe each other's home.
+#[cfg(unix)]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+pub(crate) fn assign_managed_account_home(home: &Path) -> Result<AssignedVibeAccountHome> {
+    if !home.is_absolute() {
+        bail!("managed Vibe account home must be an absolute path");
+    }
+    let previous = ASSIGNED_ACCOUNT_HOME.with(|slot| slot.borrow_mut().replace(home.to_path_buf()));
+    Ok(AssignedVibeAccountHome { previous })
+}
+
+#[cfg(unix)]
+fn assigned_account_home() -> Option<PathBuf> {
+    ASSIGNED_ACCOUNT_HOME.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(unix)]
 fn load_oidc_session() -> Result<Option<VibeOidcSession>> {
+    if let Some(home) = assigned_account_home() {
+        // A managed account never falls back to the ambient operator session.
+        #[cfg(test)]
+        return load_oidc_session_from_dir(&home);
+        #[cfg(not(test))]
+        return oidc_refresh::load(&home);
+    }
     if std::env::var_os(CREDENTIAL_FILE_ENV).is_some() {
         return Ok(None);
     }
@@ -1750,7 +1807,13 @@ pub(super) fn apply_environment(
     staging: &VibeStaging,
     environment: &mut BTreeMap<String, String>,
 ) -> Result<()> {
-    let credential = load_credential()?;
+    // A staged OIDC session (always the managed home when one is assigned)
+    // is authoritative: the operator credential file is never consulted.
+    let credential = if staging.oidc_staged {
+        None
+    } else {
+        load_credential()?
+    };
     apply_environment_with_optional_credential(staging, environment, credential.as_deref())
 }
 
@@ -1765,6 +1828,7 @@ pub(super) fn apply_environment_with_optional_credential(
         return apply_environment_with_credential(staging, environment, credential);
     }
     if staging.oidc_staged {
+        environment.remove(CREDENTIAL_ENV);
         return apply_base_environment(staging, environment);
     }
     bail!(
@@ -1875,4 +1939,50 @@ pub(super) fn capture_usage(export: &SecureOutputRoot) -> Result<VibeUsageCaptur
 pub(super) fn capture_report_text(stdout: &[u8]) -> Result<Vec<u8>> {
     let text = crate::runtime_adapter::vibe::final_assistant_text(stdout)?;
     Ok(text.into_bytes())
+}
+
+#[cfg(all(test, unix))]
+mod managed_account_home_tests {
+    use super::*;
+
+    #[test]
+    fn assigned_managed_home_is_absolute_thread_scoped_and_restored() -> Result<()> {
+        let outer = tempfile::tempdir()?;
+        let inner = tempfile::tempdir()?;
+        assert!(assign_managed_account_home(Path::new("relative/home")).is_err());
+        assert!(assigned_account_home().is_none());
+
+        let outer_guard = assign_managed_account_home(outer.path())?;
+        {
+            let _inner_guard = assign_managed_account_home(inner.path())?;
+            assert_eq!(assigned_account_home().as_deref(), Some(inner.path()));
+            // A sibling thread (another assignment) never sees this account.
+            std::thread::spawn(|| assert!(assigned_account_home().is_none()))
+                .join()
+                .map_err(|_| anyhow::anyhow!("sibling thread panicked"))?;
+        }
+        assert_eq!(assigned_account_home().as_deref(), Some(outer.path()));
+        drop(outer_guard);
+        assert!(assigned_account_home().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn assigned_managed_home_replaces_the_ambient_oidc_source() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir()?;
+        // An empty managed home has no session; it never falls back to ambient.
+        {
+            let _assigned = assign_managed_account_home(home.path())?;
+            assert!(load_oidc_session()?.is_none());
+        }
+        // An invalid managed session is consulted (and refused), proving the
+        // assigned home is the source rather than the ambient one.
+        let tokens = home.path().join(OIDC_TOKENS_FILE);
+        std::fs::write(&tokens, b"{ not json")?;
+        std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o600))?;
+        let _assigned = assign_managed_account_home(home.path())?;
+        assert!(load_oidc_session().is_err());
+        Ok(())
+    }
 }

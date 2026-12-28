@@ -18,6 +18,7 @@ import LaunchOperations from '@/components/LaunchOperations'
 import NotImplemented from '@/components/NotImplemented'
 import OrcaAccounts from '@/components/OrcaAccounts'
 import PageHeader from '@/components/PageHeader'
+import { MultiAccountUsage } from '@/components/ProviderUsagePanel'
 import SelectedAccountObservation from '@/components/SelectedAccountObservation'
 import {
   useAccountMutation,
@@ -325,6 +326,13 @@ function ProviderAccounts({
         onCancelPending,
         onConfirmPending,
       })}
+      <MultiAccountUsage
+        providerId={provider.id}
+        providerNames={{ [provider.id]: provider.displayName }}
+        heading={`${provider.displayName} usage & selection`}
+        description="All registered accounts are ranked by verified usage and reset timing. Auto is the default; pin one account to opt out."
+        hideWhenEmpty
+      />
       {canAdd && listingHasUnstored(listing) && (
         <p className="mt-3 text-sm text-ink-muted">
           {canLaunch
@@ -956,6 +964,8 @@ function retainsVendorHome(
 ): boolean {
   return (
     provider.id === 'grok-cli' ||
-    (provider.id === 'gemini-cli' && account.authKind === 'oauth')
+    provider.id === 'antigravity-cli' ||
+    (provider.id === 'gemini-cli' && account.authKind === 'oauth') ||
+    (provider.id === 'vibe-cli' && account.authKind === 'oauth')
   )
 }

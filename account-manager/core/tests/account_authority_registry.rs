@@ -462,3 +462,123 @@ fn child_held_use_lease_allows_selection_but_refuses_delete_until_release() {
         .begin_delete("gemini-cli", "work")
         .expect("delete after release");
 }
+
+#[test]
+fn list_complete_accounts_returns_every_complete_account_selected_or_not() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let registry = StoredAccountRegistry::new(registry_path(&dir));
+    add_complete(&registry, "gemini-cli", "work");
+    add_complete(&registry, "gemini-cli", "personal");
+    add_complete(&registry, "claude-code", "other-provider");
+    registry
+        .begin_add(
+            "gemini-cli",
+            "half-added",
+            "half-added",
+            AuthKind::ApiKey,
+            StoredAccountMaterial::CredentialStore,
+        )
+        .expect("begin pending");
+    registry
+        .select_complete("gemini-cli", "work")
+        .expect("select");
+
+    let listed = registry
+        .list_complete_accounts("gemini-cli")
+        .expect("list complete");
+    let mut ids: Vec<&str> = listed.iter().map(|account| account.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["personal", "work"]);
+    assert!(listed
+        .iter()
+        .all(|a| a.state == StoredAccountState::Complete));
+    assert!(registry
+        .list_complete_accounts("unknown-provider")
+        .expect("list unknown")
+        .is_empty());
+}
+
+#[test]
+fn account_use_lease_covers_unselected_accounts_and_runs_concurrently() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let registry = StoredAccountRegistry::new(registry_path(&dir));
+    add_complete(&registry, "gemini-cli", "work");
+    add_complete(&registry, "gemini-cli", "personal");
+    registry
+        .select_complete("gemini-cli", "work")
+        .expect("select");
+    let revision_before = registry.selection_revision("gemini-cli").expect("revision");
+    let work = registry.account("gemini-cli", "work").expect("work");
+    let personal = registry
+        .account("gemini-cli", "personal")
+        .expect("personal");
+    assert!(!personal.is_selected);
+
+    let work_lease = registry
+        .acquire_account_use("gemini-cli", "work", &work.account_incarnation)
+        .expect("selected account lease");
+    let personal_lease = registry
+        .acquire_account_use("gemini-cli", "personal", &personal.account_incarnation)
+        .expect("unselected account lease");
+    // A second shared lease on the same account is also allowed.
+    let second_work = registry
+        .acquire_account_use("gemini-cli", "work", &work.account_incarnation)
+        .expect("shared lease");
+
+    // Leasing never selects anything.
+    assert_eq!(
+        registry.selection_revision("gemini-cli").expect("revision"),
+        revision_before
+    );
+    assert!(
+        !registry
+            .account("gemini-cli", "personal")
+            .unwrap()
+            .is_selected
+    );
+
+    // Each lease protects exactly its own account from deletion.
+    assert!(registry.begin_delete("gemini-cli", "personal").is_err());
+    drop(second_work);
+    drop(work_lease);
+    assert!(registry.begin_delete("gemini-cli", "work").is_ok());
+    assert!(registry.begin_delete("gemini-cli", "personal").is_err());
+    drop(personal_lease);
+    registry
+        .begin_delete("gemini-cli", "personal")
+        .expect("delete after release");
+}
+
+#[test]
+fn account_use_lease_refuses_stale_incarnation_missing_and_pending_accounts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let registry = StoredAccountRegistry::new(registry_path(&dir));
+    add_complete(&registry, "gemini-cli", "work");
+    let work = registry.account("gemini-cli", "work").expect("work");
+    let pending = registry
+        .begin_add(
+            "gemini-cli",
+            "pending",
+            "pending",
+            AuthKind::ApiKey,
+            StoredAccountMaterial::CredentialStore,
+        )
+        .expect("begin pending");
+
+    assert!(matches!(
+        registry.acquire_account_use("gemini-cli", "work", "not-the-incarnation"),
+        Err(Error::StaleAccount { .. })
+    ));
+    assert!(matches!(
+        registry.acquire_account_use("gemini-cli", "missing", &work.account_incarnation),
+        Err(Error::UnknownAccount(_))
+    ));
+    assert!(matches!(
+        registry.acquire_account_use("claude-code", "work", &work.account_incarnation),
+        Err(Error::UnknownAccount(_))
+    ));
+    assert!(matches!(
+        registry.acquire_account_use("gemini-cli", "pending", &pending.account_incarnation),
+        Err(Error::UnknownAccount(_))
+    ));
+}

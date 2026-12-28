@@ -801,6 +801,7 @@ mod tests {
         let original = binding.effective.priors.clone();
         let expired = bind_from_bytes(repo.clone(), "prior.json".into(), raw, Some("2027-02-01"))?;
         let key = selection::CandidateKey {
+            account_id: None,
             runtime: "codex".into(),
             model: "synthetic-worker".into(),
             effort: selection::ReasoningEffort::Low,

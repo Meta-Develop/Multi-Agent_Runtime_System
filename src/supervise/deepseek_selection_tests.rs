@@ -30,6 +30,7 @@ fn deepseek_worker_catalog_requires_archived_intent_in_the_frozen_run_scope() ->
     let request = DebugOverride {
         candidate: CandidateKey {
             runtime: "deepseek".into(),
+            account_id: None,
             model: "deepseek-synthetic".into(),
             effort: SelectorEffort::High,
         },

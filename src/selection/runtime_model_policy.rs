@@ -265,6 +265,7 @@ pub(crate) fn constrain_with_trusted_codex_version(
             if incompatible_cli {
                 for effort in &model.supported_efforts {
                     forbidden.push(selection::CandidateKey {
+                        account_id: None,
                         runtime: catalog.runtime.clone(),
                         model: model.model.clone(),
                         effort: *effort,
@@ -303,6 +304,7 @@ pub(crate) fn missing_model_guidance(input: &selection::SelectionInput) -> Strin
                     .constraints
                     .forbidden_candidates
                     .contains(&selection::CandidateKey {
+                        account_id: None,
                         runtime: catalog.runtime.clone(),
                         model: model.model.clone(),
                         effort: *effort,

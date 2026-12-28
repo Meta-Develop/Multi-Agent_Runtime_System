@@ -2445,3 +2445,59 @@ cargo run -- sync status --repo . --json
 cargo run -- worktree pending --repo . --json
 cargo run -- worktree remove agent-a --repo . --force --delete-branch
 ```
+
+### Multi-account registration, pinning and usage (`mars account`)
+
+`mars account` manages several accounts per provider on Linux and macOS (other
+platforms report an informative error). By default every provider is in `auto`
+mode: MARS selects among all `Complete` accounts by observed usage and reset
+timing, burning down quota that is about to expire and avoiding exhausted,
+throttled and nearly exhausted accounts. `mars account use` pins a provider to
+one account; `mars account auto` returns it to automatic selection.
+
+Providers accept canonical ids or aliases: `codex`/`codex-cli`,
+`claude`/`claude-code`, `antigravity`/`agy`/`antigravity-cli`,
+`vibe`/`vibe-cli`, `grok`/`grok-cli`, `gemini`/`gemini-cli`, `cursor`,
+`copilot`/`github-copilot`. Every subcommand takes `--data-dir <DIR>` (default:
+the Coding Agent Manager application directory) and `--json`.
+
+```bash
+mars account list                         # all providers, selection mode, accounts
+mars account list --provider codex --json
+mars account add codex --label work       # OAuth sign-in in an isolated managed home
+mars account add agy --label personal
+mars account add vibe --auth-kind api-key --api-key-env MISTRAL_API_KEY
+mars account use codex work               # pin: disables automatic selection
+mars account auto codex                   # back to automatic selection
+mars account usage                        # rank, eligibility, utilization, resets
+mars account usage codex --account work --refresh --json
+mars account remove codex work --yes      # deletes metadata; clears a matching pin
+```
+
+API keys are never accepted as flag values (`--api-key` is refused): export the
+key in an environment variable and pass its name with `--api-key-env`. The value
+is handed to the provider adapter, which writes it to the credential store; it
+is never printed. Gemini reads `GEMINI_API_KEY` and Vibe reads
+`MISTRAL_API_KEY`; another variable name is copied into that variable inside the
+`mars` process only. OAuth sign-in for Codex, Claude, Grok, Gemini and Cursor
+runs through the managed login service and requires the default data directory;
+Antigravity, Vibe and API-key enrollment honor `--data-dir`.
+
+`usage` reads the durable `usage-ledger.json`; `--refresh` first runs a live
+per-account quota observation for every complete account and persists the
+snapshots. Eligibility is one of `eligible`, `near_exhaustion` (>= 90% used),
+`exhausted`, `throttled` (observed 429 deadline) or `unknown_quota`. An account
+without a verified observation reports `utilization: null` and no window or
+reset time; MARS never fabricates quota numbers. In `pinned` mode the ranking
+is still shown, but no account is marked as the automatic winner.
+
+Example `usage --json` account entry:
+
+```json
+{
+  "rank": 1, "account_id": "work", "eligibility": "eligible",
+  "window_label": "5h", "utilization": 0.3,
+  "resets_at": "2026-12-28T10:20:00Z", "resets_in": "in 20m",
+  "is_auto_selected": true, "is_pinned": false
+}
+```

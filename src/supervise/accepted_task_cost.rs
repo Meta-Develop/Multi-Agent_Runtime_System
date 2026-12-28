@@ -248,6 +248,7 @@ mod tests {
                 crate::selection::AssignmentShapeIdentity::v1(shape.repeat(64)).expect("shape"),
             ),
             requested_candidate: crate::selection::CandidateKey {
+                account_id: None,
                 runtime: "codex".to_string(),
                 model: model.to_string(),
                 effort: crate::selection::ReasoningEffort::High,

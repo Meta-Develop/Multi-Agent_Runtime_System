@@ -3,14 +3,20 @@
 //! This module performs no I/O. The relay supplies configured account targets,
 //! M4 quota results, the current time, and any observed rate-limit deadline.
 //! A request can be served only from the [`RouteSelection`] returned here.
+//!
+//! A rule names a provider, and every configured account of that provider is a
+//! candidate. Candidates are ranked by [`crate::account_selection::rank_accounts`]
+//! (live usage, reset-timing burn-down, throttle and exhaustion avoidance);
+//! only an exactly duplicated `(provider, account)` pair is ambiguous.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
 
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use crate::account_selection::{best_eligible, rank_accounts, AccountCandidateUsage};
 use crate::model::{
     ProviderQuotaList, QuotaListOutcome, QuotaSnapshot, ReasoningBudgetConfig, RouteRule,
 };
@@ -85,7 +91,7 @@ impl fmt::Display for RouteError {
             }
             Self::DuplicateRouteAccounts { rule_index } => write!(
                 formatter,
-                "routing rule {rule_index} resolves to more than one account"
+                "routing rule {rule_index} resolves to a duplicated account"
             ),
             Self::InvalidRouteAccount { rule_index } => write!(
                 formatter,
@@ -122,11 +128,7 @@ pub struct RouterState {
 impl RouterState {
     /// Select the first eligible matching rule at or after `start_index`.
     ///
-    /// Rules are always validated as a complete document before evaluation.
-    /// A matching rule must resolve to exactly one configured account; an
-    /// absent or ambiguous account is a configuration error and cannot cause
-    /// fallback. Quota and an observed account throttle are the only
-    /// pre-request conditions that skip an otherwise matching valid rule.
+    /// Equivalent to [`Self::select_next_excluding`] with no excluded accounts.
     pub fn select_next(
         &mut self,
         rules: &[RouteRule],
@@ -135,6 +137,41 @@ impl RouterState {
         inbound_model: &str,
         start_index: usize,
         now: OffsetDateTime,
+    ) -> Result<RouteSelection, RouteError> {
+        self.select_next_excluding(
+            rules,
+            accounts,
+            quotas,
+            inbound_model,
+            start_index,
+            now,
+            &HashSet::new(),
+        )
+    }
+
+    /// Select the first matching rule at or after `start_index` that has an
+    /// eligible account, skipping every `(provider_id, account_id)` in `tried`.
+    ///
+    /// Rules are always validated as a complete document before evaluation.
+    /// A matching rule must resolve to at least one configured account and no
+    /// `(provider, account)` pair may repeat; an absent or ambiguous account
+    /// set is a configuration error and cannot cause fallback. Within a rule,
+    /// accounts that are throttled, exhausted, untried-excluded, or above the
+    /// rule's quota ceiling are skipped and the remaining accounts are ranked
+    /// by usage and reset timing. After an upstream 429 the caller adds the
+    /// failed account to `tried` and calls again with the same `start_index`
+    /// so a sibling account of the same provider is attempted before the next
+    /// rule.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_next_excluding(
+        &mut self,
+        rules: &[RouteRule],
+        accounts: &[RouteAccount],
+        quotas: &[ProviderQuotaList],
+        inbound_model: &str,
+        start_index: usize,
+        now: OffsetDateTime,
+        tried: &HashSet<(String, String)>,
     ) -> Result<RouteSelection, RouteError> {
         validate_rules(rules)?;
         self.throttled_until.retain(|_, until| *until > now);
@@ -148,29 +185,53 @@ impl RouterState {
                 continue;
             }
 
-            let account = resolve_account(rule_index, &rule.provider_id, accounts)?;
-            if self.is_throttled(account, now) {
-                continue;
+            let candidates = resolve_accounts(rule_index, &rule.provider_id, accounts)?;
+            let mut usages = Vec::with_capacity(candidates.len());
+            let mut quota_by_account: HashMap<&str, Option<ApplicableQuota>> = HashMap::new();
+            for account in candidates {
+                if tried.contains(&(account.provider_id.clone(), account.account_id.clone())) {
+                    continue;
+                }
+                let throttled_until =
+                    self.throttle_until(&account.provider_id, &account.account_id);
+                let quota = applicable_quota(
+                    quotas,
+                    &rule.provider_id,
+                    &account.account_id,
+                    &rule.target_model,
+                    now,
+                );
+                if rule.max_utilization.is_some_and(|ceiling| {
+                    quota
+                        .as_ref()
+                        .is_none_or(|quota| quota.utilization > ceiling)
+                }) {
+                    continue;
+                }
+                usages.push(AccountCandidateUsage {
+                    account_id: account.account_id.clone(),
+                    is_selected: false,
+                    utilization: quota.as_ref().map(|quota| quota.utilization),
+                    window_label: quota.as_ref().and_then(|quota| quota.window_label.clone()),
+                    resets_at: quota.as_ref().and_then(|quota| quota.binding_resets_at),
+                    throttled_until,
+                    has_overage: false,
+                });
+                quota_by_account.insert(account.account_id.as_str(), quota);
             }
 
-            let quota = applicable_quota(
-                quotas,
-                &rule.provider_id,
-                &account.account_id,
-                &rule.target_model,
-                now,
-            );
-            if rule
-                .max_utilization
-                .is_some_and(|ceiling| quota.is_none_or(|quota| quota.utilization > ceiling))
-            {
+            let ranked = rank_accounts(&usages, now);
+            let Some(best) = best_eligible(&ranked) else {
                 continue;
-            }
+            };
+            let quota = quota_by_account
+                .get(best.account_id.as_str())
+                .and_then(Option::as_ref);
 
             return Ok(RouteSelection {
                 rule_index,
                 provider_id: rule.provider_id.clone(),
-                account_id: account.account_id.clone(),
+                account_id: best.account_id.clone(),
                 target_model: rule.target_model.trim().to_owned(),
                 quota_resets_at: quota.and_then(|quota| quota.resets_at),
                 reasoning_budget: rule.reasoning_budget.clone(),
@@ -182,6 +243,21 @@ impl RouterState {
         } else {
             Err(RouteError::UnmatchedModel)
         }
+    }
+
+    /// Record an externally observed throttle deadline (for example one held by
+    /// the shared observed-quota cache) for one account. May extend, never
+    /// shorten, an existing deadline.
+    pub fn record_account_throttle(
+        &mut self,
+        provider_id: &str,
+        account_id: &str,
+        until: OffsetDateTime,
+    ) {
+        self.throttled_until
+            .entry((provider_id.to_owned(), account_id.to_owned()))
+            .and_modify(|current| *current = (*current).max(until))
+            .or_insert(until);
     }
 
     /// Record only an observed rate-limit deadline for the selected account.
@@ -200,12 +276,6 @@ impl RouterState {
         self.throttled_until
             .get(&(provider_id.to_owned(), account_id.to_owned()))
             .copied()
-    }
-
-    fn is_throttled(&self, account: &RouteAccount, now: OffsetDateTime) -> bool {
-        self.throttled_until
-            .get(&(account.provider_id.clone(), account.account_id.clone()))
-            .is_some_and(|until| *until > now)
     }
 }
 
@@ -273,30 +343,41 @@ fn model_matches(pattern: &str, inbound_model: &str) -> bool {
     )
 }
 
-fn resolve_account<'a>(
+/// Every configured account of `provider_id`, rejecting only an exactly
+/// duplicated `(provider_id, account_id)` pair or a blank account id.
+fn resolve_accounts<'a>(
     rule_index: usize,
     provider_id: &str,
     accounts: &'a [RouteAccount],
-) -> Result<&'a RouteAccount, RouteError> {
-    let mut matches = accounts
+) -> Result<Vec<&'a RouteAccount>, RouteError> {
+    let matches: Vec<&RouteAccount> = accounts
         .iter()
-        .filter(|account| account.provider_id == provider_id);
-    let account = matches
-        .next()
-        .ok_or(RouteError::MissingRouteAccount { rule_index })?;
-    if matches.next().is_some() {
-        return Err(RouteError::DuplicateRouteAccounts { rule_index });
+        .filter(|account| account.provider_id == provider_id)
+        .collect();
+    if matches.is_empty() {
+        return Err(RouteError::MissingRouteAccount { rule_index });
     }
-    if account.account_id.trim().is_empty() {
-        return Err(RouteError::InvalidRouteAccount { rule_index });
+    let mut seen = HashSet::with_capacity(matches.len());
+    for account in &matches {
+        if account.account_id.trim().is_empty() {
+            return Err(RouteError::InvalidRouteAccount { rule_index });
+        }
+        if !seen.insert(account.account_id.as_str()) {
+            return Err(RouteError::DuplicateRouteAccounts { rule_index });
+        }
     }
-    Ok(account)
+    Ok(matches)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ApplicableQuota {
     utilization: f32,
+    /// Latest applicable provider-published reset after `now`.
     resets_at: Option<OffsetDateTime>,
+    /// Window label of the most-consumed snapshot, which binds selection.
+    window_label: Option<String>,
+    /// Reset of the most-consumed snapshot, used for burn-down timing.
+    binding_resets_at: Option<OffsetDateTime>,
 }
 
 fn applicable_quota(
@@ -342,6 +423,13 @@ fn applicable_quota(
         .iter()
         .map(|snapshot| snapshot.utilization)
         .fold(0.0_f32, f32::max);
+    let binding = applicable
+        .iter()
+        .filter(|snapshot| snapshot.utilization >= utilization)
+        .min_by_key(|snapshot| {
+            parse_future_reset(snapshot.resets_at.as_deref(), now)
+                .map_or((1_u8, None), |reset| (0_u8, Some(reset)))
+        });
     let resets_at = applicable
         .iter()
         .filter_map(|snapshot| snapshot.resets_at.as_deref())
@@ -351,6 +439,9 @@ fn applicable_quota(
     Some(ApplicableQuota {
         utilization,
         resets_at,
+        window_label: binding.and_then(|snapshot| snapshot.window_label.clone()),
+        binding_resets_at: binding
+            .and_then(|snapshot| parse_future_reset(snapshot.resets_at.as_deref(), now)),
     })
 }
 
@@ -362,4 +453,10 @@ fn valid_snapshot(snapshot: &QuotaSnapshot) -> bool {
             .resets_at
             .as_deref()
             .is_none_or(|value| OffsetDateTime::parse(value, &Rfc3339).is_ok())
+}
+
+fn parse_future_reset(value: Option<&str>, now: OffsetDateTime) -> Option<OffsetDateTime> {
+    value
+        .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
+        .filter(|reset| *reset > now)
 }

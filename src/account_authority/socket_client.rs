@@ -65,6 +65,72 @@ pub(crate) fn selected_binding_via_authority_socket(
     connect_authority_socket(configured)?.selection_get(provider_id)
 }
 
+/// Every complete account of `provider_id` known to the authority, in registry
+/// order, with the authority identity that served the listing.
+#[cfg(target_os = "linux")]
+pub(crate) fn list_complete_accounts_via_authority_socket(
+    configured: &Path,
+    provider_id: &str,
+) -> Result<(
+    String,
+    Vec<coding_agent_manager_lib::model::StoredAccountMetadata>,
+)> {
+    use coding_agent_manager_lib::model::{StoredAccountMetadata, StoredAccountState};
+    let client = connect_authority_socket(configured)?;
+    let authority_id = authority_id_via_authority_socket(configured)?;
+    let response = client.exchange(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "requestId": next_request_id(),
+        "operation": "accounts.list",
+        "providerId": provider_id,
+    }))?;
+    let result = wire_result(response, "accounts.list")?;
+    let records: Vec<StoredAccountMetadata> = serde_json::from_value(
+        result
+            .get("records")
+            .cloned()
+            .ok_or_else(|| anyhow!("accounts.list result missing `records`"))?,
+    )
+    .context("accounts.list records could not be decoded")?;
+    Ok((
+        authority_id,
+        records
+            .into_iter()
+            .filter(|account| {
+                account.provider_id == provider_id && account.state == StoredAccountState::Complete
+            })
+            .collect(),
+    ))
+}
+
+/// Observe one exact complete account (selected or not) via the authority
+/// socket. Never changes the provider's selection.
+#[cfg(target_os = "linux")]
+pub(crate) fn observe_account_via_authority_socket(
+    configured: &Path,
+    authority_id: &str,
+    provider_id: &str,
+    account_id: &str,
+    account_incarnation: &str,
+) -> Result<AccountObserveResult> {
+    let client = connect_authority_socket(configured)?;
+    let response = client.exchange(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "requestId": next_request_id(),
+        "operation": "account.observe",
+        "authorityId": authority_id,
+        "providerId": provider_id,
+        "accountId": account_id,
+        "accountIncarnation": account_incarnation,
+        "categories": [
+            ObserveCategory::Models,
+            ObserveCategory::Quota,
+        ],
+    }))?;
+    let result = wire_result(response, "account.observe")?;
+    serde_json::from_value(result).context("account.observe result could not be decoded")
+}
+
 /// Revalidate an admitted authority independently of its future selection.
 #[cfg(target_os = "linux")]
 pub(crate) fn authority_id_via_authority_socket(configured: &Path) -> Result<String> {
