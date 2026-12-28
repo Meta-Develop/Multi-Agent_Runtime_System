@@ -23,6 +23,7 @@ pub mod preflight;
 pub mod release_policy;
 pub mod seed;
 pub mod session;
+pub mod vsock_client;
 pub mod vsock_protocol;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
