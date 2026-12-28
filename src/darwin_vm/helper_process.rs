@@ -9,7 +9,7 @@
 //! including dropping the adapter, kills the helper and the rest of that group
 //! before reaping it. The pipe readers are cancellable, so a process that left
 //! the group and holds a pipe open cannot outlive them, and such a pipe fails
-//! `wait_stopped` closed.
+//! `wait_stopped` closed, as does a malformed record on the lifecycle stream.
 
 use super::{
     lifecycle::DarwinVmLifecycleEvent,
@@ -258,11 +258,29 @@ fn classify_self_wait_probe(result: io::Result<bool>) -> io::Result<()> {
     }
 }
 
+/// `Child::try_wait` reaps through `waitpid`, which can be restricted apart from
+/// `waitid`. `Ok(true)` means a child was reported.
+fn probe_waitpid_self(pid: libc::pid_t) -> io::Result<bool> {
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: `status` is valid and exclusively borrowed for the call.
+        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if waited >= 0 {
+            return Ok(waited != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 /// Fail before spawning if a helper could not be waited on or inspected.
 fn ensure_process_capabilities_supported() -> Result<()> {
     let pid = libc::pid_t::try_from(std::process::id()).context("own PID out of range")?;
     let id = libc::id_t::try_from(pid).context("own PID out of range")?;
     classify_self_wait_probe(wait_without_reap(libc::P_PID, id)).context("probe waitid")?;
+    classify_self_wait_probe(probe_waitpid_self(pid)).context("probe waitpid")?;
     ensure_platform_capabilities_supported(pid)
 }
 
@@ -277,12 +295,14 @@ fn ensure_platform_capabilities_supported(pid: libc::pid_t) -> Result<()> {
     let proc_root = std::path::Path::new("/proc");
     verify_procfs_mount(proc_root).context("probe the /proc mount")?;
     verify_proc_namespace(proc_root, pid).context("probe the /proc PID namespace")?;
+    verify_proc_enumeration(proc_root, pid).context("probe /proc enumeration")?;
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
 fn ensure_platform_capabilities_supported(pid: libc::pid_t) -> Result<()> {
     read_bsd_info(pid).context("probe process information")?;
+    probe_group_listing().context("probe process group listing")?;
     Ok(())
 }
 
@@ -545,6 +565,43 @@ impl ProcessHandle {
     }
 }
 
+/// List the members of process group `group` into `members`, returning the bytes
+/// written. A failed listing is an error, and a full buffer may be truncated.
+#[cfg(target_os = "macos")]
+fn list_group_members(group: u32, members: &mut [libc::pid_t]) -> io::Result<usize> {
+    let buffer_size = libc::c_int::try_from(mem::size_of_val(members)).map_err(io::Error::other)?;
+    // SAFETY: `__error` returns the calling thread's `errno`.
+    unsafe { *libc::__error() = 0 };
+    // SAFETY: `members` is writable for `buffer_size` bytes.
+    let bytes = unsafe {
+        libc::proc_listpids(
+            PROC_PGRP_ONLY,
+            group,
+            members.as_mut_ptr().cast(),
+            buffer_size,
+        )
+    };
+    // A failed listing returns zero with `errno` set.
+    let error = io::Error::last_os_error();
+    if bytes <= 0 && error.raw_os_error() != Some(0) {
+        return Err(error);
+    }
+    usize::try_from(bytes).map_err(io::Error::other)
+}
+
+/// Show that group inspection is permitted, using this process's own group. It
+/// always has a member, so an empty listing is a failure; a truncated one is not.
+#[cfg(target_os = "macos")]
+fn probe_group_listing() -> io::Result<()> {
+    // SAFETY: `getpgrp` has no preconditions.
+    let group = u32::try_from(unsafe { libc::getpgrp() }).map_err(io::Error::other)?;
+    let mut members: [libc::pid_t; MAX_LISTED_GROUP_MEMBERS] = [0; MAX_LISTED_GROUP_MEMBERS];
+    if list_group_members(group, &mut members)? == 0 {
+        return Err(io::Error::other("own process group listing was empty"));
+    }
+    Ok(())
+}
+
 /// Whether any member of the group has yet to finish exiting. `Ok(false)` means
 /// confirmed empty; a failed inspection is an error.
 ///
@@ -564,24 +621,10 @@ fn has_live_group_members(pgid: libc::pid_t) -> io::Result<bool> {
     let mut members: [libc::pid_t; MAX_LISTED_GROUP_MEMBERS] = [0; MAX_LISTED_GROUP_MEMBERS];
     let capacity = mem::size_of_val(&members);
     let group = u32::try_from(pgid).map_err(io::Error::other)?;
-    let buffer_size = libc::c_int::try_from(capacity).map_err(io::Error::other)?;
-    // SAFETY: `__error` returns the calling thread's `errno`.
-    unsafe { *libc::__error() = 0 };
-    // SAFETY: `members` is writable for `buffer_size` bytes.
-    let bytes = unsafe {
-        libc::proc_listpids(
-            PROC_PGRP_ONLY,
-            group,
-            members.as_mut_ptr().cast(),
-            buffer_size,
-        )
-    };
-    // A failed listing returns zero with `errno` set.
-    let listing_errno = io::Error::last_os_error().raw_os_error();
-    let bytes = usize::try_from(bytes).map_err(io::Error::other)?;
+    let bytes = list_group_members(group, &mut members)?;
     // The unreaped leader is listed unless it has left the group, so any other
     // empty answer is a failure, and a full one may be truncated.
-    if bytes == 0 && listing_errno == Some(0) && read_bsd_info(pgid)?.pbi_pgid != group {
+    if bytes == 0 && read_bsd_info(pgid)?.pbi_pgid != group {
         return Ok(false);
     }
     if bytes == 0 || bytes >= capacity {
@@ -650,6 +693,21 @@ fn verify_proc_namespace(proc_root: &std::path::Path, self_pid: libc::pid_t) -> 
         .and_then(|(pid, _)| pid.trim().parse::<libc::pid_t>().ok());
     if pid != Some(self_pid) || parse_proc_ppid(&stat).is_none() {
         return Err(mismatch());
+    }
+    Ok(())
+}
+
+/// Show that `proc_root` can be enumerated, as group inspection requires, and
+/// that the enumeration includes `self_pid`.
+#[cfg(any(target_os = "linux", test))]
+fn verify_proc_enumeration(proc_root: &std::path::Path, self_pid: libc::pid_t) -> io::Result<()> {
+    let self_name = self_pid.to_string();
+    let mut saw_self = false;
+    for entry in std::fs::read_dir(proc_root)? {
+        saw_self |= entry?.file_name().as_encoded_bytes() == self_name.as_bytes();
+    }
+    if !saw_self {
+        return Err(io::Error::other("this process is not listed in /proc"));
     }
     Ok(())
 }
@@ -1167,6 +1225,8 @@ pub struct HelperProcessHypervisor {
     reaped: bool,
     cached_exit_code: Option<i32>,
     stopped_event: Option<DarwinVmLifecycleEvent>,
+    /// The first malformed record seen, which fails `wait_stopped`.
+    malformed_event: Option<String>,
     stop_requested: bool,
     transition_failed: bool,
     readers_stop: Arc<AtomicBool>,
@@ -1205,6 +1265,7 @@ impl HelperProcessHypervisor {
             reaped: false,
             cached_exit_code: None,
             stopped_event: None,
+            malformed_event: None,
             stop_requested: false,
             transition_failed: false,
             readers_stop: Arc::new(AtomicBool::new(false)),
@@ -1308,12 +1369,17 @@ impl HelperProcessHypervisor {
             .context("kill helper process group")
     }
 
-    /// Retain the terminal event; everything else is irrelevant to teardown.
+    /// Retain the terminal event and the first malformed record; everything else
+    /// is irrelevant to teardown.
     fn absorb(&mut self, message: EventMessage) {
-        if let EventMessage::Event(event) = message {
-            if event.event == "stopped" {
+        match message {
+            EventMessage::Event(event) if event.event == "stopped" => {
                 self.stopped_event.get_or_insert(event);
             }
+            EventMessage::Malformed(error) => {
+                self.malformed_event.get_or_insert(error);
+            }
+            EventMessage::Event(_) | EventMessage::Eof => {}
         }
     }
 
@@ -1357,16 +1423,23 @@ impl HelperProcessHypervisor {
         self.stdout_eof.load(Ordering::Acquire) && self.stderr_eof.load(Ordering::Acquire)
     }
 
-    /// Absorb a reaped helper's buffered events until both pipes reach end of
-    /// stream. Bounded because a process outside the group could keep one open.
+    /// Absorb a reaped helper's events until the stdout reader has delivered the
+    /// last one and stderr reaches end of stream. Bounded because a process
+    /// outside the group could keep a pipe open.
     fn drain_after_exit(&mut self) -> Result<()> {
         let deadline = deadline_after(POST_EXIT_DRAIN_TIMEOUT)?;
-        while !self.stdio_at_eof() && Instant::now() < deadline {
+        // `stdout_eof` is set before the last events are queued, so only a
+        // disconnected channel shows that all of them have arrived.
+        let mut delivered = false;
+        while !(delivered && self.stderr_eof.load(Ordering::Acquire)) && Instant::now() < deadline {
             match self.events.recv_timeout(EXIT_POLL_INTERVAL) {
                 Ok(message) => self.absorb(message),
                 Err(RecvTimeoutError::Timeout) => {}
                 // The stdout reader is done; stderr may still be closing.
-                Err(RecvTimeoutError::Disconnected) => thread::sleep(EXIT_POLL_INTERVAL),
+                Err(RecvTimeoutError::Disconnected) => {
+                    delivered = true;
+                    thread::sleep(EXIT_POLL_INTERVAL);
+                }
             }
         }
         Ok(())
@@ -1490,6 +1563,10 @@ impl DarwinVmHypervisorControl for HelperProcessHypervisor {
             self.stdio_at_eof(),
             "helper stdio pipe remained open after teardown; an escaped descendant may still be alive"
         );
+        // Checked last, so that a bad stream never cuts teardown short.
+        if let Some(error) = &self.malformed_event {
+            bail!("helper lifecycle stream was malformed: {error}");
+        }
         Ok(HelperStopOutcome {
             stopped_event: self.stopped_event.clone(),
             exit_code: self
@@ -1585,9 +1662,9 @@ fn spawn_event_reader(
                 inner: stdout,
                 stop: Arc::clone(&stop),
                 drain_budget: CANCELLED_DRAIN_LIMIT_BYTES,
-                eof,
+                eof: Arc::clone(&eof),
             });
-            if let Err(error) = read_events(reader, &sender, &stop) {
+            if let Err(error) = read_events(reader, &sender, &stop, &eof) {
                 send_event(&sender, EventMessage::Malformed(error.to_string()));
             }
             send_event(&sender, EventMessage::Eof);
@@ -1608,6 +1685,7 @@ fn read_events(
     mut reader: impl BufRead,
     sender: &SyncSender<EventMessage>,
     stop: &AtomicBool,
+    eof: &AtomicBool,
 ) -> io::Result<()> {
     let mut line = Vec::with_capacity(MAX_EVENT_LINE_BYTES);
     // Set while discarding the remainder of an oversized line.
@@ -1619,9 +1697,11 @@ fn read_events(
             return Ok(());
         }
         let complete = line.last() == Some(&b'\n');
-        // A line cut short by cancellation is not an event. An oversized one must
-        // not end the drain, since a terminal event may follow it.
-        if !complete && line.len() < MAX_EVENT_LINE_BYTES && stop.load(Ordering::Acquire) {
+        // A line cut short by cancellation, rather than by a real end of stream,
+        // is not an event. An oversized one must not end the drain, since a
+        // terminal event may follow it.
+        let cancelled = stop.load(Ordering::Acquire) && !eof.load(Ordering::Acquire);
+        if !complete && line.len() < MAX_EVENT_LINE_BYTES && cancelled {
             return Ok(());
         }
         if oversized {
@@ -1728,6 +1808,10 @@ def emit(event, **extra):
 
 def stop(teardown_class, code):
     emit("stopped", teardown_class=teardown_class, reason="mock", shredded_files=1)
+    if mode == "trailing_unterminated":
+        os.write(1, b'{"schema_version":1')
+    if mode == "trailing_foreign":
+        emit("stopped", schema_version=2)
     os._exit(code)
 
 def freeze(*_):
@@ -2862,7 +2946,8 @@ while True:
         input.extend(line(MAX_EVENT_LINE_BYTES + 1));
         input.extend(line(MAX_EVENT_LINE_BYTES));
         let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE_DEPTH);
-        read_events(input.as_slice(), &sender, &AtomicBool::new(false))?;
+        let (stop, eof) = (AtomicBool::new(false), AtomicBool::new(false));
+        read_events(input.as_slice(), &sender, &stop, &eof)?;
         drop(sender);
         let messages: Vec<_> = receiver.iter().collect();
         assert!(matches!(
@@ -2910,7 +2995,8 @@ while True:
               \"architecture\":\"arm64\",\"network_profile\":\"none\"}\n",
         );
         let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE_DEPTH);
-        read_events(input.as_slice(), &sender, &AtomicBool::new(false))?;
+        let (stop, eof) = (AtomicBool::new(false), AtomicBool::new(false));
+        read_events(input.as_slice(), &sender, &stop, &eof)?;
         drop(sender);
         let messages: Vec<_> = receiver.iter().collect();
         assert!(matches!(
@@ -2941,20 +3027,81 @@ while True:
         )?;
         // Cancelled before the first read, with the write end still open.
         let stop = Arc::new(AtomicBool::new(true));
+        let eof = Arc::new(AtomicBool::new(false));
         let reader = BufReader::new(CancellableReader {
             inner,
             stop: Arc::clone(&stop),
             drain_budget: CANCELLED_DRAIN_LIMIT_BYTES,
-            eof: Arc::new(AtomicBool::new(false)),
+            eof: Arc::clone(&eof),
         });
         let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE_DEPTH);
-        read_events(reader, &sender, &stop)?;
+        read_events(reader, &sender, &stop, &eof)?;
         drop(sender);
         let messages: Vec<_> = receiver.iter().collect();
         assert!(matches!(
             messages.as_slice(),
             [EventMessage::Event(event)] if event.event == "stopped"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_reader_reports_a_record_truncated_by_end_of_stream() -> Result<()> {
+        let (inner, mut writer) = UnixStream::pair()?;
+        io::Write::write_all(&mut writer, b"partial")?;
+        drop(writer);
+        let stop = Arc::new(AtomicBool::new(true));
+        let eof = Arc::new(AtomicBool::new(false));
+        let reader = BufReader::new(CancellableReader {
+            inner,
+            stop: Arc::clone(&stop),
+            drain_budget: CANCELLED_DRAIN_LIMIT_BYTES,
+            eof: Arc::clone(&eof),
+        });
+        let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE_DEPTH);
+        read_events(reader, &sender, &stop, &eof)?;
+        drop(sender);
+        let messages: Vec<_> = receiver.iter().collect();
+        assert!(matches!(messages.as_slice(), [EventMessage::Malformed(_)]));
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_trailing_record_after_stopped_event_fails_wait_stopped() -> Result<()> {
+        for (mode, expected) in [
+            (
+                "trailing_unterminated",
+                "unterminated lifecycle event at EOF",
+            ),
+            ("trailing_foreign", "unsupported event schema_version 2"),
+        ] {
+            let mock = Mock::new(mode)?;
+            let mut helper = mock.spawn()?;
+            let pid = helper.pid();
+            helper.request_stop(DarwinVmTeardownClass::OperatorCancellation)?;
+            // The second call must not forget the failure.
+            for _ in 0..2 {
+                let Err(error) = helper.wait_stopped() else {
+                    bail!("{mode}: a malformed stream was accepted");
+                };
+                assert!(error.to_string().contains(expected), "{mode}: {error:#}");
+            }
+            assert!(helper.stopped_event.is_some(), "{mode}");
+            assert_reaped(pid);
+            assert!(helper.stdout_reader.is_none() && helper.stderr_reader.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn proc_enumeration_probe_requires_readable_dir_and_self_entry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        assert!(verify_proc_enumeration(&root.join("missing"), 42).is_err());
+        fs::create_dir(root.join("7"))?;
+        assert!(verify_proc_enumeration(root, 42).is_err());
+        fs::create_dir(root.join("42"))?;
+        verify_proc_enumeration(root, 42)?;
         Ok(())
     }
 
