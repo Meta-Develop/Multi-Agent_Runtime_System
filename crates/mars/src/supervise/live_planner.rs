@@ -308,6 +308,9 @@ pub(super) fn bind_with_provider(
 /// every assignment has a typed contract or a check known before launch needs
 /// no planner.
 fn planning_need(repo: &Path, goal: &str, spec: &str) -> Option<&'static str> {
+    if crate::sharding::is_sharded_goal(spec) {
+        return None;
+    }
     let Ok(proposal) = planning::propose_task_decomposition(repo, goal, spec) else {
         return Some("deterministic planning could not resolve the goal");
     };

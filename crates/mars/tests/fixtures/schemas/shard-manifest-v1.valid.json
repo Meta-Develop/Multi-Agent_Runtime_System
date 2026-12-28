@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "snapshot_oid": "1111111111111111111111111111111111111111",
+  "strategy_used": "locality",
+  "shard_count": 1,
+  "shards": [
+    {
+      "id": "exploration-shard-35b5042b647aac5e598614be",
+      "targets": [
+        {
+          "path": "src/lib.rs",
+          "blob_oid": "2222222222222222222222222222222222222222",
+          "bytes": 18,
+          "lines": 1
+        }
+      ]
+    }
+  ],
+  "goal": {
+    "kind": "sharded_exploration",
+    "task": "Inventory tracked files",
+    "snapshot_oid": "1111111111111111111111111111111111111111",
+    "paths": [
+      "src/**"
+    ],
+    "strategy": "locality",
+    "role": "researcher",
+    "max_shards": 32,
+    "max_bytes_per_shard": 65536,
+    "max_lines_per_shard": 1600,
+    "hard_tokens": 4000000
+  },
+  "sha256": "d0e326020f12a291768bacfc0bf5bb3ae354c3a1cf74de8ff1d15fe9e04a2ece"
+}

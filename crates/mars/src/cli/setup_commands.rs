@@ -8,7 +8,16 @@ use crate::first_run::{
     WslSelection,
 };
 use crate::wsl_route::{
-    self, LaunchOutcome, LaunchOutput, Refusal, RouteRequest, RouteWarning, VerifiedCheckout,
+    self,
+    distributions::Distribution,
+    managed_distro::{
+        plan_managed_distro_staged_import, valid_inventory_distro_name,
+        validate_managed_distro_name, validate_windows_rootfs_path, verify_rootfs_archive_sha256,
+        ManagedDistroInventory, ManagedDistroLayout, ManagedDistroRootfsSpec,
+        StagedManagedDistroImportPlan, WslOnboardingChecklist, WslOnboardingStatus,
+        WslPrerequisiteProbe, MARS_MANAGED_WSL_DISTRO_NAME,
+    },
+    LaunchOutcome, LaunchOutput, Refusal, RouteRequest, RouteWarning, VerifiedCheckout,
 };
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
@@ -964,6 +973,329 @@ enum WslSubcommand {
     Plan(WslRouteArgs),
     /// Translate the repository, check build parity, and launch inside WSL2.
     Exec(WslExecArgs),
+    /// Verify a rootfs archive and print the managed distro import plan.
+    /// Never starts WSL.
+    DistroPlan(WslDistroPlanArgs),
+    /// Report WSL2 onboarding readiness. Live checks require Windows.
+    Onboard(WslOnboardArgs),
+}
+
+#[derive(Debug, Args)]
+struct WslDistroPlanArgs {
+    /// Absolute path of the rootfs archive to verify.
+    #[arg(long, value_name = "PATH")]
+    rootfs: PathBuf,
+    /// Pinned lowercase SHA-256 of the archive.
+    #[arg(long, value_name = "HEX")]
+    rootfs_sha256: String,
+    /// Exact rootfs version tag.
+    #[arg(long, value_name = "TAG")]
+    version_tag: String,
+    /// The Windows user's LocalAppData directory.
+    #[arg(long, value_name = "WINDOWS_DIR")]
+    local_appdata: String,
+    /// Name of the managed distro.
+    #[arg(long, default_value = MARS_MANAGED_WSL_DISTRO_NAME)]
+    distro: String,
+    /// Already registered distribution; repeat for each one.
+    #[arg(long, value_name = "NAME:VERSION", value_parser = parse_existing_distro)]
+    existing_distro: Vec<Distribution>,
+    /// Non-Windows hosts only: the Windows import path for a staged copy.
+    /// Verify the staged copy on Windows before importing it.
+    #[arg(long, value_name = "WINDOWS_PATH")]
+    rootfs_windows_path: Option<String>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct WslOnboardArgs {
+    /// Name of the managed distro.
+    #[arg(long, default_value = MARS_MANAGED_WSL_DISTRO_NAME)]
+    distro: String,
+    /// Offline diagnostic: classify this WSL probe failure text.
+    #[arg(long, value_name = "TEXT", conflicts_with = "missing_wsl_exe")]
+    probe_error: Option<String>,
+    /// Offline diagnostic: report as if wsl.exe were absent.
+    #[arg(long)]
+    missing_wsl_exe: bool,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+fn parse_existing_distro(value: &str) -> std::result::Result<Distribution, String> {
+    value
+        .split_once(':')
+        .filter(|(name, version)| !version.contains(':') && valid_inventory_distro_name(name))
+        .and_then(|(name, raw_version)| {
+            let version = match raw_version {
+                "1" => 1,
+                "2" => 2,
+                _ => return None,
+            };
+            Some(Distribution {
+                name: name.to_owned(),
+                version,
+                default: false,
+            })
+        })
+        .ok_or_else(|| "use NAME:VERSION, for example Ubuntu:2".to_owned())
+}
+
+#[derive(Debug, serde::Serialize)]
+struct DistroPlanReport {
+    schema: u32,
+    distro: String,
+    install_dir: String,
+    version_tag: String,
+    rootfs_sha256: String,
+    rootfs_size_bytes: u64,
+    program: &'static str,
+    staged_copy_verification: Option<&'static str>,
+    #[serde(flatten)]
+    plan: StagedManagedDistroImportPlan,
+}
+
+const STAGED_COPY_VERIFICATION: &str =
+    "The staged copy must be re-verified against the pinned SHA-256 before wsl --import.";
+
+impl WslDistroPlanArgs {
+    fn report(self) -> Result<DistroPlanReport> {
+        #[cfg(windows)]
+        {
+            if self.rootfs_windows_path.is_some() {
+                bail!("--rootfs-windows-path is only for planning on non-Windows hosts");
+            }
+            let raw_rootfs = self
+                .rootfs
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("--rootfs must be a valid local Windows path"))?;
+            validate_windows_rootfs_path(raw_rootfs)?;
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(raw_rootfs) = self.rootfs.to_str() {
+                if raw_rootfs.starts_with(r"\\") {
+                    bail!("--rootfs must not be a UNC or \\\\wsl.localhost path");
+                }
+            }
+            let Some(win_path) = self.rootfs_windows_path.as_deref() else {
+                bail!("--rootfs-windows-path is required when planning on a non-Windows host");
+            };
+            validate_windows_rootfs_path(win_path)?;
+        }
+        let install_dir = format!(
+            "{}\\MARS\\wsl-runtime\\{}",
+            self.local_appdata.trim_end_matches(['\\', '/']),
+            self.distro
+        );
+        let layout = ManagedDistroLayout::new(&self.local_appdata, &self.distro, &install_dir)?;
+        let inventory = ManagedDistroInventory::from_distributions(self.existing_distro)?;
+        let metadata = std::fs::symlink_metadata(&self.rootfs)
+            .with_context(|| format!("cannot inspect rootfs {}", self.rootfs.display()))?;
+        let spec = ManagedDistroRootfsSpec {
+            version_tag: self.version_tag,
+            expected_sha256: self.rootfs_sha256,
+            expected_size_bytes: metadata.len(),
+        };
+        let archive = verify_rootfs_archive_sha256(&self.rootfs, &spec)?;
+        // No marker store is read here, so any existing use of the name refuses.
+        let plan = plan_managed_distro_staged_import(
+            &layout,
+            &archive,
+            self.rootfs_windows_path.as_deref(),
+            &inventory,
+            None,
+            None,
+        )?;
+        Ok(DistroPlanReport {
+            schema: 1,
+            distro: layout.distro_name().to_owned(),
+            install_dir: layout.install_dir().to_owned(),
+            version_tag: spec.version_tag.clone(),
+            rootfs_sha256: spec.expected_sha256.clone(),
+            rootfs_size_bytes: spec.expected_size_bytes,
+            program: "wsl.exe",
+            staged_copy_verification: plan
+                .staged_copy_requires_verification
+                .then_some(STAGED_COPY_VERIFICATION),
+            plan,
+        })
+    }
+}
+
+impl DistroPlanReport {
+    fn render(&self, json: bool) -> Result<String> {
+        if json {
+            return Ok(serde_json::to_string_pretty(self)?);
+        }
+        let mut output = format!(
+            "Verified rootfs {} ({} bytes)\nVerified source path: {}\nImport path: {}\nInstall directory: {}\nPlanned command (not run): {} {}",
+            self.version_tag,
+            self.rootfs_size_bytes,
+            self.plan.verified_source_path,
+            self.plan.staged_import_path,
+            self.install_dir,
+            self.program,
+            serde_json::to_string(&self.plan.plan.argv)?
+        );
+        if let Some(message) = self.staged_copy_verification {
+            output.push('\n');
+            output.push_str(message);
+        }
+        Ok(output)
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct OnboardReport {
+    schema: u32,
+    distro: String,
+    /// `live` for this host's observation, `offline_diagnostic` for flag input.
+    source: &'static str,
+    #[serde(flatten)]
+    checklist: WslOnboardingChecklist,
+}
+
+/// Without a marker store, a registered managed name cannot be shown to be
+/// owned, so it is reported as a collision.
+#[cfg(any(windows, test))]
+fn checklist_from_list(table: &str, distro: &str) -> WslOnboardingChecklist {
+    match ManagedDistroInventory::from_wsl_list(table) {
+        Ok(installed) => {
+            let status = if installed.contains_name(distro) {
+                WslOnboardingStatus::UnmanagedDistroCollision
+            } else {
+                WslOnboardingStatus::ManagedDistroNotProvisioned
+            };
+            WslOnboardingChecklist::new(WslPrerequisiteProbe::Succeeded, Some(status))
+        }
+        Err(_) => WslOnboardingChecklist::new(
+            WslPrerequisiteProbe::Failed("unreadable WSL distribution inventory"),
+            None,
+        ),
+    }
+}
+
+/// `wsl.exe` can skip an unreadable registration, warn on stderr and still
+/// exit 0 with a partial table, so any warning leaves the inventory unassessed.
+#[cfg(any(windows, test))]
+fn checklist_from_list_streams(stdout: &str, stderr: &str, distro: &str) -> WslOnboardingChecklist {
+    if !stderr.trim_start_matches('\u{feff}').trim().is_empty() {
+        return WslOnboardingChecklist::new(
+            WslPrerequisiteProbe::Failed(
+                "WSL distribution listing emitted warnings on stderr; inventory may be incomplete",
+            ),
+            None,
+        );
+    }
+    checklist_from_list(stdout, distro)
+}
+
+#[cfg(any(all(target_os = "windows", not(test)), test))]
+fn checklist_from_system_wsl_error(error: &str) -> WslOnboardingChecklist {
+    let probe = if error.contains("system wsl.exe is unavailable") {
+        WslPrerequisiteProbe::MissingExecutable
+    } else {
+        WslPrerequisiteProbe::Failed(error)
+    };
+    WslOnboardingChecklist::new(probe, None)
+}
+
+#[cfg(all(target_os = "windows", not(test)))]
+fn live_checklist(distro: &str) -> Result<Option<WslOnboardingChecklist>> {
+    if let Err(error) = wsl_route::system_wsl() {
+        return Ok(Some(checklist_from_system_wsl_error(&error)));
+    }
+    let argv = ["wsl.exe", "--list", "--verbose"].map(String::from);
+    // The host keeps console cancellation registered while the probe runs.
+    with_native_wsl_host(|_host| {
+        let until = std::time::Instant::now() + wsl_route::STARTUP_PROBE_LIMIT;
+        match wsl_route::probe_with_stderr(&argv, until) {
+            Ok((table, stderr)) => Ok(Some(checklist_from_list_streams(&table, &stderr, distro))),
+            // A recognized no-distributions failure confirms an empty list.
+            Err(wsl_route::ProbeFailure::Failed(detail)) => Ok(Some(WslOnboardingChecklist::new(
+                WslPrerequisiteProbe::Failed(&detail),
+                Some(WslOnboardingStatus::ManagedDistroNotProvisioned),
+            ))),
+            Err(error) => Err(error.into()),
+        }
+    })
+}
+
+/// `None` means this host cannot observe WSL.
+#[cfg(not(all(target_os = "windows", not(test))))]
+fn live_checklist(_distro: &str) -> Result<Option<WslOnboardingChecklist>> {
+    Ok(None)
+}
+
+const UNSUPPORTED_ONBOARD: &str = "live WSL onboarding checks require Windows; pass --probe-error or --missing-wsl-exe for an offline diagnostic";
+
+impl WslOnboardArgs {
+    /// `None` is the unsupported-platform refusal.
+    fn report(&self) -> Result<Option<OnboardReport>> {
+        validate_managed_distro_name(&self.distro)?;
+        let offline = if self.missing_wsl_exe {
+            Some(WslPrerequisiteProbe::MissingExecutable)
+        } else {
+            self.probe_error
+                .as_deref()
+                .map(WslPrerequisiteProbe::Failed)
+        };
+        let (source, checklist) = match offline {
+            Some(probe) => (
+                "offline_diagnostic",
+                Some(WslOnboardingChecklist::new(
+                    probe,
+                    Some(WslOnboardingStatus::ManagedDistroNotProvisioned),
+                )),
+            ),
+            None => ("live", live_checklist(&self.distro)?),
+        };
+        Ok(checklist.map(|checklist| OnboardReport {
+            schema: 1,
+            distro: self.distro.clone(),
+            source,
+            checklist,
+        }))
+    }
+
+    /// The text for stdout and whether the command succeeded.
+    fn render(&self) -> Result<(String, bool)> {
+        let Some(report) = self.report()? else {
+            if !self.json {
+                bail!("{UNSUPPORTED_ONBOARD}");
+            }
+            let refusal = serde_json::json!({
+                "schema": 1,
+                "error": {"code": "unsupported_platform", "message": UNSUPPORTED_ONBOARD},
+            });
+            return Ok((serde_json::to_string_pretty(&refusal)?, false));
+        };
+        if self.json {
+            return Ok((serde_json::to_string_pretty(&report)?, true));
+        }
+        let mut lines = Vec::new();
+        let rows = [
+            ("WSL", Some(&report.checklist.wsl)),
+            ("Managed distro", report.checklist.managed_distro.as_ref()),
+        ];
+        for (label, check) in rows {
+            let Some(check) = check else {
+                lines.push(format!("{label}: not assessed"));
+                continue;
+            };
+            let status = serde_json::to_value(check.status)?;
+            lines.push(format!("{label}: {}", status.as_str().unwrap_or_default()));
+            if let Some(remediation) = &check.remediation {
+                let remediation = remediation.replace("<distro>", &report.distro);
+                lines.push(format!("  {remediation}"));
+            }
+        }
+        Ok((lines.join("\n"), true))
+    }
 }
 
 #[derive(Debug, Args)]
@@ -1060,6 +1392,19 @@ impl WslCommand {
                 };
                 if code != 0 {
                     std::process::exit(code);
+                }
+                Ok(())
+            }
+            WslSubcommand::DistroPlan(args) => {
+                let json = args.json;
+                println!("{}", args.report()?.render(json)?);
+                Ok(())
+            }
+            WslSubcommand::Onboard(args) => {
+                let (output, succeeded) = args.render()?;
+                println!("{output}");
+                if !succeeded {
+                    bail!("{UNSUPPORTED_ONBOARD}");
                 }
                 Ok(())
             }
@@ -1172,6 +1517,346 @@ mod tests {
             .is_err(),
             "guest arguments require --"
         );
+    }
+
+    fn parse_wsl(argv: &[&str]) -> std::result::Result<WslSubcommand, clap::Error> {
+        let cli = super::super::Cli::try_parse_from(["mars", "wsl"].iter().chain(argv))?;
+        let super::super::Command::Wsl(WslCommand { command }) = cli.command else {
+            panic!("expected wsl command");
+        };
+        Ok(command)
+    }
+
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn distro_plan(sha256: &str, extra: &[&str]) -> (PathBuf, String, Result<DistroPlanReport>) {
+        let temp = tempfile::tempdir().unwrap();
+        let rootfs = temp.path().join("rootfs.tar");
+        std::fs::write(&rootfs, b"abc").unwrap();
+        // Windows plans the verified path itself; other hosts name the staged path.
+        let (planned, staging): (String, &[&str]) = if cfg!(windows) {
+            (rootfs.to_str().unwrap().replace('/', "\\"), &[])
+        } else {
+            (
+                r"C:\staging\rootfs.tar".into(),
+                &["--rootfs-windows-path", r"C:\staging\rootfs.tar"],
+            )
+        };
+        let mut argv = vec![
+            "distro-plan",
+            "--rootfs",
+            rootfs.to_str().unwrap(),
+            "--rootfs-sha256",
+            sha256,
+            "--version-tag",
+            "v1.0.0",
+            "--local-appdata",
+            r"C:\Users\Example\AppData\Local",
+            "--json",
+        ];
+        argv.extend_from_slice(staging);
+        argv.extend_from_slice(extra);
+        let Ok(WslSubcommand::DistroPlan(args)) = parse_wsl(&argv) else {
+            panic!("expected distro-plan");
+        };
+        (rootfs, planned, args.report())
+    }
+
+    #[test]
+    fn wsl_distro_plan_emits_the_exact_wsl2_import() {
+        let (source, import_path, report) =
+            distro_plan(ABC_SHA256, &["--existing-distro", "Ubuntu 24.04:2"]);
+        let report = report.unwrap();
+        let value: serde_json::Value = serde_json::from_str(&report.render(true).unwrap()).unwrap();
+        assert_eq!(value["verified_source_path"], source.to_str().unwrap());
+        assert_eq!(value["staged_import_path"], import_path);
+        assert_eq!(value["staged_copy_requires_verification"], !cfg!(windows));
+        assert_eq!(value["program"], "wsl.exe");
+        assert_eq!(
+            value["argv"],
+            serde_json::json!([
+                "--import",
+                "mars-runtime",
+                r"C:\Users\Example\AppData\Local\MARS\wsl-runtime\mars-runtime",
+                import_path,
+                "--version",
+                "2"
+            ])
+        );
+        assert_eq!(value["rootfs_size_bytes"], 3);
+        let text = report.render(false).unwrap();
+        assert!(text.contains(&format!("Verified source path: {}", source.display())));
+        assert!(text.contains(&format!("Import path: {import_path}")));
+        if cfg!(windows) {
+            assert!(value["staged_copy_verification"].is_null());
+            assert!(!text.contains(STAGED_COPY_VERIFICATION));
+        } else {
+            assert_eq!(value["staged_copy_verification"], STAGED_COPY_VERIFICATION);
+            assert!(text.contains(STAGED_COPY_VERIFICATION));
+        }
+    }
+
+    #[test]
+    fn wsl_distro_plan_refuses_bad_digests_and_unmanaged_collisions() {
+        let (_, _, output) = distro_plan(&"a".repeat(64), &[]);
+        assert!(output.unwrap_err().to_string().contains("SHA-256"));
+        for existing in ["mars-runtime:2", "MARS-Runtime:1"] {
+            let (_, _, output) = distro_plan(ABC_SHA256, &["--existing-distro", existing]);
+            assert!(
+                output.unwrap_err().to_string().contains("ownership"),
+                "{existing}"
+            );
+        }
+        for existing in [
+            "mars-runtime",
+            "mars-runtime:2:2",
+            ":2",
+            "mars-runtime :2",
+            " mars-runtime:2",
+            "   :2",
+            "* mars-runtime:2",
+            "*mars-runtime:2",
+            "Ubuntu:0",
+            "Ubuntu:3",
+            "Ubuntu:255",
+            "Ubuntu:+2",
+            "Ubuntu:02",
+            "Ubuntu:two",
+            "mars-runtime,Ubuntu:2",
+            "foo/bar:2",
+            r"foo\bar:2",
+        ] {
+            assert!(parse_existing_distro(existing).is_err(), "{existing}");
+        }
+        for name in ["Legacy", "legacy"] {
+            let (_, _, output) = distro_plan(ABC_SHA256, &["--distro", name]);
+            assert!(
+                output.unwrap_err().to_string().contains("distro name"),
+                "{name}"
+            );
+        }
+        assert!(validate_windows_rootfs_path(r"\\wsl.localhost\Ubuntu\rootfs.tar").is_err());
+        #[cfg(not(windows))]
+        {
+            let Ok(WslSubcommand::DistroPlan(args)) = parse_wsl(&[
+                "distro-plan",
+                "--rootfs",
+                "/nonexistent/never-hashed.tar",
+                "--rootfs-sha256",
+                ABC_SHA256,
+                "--version-tag",
+                "v0.4.0",
+                "--local-appdata",
+                r"C:\Users\alice\AppData\Local",
+            ]) else {
+                panic!("expected distro-plan");
+            };
+            let err = args.report().unwrap_err().to_string();
+            assert!(err.contains("--rootfs-windows-path is required"), "{err}");
+        }
+    }
+
+    #[test]
+    fn wsl_distro_plan_refuses_virtual_disks_and_install_dir_overlap() {
+        const LOCAL: &str = r"C:\Users\Example\AppData\Local";
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("rootfs.tar");
+        std::fs::write(&source, b"abc").unwrap();
+        let plan = |file: &str, windows_path: &str| {
+            // Windows validates the direct path; other hosts the staged one.
+            let direct = temp.path().join(file);
+            let mut argv = vec![
+                "distro-plan",
+                "--rootfs-sha256",
+                ABC_SHA256,
+                "--version-tag",
+                "v1.0.0",
+                "--local-appdata",
+                LOCAL,
+                "--rootfs",
+            ];
+            if cfg!(windows) {
+                std::fs::write(&direct, b"abc").unwrap();
+                argv.push(direct.to_str().unwrap());
+            } else {
+                argv.extend([
+                    source.to_str().unwrap(),
+                    "--rootfs-windows-path",
+                    windows_path,
+                ]);
+            }
+            let Ok(WslSubcommand::DistroPlan(args)) = parse_wsl(&argv) else {
+                panic!("expected distro-plan");
+            };
+            args.report()
+        };
+        let rejected = "use an absolute local Windows drive path naming a rootfs archive file";
+        for file in ["rootfs.vhd", "rootfs.VHDX"] {
+            let error = plan(file, &format!(r"C:\staging\{file}")).unwrap_err();
+            assert_eq!(error.to_string(), rejected, "{file}");
+        }
+        // Only a separately named Windows path can overlap without writing
+        // into a real profile.
+        #[cfg(not(windows))]
+        {
+            let install_dir = format!(r"{LOCAL}\MARS\wsl-runtime\mars-runtime");
+            for path in [
+                install_dir.clone(),
+                format!(r"{install_dir}\rootfs.tar.gz"),
+                r"c:\users\example\appdata\local\mars\wsl-runtime\MARS-RUNTIME\rootfs.tar.gz"
+                    .to_owned(),
+                format!(r"{LOCAL}\MARS"),
+            ] {
+                let error = plan("rootfs.tar", &path).unwrap_err();
+                assert_eq!(error.to_string(), rejected, "{path}");
+            }
+            for path in [
+                format!(r"{install_dir}-staging\rootfs.tar.gz"),
+                format!("{install_dir}.tar.gz"),
+            ] {
+                assert!(plan("rootfs.tar", &path).is_ok(), "{path}");
+            }
+        }
+    }
+
+    fn onboard(extra: &[&str]) -> WslOnboardArgs {
+        let mut argv = vec!["onboard"];
+        argv.extend_from_slice(extra);
+        let Ok(WslSubcommand::Onboard(args)) = parse_wsl(&argv) else {
+            panic!("expected onboard");
+        };
+        args
+    }
+
+    fn onboard_json(extra: &[&str]) -> (serde_json::Value, bool) {
+        let (output, succeeded) = onboard(extra).render().unwrap();
+        (serde_json::from_str(&output).unwrap(), succeeded)
+    }
+
+    #[test]
+    fn wsl_onboard_renders_offline_diagnostics() {
+        let (value, succeeded) = onboard_json(&["--missing-wsl-exe", "--json"]);
+        assert!(succeeded);
+        assert_eq!(value["source"], "offline_diagnostic");
+        assert_eq!(value["wsl"]["status"], "wsl_missing");
+        assert!(value["managed_distro"].is_null());
+
+        let (value, _) = onboard_json(&["--probe-error", "no installed distributions", "--json"]);
+        assert_eq!(value["wsl"]["status"], "wsl_installed");
+        assert_eq!(
+            value["managed_distro"]["status"],
+            "managed_distro_not_provisioned"
+        );
+        let (value, _) = onboard_json(&[
+            "--probe-error",
+            "Linux 用 Windows サブシステムにインストールされているディストリビューションはありません。",
+            "--json",
+        ]);
+        assert_eq!(value["wsl"]["status"], "wsl_installed");
+        assert_eq!(
+            value["managed_distro"]["status"],
+            "managed_distro_not_provisioned"
+        );
+
+        let (text, _) = onboard(&["--probe-error", "0x80370102"]).render().unwrap();
+        assert!(text.starts_with("WSL: virtualization_blocked\n"), "{text}");
+        assert!(text.ends_with("Managed distro: not assessed"), "{text}");
+
+        assert!(parse_wsl(&["onboard", "--missing-wsl-exe", "--probe-error", "x"]).is_err());
+        assert!(onboard(&["--distro=--x=y", "--missing-wsl-exe"])
+            .render()
+            .is_err());
+    }
+
+    #[test]
+    fn wsl_onboard_refuses_live_checks_without_windows() {
+        let (value, succeeded) = onboard_json(&["--json"]);
+        assert!(!succeeded);
+        assert_eq!(value["error"]["code"], "unsupported_platform");
+        assert!(value.get("wsl").is_none());
+        assert!(onboard(&[]).render().is_err());
+
+        let missing = checklist_from_system_wsl_error(
+            "system wsl.exe is unavailable; enable WSL2 with OS approval",
+        );
+        assert_eq!(missing.wsl.status, WslOnboardingStatus::WslMissing);
+        let lookup = checklist_from_system_wsl_error("Windows system directory is unavailable");
+        assert_eq!(lookup.wsl.status, WslOnboardingStatus::WslProbeFailed);
+    }
+
+    #[test]
+    fn wsl_list_observation_never_claims_ownership() {
+        for (header, row, expected) in [
+            (
+                "  NAME  STATE  VERSION\n",
+                "  Ubuntu  Running  2\n",
+                WslOnboardingStatus::ManagedDistroNotProvisioned,
+            ),
+            (
+                "  NAME  STATE  VERSION\n",
+                "  MARS-runtime  Stopped  2\n",
+                WslOnboardingStatus::UnmanagedDistroCollision,
+            ),
+            (
+                "  名前  状態  バージョン\n",
+                "  Ubuntu  実行中  2\n",
+                WslOnboardingStatus::ManagedDistroNotProvisioned,
+            ),
+            (
+                "  名前  状態  バージョン\n",
+                "  MARS-runtime  停止  2\n",
+                WslOnboardingStatus::UnmanagedDistroCollision,
+            ),
+        ] {
+            let table = format!("{header}{row}");
+            let checklist = checklist_from_list(&table, "mars-runtime");
+            assert_eq!(checklist.managed_distro.unwrap().status, expected);
+            let headerless = checklist_from_list(row, "mars-runtime");
+            assert_eq!(headerless.wsl.status, WslOnboardingStatus::WslProbeFailed);
+        }
+    }
+
+    #[test]
+    fn wsl_list_observation_rejects_unreadable_inventory() {
+        for table in [
+            "",
+            " \t\r\n",
+            "unexpected output\n",
+            "Windows Subsystem for Linux has no installed distributions.\n",
+            "NAME STATE VERSION\n",
+            "unexpected output\n  Ubuntu  Running  2\n",
+            "NAME STATE VERSION\nunknown row\n  Ubuntu  Running  2\n",
+            "NAME STATE VERSION\n  Ubuntu  Running  2\nunknown row\n",
+            "Error code 2\n",
+        ] {
+            let checklist = checklist_from_list(table, "mars-runtime");
+            assert_eq!(
+                checklist.wsl.status,
+                WslOnboardingStatus::WslProbeFailed,
+                "{table:?}"
+            );
+            assert!(checklist.managed_distro.is_none(), "{table:?}");
+        }
+    }
+
+    #[test]
+    fn wsl_list_warnings_on_stderr_leave_the_inventory_unassessed() {
+        let table = "  NAME      STATE           VERSION\n  Ubuntu    Running         2\n";
+        for stderr in ["", "\r\n  \t"] {
+            let checklist = checklist_from_list_streams(table, stderr, "mars-runtime");
+            assert_eq!(checklist.wsl.status, WslOnboardingStatus::WslInstalled);
+            assert_eq!(
+                checklist.managed_distro.unwrap().status,
+                WslOnboardingStatus::ManagedDistroNotProvisioned
+            );
+        }
+        let checklist = checklist_from_list_streams(
+            table,
+            "Warning: failed to enumerate one distribution\r\n",
+            "mars-runtime",
+        );
+        assert_eq!(checklist.wsl.status, WslOnboardingStatus::WslProbeFailed);
+        assert!(checklist.managed_distro.is_none());
     }
 
     #[test]

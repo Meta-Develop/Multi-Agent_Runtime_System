@@ -130,7 +130,7 @@ impl std::ops::Deref for SupervisorCollectReport {
 }
 
 impl SupervisorCollectReport {
-    fn finalized(report: SupervisorFinalReport) -> Self {
+    pub(super) fn finalized(report: SupervisorFinalReport) -> Self {
         Self {
             artifact_kind: SUPERVISOR_COLLECT_ARTIFACT_KIND,
             schema: SUPERVISOR_COLLECT_SCHEMA_ID,
@@ -216,6 +216,12 @@ fn validate_run_budget_pre_dispatch(
     options: &SupervisorRunOptions,
     verified_execution: bool,
 ) -> Result<()> {
+    super::sharded_exploration::validate_launch(
+        &options.repo,
+        &loaded.plan_metadata,
+        options,
+        verified_execution,
+    )?;
     if loaded.plan_metadata.bounded_code_change.is_some()
         && options.runtime == SupervisorRuntime::Fake
     {
@@ -783,6 +789,9 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec(
     spec: &str,
     task_file: Option<PathBuf>,
 ) -> Result<LoadedSupervisorPlan> {
+    if let Some(request) = planning::parse_sharded_goal(spec)? {
+        return super::sharded_exploration::lower(repo, request, task_file);
+    }
     if task_file.is_none() {
         if let Some(loaded) = live_planner::bound_plan(repo, goal, spec)? {
             return Ok(loaded);
@@ -1354,6 +1363,7 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
     let metadata = SupervisorPlanMetadata {
         contract_first: None,
         contract_semantic_hints: Vec::new(),
+        shard_manifest: None,
         bounded_code_change: None,
         operator_pricing: None,
         objective_profile: None,
@@ -4867,6 +4877,7 @@ pub(super) fn supervisor_plan_and_consultant_from_provider_session(
     let metadata = SupervisorPlanMetadata {
         contract_first: None,
         contract_semantic_hints: Vec::new(),
+        shard_manifest: None,
         bounded_code_change: None,
         operator_pricing: None,
         objective_profile: None,
@@ -5837,6 +5848,7 @@ fn parse_supervisor_plan_with_effective_transform(
         );
     }
     validate_authored_check_metadata(&plan, &assignment_metadata)?;
+    super::sharded_exploration::validate_assignment_metadata(&assignment_metadata, &plan_metadata)?;
     bounded_change::validate_plan(repo, &plan, plan_metadata.bounded_code_change.as_ref())?;
     post_work_verification::validate_plan(&plan)?;
     if plan_metadata.bounded_code_change.is_some()
@@ -6100,6 +6112,7 @@ fn supervisor_plan_metadata_from_value(
             .map(|wave| serde_json::from_value(wave.clone()))
             .transpose()
             .context("invalid contract_first plan")?,
+        shard_manifest: super::sharded_exploration::parse_manifest(value.get("shard_manifest"))?,
         bounded_code_change: value
             .get("bounded_code_change")
             .map(|v| serde_json::from_value(v.clone()))
@@ -6122,6 +6135,10 @@ fn supervisor_plan_metadata_from_value(
         normal_intake_decision,
         ..SupervisorPlanMetadata::default()
     };
+    ensure!(
+        metadata.contract_first.is_none() || metadata.shard_manifest.is_none(),
+        "contract_first and shard_manifest are mutually exclusive"
+    );
     bind_live_router_config(metadata.router.clone());
     collect_assignment_plan_metadata(
         raw_assignments,
@@ -6147,6 +6164,36 @@ fn supervisor_plan_metadata_from_value(
         metadata.assignment_schedule = supplied_schedule;
     }
     Ok(metadata)
+}
+
+#[cfg(test)]
+#[test]
+fn sharded_plan_rejects_contract_first_waves() -> Result<()> {
+    let (repo, _) = crate::sharding::tests::fixture(&[("a.txt", "a")])?;
+    let goal = json!({
+        "kind": "sharded_exploration",
+        "task": "Inventory public interfaces",
+        "role": "researcher",
+    });
+    let (_, document) =
+        supervisor_plan_and_document_from_goal_spec(repo.path(), "", &goal.to_string())?;
+    let mut document = document.into_value();
+    document["contract_first"] = json!({
+        "contract_wave": "freeze",
+        "frozen_contract_paths": ["contract.txt"],
+        "contract_checks": [["/usr/bin/true"]],
+        "parallel_impl_wave": {
+            "producer": [["/usr/bin/true"]],
+            "consumer": [["/usr/bin/true"]],
+        },
+    });
+    let error = parse_supervisor_plan_with_consultant(&document.to_string())
+        .err()
+        .context("mixed-mode plan must fail validation")?;
+    assert!(error
+        .to_string()
+        .contains("contract_first and shard_manifest are mutually exclusive"));
+    Ok(())
 }
 
 fn validate_frozen_routing_policy(
@@ -6907,6 +6954,9 @@ fn supervisor_plan_value_with_depth_evidence(
     let object = value
         .as_object_mut()
         .context("normalized supervisor plan did not serialize to an object")?;
+    if let Some(manifest) = &plan_metadata.shard_manifest {
+        object.insert("shard_manifest".into(), serde_json::to_value(manifest)?);
+    }
     if let Some(contract) = &plan_metadata.bounded_code_change {
         object.insert(
             "bounded_code_change".into(),
@@ -8619,6 +8669,7 @@ pub(super) fn evidence_only_reaudit_plan_from_source(
     let plan_metadata = SupervisorPlanMetadata {
         contract_first: None,
         contract_semantic_hints: Vec::new(),
+        shard_manifest: None,
         bounded_code_change: source_loaded.plan_metadata.bounded_code_change.clone(),
         operator_pricing: source_loaded.plan_metadata.operator_pricing.clone(),
         objective_profile: source_loaded.plan_metadata.objective_profile,
@@ -9665,6 +9716,7 @@ fn supervisor_collect_lifecycle_snapshot(
         run_lifecycle: lifecycle,
         evidence_only_reaudit: None,
         primary_base_snapshot: None,
+        shard_coverage: None,
         assigned_paths: Vec::new(),
         semantic_symbols: Vec::new(),
         semantic_modules: Vec::new(),

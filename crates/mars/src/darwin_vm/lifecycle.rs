@@ -232,6 +232,9 @@ pub struct DarwinVmBootConfigV1 {
     pub shared_clipboard: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vsock_port: Option<u32>,
+    /// Host-only Unix listener for the guest agent. Never mounted in the VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsock_bridge_socket_path: Option<String>,
     pub graceful_shutdown_timeout_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_runtime_secs: Option<u64>,
@@ -418,6 +421,26 @@ impl DarwinVmBootConfigV1 {
             }
             None => None,
         };
+        if let Some(path) = &self.vsock_bridge_socket_path {
+            ensure!(
+                self.vsock_port.is_some(),
+                "vsock bridge requires vsock_port"
+            );
+            validate_canonical_absolute_path(path, "vsock_bridge_socket_path")?;
+            ensure!(
+                path.len() <= 100,
+                "vsock bridge path exceeds 100 UTF-8 bytes"
+            );
+            ensure!(
+                !attached_paths.contains(path.as_str())
+                    && self.serial_output_path.as_ref() != Some(path),
+                "vsock bridge must not alias a VM attachment or serial output"
+            );
+            ensure!(
+                normalized_shred_root.is_some_and(|root| path.starts_with(&format!("{root}/"))),
+                "vsock bridge must be strictly inside ephemeral_shred_root"
+            );
+        }
         if !self.ephemeral_files_to_shred.is_empty() {
             ensure!(
                 normalized_shred_root.is_some(),
@@ -971,6 +994,14 @@ fn validate_canonical_absolute_path(path: &str, label: &str) -> Result<()> {
         !path.contains('\0') && !path.chars().any(|c| c.is_control()),
         "{label} must not contain NUL or control characters"
     );
+    // Path::components silently normalizes repeated separators and interior dots.
+    ensure!(
+        !path
+            .split('/')
+            .skip(1)
+            .any(|part| matches!(part, "" | "." | "..")),
+        "{label} contains a non-canonical component"
+    );
     let parsed = Path::new(path);
     let mut saw_normal = false;
     for comp in parsed.components() {
@@ -1118,6 +1149,7 @@ mod tests {
             usb_devices: 0,
             shared_clipboard: false,
             vsock_port: Some(5000),
+            vsock_bridge_socket_path: None,
             graceful_shutdown_timeout_secs: 10,
             max_runtime_secs: Some(300),
             max_freeze_secs: Some(300),
@@ -1170,6 +1202,83 @@ mod tests {
                 EntitlementValue::Bool(true),
             )]),
             error: None,
+        }
+    }
+
+    #[test]
+    fn vsock_bridge_requires_private_scoped_path_and_positive_port() {
+        let verified = sample_verified_manifest(HelperSigningMode::AdHoc);
+        let mut cfg = sample_boot_config(&sample_verified_layout(&verified));
+        let legacy = cfg.canonical_json().unwrap();
+        assert!(!String::from_utf8_lossy(&legacy).contains("vsock_bridge_socket_path"));
+        assert_eq!(
+            serde_json::from_slice::<DarwinVmBootConfigV1>(&legacy).unwrap(),
+            cfg
+        );
+
+        let root = "/private/var/tmp/mars-vm/run-1";
+        let socket = format!("{root}/agent.sock");
+        cfg.vsock_bridge_socket_path = Some(socket.clone());
+        assert_eq!(cfg.vsock_port, Some(5000));
+        assert!(cfg.validate().is_ok());
+        for port in [None, Some(0)] {
+            let mut invalid = cfg.clone();
+            invalid.vsock_port = port;
+            assert!(invalid.validate().is_err());
+        }
+        cfg.ephemeral_files_to_shred.clear();
+        for path in [
+            root,
+            "/private/var/tmp/mars-vm/run-10/a",
+            "/etc/a",
+            "relative",
+            &format!("{root}/../a"),
+            &format!("{root}//a"),
+            &format!("{root}/./a"),
+        ] {
+            cfg.vsock_bridge_socket_path = Some(path.to_owned());
+            assert!(cfg.validate().is_err(), "{path}");
+        }
+        for prefix in FORBIDDEN_SHRED_ROOT_PREFIXES {
+            cfg.ephemeral_shred_root = Some(format!("{prefix}/run"));
+            cfg.vsock_bridge_socket_path = Some(format!("{prefix}/run/a"));
+            assert!(cfg.validate().is_err());
+        }
+        cfg.ephemeral_shred_root = None;
+        cfg.vsock_bridge_socket_path = Some(socket);
+        assert!(cfg.validate().is_err());
+        cfg.ephemeral_shred_root = Some(root.to_owned());
+        let limit = format!("{root}/{}é", "x".repeat(97 - root.len()));
+        assert_eq!(limit.len(), 100);
+        cfg.vsock_bridge_socket_path = Some(limit.clone());
+        assert!(cfg.validate().is_ok());
+        cfg.vsock_bridge_socket_path = Some(format!("{limit}a"));
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn vsock_bridge_rejects_attachment_and_serial_aliases() {
+        let verified = sample_verified_manifest(HelperSigningMode::AdHoc);
+        let mut cfg = sample_boot_config(&sample_verified_layout(&verified));
+        let seed = cfg.ephemeral_files_to_shred[0].clone();
+        cfg.seed_disk = Some(BlockAttachmentInput {
+            path: seed.clone(),
+            read_only: true,
+            expected_size_bytes: 4096,
+            expected_dev: 1,
+            expected_ino: 209,
+        });
+        let serial = "/private/var/tmp/mars-vm/run-1/serial".to_owned();
+        cfg.serial_output_path = Some(serial.clone());
+        assert!(cfg.validate().is_ok());
+        for path in [
+            seed,
+            serial,
+            cfg.rootfs.path.clone(),
+            cfg.scratch.as_ref().unwrap().path.clone(),
+        ] {
+            cfg.vsock_bridge_socket_path = Some(path);
+            assert!(cfg.validate().is_err());
         }
     }
 

@@ -251,6 +251,42 @@
           "expected_error": "$.created: type"
         }
       ]
+    },
+    {
+      "schema": "sharded-exploration-goal-v1.schema.json",
+      "valid": [
+        "sharded-exploration-goal-v1.valid.json"
+      ],
+      "invalid": [
+        {
+          "path": "sharded-exploration-goal-v1.invalid.json",
+          "expected_error": "$.max_shards: maximum"
+        }
+      ]
+    },
+    {
+      "schema": "shard-manifest-v1.schema.json",
+      "valid": [
+        "shard-manifest-v1.valid.json"
+      ],
+      "invalid": [
+        {
+          "path": "shard-manifest-v1.invalid.json",
+          "expected_error": "$.sha256: pattern"
+        }
+      ]
+    },
+    {
+      "schema": "authenticated-shard-manifest-v1.schema.json",
+      "valid": [
+        "authenticated-shard-manifest-v1.valid.json"
+      ],
+      "invalid": [
+        {
+          "path": "authenticated-shard-manifest-v1.invalid.json",
+          "expected_error": "$.hmac_sha256: pattern"
+        }
+      ]
     }
   ]
 }

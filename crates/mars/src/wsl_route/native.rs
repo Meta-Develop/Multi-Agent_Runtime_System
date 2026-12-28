@@ -546,6 +546,27 @@ pub(crate) fn probe_contained(
     until: Instant,
     cancellable: bool,
 ) -> Result<String, ProbeFailure> {
+    run_probe(argv, until, cancellable, false).map(|(stdout, _)| stdout)
+}
+
+/// A cancellable contained probe that also returns the decoded stderr of a
+/// successful exit, which fails closed when stderr is incomplete or
+/// undecodable. `wsl.exe` can warn there while still exiting with status 0.
+pub(crate) fn probe_with_stderr(
+    argv: &[String],
+    until: Instant,
+) -> Result<(String, String), ProbeFailure> {
+    run_probe(argv, until, true, true)
+}
+
+/// The shared contained probe. Without `require_stderr`, stderr of a
+/// successful exit is ignored and returned empty.
+fn run_probe(
+    argv: &[String],
+    until: Instant,
+    cancellable: bool,
+    require_stderr: bool,
+) -> Result<(String, String), ProbeFailure> {
     let cancelled = || cancellable && CANCELLED.load(Ordering::SeqCst);
     check_interruption(Some(until), &cancelled)?;
     let (stdout_reader, stdout_writer) = pipe()?;
@@ -596,9 +617,20 @@ pub(crate) fn probe_contained(
         // Keep the probe's own diagnostic text: a failed listing's stderr
         // (for example "no installed distributions" or the optional-component
         // error) is how read-only detection tells failure classes apart.
-        let stdout = stdout.unwrap_or_default();
-        let stderr = stderr.unwrap_or_default();
-        return Err(format_probe_failure_detail(code as u32, &stdout, &stderr).into());
+        // An unread or over-limit stream is incomplete evidence, so its text
+        // must not be classified.
+        let code = code as u32;
+        let (Ok(stdout), Ok(stderr)) = (stdout, stderr) else {
+            return Err(ProbeFailure::Failed(format!(
+                "WSL probe exited with status {code} (cannot read WSL probe output)"
+            )));
+        };
+        if stdout.len() as u64 > MAX_OUTPUT || stderr.len() as u64 > MAX_OUTPUT {
+            return Err(ProbeFailure::Failed(format!(
+                "WSL probe exited with status {code} (WSL probe exceeded the output limit)"
+            )));
+        }
+        return Err(format_probe_failure_detail(code, &stdout, &stderr).into());
     }
     check_interruption(Some(until), &cancelled)?;
     let stdout =
@@ -608,8 +640,25 @@ pub(crate) fn probe_contained(
             "WSL probe exceeded the output limit".to_string(),
         ));
     }
+    let stderr = if require_stderr {
+        let stderr = stderr
+            .map_err(|_| ProbeFailure::Failed("cannot read WSL probe error output".to_string()))?;
+        if stderr.len() as u64 > MAX_OUTPUT {
+            return Err(ProbeFailure::Failed(
+                "WSL probe exceeded the error output limit".to_string(),
+            ));
+        }
+        Some(stderr)
+    } else {
+        None
+    };
     checked_probe_step(until, &cancelled, || {
-        decode_output(&stdout).map_err(ProbeFailure::Failed)
+        let stdout = decode_output(&stdout).map_err(ProbeFailure::Failed)?;
+        let stderr = match &stderr {
+            Some(bytes) => decode_output(bytes).map_err(ProbeFailure::Failed)?,
+            None => String::new(),
+        };
+        Ok((stdout, stderr))
     })
 }
 

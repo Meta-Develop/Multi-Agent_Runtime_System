@@ -192,3 +192,66 @@ Freeze and refreeze receipts record commit IDs without creating Git refs.
 The original freeze remains reachable while worktree branches point to it.
 Once it is unreachable, Git garbage collection may remove it. Resume verifies
 that the original freeze is still present and fails closed if it is missing.
+
+## Repository-wide read-only exploration
+
+Use a typed goal file to select deterministic sharding. A supervisor plan
+can declare either a shard manifest or contract-first waves.
+
+```json
+{
+  "kind": "sharded_exploration",
+  "task": "Inventory public interfaces and cite their defining files",
+  "role": "researcher",
+  "paths": ["src/**/*.rs", "docs/**"],
+  "strategy": "semantic",
+  "max_shards": 32,
+  "max_bytes_per_shard": 65536,
+  "max_lines_per_shard": 1600,
+  "hard_tokens": 4000000
+}
+```
+
+```sh
+mars plan --repo . --from-goal ../exploration.json --shard-preview --json
+mars plan --repo . --from-goal ../exploration.json --json > ../exploration-plan.json
+mars run --repo . --runtime codex ../exploration-plan.json
+```
+
+Use the normal machine-global runtime options when running the plan. You can
+also run the typed goal directly with `mars run --from-goal ../exploration.json`.
+Set `role` to `auditor` to request typed Auditor reports. Preview and planning
+read Git objects and require no provider calls. The verified Linux runtime is
+required for dispatch.
+
+The manifest defaults to repository HEAD and records its full commit OID.
+Supply `snapshot_oid` to preview a particular commit and `changed_since_oid`
+to select files added, modified, or mode-changed relative to another commit.
+Both fields require full 40-character hexadecimal SHA-1 commit OIDs.
+An omitted `paths` list selects all eligible tracked regular files. `*` and
+`?` match within a path segment and a complete `**` segment can cross
+directories. `contains` filters by literal blob bytes. `symbol` selects Rust
+or Python files with an exact declaration name or `::`-qualified name and
+records the matching symbol identities. Standard repository-map exclusions,
+symlinks and submodules are excluded. Deleted paths fall outside the pinned
+snapshot. A single file that exceeds a shard budget refuses planning. Narrow
+the scope or explicitly raise the byte and line budgets.
+
+Locality orders paths lexically so neighboring directory entries tend to stay
+together. Semantic mode groups resolved dependency neighborhoods from bounded
+Rust and Python parsing when it finds usable edges. Other files use locality.
+Large neighborhoods can span shards when they exceed a shard budget. The
+planner also enforces a 128-shard ceiling, a 32-file limit per shard, and enough
+estimated token budget for every initial shard and its configured parent
+review lenses. Enumeration visits at most 100,000 Git tree entries and scans
+at most 64 MiB of candidate blobs in total. Each shard may carry at most
+8 KiB of combined path and symbol text and at most 128 symbol identities.
+
+The scheduler admits independent shards through its existing process capacity,
+provider quota, budget, and circuit-breaker gates. Each runs against the pinned
+commit in a managed read-only worktree. The supervisor checks the exact
+snapshot read commands against the held transcript, requires a zero diff, and
+applies the existing parent review gates. The finalized report records every
+manifest shard, including assignments that never ran. Reduced findings are
+available once every shard is accepted. Coverage measures observed reads and
+accepted reports, while the quality of the analysis remains subject to review.

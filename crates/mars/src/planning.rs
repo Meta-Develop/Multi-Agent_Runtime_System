@@ -1,3 +1,7 @@
+pub(crate) use crate::sharding::{
+    enumerate as enumerate_exploration_shards, parse_goal as parse_sharded_goal,
+};
+
 use crate::{
     decision_ref::DecisionRef,
     llm::{LlmProvider, LlmRequest, LlmResponse, PromptContext, Redactor, RequestBudget, Usage},

@@ -499,8 +499,10 @@ use checkpoint::*;
 
 mod acceptance;
 mod researcher;
+mod sharded_exploration;
 use acceptance::*;
 use researcher::*;
+pub use sharded_exploration::{ShardCompletion, ShardCoverage, ShardStatus};
 
 mod helper_inventory;
 mod operator_evidence;
@@ -2438,6 +2440,7 @@ impl From<BTreeMap<(String, String), WorkerAssignmentMetadata>> for AssignmentMe
 struct SupervisorPlanMetadata {
     contract_first: Option<Box<contract_first::ContractFirst>>,
     contract_semantic_hints: Vec<crate::merge_semantic::ContractDependencyHint>,
+    shard_manifest: Option<Box<crate::sharding::ShardManifest>>,
     bounded_code_change: Option<bounded_change::Contract>,
     operator_pricing: Option<operator_pricing::FrozenOperatorPricing>,
     resolved_routing_policy: Option<crate::selection::routing_policy::FrozenRoutingPolicy>,
@@ -3332,6 +3335,8 @@ pub struct SupervisorFinalReport {
     pub evidence_only_reaudit: Option<EvidenceOnlyReauditRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_base_snapshot: Option<PrimaryBaseSnapshotSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_coverage: Option<Box<ShardCoverage>>,
     #[serde(default, serialize_with = "serialize_paths")]
     pub assigned_paths: Vec<PathBuf>,
     #[serde(default)]
@@ -4492,6 +4497,7 @@ fn write_test_finalized_megafile_decomposition_evidence_with_binding(
         run_lifecycle: SupervisorRunLifecycle::Finalized,
         evidence_only_reaudit: None,
         primary_base_snapshot: None,
+        shard_coverage: None,
         assigned_paths: files_changed.clone(),
         semantic_symbols: Vec::new(),
         semantic_modules: Vec::new(),

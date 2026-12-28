@@ -245,6 +245,22 @@ pub(super) fn write_orchestrator_schema(
     write_schema(writer, relative, orchestrator_report_schema_value())
 }
 
+pub(super) fn write_exploration_auditor_schemas(writer: &mut ArtifactRunWriter) -> Result<()> {
+    let mut schema = auditor_report_schema_value();
+    schema["properties"]["commands_run"]["items"]["properties"]["cwd"] =
+        json!({"type": "string", "minLength": 1});
+    write_schema(
+        writer,
+        Path::new("schemas/shard-auditor-report.schema.json"),
+        schema.clone(),
+    )?;
+    write_schema(
+        writer,
+        Path::new("schemas/shard-auditor-report.codex-output.schema.json"),
+        codex_response_format_schema(schema)?,
+    )
+}
+
 pub(super) fn write_researcher_schemas(writer: &mut ArtifactRunWriter) -> Result<()> {
     write_schema(
         writer,
@@ -843,6 +859,57 @@ fn supervisor_report_required_fields() -> Vec<&'static str> {
     ]
 }
 
+pub(super) fn validate_shard_findings(contents: Option<&[u8]>) -> Result<()> {
+    let report: Value = serde_json::from_slice(contents.context("missing shard report")?)
+        .context("shard report must be a single JSON object")?;
+    let findings = report
+        .get("findings")
+        .context("shard report omitted findings")?;
+    let schema = json!({"type": "array", "items": finding_schema_value()});
+    let id = "urn:mars:shard-findings";
+    let mut compiler = boon::Compiler::new();
+    compiler.set_default_draft(boon::Draft::V2020_12);
+    compiler
+        .add_resource(id, schema)
+        .map_err(|error| anyhow!("invalid shard findings schema: {error}"))?;
+    let mut schemas = boon::Schemas::new();
+    let index = compiler
+        .compile(id, &mut schemas)
+        .map_err(|error| anyhow!("cannot compile shard findings schema: {error}"))?;
+    schemas
+        .validate(findings, index)
+        .map_err(|_| anyhow!("shard findings must match the typed findings schema"))
+}
+
+fn shard_coverage_schema_value() -> serde_json::Value {
+    json!({
+        "type": "object", "additionalProperties": false,
+        "required": ["manifest_sha256", "snapshot_oid", "complete", "shards", "findings"],
+        "properties": {
+            "manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "snapshot_oid": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+            "complete": {"type": "boolean"},
+            "shards": {"type": "array", "minItems": 1, "maxItems": 128, "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["id", "paths", "status"],
+                "properties": {
+                    "id": {"type": "string", "pattern": "^exploration-shard-[0-9a-f]{24}$"},
+                    "paths": {"type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true,
+                        "items": safe_published_path_schema_value()},
+                    "status": {"enum": ["unexecuted", "incomplete", "rejected", "accepted"]}
+                }
+            }},
+            "findings": {"type": "array", "uniqueItems": true, "items": finding_schema_value()}
+        },
+        "if": {"properties": {"complete": {"const": true}}},
+        "then": {"properties": {"shards": {"items": {"properties": {"status": {"const": "accepted"}}}}}},
+        "else": {"properties": {
+            "findings": {"maxItems": 0},
+            "shards": {"contains": {"properties": {"status": {"enum": ["unexecuted", "incomplete", "rejected"]}}}}
+        }}
+    })
+}
+
 fn supervisor_report_properties_value(run_lifecycle: &str) -> serde_json::Value {
     merge_schema_property_groups([
         json!({
@@ -860,6 +927,7 @@ fn supervisor_report_properties_value(run_lifecycle: &str) -> serde_json::Value 
           "status": review_status_schema_value(),
           "run_lifecycle": {"const": run_lifecycle},
           "evidence_only_reaudit": evidence_only_reaudit_schema_value(),
+          "shard_coverage": shard_coverage_schema_value(),
           "primary_base_snapshot": {
               "type": "object",
               "additionalProperties": false,
@@ -966,6 +1034,10 @@ fn supervisor_report_outcome_constraints() -> Vec<serde_json::Value> {
         json!({
             "if": environment_failure_source_schema_with_recovery(true),
             "then": failed_environment_outcome_schema_value()
+        }),
+        json!({
+            "if": {"required": ["shard_coverage"], "properties": {"shard_coverage": {"properties": {"complete": {"const": false}}}}},
+            "then": {"properties": {"success": {"const": false}, "publishable": {"const": false}}}
         }),
     ]
 }
@@ -2635,8 +2707,7 @@ fn supervisor_final_orchestrator_report_schema_value() -> serde_json::Value {
         supervisor_final_worker_report_schema_value(),
         supervisor_final_decomposition_completion_object_schema_value(),
     );
-    schema["properties"]["role"] =
-        json!({"type": "string", "enum": ["child_orchestrator", "worker", "researcher"]});
+    schema["properties"]["role"] = json!({"type": "string", "enum": ["child_orchestrator", "worker", "researcher", "auditor"]});
     schema
 }
 
@@ -5357,6 +5428,7 @@ pub(super) fn read_marked_supervisor_report(
         bail!("authenticated supervisor final report has a foreign run identity");
     }
     super::target_containment::verify_researcher_inputs(&reader, &report)?;
+    super::sharded_exploration::verify_completed_coverage(repo, &reader, &report)?;
     Ok(report)
 }
 

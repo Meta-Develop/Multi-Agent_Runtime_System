@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub(crate) mod distributions;
+pub mod managed_distro;
 
 /// Commands that the native binary also exposes directly at the top level.
 pub(crate) const FLAT_COMMANDS: &[&str] = &[
@@ -1678,6 +1679,11 @@ mod native;
 /// `until`. Only available on Windows.
 #[cfg(all(target_os = "windows", not(test)))]
 pub(crate) use native::probe_contained;
+
+/// A cancellable contained probe that also returns the stderr of a
+/// successful exit. Only available on Windows.
+#[cfg(all(target_os = "windows", not(test)))]
+pub(crate) use native::probe_with_stderr;
 
 /// The OS system directory's `wsl.exe`, never resolved through `PATH`.
 /// Only available on Windows.

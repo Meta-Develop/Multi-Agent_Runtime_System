@@ -759,6 +759,11 @@ pub(super) fn render_child_orchestrator_prompt_with_incoming_root_and_field_guid
     child_launch_runtime: SupervisorRuntime,
     worker_launch_runtime: SupervisorRuntime,
 ) -> Result<RenderedPromptWithMeasurements> {
+    if context.assignment.role == AgentRole::Auditor
+        && super::sharded_exploration::is_shard(context.assignment)
+    {
+        return render_shard_auditor_prompt(context, field_guide, child_launch_runtime);
+    }
     if context.assignment.role == AgentRole::Researcher {
         return render_researcher_prompt(context, field_guide, child_launch_runtime);
     }
@@ -1434,6 +1439,42 @@ Direct worker assignment JSON:
     })
 }
 
+fn render_shard_auditor_prompt(
+    context: ChildOrchestratorPromptContext<'_>,
+    field_guide: &SupervisorFieldGuidePrompt,
+    runtime: SupervisorRuntime,
+) -> Result<RenderedPromptWithMeasurements> {
+    if runtime != SupervisorRuntime::Codex || context.execution_target.is_some() {
+        bail!("exploration auditor requires a managed read-only Codex worktree");
+    }
+    let prefix = "You are a read-only Auditor inspecting a repository snapshot. Do not write files, mutate Git, or delegate. Return an AuditorReport with your assignment id, role=auditor, read_only=true, no_further_delegation=true, reviewed_worker_ids=[], and reviewed_paths copied exactly from assigned_paths. Report every submitted command exactly once, with command as a one-element array containing the unwrapped command string and cwd as the exact absolute working directory. Report observed exit status, exit_code and timed_out=false. Use duration_ms=0, timeout_seconds=0 and empty stdout and stderr. Each validation result must refer to a distinct successful observed command. If any required read fails, report failed with accepted=false and rejected=true. On completed inspection use succeeded, accepted=true, rejected=false and rejection_kind=null. Report findings as objects with severity, message and paths.\n";
+    let assignment = context.assignment;
+    let prompt = format!(
+        "{prefix}{}{}{}\nWorktree: {}\nAuditorReport schema: {}\nTask: {}\nAssignment: {}\n",
+        supervise_role_prefix(SupervisePromptRole::ReviewAuditor, &assignment.id, None),
+        field_guide.section,
+        super::sharded_exploration::read_instructions(assignment)?,
+        context.worktree.path.display(),
+        context
+            .schema_path
+            .with_file_name("shard-auditor-report.schema.json")
+            .display(),
+        assignment_task(context.plan, assignment),
+        serde_json::to_string(assignment)?,
+    );
+    let measurement = PromptByteMeasurement::new(
+        PromptMeasurementRole::ChildSideReviewAuditor,
+        &assignment.id,
+        &prompt,
+        prefix,
+        WORKER_PROMPT_FIXTURE_CEILING_BYTES,
+    )?;
+    Ok(RenderedPromptWithMeasurements {
+        prompt,
+        measurements: PromptMeasurementsArtifact::new(vec![measurement], None),
+    })
+}
+
 fn render_researcher_prompt(
     context: ChildOrchestratorPromptContext<'_>,
     field_guide: &SupervisorFieldGuidePrompt,
@@ -1469,6 +1510,14 @@ fn render_researcher_prompt(
     let prefix = format!(
         "{prefix}Return every required ResearcherReport top-level field even when the command tool is unavailable: id, role, assigned_paths, semantic_symbols, semantic_modules, commands_run, environment_failures, files_changed, validation_results, findings, field_guide_entries, worker_reports, audit_reports, decomposition_completions, accepted, rejected, status, remaining_risk, next_safe_action, read_only, and no_further_delegation. Copy id, assigned_paths, semantic_symbols, and semantic_modules exactly from the Assignment JSON; do not infer or omit them. Use field_guide_entries=[] when no entries were observed.\n"
     );
+    let prefix = if super::sharded_exploration::is_shard(context.assignment) {
+        format!(
+            "{prefix}{}",
+            super::sharded_exploration::read_instructions(context.assignment)?
+        )
+    } else {
+        prefix
+    };
     let (model, effort) = role_model_selection(context.plan, AgentRole::Researcher);
     let instruction_profile = phase_aware_instruction_profile_section(
         AgentRole::Researcher,
@@ -1922,7 +1971,7 @@ pub(super) fn render_review_lens_auditor_prompt(
     } else {
         review_lens_withheld_evidence_rule(
             lens.information_scope,
-            assignment.role == AgentRole::Researcher,
+            matches!(assignment.role, AgentRole::Researcher | AgentRole::Auditor),
         )
     };
     let prompt = format!(
@@ -1978,10 +2027,10 @@ fn review_lens_withheld_evidence_rule(
 ) -> &'static str {
     match (scope, read_only_researcher) {
         (ReviewInformationScope::DiffOnly, true) => {
-            "This is a read-only Researcher assignment. The expected diff is empty; reject any changed file or out-of-scope diff. This lens cannot inspect the source assertion or command transcript, so do not demand a code change or claim to verify source contents. Judge only the supplied diff and required path coverage; the independent full-transcript lens validates the inspection evidence."
+            "This is a read-only exploration assignment. The expected diff is empty; reject any changed file or out-of-scope diff. This lens cannot inspect the source assertion or command transcript, so do not demand a code change or claim to verify source contents. Judge only the supplied diff and required path coverage; the independent full-transcript lens validates the inspection evidence."
         }
         (ReviewInformationScope::OutputReportOnly, true) => {
-            "This is a read-only Researcher assignment. Judge the supplied report for internal consistency, zero changed files, no delegation, and matching successful command and validation claims. The command stdout is intentionally empty because the report cannot authenticate stdout; do not reject solely for that empty field or claim this lens independently verified the source assertion. The independent full-transcript lens validates host command evidence and source contents."
+            "This is a read-only exploration assignment. Judge the supplied report for internal consistency, zero changed files, no delegation, and matching successful command and validation claims. The command stdout is intentionally empty because the report cannot authenticate stdout; do not reject solely for that empty field or claim this lens independently verified the source assertion. The independent full-transcript lens validates host command evidence and source contents."
         }
         (ReviewInformationScope::DiffOnly, false) => {
             "The earlier instruction to reject when worker evidence, the child report, or validation results are missing does not apply to this diff-only scope: those records are withheld by the information boundary. Judge only the supplied diff against REQUIRED_COVERAGE_JSON. Reject with implementation_defect only when that diff is wrong, outside the required paths, or does not show the required change. Still list the diff review you performed in validation_results, with command [] when you ran no command."

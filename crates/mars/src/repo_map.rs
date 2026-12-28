@@ -249,7 +249,7 @@ pub fn scan_repository_file_samples(repo_path: impl AsRef<Path>) -> Result<Vec<F
     Ok(samples)
 }
 
-fn physical_line_count(contents: &[u8]) -> Result<u64> {
+pub(crate) fn physical_line_count(contents: &[u8]) -> Result<u64> {
     let newline_count = contents.iter().filter(|byte| **byte == b'\n').count();
     let lines = newline_count.saturating_add(usize::from(
         !contents.is_empty() && contents.last() != Some(&b'\n'),
