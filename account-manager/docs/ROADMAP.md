@@ -1,8 +1,9 @@
 # Roadmap
 
-The [MARS product roadmap](../../README.md#roadmap) sets the P0 operator
-workflow and P1 workbench scope. These milestones track the underlying account
-adapters and credential lifecycle.
+The [MARS product roadmap](../../README.md#roadmap) sets the P0 local-first
+isolated execution workflow on Linux, macOS and Windows, the P1 workbench and
+multi-provider scope, and P2 remote execution as future work. These milestones
+track the underlying account adapters and credential lifecycle.
 
 Milestones are sequenced by dependency, not by ambition. The ordering follows
 one rule: **nothing writes to a user's config until the thing that restores it
@@ -301,6 +302,10 @@ run or real-Mac acceptance. Signed/notarized macOS releases, signed Windows NSIS
 and Linux AppImage installers, a published multi-architecture container image,
 and automated signed release publication remain open. Real-Mac installation,
 Keychain, and account-authority verification also remain open.
+
+Onboarding note: under the [product roadmap](../../README.md#roadmap) P0,
+Windows setup should guide the WSL2 prerequisite alongside agent CLI setup. This
+guidance is planned and does not change the M7 status above.
 
 **Exit criteria.** A user can install from a release artifact on each platform
 and complete a switch. Not met.
