@@ -2436,7 +2436,7 @@ impl From<BTreeMap<(String, String), WorkerAssignmentMetadata>> for AssignmentMe
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct SupervisorPlanMetadata {
-    contract_first: Option<contract_first::ContractFirst>,
+    contract_first: Option<Box<contract_first::ContractFirst>>,
     contract_semantic_hints: Vec<crate::merge_semantic::ContractDependencyHint>,
     bounded_code_change: Option<bounded_change::Contract>,
     operator_pricing: Option<operator_pricing::FrozenOperatorPricing>,

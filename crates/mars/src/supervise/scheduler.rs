@@ -727,12 +727,12 @@ fn refresh_coordinator_dispatch_budget(
     )
 }
 
-struct SchedulerProgress {
+struct SchedulerProgress<'contract> {
     indexed_outcomes: Vec<Option<AssignmentExecutionOutcome>>,
     plan_revisions: Vec<super::dynamic_replan::PlanRevision>,
     prepared_preclaim_decisions: Option<Vec<PreclaimDecision>>,
     prepared_preclaim_evidence: Option<PreclaimRunEvidence>,
-    contract_first: Option<contract_first::ContractFirst>,
+    contract_first: Option<&'contract contract_first::ContractFirst>,
     health_breaker: SwarmHealthCircuitBreaker,
     budget_prevented_dispatch: bool,
     budget_denied_assignment_indices: BTreeSet<usize>,
@@ -742,7 +742,7 @@ struct SchedulerProgress {
     budget_degradation: BudgetDegradationController,
 }
 
-impl SchedulerProgress {
+impl SchedulerProgress<'_> {
     #[cfg(test)]
     fn new(assignment_count: usize, max_concurrent_children: usize) -> Self {
         Self::new_with_selection_state(
@@ -2576,7 +2576,7 @@ fn evaluate_live_o2_dynamic_replan_wave(
     let mut ordinal = 0usize;
     for record in pending_records {
         let proposal = &record.proposal;
-        if let Some(contract) = &progress.contract_first {
+        if let Some(contract) = progress.contract_first {
             if proposal.requests_contract_revision(contract) && controller.revisions().is_empty() {
                 ledger.request_human_decision(
                     &proposal.proposal_id,
@@ -10790,7 +10790,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             progress.budget_degradation.policy.this_run_run_dir = Some(run_dir.clone());
             progress.install_preclaim_decisions(preclaim_decisions)?;
             progress.prepared_preclaim_evidence = Some(preclaim_evidence);
-            progress.contract_first = plan_metadata.contract_first.clone();
+            progress.contract_first = plan_metadata.contract_first.as_deref();
             let contract_index = plan_metadata
                 .contract_first
                 .as_ref()
@@ -11367,7 +11367,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         && environment_failures.is_empty();
     let awaiting_human = should_pause_for_human(
         failed,
-        plan_metadata.contract_first.as_ref(),
+        plan_metadata.contract_first.as_deref(),
         contract_pause_safe,
         &collected.escalation_ledger,
     );
@@ -11379,7 +11379,6 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             collected.usage_samples.clone(),
             collected.candidate_inspections.clone(),
             collected.command_records.clone(),
-            collected.selection_decisions.clone(),
             collected.preclaim_parked_assignment_ids.clone(),
             collected.findings.clone(),
             collected.gate_denials.clone(),
@@ -11494,7 +11493,6 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             paused_usage_samples,
             paused_candidate_inspections,
             paused_command_records,
-            paused_selection_decisions,
             paused_preclaim_parked_assignment_ids,
             paused_prior_findings,
             paused_prior_gate_denials,
@@ -11526,7 +11524,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 .as_ref()
                 .and_then(|budget| budget.max_duration_seconds)
                 .or(plan_metadata.run_budget_max_duration_seconds);
-            let paused_state = PausedAwaitingHumanRunState {
+            let mut paused_state = PausedAwaitingHumanRunState {
                 schema_version: PAUSED_AWAITING_HUMAN_STATE_VERSION,
                 run_id: final_report.run_id.as_str().to_string(),
                 plan: plan.clone(),
@@ -11550,7 +11548,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 usage_samples: paused_usage_samples,
                 candidate_inspections: paused_candidate_inspections,
                 command_records: paused_command_records,
-                selection_decisions: paused_selection_decisions,
+                selection_decisions: Vec::new(),
                 prior_findings: paused_prior_findings,
                 prior_gate_denials: paused_prior_gate_denials,
                 prior_gate_correction_outcomes: paused_prior_gate_correction_outcomes,
@@ -11561,16 +11559,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 preclaim_parked_assignment_ids: paused_preclaim_parked_assignment_ids,
             };
             let rel_path = paused_awaiting_human_state_path(final_report.plan_revisions.len());
-            let mut paused_bytes = serde_json::to_vec_pretty(&paused_state)
-                .context("serialize paused awaiting-human run state")?;
-            paused_bytes.push(b'\n');
-            if paused_bytes.len() > MAX_SUPERVISOR_REPORT_BYTES {
-                bail!(
-                    "paused awaiting-human state {} exceeds {} byte limit",
-                    rel_path.display(),
-                    MAX_SUPERVISOR_REPORT_BYTES
-                );
-            }
+            let paused_bytes = paused_state.encode_checkpoint(&rel_path)?;
             let paused_state_sha256 = crate::artifacts::state_auth::sha256_hex(&paused_bytes);
             artifact_writer.write_bytes(
                 &rel_path,
@@ -11706,6 +11695,51 @@ pub(super) struct PausedAwaitingHumanRunState {
     pub(super) preclaim_parked_assignment_ids: BTreeSet<String>,
 }
 
+impl PausedAwaitingHumanRunState {
+    fn encode_checkpoint(&mut self, path: &Path) -> Result<Vec<u8>> {
+        // Every selector event includes its full normalized input. Store the
+        // replay history once, at the top level of the authenticated pause.
+        if let Some(execution) = self
+            .paused_report
+            .role_economics_profile
+            .as_mut()
+            .and_then(|profile| profile.execution.as_mut())
+            .filter(|execution| !execution.selection_decisions.is_empty())
+        {
+            ensure!(
+                self.selection_decisions.is_empty()
+                    || self.selection_decisions == execution.selection_decisions,
+                "paused report selector history disagrees with resume state"
+            );
+            self.selection_decisions = std::mem::take(&mut execution.selection_decisions);
+        }
+        let mut bytes =
+            serde_json::to_vec(self).context("serialize paused awaiting-human run state")?;
+        bytes.push(b'\n');
+        ensure!(
+            bytes.len() <= MAX_SUPERVISOR_REPORT_BYTES,
+            "paused awaiting-human state {} exceeds {} byte limit",
+            path.display(),
+            MAX_SUPERVISOR_REPORT_BYTES
+        );
+        Ok(bytes)
+    }
+
+    fn restore_report_selection_history(&mut self) {
+        if let Some(execution) = self
+            .paused_report
+            .role_economics_profile
+            .as_mut()
+            .and_then(|profile| profile.execution.as_mut())
+        {
+            // Older pauses already carry a complete embedded report.
+            if execution.selection_decisions.is_empty() {
+                execution.selection_decisions = std::mem::take(&mut self.selection_decisions);
+            }
+        }
+    }
+}
+
 pub(super) fn inspect_paused_awaiting_human_runtime(
     repo: &Path,
     run_id: &RunId,
@@ -11811,7 +11845,7 @@ fn finalize_paused_run_from_rejections_with_retention(
         );
     }
     let mut artifact_writer = ArtifactRunWriter::reopen_unfinalized(repo, &pause.artifact)?;
-    let paused_state = load_verified_paused_awaiting_human_state(
+    let mut paused_state = load_verified_paused_awaiting_human_state(
         &artifact_writer,
         run_id,
         pause,
@@ -11843,6 +11877,7 @@ fn finalize_paused_run_from_rejections_with_retention(
         );
     }
 
+    paused_state.restore_report_selection_history();
     let mut report = paused_state.paused_report;
     report.escalation_records = ledger.records();
     report.findings = paused_state.prior_findings;
@@ -12084,7 +12119,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     let contract = archived_plan
         .get("contract_first")
         .cloned()
-        .map(serde_json::from_value::<contract_first::ContractFirst>)
+        .map(serde_json::from_value::<Box<contract_first::ContractFirst>>)
         .transpose()?;
     let mut plan = paused_state.plan.clone();
     let mut requested_plan = paused_state.requested_plan.clone();
@@ -12341,7 +12376,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         supervisor_preclaim_run_evidence(&repo, runtime, assessment_runtime)
             .with_assignment_metadata(&assignment_metadata),
     );
-    progress.contract_first = contract.clone();
+    progress.contract_first = contract.as_deref();
     // Mark prior completed Wave 0 assignments as already completed so dependency
     // edges referencing Wave 0 prerequisites evaluate as Ready without re-running them.
     let prior_reports_by_id: BTreeMap<&str, &OrchestratorReviewReport> = paused_state
@@ -12824,7 +12859,6 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             collected.usage_samples.clone(),
             collected.candidate_inspections.clone(),
             collected.command_records.clone(),
-            collected.selection_decisions.clone(),
             collected.preclaim_parked_assignment_ids.clone(),
             collected.findings.clone(),
             collected.gate_denials.clone(),
@@ -12923,7 +12957,6 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             paused_usage_samples,
             paused_candidate_inspections,
             paused_command_records,
-            paused_selection_decisions,
             paused_preclaim_parked_assignment_ids,
             paused_prior_findings,
             paused_prior_gate_denials,
@@ -12954,7 +12987,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 .as_ref()
                 .and_then(|budget| budget.max_duration_seconds)
                 .or(paused_state.effective_max_duration_seconds);
-            let next_paused = PausedAwaitingHumanRunState {
+            let mut next_paused = PausedAwaitingHumanRunState {
                 schema_version: PAUSED_AWAITING_HUMAN_STATE_VERSION,
                 run_id: final_report.run_id.as_str().to_string(),
                 plan,
@@ -12975,7 +13008,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 usage_samples: paused_usage_samples,
                 candidate_inspections: paused_candidate_inspections,
                 command_records: paused_command_records,
-                selection_decisions: paused_selection_decisions,
+                selection_decisions: Vec::new(),
                 prior_findings: paused_prior_findings,
                 prior_gate_denials: paused_prior_gate_denials,
                 prior_gate_correction_outcomes: paused_prior_gate_correction_outcomes,
@@ -12986,15 +13019,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 preclaim_parked_assignment_ids: paused_preclaim_parked_assignment_ids,
             };
             let rel_path = paused_awaiting_human_state_path(final_report.plan_revisions.len());
-            let mut bytes = serde_json::to_vec_pretty(&next_paused)?;
-            bytes.push(b'\n');
-            if bytes.len() > MAX_SUPERVISOR_REPORT_BYTES {
-                bail!(
-                    "paused awaiting-human state {} exceeds {} byte limit",
-                    rel_path.display(),
-                    MAX_SUPERVISOR_REPORT_BYTES
-                );
-            }
+            let bytes = next_paused.encode_checkpoint(&rel_path)?;
             let sha = crate::artifacts::state_auth::sha256_hex(&bytes);
             artifact_writer.write_bytes(
                 &rel_path,
@@ -14892,6 +14917,156 @@ mod selection_policy_tests {
             plan,
             frozen,
         ))
+    }
+
+    #[test]
+    fn contract_first_pause_checkpoint_stays_well_below_the_size_limit() -> Result<()> {
+        use super::super::escalation::{EscalationProposalKind, RunEscalationLedger};
+
+        let loaded = plan_api::parse_supervisor_plan_with_consultant(
+            &json!({
+                "task": "Freeze the shared interface and implement both consumers",
+                "max_child_assignments": 4,
+                "assignments": [
+                    {"id": "freeze", "phase": "execution", "role": "worker",
+                     "role_category": "non_delegating_terminal_worker", "assigned_paths": ["api"]},
+                    {"id": "left", "phase": "execution", "role": "worker",
+                     "role_category": "non_delegating_terminal_worker", "assigned_paths": ["left"]},
+                    {"id": "right", "phase": "execution", "role": "worker",
+                     "role_category": "non_delegating_terminal_worker", "assigned_paths": ["right"]}
+                ],
+                "contract_first": {
+                    "contract_wave": "freeze",
+                    "frozen_contract_paths": ["api"],
+                    "contract_checks": [["true"]],
+                    "parallel_impl_wave": {"left": [["true"]], "right": [["true"]]}
+                }
+            })
+            .to_string(),
+        )?;
+        let (catalog, _, mut decisions, _, policy) = automatic_selection_fixture()?;
+        // Model a freeze and two implementation lanes, with the failing lane
+        // stopped before review. Retain real selector input and score evidence.
+        for (role, ids) in [
+            (AgentRole::Worker, &["freeze", "left", "right"][..]),
+            (AgentRole::Auditor, &["freeze", "left"][..]),
+        ] {
+            let template = decisions
+                .iter()
+                .find(|event| event.role == role)
+                .context("missing selector fixture for role")?
+                .clone();
+            decisions.extend(ids.iter().map(|id| SupervisorSelectionEvent {
+                assignment_id: Some((*id).into()),
+                ..template.clone()
+            }));
+        }
+        let run_id = RunId::new("contract-first-pause-size")?;
+        let mut escalation = RunEscalationLedger::new();
+        escalation.ingest_idempotent(EscalationProposal {
+            proposal_id: "revise-api".into(),
+            origin_assignment_id: "left".into(),
+            origin_role: AgentRole::Worker,
+            kind: EscalationProposalKind::ArchitectureConflict,
+            summary: "The shared API needs a recoverable error".into(),
+            evidence: vec!["The right lane failed its contract check".into()],
+            suggested_paths: vec!["api".into()],
+            blocking: true,
+        })?;
+        escalation.request_human_decision("revise-api", "Approve the API revision?".into())?;
+        let runtime = SupervisorRuntime::Codex;
+        let directory = tempfile::tempdir()?;
+        let admission = SupervisorAdmissionPolicyInput::resolve(
+            directory.path(),
+            2,
+            SupervisorAdmissionConfig::default(),
+            SupervisorAdmissionConfig::default(),
+        )?;
+        let mut construction =
+            super::decomposition_tests::test_report_construction(&loaded.plan, run_id.clone());
+        construction.runtime = runtime;
+        construction.execution_runtime = SupervisorExecutionRuntime::Verified;
+        construction.runtime_model_catalog = Some(&catalog);
+        construction.max_concurrent_children = 2;
+        construction.admission_policy_input = admission.clone();
+        construction.success = false;
+        construction.run_budget_report =
+            Some(RunBudgetLedger::new(RunBudgetLimits::default())?.report()?);
+        construction.collected.escalation_ledger = escalation;
+        construction.collected.selection_decisions = decisions.clone();
+        construction.collected.orchestrator_reports = ["freeze", "left", "right"]
+            .into_iter()
+            .map(accepted_review_report)
+            .collect();
+        let reports = &mut construction.collected.orchestrator_reports;
+        reports[1].escalation_proposals = construction
+            .collected
+            .escalation_ledger
+            .records()
+            .into_iter()
+            .map(|record| record.proposal)
+            .collect();
+        reports[2].status = ReviewStatus::Failed;
+        reports[2].accepted = false;
+        let mut report = build_supervisor_final_report(construction);
+        report.run_lifecycle = SupervisorRunLifecycle::Resumable;
+        assert_eq!(report.escalation_records.len(), 1);
+        let mut state = PausedAwaitingHumanRunState {
+            schema_version: PAUSED_AWAITING_HUMAN_STATE_VERSION,
+            run_id: run_id.as_str().into(),
+            requested_plan: loaded.plan.clone(),
+            plan: loaded.plan,
+            dynamic_o1_expansion: Default::default(),
+            run_budget_config: Default::default(),
+            run_budget_max_duration_seconds: None,
+            effective_max_duration_seconds: None,
+            operator_pricing: None,
+            assignment_schedule: loaded.plan_metadata.assignment_schedule,
+            runtime,
+            execution_runtime: SupervisorExecutionRuntime::Verified,
+            max_concurrent_children: 2,
+            admission_policy_input: admission,
+            resolved_routing_policy: Some(policy),
+            plan_coverage_gaps: Vec::new(),
+            paused_report: report.clone(),
+            usage_samples: Vec::new(),
+            candidate_inspections: BTreeMap::new(),
+            command_records: Vec::new(),
+            selection_decisions: Vec::new(),
+            prior_findings: Vec::new(),
+            prior_gate_denials: Vec::new(),
+            prior_gate_correction_outcomes: Vec::new(),
+            prior_pre_action_review_metrics: Vec::new(),
+            budget_degradations: Vec::new(),
+            assignment_effort_bindings: Vec::new(),
+            created_worktree_incarnations: Vec::new(),
+            preclaim_parked_assignment_ids: BTreeSet::new(),
+        };
+        let path = paused_awaiting_human_state_path(0);
+        let legacy = serde_json::to_vec_pretty(&PausedAwaitingHumanRunState {
+            selection_decisions: decisions.clone(),
+            ..state.clone()
+        })?;
+        let bytes = state.encode_checkpoint(&path)?;
+        eprintln!(
+            "contract-first pause size: {} bytes (previous encoding: {} bytes)",
+            bytes.len(),
+            legacy.len(),
+        );
+        assert!(
+            bytes.len() < MAX_SUPERVISOR_REPORT_BYTES / 2,
+            "contract-first pause is {} bytes (previous encoding: {} bytes)",
+            bytes.len(),
+            legacy.len(),
+        );
+        let mut decoded: PausedAwaitingHumanRunState = serde_json::from_slice(&bytes)?;
+        assert_eq!(decoded.selection_decisions, decisions);
+        decoded.restore_report_selection_history();
+        assert!(decoded.paused_report == report);
+        let mut old: PausedAwaitingHumanRunState = serde_json::from_slice(&legacy)?;
+        old.restore_report_selection_history();
+        assert!(old.paused_report == report);
+        Ok(())
     }
 
     pub(super) fn automatic_provenance() -> Result<crate::selection::SelectionProvenance> {
