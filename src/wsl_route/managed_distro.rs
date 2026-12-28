@@ -188,6 +188,17 @@ impl<'a> VerifiedRootfsArchive<'a> {
     pub fn spec(&self) -> &'a ManagedDistroRootfsSpec {
         self.spec
     }
+
+    /// Names the Windows path where the verified bytes will be staged, for
+    /// planning on a host that cannot express Windows paths natively. The
+    /// executor must verify the staged copy again before importing it.
+    #[cfg(not(windows))]
+    pub(crate) fn staged_at(self, windows_path: &'a str) -> Self {
+        Self {
+            path: Path::new(windows_path),
+            ..self
+        }
+    }
 }
 
 /// Reads the archive at an absolute path with constant memory and a strict
@@ -587,10 +598,10 @@ impl WslOnboardingStatus {
             Self::WslUpdateRequired => "Run wsl --update, then check again.",
             Self::WslProbeFailed => "Check the WSL error in Windows and retry setup.",
             Self::ManagedDistroNotProvisioned => "Provision the dedicated MARS WSL2 distro in setup.",
-            Self::ManagedDistroUpgradeNeeded => "Use MARS setup to upgrade the dedicated distro to the current release.",
+            Self::ManagedDistroUpgradeNeeded => "The dedicated distro's version or rootfs does not match this MARS release. Re-provisioning it in MARS setup discards ephemeral data inside the managed distro (mars-runtime by default); copy out anything you need first.",
             Self::ManagedDistroReadinessUnverified => "Retry the readiness check for the dedicated MARS distro in setup.",
             Self::UnmanagedDistroCollision => "Choose a vacant name for the dedicated MARS distro. Keep the existing distribution intact.",
-            Self::WslVersionMismatch => "Use MARS setup to restore the dedicated distro as WSL2.",
+            Self::WslVersionMismatch => "Run wsl --set-version <distro> 2 with the dedicated distro's name to convert it back to WSL2, then check again.",
         })
     }
 }
@@ -610,6 +621,9 @@ impl From<WslOnboardingStatus> for WslOnboardingCheck {
     }
 }
 
+/// A missing `wsl.exe` cannot run `wsl --install`, so it needs its own advice.
+const MISSING_EXECUTABLE_REMEDIATION: &str = "wsl.exe was not found. Install or enable the Windows Subsystem for Linux feature in Windows Features, or update Windows. Restart Windows when prompted, then check again.";
+
 /// Separate checklist rows let setup show the host prerequisite even when
 /// the managed distro cannot yet be assessed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -624,8 +638,12 @@ impl WslOnboardingChecklist {
         distro_status: Option<WslOnboardingStatus>,
     ) -> Self {
         let status = WslOnboardingStatus::for_wsl(probe);
+        let mut wsl = WslOnboardingCheck::from(status);
+        if matches!(probe, WslPrerequisiteProbe::MissingExecutable) {
+            wsl.remediation = Some(MISSING_EXECUTABLE_REMEDIATION.to_owned());
+        }
         Self {
-            wsl: status.into(),
+            wsl,
             managed_distro: distro_status
                 .filter(|_| status == WslOnboardingStatus::WslInstalled)
                 .map(Into::into),
@@ -1001,9 +1019,34 @@ mod tests {
         let checklist =
             WslOnboardingChecklist::new(MissingExecutable, Some(ManagedDistroNotProvisioned));
         assert!(checklist.managed_distro.is_none());
-        let remediation = checklist.wsl.remediation.as_deref().unwrap();
-        assert!(remediation.contains("wsl --install --no-distribution"));
-        assert!(remediation.contains("Restart Windows"));
+    }
+
+    #[test]
+    fn missing_executable_remediation_does_not_ask_to_run_wsl() {
+        let checklist = WslOnboardingChecklist::new(WslPrerequisiteProbe::MissingExecutable, None);
+        assert_eq!(checklist.wsl.status, WslOnboardingStatus::WslMissing);
+        let remediation = checklist.wsl.remediation.unwrap();
+        assert!(!remediation.contains("wsl --install"), "{remediation}");
+        assert!(remediation.contains("Windows Subsystem for Linux feature"));
+        assert!(remediation.contains("update Windows"));
+    }
+
+    #[test]
+    fn wsl1_remediation_converts_the_owned_distro_in_place() {
+        let remediation = WslOnboardingStatus::WslVersionMismatch
+            .remediation()
+            .unwrap();
+        assert!(remediation.contains("wsl --set-version <distro> 2"));
+    }
+
+    #[test]
+    fn release_mismatch_remediation_warns_about_data_loss() {
+        let remediation = WslOnboardingStatus::ManagedDistroUpgradeNeeded
+            .remediation()
+            .unwrap();
+        assert!(remediation.contains("version or rootfs does not match"));
+        assert!(remediation.contains("discards ephemeral data"));
+        assert!(remediation.contains("mars-runtime"));
     }
 
     #[test]
