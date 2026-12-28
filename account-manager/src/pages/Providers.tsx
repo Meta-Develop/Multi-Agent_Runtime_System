@@ -113,9 +113,11 @@ function InstallButton({
   name,
   busy,
   disabled,
+  command,
   onInstall,
 }: {
   name: string
+  command?: string | null
   busy: boolean
   disabled: boolean
   onInstall: () => void
@@ -126,6 +128,7 @@ function InstallButton({
       variant="primary"
       aria-label={busy ? `Installing ${name}` : `Install ${name}`}
       disabled={disabled}
+      title={command ? `Run: ${command}` : undefined}
       onClick={onInstall}
     >
       {busy ? (
@@ -483,6 +486,7 @@ export default function Providers() {
                       {showInstallButton && (
                         <InstallButton
                           name={provider.displayName}
+                          command={dependency?.installCommandDisplay}
                           busy={isInstalling(provider.id)}
                           disabled={busy}
                           onInstall={() => installIds([provider.id])}
@@ -587,6 +591,7 @@ export default function Providers() {
                 {!item.installed && item.canAutoInstall && (
                   <InstallButton
                     name={item.displayName}
+                    command={item.installCommandDisplay}
                     busy={isInstalling(item.id)}
                     disabled={busy}
                     onInstall={() => installIds([item.id])}
@@ -633,6 +638,7 @@ export default function Providers() {
                   antigravityDependency.canAutoInstall && (
                     <InstallButton
                       name={antigravityDependency.displayName}
+                      command={antigravityDependency.installCommandDisplay}
                       busy={isInstalling('antigravity')}
                       disabled={busy}
                       onInstall={() => installIds(['antigravity'])}

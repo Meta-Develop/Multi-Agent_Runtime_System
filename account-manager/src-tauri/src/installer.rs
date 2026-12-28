@@ -108,7 +108,7 @@ impl Os {
 
 #[derive(Debug, Clone, Copy)]
 enum InstallKind {
-    /// Node.js and npm via Homebrew (macOS) or winget (Windows).
+    /// Node.js and npm via Homebrew (macOS); manual on Windows and Linux.
     Node,
     /// Lima via Homebrew (macOS only).
     Lima,
@@ -427,18 +427,10 @@ fn plan_for(spec: &Spec, os: Os, path: &OsStr) -> Plan {
                 Plan::Auto(simple_recipe("brew", &["install", "node"], &["brew"]))
             }
             Os::Mac => manual("Install Homebrew or Node.js 22+ from nodejs.org"),
-            Os::Windows if has("winget") => Plan::Auto(simple_recipe(
-                "winget",
-                &[
-                    "install",
-                    "--id",
-                    "OpenJS.NodeJS.LTS",
-                    "--accept-source-agreements",
-                    "--accept-package-agreements",
-                ],
-                &["winget"],
-            )),
-            Os::Windows => manual("Install Node.js 22+ from nodejs.org or with winget."),
+            // winget's OpenJS.NodeJS.LTS is a machine-wide MSI that raises UAC, so it is never automated.
+            Os::Windows => manual(
+                "Install Node.js 22+ from nodejs.org or via nvm-windows before running npm-based installs.",
+            ),
             Os::Linux => manual("Install Node.js 22+ via your Linux package manager or nvm."),
         },
         InstallKind::Lima => match os {
@@ -461,7 +453,7 @@ fn plan_for(spec: &Spec, os: Os, path: &OsStr) -> Plan {
                 return manual(windows_note);
             }
             let display = format!("curl -fsSL {url} | {shell}");
-            let flag = if shell == "bash" { "-lc" } else { "-c" };
+            let flag = "-c";
             if has("curl") && has(shell) {
                 Plan::Auto(Recipe {
                     program: shell,
@@ -547,9 +539,19 @@ pub fn list_dependencies() -> Vec<DependencyStatus> {
 fn is_secret_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     SCRUBBED_ENV_VARS.contains(&upper.as_str())
-        || ["_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD"]
-            .iter()
-            .any(|suffix| upper.ends_with(suffix))
+        || [
+            "SECRET",
+            "TOKEN",
+            "PASSWORD",
+            "CREDENTIAL",
+            "API_KEY",
+            "ACCESS_KEY",
+            "BW_SESSION",
+        ]
+        .iter()
+        .any(|needle| upper.contains(needle))
+        || upper.ends_with("_AUTH")
+        || upper.ends_with("_AUTH_TOKEN")
 }
 
 fn build_command(program: &Path, args: &[String], path: &OsStr) -> Command {
@@ -933,6 +935,63 @@ mod tests {
     }
 
     #[test]
+    fn secret_env_predicate_strips_secrets_and_keeps_plain_vars() {
+        for name in [
+            "AWS_SECRET_ACCESS_KEY",
+            "BW_SESSION",
+            "NPM_CONFIG__AUTH",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "db_password",
+            "AWS_ACCESS_KEY_ID",
+        ] {
+            assert!(is_secret_env_name(name), "{name} must be stripped");
+        }
+        for name in [
+            "PATH",
+            "HOME",
+            "USER",
+            "TMPDIR",
+            "TERM",
+            "LANG",
+            "LC_ALL",
+            "XDG_CONFIG_HOME",
+            "HOMEBREW_PREFIX",
+            "CI",
+            "NONINTERACTIVE",
+        ] {
+            assert!(!is_secret_env_name(name), "{name} must be preserved");
+        }
+    }
+
+    #[test]
+    fn no_recipe_elevates_privileges() {
+        let dir = fake_bin_dir(&["brew", "curl", "bash", "sh", "npm", "winget", "node"]);
+        let path = path_of(&dir);
+        let banned = ["winget", "sudo", "runas", "gsudo"];
+        for os in [Os::Mac, Os::Windows, Os::Linux] {
+            for spec in catalog(os) {
+                if let Plan::Auto(recipe) = plan_for(spec, os, &path) {
+                    let words: Vec<&str> = std::iter::once(recipe.program)
+                        .chain(recipe.args.iter().map(String::as_str))
+                        .chain(recipe.display.split_whitespace())
+                        .collect();
+                    for word in words {
+                        assert!(!banned.contains(&word), "{} uses {word}", spec.id);
+                    }
+                }
+            }
+        }
+        assert!(matches!(
+            plan_for(
+                find_spec(Os::Windows, "node").expect("node"),
+                Os::Windows,
+                &path
+            ),
+            Plan::Manual { .. }
+        ));
+    }
+
+    #[test]
     fn secret_env_scrub_list_covers_api_keys() {
         for name in [
             "ANTHROPIC_API_KEY",
@@ -1105,7 +1164,7 @@ mod tests {
             recipe.display,
             "curl -fsSL https://antigravity.google/cli/install.sh | bash"
         );
-        assert_eq!(recipe.args[0], "-lc");
+        assert_eq!(recipe.args[0], "-c");
     }
 
     #[test]
