@@ -1833,12 +1833,13 @@ mod tests {
                     .map(|key| ((*key).to_owned(), "bus".to_owned())),
             );
             expected.sort();
-            let mut command = scope_command("/usr/bin/env", Some(&resolved), ambient)?;
+            let command = scope_command("/usr/bin/env", Some(&resolved), ambient)?;
             assert_eq!(command_env(&command), expected);
 
             // Running it shows that nothing is inherited from this process.
             #[cfg(unix)]
             if Path::new("/usr/bin/env").exists() {
+                let mut command = command;
                 let output = command.output()?;
                 assert!(output.status.success());
                 let mut lines: Vec<_> = std::str::from_utf8(&output.stdout)?
