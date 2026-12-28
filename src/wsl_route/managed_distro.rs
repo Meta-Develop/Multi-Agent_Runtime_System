@@ -353,12 +353,17 @@ fn strip_probe_exit_prefix(normalized: &str) -> &str {
 
 fn is_no_distributions_diagnostic(normalized: &str) -> bool {
     let body = strip_probe_exit_prefix(normalized);
+    // Measured before the error code is stripped: the probe formatter keeps a
+    // complete code inside its 256-char cap by shortening the leading text.
+    let probe_truncated = body.chars().count() == 256;
 
     // Strip a single terminal symbolic error-code suffix when present.
     let (prefix_body, had_code) = if let Some(prefix) = body
         .strip_suffix("error code: wsl/wsl_e_default_distro_not_found")
+        .or_else(|| body.strip_suffix("error code: wsl/service/wsl_e_default_distro_not_found"))
         .or_else(|| body.strip_suffix("error code: wsl_e_default_distro_not_found"))
         .or_else(|| body.strip_suffix("エラー コード: wsl/wsl_e_default_distro_not_found"))
+        .or_else(|| body.strip_suffix("エラー コード: wsl/service/wsl_e_default_distro_not_found"))
         .or_else(|| body.strip_suffix("エラー コード: wsl_e_default_distro_not_found"))
     {
         (prefix.trim(), true)
@@ -376,7 +381,7 @@ fn is_no_distributions_diagnostic(normalized: &str) -> bool {
 
     if had_code {
         return prefix_body.is_empty()
-            || matches_known_no_distributions_body(prefix_body)
+            || matches_known_no_distributions_body(prefix_body, probe_truncated)
             || prefix_body == "既定のディストリビューションが見つかりません。";
     }
 
@@ -385,10 +390,10 @@ fn is_no_distributions_diagnostic(normalized: &str) -> bool {
         "no installed distributions"
             | "wsl/wsl_e_default_distro_not_found"
             | "wsl_e_default_distro_not_found"
-    ) || matches_known_no_distributions_body(prefix_body)
+    ) || matches_known_no_distributions_body(prefix_body, probe_truncated)
 }
 
-fn matches_known_no_distributions_body(text: &str) -> bool {
+fn matches_known_no_distributions_body(text: &str, probe_truncated: bool) -> bool {
     const EN_SENTENCE: &str = "windowssubsystemforlinuxhasnoinstalleddistributions";
     const JA_SENTENCE: &str =
         "linux用windowsサブシステムにインストールされているディストリビューションはありません";
@@ -415,7 +420,6 @@ fn matches_known_no_distributions_body(text: &str) -> bool {
         .chars()
         .filter(|c| !c.is_whitespace() && !c.is_control())
         .collect();
-    let probe_truncated = text.chars().count() == 256;
     CANONICAL_BODIES.iter().any(|(min_sentence, canonical)| {
         let min_with_punct = canonical
             .get(..min_sentence.len() + 1)
@@ -1582,6 +1586,70 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("wsl --install --no-distribution"));
+        }
+    }
+
+    #[test]
+    fn onboarding_keeps_error_codes_of_long_no_distributions_diagnostics() {
+        use crate::wsl_route::distributions::format_probe_failure_detail;
+
+        const EN: &str = "Windows Subsystem for Linux has no installed distributions.\r\n\
+            You can resolve this by installing a distribution with the instructions below:\r\n\r\n\
+            Use 'wsl.exe --list --online' to list available distributions\r\n\
+            and 'wsl.exe --install <Distro>' to install.";
+        const JA: &str =
+            "Linux 用 Windows サブシステムにインストールされているディストリビューションはありません。\r\n\
+            この問題を解決するには、以下の手順に従ってディストリビューションをインストールしてください:\r\n\r\n\
+            'wsl.exe --list --online' を使用して利用可能な配布を一覧表示する\r\n\
+            および 'wsl.exe --install <Distro>' を使用してインストールしてください。";
+
+        let classify = |message: &str, codes: &str| {
+            let message = format!("{message}\r\n{codes}\r\n");
+            let detail = format_probe_failure_detail(1, b"", message.as_bytes());
+            let payload = detail
+                .strip_prefix("WSL probe exited with status 1: ")
+                .unwrap();
+            assert!(payload.chars().count() <= 256, "{detail}");
+            WslOnboardingChecklist::new(
+                WslPrerequisiteProbe::Failed(&detail),
+                Some(WslOnboardingStatus::ManagedDistroNotProvisioned),
+            )
+        };
+
+        for (message, code) in [
+            (EN, "Error code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND"),
+            (EN, "Error code: Wsl/Service/WSL_E_DEFAULT_DISTRO_NOT_FOUND"),
+            (JA, "エラー コード: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND"),
+            (
+                JA,
+                "エラー コード: Wsl/Service/WSL_E_DEFAULT_DISTRO_NOT_FOUND",
+            ),
+        ] {
+            let checklist = classify(message, code);
+            assert_eq!(
+                checklist.wsl.status,
+                WslOnboardingStatus::WslInstalled,
+                "{code}"
+            );
+            assert_eq!(
+                checklist.managed_distro.map(|item| item.status),
+                Some(WslOnboardingStatus::ManagedDistroNotProvisioned),
+                "{code}"
+            );
+        }
+
+        for codes in [
+            "Error code: Wsl/E_ACCESSDENIED",
+            "Error code: 0x80070005\r\nError code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND",
+            "Error code: Wsl/E_ACCESSDENIED\r\nError code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND",
+        ] {
+            let checklist = classify(EN, codes);
+            assert_eq!(
+                checklist.wsl.status,
+                WslOnboardingStatus::WslProbeFailed,
+                "{codes}"
+            );
+            assert!(checklist.managed_distro.is_none(), "{codes}");
         }
     }
 
