@@ -15,6 +15,8 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 IMAGE_NIX = REPO_ROOT / "packaging" / "darwin-vm" / "image.nix"
 SEED_RS = REPO_ROOT / "src" / "darwin_vm" / "seed.rs"
+CLI_RS = REPO_ROOT / "src" / "cli.rs"
+GUEST_CLI_RS = REPO_ROOT / "src" / "cli" / "darwin_vm_guest.rs"
 UNIT_DIR = "$rootfs_dir/etc/systemd/system"
 SEED_SOURCE = IMAGE_NIX.with_name("stage_seed_disk.c")
 # systemd caps a unit's credentials at 1 MiB and counts the credential name:
@@ -91,6 +93,13 @@ class DarwinVmImageGuestServiceTests(unittest.TestCase):
         self.assertNotIn(
             "AssertPathExists=/etc/mars/darwin-vm-guest-entrypoint-enabled", unit
         )
+
+    def test_enabled_agent_unit_has_registered_cli_subcommand(self) -> None:
+        cli_text = CLI_RS.read_text(encoding="utf-8")
+        self.assertIn('name = "darwin-vm-guest"', cli_text)
+        self.assertIn("DarwinVmGuest(DarwinVmGuestArgs)", cli_text)
+        guest_cli_text = GUEST_CLI_RS.read_text(encoding="utf-8")
+        self.assertIn("seed_disk: PathBuf", guest_cli_text)
 
     def test_seed_unit_is_enabled(self) -> None:
         self.assertIn(
