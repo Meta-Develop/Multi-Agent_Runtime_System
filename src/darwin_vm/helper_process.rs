@@ -22,7 +22,7 @@ use std::{
     process::{Child, ChildStderr, ChildStdout, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
         Arc,
     },
     thread::{self, JoinHandle},
@@ -43,6 +43,9 @@ const KILL_REAP_TIMEOUT: Duration = Duration::from_secs(5);
 const DROP_REAP_TIMEOUT: Duration = Duration::from_secs(1);
 /// How often an idle pipe reader checks for cancellation.
 const READER_POLL_MILLIS: libc::c_int = 25;
+/// Most bytes a cancelled reader still consumes. Exceeds what a pipe buffers, and
+/// stops a descendant that keeps writing from holding the reader open.
+const CANCELLED_DRAIN_LIMIT_BYTES: usize = 1024 * 1024;
 
 /// Bounds on every blocking interaction with the helper process.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -134,7 +137,9 @@ impl EventMessage {
 /// A supervised helper subprocess. The caller remains responsible for launch
 /// authorization; this type only owns the process and its event stream.
 pub struct HelperProcessHypervisor {
-    child: Child,
+    /// `None` only once `Drop` has handed an unreaped child to a reaper thread.
+    child: Option<Child>,
+    pid: u32,
     events: Receiver<EventMessage>,
     timeouts: HelperProcessTimeouts,
     /// Set once the child has been waited on; no signal may follow.
@@ -168,7 +173,8 @@ impl HelperProcessHypervisor {
         // From here on, `Drop` kills and reaps the child and joins any started
         // reader on every early return.
         let mut helper = Self {
-            child,
+            pid: child.id(),
+            child: Some(child),
             events,
             timeouts: config.timeouts,
             reaped: false,
@@ -196,13 +202,14 @@ impl HelperProcessHypervisor {
     }
 
     pub fn pid(&self) -> u32 {
-        self.child.id()
+        self.pid
     }
 
     /// Reap the child if it has exited, without blocking.
     fn poll_exit(&mut self) -> Result<Option<i32>> {
         if !self.reaped {
-            if let Some(status) = self.child.try_wait().context("poll helper exit")? {
+            let child = self.child.as_mut().context("helper child was released")?;
+            if let Some(status) = child.try_wait().context("poll helper exit")? {
                 self.record_exit(status);
             }
         }
@@ -225,7 +232,7 @@ impl HelperProcessHypervisor {
             self.poll_exit()?.is_none(),
             "helper already exited before signal"
         );
-        let pid = libc::pid_t::try_from(self.child.id()).context("helper PID out of range")?;
+        let pid = libc::pid_t::try_from(self.pid).context("helper PID out of range")?;
         ensure!(pid > 0, "refusing to signal PID {pid}");
         // SAFETY: `kill` takes no pointers. `pid` is a positive, unreaped child
         // of this process, so it still names that child.
@@ -284,13 +291,16 @@ impl HelperProcessHypervisor {
         result
     }
 
-    /// Collect events left in the pipe by an exited helper. Bounded because a
-    /// descendant of the helper could keep the pipe open.
+    /// Wait for an exited helper's terminal event or end of stream. Bounded
+    /// because a descendant of the helper could keep the pipe open.
     fn drain_after_exit(&mut self) -> Result<()> {
         let deadline = Instant::now()
             .checked_add(POST_EXIT_DRAIN_TIMEOUT)
             .context("helper deadline overflow")?;
-        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        while self.stopped_event.is_none() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
             match self.events.recv_timeout(remaining) {
                 Ok(EventMessage::Eof) | Err(_) => break,
                 Ok(message) => self.absorb(message),
@@ -329,9 +339,22 @@ impl HelperProcessHypervisor {
         Ok(())
     }
 
-    /// Cancel and join both pipe readers, which closes the read ends.
+    /// Cancel and join both pipe readers, which closes the read ends. Events the
+    /// stdout reader flushes meanwhile are absorbed, so it never blocks on a
+    /// full queue.
     fn stop_and_join_readers(&mut self) {
         self.readers_stop.store(true, Ordering::Release);
+        while [&self.stdout_reader, &self.stderr_reader]
+            .into_iter()
+            .flatten()
+            .any(|reader| !reader.is_finished())
+        {
+            match self.events.recv_timeout(EXIT_POLL_INTERVAL) {
+                Ok(message) => self.absorb(message),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => thread::sleep(EXIT_POLL_INTERVAL),
+            }
+        }
         for reader in [self.stdout_reader.take(), self.stderr_reader.take()]
             .into_iter()
             .flatten()
@@ -376,7 +399,7 @@ impl DarwinVmHypervisorControl for HelperProcessHypervisor {
         }
         self.drain_after_exit()?;
         self.stop_and_join_readers();
-        // The sender is gone, so this only empties what is already queued.
+        // The sender is gone, so this empties everything still queued.
         self.absorb_queued();
         Ok(HelperStopOutcome {
             stopped_event: self.stopped_event.clone(),
@@ -400,20 +423,41 @@ impl Drop for HelperProcessHypervisor {
                 thread::sleep(EXIT_POLL_INTERVAL);
             }
         }
+        if !self.reaped {
+            // Slow kernel teardown: keep `Drop` bounded without leaving a zombie.
+            if let Some(mut child) = self.child.take() {
+                let _ = thread::Builder::new()
+                    .name("mars-helper-reaper".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+            }
+        }
         self.stop_and_join_readers();
     }
 }
 
-/// A pipe reader that reports end of stream once `stop` is set, even while some
+/// A pipe reader that, once `stop` is set, returns only immediately readable
+/// bytes (up to `drain_budget`) and then reports end of stream, even while some
 /// process still holds the write end open.
 struct CancellableReader<R> {
     inner: R,
     stop: Arc<AtomicBool>,
+    drain_budget: usize,
 }
 
 impl<R: Read + AsRawFd> Read for CancellableReader<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        while !self.stop.load(Ordering::Acquire) {
+        loop {
+            let stopping = self.stop.load(Ordering::Acquire);
+            let (limit, timeout) = if stopping {
+                (buffer.len().min(self.drain_budget), 0)
+            } else {
+                (buffer.len(), READER_POLL_MILLIS)
+            };
+            if stopping && limit == 0 {
+                return Ok(0);
+            }
             let mut descriptor = libc::pollfd {
                 fd: self.inner.as_raw_fd(),
                 events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
@@ -421,7 +465,7 @@ impl<R: Read + AsRawFd> Read for CancellableReader<R> {
             };
             // SAFETY: `descriptor` is one initialized `pollfd`, exclusively
             // borrowed for the call, and `inner` keeps its descriptor open.
-            let ready = unsafe { libc::poll(&mut descriptor, 1, READER_POLL_MILLIS) };
+            let ready = unsafe { libc::poll(&mut descriptor, 1, timeout) };
             if ready < 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() != io::ErrorKind::Interrupted {
@@ -429,12 +473,17 @@ impl<R: Read + AsRawFd> Read for CancellableReader<R> {
                 }
             } else if descriptor.revents & libc::POLLNVAL != 0 {
                 return Err(io::Error::other("helper pipe descriptor is invalid"));
-            } else if ready > 0 && !self.stop.load(Ordering::Acquire) {
+            } else if ready > 0 {
                 // Data, hangup or error is pending, so this cannot block.
-                return self.inner.read(buffer);
+                let read = self.inner.read(&mut buffer[..limit])?;
+                if stopping {
+                    self.drain_budget = self.drain_budget.saturating_sub(read);
+                }
+                return Ok(read);
+            } else if stopping {
+                return Ok(0);
             }
         }
-        Ok(0)
     }
 }
 
@@ -449,35 +498,21 @@ fn spawn_event_reader(
             let reader = BufReader::new(CancellableReader {
                 inner: stdout,
                 stop: Arc::clone(&stop),
+                drain_budget: CANCELLED_DRAIN_LIMIT_BYTES,
             });
             if let Err(error) = read_events(reader, &sender, &stop) {
-                send_event(&sender, EventMessage::Malformed(error.to_string()), &stop);
+                send_event(&sender, EventMessage::Malformed(error.to_string()));
             }
-            send_event(&sender, EventMessage::Eof, &stop);
+            send_event(&sender, EventMessage::Eof);
         })
         .context("spawn helper event reader")
 }
 
-/// Queue `message`, waiting while the queue is full unless `stop` is set.
-/// Returns `false` if the message was not queued.
-fn send_event(
-    sender: &SyncSender<EventMessage>,
-    mut message: EventMessage,
-    stop: &AtomicBool,
-) -> bool {
-    loop {
-        match sender.try_send(message) {
-            Ok(()) => return true,
-            Err(TrySendError::Disconnected(_)) => return false,
-            Err(TrySendError::Full(returned)) => {
-                if stop.load(Ordering::Acquire) {
-                    return false;
-                }
-                message = returned;
-                thread::sleep(EXIT_POLL_INTERVAL);
-            }
-        }
-    }
+/// Queue `message`, blocking while the queue is full. The receiver is drained
+/// while readers are joined, so this cannot stall cancellation. Returns `false`
+/// if the receiver is gone.
+fn send_event(sender: &SyncSender<EventMessage>, message: EventMessage) -> bool {
+    sender.send(message).is_ok()
 }
 
 /// Forward one message per line until end of stream, cancellation or a dropped
@@ -497,8 +532,9 @@ fn read_events(
             return Ok(());
         }
         let complete = line.last() == Some(&b'\n');
-        // A line cut short by cancellation is not an event.
-        if !complete && stop.load(Ordering::Acquire) {
+        // A line cut short by cancellation is not an event. An oversized one must
+        // not end the drain, since a terminal event may follow it.
+        if !complete && line.len() < MAX_EVENT_LINE_BYTES && stop.load(Ordering::Acquire) {
             return Ok(());
         }
         if oversized {
@@ -511,7 +547,7 @@ fn read_events(
         } else {
             parse_event(&line)
         };
-        if !send_event(sender, message, stop) {
+        if !send_event(sender, message) {
             return Ok(());
         }
     }
@@ -521,6 +557,10 @@ fn parse_event(line: &[u8]) -> EventMessage {
     let parsed = std::str::from_utf8(line)
         .map_err(|error| error.to_string())
         .and_then(|text| {
+            // Serde would also accept a positional array for a struct.
+            if !text.trim_start().starts_with('{') {
+                return Err("event is not a JSON object".into());
+            }
             serde_json::from_str::<DarwinVmLifecycleEvent>(text).map_err(|error| error.to_string())
         });
     match parsed {
@@ -541,6 +581,7 @@ fn spawn_stderr_drain(stderr: ChildStderr, stop: Arc<AtomicBool>) -> Result<Join
             let mut reader = CancellableReader {
                 inner: stderr,
                 stop,
+                drain_budget: CANCELLED_DRAIN_LIMIT_BYTES,
             };
             let _ = io::copy(&mut reader, &mut io::sink());
         })
@@ -612,13 +653,18 @@ signal.signal(signal.SIGTERM, terminate)
 if mode == "early_exit":
     os._exit(3)
 if mode == "descendant":
-    # Inherits stdout and stderr and outlives the helper.
-    descendant = os.fork()
-    if descendant == 0:
-        time.sleep(60)
-        os._exit(0)
-    with open(config + ".descendant", "w") as handle:
-        handle.write(str(descendant))
+    # Inherits stdout and stderr and outlives the helper until the test removes
+    # the hold file, or for about 5s at most. No one needs to signal it.
+    if os.fork() == 0:
+        try:
+            for _ in range(250):
+                if not os.path.exists(config + ".hold"):
+                    with open(config + ".released", "w"):
+                        pass
+                    break
+                time.sleep(0.02)
+        finally:
+            os._exit(0)
 if mode != "silent":
     if mode == "noisy":
         os.write(2, b"x" * (1 << 20))
@@ -691,30 +737,6 @@ while True:
         let error = io::Error::last_os_error();
         assert_eq!(result, -1);
         assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
-    }
-
-    /// Kills the mock's sleeping descendant when the test ends.
-    struct Descendant(libc::pid_t);
-
-    impl Descendant {
-        fn of(mock: &Mock) -> Result<Self> {
-            let pid: libc::pid_t =
-                fs::read_to_string(mock.dir.path().join("boot.json.descendant"))?.parse()?;
-            ensure!(pid > 0, "invalid descendant PID {pid}");
-            Ok(Self(pid))
-        }
-
-        fn is_alive(&self) -> bool {
-            // SAFETY: signal 0 only checks for existence.
-            unsafe { libc::kill(self.0, 0) == 0 }
-        }
-    }
-
-    impl Drop for Descendant {
-        fn drop(&mut self) {
-            // SAFETY: `kill` takes no pointers and the PID is positive.
-            unsafe { libc::kill(self.0, libc::SIGKILL) };
-        }
     }
 
     struct Guest;
@@ -887,8 +909,10 @@ while True:
     fn descendant_holding_pipes_does_not_leak_readers() -> Result<()> {
         for wait in [true, false] {
             let mock = Mock::new("descendant")?;
+            let hold = mock.dir.path().join("boot.json.hold");
+            let released = mock.dir.path().join("boot.json.released");
+            fs::write(&hold, b"")?;
             let mut helper = mock.spawn()?;
-            let descendant = Descendant::of(&mock)?;
             let pid = helper.pid();
             // Holders of the flag: the adapter, this test, the stderr reader and
             // the event reader thread (twice).
@@ -904,10 +928,17 @@ while True:
                 assert_eq!(Arc::strong_count(&stop), 2);
             }
             drop(helper);
-            assert!(started.elapsed() < Duration::from_secs(10));
+            // Below the descendant's own cap, so its exit cannot have unblocked us.
+            assert!(started.elapsed() < Duration::from_secs(4));
             assert_eq!(Arc::strong_count(&stop), 1);
-            assert!(descendant.is_alive(), "the pipes must still have been held");
             assert_reaped(pid);
+            // Only a descendant still holding the pipes can acknowledge this.
+            fs::remove_file(&hold)?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !released.try_exists()? {
+                assert!(Instant::now() < deadline, "the pipes were not held");
+                thread::sleep(EXIT_POLL_INTERVAL);
+            }
         }
         Ok(())
     }
@@ -985,6 +1016,39 @@ while True:
                 EventMessage::Malformed(_),
                 EventMessage::Event(_)
             ]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn positional_array_events_are_malformed() {
+        let message = parse_event(b"[1,\"started\",\"arm64\",\"none\",null,null,null]\n");
+        assert!(matches!(message, EventMessage::Malformed(_)));
+    }
+
+    #[test]
+    fn cancelled_reader_flushes_buffered_events() -> Result<()> {
+        let (inner, mut writer) = UnixStream::pair()?;
+        writer.set_nonblocking(true)?;
+        io::Write::write_all(
+            &mut writer,
+            b"{\"schema_version\":1,\"event\":\"stopped\",\
+              \"architecture\":\"arm64\",\"network_profile\":\"none\"}\npartial",
+        )?;
+        // Cancelled before the first read, with the write end still open.
+        let stop = Arc::new(AtomicBool::new(true));
+        let reader = BufReader::new(CancellableReader {
+            inner,
+            stop: Arc::clone(&stop),
+            drain_budget: CANCELLED_DRAIN_LIMIT_BYTES,
+        });
+        let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE_DEPTH);
+        read_events(reader, &sender, &stop)?;
+        drop(sender);
+        let messages: Vec<_> = receiver.iter().collect();
+        assert!(matches!(
+            messages.as_slice(),
+            [EventMessage::Event(event)] if event.event == "stopped"
         ));
         Ok(())
     }
