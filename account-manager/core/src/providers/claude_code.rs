@@ -1963,7 +1963,6 @@ fn claude_oauth_access_token_from_credentials(
 /// Bounded live probe: pinned URL, no redirects, no retries, capped body.
 /// Runs on a dedicated thread with a private runtime so it is safe to call
 /// from any context, including inside a Tokio runtime.
-#[cfg(unix)]
 fn fetch_claude_oauth_usage(token: Zeroizing<String>, timeout: Duration) -> Option<Vec<u8>> {
     async fn fetch(token: Zeroizing<String>) -> Option<Vec<u8>> {
         let authorization = Zeroizing::new(format!("Bearer {}", token.as_str()));
@@ -2018,13 +2017,6 @@ fn fetch_claude_oauth_usage(token: Zeroizing<String>, timeout: Duration) -> Opti
         .recv_timeout(timeout + Duration::from_millis(500))
         .ok()
         .flatten()
-}
-
-/// Non-Unix builds have no live usage transport and never observe usage.
-#[cfg(not(unix))]
-fn fetch_claude_oauth_usage(token: Zeroizing<String>, timeout: Duration) -> Option<Vec<u8>> {
-    let _ = (token, timeout);
-    None
 }
 
 fn parse_claude_usage_window(
@@ -3022,19 +3014,22 @@ mod tests {
 
     #[test]
     fn credential_reader_rejects_symlinks_oversize_and_non_regular_files() {
-        use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().expect("tempdir");
         let good = r#"{"claudeAiOauth":{"accessToken":"FAKE-token","expiresAt":4102444800000}}"#;
         // Symlink to a valid credentials file.
-        let linked = tmp.path().join("linked");
-        fs::create_dir_all(&linked).expect("linked");
-        fs::write(tmp.path().join("real.json"), good).expect("real");
-        symlink(
-            tmp.path().join("real.json"),
-            linked.join(".credentials.json"),
-        )
-        .expect("symlink");
-        assert!(read_claude_oauth_access_token(&linked, usage_now()).is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let linked = tmp.path().join("linked");
+            fs::create_dir_all(&linked).expect("linked");
+            fs::write(tmp.path().join("real.json"), good).expect("real");
+            symlink(
+                tmp.path().join("real.json"),
+                linked.join(".credentials.json"),
+            )
+            .expect("symlink");
+            assert!(read_claude_oauth_access_token(&linked, usage_now()).is_none());
+        }
         // Oversized file.
         let big = tmp.path().join("big");
         fs::create_dir_all(&big).expect("big");

@@ -463,12 +463,18 @@ fn drive_device_flow(
     let user_code = start
         .get("user_code")
         .and_then(Value::as_str)
-        .filter(|code| !code.is_empty() && code.len() <= 64 && code.is_ascii())
+        .filter(|code| {
+            !code.is_empty() && code.len() <= 64 && code.bytes().all(|b| b.is_ascii_graphic())
+        })
         .ok_or("GitHub returned no user code")?;
     let verification_uri = start
         .get("verification_uri")
         .and_then(Value::as_str)
-        .filter(|uri| uri.starts_with("https://") && uri.len() <= 256 && uri.is_ascii())
+        .filter(|uri| {
+            uri.starts_with("https://")
+                && uri.len() <= 256
+                && uri.bytes().all(|b| b.is_ascii_graphic())
+        })
         .ok_or("GitHub returned no usable verification URI")?;
     let expires_in = start
         .get("expires_in")
