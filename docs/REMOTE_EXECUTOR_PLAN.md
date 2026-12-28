@@ -216,7 +216,7 @@ Remote execution adds external effects whose result can become uncertain even wh
 
 ## Implementation sequence and dependencies
 
-> **Historical sequence note:** Steps 1–6 below record the original design sequence. `AgentExecutor`, `LocalExecutor`, and `SshExecutor` are already implemented in `src/executor.rs` and `src/executor/ssh.rs` for the opt-in Linux SSH candidate route; remaining live qualification (step 7), Phase C multi-host fabric work (steps 8–9), and persistent server offload are tracked as P2 future work.
+> **Historical sequence note:** Steps 1–6 below record the original design sequence. The atomic executor traits and implementations (`AgentExecutor`, `LocalExecutor`, `SshExecutor`) exist in `src/executor.rs` and `src/executor/ssh.rs`, while the opt-in Linux supervised SSH candidate route uses the separate `SupervisedSshExecutor` protocol under `src/external_agent/executor/` (see [supervised SSH qualification](qualification/supervised-ssh.md); live qualification remains open). Remaining live qualification, Phase C multi-host fabric work (steps 8–9), and persistent server offload are tracked as P2 future work.
 
 1. **Preflight the pilot host.** Confirm the designated pilot host is healthy before effectful pilot work. This is a release dependency, not a reason to weaken tests or simulate production evidence.
 2. **Freeze the Phase A protocol.** Define the manifest, launch/status/termination receipts, identity tuple, checksums, bounds, and uncertain-state vocabulary. Run only the manual/out-of-band or nonpublishable protocol spike.
