@@ -27,16 +27,13 @@ pub const MANAGED_DISTRO_MARKER_SCHEMA: u32 = 1;
 pub const MANAGED_DISTRO_MARKER_CREATOR: &str = "mars-managed-wsl-distro";
 pub const MAX_ROOTFS_ARCHIVE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
-// Match the native WSL probe's retained diagnostic budget.
-const PROBE_DETAIL_CHARS: usize = 256;
-
 #[derive(Debug, Error)]
 pub enum ManagedDistroError {
     #[error("use a distro name beginning with an ASCII letter or digit and containing at most 128 ASCII letters, digits, hyphens or underscores")]
     InvalidDistroName,
     #[error(r"use %LOCALAPPDATA%\MARS\wsl-runtime\<distro> for the managed distro")]
     InvalidInstallDir,
-    #[error("use an absolute local Windows drive path for the rootfs archive")]
+    #[error("use an absolute local Windows drive path naming a rootfs archive file")]
     InvalidRootfsPath,
     #[error("the rootfs spec requires an exact version tag, a lowercase SHA-256 digest, and a size between 1 byte and 5 GiB (exclusive)")]
     InvalidRootfsSpec,
@@ -179,10 +176,30 @@ fn verify_size(spec: &ManagedDistroRootfsSpec, observed: u64) -> Result<()> {
     }
 }
 
-/// Reads the archive with constant memory and a strict release size bound.
+/// Proof that the archive at this path matched the pinned release spec.
 /// The executor must keep the verified staging path pinned through import.
-pub fn verify_rootfs_archive_sha256(path: &Path, spec: &ManagedDistroRootfsSpec) -> Result<()> {
+#[derive(Debug)]
+pub struct VerifiedRootfsArchive<'a> {
+    path: &'a Path,
+    spec: &'a ManagedDistroRootfsSpec,
+}
+
+impl<'a> VerifiedRootfsArchive<'a> {
+    pub fn spec(&self) -> &'a ManagedDistroRootfsSpec {
+        self.spec
+    }
+}
+
+/// Reads the archive at an absolute path with constant memory and a strict
+/// release size bound.
+pub fn verify_rootfs_archive_sha256<'a>(
+    path: &'a Path,
+    spec: &'a ManagedDistroRootfsSpec,
+) -> Result<VerifiedRootfsArchive<'a>> {
     spec.validate()?;
+    if !path.is_absolute() {
+        return Err(ManagedDistroError::InvalidRootfsPath);
+    }
     let metadata =
         fs::symlink_metadata(path).map_err(|error| ManagedDistroError::RootfsIo(error.into()))?;
     if !metadata.is_file() {
@@ -203,7 +220,7 @@ pub fn verify_rootfs_archive_sha256(path: &Path, spec: &ManagedDistroRootfsSpec)
     if sha256 != spec.expected_sha256 {
         return Err(ManagedDistroError::RootfsSha256Mismatch);
     }
-    Ok(())
+    Ok(VerifiedRootfsArchive { path, spec })
 }
 
 /// Persist only after a successful import and confirmation of its registration.
@@ -378,14 +395,17 @@ pub struct ManagedDistroImportPlan {
 /// requires an explicit lifecycle operation before a new import can proceed.
 pub fn plan_managed_distro_import(
     layout: &ManagedDistroLayout,
-    spec: &ManagedDistroRootfsSpec,
-    rootfs_path: &str,
+    archive: &VerifiedRootfsArchive<'_>,
     inventory: &ManagedDistroInventory,
     marker: Option<&ManagedDistroMetadata>,
     registration: Option<&ManagedDistroRegistration<'_>>,
 ) -> Result<ManagedDistroImportPlan> {
-    spec.validate()?;
-    let rootfs_path = local_drive_path(rootfs_path).ok_or(ManagedDistroError::InvalidRootfsPath)?;
+    let rootfs_path = archive
+        .path
+        .to_str()
+        .and_then(local_drive_path)
+        .filter(|path| path.len() > 3)
+        .ok_or(ManagedDistroError::InvalidRootfsPath)?;
     match inventory.verify_ownership(layout, marker, registration) {
         Ok(_) => return Err(ManagedDistroError::AlreadyRegistered),
         Err(ManagedDistroError::NotRegistered) => {}
@@ -486,16 +506,19 @@ impl WslOnboardingStatus {
             WslPrerequisiteProbe::MissingExecutable => return Self::WslMissing,
             WslPrerequisiteProbe::Failed(detail) => detail,
         };
-        let bounded = detail
+        // Preserve the whole retained payload, including codes after the exit-status prefix.
+        let detail: String = detail
             .chars()
-            .take(PROBE_DETAIL_CHARS)
-            .collect::<String>()
-            .to_ascii_lowercase();
-        let contains = |needles: &[&str]| needles.iter().any(|needle| bounded.contains(needle));
+            .filter(|c| !c.is_control())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let contains = |needles: &[&str]| needles.iter().any(|needle| detail.contains(needle));
         if contains(&[
             "0x8007019e",
             "wsl_e_wsl_optional_component_required",
             "wsl optional component",
+            "subsystem for linux optional component",
+            "windows subsystem for linux is not installed",
         ]) {
             Self::WslMissing
         } else if contains(&[
@@ -634,6 +657,18 @@ mod tests {
         }
     }
 
+    fn archive_for_planning<'a>(
+        path: &'a str,
+        spec: &'a ManagedDistroRootfsSpec,
+    ) -> VerifiedRootfsArchive<'a> {
+        // Exercise Windows argv planning on any host. The verifier is tested
+        // separately against real files in the host's native path syntax.
+        VerifiedRootfsArchive {
+            path: Path::new(path),
+            spec,
+        }
+    }
+
     fn registration() -> ManagedDistroRegistration<'static> {
         ManagedDistroRegistration {
             distro_name: DISTRO,
@@ -749,22 +784,25 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let archive = temp.path().join("rootfs.tar");
         fs::write(&archive, b"abc").unwrap();
-        verify_rootfs_archive_sha256(&archive, &spec()).unwrap();
+        let spec = spec();
+        let verified = verify_rootfs_archive_sha256(&archive, &spec).unwrap();
+        assert_eq!(verified.path, archive);
+        assert_eq!(verified.spec(), &spec);
         fs::write(&archive, b"abd").unwrap();
         assert!(matches!(
-            verify_rootfs_archive_sha256(&archive, &spec()),
+            verify_rootfs_archive_sha256(&archive, &spec),
             Err(ManagedDistroError::RootfsSha256Mismatch)
         ));
         fs::write(&archive, b"abcd").unwrap();
         assert!(matches!(
-            verify_rootfs_archive_sha256(&archive, &spec()),
+            verify_rootfs_archive_sha256(&archive, &spec),
             Err(ManagedDistroError::RootfsSizeMismatch {
                 expected: 3,
                 observed: 4
             })
         ));
         assert!(matches!(
-            verify_rootfs_archive_sha256(temp.path(), &spec()),
+            verify_rootfs_archive_sha256(temp.path(), &spec),
             Err(ManagedDistroError::RootfsNotRegular)
         ));
     }
@@ -773,9 +811,9 @@ mod tests {
     fn import_only_targets_a_vacant_name_and_preserves_literal_paths() {
         let install = layout();
         let inventory = inventory("* Ubuntu 24.04  Running  2\n");
-        let plan =
-            plan_managed_distro_import(&install, &spec(), ROOTFS_PATH, &inventory, None, None)
-                .unwrap();
+        let archive_spec = spec();
+        let archive = archive_for_planning(ROOTFS_PATH, &archive_spec);
+        let plan = plan_managed_distro_import(&install, &archive, &inventory, None, None).unwrap();
         assert_eq!(
             plan.argv,
             [
@@ -801,10 +839,13 @@ mod tests {
                 CHECK_READINESS_SCOPE,
             ]
         );
-        assert!(matches!(
-            plan_managed_distro_import(&install, &spec(), "--help", &inventory, None, None),
-            Err(ManagedDistroError::InvalidRootfsPath)
-        ));
+        for path in ["--help", r"C:\", "C:/"] {
+            let archive = archive_for_planning(path, &archive_spec);
+            assert!(matches!(
+                plan_managed_distro_import(&install, &archive, &inventory, None, None),
+                Err(ManagedDistroError::InvalidRootfsPath)
+            ));
+        }
     }
 
     #[test]
@@ -817,8 +858,7 @@ mod tests {
         assert!(matches!(
             plan_managed_distro_import(
                 &install,
-                &spec(),
-                ROOTFS_PATH,
+                &archive_for_planning(ROOTFS_PATH, &spec()),
                 &list,
                 None,
                 Some(&registration)
@@ -914,8 +954,7 @@ mod tests {
         assert!(matches!(
             plan_managed_distro_import(
                 &install,
-                &spec(),
-                ROOTFS_PATH,
+                &archive_for_planning(ROOTFS_PATH, &spec()),
                 &list,
                 Some(&marker),
                 Some(&observed)
@@ -925,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn onboarding_classifies_bounded_host_observations() {
+    fn onboarding_classifies_host_observations() {
         use WslOnboardingStatus::*;
         use WslPrerequisiteProbe::*;
         for (probe, expected) in [
@@ -936,11 +975,15 @@ mod tests {
                 WslMissing,
             ),
             (
+                Failed("The Windows Subsystem for Linux is not installed"),
+                WslMissing,
+            ),
+            (
                 Failed("Wsl/Service/CreateInstance/CreateVm/HCS_E_HYPERV_NOT_INSTALLED"),
                 VirtualizationBlocked,
             ),
             (
-                Failed("Please enable virtualization in the BIOS."),
+                Failed("Enable the Virtual Machine Platform optional component and enable virtualization in the BIOS."),
                 VirtualizationBlocked,
             ),
             (
@@ -955,17 +998,36 @@ mod tests {
         ] {
             assert_eq!(WslOnboardingStatus::for_wsl(probe), expected);
         }
-        let overlong = format!("{}0x80370102", "a".repeat(PROBE_DETAIL_CHARS));
-        assert_eq!(
-            WslOnboardingStatus::for_wsl(Failed(&overlong)),
-            WslProbeFailed
-        );
         let checklist =
             WslOnboardingChecklist::new(MissingExecutable, Some(ManagedDistroNotProvisioned));
         assert!(checklist.managed_distro.is_none());
         let remediation = checklist.wsl.remediation.as_deref().unwrap();
         assert!(remediation.contains("wsl --install --no-distribution"));
         assert!(remediation.contains("Restart Windows"));
+    }
+
+    #[test]
+    fn onboarding_classifies_formatted_missing_component_diagnostics() {
+        use crate::wsl_route::distributions::format_probe_failure_detail;
+
+        let upstream = "This application requires the Windows Subsystem for Linux Optional Component.\n\
+                        To install, please run: wsl.exe --install --no-distribution\n\
+                        For information on key differences with WSL 2 please visit https://aka.ms/wsl2\n\
+                        Error code: Wsl/WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED";
+        let code = "Wsl/WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED";
+        let trailing_code = format!("{}{code}", "x".repeat(256 - code.len()));
+        for message in [upstream, &trailing_code] {
+            let detail = format_probe_failure_detail(1, b"", message.as_bytes());
+            let checklist =
+                WslOnboardingChecklist::new(WslPrerequisiteProbe::Failed(&detail), None);
+            assert_eq!(checklist.wsl.status, WslOnboardingStatus::WslMissing);
+            assert!(checklist
+                .wsl
+                .remediation
+                .as_deref()
+                .unwrap()
+                .contains("wsl --install --no-distribution"));
+        }
     }
 
     #[test]
@@ -1048,8 +1110,7 @@ mod tests {
         assert!(matches!(
             plan_managed_distro_import(
                 &layout,
-                &spec,
-                ROOTFS_PATH,
+                &archive_for_planning(ROOTFS_PATH, &spec),
                 &wsl1,
                 Some(&marker),
                 Some(&registration)
