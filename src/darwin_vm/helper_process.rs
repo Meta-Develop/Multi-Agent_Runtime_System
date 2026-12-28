@@ -1,0 +1,776 @@
+//! Subprocess-backed [`DarwinVmHypervisorControl`] for the `Helper.swift`
+//! wire contract.
+//!
+//! The helper is launched as `<helper> --boot-config <PATH>` with an empty
+//! environment, reports NDJSON [`DarwinVmLifecycleEvent`]s on stdout, and is
+//! driven by `SIGUSR1` (freeze), `SIGUSR2` (thaw) and `SIGTERM` (stop). Every
+//! wait is bounded, any unexpected event fails a transition closed, and the
+//! child is killed and reaped if the adapter is dropped first.
+
+use super::{
+    lifecycle::DarwinVmLifecycleEvent,
+    runner::{DarwinVmHypervisorControl, HelperStopOutcome},
+    session::{DarwinVmTeardownClass, DARWIN_VM_MAX_FREEZE_TRANSITION_SECS},
+    DARWIN_VM_SCHEMA_VERSION,
+};
+use anyhow::{bail, ensure, Context, Result};
+use std::{
+    io::{self, BufRead, BufReader, Read},
+    os::unix::process::ExitStatusExt,
+    path::PathBuf,
+    process::{Child, ChildStderr, ChildStdout, Command, Stdio},
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    thread,
+    time::{Duration, Instant},
+};
+
+const MAX_EVENT_LINE_BYTES: usize = 64 * 1024;
+/// Bounds queued events; a full queue back-pressures the helper's stdout.
+const EVENT_QUEUE_DEPTH: usize = 64;
+const MAX_STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(60);
+const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Window for collecting events still buffered in the pipe after reaping.
+const POST_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Bounds on every blocking interaction with the helper process.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct HelperProcessTimeouts {
+    /// Spawn until the `started` event.
+    pub startup_timeout: Duration,
+    /// Freeze or thaw signal until its confirmation event.
+    pub transition_timeout: Duration,
+    /// Time allowed for the helper to exit before it is killed.
+    pub stop_grace_timeout: Duration,
+}
+
+impl Default for HelperProcessTimeouts {
+    fn default() -> Self {
+        Self {
+            startup_timeout: Duration::from_secs(30),
+            transition_timeout: Duration::from_secs(30),
+            stop_grace_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+impl HelperProcessTimeouts {
+    pub fn validate(&self) -> Result<()> {
+        for (name, value, max) in [
+            ("startup_timeout", self.startup_timeout, MAX_STARTUP_TIMEOUT),
+            (
+                "transition_timeout",
+                self.transition_timeout,
+                Duration::from_secs(DARWIN_VM_MAX_FREEZE_TRANSITION_SECS),
+            ),
+            (
+                "stop_grace_timeout",
+                self.stop_grace_timeout,
+                MAX_STOP_GRACE_TIMEOUT,
+            ),
+        ] {
+            ensure!(
+                !value.is_zero() && value <= max,
+                "{name} {value:?} must be positive and at most {max:?}"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Launch description for one helper process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelperProcessConfig {
+    pub helper_executable: PathBuf,
+    pub boot_config_path: PathBuf,
+    pub timeouts: HelperProcessTimeouts,
+}
+
+impl HelperProcessConfig {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.helper_executable.is_absolute(),
+            "helper_executable must be a non-empty absolute path"
+        );
+        ensure!(
+            self.boot_config_path.is_absolute(),
+            "boot_config_path must be a non-empty absolute path"
+        );
+        self.timeouts.validate()
+    }
+}
+
+enum EventMessage {
+    Event(DarwinVmLifecycleEvent),
+    Malformed(String),
+    Eof,
+}
+
+impl EventMessage {
+    fn describe(&self) -> String {
+        match self {
+            Self::Event(event) => format!(
+                "'{}' event (reason: {})",
+                event.event.escape_debug(),
+                event.reason.as_deref().unwrap_or("none").escape_debug()
+            ),
+            Self::Malformed(error) => format!("malformed event: {error}"),
+            Self::Eof => "end of event stream".into(),
+        }
+    }
+}
+
+/// A supervised helper subprocess. The caller remains responsible for launch
+/// authorization; this type only owns the process and its event stream.
+pub struct HelperProcessHypervisor {
+    child: Child,
+    events: Receiver<EventMessage>,
+    timeouts: HelperProcessTimeouts,
+    /// Set once the child has been waited on; no signal may follow.
+    reaped: bool,
+    cached_exit_code: Option<i32>,
+    stopped_event: Option<DarwinVmLifecycleEvent>,
+    stop_requested: bool,
+    transition_failed: bool,
+}
+
+impl HelperProcessHypervisor {
+    /// Spawn the helper and return once it reports `started`. On any failure
+    /// the child is killed and reaped before this returns.
+    pub fn spawn_and_wait_started(config: &HelperProcessConfig) -> Result<Self> {
+        config.validate()?;
+        let mut child = Command::new(&config.helper_executable)
+            .arg("--boot-config")
+            .arg(&config.boot_config_path)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("spawn Darwin VM helper")?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (sender, events) = mpsc::sync_channel(EVENT_QUEUE_DEPTH);
+        // From here on, `Drop` kills and reaps the child on every early return.
+        let mut helper = Self {
+            child,
+            events,
+            timeouts: config.timeouts,
+            reaped: false,
+            cached_exit_code: None,
+            stopped_event: None,
+            stop_requested: false,
+            transition_failed: false,
+        };
+        spawn_event_reader(stdout.context("helper stdout was not piped")?, sender)?;
+        spawn_stderr_drain(stderr.context("helper stderr was not piped")?)?;
+        helper
+            .await_event("started", config.timeouts.startup_timeout)
+            .context("Darwin VM helper did not start")?;
+        Ok(helper)
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Reap the child if it has exited, without blocking.
+    fn poll_exit(&mut self) -> Result<Option<i32>> {
+        if !self.reaped {
+            if let Some(status) = self.child.try_wait().context("poll helper exit")? {
+                self.record_exit(status);
+            }
+        }
+        Ok(self.cached_exit_code)
+    }
+
+    fn record_exit(&mut self, status: std::process::ExitStatus) {
+        self.reaped = true;
+        self.cached_exit_code = Some(
+            status
+                .code()
+                .unwrap_or_else(|| status.signal().map_or(-1, |signal| 128 + signal)),
+        );
+    }
+
+    /// Signal the child only while it is provably unreaped, so that the PID
+    /// cannot have been recycled.
+    fn signal(&mut self, signal: libc::c_int) -> Result<()> {
+        ensure!(
+            self.poll_exit()?.is_none(),
+            "helper already exited before signal"
+        );
+        let pid = libc::pid_t::try_from(self.child.id()).context("helper PID out of range")?;
+        ensure!(pid > 0, "refusing to signal PID {pid}");
+        // SAFETY: `kill` takes no pointers. `pid` is a positive, unreaped child
+        // of this process, so it still names that child.
+        if unsafe { libc::kill(pid, signal) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                self.poll_exit()?;
+            }
+            return Err(error).context("signal helper");
+        }
+        Ok(())
+    }
+
+    /// Retain the terminal event; everything else is irrelevant to teardown.
+    fn absorb(&mut self, message: EventMessage) {
+        if let EventMessage::Event(event) = message {
+            if event.event == "stopped" {
+                self.stopped_event.get_or_insert(event);
+            }
+        }
+    }
+
+    /// Require the next message to be `expected`, keeping any terminal event.
+    fn await_event(&mut self, expected: &str, timeout: Duration) -> Result<()> {
+        match self.events.recv_timeout(timeout) {
+            Ok(EventMessage::Event(event)) if event.event == expected => Ok(()),
+            Ok(message) => {
+                let received = message.describe();
+                self.absorb(message);
+                bail!("expected helper '{expected}' event, received {received}")
+            }
+            Err(error) => bail!("waiting for helper '{expected}' event: {error}"),
+        }
+    }
+
+    fn request_transition(&mut self, signal: libc::c_int, expected: &str) -> Result<()> {
+        ensure!(
+            !self.transition_failed && !self.stop_requested && self.stopped_event.is_none(),
+            "helper can no longer change freeze state"
+        );
+        // Anything already queued is unsolicited and must not confirm this request.
+        match self.events.try_recv() {
+            Err(TryRecvError::Empty) => {}
+            Ok(message) => {
+                self.transition_failed = true;
+                let received = message.describe();
+                self.absorb(message);
+                bail!("unsolicited helper {received}");
+            }
+            Err(TryRecvError::Disconnected) => bail!("helper event stream closed"),
+        }
+        let result = self
+            .signal(signal)
+            .and_then(|()| self.await_event(expected, self.timeouts.transition_timeout));
+        self.transition_failed = result.is_err();
+        result
+    }
+
+    /// Collect events left in the pipe by an exited helper. Bounded because a
+    /// descendant of the helper could keep the pipe open.
+    fn drain_after_exit(&mut self) {
+        let deadline = Instant::now() + POST_EXIT_DRAIN_TIMEOUT;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match self.events.recv_timeout(remaining) {
+                Ok(EventMessage::Eof) | Err(_) => break,
+                Ok(message) => self.absorb(message),
+            }
+        }
+    }
+}
+
+impl DarwinVmHypervisorControl for HelperProcessHypervisor {
+    fn pause_vm(&mut self) -> Result<()> {
+        self.request_transition(libc::SIGUSR1, "frozen")
+    }
+
+    fn resume_vm(&mut self) -> Result<()> {
+        self.request_transition(libc::SIGUSR2, "thawed")
+    }
+
+    fn request_stop(&mut self, class: DarwinVmTeardownClass) -> Result<()> {
+        self.stop_requested = true;
+        if class == DarwinVmTeardownClass::NormalExit {
+            // The guest is shutting itself down; a signal would turn a clean
+            // exit into an operator cancellation.
+            return Ok(());
+        }
+        self.signal(libc::SIGTERM)
+    }
+
+    fn wait_stopped(&mut self) -> Result<HelperStopOutcome> {
+        let deadline = Instant::now() + self.timeouts.stop_grace_timeout;
+        while self.poll_exit()?.is_none() {
+            if Instant::now() >= deadline {
+                // A failed kill means the child just exited; `wait` reaps it.
+                let _ = self.signal(libc::SIGKILL);
+                if !self.reaped {
+                    let status = self.child.wait().context("reap killed helper")?;
+                    self.record_exit(status);
+                }
+                break;
+            }
+            // Keep the bounded queue moving so the helper cannot block on stdout.
+            for _ in 0..EVENT_QUEUE_DEPTH {
+                match self.events.try_recv() {
+                    Ok(message) => self.absorb(message),
+                    Err(_) => break,
+                }
+            }
+            thread::sleep(EXIT_POLL_INTERVAL);
+        }
+        self.drain_after_exit();
+        Ok(HelperStopOutcome {
+            stopped_event: self.stopped_event.clone(),
+            exit_code: self
+                .cached_exit_code
+                .context("missing helper exit status")?,
+            helper_reaped: self.reaped,
+        })
+    }
+}
+
+impl Drop for HelperProcessHypervisor {
+    fn drop(&mut self) {
+        // An error from either call means there is no child left that is safe
+        // to signal or wait on.
+        if !self.reaped && self.signal(libc::SIGKILL).is_ok() {
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn spawn_event_reader(stdout: ChildStdout, sender: SyncSender<EventMessage>) -> Result<()> {
+    thread::Builder::new()
+        .name("darwin-vm-helper-events".into())
+        .spawn(move || {
+            if let Err(error) = read_events(BufReader::new(stdout), &sender) {
+                let _ = sender.send(EventMessage::Malformed(error.to_string()));
+            }
+            let _ = sender.send(EventMessage::Eof);
+        })
+        .context("spawn helper event reader")?;
+    Ok(())
+}
+
+/// Forward one message per line until end of stream or a dropped receiver.
+fn read_events(mut reader: impl BufRead, sender: &SyncSender<EventMessage>) -> io::Result<()> {
+    let mut line = Vec::new();
+    // Set while discarding the remainder of an oversized line.
+    let mut oversized = false;
+    loop {
+        line.clear();
+        let limit = MAX_EVENT_LINE_BYTES as u64 + 1;
+        if reader.by_ref().take(limit).read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        let complete = line.last() == Some(&b'\n');
+        if oversized {
+            oversized = !complete;
+            continue;
+        }
+        let message = if !complete && line.len() > MAX_EVENT_LINE_BYTES {
+            oversized = true;
+            EventMessage::Malformed("event line exceeds size limit".into())
+        } else {
+            parse_event(&line)
+        };
+        if sender.send(message).is_err() {
+            return Ok(());
+        }
+    }
+}
+
+fn parse_event(line: &[u8]) -> EventMessage {
+    let parsed = std::str::from_utf8(line)
+        .map_err(|error| error.to_string())
+        .and_then(|text| {
+            serde_json::from_str::<DarwinVmLifecycleEvent>(text).map_err(|error| error.to_string())
+        });
+    match parsed {
+        Ok(event) if event.schema_version == DARWIN_VM_SCHEMA_VERSION => EventMessage::Event(event),
+        Ok(event) => EventMessage::Malformed(format!(
+            "unsupported event schema_version {}",
+            event.schema_version
+        )),
+        Err(error) => EventMessage::Malformed(error),
+    }
+}
+
+/// Discard diagnostics in constant memory so a chatty helper never blocks.
+fn spawn_stderr_drain(mut stderr: ChildStderr) -> Result<()> {
+    thread::Builder::new()
+        .name("darwin-vm-helper-stderr".into())
+        .spawn(move || {
+            let _ = io::copy(&mut stderr, &mut io::sink());
+        })
+        .context("spawn helper stderr drain")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::darwin_vm::{
+        guest_agent::{
+            read_framed_seed_disk, GuestAgentServer, GuestCommandExecutor, GuestCommandOutput,
+            GuestFirewallApplier,
+        },
+        lifecycle::DarwinVmNetworkProfile,
+        runner::DarwinVmEphemeralSession,
+        seed::{DarwinVmSeedPayloadV1, GuestFirewallPolicyV1},
+        session::DarwinVmTeardownReceipt,
+        vsock_client::{VsockClient, VsockExecRequest},
+        vsock_protocol::{GuestCgroupLimits, DARWIN_VM_VSOCK_DEFAULT_PORT},
+        DARWIN_VM_PROTOCOL_VERSION,
+    };
+    use std::{
+        fs,
+        os::unix::{
+            fs::PermissionsExt,
+            net::{UnixListener, UnixStream},
+        },
+        path::Path,
+    };
+    use tempfile::TempDir;
+
+    // Stands in for `Helper.swift`. The boot config file selects a failure mode;
+    // a `<boot config>.shutdown` marker plays the role of `guestDidStop`.
+    const MOCK_HELPER: &str = r#"
+import json, os, signal, sys, time
+
+assert sys.argv[1] == "--boot-config" and len(sys.argv) == 3
+assert "HOME" not in os.environ
+config = sys.argv[2]
+with open(config) as handle:
+    mode = handle.read()
+with open(config + ".pid", "w") as handle:
+    handle.write(str(os.getpid()))
+
+def emit(event, **extra):
+    body = dict(schema_version=1, event=event, architecture="arm64", network_profile="none")
+    body.update(extra)
+    os.write(1, (json.dumps(body) + "\n").encode())
+
+def stop(teardown_class, code):
+    emit("stopped", teardown_class=teardown_class, reason="mock", shredded_files=1)
+    os._exit(code)
+
+def freeze(*_):
+    if mode == "abandon":
+        stop("freeze_abandoned", 125)
+    emit("freeze_failed" if mode == "freeze_failed" else "frozen")
+
+def terminate(*_):
+    if mode != "stubborn":
+        emit("stopping")
+        stop("operator_cancellation", 143)
+
+signal.signal(signal.SIGUSR1, freeze)
+signal.signal(signal.SIGUSR2, lambda *_: emit("thawed"))
+signal.signal(signal.SIGTERM, terminate)
+
+if mode == "early_exit":
+    os._exit(3)
+if mode != "silent":
+    if mode == "noisy":
+        os.write(2, b"x" * (1 << 20))
+    emit("started")
+while True:
+    if os.path.exists(config + ".shutdown"):
+        stop("normal_exit", 0)
+    time.sleep(0.01)
+"#;
+
+    struct Mock {
+        dir: TempDir,
+        config: HelperProcessConfig,
+    }
+
+    impl Mock {
+        fn new(mode: &str) -> Result<Self> {
+            let dir = tempfile::tempdir()?;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+            // The helper runs without PATH, so the interpreter must be absolute.
+            let python = std::env::split_paths(&std::env::var_os("PATH").context("PATH")?)
+                .map(|entry| entry.join("python3"))
+                .find(|path| path.is_absolute() && path.is_file())
+                .context("python3 not found on PATH")?;
+            let script = dir.path().join("helper");
+            fs::write(&script, format!("#!{}{MOCK_HELPER}", python.display()))?;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+            let boot_config = dir.path().join("boot.json");
+            fs::write(&boot_config, mode)?;
+            Ok(Self {
+                config: HelperProcessConfig {
+                    helper_executable: script,
+                    boot_config_path: boot_config,
+                    timeouts: HelperProcessTimeouts::default(),
+                },
+                dir,
+            })
+        }
+
+        fn spawn(&self) -> Result<HelperProcessHypervisor> {
+            // A concurrent test's fork can briefly hold the script open for
+            // writing, which Linux reports as ETXTBSY.
+            for _ in 0..50 {
+                match HelperProcessHypervisor::spawn_and_wait_started(&self.config) {
+                    Err(error)
+                        if error
+                            .downcast_ref::<io::Error>()
+                            .and_then(io::Error::raw_os_error)
+                            == Some(libc::ETXTBSY) =>
+                    {
+                        thread::sleep(EXIT_POLL_INTERVAL);
+                    }
+                    result => return result,
+                }
+            }
+            HelperProcessHypervisor::spawn_and_wait_started(&self.config)
+        }
+
+        fn recorded_pid(&self) -> Result<u32> {
+            Ok(fs::read_to_string(self.dir.path().join("boot.json.pid"))?.parse()?)
+        }
+    }
+
+    /// A zombie still accepts signal 0, so `ESRCH` proves the child was reaped.
+    fn assert_reaped(pid: u32) {
+        let pid = libc::pid_t::try_from(pid).unwrap();
+        assert!(pid > 0);
+        // SAFETY: signal 0 only checks for existence.
+        let result = unsafe { libc::kill(pid, 0) };
+        let error = io::Error::last_os_error();
+        assert_eq!(result, -1);
+        assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+    }
+
+    struct Guest;
+    impl GuestFirewallApplier for Guest {
+        fn apply(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+    impl GuestCommandExecutor for Guest {
+        fn cgroup_v2_delegated(&self) -> bool {
+            true
+        }
+        fn execute(&mut self, request: &VsockExecRequest) -> Result<GuestCommandOutput> {
+            Ok(GuestCommandOutput {
+                stdout: request.request_id.as_bytes().to_vec(),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn limits() -> GuestCgroupLimits {
+        GuestCgroupLimits {
+            cpu_quota_percent: 100,
+            memory_max_bytes: 134_217_728,
+            pids_max: 128,
+            runtime_timeout_secs: 30,
+        }
+    }
+
+    fn run_session(class: DarwinVmTeardownClass) -> Result<DarwinVmTeardownReceipt> {
+        let mock = Mock::new("noisy")?;
+        let dir = mock.dir.path();
+        let socket = dir.join("bridge");
+        let listener = UnixListener::bind(&socket)?;
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+        let seed = DarwinVmSeedPayloadV1 {
+            schema_version: DARWIN_VM_SCHEMA_VERSION,
+            protocol_version: DARWIN_VM_PROTOCOL_VERSION,
+            incarnation_id: "vm-test".into(),
+            session_nonce_hex: "a".repeat(64),
+            vsock_port: DARWIN_VM_VSOCK_DEFAULT_PORT,
+            network_profile: DarwinVmNetworkProfile::None,
+            firewall_policy: GuestFirewallPolicyV1::for_offline_none(),
+            default_cgroup_limits: limits(),
+            credential_disk_expected: false,
+        };
+        let request = |id: &str| VsockExecRequest {
+            request_id: id.into(),
+            argv: vec!["/bin/true".into()],
+            working_dir: "/workspace".into(),
+            env: Default::default(),
+            limits: limits(),
+            network_profile: DarwinVmNetworkProfile::None,
+            credential_handle_ref: None,
+        };
+        let timeout = Duration::from_secs(10);
+        let shutdown_marker = dir.join("boot.json.shutdown");
+        let mut helper_pid = 0;
+        let receipt = thread::scope(|scope| -> Result<DarwinVmTeardownReceipt> {
+            let mut session = DarwinVmEphemeralSession::start(
+                dir,
+                "seed.img",
+                &seed,
+                "b".repeat(64),
+                Default::default(),
+                |_| {
+                    let helper = mock.spawn()?;
+                    helper_pid = helper.pid();
+                    Ok((helper, helper_pid))
+                },
+                |_, tracker| {
+                    let client = VsockClient::connect_unix(&socket, tracker, timeout)?;
+                    let (mut peer, _): (UnixStream, _) = listener.accept()?;
+                    peer.set_read_timeout(Some(timeout))?;
+                    peer.set_write_timeout(Some(timeout))?;
+                    let payload = read_framed_seed_disk(fs::File::open(dir.join("seed.img"))?)?;
+                    let mut server =
+                        GuestAgentServer::new(payload, "b".repeat(64), None, &mut Guest, Guest)?;
+                    let marker = &shutdown_marker;
+                    scope.spawn(move || {
+                        // Ends with an error when the host cancels without shutdown.
+                        if server.serve(&mut peer).is_ok() {
+                            let _ = fs::write(marker, b"");
+                        }
+                    });
+                    Ok(client)
+                },
+            )?;
+            assert!(session.health()?.firewall_active);
+            assert_eq!(session.exec(request("first"))?.stdout_utf8, "first");
+            let nonce = "d".repeat(64);
+            session.freeze(nonce.clone(), 1_000)?;
+            session.thaw(&nonce, 2_000)?;
+            assert_eq!(session.exec(request("second"))?.stdout_utf8, "second");
+            session.teardown(class)
+        })?;
+        assert_eq!(receipt.helper_pid, helper_pid);
+        assert_eq!(receipt.freeze_cycles_completed, 1);
+        assert!(receipt.seed_destruction.helper_confirmed_shred());
+        assert!(!dir.join("seed.img").try_exists()?);
+        assert_reaped(helper_pid);
+        Ok(receipt)
+    }
+
+    #[test]
+    fn full_ephemeral_session_with_real_helper_process_and_guest_agent() -> Result<()> {
+        let receipt = run_session(DarwinVmTeardownClass::NormalExit)?;
+        assert_eq!(receipt.teardown_class, DarwinVmTeardownClass::NormalExit);
+        assert_eq!(receipt.exit_code, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn operator_cancellation_sends_sigterm_and_seals_receipt() -> Result<()> {
+        let receipt = run_session(DarwinVmTeardownClass::OperatorCancellation)?;
+        assert_eq!(
+            receipt.teardown_class,
+            DarwinVmTeardownClass::OperatorCancellation
+        );
+        assert_eq!(receipt.exit_code, 143);
+        Ok(())
+    }
+
+    #[test]
+    fn unresponsive_helper_escalates_to_sigkill_and_reaps() -> Result<()> {
+        let mut mock = Mock::new("stubborn")?;
+        mock.config.timeouts.stop_grace_timeout = Duration::from_millis(200);
+        let mut helper = mock.spawn()?;
+        helper.request_stop(DarwinVmTeardownClass::OperatorCancellation)?;
+        let outcome = helper.wait_stopped()?;
+        assert!(outcome.helper_reaped);
+        assert!(outcome.stopped_event.is_none());
+        assert_eq!(outcome.exit_code, 128 + libc::SIGKILL);
+        assert_reaped(helper.pid());
+        let observed = DarwinVmTeardownClass::classify_helper_outcome(None, outcome.exit_code)?;
+        assert_eq!(
+            DarwinVmTeardownClass::reconcile(
+                DarwinVmTeardownClass::OperatorCancellation,
+                observed
+            )?,
+            DarwinVmTeardownClass::HelperLost
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn early_exit_before_started_fails_closed_and_reaps() -> Result<()> {
+        for mode in ["early_exit", "silent"] {
+            let mut mock = Mock::new(mode)?;
+            if mode == "silent" {
+                mock.config.timeouts.startup_timeout = Duration::from_secs(5);
+            }
+            assert!(mock.spawn().is_err());
+            assert_reaped(mock.recorded_pid()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn drop_kills_and_reaps_unreaped_helper() -> Result<()> {
+        let mock = Mock::new("stubborn")?;
+        let helper = mock.spawn()?;
+        let pid = helper.pid();
+        drop(helper);
+        assert_reaped(pid);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_transitions_preserve_the_terminal_event() -> Result<()> {
+        let mock = Mock::new("freeze_failed")?;
+        let mut helper = mock.spawn()?;
+        assert!(helper.pause_vm().is_err());
+        assert!(helper.resume_vm().is_err());
+        drop(helper);
+
+        let mock = Mock::new("abandon")?;
+        let mut helper = mock.spawn()?;
+        assert!(helper.pause_vm().is_err());
+        let outcome = helper.wait_stopped()?;
+        assert_eq!(outcome.exit_code, 125);
+        assert_eq!(
+            outcome.stopped_event.and_then(|event| event.teardown_class),
+            Some("freeze_abandoned".into())
+        );
+        assert!(helper
+            .request_stop(DarwinVmTeardownClass::FreezeAbandoned)
+            .is_err());
+        helper.request_stop(DarwinVmTeardownClass::NormalExit)?;
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_and_foreign_schema_lines_are_malformed() -> Result<()> {
+        let mut input = vec![b'x'; 3 * MAX_EVENT_LINE_BYTES];
+        input.extend_from_slice(
+            b"\n{\"schema_version\":2,\"event\":\"started\",\
+              \"architecture\":\"arm64\",\"network_profile\":\"none\"}\n\
+              {\"schema_version\":1,\"event\":\"started\",\
+              \"architecture\":\"arm64\",\"network_profile\":\"none\"}\n",
+        );
+        let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE_DEPTH);
+        read_events(input.as_slice(), &sender)?;
+        drop(sender);
+        let messages: Vec<_> = receiver.iter().collect();
+        assert!(matches!(
+            messages.as_slice(),
+            [
+                EventMessage::Malformed(_),
+                EventMessage::Malformed(_),
+                EventMessage::Event(_)
+            ]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn config_bounds_are_enforced() {
+        let valid = HelperProcessConfig {
+            helper_executable: Path::new("/helper").into(),
+            boot_config_path: Path::new("/boot.json").into(),
+            timeouts: HelperProcessTimeouts::default(),
+        };
+        assert!(valid.validate().is_ok());
+        for mutate in [
+            (|c| c.helper_executable = "helper".into()) as fn(&mut HelperProcessConfig),
+            |c| c.boot_config_path = PathBuf::new(),
+            |c| c.timeouts.startup_timeout = Duration::from_secs(301),
+            |c| c.timeouts.transition_timeout = Duration::from_secs(61),
+            |c| c.timeouts.stop_grace_timeout = Duration::ZERO,
+        ] {
+            let mut config = valid.clone();
+            mutate(&mut config);
+            assert!(config.validate().is_err());
+        }
+    }
+}
