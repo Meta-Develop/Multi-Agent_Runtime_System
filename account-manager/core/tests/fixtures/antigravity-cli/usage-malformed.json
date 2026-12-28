@@ -1,1 +1,9 @@
-{"status":"SUCCESS","groups":[{"name":"FAKE-malformed-group","buckets":[{"id":"x","remaining_fraction":"FAKE-not-a-number"}]}]}
+{
+  "status": "SUCCESS",
+  "groups": [
+    {
+      "name": "FAKE-malformed-group",
+      "buckets": [{ "id": "x", "remaining_fraction": "FAKE-not-a-number" }]
+    }
+  ]
+}

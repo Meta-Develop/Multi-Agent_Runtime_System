@@ -1,1 +1,9 @@
-{"status":"FAILED","groups":[{"name":"G","buckets":[{"id":"x","window":"weekly","remaining_fraction":0.5}]}]}
+{
+  "status": "FAILED",
+  "groups": [
+    {
+      "name": "G",
+      "buckets": [{ "id": "x", "window": "weekly", "remaining_fraction": 0.5 }]
+    }
+  ]
+}

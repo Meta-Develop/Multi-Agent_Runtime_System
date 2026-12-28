@@ -1,1 +1,4 @@
-{"access_token":"FAKE-agy-access-token-ACCOUNT","refresh_token":"FAKE-agy-refresh-token-ACCOUNT"}
+{
+  "access_token": "FAKE-agy-access-token-ACCOUNT",
+  "refresh_token": "FAKE-agy-refresh-token-ACCOUNT"
+}

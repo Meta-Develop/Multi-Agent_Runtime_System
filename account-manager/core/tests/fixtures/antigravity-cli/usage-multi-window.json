@@ -6,15 +6,38 @@
         {
           "name": "Gemini Models",
           "buckets": [
-            {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.363, "reset_time": "2026-12-27T14:54:52Z"},
-            {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.9095, "reset_time": "2026-12-27T18:00:00Z"}
+            {
+              "id": "gemini-weekly",
+              "name": "Weekly Limit Remaining",
+              "window": "weekly",
+              "remaining_fraction": 0.363,
+              "reset_time": "2026-12-27T14:54:52Z"
+            },
+            {
+              "id": "gemini-5h",
+              "name": "Five Hour Limit Remaining",
+              "window": "5h",
+              "remaining_fraction": 0.9095,
+              "reset_time": "2026-12-27T18:00:00Z"
+            }
           ]
         },
         {
           "name": "Claude and GPT models",
           "buckets": [
-            {"id": "other-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0},
-            {"id": "other-5h", "name": "Five Hour Limit Remaining", "window": "5h", "disabled": true, "remaining_fraction": 1}
+            {
+              "id": "other-weekly",
+              "name": "Weekly Limit Remaining",
+              "window": "weekly",
+              "remaining_fraction": 0
+            },
+            {
+              "id": "other-5h",
+              "name": "Five Hour Limit Remaining",
+              "window": "5h",
+              "disabled": true,
+              "remaining_fraction": 1
+            }
           ]
         }
       ]
