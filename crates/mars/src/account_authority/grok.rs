@@ -1705,6 +1705,11 @@ mod tests {
 
         select_launch_account(&fixture.registry, &fixture.adapter, "account-b")
             .map_err(map_cam_error)?;
+        // A manual pin keeps the strict contract: the default `Auto` policy
+        // deliberately promotes any complete account of the frozen incarnation.
+        SelectionPolicyStore::load(&fixture.data_dir)
+            .and_then(|mut store| store.set_pinned(GROK_CLI_PROVIDER_ID, "account-b"))
+            .map_err(|error| anyhow!("{error}"))?;
         let frozen_b = frozen_from_registry(&fixture.registry, true);
         let listen_registry = StoredAccountRegistry::new(fixture.registry.metadata_path());
         let (_socket_dir, socket_path, _server) = serve_registry_on_socket(listen_registry);
@@ -1743,6 +1748,7 @@ mod tests {
                 assert!(
                     message.contains("is stale")
                         || message.contains("is not the selected account")
+                        || message.contains("is not the account pinned")
                         || message.contains("does not match"),
                     "unexpected refusal: {message}"
                 );
