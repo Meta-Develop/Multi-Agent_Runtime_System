@@ -29,6 +29,19 @@ const VIBE = provider({
   authKinds: ['oauth', 'api-key'],
 })
 
+const COPILOT = provider({
+  id: 'github-copilot',
+  displayName: 'GitHub Copilot',
+  vendor: 'GitHub',
+  authKinds: ['oauth', 'api-key'],
+  capabilities: [
+    'add-account',
+    'switch-account',
+    'delete-account',
+    'launch-tool',
+  ],
+})
+
 describe('AddAccountForm multi-account providers', () => {
   it('signs in Antigravity CLI accounts through the OAuth lifecycle', async () => {
     const user = userEvent.setup()
@@ -99,5 +112,39 @@ describe('AddAccountForm multi-account providers', () => {
       />,
     )
     expect(screen.queryByText(/Import API key/)).toBeNull()
+  })
+
+  it('imports a GitHub token from the parent process for GitHub Copilot and never runs OAuth in the window', async () => {
+    const user = userEvent.setup()
+    const onAdd = vi.fn().mockResolvedValue(true)
+    render(<AddAccountForm provider={COPILOT} disabled={false} onAdd={onAdd} />)
+
+    expect(
+      screen.getByRole('heading', { name: 'Add a GitHub Copilot account' }),
+    ).toBeVisible()
+    expect(screen.getByText('COPILOT_GITHUB_TOKEN')).toBeVisible()
+    expect(screen.getByText('GH_TOKEN')).toBeVisible()
+    expect(screen.getByText('GITHUB_TOKEN')).toBeVisible()
+    expect(screen.getByText('mars account add copilot')).toBeVisible()
+    expect(screen.queryByText(/Import API key/)).toBeNull()
+    expect(screen.queryByRole('button', { name: /Sign in/ })).toBeNull()
+    expect(screen.getByText('copilot login')).toBeVisible()
+
+    await user.type(screen.getByLabelText('Nickname'), 'personal')
+    await user.click(
+      screen.getByRole('button', {
+        name: 'Import GitHub token for GitHub Copilot',
+      }),
+    )
+    expect(onAdd).toHaveBeenCalledTimes(1)
+    expect(onAdd).toHaveBeenCalledWith('personal', 'api-key')
+  })
+
+  it('submits the GitHub Copilot form with Enter as a token import', async () => {
+    const user = userEvent.setup()
+    const onAdd = vi.fn().mockResolvedValue(true)
+    render(<AddAccountForm provider={COPILOT} disabled={false} onAdd={onAdd} />)
+    await user.type(screen.getByLabelText('Nickname'), 'work{Enter}')
+    expect(onAdd).toHaveBeenCalledWith('work', 'api-key')
   })
 })

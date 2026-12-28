@@ -617,3 +617,102 @@ fn data_dir_is_not_required_to_exist_for_read_only_commands() {
     assert!(output.status.success());
     assert!(!missing.exists());
 }
+
+/// Variables the Copilot token import reads; blanked so an ambient developer
+/// or CI token can never reach the credential store from these tests.
+const COPILOT_TOKEN_ENV_BLANK: [(&str, &str); 3] = [
+    ("COPILOT_GITHUB_TOKEN", ""),
+    ("GH_TOKEN", ""),
+    ("GITHUB_TOKEN", ""),
+];
+
+#[test]
+fn copilot_token_enrollment_refuses_raw_tokens_and_missing_variables_without_leaking() {
+    let sandbox = Sandbox::new();
+    let mut env = COPILOT_TOKEN_ENV_BLANK.to_vec();
+    env.push(("MARS_TEST_SECRET", SECRET));
+
+    let raw = sandbox.mars_env(&["add", "copilot", "--api-key", SECRET], &env);
+    assert!(!raw.ok);
+    assert!(raw.stderr.contains("--api-key-env"), "{}", raw.stderr);
+
+    // With no named variable and none of the documented ones set, the refusal
+    // names the canonical variable only.
+    let missing = sandbox.mars_env(&["add", "copilot", "--auth-kind", "api-key"], &env);
+    assert!(!missing.ok);
+    assert!(
+        missing.stderr.contains("COPILOT_GITHUB_TOKEN"),
+        "{}",
+        missing.stderr
+    );
+
+    let named_missing = sandbox.mars_env(
+        &[
+            "add",
+            "copilot",
+            "--auth-kind",
+            "api-key",
+            "--api-key-env",
+            "MARS_TEST_UNSET_VARIABLE",
+        ],
+        &env,
+    );
+    assert!(!named_missing.ok);
+    assert!(
+        named_missing.stderr.contains("MARS_TEST_UNSET_VARIABLE"),
+        "{}",
+        named_missing.stderr
+    );
+
+    // --api-key-env is meaningless for the OAuth device flow.
+    let oauth = sandbox.mars_env(
+        &[
+            "add",
+            "copilot",
+            "--auth-kind",
+            "oauth",
+            "--api-key-env",
+            "MARS_TEST_SECRET",
+        ],
+        &env,
+    );
+    assert!(!oauth.ok);
+
+    for output in [&raw, &missing, &named_missing, &oauth] {
+        assert!(!output.stdout.contains(SECRET), "stdout leaked a secret");
+        assert!(!output.stderr.contains(SECRET), "stderr leaked a secret");
+    }
+    assert!(
+        !paths::stored_accounts_path(&sandbox.data_dir()).exists(),
+        "a refused add must not create account metadata"
+    );
+}
+
+#[test]
+fn copilot_credential_store_accounts_list_and_never_fabricate_usage() {
+    let sandbox = Sandbox::new();
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(&sandbox.data_dir()));
+    registry
+        .enroll_complete_under_lock(
+            "github-copilot",
+            "personal",
+            AuthKind::ApiKey,
+            StoredAccountMaterial::CredentialStore,
+            |_| Ok(Some("Personal".to_owned())),
+        )
+        .expect("enroll")
+        .expect("newly enrolled");
+
+    let document = sandbox.json(&["list", "--provider", "copilot"]);
+    let copilot = provider(&document, "github-copilot");
+    let personal = account(copilot, "personal");
+    assert_eq!(personal["auth_kind"], "api-key");
+    assert_eq!(personal["state"], "complete");
+
+    // Without --refresh no probe runs: the quota stays unknown, never invented.
+    let usage = sandbox.json(&["usage", "copilot"]);
+    assert_eq!(usage["refreshed"], false);
+    let personal = account(provider(&usage, "github-copilot"), "personal");
+    assert_eq!(personal["eligibility"], "unknown_quota");
+    assert_eq!(personal["utilization"], Value::Null);
+}

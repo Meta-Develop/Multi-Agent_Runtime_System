@@ -1,0 +1,9 @@
+{
+  "copilot_plan": "pro",
+  "quota_snapshots": {
+    "chat": { "percent_remaining": 140.0, "unlimited": false },
+    "completions": { "percent_remaining": -3.0, "unlimited": false },
+    "premium_interactions": { "unlimited": false },
+    "extras": "not-an-object"
+  }
+}

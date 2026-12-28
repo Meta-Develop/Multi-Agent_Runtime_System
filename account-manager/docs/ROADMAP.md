@@ -158,14 +158,24 @@ Verified signals are limited to these sources:
   accounts, read with the account's own `oidc_tokens.json` bearer and sent only
   to pinned Mistral origins. Empty on any failure.
 
-The last two are ported from the orchestrator crate's parsers
-`[verified-source]` and are tested against fixtures and fake transports only;
-no live vendor run has qualified them.
+- GitHub Copilot: `GET https://api.github.com/copilot_internal/user` with each
+  stored account's own token, read through the credential store by the
+  store-aware quota hook. One `monthly` snapshot per bounded bucket
+  (`premium_interactions`, `chat`, `completions`; `unlimited` buckets skipped)
+  plus a plan label. Empty without a credential, and a malformed, oversize or
+  failed response fails closed.
+- Claude Code: a live `/api/oauth/usage` probe with the account's own OAuth
+  bearer, in addition to the plan label.
+- Gemini CLI: a live Code Assist `retrieveUserQuota` probe with the account's own
+  OAuth credential.
 
-Gemini CLI has a parser for the Code Assist quota response, but the shipped
-adapter has no production probe runner, so it reports no signal unless one is
-injected. Claude Code (plan label only), Grok CLI, and Cursor report no numeric
-signal. Observations live in `ObservedQuotaCache`, a disposable in-memory cache
+The Antigravity, Vibe and Copilot signals are ported from the orchestrator
+crate's parsers or, for Copilot, from the response shape CodexBar consumes
+`[verified-source]` / `[inferred]`, and are tested against fixtures and fake
+transports only; no live vendor run has qualified them. The Claude Code and
+Gemini CLI probes are likewise exercised against fakes.
+
+Grok CLI and Cursor report no numeric signal. Observations live in `ObservedQuotaCache`, a disposable in-memory cache
 (512 entries; entries without a reset time expire after 15 minutes) that also
 tracks 429 throttle deadlines. It is never persisted, and there is no refresh
 scheduler. Absent, failed, stale, or malformed data renders as "no signal" or a
@@ -323,7 +333,7 @@ and complete a switch. Not met.
 
 ---
 
-## Antigravity CLI and Mistral Vibe
+## Antigravity CLI, Mistral Vibe and GitHub Copilot
 
 **Antigravity CLI (`agy`)** is the active Google CLI successor. Its native CAM
 adapter (`antigravity-cli`, Experimental) is implemented: each account is an
@@ -339,12 +349,25 @@ and removes inherited `MISTRAL_API_KEY`); API-key accounts live only in the
 credential store and are injected as `MISTRAL_API_KEY` at spawn time. Live quota
 is the monthly billing budget for OAuth accounts.
 
-Both are covered by the shared adapter-contract, quota-visibility and
-launch-contract suites and by dedicated `antigravity_accounts` and
-`vibe_accounts` suites that use only fixtures, a fake `agy`, and an injected
-billing transport. They are **not** qualified against a real vendor account:
-isolation, login flags, and usage/billing shapes are `[verified-source]` only.
-Physical acceptance remains pending.
+**GitHub Copilot (`copilot`)** has a native adapter (`github-copilot`,
+Experimental). Every account is a GitHub token held only in the credential store:
+an OAuth account runs a GitHub device flow natively (`mars account add copilot`,
+code printed to stderr) and a token account imports `COPILOT_GITHUB_TOKEN`,
+`GH_TOKEN` or `GITHUB_TOKEN` by variable name. A launch injects the token as
+`COPILOT_GITHUB_TOKEN` and removes inherited `GH_TOKEN` and `GITHUB_TOKEN`. Live
+quota comes from `/copilot_internal/user`, an undocumented endpoint, read through
+the new store-aware `quota_and_plan_for_account_with_store_and_deadline` hook that
+`mars account usage --refresh` and the desktop refresh both reach. The desktop
+form imports a token from the parent process; the device-flow code is shown only
+in a terminal.
+
+These are covered by the shared adapter-contract, quota-visibility and
+launch-contract suites and by dedicated `antigravity_accounts`, `vibe_accounts`
+and `github_copilot_accounts` suites that use only fixtures, a fake `agy`, and
+injected billing, usage and device-flow transports. They are **not** qualified
+against a real vendor account: isolation, login flags, and usage/billing shapes
+are `[verified-source]` or `[inferred]` only. Physical acceptance remains
+pending.
 
 The Providers page also shows `agy` installation and sign-in guidance without
 other tooling.
@@ -359,7 +382,7 @@ behaviour.
 
 ## Beyond v1
 
-Windsurf, GitHub Copilot, OpenCode, Aider, and Cline adapters.
+Windsurf, OpenCode, Aider, and Cline adapters.
 Profiles that switch several tools at once. Optional encrypted export for moving
 accounts between the user's own machines. A runtime plugin system, only if a
 credible sandbox for third-party adapter code exists — see

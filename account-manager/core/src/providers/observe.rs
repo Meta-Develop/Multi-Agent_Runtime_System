@@ -633,4 +633,115 @@ mod tests {
         assert!(!json.contains("utilization"));
         assert!(!json.contains("0.42"));
     }
+
+    /// Overrides only the store-aware quota hook and records what reached it.
+    struct StoreAwareQuotaAdapter {
+        saw_store: std::sync::Mutex<Option<bool>>,
+    }
+
+    impl ProviderAdapter for StoreAwareQuotaAdapter {
+        fn id(&self) -> &'static str {
+            "stub"
+        }
+        fn descriptor(&self) -> crate::model::ProviderDescriptor {
+            StubAdapter.descriptor()
+        }
+        fn config_paths(&self) -> Vec<std::path::PathBuf> {
+            Vec::new()
+        }
+        fn detect(&self) -> crate::model::InstallState {
+            StubAdapter.detect()
+        }
+        fn list_accounts(&self) -> Result<Vec<crate::model::Account>> {
+            Ok(Vec::new())
+        }
+        fn activate_account(&self, account_id: &str) -> Result<()> {
+            StubAdapter.activate_account(account_id)
+        }
+        fn quota_and_plan_for_account_with_store_and_deadline(
+            &self,
+            account: &StoredAccountMetadata,
+            credential_store: Option<&dyn CredentialStore>,
+            _deadline: Option<std::time::Instant>,
+        ) -> Result<(Vec<QuotaSnapshot>, Option<String>)> {
+            if let Ok(mut seen) = self.saw_store.lock() {
+                *seen = Some(credential_store.is_some());
+            }
+            Ok((
+                vec![QuotaSnapshot {
+                    account_id: account.id.clone(),
+                    model: None,
+                    utilization: 0.25,
+                    window_label: Some("monthly".to_string()),
+                    resets_at: None,
+                    captured_at: "2030-01-01T00:00:00Z".to_string(),
+                    source: QuotaSource::Api,
+                    account_incarnation: None,
+                }],
+                Some("Plan".to_string()),
+            ))
+        }
+    }
+
+    struct EmptyStore;
+
+    impl CredentialStore for EmptyStore {
+        fn id(&self) -> &'static str {
+            "empty-store"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn put(
+            &self,
+            _key: &crate::storage::SecretRef,
+            _secret: &crate::storage::Secret,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn get(&self, _key: &crate::storage::SecretRef) -> Result<Option<crate::storage::Secret>> {
+            Ok(None)
+        }
+        fn delete(&self, _key: &crate::storage::SecretRef) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn observation_passes_the_credential_store_to_the_store_aware_quota_hook() {
+        let categories = BTreeSet::from([ObserveCategory::Quota]);
+        for with_store in [false, true] {
+            let adapter = StoreAwareQuotaAdapter {
+                saw_store: std::sync::Mutex::new(None),
+            };
+            let store = EmptyStore;
+            let credential_store = with_store.then_some(&store as &dyn CredentialStore);
+            let payload = adapter
+                .observe_account(&fixture_account(), &categories, credential_store)
+                .expect("observe payload");
+            assert_eq!(*adapter.saw_store.lock().expect("lock"), Some(with_store));
+            let quota = payload.quota.expect("quota category");
+            assert_eq!(quota.outcome, ObservationOutcome::Observed);
+            let content = quota.content.expect("observed content");
+            assert_eq!(content.snapshots.len(), 1);
+            assert_eq!(content.plan_label.as_deref(), Some("Plan"));
+        }
+    }
+
+    #[test]
+    fn store_aware_quota_hook_defaults_to_the_deadline_hook() {
+        let adapter = StubAdapter;
+        let via_store = adapter
+            .quota_and_plan_for_account_with_store_and_deadline(
+                &fixture_account(),
+                Some(&EmptyStore),
+                None,
+            )
+            .expect("store-aware default");
+        let direct = adapter
+            .quota_and_plan_for_account_with_deadline(&fixture_account(), None)
+            .expect("deadline hook");
+        assert_eq!(via_store, direct);
+        assert!(via_store.0.is_empty() && via_store.1.is_none());
+    }
 }
