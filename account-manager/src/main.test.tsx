@@ -32,6 +32,8 @@ it('boots the real hash-router entry point and keeps Sessions and existing route
       case 'list_accounts':
       case 'list_quota':
       case 'list_route_rules':
+      case 'list_account_usage':
+      case 'get_selection_policy':
         return []
       case 'relay_status':
         return {
@@ -118,6 +120,8 @@ it('boots the real hash-router entry point and keeps Sessions and existing route
             'list_providers',
             'list_accounts',
             'list_quota',
+            'list_account_usage',
+            'get_selection_policy',
             'list_route_rules',
             'relay_status',
             'get_relay_settings',

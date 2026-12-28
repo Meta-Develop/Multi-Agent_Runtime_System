@@ -18,3 +18,14 @@ pub fn project_dirs() -> Option<ProjectDirs> {
 pub fn stored_accounts_path(data_dir: &Path) -> PathBuf {
     data_dir.join("stored-accounts.json")
 }
+
+/// Secret-free per-provider account selection policy (`Auto` / `Pinned`).
+pub fn selection_policy_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("selection-policy.json")
+}
+
+/// Secret-free durable per-account usage ledger (verified quota snapshots and
+/// observed 429 throttle deadlines).
+pub fn usage_ledger_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("usage-ledger.json")
+}

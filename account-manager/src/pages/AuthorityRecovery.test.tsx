@@ -38,6 +38,7 @@ function mount(state: Omit<AccountAuthorityState, 'checkGeneration'>) {
         return []
       case 'list_quota':
         return []
+      case 'list_account_usage':
         return []
       case 'cli_install_status':
         return IDLE_CLI_STATUS
@@ -135,6 +136,7 @@ describe('first-run account authority recovery', () => {
               'list_accounts',
               'list_providers',
               'list_quota',
+              'list_account_usage',
               'cli_install_status',
             ].includes(command),
           ),

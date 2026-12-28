@@ -185,6 +185,10 @@ impl TryFrom<AssignmentShapeIdentityWire> for AssignmentShapeIdentity {
 #[serde(deny_unknown_fields)]
 pub struct CandidateKey {
     pub runtime: String,
+    /// Account inside a multi-account runtime. `None` is the legacy
+    /// single-account candidate and is omitted from the wire form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     pub model: String,
     pub effort: ReasoningEffort,
 }
@@ -251,6 +255,10 @@ pub struct RuntimeCatalog {
 #[serde(deny_unknown_fields)]
 pub struct RuntimePoolState {
     pub runtime: String,
+    /// Account identity for runtimes with several pools. `None` is the legacy
+    /// single-account pool and is omitted from the wire form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     pub admission_open: bool,
     /// Exact configured pool identity. `None` is the legacy/no-quota-config path.
     #[serde(default)]

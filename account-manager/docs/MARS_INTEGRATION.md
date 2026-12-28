@@ -1,4 +1,4 @@
-# MARS integration: manual account authority
+# MARS integration: account authority with automatic multi-account selection
 
 Status: proposed version 1 contract tracked in [MARS issue #409](https://github.com/Meta-Develop/Multi-Agent_Runtime_System/issues/409).
 The original design discussion is [CAM issue #16](https://github.com/Meta-Develop/Coding-Agent-Manager/issues/16).
@@ -18,8 +18,14 @@ lock only; desktop-only advisories stay on the documented desktop baseline
 MARS Desktop owns accounts, login, and credential use.
 [Multi-Agent Runtime System (MARS)](https://github.com/Meta-Develop/Multi-Agent_Runtime_System)
 owns task execution, resource admission, proposal validation, and review. The
-integration lets MARS request an operation using one explicitly selected account.
-It does not choose another account when that operation cannot proceed.
+integration lets MARS request an operation using one exact account
+incarnation. By default (`Auto`, owner policy) the manager selects and switches
+across **all complete registered accounts of a provider** from live usage and
+reset timing (see [section 4.1](#41-multi-account-automatic-selection)); a
+provider may instead be manually pinned to one account (`Pinned`). Once an
+operation is admitted, its account binding is frozen: a later automatic or
+manual switch never changes a running operation's identity, and a failed
+operation is never silently replayed on another account.
 
 ## 1. Current implementation
 
@@ -136,12 +142,12 @@ adapter cannot establish that an external change preserves identity, it must
 refuse the old binding rather than assume continuity. Account identity is for
 attribution; it proves no shared billing or quota boundary between accounts.
 
-| Operation         | Closed input and effect                                                                                                                                                                                       |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `accounts.list`   | `providerId`; returns non-secret manager records and separately identified local observations. No login, remote model/quota probe, or automatic selection.                                                    |
-| `selection.get`   | `providerId`; returns the selection binding or an explicit unselected result.                                                                                                                                 |
-| `selection.set`   | Exact `providerId`, `accountId`, `accountIncarnation`, and expected revision from `selection.get`; changes selection only after validation. An unselected result also carries a revision for compare-and-set. |
-| `account.observe` | Exact selection binding and an explicit set drawn from `auth`, `models`, and `quota`; queries only that account. Unsupported categories remain explicit.                                                      |
+| Operation         | Closed input and effect                                                                                                                                                                                                                                                                                                                                               |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `accounts.list`   | `providerId`; returns non-secret manager records and separately identified local observations. No login, remote model/quota probe, or automatic selection.                                                                                                                                                                                                            |
+| `selection.get`   | `providerId`; returns the selection binding or an explicit unselected result.                                                                                                                                                                                                                                                                                         |
+| `selection.set`   | Exact `providerId`, `accountId`, `accountIncarnation`, and expected revision from `selection.get`; changes selection only after validation. An unselected result also carries a revision for compare-and-set.                                                                                                                                                         |
+| `account.observe` | Either the exact selection `binding` (original form) or `providerId` + `accountId` + `accountIncarnation` naming any complete account, selected or not (mutually exclusive), and an explicit set drawn from `auth`, `models`, and `quota`; queries only that account under its own use lease and never changes the selection. Unsupported categories remain explicit. |
 
 Selection validation and its atomic update require a shared cross-process lock.
 The authority must re-read and compare state under that lock, without losing
@@ -169,11 +175,91 @@ Quota records retain the actual provider window identity, utilization, reset
 time, and duration when available. Unknown values are not zero or unlimited.
 Neither observation nor a passed local reset timestamp authorizes inference.
 
+### 4.1 Multi-account automatic selection
+
+Owner policy: **by default every provider is `Auto`.** All `Complete`
+accounts of the provider (`StoredAccountRegistry::list_complete_accounts`,
+selected or not) are candidates, and the manager selects and switches among them
+from live usage and reset timing. A provider may be manually pinned with
+`Pinned`, which uses only the named account.
+
+The non-secret policy lives in `selection-policy.json` (schema version 1,
+`deny_unknown_fields`, atomic write; `paths::selection_policy_path`). It holds
+only `providerId`, `mode` (`auto` | `pinned`), and `pinnedAccountId`. A missing
+file means every provider is `Auto`. `SelectionPolicyStore` provides
+`load`, `policy_for` (defaulting to `Auto`), `set_auto`, and `set_pinned`.
+The registry's per-provider selected account (`selection.get`/`selection.set`)
+keeps its meaning as the manual pin and compare-and-set target for launches; the
+relay router and managed-target resolution use the policy.
+
+`account_selection::rank_accounts` is pure (no I/O) and returns every candidate,
+best first:
+
+1. **Not eligible, reported with a reason.** `AccountEligibility::Throttled`
+   (an observed 429 deadline is still in the future) and
+   `AccountEligibility::Exhausted` (verified utilization of 100% or more with no
+   overage) are never selected but stay in the result so the UI/CLI can say why.
+2. **Healthy known accounts** rank by remaining quota (`1 - utilization`) plus
+   an **expiring-quota burn-down boost**: when the remaining fraction exceeds the
+   fraction of the window left until reset, the surplus is about to be lost, so
+   the boost grows with that surplus and with how imminent the reset is. The window
+   length comes from the provider label (`5h`, `7d`, `1m`, `30d`, ...), defaulting
+   to one hour for unrecognized labels.
+3. **Unknown quota** (no verified observation) ranks behind healthy known
+   accounts. No number is ever invented for it.
+4. **Near exhaustion** (utilization of 90% or more) ranks last and is used only
+   when nothing healthier is eligible.
+
+Ties break deterministically: sooner `resetsAt`, lower utilization, the
+currently selected account, then `accountId`.
+
+**Per-account observation.** `observe_account_with_deadline` (and the
+`account.observe` per-account form) observes Models, Quota, and Auth for any
+complete account under a shared per-account use lease
+(`StoredAccountRegistry::acquire_account_use`). It verifies the account exists,
+is `Complete`, and matches the expected incarnation, and never changes the
+selection or its revision. Leases on different accounts of one provider are
+independent and may be held concurrently.
+
+**Durable usage ledger.** Verified quota snapshots and 429 throttle deadlines
+are persisted secret-free in `usage-ledger.json` (schema version 1, atomic write,
+`paths::usage_ledger_path`), keyed by provider, account, account incarnation,
+model, and window label, with provenance (`QuotaSource`), `capturedAt`, and
+`resetsAt`. The ledger is bounded (512 entries), prunes expired entries
+(`resetsAt` passed, or more than 15 minutes old without a reset) and stale
+incarnations, and stores no credentials, tokens, or fingerprints.
+`ObservedQuotaCache::with_persistence(path)` loads it at startup and writes
+through on every change; `ObservedQuotaCache::new()` stays disposable and
+in-memory. Restored entries are dropped by the first credential-fingerprint
+reconciliation of their incarnation exactly like any other unproven observation,
+and a replaced account (new incarnation) never inherits another's usage.
+
+**Relay routing.** A route rule names a provider and every configured account of
+that provider is a candidate. The router ranks eligible accounts with
+`rank_accounts` (the rule's `maxUtilization` ceiling still applies per account).
+Only an exactly duplicated `(provider, account)` pair is ambiguous
+(`DuplicateRouteAccounts`). On an upstream HTTP 429 the relay records the throttle
+for that account and retries the **same rule** against the next-best sibling
+account (`RouterState::select_next_excluding`) before advancing to the next rule.
+Explicit environment targets accept several accounts per provider through
+indexed groups `CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_<N>_*` (`N` in `1..=16`)
+in addition to the unindexed default group.
+
+**Managed targets.** `resolve_managed_account_relay_targets` keeps resolving only
+the provider's selected account. `resolve_all_managed_account_relay_targets` and
+`resolve_managed_account_relay_targets_with_policy` resolve, under `Auto`, every
+complete `CredentialStore`-backed API-key account (`gemini-cli`, `claude-code`)
+each with its own incarnation-bound lease, skipping unusable accounts but failing
+closed when a provider has none; under `Pinned` only the pinned account is
+resolved. Vendor-written OAuth homes are still never read.
+
 ## 5. Explicit login lifecycle
 
 Login may target an unselected account only after a direct user action naming
-that account. This exception permits adding or repairing an account; it does not
-permit model discovery or inference on unselected accounts.
+that account. This exception permits adding or repairing an account. Model and
+quota observation of any complete account (selected or not) is read-only and
+permitted through the per-account `account.observe` form so automatic selection
+has live usage for every candidate; login itself never auto-selects.
 
 The closed operations are `login.start`, `login.status`, and `login.cancel`.
 Start names the provider/account, existing incarnation when replacing material,
@@ -317,7 +403,9 @@ The manager provides account facts and operation results. MARS's evaluator
 retains its hard quality floor and the conjunction of caller resource limits.
 Catalog availability creates neither certified quality nor cost evidence. The
 evaluator may return no feasible candidate. Any model optimization stays within
-the explicitly selected account; account switching is never an optimizer action.
+the account chosen for that operation (by the provider's `Auto` ranking or its
+`Pinned` account) and is frozen at admission; account choice is made by the
+manager's usage-aware selection, never by the MARS quality evaluator.
 
 A manually requested route is distinct from optimizer certification. It may run
 only when the actual caller policy permits uncertified manual execution. Missing
@@ -328,7 +416,7 @@ substitute for a role-specific report, candidate review, or publication gate.
 ## 8. Later reset actions and provider coverage
 
 The requested 5-hour and 7-day actions are independent explicit opt-ins. A future
-scheduler must bind each action to the selected account/incarnation/revision,
+scheduler must bind each action to the chosen account/incarnation/revision,
 model, observed provider window, and durable operation identity. It must use the
 same operation engine and account checks, not a second inference path.
 
@@ -336,7 +424,9 @@ No action fires from an unknown/stale signal, a subscription label, login time,
 or a locally assumed reset schedule. Selection change or authentication failure
 pauses the action. Restart, duplicate observations, and ambiguous outcomes cannot
 replay it. The UI must not claim that the inference resets or replenishes quota.
-No account rotation or rate-limit bypass is requested.
+Automatic selection only spreads load across the user's own registered accounts
+by usage and reset timing and honors every provider-reported cooldown; it is not
+a rate-limit bypass, and no reset action is an account-rotation trick.
 
 GitHub Copilot requires a researched adapter. Existing Gemini OAuth does not
 establish Google AI Pro model access or quota. These capabilities remain
@@ -419,8 +509,12 @@ Synthetic tools, credentials, and injected roots must demonstrate:
   manual selection change leaves that admitted operation's binding intact.
 - Login requires explicit action, does not auto-select, survives status recovery
   without replay, and preserves truthful failure/cancellation state.
-- Only the selected account is observed or invoked. Authentication errors,
-  missing models, rate limits, and transport failures never fall through.
+- Under `Pinned`, only the pinned account is invoked; under `Auto`, only a
+  complete account of the provider is ranked and invoked, and a verified usage
+  ranking (never fabricated quota) decides the order. Authentication errors,
+  missing models, and transport failures never fall through to another account;
+  only an upstream HTTP 429 fails over to the next-best sibling account, which is
+  recorded as a throttle for the failed one.
 - Lost replies and process death cannot duplicate dispatch or understate an
   already observed usage floor; proposals remain unapplied on uncertain results.
 - The genuine MARS consumer retains resource admission, guardian, and review

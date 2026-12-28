@@ -6,21 +6,31 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use coding_agent_manager_lib::error::Error;
+#[cfg(unix)]
+use coding_agent_manager_lib::model::{
+    AuthKind, StoredAccountMaterial, StoredAccountMetadata, StoredAccountState,
+};
+use coding_agent_manager_lib::providers::antigravity_cli::AntigravityCliAdapter;
 use coding_agent_manager_lib::providers::claude_code::ClaudeCodeAdapter;
 use coding_agent_manager_lib::providers::codex_cli::CodexCliAdapter;
 use coding_agent_manager_lib::providers::cursor::CursorAdapter;
 use coding_agent_manager_lib::providers::gemini_cli::GeminiCliAdapter;
 use coding_agent_manager_lib::providers::github_copilot::GithubCopilotAdapter;
 use coding_agent_manager_lib::providers::grok_cli::GrokCliAdapter;
+#[cfg(unix)]
+use coding_agent_manager_lib::providers::managed_account_dir;
+use coding_agent_manager_lib::providers::vibe_cli::VibeCliAdapter;
 use coding_agent_manager_lib::providers::{self, ProviderAdapter};
 
-const PROVIDER_IDS: [&str; 6] = [
+const PROVIDER_IDS: [&str; 8] = [
     "claude-code",
     "codex-cli",
     "cursor",
     "grok-cli",
     "gemini-cli",
     "github-copilot",
+    "antigravity-cli",
+    "vibe-cli",
 ];
 const CLAUDE_PLAN_LABEL: &str = "FAKE-CLAUDE-PLAN";
 const MALFORMED_MARKER: &str = "FAKE-CLAUDE-MALFORMED";
@@ -94,6 +104,81 @@ fn malformed_claude_plan_state_fails_without_echoing_file_content() {
     );
 }
 
+/// Live per-account quota is the only account-attributed signal the two
+/// probing adapters have. Without a usable probe (no `agy` binary, no network
+/// transport) it must be an empty answer, never a fabricated number, and it
+/// must not write anything while failing.
+#[cfg(unix)]
+#[test]
+fn live_quota_adapters_fail_closed_and_read_only_without_a_probe() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (id, token_relative, token_body) in [
+        (
+            "antigravity-cli",
+            ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+            r#"{"access_token":"FAKE-quota-agy-token"}"#,
+        ),
+        (
+            "vibe-cli",
+            "oidc_tokens.json",
+            r#"{"access_token":"FAKE-quota-vibe-token","expires_at":4102444800}"#,
+        ),
+    ] {
+        let fixture = StagedFixture::new(id);
+        let account = StoredAccountMetadata {
+            id: "work".to_string(),
+            provider_id: id.to_string(),
+            label: "Work".to_string(),
+            auth_kind: AuthKind::OAuth,
+            state: StoredAccountState::Complete,
+            material: StoredAccountMaterial::VendorHome,
+            is_selected: true,
+            account_incarnation: "0123456789abcdef0123456789abcdef".to_string(),
+        };
+        let adapter = adapter_for_fixture(id, fixture.root());
+
+        // No managed home at all.
+        assert!(adapter
+            .quota_for_account(&account)
+            .expect("missing home is no signal")
+            .is_empty());
+
+        // A well-formed private home whose probe cannot run.
+        let managed = managed_account_dir(&fixture.root().join("data"), id, "work");
+        let token = managed.join(token_relative);
+        fs::create_dir_all(token.parent().expect("token parent")).expect("managed home");
+        for directory in [&managed, token.parent().expect("token parent")] {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+                .expect("private managed home");
+        }
+        fs::write(&token, token_body).expect("token");
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).expect("private token");
+
+        let before = TreeSnapshot::capture(fixture.root());
+        let (snapshots, plan) = adapter
+            .quota_and_plan_for_account_with_deadline(&account, None)
+            .unwrap_or_else(|error| panic!("`{id}` probe failure must not be an error: {error}"));
+        assert!(snapshots.is_empty(), "`{id}` fabricated live quota");
+        assert_eq!(plan, None, "`{id}` fabricated a plan label");
+        assert!(
+            TreeSnapshot::capture(fixture.root()) == before,
+            "`{id}` failed quota collection modified its tree"
+        );
+
+        // A pending account never probes.
+        let pending = StoredAccountMetadata {
+            state: StoredAccountState::Pending,
+            is_selected: false,
+            ..account
+        };
+        assert!(adapter
+            .quota_for_account(&pending)
+            .expect("pending is no signal")
+            .is_empty());
+    }
+}
+
 fn adapter_for_fixture(id: &str, root: &Path) -> Box<dyn ProviderAdapter> {
     let home = root.join("home");
     let data_dir = root.join("data");
@@ -123,6 +208,20 @@ fn adapter_for_fixture(id: &str, root: &Path) -> Box<dyn ProviderAdapter> {
             None,
         )),
         "github-copilot" => Box::new(GithubCopilotAdapter::with_home(home)),
+        "antigravity-cli" => Box::new(
+            AntigravityCliAdapter::with_home(home)
+                .with_data_dir(data_dir)
+                .with_working_directory(workspace)
+                .with_program(root.join("bin/agy"))
+                .with_login_runner(forbid_vendor_login),
+        ),
+        "vibe-cli" => Box::new(
+            VibeCliAdapter::with_home(home)
+                .with_data_dir(data_dir)
+                .with_working_directory(workspace)
+                .with_program(root.join("bin/vibe"))
+                .with_login_runner(forbid_vendor_login),
+        ),
         other => {
             panic!("`{other}` is registered but quota_visibility.rs has no hermetic adapter arm")
         }

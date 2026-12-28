@@ -16,6 +16,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Read the whole block device, including padding. One extra byte detects
@@ -29,9 +30,176 @@ pub fn read_framed_seed_disk(reader: impl Read) -> Result<DarwinVmSeedPayloadV1>
     decode_seed_disk_image(&image)
 }
 
+#[cfg(unix)]
+fn open_guest_input(path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .with_context(|| format!("open guest input {}", path.display()))
+}
+
+#[cfg(unix)]
+pub fn read_framed_seed_disk_path(path: &Path) -> Result<DarwinVmSeedPayloadV1> {
+    use std::os::unix::fs::FileTypeExt;
+    let file = open_guest_input(path)?;
+    let kind = file.metadata()?.file_type();
+    ensure!(
+        kind.is_file() || kind.is_block_device(),
+        "expected a regular seed file or block device"
+    );
+    read_framed_seed_disk(file)
+}
+
+#[cfg(not(unix))]
+pub fn read_framed_seed_disk_path(_: &Path) -> Result<DarwinVmSeedPayloadV1> {
+    bail!("safe guest seed disk access requires Unix")
+}
+
+pub fn sha256_reader(mut reader: impl Read) -> Result<String> {
+    let mut digest = super::StreamingSha256::new();
+    let mut buffer = [0; 16384];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(digest.finalize_hex());
+        }
+        digest.update(&buffer[..count]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn measure_current_executable_sha256() -> Result<String> {
+    let file = std::fs::File::open("/proc/self/exe").context("open running executable")?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "running executable is not a regular file"
+    );
+    sha256_reader(file)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn run_guest_agent_entrypoint(_: &Path) -> Result<()> {
+    bail!("darwin-vm-guest is only supported inside the Linux micro-VM guest")
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_guest_agent_entrypoint(seed_disk_path: &Path) -> Result<()> {
+    let seed = read_framed_seed_disk_path(seed_disk_path)?;
+    ensure!(
+        seed.network_profile == DarwinVmNetworkProfile::None,
+        "dynamic AppleNat guest firewall is not yet enabled for unprivileged darwin-vm-guest"
+    );
+    let mut verifier = PreAppliedFirewallVerifier::for_guest_defaults(seed.firewall_policy.clone());
+    let guest_mars_sha256 = measure_current_executable_sha256()?;
+    let server = GuestAgentServer::new(
+        seed,
+        guest_mars_sha256,
+        None,
+        &mut verifier,
+        linux::SystemdExecutor,
+    )?;
+    server.serve_vsock()
+}
+
 pub trait GuestFirewallApplier {
     /// Return success only after the complete transaction has committed.
     fn apply(&mut self, ruleset: &str) -> Result<()>;
+}
+
+pub struct PreAppliedFirewallVerifier {
+    expected_policy: GuestFirewallPolicyV1,
+    policy_path: PathBuf,
+    ruleset_path: PathBuf,
+    require_root_owned_readonly: bool,
+}
+
+impl PreAppliedFirewallVerifier {
+    pub fn for_guest_defaults(expected_policy: GuestFirewallPolicyV1) -> Self {
+        Self::new(
+            expected_policy,
+            "/etc/mars/firewall-policy.json".into(),
+            "/etc/mars/firewall.nft".into(),
+            true,
+        )
+    }
+
+    pub fn new(
+        expected_policy: GuestFirewallPolicyV1,
+        policy_path: PathBuf,
+        ruleset_path: PathBuf,
+        require_root_owned_readonly: bool,
+    ) -> Self {
+        Self {
+            expected_policy,
+            policy_path,
+            ruleset_path,
+            require_root_owned_readonly,
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_config(&self, path: &Path) -> Result<Vec<u8>> {
+        use std::os::unix::fs::MetadataExt;
+        const LIMIT: u64 = 64 * 1024;
+        let file = open_guest_input(path)?;
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file(),
+            "expected a regular firewall file at {}",
+            path.display()
+        );
+        if self.require_root_owned_readonly {
+            ensure!(
+                metadata.uid() == 0 && metadata.mode() & 0o022 == 0,
+                "unsafe firewall ownership or permissions at {}",
+                path.display()
+            );
+        }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("read {}", path.display()))?;
+        ensure!(
+            bytes.len() as u64 <= LIMIT,
+            "firewall file exceeds 64 KiB at {}",
+            path.display()
+        );
+        Ok(bytes)
+    }
+
+    #[cfg(not(unix))]
+    fn read_config(&self, _: &Path) -> Result<Vec<u8>> {
+        bail!(
+            "safe firewall file access requires Unix (root ownership required: {})",
+            self.require_root_owned_readonly
+        )
+    }
+}
+
+impl GuestFirewallApplier for PreAppliedFirewallVerifier {
+    fn apply(&mut self, expected_ruleset: &str) -> Result<()> {
+        let applied_policy: GuestFirewallPolicyV1 =
+            serde_json::from_slice(&self.read_config(&self.policy_path)?)
+                .context("parse pre-applied firewall policy")?;
+        applied_policy.validate()?;
+        ensure!(
+            applied_policy == self.expected_policy,
+            "pre-applied firewall policy mismatch"
+        );
+        ensure!(
+            applied_policy.canonical_sha256()? == self.expected_policy.canonical_sha256()?,
+            "pre-applied firewall digest mismatch"
+        );
+        let rules = self.read_config(&self.ruleset_path)?;
+        ensure!(
+            std::str::from_utf8(&rules).context("invalid firewall ruleset UTF-8")?
+                == expected_ruleset,
+            "pre-applied firewall ruleset mismatch"
+        );
+        Ok(())
+    }
 }
 
 /// The resolver must come from trusted guest gateway discovery. It is never
@@ -551,6 +719,144 @@ mod tests {
                 runtime_timeout_secs: 30,
             },
             credential_disk_expected: false,
+        }
+    }
+
+    #[test]
+    fn sha256_known_bytes() -> Result<()> {
+        assert_eq!(
+            sha256_reader(b"a".as_slice().chain(b"bc".as_slice()))?,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn rejects_non_linux_before_opening_seed() {
+        assert_eq!(
+            run_guest_agent_entrypoint(Path::new("missing"))
+                .unwrap_err()
+                .to_string(),
+            "darwin-vm-guest is only supported inside the Linux micro-VM guest"
+        );
+    }
+
+    #[cfg(unix)]
+    mod paths {
+        use super::*;
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        #[test]
+        fn seed_requires_safe_path_and_valid_framing() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("seed");
+            let link = dir.path().join("link");
+            let mut image = encode_seed_disk_image(&seed())?;
+            fs::write(&path, &image)?;
+            assert_eq!(read_framed_seed_disk_path(&path)?, seed());
+            symlink(&path, &link)?;
+            assert!(read_framed_seed_disk_path(&link).is_err());
+            assert!(read_framed_seed_disk_path(dir.path()).is_err());
+            assert!(read_framed_seed_disk_path(Path::new("/dev/null")).is_err());
+            fs::File::options()
+                .write(true)
+                .open(&path)?
+                .set_len(DARWIN_VM_MAX_SEED_DISK_BYTES + 1)?;
+            assert!(read_framed_seed_disk_path(&path).is_err());
+            image[0] ^= 1;
+            fs::write(&path, image)?;
+            assert!(read_framed_seed_disk_path(&path).is_err());
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn rejects_dynamic_firewall_before_startup() -> Result<()> {
+            let mut payload = seed();
+            payload.network_profile = DarwinVmNetworkProfile::AppleNat;
+            payload.firewall_policy = GuestFirewallPolicyV1::for_apple_nat(&[443])?;
+            let file = tempfile::NamedTempFile::new()?;
+            fs::write(file.path(), encode_seed_disk_image(&payload)?)?;
+            assert!(run_guest_agent_entrypoint(file.path())
+                .unwrap_err()
+                .to_string()
+                .contains("dynamic AppleNat"));
+            Ok(())
+        }
+
+        fn fixture(dir: &Path) -> Result<(PreAppliedFirewallVerifier, String)> {
+            let policy = GuestFirewallPolicyV1::for_offline_none();
+            let rules = policy.render_nftables_ruleset(None)?;
+            let policy_path = dir.join("firewall-policy.json");
+            let ruleset_path = dir.join("firewall.nft");
+            fs::write(&policy_path, policy.canonical_json()?)?;
+            fs::write(&ruleset_path, &rules)?;
+            Ok((
+                PreAppliedFirewallVerifier::new(policy, policy_path, ruleset_path, false),
+                rules,
+            ))
+        }
+
+        #[test]
+        fn checks_exact_rules_and_policy() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let (mut verifier, rules) = fixture(dir.path())?;
+            verifier.apply(&rules)?;
+            fs::write(&verifier.ruleset_path, format!("{rules}\n"))?;
+            assert!(verifier.apply(&rules).is_err());
+            fs::write(&verifier.ruleset_path, &rules)?;
+            let mut changed = verifier.expected_policy.clone();
+            changed.allow_loopback = false;
+            for policy in [changed, GuestFirewallPolicyV1::for_apple_nat(&[443])?] {
+                fs::write(&verifier.policy_path, policy.canonical_json()?)?;
+                assert!(verifier.apply(&rules).is_err());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn rejects_unsafe_firewall_files() -> Result<()> {
+            for policy in [true, false] {
+                let dir = tempfile::tempdir()?;
+                let (mut verifier, rules) = fixture(dir.path())?;
+                let path = if policy {
+                    verifier.policy_path.clone()
+                } else {
+                    verifier.ruleset_path.clone()
+                };
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
+                assert!(verifier.read_config(&path).is_ok());
+                verifier.require_root_owned_readonly = true;
+                assert!(verifier.read_config(&path).is_err());
+                verifier.require_root_owned_readonly = false;
+                let target = dir.path().join("target");
+                fs::rename(&path, &target)?;
+                symlink(&target, &path)?;
+                assert!(verifier.apply(&rules).is_err());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn caps_both_firewall_files_at_64_kib() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let (mut verifier, _) = fixture(dir.path())?;
+            let mut json = fs::read(&verifier.policy_path)?;
+            json.resize(65536, b' ');
+            let rules = "x".repeat(65536);
+            fs::write(&verifier.policy_path, &json)?;
+            fs::write(&verifier.ruleset_path, &rules)?;
+            verifier.apply(&rules)?;
+            json.push(b' ');
+            fs::write(&verifier.policy_path, &json)?;
+            assert!(verifier.apply(&rules).is_err());
+            fs::write(&verifier.policy_path, &json[..65536])?;
+            let oversized = rules + "x";
+            fs::write(&verifier.ruleset_path, &oversized)?;
+            assert!(verifier.apply(&oversized).is_err());
+            Ok(())
         }
     }
 

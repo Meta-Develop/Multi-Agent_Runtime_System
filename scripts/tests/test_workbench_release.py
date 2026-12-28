@@ -630,6 +630,31 @@ class WorkbenchReleaseVerificationTests(unittest.TestCase):
                 with self.assertRaisesRegex(vwr.VerificationError, expected_err):
                     vwr.check_workflow(root)
 
+    def test_non_posix_open_passes_o_binary_for_raw_checksums(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            sample = root / "sample.bin"
+            sample.write_bytes(b"line1\r\n\x1aline2\r\n")
+            seen_flags: list[int] = []
+            real_open = os.open
+
+            def spy_open(path: str, flags: int, *args: object, **kwargs: object) -> int:
+                seen_flags.append(flags)
+                return real_open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+
+            with (
+                mock.patch.object(vwr.os, "name", "nt"),
+                mock.patch.object(vwr.os, "O_BINARY", 0x8000, create=True),
+                mock.patch.object(vwr.os, "open", side_effect=spy_open),
+            ):
+                fd = vwr._open_regular_nofollow(root, ("sample.bin",))
+                os.close(fd)
+
+            self.assertEqual(len(seen_flags), 1)
+            self.assertTrue(seen_flags[0] & 0x8000)
+
 
 if __name__ == "__main__":
     unittest.main()

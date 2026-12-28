@@ -24,6 +24,7 @@ use crate::login::{
     LoginStatus,
 };
 use crate::model::AuthKind;
+use crate::providers::observe::observe_account_with_deadline;
 use crate::providers::{observe_selected_account_with_deadline, ProviderAdapter};
 use crate::storage::CredentialStore;
 
@@ -343,6 +344,15 @@ pub enum DecodedOperation {
         authority_id: String,
         request: AccountObserveRequest,
     },
+    /// Observation of one exact complete account of a provider, selected or
+    /// not (multi-account automatic selection). Never changes the selection.
+    AccountObserveAccount {
+        authority_id: String,
+        provider_id: String,
+        account_id: String,
+        account_incarnation: String,
+        categories: Vec<crate::account_authority::ObserveCategory>,
+    },
     LoginStart {
         provider_id: String,
         account_id: String,
@@ -406,7 +416,17 @@ struct SelectionSetParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ObserveParams {
     authority_id: String,
-    binding: SelectedAccountBinding,
+    /// Frozen selected-account binding (original form).
+    #[serde(default)]
+    binding: Option<SelectedAccountBinding>,
+    /// Per-account form: `providerId` + `accountId` + `accountIncarnation`
+    /// name any complete account; mutually exclusive with `binding`.
+    #[serde(default)]
+    provider_id: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    account_incarnation: Option<String>,
     categories: Vec<crate::account_authority::ObserveCategory>,
 }
 
@@ -676,12 +696,42 @@ fn decode_operation(
         }
         "account.observe" => {
             let parsed: ObserveParams = parse_params(&request_id, params)?;
-            DecodedOperation::AccountObserve {
-                authority_id: parsed.authority_id,
-                request: AccountObserveRequest {
-                    binding: parsed.binding,
-                    categories: parsed.categories,
+            match (
+                parsed.binding,
+                parsed.provider_id,
+                parsed.account_id,
+                parsed.account_incarnation,
+            ) {
+                (Some(binding), None, None, None) => DecodedOperation::AccountObserve {
+                    authority_id: parsed.authority_id,
+                    request: AccountObserveRequest {
+                        binding,
+                        categories: parsed.categories,
+                    },
                 },
+                (None, Some(provider_id), Some(account_id), Some(account_incarnation)) => {
+                    require_nonempty_field(&request_id, "providerId", &provider_id)?;
+                    require_nonempty_field(&request_id, "accountId", &account_id)?;
+                    require_nonempty_field(
+                        &request_id,
+                        "accountIncarnation",
+                        &account_incarnation,
+                    )?;
+                    DecodedOperation::AccountObserveAccount {
+                        authority_id: parsed.authority_id,
+                        provider_id,
+                        account_id,
+                        account_incarnation,
+                        categories: parsed.categories,
+                    }
+                }
+                _ => {
+                    return Err(ProtocolFailure::new(
+                        &request_id,
+                        ErrorCode::InvalidRequest,
+                        "account.observe requires either binding or providerId, accountId and accountIncarnation",
+                    ));
+                }
             }
         }
         "login.start" => {
@@ -927,6 +977,20 @@ pub(crate) fn dispatch_for_peer_with_deadline(
             authority_id,
             request: observe,
         } => account_observe(ctx, &request.request_id, authority_id, observe, deadline),
+        DecodedOperation::AccountObserveAccount {
+            authority_id,
+            provider_id,
+            account_id,
+            account_incarnation,
+            categories,
+        } => account_observe_account(
+            ctx,
+            &request.request_id,
+            authority_id,
+            (provider_id, account_id, account_incarnation),
+            categories,
+            deadline,
+        ),
         DecodedOperation::LoginStart {
             provider_id,
             account_id,
@@ -1251,6 +1315,44 @@ fn account_observe(
         adapter.as_ref(),
         request.clone(),
         store,
+        deadline,
+    ) {
+        Ok(result) => match serde_json::to_value(result) {
+            Ok(value) => AuthorityResponse::result(request_id, value),
+            Err(error) => map_core_error(request_id, &Error::from(error)),
+        },
+        Err(error) => map_core_error(request_id, &error),
+    }
+}
+
+/// Observe one exact complete account (selected or not) under its own lease.
+fn account_observe_account(
+    ctx: &AuthorityContext,
+    request_id: &str,
+    authority_id: &str,
+    account: (&str, &str, &str),
+    categories: &[crate::account_authority::ObserveCategory],
+    deadline: Option<Instant>,
+) -> AuthorityResponse {
+    let (provider_id, account_id, account_incarnation) = account;
+    if authority_id != ctx.authority_id {
+        return AuthorityResponse::error(
+            request_id,
+            ErrorCode::AccessDenied,
+            "authorityId does not match this authority",
+        );
+    }
+    let adapter = match ctx.adapter(provider_id) {
+        Ok(adapter) => adapter,
+        Err(error) => return map_core_error(request_id, &error),
+    };
+    match observe_account_with_deadline(
+        &ctx.registry,
+        adapter.as_ref(),
+        account_id,
+        account_incarnation,
+        categories,
+        ctx.credential_store.as_deref(),
         deadline,
     ) {
         Ok(result) => match serde_json::to_value(result) {

@@ -250,8 +250,9 @@ impl RelayTarget {
 ///
 /// The account identity is non-secret, but the target can contain a credential,
 /// so this binding deliberately implements neither `Debug` nor `Serialize`.
-/// A rule selects the provider, and the router requires exactly one binding for
-/// that provider before any request can be sent.
+/// A rule selects the provider, and the router requires at least one binding
+/// for that provider (and no duplicated `(provider, account)` pair) before any
+/// request can be sent. With several bindings the router ranks them by usage.
 pub struct RoutedRelayTarget {
     provider_id: String,
     account_id: String,
@@ -884,11 +885,17 @@ fn parse_dialect(value: &str) -> Result<WireFormat> {
     }
 }
 
-/// Resolve one explicit upstream target per provider named by `rules` from
+/// Maximum indexed environment target groups per provider.
+const MAX_INDEXED_ENV_TARGETS: u32 = 16;
+
+/// Resolve explicit upstream targets for every provider named by `rules` from
 /// `CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*` process environment variables.
 ///
-/// Providers with no configured variables are omitted so server start fails
-/// closed for them. Errors never contain variable values.
+/// Each provider may configure one unindexed default group
+/// (`..._<KEY>_URL`, ...) and any number of indexed groups
+/// (`..._<KEY>_<N>_URL`, ..., `N` in `1..=16`), one per account. Providers
+/// with no configured variables are omitted so server start fails closed for
+/// them. Errors never contain variable values.
 pub fn routed_targets_from_environment(rules: &[RouteRule]) -> Result<Vec<RoutedRelayTarget>> {
     let mut seen = HashSet::new();
     let mut targets = Vec::new();
@@ -897,42 +904,57 @@ pub fn routed_targets_from_environment(rules: &[RouteRule]) -> Result<Vec<Routed
             continue;
         }
         let key = routed_environment_key(&rule.provider_id)?;
-        let name = |suffix: &str| format!("{ROUTED_TARGET_ENV_PREFIX}{key}_{suffix}");
-        let endpoint = optional_environment_value(&name("URL"))?;
-        let dialect = optional_environment_value(&name("DIALECT"))?;
-        let account_id = optional_environment_value(&name("ACCOUNT_ID"))?;
-        let auth_header = optional_environment_value(&name("AUTH_HEADER"))?;
-        let auth_token = optional_environment_value(&name("AUTH_TOKEN"))?;
-
-        if endpoint.is_none()
-            && dialect.is_none()
-            && account_id.is_none()
-            && auth_header.is_none()
-            && auth_token.is_none()
-        {
-            continue;
+        let groups = std::iter::once(None).chain((1..=MAX_INDEXED_ENV_TARGETS).map(Some));
+        for index in groups {
+            if let Some(target) = routed_target_from_environment_group(rule, &key, index)? {
+                targets.push(target);
+            }
         }
-        let (Some(endpoint), Some(dialect), Some(account_id)) = (endpoint, dialect, account_id)
-        else {
-            return Err(relay_error(
-                "routed relay target environment configuration is partial",
-            ));
-        };
-        if endpoint.is_empty() || dialect.is_empty() || account_id.trim().is_empty() {
-            return Err(relay_error(
-                "routed relay target environment configuration is incomplete",
-            ));
-        }
-
-        let target = RelayTarget::new(&endpoint, parse_dialect(&dialect)?)?;
-        let target = apply_environment_auth(target, auth_header, auth_token)?;
-        targets.push(RoutedRelayTarget::new(
-            rule.provider_id.clone(),
-            account_id,
-            target,
-        )?);
     }
     Ok(targets)
+}
+
+fn routed_target_from_environment_group(
+    rule: &RouteRule,
+    key: &str,
+    index: Option<u32>,
+) -> Result<Option<RoutedRelayTarget>> {
+    let name = |suffix: &str| match index {
+        Some(index) => format!("{ROUTED_TARGET_ENV_PREFIX}{key}_{index}_{suffix}"),
+        None => format!("{ROUTED_TARGET_ENV_PREFIX}{key}_{suffix}"),
+    };
+    let endpoint = optional_environment_value(&name("URL"))?;
+    let dialect = optional_environment_value(&name("DIALECT"))?;
+    let account_id = optional_environment_value(&name("ACCOUNT_ID"))?;
+    let auth_header = optional_environment_value(&name("AUTH_HEADER"))?;
+    let auth_token = optional_environment_value(&name("AUTH_TOKEN"))?;
+
+    if endpoint.is_none()
+        && dialect.is_none()
+        && account_id.is_none()
+        && auth_header.is_none()
+        && auth_token.is_none()
+    {
+        return Ok(None);
+    }
+    let (Some(endpoint), Some(dialect), Some(account_id)) = (endpoint, dialect, account_id) else {
+        return Err(relay_error(
+            "routed relay target environment configuration is partial",
+        ));
+    };
+    if endpoint.is_empty() || dialect.is_empty() || account_id.trim().is_empty() {
+        return Err(relay_error(
+            "routed relay target environment configuration is incomplete",
+        ));
+    }
+
+    let target = RelayTarget::new(&endpoint, parse_dialect(&dialect)?)?;
+    let target = apply_environment_auth(target, auth_header, auth_token)?;
+    Ok(Some(RoutedRelayTarget::new(
+        rule.provider_id.clone(),
+        account_id,
+        target,
+    )?))
 }
 
 fn routed_environment_key(provider_id: &str) -> Result<String> {
@@ -1001,15 +1023,19 @@ impl RoutedServerState {
         let active_providers: HashSet<&str> =
             rules.iter().map(|rule| rule.provider_id.as_str()).collect();
         let mut providers = HashSet::new();
+        let mut identities = HashSet::new();
         let mut accounts = Vec::with_capacity(targets.len());
         let mut target_map = HashMap::with_capacity(targets.len());
         let mut leases = Vec::new();
         for binding in targets {
-            if !providers.insert(binding.provider_id.clone()) {
+            // Several accounts may serve one provider; only an exactly
+            // duplicated `(provider, account)` pair is ambiguous.
+            if !identities.insert((binding.provider_id.clone(), binding.account_id.clone())) {
                 return Err(relay_error(
                     "routed relay target configuration is ambiguous",
                 ));
             }
+            providers.insert(binding.provider_id.clone());
             // Only retain selected-use leases for providers actually referenced
             // by routing rules so inert extra targets never block account mutations.
             if active_providers.contains(binding.provider_id.as_str()) {
@@ -1650,20 +1676,38 @@ async fn handle_routed_request(
     let quotas = routed
         .quota_source
         .snapshot_for_incarnations(&bound_incarnations);
-    let mut start_index = 0;
+    let start_index = 0;
     let mut last_rate_limit = None;
+    // Accounts already attempted for this request. After an upstream 429 the
+    // same rule is retried so a sibling account of the same provider is tried
+    // before any later rule.
+    let mut tried: HashSet<(String, String)> = HashSet::new();
 
     loop {
         let now = OffsetDateTime::now_utc();
         let selection = {
             let mut router = routed.router.lock().await;
-            router.select_next(
+            // Cooldowns shared through the observed-quota cache (for example
+            // restored from the durable usage ledger) rank accounts out before
+            // any upstream I/O.
+            for (provider_id, account_id, incarnation) in &bound_incarnations {
+                if let Some(until) = routed.observed_quotas.throttle_until_for_incarnation_at(
+                    provider_id,
+                    account_id,
+                    incarnation.as_deref(),
+                    now,
+                ) {
+                    router.record_account_throttle(provider_id, account_id, until);
+                }
+            }
+            router.select_next_excluding(
                 &routed.rules,
                 &routed.accounts,
                 &quotas,
                 &inbound_model,
                 start_index,
                 now,
+                &tried,
             )
         };
         let selection = match selection {
@@ -1688,7 +1732,7 @@ async fn handle_routed_request(
                 let mut router = routed.router.lock().await;
                 router.record_rate_limit(&selection, throttle_until);
             }
-            start_index = selection.rule_index.saturating_add(1);
+            tried.insert((selection.provider_id.clone(), selection.account_id.clone()));
             continue;
         }
 
@@ -1796,7 +1840,7 @@ async fn handle_routed_request(
             let mut router = routed.router.lock().await;
             router.record_rate_limit(&selection, deadline);
         }
-        start_index = selection.rule_index.saturating_add(1);
+        tried.insert((selection.provider_id.clone(), selection.account_id.clone()));
         last_rate_limit = Some(response);
     }
 }

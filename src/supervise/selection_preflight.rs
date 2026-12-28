@@ -518,6 +518,7 @@ pub fn evaluate_supervisor_selection_preflight(
             let mut entry = baseline.clone();
             let contract = request.as_ref().and_then(|request| {
                 Some(CandidateKey {
+                    account_id: None,
                     runtime: request.runtime.clone(),
                     model: request.model.clone()?,
                     effort: selector_effort_from_str(request.effort.as_deref()?)?,

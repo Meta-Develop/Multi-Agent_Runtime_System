@@ -110,6 +110,60 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
     expect(screen.getByText('agy login --no-browser')).toBeInTheDocument()
   })
 
+  it('lists Antigravity CLI and Mistral Vibe rows and drops the duplicate runtime card', async () => {
+    vi.mocked(tauri.listProviders).mockResolvedValue([
+      {
+        id: 'antigravity-cli',
+        displayName: 'Antigravity CLI',
+        vendor: 'Google',
+        authKinds: ['oauth'],
+        maturity: 'experimental',
+        installState: 'not-installed',
+        capabilities: ['add-account', 'switch-account', 'launch-tool'],
+      },
+      {
+        id: 'vibe-cli',
+        displayName: 'Mistral Vibe',
+        vendor: 'Mistral AI',
+        authKinds: ['oauth', 'api-key'],
+        maturity: 'experimental',
+        installState: 'installed',
+        capabilities: ['add-account', 'switch-account', 'launch-tool'],
+      },
+    ])
+    render(
+      <MemoryRouter>
+        <Providers />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('Antigravity CLI')).toBeInTheDocument()
+    })
+    expect(screen.getByText('Mistral Vibe')).toBeInTheDocument()
+    const oauthLinks = screen.getAllByRole('link', {
+      name: 'Sign in (GUI OAuth)',
+    })
+    expect(oauthLinks.map((link) => link.getAttribute('href'))).toEqual([
+      '/accounts?provider=antigravity-cli',
+      '/accounts?provider=vibe-cli',
+    ])
+    expect(screen.getByText('agy login --no-browser')).toBeInTheDocument()
+    expect(screen.getByText('vibe --setup')).toBeInTheDocument()
+    // Installed Vibe hides its install hint; not-installed Antigravity shows one.
+    expect(screen.queryByText('uv tool install mistral-vibe')).toBeNull()
+    expect(
+      screen.getByText(
+        'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('heading', {
+        name: 'Additional Supported CLI Runtimes',
+      }),
+    ).toBeNull()
+  })
+
   it('switches OS setup tabs and surfaces exact verified prerequisite commands and disclosures', async () => {
     const user = userEvent.setup()
     render(

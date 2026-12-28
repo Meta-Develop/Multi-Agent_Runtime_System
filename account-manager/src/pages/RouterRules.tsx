@@ -1,8 +1,14 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import PageHeader from '@/components/PageHeader'
-import { listProviders, listRouteRules, replaceRouteRules } from '@/lib/tauri'
+import {
+  getSelectionPolicy,
+  listProviders,
+  listRouteRules,
+  replaceRouteRules,
+} from '@/lib/tauri'
 import type {
   ProviderDescriptor,
+  ProviderSelectionPolicy,
   ReasoningBudgetConfig,
   ReasoningEffort,
   RouteRule,
@@ -43,6 +49,23 @@ export default function RouterRules() {
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
   const [saveStatus, setSaveStatus] = useState<string | null>(null)
+  const [policies, setPolicies] = useState<ProviderSelectionPolicy[]>([])
+
+  // Policy is informational here; failing to read it never blocks editing rules.
+  useEffect(() => {
+    let cancelled = false
+    Promise.resolve()
+      .then(() => getSelectionPolicy())
+      .then((next) => {
+        if (!cancelled) setPolicies(Array.isArray(next) ? next : [])
+      })
+      .catch(() => {
+        if (!cancelled) setPolicies([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [retryEpoch])
 
   useEffect(() => {
     let cancelled = false
@@ -139,6 +162,13 @@ export default function RouterRules() {
         a request errors when every matching rule is ineligible or no rule
         matches. Saved changes apply when the relay next starts. If it is
         running, stop and start it to apply them.
+      </p>
+      <p className="mb-6 text-sm text-ink-muted" data-account-routing-note>
+        A rule selects a provider, not a single account. By default (Auto) every
+        registered account of that provider is ranked by verified usage and
+        reset timing, and a rate-limited (429) request fails over to a sibling
+        account automatically. A provider pinned on the Accounts page uses only
+        its pinned account.
       </p>
 
       {loading && (
@@ -250,6 +280,18 @@ export default function RouterRules() {
                             </option>
                           ))}
                         </select>
+                        {rule.providerId !== '' && (
+                          <p
+                            className="mt-1 text-xs text-ink-muted"
+                            data-account-routing={rule.providerId}
+                          >
+                            {accountRoutingSummary(
+                              rule.providerId,
+                              providers,
+                              policies,
+                            )}
+                          </p>
+                        )}
                       </div>
 
                       <div>
@@ -558,4 +600,20 @@ function validatedRules(
   }
 
   return rules
+}
+
+/** How a rule's provider picks among its registered accounts (policy default: Auto). */
+function accountRoutingSummary(
+  providerId: string,
+  providers: ProviderDescriptor[],
+  policies: ProviderSelectionPolicy[],
+): string {
+  const name =
+    providers.find((provider) => provider.id === providerId)?.displayName ??
+    providerId
+  const policy = policies.find((item) => item.providerId === providerId)
+  if (policy?.mode === 'pinned' && policy.pinnedAccountId) {
+    return `Pinned: only account "${policy.pinnedAccountId}" serves this rule; there is no sibling failover. Switch ${name} back to Auto on the Accounts page to rank all accounts.`
+  }
+  return `Auto: ranks all registered ${name} accounts by usage and reset timing, with automatic 429 failover to a sibling account.`
 }

@@ -1,10 +1,12 @@
 import { Link } from 'react-router-dom'
 import InitialMark from '@/components/InitialMark'
+import { usageBadge } from '@/components/ProviderUsagePanel'
 import { useFreshSnapshots } from '@/lib/quotaExpiry'
 import type {
   ProviderDescriptor,
   ProviderQuotaList,
   QuotaSnapshot,
+  RankedAccountUsage,
 } from '@/types'
 
 export type QuotaView = 'list' | 'grid'
@@ -27,6 +29,7 @@ export default function AccountQuotaCard({
   authorityFailureGrouped = false,
   loading,
   view,
+  usage,
 }: {
   provider: ProviderDescriptor
   accountId: string
@@ -40,6 +43,8 @@ export default function AccountQuotaCard({
   authorityFailureGrouped?: boolean
   loading: boolean
   view: QuotaView
+  /** Multi-account rank and eligibility for this account, when known. */
+  usage?: RankedAccountUsage | undefined
 }) {
   const plan = planLabel?.trim() ?? ''
   const freshSnapshots = useFreshSnapshots(snapshots)
@@ -65,6 +70,20 @@ export default function AccountQuotaCard({
             </h3>
             <span className="provider-chip">{provider.displayName}</span>
             {plan !== '' && <span className="chip chip-muted">{plan}</span>}
+            {usage !== undefined && (
+              <>
+                <span className="chip chip-muted">Rank #{usage.rank}</span>
+                <span className="chip">
+                  {usageBadge(usage, freshSnapshots.length > 0)}
+                </span>
+                {usage.isAutoSelected && (
+                  <span className="chip chip-accent">Auto-selected</span>
+                )}
+                {usage.isPinned && (
+                  <span className="chip chip-accent">Pinned</span>
+                )}
+              </>
+            )}
             {isSelectedForLaunch && (
               <span className="chip chip-accent">Selected for app launch</span>
             )}

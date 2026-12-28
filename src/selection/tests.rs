@@ -65,6 +65,7 @@ fn catalog(
 
 fn pool(runtime: &str, pressure: u16) -> RuntimePoolState {
     RuntimePoolState {
+        account_id: None,
         runtime: runtime.to_string(),
         admission_open: true,
         pool_reference: None,
@@ -623,6 +624,7 @@ fn loaded_policy_unknown_evidence_skips_quality_normalization() -> anyhow::Resul
     )];
     input.pools = vec![pool("codex", 0)];
     let candidate = CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "account-advertised-unmeasured-model".to_string(),
         effort: ReasoningEffort::None,
@@ -683,6 +685,7 @@ fn loaded_policy_observed_ledger_without_class_fit_applies_review_tradeoffs() ->
     )];
     input.pools = vec![pool("codex", 0)];
     let candidate = CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "account-advertised-unmeasured-model".to_string(),
         effort: ReasoningEffort::None,
@@ -1003,6 +1006,7 @@ fn codex_model_switch_input(model_switch_cost_microunits: u64) -> SelectionInput
     }
     input.pools.retain(|pool| pool.runtime == "codex");
     input.signals.previous_choice = Some(CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-5.6-sol".to_string(),
         effort: ReasoningEffort::High,
@@ -1759,6 +1763,7 @@ fn assert_forbidden(input: &SelectionInput, model: &str, forbidden: bool) {
                 .constraints
                 .forbidden_candidates
                 .contains(&CandidateKey {
+                    account_id: None,
                     runtime: "codex".into(),
                     model: model.into(),
                     effort,
@@ -2005,6 +2010,7 @@ fn codex_policy_ranks_gpt_6_3_astra_low_by_objective_and_enforces_cli_version_fl
     override_older.constraints.allow_debug_override = true;
     override_older.debug_override = Some(DebugOverride {
         candidate: CandidateKey {
+            account_id: None,
             runtime: "codex".into(),
             model: "gpt-6.3-astra".into(),
             effort: ReasoningEffort::Low,
@@ -2087,6 +2093,7 @@ fn astra_prohibition_cannot_be_bypassed_by_environment_fallback_or_debug_overrid
     for authority in ALL_AUTHORITY_ROLES {
         let mut input = current_codex_input(authority);
         let source = CandidateKey {
+            account_id: None,
             runtime: "codex".into(),
             model: "gpt-6.1-sol".into(),
             effort: ReasoningEffort::Xhigh,
@@ -2245,6 +2252,7 @@ fn astra_prohibition_cannot_be_bypassed_by_environment_fallback_or_debug_overrid
 #[test]
 fn configured_resolved_prior_and_inferred_evidence_charge_conservative_maximum() {
     let switch = CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-5.6-luna".to_string(),
         effort: ReasoningEffort::High,
@@ -2294,6 +2302,7 @@ fn measured_optimizer_switch_evidence_is_applied_and_preserved_for_ranking() {
         .clone()
         .expect("previous candidate");
     let switch = CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-5.6-luna".to_string(),
         effort: ReasoningEffort::High,
@@ -2355,6 +2364,7 @@ fn measured_optimizer_switch_evidence_is_applied_and_preserved_for_ranking() {
 fn explicit_fresh_session_estimate_overrides_candidate_key_transition_class() {
     let input = codex_model_switch_input(0);
     let switch = CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-5.6-luna".to_string(),
         effort: ReasoningEffort::High,
@@ -2394,6 +2404,7 @@ fn explicit_fresh_session_estimate_overrides_candidate_key_transition_class() {
 fn supplied_inferred_optimizer_estimate_is_charged_without_relabelling() {
     let input = codex_model_switch_input(0);
     let switch = CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-5.6-luna".to_string(),
         effort: ReasoningEffort::High,
@@ -2433,11 +2444,13 @@ fn supplied_inferred_optimizer_estimate_is_charged_without_relabelling() {
 fn supplied_runtime_transition_uses_canonical_runtime_class() {
     let mut input = base_input();
     input.signals.previous_choice = Some(CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-5.6-sol".to_string(),
         effort: ReasoningEffort::High,
     });
     let runtime = CandidateKey {
+        account_id: None,
         runtime: "grok".to_string(),
         model: "grok-code-fast-1".to_string(),
         effort: ReasoningEffort::High,
@@ -2477,6 +2490,7 @@ fn supplied_runtime_transition_uses_canonical_runtime_class() {
 fn duplicate_mismatched_and_invalid_switch_evidence_fail_closed() {
     let input = codex_model_switch_input(0);
     let switch = CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-5.6-luna".to_string(),
         effort: ReasoningEffort::High,
@@ -2542,6 +2556,7 @@ fn continue_model_and_runtime_transitions_are_typed_with_honest_fallbacks() {
         ));
 
     let previous = CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-5.6-sol".to_string(),
         effort: ReasoningEffort::High,
@@ -2615,6 +2630,7 @@ fn continue_model_and_runtime_transitions_are_typed_with_honest_fallbacks() {
     );
 
     let runtime = score_for(&CandidateKey {
+        account_id: None,
         runtime: "grok".to_string(),
         model: "grok-code-fast-1".to_string(),
         effort: ReasoningEffort::High,
@@ -2905,6 +2921,7 @@ fn unauthorized_debug_override_cannot_bypass_exhausted_pool_policy() {
     input.constraints.allow_debug_override = true;
     input.debug_override = Some(DebugOverride {
         candidate: CandidateKey {
+            account_id: None,
             runtime: "cursor".to_string(),
             model: "cursor-composer-1".to_string(),
             effort: ReasoningEffort::High,
@@ -3075,6 +3092,7 @@ fn judgment_fallback_below_xhigh_remains_ineligible_despite_prior_declaration() 
         task: input.task.clone(),
         assignment_shape_identity: None,
         candidate: CandidateKey {
+            account_id: None,
             runtime: runtime.clone(),
             model,
             effort: ReasoningEffort::Low,
@@ -3138,6 +3156,7 @@ fn eligible_debug_override_is_applied_and_recorded() {
     input.constraints.allow_debug_override = true;
     input.debug_override = Some(DebugOverride {
         candidate: CandidateKey {
+            account_id: None,
             runtime: "grok".to_string(),
             model: "grok-code-fast-1".to_string(),
             effort: ReasoningEffort::High,
@@ -3332,6 +3351,7 @@ fn observed_cost_feedback_keeps_two_candidate_costs_separate() {
 fn accepted_task_cost_ledger_includes_every_cost_class() {
     let mut input = base_input();
     let candidate = CandidateKey {
+        account_id: None,
         runtime: "grok".to_string(),
         model: "grok-code-fast-1".to_string(),
         effort: ReasoningEffort::High,
@@ -3368,6 +3388,7 @@ fn accepted_task_cost_ledger_includes_every_cost_class() {
 fn native_environment_rejection_allows_exactly_one_data_declared_fallback() {
     let mut input = base_input();
     let rejected = CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-5.6-luna".to_string(),
         effort: ReasoningEffort::High,
@@ -3556,6 +3577,7 @@ fn empty_debug_requester_is_rejected_before_candidate_evaluation() {
     input.constraints.allow_debug_override = true;
     input.debug_override = Some(DebugOverride {
         candidate: CandidateKey {
+            account_id: None,
             runtime: input.catalogs[0].runtime.clone(),
             model: input.catalogs[0].models[0].model.clone(),
             effort: input.catalogs[0].models[0].supported_efforts[0],
@@ -3576,6 +3598,7 @@ fn empty_debug_reason_is_rejected_before_candidate_evaluation() {
     input.constraints.allow_debug_override = true;
     input.debug_override = Some(DebugOverride {
         candidate: CandidateKey {
+            account_id: None,
             runtime: input.catalogs[0].runtime.clone(),
             model: input.catalogs[0].models[0].model.clone(),
             effort: input.catalogs[0].models[0].supported_efforts[0],
@@ -3697,6 +3720,7 @@ fn conflicting_duplicate_outcome_attempt_ids_fail_independent_of_order() {
     let mut input = base_input();
     let candidate = input.catalogs[0].models[0].model.clone();
     let candidate = CandidateKey {
+        account_id: None,
         runtime: input.catalogs[0].runtime.clone(),
         model: candidate,
         effort: input.catalogs[0].models[0].supported_efforts[0],
@@ -3873,6 +3897,7 @@ fn ambiguous_semantic_keys_are_rejected_independent_of_order() {
 
     let mut rejection = base_input();
     let candidate = CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-5.6-luna".to_string(),
         effort: ReasoningEffort::High,
@@ -3937,6 +3962,7 @@ fn prohibited_debug_override_is_rejected_and_fails_closed() {
         capabilities: capabilities("localized_code_change", AuthorityRole::TerminalLeaf, false),
     });
     let prohibited = CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-5.6-terra".to_string(),
         effort: ReasoningEffort::High,
@@ -4406,6 +4432,7 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
         }
     };
     let make_pool = |runtime: &str, pressure_bp: u16, reset_bp: Option<u16>| RuntimePoolState {
+        account_id: None,
         runtime: runtime.to_string(),
         admission_open: true,
         pool_reference: None,
@@ -4672,6 +4699,7 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
         input.pools = runtimes
             .iter()
             .map(|&rt| RuntimePoolState {
+                account_id: None,
                 runtime: rt.to_string(),
                 admission_open: true,
                 pool_reference: None,
@@ -5053,11 +5081,13 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
     let mut multi_q_priors = priors.clone();
     multi_q_priors.published_on = "2026-12-19".to_string();
     let target_lane = CandidateKey {
+        account_id: None,
         runtime: "codex".into(),
         model: "synth-model".into(),
         effort: ReasoningEffort::Low,
     };
     let ref_lane = CandidateKey {
+        account_id: None,
         runtime: "codex".into(),
         model: "synth-ref".into(),
         effort: ReasoningEffort::Low,
@@ -5296,6 +5326,7 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
         input.pools = runtimes
             .iter()
             .map(|&rt| RuntimePoolState {
+                account_id: None,
                 runtime: rt.to_string(),
                 admission_open: true,
                 pool_reference: None,
@@ -5770,6 +5801,7 @@ fn loaded_policy_continue_retries_never_reduce_effort_across_models() -> anyhow:
     input.signals.retry_count = 1;
     input.signals.budget_signal = BudgetSignal::Continue;
     input.signals.previous_choice = Some(CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-6.3-astra".to_string(),
         effort: ReasoningEffort::High,
@@ -5847,6 +5879,7 @@ fn loaded_policy_continue_retries_never_reduce_effort_across_models() -> anyhow:
             });
     }
     let failed_xhigh = CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-6.3-astra".to_string(),
         effort: ReasoningEffort::Xhigh,
@@ -6058,11 +6091,13 @@ fn loaded_policy_budget_degrade_prevents_retry_escalation_and_validates_retry_hi
     cross_model_input.signals.retry_count = 2;
     cross_model_input.signals.budget_signal = BudgetSignal::Degrade;
     cross_model_input.signals.previous_choice = Some(CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-6.2-sol".to_string(),
         effort: ReasoningEffort::Low,
     });
     cross_model_input.signals.prior_failed_choices = vec![CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-6.3-astra".to_string(),
         effort: ReasoningEffort::Medium,
@@ -6120,11 +6155,13 @@ fn loaded_policy_budget_degrade_prevents_retry_escalation_and_validates_retry_hi
     )];
     env_fallback_input.pools = vec![pool("codex", 0)];
     let sol_high = CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-5.6-sol".to_string(),
         effort: ReasoningEffort::High,
     };
     let luna_high = CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-5.6-luna".to_string(),
         effort: ReasoningEffort::High,
@@ -6195,6 +6232,7 @@ fn loaded_policy_budget_degrade_prevents_retry_escalation_and_validates_retry_hi
             .environment_rejections
             .push(EnvironmentRejectionState {
                 candidate: CandidateKey {
+                    account_id: None,
                     runtime: "codex".to_string(),
                     model: "gpt-6.3-astra".to_string(),
                     effort,
@@ -6348,6 +6386,7 @@ fn degraded_retry_without_previous_choice_still_caps_cross_model_candidates() ->
     input.signals.budget_signal = BudgetSignal::Degrade;
     input.signals.previous_choice = None;
     input.signals.prior_failed_choices = vec![CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-6.3-astra".to_string(),
         effort: ReasoningEffort::Low,
@@ -6990,6 +7029,437 @@ fn subscription_wins_exact_score_ties_over_other_pool_kinds() -> anyhow::Result<
             .collect::<Vec<_>>(),
         vec!["mm-prepaid", "kk-unspecified", "aa-metered"]
     );
+    Ok(())
+}
+
+fn account_pool_reference(runtime: &str, account: &str) -> PoolReference {
+    PoolReference {
+        runtime: RuntimeSlug::new(runtime).expect("runtime"),
+        account: AccountId::new(account).expect("account"),
+        window: ResetWindow::CalendarMonth,
+    }
+}
+
+/// A configured pool for one named account of `runtime`.
+fn account_pool(
+    runtime: &str,
+    account: &str,
+    kind: PoolKind,
+    bounded: bool,
+    remaining_units: u64,
+    reset_remaining_basis_points: Option<u16>,
+) -> RuntimePoolState {
+    let mut state = configured_pool(runtime, Some(kind), bounded);
+    state.account_id = Some(account.to_string());
+    state.pool_reference = Some(account_pool_reference(runtime, account));
+    state.observation_revision = format!("{runtime}-{account}-pool-r1");
+    if bounded {
+        state.entitlement_remaining_units = remaining_units;
+    }
+    state.reset_remaining_basis_points = reset_remaining_basis_points;
+    state
+}
+
+/// One `codex` catalog served by several named accounts.
+fn same_runtime_accounts_input(
+    pools: Vec<RuntimePoolState>,
+    source_account: &str,
+) -> SelectionInput {
+    let mut input = base_input();
+    input.catalogs = vec![catalog(
+        "codex",
+        "multi-account-r1",
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        &[("gpt-5.6-sol", &[ReasoningEffort::High], true)],
+    )];
+    input.pools = pools;
+    input.quota_source = Some(account_pool_reference("codex", source_account));
+    input
+}
+
+fn chosen_account(decision: &SelectionProvenance) -> Option<&str> {
+    decision
+        .choice
+        .as_ref()
+        .and_then(|choice| choice.candidate.account_id.as_deref())
+}
+
+#[test]
+fn same_runtime_accounts_enumerate_one_candidate_per_account() -> anyhow::Result<()> {
+    let input = same_runtime_accounts_input(
+        vec![
+            account_pool(
+                "codex",
+                "work",
+                PoolKind::SubscriptionIncluded,
+                true,
+                100,
+                None,
+            ),
+            account_pool(
+                "codex",
+                "personal",
+                PoolKind::SubscriptionIncluded,
+                true,
+                100,
+                None,
+            ),
+        ],
+        "work",
+    );
+    let decision = select(&input)?;
+    let accounts = decision
+        .candidate_set
+        .iter()
+        .map(|entry| entry.candidate.account_id.clone())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        accounts,
+        BTreeSet::from([Some("personal".to_string()), Some("work".to_string())])
+    );
+    assert_eq!(decision.candidate_set.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn same_runtime_prefers_imminent_reset_surplus_account_over_fresh_account() -> anyhow::Result<()> {
+    // `aa-fresh` sorts first lexicographically, so only the burn-down signal can
+    // make `zz-expiring` win.
+    let input = same_runtime_accounts_input(
+        vec![
+            account_pool(
+                "codex",
+                "aa-fresh",
+                PoolKind::SubscriptionIncluded,
+                true,
+                100,
+                Some(10_000),
+            ),
+            account_pool(
+                "codex",
+                "zz-expiring",
+                PoolKind::SubscriptionIncluded,
+                true,
+                60,
+                Some(500),
+            ),
+        ],
+        "aa-fresh",
+    );
+    let decision = select(&input)?;
+    assert_eq!(chosen_account(&decision), Some("zz-expiring"));
+    let score_of = |account: &str| {
+        decision
+            .candidate_set
+            .iter()
+            .find(|entry| entry.candidate.account_id.as_deref() == Some(account))
+            .and_then(|entry| entry.score.as_ref())
+            .map(|score| score.total_score_microunits)
+            .expect("account score")
+    };
+    assert!(
+        score_of("zz-expiring") < score_of("aa-fresh"),
+        "expiring surplus quota must be cheaper than a fresh sibling account"
+    );
+    Ok(())
+}
+
+#[test]
+fn same_runtime_equal_scores_break_ties_toward_smaller_reset_remaining() -> anyhow::Result<()> {
+    // Metered unbounded pools take no pressure, scarcity or burn-down term from
+    // the reset horizon, so the scores tie exactly and only the tie-break can
+    // separate them. The account that would lose on `CandidateKey` order
+    // (`zz-sooner`) resets first and is spent first.
+    let named = |account: &str, reset: u16| {
+        account_pool("codex", account, PoolKind::Metered, false, 0, Some(reset))
+    };
+    let mut input = same_runtime_accounts_input(
+        vec![named("aa-later", 9_000), named("zz-sooner", 1_000)],
+        "aa-later",
+    );
+    let decision = select(&input)?;
+    let scores = decision
+        .candidate_set
+        .iter()
+        .map(|entry| {
+            entry
+                .score
+                .as_ref()
+                .map(|score| score.total_score_microunits)
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(scores.len(), 1, "scores must tie: {scores:?}");
+    assert_eq!(chosen_account(&decision), Some("zz-sooner"));
+
+    // Flipping the reset horizons flips the winner.
+    input.pools = vec![named("aa-later", 1_000), named("zz-sooner", 9_000)];
+    let decision = select(&input)?;
+    assert_eq!(chosen_account(&decision), Some("aa-later"));
+    Ok(())
+}
+
+#[test]
+fn same_runtime_skips_exhausted_account_and_picks_healthy_sibling() -> anyhow::Result<()> {
+    let mut exhausted = account_pool(
+        "codex",
+        "aa-exhausted",
+        PoolKind::SubscriptionIncluded,
+        true,
+        0,
+        Some(5_000),
+    );
+    exhausted.exhausted = true;
+    exhausted.admission_open = false;
+    let healthy = account_pool(
+        "codex",
+        "zz-healthy",
+        PoolKind::SubscriptionIncluded,
+        true,
+        80,
+        Some(5_000),
+    );
+    let input = same_runtime_accounts_input(vec![exhausted, healthy], "zz-healthy");
+    let decision = select(&input)?;
+    assert_eq!(chosen_account(&decision), Some("zz-healthy"));
+    let exhausted_entry = decision
+        .candidate_set
+        .iter()
+        .find(|entry| entry.candidate.account_id.as_deref() == Some("aa-exhausted"))
+        .expect("exhausted candidate is still enumerated");
+    assert!(!exhausted_entry.eligible);
+    Ok(())
+}
+
+#[test]
+fn same_runtime_prefers_subscription_headroom_over_paid_overage_sibling() -> anyhow::Result<()> {
+    let overage = account_pool("codex", "aa-overage", PoolKind::Metered, false, 0, None);
+    let subscription = account_pool(
+        "codex",
+        "zz-subscription",
+        PoolKind::SubscriptionIncluded,
+        true,
+        100,
+        None,
+    );
+    let input = same_runtime_accounts_input(vec![overage, subscription], "zz-subscription");
+    let decision = select(&input)?;
+    assert_eq!(chosen_account(&decision), Some("zz-subscription"));
+    Ok(())
+}
+
+#[test]
+fn same_runtime_exhausted_source_degrades_to_authorized_sibling_account() -> anyhow::Result<()> {
+    let mut source = account_pool(
+        "codex",
+        "aa-source",
+        PoolKind::SubscriptionIncluded,
+        true,
+        0,
+        Some(5_000),
+    );
+    source.exhausted = true;
+    source.exhaustion_behavior = Some(ExhaustionBehavior::Degrade);
+    source.authorized_alternatives = vec![account_pool_reference("codex", "zz-sibling")];
+    let sibling = account_pool(
+        "codex",
+        "zz-sibling",
+        PoolKind::SubscriptionIncluded,
+        true,
+        90,
+        Some(5_000),
+    );
+    let unauthorized = account_pool(
+        "codex",
+        "mm-unauthorized",
+        PoolKind::SubscriptionIncluded,
+        true,
+        100,
+        Some(5_000),
+    );
+    let input = same_runtime_accounts_input(vec![source, sibling, unauthorized], "aa-source");
+    let decision = select(&input)?;
+    let choice = decision.choice.as_ref().expect("sibling degrade choice");
+    assert_eq!(choice.candidate.runtime, "codex");
+    assert_eq!(choice.candidate.account_id.as_deref(), Some("zz-sibling"));
+    assert_eq!(choice.reason, ChoiceReason::AuthorizedQuotaDegrade);
+    let quota = decision.quota.as_ref().expect("quota provenance");
+    assert_eq!(quota.disposition, QuotaDecisionDisposition::Degraded);
+    assert_eq!(quota.selected_alternative.as_ref(), Some(&choice.candidate));
+    assert!(quota
+        .eligible_alternatives
+        .iter()
+        .all(|candidate| candidate.account_id.as_deref() == Some("zz-sibling")));
+    let unauthorized_entry = decision
+        .candidate_set
+        .iter()
+        .find(|entry| entry.candidate.account_id.as_deref() == Some("mm-unauthorized"))
+        .expect("unauthorized candidate");
+    assert!(unauthorized_entry
+        .ineligibility_reasons
+        .iter()
+        .any(|reason| reason.code == IneligibilityCode::QuotaAlternativeNotAuthorized));
+    Ok(())
+}
+
+#[test]
+fn same_runtime_rejects_duplicate_account_and_mixed_unnamed_pools() {
+    let named = |account: &str| {
+        account_pool(
+            "codex",
+            account,
+            PoolKind::SubscriptionIncluded,
+            true,
+            100,
+            None,
+        )
+    };
+
+    // Duplicate (runtime, account).
+    let duplicate = same_runtime_accounts_input(vec![named("work"), named("work")], "work");
+    let error = select(&duplicate).expect_err("duplicate runtime/account");
+    assert!(error.to_string().contains("duplicate"), "{error}");
+
+    // `None` account mixed with a named account on one runtime.
+    let mut unnamed = pool("codex", 0);
+    unnamed.account_id = None;
+    let mixed = same_runtime_accounts_input(vec![unnamed, named("work")], "work");
+    let error = select(&mixed).expect_err("mixed unnamed and named accounts");
+    assert!(error.to_string().contains("unnamed"), "{error}");
+
+    // Two unnamed pools on one runtime are a duplicate runtime.
+    let mut left = pool("codex", 0);
+    left.account_id = None;
+    let right = left.clone();
+    let mut two_unnamed = base_input();
+    two_unnamed.pools = vec![left, right];
+    assert!(select(&two_unnamed).is_err());
+
+    // Empty / whitespace account ids.
+    for bad in ["", "  ", " work"] {
+        let mut pool = named("work");
+        pool.account_id = Some(bad.to_string());
+        let input = same_runtime_accounts_input(vec![pool], "work");
+        let error = select(&input).expect_err("blank account id");
+        assert!(error.to_string().contains("account_id"), "{bad:?}: {error}");
+    }
+}
+
+#[test]
+fn pool_for_candidate_matches_exact_account_and_rejects_ambiguity() -> anyhow::Result<()> {
+    let input = same_runtime_accounts_input(
+        vec![
+            account_pool(
+                "codex",
+                "work",
+                PoolKind::SubscriptionIncluded,
+                true,
+                100,
+                None,
+            ),
+            account_pool(
+                "codex",
+                "personal",
+                PoolKind::SubscriptionIncluded,
+                true,
+                100,
+                None,
+            ),
+        ],
+        "work",
+    );
+    let key = |account: Option<&str>| CandidateKey {
+        runtime: "codex".to_string(),
+        account_id: account.map(str::to_string),
+        model: "gpt-5.6-sol".to_string(),
+        effort: ReasoningEffort::High,
+    };
+    let personal = super::selector::pool_for_candidate(&input, &key(Some("personal")))?
+        .expect("personal pool");
+    assert_eq!(personal.account_id.as_deref(), Some("personal"));
+    assert!(super::selector::pool_for_candidate(&input, &key(Some("missing")))?.is_none());
+    assert!(super::selector::pool_for_candidate(&input, &key(None)).is_err());
+
+    // A sole legacy pool resolves for an unnamed candidate.
+    let mut legacy = base_input();
+    legacy.pools = vec![pool("codex", 0)];
+    let resolved = super::selector::pool_for_candidate(&legacy, &key(None))?.expect("sole pool");
+    assert_eq!(resolved.runtime, "codex");
+    Ok(())
+}
+
+#[test]
+fn legacy_outcomes_still_count_for_multi_account_candidates() -> anyhow::Result<()> {
+    let mut input = base_input();
+    let legacy = select(&input)?.choice.expect("candidate").candidate;
+    let outcome = |candidate: CandidateKey, attempt: &str| OutcomeRecord {
+        pricing: Vec::new(),
+        attempt_id: attempt.into(),
+        task: input.task.clone(),
+        assignment_shape_identity: None,
+        candidate,
+        result: OutcomeResult::Accepted,
+        failure_class: None,
+        quality_failure_mode: None,
+        execution_cost_microunits: 10,
+        review_cost_microunits: 0,
+        rework_cost_microunits: 0,
+        rereview_cost_microunits: 0,
+        environment_cost_microunits: 0,
+        environment_failures: Vec::new(),
+        fixed_cause_relaunch: None,
+    };
+    let account = |id: &str| CandidateKey {
+        account_id: Some(id.to_string()),
+        ..legacy.clone()
+    };
+    let mut other_model = account("work");
+    other_model.model = format!("{}-other", legacy.model);
+    input.outcomes = vec![
+        // Recorded before account-level routing: counts for every account.
+        outcome(legacy.clone(), "legacy"),
+        // Exact account match.
+        outcome(account("work"), "work"),
+        // A different account's history never leaks across accounts.
+        outcome(account("play"), "play"),
+        // A different model never matches the legacy fallback.
+        outcome(other_model, "other-model"),
+    ];
+    let attempts = |candidate: &CandidateKey| -> anyhow::Result<u32> {
+        Ok(super::selector::ledger_summary(&input, candidate)?.matching_attempts)
+    };
+    assert_eq!(attempts(&account("work"))?, 2);
+    assert_eq!(attempts(&account("play"))?, 2);
+    assert_eq!(attempts(&account("idle"))?, 1);
+    // The legacy candidate keeps its exact-only behavior.
+    assert_eq!(attempts(&legacy)?, 1);
+    Ok(())
+}
+
+#[test]
+fn legacy_single_account_wire_form_omits_account_id() -> anyhow::Result<()> {
+    let candidate = CandidateKey {
+        runtime: "codex".to_string(),
+        account_id: None,
+        model: "gpt-5.6-sol".to_string(),
+        effort: ReasoningEffort::High,
+    };
+    let json = serde_json::to_value(&candidate)?;
+    assert!(json.get("account_id").is_none());
+    assert_eq!(
+        serde_json::from_value::<CandidateKey>(json)?.account_id,
+        None
+    );
+    let named = CandidateKey {
+        account_id: Some("work".to_string()),
+        ..candidate
+    };
+    let json = serde_json::to_value(&named)?;
+    assert_eq!(json["account_id"], "work");
+    assert_eq!(serde_json::from_value::<CandidateKey>(json)?, named);
+
+    let legacy_pool = serde_json::to_value(pool("codex", 0))?;
+    assert!(legacy_pool.get("account_id").is_none());
     Ok(())
 }
 

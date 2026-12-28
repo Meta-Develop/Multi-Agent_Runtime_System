@@ -25,6 +25,7 @@ use crate::providers::{ActivationMechanism, ProviderAdapter};
 use crate::relay;
 use crate::router::{self, RouteError, RouteRuleField};
 use crate::storage;
+use coding_agent_manager_core::account_selection::SelectionPolicyStore;
 use coding_agent_manager_core::quota_cache;
 
 use crate::account_authority::{LaunchOperationStatus, OperationHandle};
@@ -34,6 +35,8 @@ use crate::launch_client::{DesktopLaunch, ManagedLaunchService};
 mod login_commands;
 #[path = "observe_commands.rs"]
 mod observe_commands;
+#[path = "usage_commands.rs"]
+mod usage_commands;
 
 use authority_client::{account_authority, select_launch_account, AccountAuthority};
 use tauri::Manager;
@@ -624,6 +627,34 @@ fn delete_account_with_authority(
     adapter: &dyn ProviderAdapter,
     authority: &AccountAuthority,
 ) -> Result<()> {
+    delete_account_inner(
+        provider_id,
+        account_id,
+        expected_incarnation,
+        adapter,
+        authority,
+    )?;
+    // A deleted account must not stay pinned, or the provider would be stuck on
+    // a pin that can never resolve (`mars account remove` does the same).
+    if let AccountAuthority::InProcess(registry) = authority {
+        if let Some(data_dir) = registry
+            .metadata_path()
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            SelectionPolicyStore::load(data_dir)?.clear_pin_if_matches(provider_id, account_id)?;
+        }
+    }
+    Ok(())
+}
+
+fn delete_account_inner(
+    provider_id: &str,
+    account_id: &str,
+    expected_incarnation: Option<&str>,
+    adapter: &dyn ProviderAdapter,
+    authority: &AccountAuthority,
+) -> Result<()> {
     if matches!(authority, AccountAuthority::Remote(_)) {
         return Err(Error::NotImplemented("remote delete_account"));
     }
@@ -820,10 +851,13 @@ fn quota_listing_for(
     adapter: &dyn ProviderAdapter,
     registry: &crate::account_authority::StoredAccountRegistry,
 ) -> ProviderQuotaList {
+    // Observations persist in the secret-free usage ledger; live relay
+    // observations are merged in first so one cache backs the dashboard.
+    usage_commands::absorb_relay_for_provider(registry, adapter.id());
     quota_listing_for_with_cache(
         adapter,
         registry,
-        quota_cache::global_observed_quota_cache().as_ref(),
+        usage_commands::desktop_usage_cache().as_ref(),
         None,
     )
 }
@@ -1378,16 +1412,18 @@ fn save_relay_settings_at(path: &Path, settings: RelaySettings) -> Result<()> {
 /// opted in, uncovered rule providers are resolved strictly through a local
 /// in-process account authority and `CredentialStore` (refusing remote
 /// authorities and vendor-written OAuth homes).
-fn resolve_desktop_routed_targets<FA, FS>(
+fn resolve_desktop_routed_targets<FA, FS, FP>(
     rules: &[RouteRule],
     settings: &RelaySettings,
     load_authority: FA,
     load_store: FS,
+    load_policies: FP,
     endpoints: &relay::ManagedRelayEndpointPolicy,
 ) -> Result<Vec<relay::RoutedRelayTarget>>
 where
     FA: FnOnce() -> Result<AccountAuthority>,
     FS: FnOnce() -> Result<Box<dyn crate::storage::CredentialStore>>,
+    FP: FnOnce() -> Result<SelectionPolicyStore>,
 {
     let mut targets = relay::routed_targets_from_environment(rules)?;
     if !settings.allow_managed_api_key_targets {
@@ -1408,14 +1444,35 @@ where
     let authority = load_authority()?;
     let registry = authority.in_process_registry()?;
     let store = load_store()?;
-    let managed = relay::resolve_managed_account_relay_targets(
+    let policies = load_policies()?;
+    // `Auto` (default) relays through every complete account of a rule's
+    // provider with usage-aware ranking and sibling 429 failover; `Pinned`
+    // resolves only the pinned account.
+    let managed = relay::resolve_managed_account_relay_targets_with_policy(
         &remaining_rules,
         registry,
         store.as_ref(),
         endpoints,
+        &policies,
     )?;
+    for provider_id in managed
+        .iter()
+        .map(relay::RoutedRelayTarget::provider_id)
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        usage_commands::seed_relay_for_provider(registry, provider_id);
+    }
     targets.extend(managed);
     Ok(targets)
+}
+
+/// Load the secret-free per-provider selection policies for relay startup.
+fn load_selection_policies() -> Result<SelectionPolicyStore> {
+    let dirs = crate::paths::project_dirs().ok_or_else(|| Error::ConfigRead {
+        provider: "selection-policy".to_owned(),
+        reason: "the application data directory could not be resolved".to_owned(),
+    })?;
+    SelectionPolicyStore::load(dirs.data_dir())
 }
 
 /// Start the rule-driven relay with its safe default loopback configuration.
@@ -1433,6 +1490,7 @@ pub async fn start_relay() -> Result<RelayStatus> {
             &settings,
             authority_client::account_authority,
             storage::default_store,
+            load_selection_policies,
             &relay::ManagedRelayEndpointPolicy::new(),
         )?;
         Ok::<_, Error>((rules, settings, targets))
@@ -1492,6 +1550,10 @@ pub fn invoke_handler<R: tauri::Runtime>(
         login_commands::login_open_authorization,
         observe_commands::observe_account,
         observe_commands::selected_account_binding,
+        usage_commands::list_account_usage,
+        usage_commands::refresh_account_usage,
+        usage_commands::get_selection_policy,
+        usage_commands::set_selection_policy,
     ]
 }
 
@@ -2218,6 +2280,7 @@ mod tests {
             &RelaySettings::default(),
             || panic!("authority loader must not be invoked when opt-in is disabled"),
             || panic!("credential store loader must not be invoked when opt-in is disabled"),
+            || panic!("policy loader must not be invoked when opt-in is disabled"),
             &relay::ManagedRelayEndpointPolicy::new(),
         )
         .expect("default env-only resolution succeeds");
@@ -2273,6 +2336,7 @@ mod tests {
                     seed_store.0.lock().unwrap().clone(),
                 ))))
             },
+            || SelectionPolicyStore::load(temp.path()),
             &relay::ManagedRelayEndpointPolicy::new(),
         )
         .expect("opt-in managed target resolution must succeed");
@@ -2307,6 +2371,7 @@ mod tests {
                 })
             },
             || panic!("store must not be opened when authority lookup fails"),
+            || panic!("policies must not be loaded when authority lookup fails"),
             &relay::ManagedRelayEndpointPolicy::new(),
         )
         .err()
@@ -2315,6 +2380,76 @@ mod tests {
             auth_err,
             Error::AccountAuthorityUnavailable { .. }
         ));
+    }
+
+    #[test]
+    fn delete_account_clears_only_the_matching_pin() {
+        use coding_agent_manager_core::account_selection::AccountSelectionMode;
+
+        let temp = tempfile::tempdir().expect("isolated pin clear");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let metadata_path = crate::paths::stored_accounts_path(&data);
+        let registry = crate::account_authority::StoredAccountRegistry::new(metadata_path.clone());
+        for id in ["work", "play"] {
+            registry
+                .begin_add(
+                    "codex-cli",
+                    id,
+                    id,
+                    AuthKind::OAuth,
+                    crate::model::StoredAccountMaterial::VendorHome,
+                )
+                .expect("begin codex");
+            let dir = data.join("accounts/codex-cli").join(id);
+            fs::create_dir_all(&dir).expect("mkdir managed");
+            fs::write(
+                dir.join("auth.json"),
+                br#"{"tokens":{"access_token":"tok"}}"#,
+            )
+            .expect("write auth");
+            registry.complete_add("codex-cli", id).expect("complete");
+        }
+        let incarnation = |id: &str| {
+            registry
+                .account("codex-cli", id)
+                .expect("account")
+                .account_incarnation
+        };
+        let adapter = providers::codex_cli::CodexCliAdapter::with_home(&home).with_data_dir(&data);
+        let authority = AccountAuthority::InProcess(
+            crate::account_authority::StoredAccountRegistry::new(metadata_path),
+        );
+
+        let mut policies = SelectionPolicyStore::load(&data).expect("policies");
+        policies.set_pinned("codex-cli", "work").expect("pin work");
+        // Deleting a different account keeps the pin.
+        delete_account_with_authority(
+            "codex-cli",
+            "play",
+            Some(&incarnation("play")),
+            &adapter,
+            &authority,
+        )
+        .expect("delete play");
+        let kept = SelectionPolicyStore::load(&data).expect("reload");
+        assert_eq!(
+            kept.policy_for("codex-cli").mode,
+            AccountSelectionMode::Pinned
+        );
+        // Deleting the pinned account reverts the provider to auto.
+        delete_account_with_authority(
+            "codex-cli",
+            "work",
+            Some(&incarnation("work")),
+            &adapter,
+            &authority,
+        )
+        .expect("delete work");
+        let cleared = SelectionPolicyStore::load(&data).expect("reload");
+        let policy = cleared.policy_for("codex-cli");
+        assert_eq!(policy.mode, AccountSelectionMode::Auto);
+        assert_eq!(policy.pinned_account_id, None);
     }
 
     #[test]

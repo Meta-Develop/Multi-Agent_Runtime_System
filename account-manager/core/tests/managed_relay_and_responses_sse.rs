@@ -19,16 +19,18 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::Router;
 use coding_agent_manager_lib::account_authority::StoredAccountRegistry;
+use coding_agent_manager_lib::account_selection::SelectionPolicyStore;
 use coding_agent_manager_lib::error::{Error, Result};
 use coding_agent_manager_lib::model::{
     AuthKind, QuotaSnapshot, QuotaSource, RelaySettings, RouteRule, StoredAccountMaterial,
 };
 use coding_agent_manager_lib::quota_cache::ObservedQuotaCache;
 use coding_agent_manager_lib::relay::{
-    resolve_managed_account_relay_targets, resolve_routed_targets_preferring_environment,
-    routed_targets_from_environment, AdapterQuotaSource, CoreTranslator,
-    ManagedRelayEndpointPolicy, RelayConfig, RelayServer, RelayTarget, RoutedRelayTarget,
-    SourceEvent, StreamTranslator, WireFormat,
+    resolve_all_managed_account_relay_targets, resolve_managed_account_relay_targets,
+    resolve_managed_account_relay_targets_with_policy,
+    resolve_routed_targets_preferring_environment, routed_targets_from_environment,
+    AdapterQuotaSource, CoreTranslator, ManagedRelayEndpointPolicy, RelayConfig, RelayServer,
+    RelayTarget, RoutedRelayTarget, SourceEvent, StreamTranslator, WireFormat,
 };
 use coding_agent_manager_lib::storage::{CredentialStore, Secret, SecretRef};
 use futures_util::stream;
@@ -1642,5 +1644,283 @@ async fn managed_claude_api_key_target_injects_x_api_key_retains_lease_and_refus
     registry
         .delete("claude-code", "claude-api", Some(&store))
         .expect("stopping relay must release SelectedUseLease");
+    upstream_task.abort();
+}
+
+fn gemini_rule() -> RouteRule {
+    RouteRule {
+        match_model: "gemini-*".to_owned(),
+        provider_id: "gemini-cli".to_owned(),
+        target_model: "gemini-2.5-pro".to_owned(),
+        max_utilization: None,
+        reasoning_budget: None,
+    }
+}
+
+fn register_gemini_accounts(
+    registry: &StoredAccountRegistry,
+    store: &MemoryCredentialStore,
+    accounts: &[(&str, &str)],
+) {
+    for (id, key) in accounts {
+        registry
+            .add_with_secret(
+                "gemini-cli",
+                id,
+                id,
+                AuthKind::ApiKey,
+                &Secret::new(key.as_bytes().to_vec()),
+                store,
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn auto_policy_resolves_every_complete_account_with_independent_leases() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(temp.path().join("stored-accounts.json"));
+    let store = MemoryCredentialStore::available();
+    register_gemini_accounts(
+        &registry,
+        &store,
+        &[("gem-a", "FAKE-KEY-A"), ("gem-b", "FAKE-KEY-B")],
+    );
+    registry
+        .select_complete_revision("gemini-cli", "gem-a", None)
+        .unwrap();
+    let rules = vec![gemini_rule()];
+    let endpoints = ManagedRelayEndpointPolicy::new();
+
+    // The legacy entry point still resolves only the selected account.
+    let selected_only =
+        resolve_managed_account_relay_targets(&rules, &registry, &store, &endpoints).unwrap();
+    assert_eq!(selected_only.len(), 1);
+    assert_eq!(selected_only[0].account_id(), "gem-a");
+    drop(selected_only);
+
+    let all =
+        resolve_all_managed_account_relay_targets(&rules, &registry, &store, &endpoints).unwrap();
+    let mut ids: Vec<&str> = all.iter().map(|target| target.account_id()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["gem-a", "gem-b"]);
+    for target in &all {
+        let account = registry.account("gemini-cli", target.account_id()).unwrap();
+        assert_eq!(
+            target.account_incarnation(),
+            Some(account.account_incarnation.as_str())
+        );
+        // Each account holds its own lease, selected or not.
+        assert!(registry
+            .begin_delete("gemini-cli", target.account_id())
+            .is_err());
+    }
+    drop(all);
+    registry.begin_delete("gemini-cli", "gem-b").unwrap();
+}
+
+#[test]
+fn selection_policy_chooses_all_accounts_or_only_the_pinned_account() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(temp.path().join("stored-accounts.json"));
+    let store = MemoryCredentialStore::available();
+    register_gemini_accounts(
+        &registry,
+        &store,
+        &[("gem-a", "FAKE-KEY-A"), ("gem-b", "FAKE-KEY-B")],
+    );
+    registry
+        .select_complete_revision("gemini-cli", "gem-a", None)
+        .unwrap();
+    let rules = vec![gemini_rule()];
+    let endpoints = ManagedRelayEndpointPolicy::new();
+    let data_dir = temp.path().join("data");
+    let mut policies = SelectionPolicyStore::load(&data_dir).unwrap();
+
+    let auto = resolve_managed_account_relay_targets_with_policy(
+        &rules, &registry, &store, &endpoints, &policies,
+    )
+    .unwrap();
+    assert_eq!(auto.len(), 2, "the default policy is Auto");
+    drop(auto);
+
+    // Pin the account that is NOT the registry-selected one.
+    policies.set_pinned("gemini-cli", "gem-b").unwrap();
+    let pinned = resolve_managed_account_relay_targets_with_policy(
+        &rules, &registry, &store, &endpoints, &policies,
+    )
+    .unwrap();
+    assert_eq!(pinned.len(), 1);
+    assert_eq!(pinned[0].account_id(), "gem-b");
+    // Only the pinned account is leased; the other can still be mutated.
+    assert!(registry.begin_delete("gemini-cli", "gem-b").is_err());
+    drop(pinned);
+
+    policies.set_pinned("gemini-cli", "gem-missing").unwrap();
+    assert!(resolve_managed_account_relay_targets_with_policy(
+        &rules, &registry, &store, &endpoints, &policies,
+    )
+    .is_err());
+
+    policies.set_auto("gemini-cli").unwrap();
+    let back_to_auto = resolve_managed_account_relay_targets_with_policy(
+        &rules, &registry, &store, &endpoints, &policies,
+    )
+    .unwrap();
+    assert_eq!(back_to_auto.len(), 2);
+}
+
+#[test]
+fn auto_policy_skips_unusable_accounts_but_fails_closed_when_none_remain() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(temp.path().join("stored-accounts.json"));
+    let store = MemoryCredentialStore::available();
+    register_gemini_accounts(
+        &registry,
+        &store,
+        &[("gem-good", "FAKE-KEY-GOOD"), ("gem-bad", " FAKE-KEY-BAD ")],
+    );
+    let rules = vec![gemini_rule()];
+    let endpoints = ManagedRelayEndpointPolicy::new();
+
+    let targets =
+        resolve_all_managed_account_relay_targets(&rules, &registry, &store, &endpoints).unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].account_id(), "gem-good");
+    drop(targets);
+
+    let only_bad_temp = tempfile::tempdir().unwrap();
+    let only_bad = StoredAccountRegistry::new(only_bad_temp.path().join("stored-accounts.json"));
+    register_gemini_accounts(&only_bad, &store, &[("gem-bad", " FAKE-KEY-BAD ")]);
+    let error = resolve_all_managed_account_relay_targets(&rules, &only_bad, &store, &endpoints)
+        .err()
+        .expect("no usable account must fail closed");
+    assert!(!error.to_string().contains("FAKE-KEY"), "{error}");
+
+    let empty_temp = tempfile::tempdir().unwrap();
+    let empty = StoredAccountRegistry::new(empty_temp.path().join("stored-accounts.json"));
+    assert!(resolve_all_managed_account_relay_targets(&rules, &empty, &store, &endpoints).is_err());
+}
+
+#[derive(Default)]
+struct KeyedUpstream {
+    keys: Mutex<Vec<String>>,
+}
+
+/// Rate-limits `FAKE-KEY-A` and serves every other key.
+async fn keyed_gemini_generate(
+    State(captured): State<Arc<KeyedUpstream>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let key = headers
+        .get("x-goog-api-key")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    captured.keys.lock().unwrap().push(key.clone());
+    if key == "FAKE-KEY-A" {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("content-type", "application/json"), ("retry-after", "120")],
+            json!({ "error": { "message": "rate limited" } }).to_string(),
+        );
+    }
+    (
+        StatusCode::OK,
+        [("content-type", "application/json"), ("retry-after", "0")],
+        json!({
+            "responseId": "FAKE-gem-resp-2",
+            "modelVersion": "gemini-2.5-pro",
+            "candidates": [{
+                "index": 0,
+                "content": { "role": "model", "parts": [{ "text": "sibling-ok" }] },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 1,
+                "candidatesTokenCount": 1,
+                "totalTokenCount": 2
+            }
+        })
+        .to_string(),
+    )
+}
+
+#[tokio::test]
+async fn managed_multi_account_relay_fails_over_to_a_sibling_account_on_429() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(temp.path().join("stored-accounts.json"));
+    let store = MemoryCredentialStore::available();
+    register_gemini_accounts(
+        &registry,
+        &store,
+        &[("gem-a", "FAKE-KEY-A"), ("gem-b", "FAKE-KEY-B")],
+    );
+    registry
+        .select_complete_revision("gemini-cli", "gem-a", None)
+        .unwrap();
+
+    let captured = Arc::new(KeyedUpstream::default());
+    let app = Router::new()
+        .route("/v1beta/models/{model_action}", post(keyed_gemini_generate))
+        .with_state(Arc::clone(&captured));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let rules = vec![gemini_rule()];
+    let endpoints = ManagedRelayEndpointPolicy::new()
+        .with_endpoint_override("gemini-cli", format!("http://{upstream_addr}/"))
+        .unwrap();
+    let targets =
+        resolve_all_managed_account_relay_targets(&rules, &registry, &store, &endpoints).unwrap();
+    assert_eq!(targets.len(), 2);
+
+    let cache = Arc::new(ObservedQuotaCache::new());
+    let relay = RelayServer::start_routed_with_settings(
+        RelayConfig {
+            bind_address: "127.0.0.1".to_owned(),
+            port: 0,
+            auth_token: None,
+        },
+        rules,
+        RelaySettings::default(),
+        targets,
+        Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
+        Arc::clone(&cache),
+        Arc::new(CoreTranslator),
+    )
+    .await
+    .unwrap();
+    let status = relay.status();
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for _ in 0..2 {
+        let response = client
+            .post(format!(
+                "http://{}:{}/v1/chat/completions",
+                status.bind_address, status.port
+            ))
+            .json(&json!({
+                "model": "gemini-2.5-pro",
+                "messages": [{ "role": "user", "content": "hi" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], "sibling-ok");
+    }
+    // The first request hits the rate-limited account and fails over to its
+    // sibling; the second skips the throttled account entirely.
+    assert_eq!(
+        captured.keys.lock().unwrap().as_slice(),
+        ["FAKE-KEY-A", "FAKE-KEY-B", "FAKE-KEY-B"]
+    );
+
+    relay.stop().await.unwrap();
     upstream_task.abort();
 }

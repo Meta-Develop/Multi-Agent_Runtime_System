@@ -1,4 +1,7 @@
-use std::{cmp::Ordering, collections::BTreeSet};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use crate::objective_profile::ObjectiveProfile as RoutingObjectiveProfile;
 use serde::Serialize;
@@ -278,22 +281,25 @@ pub fn select_with_loaded_routing_policy(
 
     let mut candidate_set = Vec::new();
     for catalog in &normalized.catalogs {
-        for model in &catalog.models {
-            for effort in &model.supported_efforts {
-                let candidate = CandidateKey {
-                    runtime: catalog.runtime.clone(),
-                    model: model.model.clone(),
-                    effort: *effort,
-                };
-                candidate_set.push(evaluate_candidate(
-                    &normalized,
-                    calibration,
-                    catalog,
-                    model,
-                    candidate,
-                    &normalized_switch_cost_evidence,
-                    routing_policy,
-                )?);
+        for account_id in candidate_accounts(&normalized, &catalog.runtime) {
+            for model in &catalog.models {
+                for effort in &model.supported_efforts {
+                    let candidate = CandidateKey {
+                        runtime: catalog.runtime.clone(),
+                        account_id: account_id.clone(),
+                        model: model.model.clone(),
+                        effort: *effort,
+                    };
+                    candidate_set.push(evaluate_candidate(
+                        &normalized,
+                        calibration,
+                        catalog,
+                        model,
+                        candidate,
+                        &normalized_switch_cost_evidence,
+                        routing_policy,
+                    )?);
+                }
             }
         }
     }
@@ -492,9 +498,10 @@ fn normalize_input(input: &mut SelectionInput) {
             model.supported_efforts.dedup();
         }
     }
-    input
-        .pools
-        .sort_by(|left, right| left.runtime.cmp(&right.runtime));
+    input.pools.sort_by(|left, right| {
+        (&left.runtime, effective_account_id(left))
+            .cmp(&(&right.runtime, effective_account_id(right)))
+    });
     for pool in &mut input.pools {
         pool.authorized_alternatives.sort();
         pool.authorized_alternatives.dedup();
@@ -597,9 +604,7 @@ fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
     if duplicate_by(&input.catalogs, |catalog| catalog.runtime.as_str()) {
         return invalid("runtime catalogs contain a duplicate runtime");
     }
-    if duplicate_by(&input.pools, |pool| pool.runtime.as_str()) {
-        return invalid("runtime pools contain a duplicate runtime");
-    }
+    validate_pool_accounts(&input.pools)?;
     for catalog in &input.catalogs {
         validate_identifier("catalog.runtime", &catalog.runtime)?;
         validate_identifier("catalog.revision", &catalog.revision)?;
@@ -1037,6 +1042,108 @@ fn validate_switch_cost_evidence(
     Ok(())
 }
 
+/// Account identity of a pool: the explicit `account_id`, otherwise the
+/// account of its configured pool reference.
+fn effective_account_id(pool: &RuntimePoolState) -> Option<&str> {
+    pool.account_id.as_deref().or_else(|| {
+        pool.pool_reference
+            .as_ref()
+            .map(|reference| reference.account.as_str())
+    })
+}
+
+/// Reject empty/whitespace accounts, duplicate `(runtime, account)` pools, and
+/// runtimes that mix an unnamed pool with other pools.
+fn validate_pool_accounts(pools: &[RuntimePoolState]) -> Result<(), SelectionError> {
+    let mut by_runtime: BTreeMap<&str, Vec<Option<&str>>> = BTreeMap::new();
+    for pool in pools {
+        if let Some(account) = pool.account_id.as_deref() {
+            if account.trim().is_empty() || account.trim() != account {
+                return invalid(format!(
+                    "pool '{}' account_id must be non-empty and trimmed",
+                    pool.runtime
+                ));
+            }
+        }
+        by_runtime
+            .entry(pool.runtime.as_str())
+            .or_default()
+            .push(effective_account_id(pool));
+    }
+    for (runtime, accounts) in by_runtime {
+        if accounts.len() < 2 {
+            continue;
+        }
+        if accounts.iter().any(Option::is_none) {
+            return invalid(format!(
+                "runtime pools for '{runtime}' mix an unnamed account with other pools or duplicate the runtime"
+            ));
+        }
+        let unique: BTreeSet<_> = accounts.iter().collect();
+        if unique.len() != accounts.len() {
+            return invalid(format!(
+                "runtime pools contain a duplicate runtime/account for '{runtime}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Candidate account identities for a runtime. A single (legacy) pool keeps its
+/// own `account_id` (usually `None`); several pools yield one entry per account.
+fn candidate_accounts(input: &SelectionInput, runtime: &str) -> Vec<Option<String>> {
+    let pools = input
+        .pools
+        .iter()
+        .filter(|pool| pool.runtime == runtime)
+        .collect::<Vec<_>>();
+    match pools.as_slice() {
+        [] => vec![None],
+        [pool] => vec![pool.account_id.clone()],
+        many => many
+            .iter()
+            .map(|pool| effective_account_id(pool).map(str::to_string))
+            .collect(),
+    }
+}
+
+/// Resolve the pool backing a candidate. A named candidate matches its exact
+/// `(runtime, account)`; an unnamed candidate falls back to the runtime's sole
+/// pool and is an error when several pools make that ambiguous.
+pub(super) fn pool_for_candidate<'a>(
+    input: &'a SelectionInput,
+    candidate: &CandidateKey,
+) -> Result<Option<&'a RuntimePoolState>, SelectionError> {
+    let mut runtime_pools = input
+        .pools
+        .iter()
+        .filter(|pool| pool.runtime == candidate.runtime);
+    match candidate.account_id.as_deref() {
+        Some(account) => Ok(runtime_pools.find(|pool| effective_account_id(pool) == Some(account))),
+        None => {
+            let first = runtime_pools.next();
+            if runtime_pools.next().is_some() {
+                return invalid(format!(
+                    "candidate for runtime '{}' has no account but several pools exist",
+                    candidate.runtime
+                ));
+            }
+            Ok(first)
+        }
+    }
+}
+
+/// Tie-break helper: remaining reset window of an unexhausted pool. Smaller
+/// means the window resets sooner, so its quota should be spent first.
+fn reset_remaining_tie_break(input: &SelectionInput, candidate: &CandidateKey) -> u16 {
+    pool_for_candidate(input, candidate)
+        .ok()
+        .flatten()
+        .filter(|pool| !pool.exhausted)
+        .and_then(|pool| pool.reset_remaining_basis_points)
+        .unwrap_or(u16::MAX)
+}
+
 fn candidate_is_advertised(input: &SelectionInput, candidate: &CandidateKey) -> bool {
     input.catalogs.iter().any(|catalog| {
         catalog.runtime == candidate.runtime
@@ -1061,10 +1168,7 @@ fn evaluate_candidate(
         .models
         .iter()
         .find(|prior| prior.runtime == candidate.runtime && prior.model == candidate.model);
-    let pool = input
-        .pools
-        .iter()
-        .find(|pool| pool.runtime == candidate.runtime);
+    let pool = pool_for_candidate(input, &candidate)?;
     let quota = quota_candidate_provenance(input, &candidate)?;
     let ledger = ledger_summary(input, &candidate)?;
     let mut reasons = Vec::new();
@@ -1976,10 +2080,7 @@ fn quota_candidate_provenance(
     input: &SelectionInput,
     candidate: &CandidateKey,
 ) -> Result<QuotaCandidateProvenance, SelectionError> {
-    let target = input
-        .pools
-        .iter()
-        .find(|pool| pool.runtime == candidate.runtime);
+    let target = pool_for_candidate(input, candidate)?;
     let target_pool = target.and_then(|pool| pool.pool_reference.clone());
     let target_marginal_cost_microunits = target.map(|pool| pool.marginal_cost_microunits);
     let Some(source) = quota_source_pool(input)? else {
@@ -2082,10 +2183,16 @@ fn quota_decision_provenance(
 
     let mut eligible_alternatives = Vec::new();
     let mut rejected_alternatives = Vec::new();
+    // A candidate belongs to the exhausted source when it targets the same
+    // configured pool; another account of the same runtime is a distinct pool.
+    let in_source_pool = |evaluation: &CandidateEvaluation| match evaluation.quota.target_pool {
+        Some(ref target) => *target == source_pool,
+        None => evaluation.candidate.runtime == source.runtime,
+    };
     if source.exhausted {
         for candidate in candidates
             .iter()
-            .filter(|candidate| candidate.candidate.runtime != source.runtime)
+            .filter(|candidate| !in_source_pool(candidate))
         {
             if candidate.quota.authorized_alternative && candidate.eligible {
                 eligible_alternatives.push(candidate.candidate.clone());
@@ -2101,7 +2208,12 @@ fn quota_decision_provenance(
     rejected_alternatives.sort_by(|left, right| left.candidate.cmp(&right.candidate));
 
     let selected_alternative = choice
-        .filter(|choice| choice.candidate.runtime != source.runtime)
+        .filter(|choice| {
+            candidates
+                .iter()
+                .find(|candidate| candidate.candidate == choice.candidate)
+                .is_none_or(|candidate| !in_source_pool(candidate))
+        })
         .map(|choice| choice.candidate.clone());
     if source.exhausted
         && configured_behavior == ExhaustionBehavior::Degrade
@@ -2492,6 +2604,7 @@ fn is_superseded_by_higher_same_model_effort(
         && candidates.iter().any(|other| {
             other.eligible
                 && other.candidate.runtime == evaluation.candidate.runtime
+                && other.candidate.account_id == evaluation.candidate.account_id
                 && other.candidate.model == evaluation.candidate.model
                 && other.candidate.effort > evaluation.candidate.effort
         })
@@ -2571,6 +2684,10 @@ fn automatic_choice(
                         billing_pool_preference_rank(input, &right.candidate)
                             .cmp(&billing_pool_preference_rank(input, &left.candidate))
                     })
+                    .then_with(|| {
+                        reset_remaining_tie_break(input, &right.candidate)
+                            .cmp(&reset_remaining_tie_break(input, &left.candidate))
+                    })
                     .then_with(|| right.candidate.cmp(&left.candidate))
             })
         {
@@ -2644,6 +2761,10 @@ fn environment_fallback_transition(
     })?;
     let target = CandidateKey {
         runtime: fallback.target_runtime.clone(),
+        account_id: previous
+            .account_id
+            .clone()
+            .filter(|_| fallback.target_runtime == previous.runtime),
         model: fallback.target_model.clone(),
         effort: fallback.target_effort,
     };
@@ -2705,6 +2826,10 @@ fn runner_ups(
                 billing_pool_preference_rank(input, &left.0)
                     .cmp(&billing_pool_preference_rank(input, &right.0))
             })
+            .then_with(|| {
+                reset_remaining_tie_break(input, &left.0)
+                    .cmp(&reset_remaining_tie_break(input, &right.0))
+            })
             .then_with(|| left.0.cmp(&right.0))
     });
     let mut ranked = Vec::with_capacity(scored.len());
@@ -2739,6 +2864,10 @@ fn candidate_score_order(
             billing_pool_preference_rank(input, &left.candidate)
                 .cmp(&billing_pool_preference_rank(input, &right.candidate))
         })
+        .then_with(|| {
+            reset_remaining_tie_break(input, &left.candidate)
+                .cmp(&reset_remaining_tie_break(input, &right.candidate))
+        })
         .then_with(|| left.candidate.cmp(&right.candidate))
 }
 
@@ -2747,10 +2876,9 @@ fn candidate_score_order(
 /// first, unexhausted PrepaidCredits second, unspecified kinds third, and
 /// Metered or exhausted pools last.
 fn billing_pool_preference_rank(input: &SelectionInput, candidate: &CandidateKey) -> u8 {
-    input
-        .pools
-        .iter()
-        .find(|pool| pool.runtime == candidate.runtime)
+    pool_for_candidate(input, candidate)
+        .ok()
+        .flatten()
         .map(|pool| {
             if pool.exhausted || (pool.entitlement_bounded && pool.entitlement_remaining_units == 0)
             {
@@ -2795,10 +2923,9 @@ fn strong_gate_burndown_tier(input: &SelectionInput, candidate: &CandidateEvalua
     if prior_strength(input, candidate) < FRONTIER_STRONG_GATE_BURNDOWN_MIN_STRENGTH_RANK {
         return 0;
     }
-    let Some(pool) = input
-        .pools
-        .iter()
-        .find(|pool| pool.runtime == candidate.candidate.runtime)
+    let Some(pool) = pool_for_candidate(input, &candidate.candidate)
+        .ok()
+        .flatten()
     else {
         return 0;
     };
@@ -2808,7 +2935,19 @@ fn strong_gate_burndown_tier(input: &SelectionInput, candidate: &CandidateEvalua
     }
 }
 
-fn ledger_summary(
+/// Whether a recorded outcome counts as evidence for `candidate`. A past outcome
+/// recorded before account-level routing (`account_id: None`) still counts for
+/// every account of the same runtime, model and effort.
+fn outcome_matches_candidate(outcome: &CandidateKey, candidate: &CandidateKey) -> bool {
+    outcome == candidate
+        || (candidate.account_id.is_some()
+            && outcome.account_id.is_none()
+            && outcome.runtime == candidate.runtime
+            && outcome.model == candidate.model
+            && outcome.effort == candidate.effort)
+}
+
+pub(super) fn ledger_summary(
     input: &SelectionInput,
     candidate: &CandidateKey,
 ) -> Result<LedgerSummary, SelectionError> {
@@ -2818,7 +2957,7 @@ fn ledger_summary(
         .filter(|record| {
             record.task == input.task
                 && record.assignment_shape_identity == input.assignment_shape_identity
-                && record.candidate == *candidate
+                && outcome_matches_candidate(&record.candidate, candidate)
         })
         .collect::<Vec<_>>();
     let accepted = matching

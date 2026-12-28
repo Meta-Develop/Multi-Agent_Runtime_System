@@ -2,14 +2,17 @@ import { invoke as nativeInvoke } from '@tauri-apps/api/core'
 import type {
   AccountObserveRequest,
   AccountObserveResult,
+  AccountSelectionMode,
   AuthKind,
   LaunchedProcess,
   LaunchOperationStatus,
   LoginAccountBinding,
   LoginStatus,
   ProviderAccountList,
+  ProviderAccountUsage,
   ProviderDescriptor,
   ProviderQuotaList,
+  ProviderSelectionPolicy,
   RelaySettings,
   RelayStatus,
   RouteRule,
@@ -159,6 +162,47 @@ export function launchCancel(handle: string): Promise<LaunchOperationStatus> {
 
 export function listQuota(): Promise<ProviderQuotaList[]> {
   return invoke<ProviderQuotaList[]>('list_quota')
+}
+
+/** Per-provider multi-account usage ranking from verified observations only. */
+export function listAccountUsage(
+  providerId?: string,
+): Promise<ProviderAccountUsage[]> {
+  return invoke<ProviderAccountUsage[]>('list_account_usage', {
+    providerId: providerId ?? null,
+  })
+}
+
+/** Probe every complete account (of one provider, or all) and return fresh usage. */
+export function refreshAccountUsage(
+  providerId?: string,
+): Promise<ProviderAccountUsage[]> {
+  return invoke<ProviderAccountUsage[]>('refresh_account_usage', {
+    providerId: providerId ?? null,
+  })
+}
+
+/** Current selection policies; providers without a stored preference are `auto`. */
+export function getSelectionPolicy(
+  providerId?: string,
+): Promise<ProviderSelectionPolicy[]> {
+  return invoke<ProviderSelectionPolicy[]>('get_selection_policy', {
+    providerId: providerId ?? null,
+  })
+}
+
+/** Switch a provider between `auto` selection and a manual pin to one account. */
+export function setSelectionPolicy(
+  providerId: string,
+  mode: AccountSelectionMode,
+  pinnedAccountId?: string | null,
+): Promise<ProviderSelectionPolicy> {
+  return invoke<ProviderSelectionPolicy>(
+    'set_selection_policy',
+    mode === 'pinned' && pinnedAccountId
+      ? { providerId, mode, pinnedAccountId }
+      : { providerId, mode },
+  )
 }
 
 export function listRouteRules(): Promise<RouteRule[]> {
