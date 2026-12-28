@@ -1,6 +1,6 @@
 # Remote Agent Executor Plan
 
-**Status:** P2 future work on the [product roadmap](../README.md#roadmap). Persistent server compute offload and distributed remote execution follow local-first execution on Linux, in a macOS Linux micro-VM and in Windows WSL2. Linux already supports an explicitly selected SSH candidate route, including owner-paired peer placement. Local execution remains the default. See [supervised SSH qualification](qualification/supervised-ssh.md) for current behavior, validation and open gates. The phases below describe the design and its acceptance criteria.
+**Status:** Persistent server compute offload and distributed remote execution are P2 future work on the [product roadmap](../README.md#roadmap), following local-first execution on Linux, in a macOS Linux micro-VM and in Windows WSL2. Linux already has an opt-in SSH candidate route, including owner-paired peer placement, whose live qualification is still open. Local execution remains the default. See [supervised SSH qualification](qualification/supervised-ssh.md) for current behavior, validation and open gates. The phases below describe the design and its acceptance criteria.
 
 ## Motivation
 

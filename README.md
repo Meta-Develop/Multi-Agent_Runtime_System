@@ -223,8 +223,9 @@ plus MARS's role selection, path claims and exact-candidate review. Compatibilit
 with Orca's protocols is optional.
 
 For Mac and Windows users, MARS is to be distributed with local execution first:
-writable tasks run isolated in Linux on the user's own machine. Remote execution
-is [future work](docs/REMOTE_EXECUTOR_PLAN.md). This section states targets, not
+writable tasks run isolated in Linux on the user's own machine. Persistent server
+compute offload and distributed remote execution are
+[future work](docs/REMOTE_EXECUTOR_PLAN.md). This section states targets, not
 shipped behavior; [Current Status](#current-status) describes the routes
 available today.
 

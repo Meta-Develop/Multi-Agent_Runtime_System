@@ -2,8 +2,9 @@
 
 The [MARS product roadmap](../../README.md#roadmap) sets the P0 local-first
 isolated execution workflow on Linux, macOS and Windows, the P1 workbench and
-multi-provider scope, and P2 remote execution as future work. These milestones
-track the underlying account adapters and credential lifecycle.
+multi-provider scope, and P2 persistent server offload and distributed remote
+execution as future work. These milestones track the underlying account adapters
+and credential lifecycle.
 
 Milestones are sequenced by dependency, not by ambition. The ordering follows
 one rule: **nothing writes to a user's config until the thing that restores it
