@@ -192,6 +192,12 @@ const PROVIDER_GUIDES: Record<string, ProviderOnboardingGuide> = {
     cliLoginCommand: 'agy login --no-browser',
     note: 'Recommended Google CLI for personal Google AI Pro/Ultra and Workspace plans. In-app GUI OAuth is not yet registered for Antigravity.',
   },
+  vibe: {
+    providerId: 'vibe',
+    cliInstallCommand: 'curl -LsSf https://mistral.ai/vibe/install.sh | bash',
+    cliLoginCommand: 'vibe --setup',
+    note: 'Official Mistral AI coding agent CLI (`vibe`). Supported as a MARS execution runtime.',
+  },
   'grok-cli': {
     providerId: 'grok-cli',
     cliInstallCommand: null,

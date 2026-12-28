@@ -119,6 +119,7 @@ enum InstallKind {
     /// `curl -fsSL <url> | <shell>` on Unix; manual on Windows.
     ShellScript {
         shell: &'static str,
+        curl_flags: &'static str,
         url: &'static str,
         windows_note: &'static str,
     },
@@ -171,9 +172,23 @@ const CATALOG: &[Spec] = &[
         macos_only: false,
         kind: InstallKind::ShellScript {
             shell: "bash",
+            curl_flags: "-fsSL",
             url: "https://antigravity.google/cli/install.sh",
             windows_note:
                 "Install the Antigravity CLI manually; see the Antigravity documentation.",
+        },
+    },
+    Spec {
+        id: "vibe",
+        display_name: "Mistral Vibe (vibe)",
+        category: DependencyCategory::ProviderCli,
+        binaries: &["vibe"],
+        macos_only: false,
+        kind: InstallKind::ShellScript {
+            shell: "bash",
+            curl_flags: "-LsSf",
+            url: "https://mistral.ai/vibe/install.sh",
+            windows_note: "Install uv and run uv tool install mistral-vibe.",
         },
     },
     Spec {
@@ -200,6 +215,7 @@ const CATALOG: &[Spec] = &[
         macos_only: false,
         kind: InstallKind::ShellScript {
             shell: "sh",
+            curl_flags: "-fsSL",
             url: "https://x.ai/cli/install.sh",
             windows_note: "Follow xAI Grok CLI Windows installation docs.",
         },
@@ -212,6 +228,7 @@ const CATALOG: &[Spec] = &[
         macos_only: false,
         kind: InstallKind::ShellScript {
             shell: "bash",
+            curl_flags: "-fsSL",
             url: "https://cursor.com/install",
             windows_note: "Install Cursor from cursor.com.",
         },
@@ -446,13 +463,14 @@ fn plan_for(spec: &Spec, os: Os, path: &OsStr) -> Plan {
         }
         InstallKind::ShellScript {
             shell,
+            curl_flags,
             url,
             windows_note,
         } => {
             if os == Os::Windows {
                 return manual(windows_note);
             }
-            let display = format!("curl -fsSL {url} | {shell}");
+            let display = format!("curl {curl_flags} {url} | {shell}");
             let flag = "-c";
             if has("curl") && has(shell) {
                 Plan::Auto(Recipe {
@@ -1165,6 +1183,22 @@ mod tests {
             "curl -fsSL https://antigravity.google/cli/install.sh | bash"
         );
         assert_eq!(recipe.args[0], "-c");
+
+        let vibe = find_spec(Os::Mac, "vibe").expect("vibe");
+        let Plan::Auto(recipe) = plan_for(vibe, Os::Mac, &path_of(&with_brew)) else {
+            panic!("vibe script");
+        };
+        assert_eq!(
+            recipe.display,
+            "curl -LsSf https://mistral.ai/vibe/install.sh | bash"
+        );
+        assert_eq!(recipe.program, "bash");
+        assert_eq!(recipe.args[0], "-c");
+        assert_eq!(recipe.args[1], recipe.display);
+        let Plan::Manual { note, .. } = plan_for(vibe, Os::Windows, &path_of(&with_brew)) else {
+            panic!("vibe windows must be manual");
+        };
+        assert_eq!(note, "Install uv and run uv tool install mistral-vibe.");
     }
 
     #[test]

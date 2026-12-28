@@ -89,6 +89,15 @@ function CommandBar({
   )
 }
 
+const ADDITIONAL_CLI_RUNTIMES: readonly {
+  id: string
+  label: string
+  binary: string
+}[] = [
+  { id: 'antigravity', label: 'Antigravity CLI', binary: 'agy' },
+  { id: 'vibe', label: 'Mistral Vibe', binary: 'vibe' },
+]
+
 const PLATFORMS: readonly HostPlatform[] = ['macos', 'windows', 'linux']
 
 /** Which install is running: every missing item, or specific dependency ids. */
@@ -345,10 +354,6 @@ export default function Providers() {
   const hostPrerequisites = (dependencies ?? []).filter(
     (dependency) => dependency.category === 'hostPrerequisite',
   )
-  const antigravityDependency = findDependency(
-    dependencies ?? [],
-    'antigravity',
-  )
 
   return (
     <div className="space-y-5">
@@ -603,93 +608,95 @@ export default function Providers() {
         </section>
       )}
 
-      {(() => {
-        const antigravity = providerOnboardingGuide('antigravity')
-        if (!antigravity) return null
-        return (
-          <section
-            aria-labelledby="additional-cli-runtimes-heading"
-            className="panel p-4 text-xs"
-          >
-            <h2
-              id="additional-cli-runtimes-heading"
-              className="text-[13px] font-semibold text-ink"
-            >
-              Additional Supported CLI Runtimes
-            </h2>
-            <div className="mt-3 space-y-3 text-ink-muted">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="inline-flex items-center gap-2 font-medium text-ink">
-                  <span>
-                    Antigravity CLI (
-                    <code className="rounded-[4px] border border-border-subtle bg-surface-sunken px-1 py-px font-mono">
-                      agy
-                    </code>
-                    )
-                  </span>
-                  {antigravityDependency !== undefined && (
-                    <InstallStatusPill
-                      installed={antigravityDependency.installed}
-                    />
+      <section
+        aria-labelledby="additional-cli-runtimes-heading"
+        className="panel p-4 text-xs"
+      >
+        <h2
+          id="additional-cli-runtimes-heading"
+          className="text-[13px] font-semibold text-ink"
+        >
+          Additional Supported CLI Runtimes
+        </h2>
+        <div className="mt-3 divide-y divide-border-subtle text-ink-muted">
+          {ADDITIONAL_CLI_RUNTIMES.map((runtime) => {
+            const guide = providerOnboardingGuide(runtime.id)
+            if (!guide) return null
+            const dependency = findDependency(dependencies ?? [], runtime.id)
+            return (
+              <div
+                key={runtime.id}
+                className="space-y-3 py-3 first:pt-0 last:pb-0"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="inline-flex items-center gap-2 font-medium text-ink">
+                    <span>
+                      {runtime.label} (
+                      <code className="rounded-[4px] border border-border-subtle bg-surface-sunken px-1 py-px font-mono">
+                        {runtime.binary}
+                      </code>
+                      )
+                    </span>
+                    {dependency !== undefined && (
+                      <InstallStatusPill installed={dependency.installed} />
+                    )}
+                  </p>
+                  {dependency !== undefined &&
+                    !dependency.installed &&
+                    dependency.canAutoInstall && (
+                      <InstallButton
+                        name={dependency.displayName}
+                        command={dependency.installCommandDisplay}
+                        busy={isInstalling(runtime.id)}
+                        disabled={busy}
+                        onInstall={() => installIds([runtime.id])}
+                      />
+                    )}
+                </div>
+                <ol className="space-y-3">
+                  {guide.cliInstallCommand && (
+                    <li className="flex items-start gap-3">
+                      <StepPill index={1} />
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <p className="font-medium text-ink">Install</p>
+                        <CommandBar
+                          command={guide.cliInstallCommand}
+                          feedback={copyFeedback[`${runtime.binary}-install`]}
+                          onCopy={() => {
+                            void handleCopy(
+                              `${runtime.binary}-install`,
+                              guide.cliInstallCommand!,
+                            )
+                          }}
+                        />
+                      </div>
+                    </li>
                   )}
-                </p>
-                {antigravityDependency !== undefined &&
-                  !antigravityDependency.installed &&
-                  antigravityDependency.canAutoInstall && (
-                    <InstallButton
-                      name={antigravityDependency.displayName}
-                      command={antigravityDependency.installCommandDisplay}
-                      busy={isInstalling('antigravity')}
-                      disabled={busy}
-                      onInstall={() => installIds(['antigravity'])}
-                    />
+                  {guide.cliLoginCommand && (
+                    <li className="flex items-start gap-3">
+                      <StepPill index={guide.cliInstallCommand ? 2 : 1} />
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <p className="font-medium text-ink">CLI sign-in</p>
+                        <CommandBar
+                          command={guide.cliLoginCommand}
+                          feedback={copyFeedback[`${runtime.binary}-login`]}
+                          onCopy={() => {
+                            void handleCopy(
+                              `${runtime.binary}-login`,
+                              guide.cliLoginCommand!,
+                            )
+                          }}
+                        />
+                      </div>
+                    </li>
                   )}
+                </ol>
+                {guide.note && <p className="leading-relaxed">{guide.note}</p>}
               </div>
-              <ol className="space-y-3">
-                {antigravity.cliInstallCommand && (
-                  <li className="flex items-start gap-3">
-                    <StepPill index={1} />
-                    <div className="min-w-0 flex-1 space-y-1.5">
-                      <p className="font-medium text-ink">Install</p>
-                      <CommandBar
-                        command={antigravity.cliInstallCommand}
-                        feedback={copyFeedback['agy-install']}
-                        onCopy={() => {
-                          void handleCopy(
-                            'agy-install',
-                            antigravity.cliInstallCommand!,
-                          )
-                        }}
-                      />
-                    </div>
-                  </li>
-                )}
-                {antigravity.cliLoginCommand && (
-                  <li className="flex items-start gap-3">
-                    <StepPill index={antigravity.cliInstallCommand ? 2 : 1} />
-                    <div className="min-w-0 flex-1 space-y-1.5">
-                      <p className="font-medium text-ink">CLI sign-in</p>
-                      <CommandBar
-                        command={antigravity.cliLoginCommand}
-                        feedback={copyFeedback['agy-login']}
-                        onCopy={() => {
-                          void handleCopy(
-                            'agy-login',
-                            antigravity.cliLoginCommand!,
-                          )
-                        }}
-                      />
-                    </div>
-                  </li>
-                )}
-              </ol>
-              {antigravity.note && (
-                <p className="leading-relaxed">{antigravity.note}</p>
-              )}
-            </div>
-          </section>
-        )
-      })()}
+            )
+          })}
+        </div>
+      </section>
 
       <section
         aria-labelledby="environment-setup-heading"

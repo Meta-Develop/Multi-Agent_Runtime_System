@@ -122,6 +122,47 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
       ),
     ).toBeInTheDocument()
     expect(screen.getByText('agy login --no-browser')).toBeInTheDocument()
+    expect(
+      screen.getByText('curl -LsSf https://mistral.ai/vibe/install.sh | bash'),
+    ).toBeInTheDocument()
+    expect(screen.getByText('vibe --setup')).toBeInTheDocument()
+  })
+
+  it('renders Mistral Vibe under additional runtimes with live status and one-click install', async () => {
+    const user = userEvent.setup()
+    vi.mocked(tauri.listDependencies).mockResolvedValue([
+      dependency({
+        id: 'vibe',
+        displayName: 'Mistral Vibe (vibe)',
+        installCommandDisplay:
+          'curl -LsSf https://mistral.ai/vibe/install.sh | bash',
+      }),
+    ])
+    vi.mocked(tauri.installDependency).mockResolvedValue(
+      installResult({ id: 'vibe', displayName: 'Mistral Vibe (vibe)' }),
+    )
+    renderProviders()
+
+    const section = await screen.findByRole('region', {
+      name: 'Additional Supported CLI Runtimes',
+    })
+    expect(within(section).getByText('not-installed')).toBeInTheDocument()
+    expect(
+      within(section).getByText(
+        'curl -LsSf https://mistral.ai/vibe/install.sh | bash',
+      ),
+    ).toBeInTheDocument()
+    expect(within(section).getByText('vibe --setup')).toBeInTheDocument()
+    expect(
+      within(section).getByText('agy login --no-browser'),
+    ).toBeInTheDocument()
+
+    await user.click(
+      within(section).getByRole('button', {
+        name: 'Install Mistral Vibe (vibe)',
+      }),
+    )
+    expect(tauri.installDependency).toHaveBeenCalledWith('vibe')
   })
 
   it('switches OS setup tabs and surfaces exact verified prerequisite commands and disclosures', async () => {
