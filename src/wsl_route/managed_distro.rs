@@ -333,15 +333,19 @@ fn strip_probe_exit_prefix(normalized: &str) -> &str {
 
 fn is_no_distributions_diagnostic(normalized: &str) -> bool {
     let body = strip_probe_exit_prefix(normalized);
-    [
-        "windows subsystem for linux has no installed distributions",
-        "linux 用 windows サブシステムにインストールされているディストリビューションはありません",
-        "wsl/wsl_e_default_distro_not_found",
-        "wsl_e_default_distro_not_found",
-        "no installed distributions",
-    ]
-    .iter()
-    .any(|prefix| body.starts_with(prefix))
+    matches!(
+        body,
+        "no installed distributions"
+            | "windows subsystem for linux has no installed distributions"
+            | "linux 用 windows サブシステムにインストールされているディストリビューションはありません"
+            | "wsl/wsl_e_default_distro_not_found"
+            | "wsl_e_default_distro_not_found"
+            | "error code: wsl/wsl_e_default_distro_not_found"
+            | "error code: wsl_e_default_distro_not_found"
+    ) || body.starts_with("windows subsystem for linux has no installed distributions.")
+        || body.starts_with(
+            "linux 用 windows サブシステムにインストールされているディストリビューションはありません。",
+        )
 }
 
 impl ManagedDistroInventory {
@@ -1397,6 +1401,26 @@ mod tests {
             "Access denied; cannot confirm no installed distributions"
         )
         .is_err());
+        assert!(ManagedDistroInventory::from_no_distributions_diagnostic(
+            "no installed distributions could be enumerated: access denied"
+        )
+        .is_err());
+        assert!(ManagedDistroInventory::from_no_distributions_diagnostic(
+            "Error code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND"
+        )
+        .is_ok());
+        assert_eq!(
+            WslOnboardingStatus::for_wsl(WslPrerequisiteProbe::Failed(
+                "Error code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND"
+            )),
+            WslOnboardingStatus::WslInstalled
+        );
+        assert_eq!(
+            WslOnboardingStatus::for_wsl(WslPrerequisiteProbe::Failed(
+                "no installed distributions could be enumerated: access denied"
+            )),
+            WslOnboardingStatus::WslProbeFailed
+        );
         let jp_empty = ManagedDistroInventory::from_no_distributions_diagnostic(
             "Linux 用 Windows サブシステムにインストールされているディストリビューションはありません。\n",
         )
