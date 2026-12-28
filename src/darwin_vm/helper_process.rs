@@ -46,14 +46,18 @@ const READER_POLL_MILLIS: libc::c_int = 25;
 /// Most bytes a cancelled reader still consumes. Exceeds what a pipe buffers, and
 /// stops a descendant that keeps writing from holding the reader open.
 const CANCELLED_DRAIN_LIMIT_BYTES: usize = 1024 * 1024;
-/// How long one background reaper polls before leaving the rest to later sweeps.
-const REAPER_POLL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Pause between sweeps of the background reaper.
+const REAPER_SWEEP_INTERVAL: Duration = Duration::from_millis(50);
+const REAPER_THREAD_NAME: &str = "mars-helper-reaper";
 
 /// Children that outlived their adapter's bounded reap. Ownership stays here
 /// until a sweep reaps them, whether or not a reaper thread could be started.
 static PENDING_REAPERS: Mutex<Vec<Child>> = Mutex::new(Vec::new());
-/// While set, only the named thread sweeps, so that concurrently running tests
-/// cannot reap the child a test is observing.
+/// Set while a [`ReaperClaim`] exists, which limits the process to one reaper.
+static REAPER_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// While set, only the named thread and the reaper sweep, and only the named
+/// thread starts a reaper, so that concurrently running tests cannot interfere
+/// with the child a test is observing.
 #[cfg(test)]
 static SWEEP_OWNER: Mutex<Option<thread::ThreadId>> = Mutex::new(None);
 
@@ -61,53 +65,103 @@ fn pending_reapers() -> MutexGuard<'static, Vec<Child>> {
     PENDING_REAPERS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Retry `SIGKILL` and reap whatever has exited, without blocking on any child.
+#[cfg(test)]
+fn held_by_another_test() -> bool {
+    let owner = *SWEEP_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+    owner.is_some_and(|owner| owner != thread::current().id())
+}
+
+/// Reap whatever has exited and `SIGKILL` the rest, without blocking.
 fn sweep_pending_reapers() {
     let mut pending = pending_reapers();
     #[cfg(test)]
-    {
-        let owner = *SWEEP_OWNER.lock().unwrap_or_else(|e| e.into_inner());
-        if owner.is_some_and(|owner| owner != thread::current().id()) {
-            return;
-        }
+    if held_by_another_test() && thread::current().name() != Some(REAPER_THREAD_NAME) {
+        return;
     }
-    pending.retain_mut(|child| {
-        // `Child` sends no signal once it has been waited on.
-        let _ = child.kill();
-        matches!(child.try_wait(), Ok(None))
+    pending.retain_mut(|child| match child.try_wait() {
+        Ok(Some(_)) => false,
+        // Still unreaped, so the PID cannot have been recycled.
+        Ok(None) => {
+            let _ = child.kill();
+            !matches!(child.try_wait(), Ok(Some(_)))
+        }
+        // `ECHILD`: already reaped elsewhere, so the PID must not be signalled.
+        // Other errors are retried by the next sweep.
+        Err(error) => error.raw_os_error() != Some(libc::ECHILD),
     });
 }
 
-/// Take ownership of an unreaped child. A reaper thread is started only if
-/// `SIGKILL` was delivered; otherwise later sweeps retry.
-fn handoff_unreaped_child(
-    child: Child,
-    killed: bool,
-    spawn_reaper: impl FnOnce() -> io::Result<()>,
-) {
-    // Stored first, so a failed thread spawn cannot lose the child.
-    pending_reapers().push(child);
-    if killed {
-        // On failure the child remains queued for the next sweep.
-        let _ = spawn_reaper();
+/// Exclusive right to run the reaper, released on drop. A failed thread spawn
+/// drops the closure holding it, which releases it too.
+struct ReaperClaim;
+
+impl ReaperClaim {
+    fn acquire() -> Option<Self> {
+        REAPER_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            // Lazy: an eagerly built claim would release on failure.
+            .map(|_| Self)
     }
 }
 
-/// Sweep until the queue drains or [`REAPER_POLL_TIMEOUT`] passes.
-fn spawn_reaper_thread() -> io::Result<()> {
+impl Drop for ReaperClaim {
+    fn drop(&mut self) {
+        REAPER_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+/// Start the reaper if children are queued and none is running.
+fn ensure_reaper_running() {
+    ensure_reaper_running_with(spawn_reaper_thread);
+}
+
+fn ensure_reaper_running_with(spawn_reaper: impl FnOnce(ReaperClaim) -> io::Result<()>) {
+    #[cfg(test)]
+    if held_by_another_test() {
+        return;
+    }
+    if pending_reapers().is_empty() {
+        return;
+    }
+    if let Some(claim) = ReaperClaim::acquire() {
+        // On failure the children stay queued and a later call tries again.
+        let _ = spawn_reaper(claim);
+    }
+}
+
+/// Take ownership of an unreaped child and make sure it will be reaped.
+fn handoff_unreaped_child(child: Child, spawn_reaper: impl FnOnce(ReaperClaim) -> io::Result<()>) {
+    // Stored first, so a failed thread spawn cannot lose the child.
+    pending_reapers().push(child);
+    ensure_reaper_running_with(spawn_reaper);
+}
+
+fn spawn_reaper_thread(claim: ReaperClaim) -> io::Result<()> {
     thread::Builder::new()
-        .name("mars-helper-reaper".into())
-        .spawn(|| {
-            let started = Instant::now();
-            loop {
-                sweep_pending_reapers();
-                if pending_reapers().is_empty() || started.elapsed() >= REAPER_POLL_TIMEOUT {
-                    break;
-                }
-                thread::sleep(EXIT_POLL_INTERVAL);
-            }
-        })
+        .name(REAPER_THREAD_NAME.into())
+        .spawn(move || run_reaper(claim))
         .map(drop)
+}
+
+/// Sweep until the queue is empty.
+fn run_reaper(mut claim: ReaperClaim) {
+    loop {
+        sweep_pending_reapers();
+        if !pending_reapers().is_empty() {
+            thread::sleep(REAPER_SWEEP_INTERVAL);
+            continue;
+        }
+        drop(claim);
+        // A child queued before the release saw the claim still taken.
+        if pending_reapers().is_empty() {
+            return;
+        }
+        match ReaperClaim::acquire() {
+            Some(next) => claim = next,
+            None => return,
+        }
+    }
 }
 
 /// Bounds on every blocking interaction with the helper process.
@@ -222,6 +276,7 @@ impl HelperProcessHypervisor {
     pub fn spawn_and_wait_started(config: &HelperProcessConfig) -> Result<Self> {
         config.validate()?;
         sweep_pending_reapers();
+        ensure_reaper_running();
         let mut child = Command::new(&config.helper_executable)
             .arg("--boot-config")
             .arg(&config.boot_config_path)
@@ -278,6 +333,20 @@ impl HelperProcessHypervisor {
             }
         }
         Ok(self.cached_exit_code)
+    }
+
+    /// Poll once and report whether nothing is left to reap or signal, either
+    /// because the child was reaped here or because `wait` reports `ECHILD`.
+    fn settle_exit(&mut self) -> bool {
+        if let Err(error) = self.poll_exit() {
+            let code = error
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error);
+            if code == Some(libc::ECHILD) {
+                self.reaped = true;
+            }
+        }
+        self.reaped
     }
 
     fn record_exit(&mut self, status: std::process::ExitStatus) {
@@ -449,6 +518,9 @@ impl DarwinVmHypervisorControl for HelperProcessHypervisor {
     }
 
     fn wait_stopped(&mut self) -> Result<HelperStopOutcome> {
+        // Done first so that no early error return skips it.
+        sweep_pending_reapers();
+        ensure_reaper_running();
         let deadline = Instant::now()
             .checked_add(self.timeouts.stop_grace_timeout)
             .context("helper deadline overflow")?;
@@ -465,7 +537,6 @@ impl DarwinVmHypervisorControl for HelperProcessHypervisor {
         self.stop_and_join_readers();
         // The sender is gone, so this empties everything still queued.
         self.absorb_queued();
-        sweep_pending_reapers();
         Ok(HelperStopOutcome {
             stopped_event: self.stopped_event.clone(),
             exit_code: self
@@ -479,25 +550,24 @@ impl DarwinVmHypervisorControl for HelperProcessHypervisor {
 impl Drop for HelperProcessHypervisor {
     fn drop(&mut self) {
         // Errors cannot be reported from here; every step stays bounded.
-        let _ = self.poll_exit();
-        let mut killed = false;
-        if !self.reaped {
-            killed = self.send_signal(libc::SIGKILL).is_ok();
+        if !self.settle_exit() {
+            let _ = self.send_signal(libc::SIGKILL);
             let now = Instant::now();
             let deadline = now.checked_add(DROP_REAP_TIMEOUT).unwrap_or(now);
             while matches!(self.poll_exit(), Ok(None)) && Instant::now() < deadline {
                 thread::sleep(EXIT_POLL_INTERVAL);
             }
         }
-        if !self.reaped {
+        if !self.settle_exit() {
             // Slow kernel teardown or a failed kill: keep `Drop` bounded
             // without giving up ownership of the child.
             if let Some(child) = self.child.take() {
-                handoff_unreaped_child(child, killed, spawn_reaper_thread);
+                handoff_unreaped_child(child, spawn_reaper_thread);
             }
         }
         self.stop_and_join_readers();
         sweep_pending_reapers();
+        ensure_reaper_running();
     }
 }
 
@@ -986,25 +1056,33 @@ while True:
         *SWEEP_OWNER.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread::current().id());
         let _guard = SweepGuard;
         let is_pending = |pid: u32| pending_reapers().iter().any(|child| child.id() == pid);
-
-        for killed in [true, false] {
-            let child = Command::new("sleep").arg("5").spawn()?;
-            let pid = child.id();
-            let mut spawn_attempted = false;
-            handoff_unreaped_child(child, killed, || {
-                spawn_attempted = true;
-                Err(io::Error::other("injected"))
-            });
-            assert_eq!(spawn_attempted, killed);
-            assert!(is_pending(pid));
+        // Never sweeps, so only the reaper thread can drain the queue.
+        let await_reaper = |pid: u32| {
             let deadline = Instant::now() + Duration::from_secs(4);
             while is_pending(pid) {
-                assert!(Instant::now() < deadline, "the child was not swept");
-                sweep_pending_reapers();
+                assert!(Instant::now() < deadline, "the child was not reaped");
                 thread::sleep(EXIT_POLL_INTERVAL);
             }
             assert_reaped(pid);
-        }
+        };
+
+        let child = Command::new("sleep").arg("5").spawn()?;
+        let pid = child.id();
+        let mut spawn_attempted = false;
+        handoff_unreaped_child(child, |_claim| {
+            spawn_attempted = true;
+            Err(io::Error::other("injected"))
+        });
+        assert!(spawn_attempted);
+        assert!(!REAPER_ACTIVE.load(Ordering::Acquire));
+        assert!(is_pending(pid));
+        ensure_reaper_running();
+        await_reaper(pid);
+
+        let child = Command::new("sleep").arg("5").spawn()?;
+        let pid = child.id();
+        handoff_unreaped_child(child, spawn_reaper_thread);
+        await_reaper(pid);
         Ok(())
     }
 
