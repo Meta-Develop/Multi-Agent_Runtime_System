@@ -1653,6 +1653,61 @@ mod tests {
     }
 
     #[test]
+    fn contract_first_approved_revision_has_canonical_dynamic_o1_artifact() -> Result<()> {
+        let proposal = EscalationProposal {
+            proposal_id: "revise-interface".into(),
+            origin_assignment_id: "left".into(),
+            origin_role: AgentRole::Worker,
+            kind: EscalationProposalKind::ArchitectureConflict,
+            summary: "The interface needs a recoverable error".into(),
+            evidence: vec!["The left consumer must report an error".into()],
+            suggested_paths: vec!["README.md".into()],
+            blocking: true,
+        };
+        let decision = OperatorEscalationDecision {
+            schema_version: super::super::escalation::OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION,
+            run_id: "contract-first-scheduler".into(),
+            proposal_id: proposal.proposal_id.clone(),
+            proposal_sha256: proposal.canonical_sha256()?,
+            decided_by: "operator".into(),
+            approval_note: "Approve a recoverable contract error".into(),
+            action: OperatorEscalationAction::ApproveReplan {
+                override_paths: Vec::new(),
+                additional_guidance: None,
+            },
+        };
+        let existing_ids = BTreeSet::from(["freeze".into(), "left".into(), "right".into()]);
+        let assignment =
+            synthesize_human_approved_o1_assignment(1, 1, &proposal, &decision, &existing_ids)?;
+        validate_contract_revision_scope(
+            &assignment.assigned_paths,
+            &["README.md".into(), "checks/contract.sh".into()],
+        )?;
+        assert_eq!(assignment.id, "o1-replan-r1-1-revise-interface");
+        let mut artifact = PlanRevisionArtifact {
+            schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+            revision: PlanRevision {
+                revision: 1,
+                trigger_proposal_ids: vec![proposal.proposal_id],
+                added_o1_assignment_ids: vec![assignment.id.clone()],
+                added_dependency_edges: vec![(assignment.id.clone(), "freeze".into())],
+                rationale: "Admit approved contract revision".into(),
+            },
+            admitted_assignments: vec![assignment],
+        };
+        validate_plan_revision_artifact(&artifact, 1, &mut existing_ids.clone())?;
+
+        // The selected execution runtime must never be persisted as an assignment override.
+        artifact.admitted_assignments[0].runtime = Some(super::super::SupervisorRuntime::Codex);
+        let error = validate_plan_revision_artifact(&artifact, 1, &mut existing_ids.clone())
+            .expect_err("plan revision must reject an explicit runtime override");
+        assert!(error
+            .to_string()
+            .contains("synthesized O1 assignment shape contract"));
+        Ok(())
+    }
+
+    #[test]
     fn plan_revision_artifact_validation_and_path_parsing_fail_closed() -> Result<()> {
         // Canonical path parsing accepts only assignments/plan-revision-<N>.json (N >= 1).
         assert_eq!(

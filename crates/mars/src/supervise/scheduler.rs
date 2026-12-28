@@ -12202,6 +12202,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     let mut approved_triggers = Vec::new();
     let mut approved_assignments = Vec::new();
     let mut approval_tokens = Vec::new();
+    let mut approved_contract_runtime = None;
     let next_round = dynamic_controller.next_revision_number()?;
     let mut known_ids = dynamic_controller.tracked_assignment_ids();
     let mut ordinal = 0usize;
@@ -12221,14 +12222,13 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             }
             super::escalation::OperatorEscalationAction::ApproveReplan { .. } => {
                 ordinal = ordinal.saturating_add(1);
-                let mut synthesized =
-                    super::dynamic_replan::synthesize_human_approved_o1_assignment(
-                        next_round,
-                        ordinal,
-                        &record.proposal,
-                        decision,
-                        &known_ids,
-                    )?;
+                let synthesized = super::dynamic_replan::synthesize_human_approved_o1_assignment(
+                    next_round,
+                    ordinal,
+                    &record.proposal,
+                    decision,
+                    &known_ids,
+                )?;
                 if let Some(contract) = &contract {
                     ensure!(
                         record.proposal.requests_contract_revision(contract)
@@ -12247,7 +12247,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                         })
                         .and_then(|event| event.provenance.choice.as_ref())
                         .context("approved contract revision has no frozen launch selection")?;
-                    synthesized.runtime = Some(runtime_from_name(&choice.candidate.runtime)?);
+                    approved_contract_runtime = Some(runtime_from_name(&choice.candidate.runtime)?);
                     assignment_metadata
                         .contract_check_assignments
                         .insert(synthesized.id.clone());
@@ -12264,7 +12264,14 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     let mut candidate_plan = plan.clone();
     candidate_plan
         .assignments
-        .extend(approved_assignments.clone());
+        .extend(approved_assignments.iter().cloned().map(|mut assignment| {
+            // The frozen selector choice binds execution only. The revision ledger
+            // records the canonical synthesized assignment.
+            if let Some(runtime) = approved_contract_runtime {
+                assignment.runtime = Some(runtime);
+            }
+            assignment
+        }));
     super::runtime_executables::validate_plan(&candidate_plan, &options)?;
     super::grok_acp_qualification::archive_and_admit(
         &mut artifact_writer,
@@ -12405,7 +12412,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         &prior_assignment_ids,
     )?;
     let mut wave_pending = BTreeSet::new();
-    let cloned_for_requested = admitted_assignments.clone();
+    let execution_assignments = candidate_plan.assignments.split_off(start_index);
     let applied_revision = apply_admitted_o1_plan_revision(
         &mut plan,
         &mut assignment_schedule,
@@ -12413,11 +12420,11 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         &mut wave_pending,
         super::dynamic_replan::DynamicO1AdmissionOutcome::Admitted {
             revision: admitted_revision,
-            admitted_assignments,
+            admitted_assignments: execution_assignments,
         },
     )?
     .context("admitted human-approved revision missing after apply")?;
-    requested_plan.assignments.extend(cloned_for_requested);
+    requested_plan.assignments.extend(admitted_assignments);
 
     checkpoint_writer.plan_revision_admitted(&applied_revision, &added_checkpoint_entries)?;
     super::messaging_bridge::admit_dynamic_o1_messaging_identities(
