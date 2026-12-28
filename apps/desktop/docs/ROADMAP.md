@@ -304,7 +304,7 @@ and Linux AppImage installers, a published multi-architecture container image,
 and automated signed release publication remain open. Real-Mac installation,
 Keychain, and account-authority verification also remain open.
 
-Onboarding note: under the [product roadmap](../../README.md#roadmap) P0,
+Onboarding note: under the [product roadmap](../../../README.md#roadmap) P0,
 Windows setup should guide the WSL2 prerequisite alongside agent CLI setup. This
 guidance is planned and does not change the M7 status above.
 

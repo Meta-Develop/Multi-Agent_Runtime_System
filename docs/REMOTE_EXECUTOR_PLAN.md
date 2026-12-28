@@ -1,6 +1,6 @@
 # Remote Agent Executor Plan
 
-**Status:** Persistent server compute offload and distributed remote execution are P2 future work on the [product roadmap](../README.md#roadmap), following local-first execution on Linux, in a macOS Linux micro-VM and in Windows WSL2. Linux already has an opt-in SSH candidate route (`SupervisedSshExecutor` under `src/external_agent/executor/`), including owner-paired peer placement, whose live qualification is still open, alongside the separate atomic command executor (`src/executor.rs`, `src/executor/ssh.rs`). Local execution remains the default. See [supervised SSH qualification](qualification/supervised-ssh.md) for current behavior, validation and open gates. The design sections, source anchor table, and phase sequence below are preserved as historical design context.
+**Status:** Persistent server compute offload and distributed remote execution are P2 future work on the [product roadmap](../README.md#roadmap), following local-first execution on Linux, in a macOS Linux micro-VM and in Windows WSL2. Linux already has an opt-in SSH candidate route (`SupervisedSshExecutor` under `crates/mars/src/external_agent/executor/`), including owner-paired peer placement, whose live qualification is still open, alongside the separate atomic command executor (`crates/mars/src/executor.rs`, `crates/mars/src/executor/ssh.rs`). Local execution remains the default. See [supervised SSH qualification](qualification/supervised-ssh.md) for current behavior, validation and open gates. The design sections, source anchor table, and phase sequence below are preserved as historical design context.
 
 ## Motivation
 
@@ -32,7 +32,7 @@ The target is an executor abstraction, not a second orchestration system. The co
 
 ## Historical design anchors
 
-The following anchors capture the original pre-implementation design snapshot and have since drifted as the codebase evolved. See `src/executor.rs`, `src/executor/ssh.rs`, `src/external_agent/executor/`, and [supervised SSH qualification](qualification/supervised-ssh.md) for current code and qualification status.
+The following anchors capture the original pre-implementation design snapshot and have since drifted as the codebase evolved. See `crates/mars/src/executor.rs`, `crates/mars/src/executor/ssh.rs`, `crates/mars/src/external_agent/executor/`, and [supervised SSH qualification](qualification/supervised-ssh.md) for current code and qualification status.
 
 | Concern | Historical source anchor | Design consequence |
 | --- | --- | --- |
@@ -216,7 +216,7 @@ Remote execution adds external effects whose result can become uncertain even wh
 
 ## Implementation sequence and dependencies
 
-> **Historical sequence note:** The numbered sequence below (steps 1–9) records the original pre-implementation design order. The atomic executor traits and implementations (`AgentExecutor`, `LocalExecutor`, `SshExecutor`) now exist in `src/executor.rs` and `src/executor/ssh.rs`, while the opt-in Linux supervised SSH candidate route uses the separate `SupervisedSshExecutor` protocol under `src/external_agent/executor/`. For the current live qualification gate (a verified two-host SSH run on a trusted, admitted target), see [supervised SSH qualification](qualification/supervised-ssh.md); remaining qualification, multi-host fabric work, and persistent server offload are tracked as P2 future work.
+> **Historical sequence note:** The numbered sequence below (steps 1–9) records the original pre-implementation design order. The atomic executor traits and implementations (`AgentExecutor`, `LocalExecutor`, `SshExecutor`) now exist in `crates/mars/src/executor.rs` and `crates/mars/src/executor/ssh.rs`, while the opt-in Linux supervised SSH candidate route uses the separate `SupervisedSshExecutor` protocol under `crates/mars/src/external_agent/executor/`. For the current live qualification gate (a verified two-host SSH run on a trusted, admitted target), see [supervised SSH qualification](qualification/supervised-ssh.md); remaining qualification, multi-host fabric work, and persistent server offload are tracked as P2 future work.
 
 1. **Preflight the pilot host.** Confirm the designated pilot host is healthy before effectful pilot work. This is a release dependency, not a reason to weaken tests or simulate production evidence.
 2. **Freeze the Phase A protocol.** Define the manifest, launch/status/termination receipts, identity tuple, checksums, bounds, and uncertain-state vocabulary. Run only the manual/out-of-band or nonpublishable protocol spike.

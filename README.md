@@ -240,7 +240,7 @@ available today.
   existing qualified baseline.
 - **macOS:** an embedded Linux micro-VM on Apple `Virtualization.framework`
   ([Swift helper](packaging/darwin-vm/Helper.swift), [host
-  contracts](src/darwin_vm/)), created and torn down for each task, with no
+  contracts](crates/mars/src/darwin_vm/)), created and torn down for each task, with no
   separate VM software for end users to install. A host-to-VM relay provides
   provider credentials and proxied access; long-lived credentials stay on the
   host. Guest runtime work and Phase 5v-e signed live qualification
