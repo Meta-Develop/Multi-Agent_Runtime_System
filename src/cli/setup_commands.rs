@@ -1029,8 +1029,11 @@ fn parse_existing_distro(value: &str) -> std::result::Result<Distribution, Strin
     value
         .split_once(':')
         .filter(|(name, version)| !version.contains(':') && valid_inventory_distro_name(name))
-        .and_then(|(name, version)| {
-            let version = version.parse().ok().filter(|version| *version > 0)?;
+        .and_then(|(name, raw_version)| {
+            let version: u8 = raw_version
+                .parse()
+                .ok()
+                .filter(|version: &u8| *version > 0 && version.to_string() == raw_version)?;
             Some(Distribution {
                 name: name.to_owned(),
                 version,
@@ -1595,6 +1598,8 @@ mod tests {
             " mars-runtime:2",
             "   :2",
             "Ubuntu:0",
+            "Ubuntu:+2",
+            "Ubuntu:02",
             "Ubuntu:two",
         ] {
             assert!(parse_existing_distro(existing).is_err(), "{existing}");

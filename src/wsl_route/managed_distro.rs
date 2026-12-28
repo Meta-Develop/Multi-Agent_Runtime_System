@@ -395,9 +395,20 @@ fn matches_known_no_distributions_body(text: &str) -> bool {
         .chars()
         .filter(|c| !c.is_whitespace() && !c.is_control())
         .collect();
+    let probe_truncated = text.chars().count() == 256;
     CANONICAL_BODIES.iter().any(|(min_sentence, canonical)| {
+        let min_with_punct = canonical
+            .get(..min_sentence.len() + 1)
+            .filter(|s| s.ends_with('.'))
+            .or_else(|| {
+                canonical
+                    .get(..min_sentence.len() + '。'.len_utf8())
+                    .filter(|s| s.ends_with('。'))
+            });
         compact == *min_sentence
-            || (compact.len() > min_sentence.len()
+            || min_with_punct.is_some_and(|punct| compact == punct)
+            || compact == *canonical
+            || (probe_truncated
                 && compact.starts_with(min_sentence)
                 && canonical.starts_with(&compact))
     })
@@ -1486,6 +1497,10 @@ mod tests {
         .is_err());
         assert!(ManagedDistroInventory::from_no_distributions_diagnostic(
             "Windows Subsystem for Linux has no installed distributions. Access is denied."
+        )
+        .is_err());
+        assert!(ManagedDistroInventory::from_no_distributions_diagnostic(
+            "Windows Subsystem for Linux has no installed distributions. Y"
         )
         .is_err());
         assert!(ManagedDistroInventory::from_no_distributions_diagnostic(
