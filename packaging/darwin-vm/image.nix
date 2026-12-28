@@ -643,13 +643,11 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     EOF
     ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/systemd/system/mars-guest-seed.service"
 
-    # Phase 5v-e guest agent unit, installed DISABLED and NOT live-qualified:
-    # the `darwin-vm-guest` entrypoint (and its `--seed-disk` flag) does not
-    # exist yet, and `mars` treats an unknown first word as a literal goal
-    # prompt. Do not link this unit into multi-user.target.wants (or pull it in
-    # from another unit) until an explicit `darwin-vm-guest` subcommand is
-    # registered in src/cli.rs. The seed reaches the unprivileged agent only as
-    # a systemd credential.
+    # Phase 5v-e guest agent unit, enabled but NOT live-qualified. It runs the
+    # registered `mars darwin-vm-guest --seed-disk` subcommand and starts only
+    # when mars-guest-seed.service has staged /run/mars/seed.img; booting without
+    # a seed disk leaves it cleanly skipped. The seed reaches the unprivileged
+    # agent only as a systemd credential.
     ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/systemd/system/mars-guest-agent.service" <<'EOF'
     [Unit]
     Description=MARS Embedded Linux Guest Agent
@@ -657,8 +655,6 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     Requires=mars-guest-firewall.service mars-guest-preflight.service mars-guest-seed.service
     Wants=user@1000.service
     ConditionPathExists=/run/mars/seed.img
-    RefuseManualStart=yes
-    AssertPathExists=/etc/mars/darwin-vm-guest-entrypoint-enabled
 
     [Service]
     Type=exec
@@ -689,9 +685,11 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
       "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-firewall.service"
     ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-preflight.service \
       "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-preflight.service"
-    # mars-guest-agent.service is deliberately not enabled; see its comment above.
     ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-seed.service \
       "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-seed.service"
+    # The agent's ConditionPathExists= keeps seedless boots a clean no-op.
+    ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-agent.service \
+      "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-agent.service"
 
     ${pkgs.coreutils}/bin/cp "$rootfs_dir/etc/mars/firewall.nft" "$out/firewall.nft"
     ${pkgs.coreutils}/bin/chmod 0444 "$out/firewall.nft"
@@ -714,6 +712,7 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
       "$rootfs_dir/etc/systemd/system/mars-guest-preflight.service" \
       "$rootfs_dir/etc/systemd/system/mars-guest-seed.service" \
       "$rootfs_dir/etc/systemd/system/mars-guest-agent.service" \
+      "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-agent.service" \
       "$rootfs_dir/usr/libexec/mars/stage-seed-disk" \
       "$rootfs_dir/etc/systemd/system.conf" \
       "$rootfs_dir/etc/systemd/system/user@.service.d/delegate.conf" \

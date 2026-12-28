@@ -45,26 +45,52 @@ class DarwinVmImageGuestServiceTests(unittest.TestCase):
             ["nix-instantiate", "--parse", str(IMAGE_NIX)], check=True, capture_output=True
         )
 
-    def test_agent_unit_is_ordered_fail_closed_and_disabled(self) -> None:
+    def test_agent_unit_is_ordered_and_hardened(self) -> None:
         unit = self._unit("mars-guest-agent.service")
         for line in (
             "After=mars-guest-firewall.service mars-guest-preflight.service "
             "user@1000.service mars-guest-seed.service",
             "Requires=mars-guest-firewall.service mars-guest-preflight.service "
             "mars-guest-seed.service",
+            "Wants=user@1000.service",
             "ConditionPathExists=/run/mars/seed.img",
-            "LoadCredential=mars-seed:/run/mars/seed.img",
+            "Type=exec",
             "User=mars",
+            "Group=mars",
+            "Environment=XDG_RUNTIME_DIR=/run/user/1000",
+            "LoadCredential=mars-seed:/run/mars/seed.img",
             "CapabilityBoundingSet=",
+            "AmbientCapabilities=",
             "NoNewPrivileges=yes",
+            "PrivateTmp=yes",
             "PrivateDevices=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=read-only",
+            "ProtectKernelTunables=yes",
+            "ProtectKernelModules=yes",
+            "ProtectControlGroups=yes",
             "RestrictAddressFamilies=AF_UNIX AF_VSOCK",
+            "SystemCallFilter=@system-service",
+            "ExecStart=/usr/bin/mars darwin-vm-guest --seed-disk %d/mars-seed",
         ):
             self.assertIn(line, unit)
         self.assertIn(f'chmod 0444 "{UNIT_DIR}/mars-guest-agent.service"', self.text)
-        self.assertNotIn(f"{UNIT_DIR}/multi-user.target.wants/mars-guest-agent", self.text)
-        for name in ("firewall", "preflight", "seed"):
-            self.assertNotIn("mars-guest-agent", "\n".join(self._unit(f"mars-guest-{name}.service")))
+
+    def test_agent_unit_is_enabled_without_temporary_gate(self) -> None:
+        link = f"{UNIT_DIR}/multi-user.target.wants/mars-guest-agent.service"
+        self.assertIn(
+            f"ln -s /etc/systemd/system/mars-guest-agent.service \\\n"
+            f'      "{link}"',
+            self.text,
+        )
+        # The symlink is also listed in the rootfs prerequisite loop.
+        self.assertIn(f'      "{link}" \\\n', self.text)
+        unit = self._unit("mars-guest-agent.service")
+        self.assertIn("WantedBy=multi-user.target", unit)
+        self.assertNotIn("RefuseManualStart=yes", unit)
+        self.assertNotIn(
+            "AssertPathExists=/etc/mars/darwin-vm-guest-entrypoint-enabled", unit
+        )
 
     def test_seed_unit_is_enabled(self) -> None:
         self.assertIn(
@@ -137,11 +163,6 @@ class DarwinVmImageGuestServiceTests(unittest.TestCase):
         self.assertIn("ExecStart=/usr/sbin/nft -f /etc/mars/firewall.nft", firewall)
         self.assertIn('receipt_path = out / "image-receipt.json"', self.text)
         self.assertIn('sort_keys=True, separators=(",", ":")', self.text)
-
-    def test_guest_agent_unit_fails_closed_until_cli_entrypoint_exists(self) -> None:
-        unit = self._unit("mars-guest-agent.service")
-        self.assertIn("RefuseManualStart=yes", unit)
-        self.assertIn("AssertPathExists=/etc/mars/darwin-vm-guest-entrypoint-enabled", unit)
 
 
 @unittest.skipUnless(os.name == "posix", "seed discovery requires POSIX")
