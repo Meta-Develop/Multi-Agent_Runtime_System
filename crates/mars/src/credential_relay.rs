@@ -661,13 +661,8 @@ fn upstream_url(raw: &str, auth_header: RelayAuthHeader) -> Result<Url, RelayUps
 }
 
 fn upstream_headers(request: &UpstreamHttpRequest) -> Result<HeaderMap, RelayUpstreamError> {
-    let listed = connection_listed(
-        request
-            .headers
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
-            .filter_map(|(_, value)| std::str::from_utf8(value).ok()),
-    );
+    let listed =
+        byte_connection_listed(&request.headers).map_err(|_| RelayUpstreamError::Transport)?;
     let mut headers = HeaderMap::new();
     for (name, value) in &request.headers {
         let name =
@@ -939,15 +934,10 @@ impl CredentialRelayServer {
 
     /// Guest environment for reaching this relay at `guest_base_url`.
     pub fn guest_env(&self, guest_base_url: &str) -> Result<GuestRelayEnvSpec> {
-        let provider = [
-            RelayProviderKind::OpenAi,
-            RelayProviderKind::Anthropic,
-            RelayProviderKind::Gemini,
-            RelayProviderKind::Xai,
-        ]
-        .into_iter()
-        .find(|p| p.upstream_origin() == self.shared.policy.upstream.origin())
-        .context("relay provider is unknown")?;
+        let provider = RelayProviderKind::ALL
+            .into_iter()
+            .find(|p| p.upstream_origin() == self.shared.policy.upstream.origin())
+            .context("relay provider is unknown")?;
         GuestRelayEnvSpec::for_provider(provider, guest_base_url, &self.shared.token)
     }
 
@@ -1250,6 +1240,17 @@ fn connection_listed<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
         .collect()
 }
 
+fn byte_connection_listed(
+    headers: &[(String, Vec<u8>)],
+) -> Result<Vec<String>, std::str::Utf8Error> {
+    let values = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        .map(|(_, value)| std::str::from_utf8(value))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(connection_listed(values.into_iter()))
+}
+
 fn is_hop_by_hop(name: &str) -> bool {
     matches!(
         name,
@@ -1461,13 +1462,7 @@ fn render_response(
     {
         return Err(502);
     }
-    let listed = connection_listed(
-        response
-            .headers
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
-            .filter_map(|(_, value)| std::str::from_utf8(value).ok()),
-    );
+    let listed = byte_connection_listed(&response.headers).map_err(|_| 502u16)?;
     let mut output = format!("HTTP/1.1 {status} {}\r\n", reason(status)).into_bytes();
     let mut head_length = None;
     for (name, value) in &response.headers {
@@ -2188,6 +2183,38 @@ mod tests {
                 "{raw} {auth:?}"
             );
         }
+    }
+
+    #[test]
+    fn upstream_headers_reject_non_utf8_connection() {
+        let request = UpstreamHttpRequest {
+            method: "GET",
+            url: "https://api.openai.com/v1/models".to_owned(),
+            headers: vec![
+                ("connection".to_owned(), b"close".to_vec()),
+                ("Connection".to_owned(), vec![0xff]),
+            ],
+            auth_header: RelayAuthHeader::AuthorizationBearer,
+            credential: Arc::new(RedactedSecret::new(REAL).unwrap()),
+            body: Vec::new(),
+        };
+        assert!(matches!(
+            upstream_headers(&request),
+            Err(RelayUpstreamError::Transport)
+        ));
+    }
+
+    #[test]
+    fn render_response_rejects_non_utf8_connection() {
+        let response = UpstreamHttpResponse {
+            status: 200,
+            headers: vec![
+                ("connection".to_owned(), b"close".to_vec()),
+                ("Connection".to_owned(), vec![0xff]),
+            ],
+            body: Vec::new(),
+        };
+        assert_eq!(render_response("GET", &response, REAL.as_bytes()), Err(502));
     }
 
     #[test]
