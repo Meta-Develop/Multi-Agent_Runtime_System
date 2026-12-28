@@ -21,6 +21,7 @@ pub mod manifest;
 pub mod permit;
 pub mod preflight;
 pub mod release_policy;
+pub mod runner;
 pub mod seed;
 pub mod session;
 pub mod vsock_client;
