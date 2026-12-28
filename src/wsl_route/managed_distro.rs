@@ -320,7 +320,7 @@ pub(crate) fn valid_inventory_distro_name(name: &str) -> bool {
     // entry such as `mars-runtime,Ubuntu` cannot slip past collision checks.
     // `*` also covers WSL's default-distribution marker.
     !name.is_empty()
-        && name.len() <= 255
+        && name.encode_utf16().count() <= 256
         && !matches!(name, "." | "..")
         && name.trim() == name
         && !name.contains("  ")
@@ -643,6 +643,9 @@ pub fn plan_managed_distro_import(
 }
 
 pub(crate) fn validate_windows_rootfs_path(path: &str) -> Result<String> {
+    if path.ends_with(['\\', '/']) {
+        return Err(ManagedDistroError::InvalidRootfsPath);
+    }
     local_drive_path(path)
         .filter(|validated| validated.len() > 3 && !is_virtual_disk(validated))
         .ok_or(ManagedDistroError::InvalidRootfsPath)
@@ -1275,7 +1278,17 @@ mod tests {
                 default: false,
             }])
         };
-        let too_long = "a".repeat(256);
+        let max_valid = "a".repeat(256);
+        assert!(entry(&max_valid).is_ok());
+        assert!(matches!(
+            validate_windows_rootfs_path(r"C:\staging\"),
+            Err(ManagedDistroError::InvalidRootfsPath)
+        ));
+        assert!(matches!(
+            validate_windows_rootfs_path("C:/staging/"),
+            Err(ManagedDistroError::InvalidRootfsPath)
+        ));
+        let too_long = "a".repeat(257);
         for name in [
             "",
             ".",
