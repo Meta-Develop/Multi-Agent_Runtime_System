@@ -5,7 +5,7 @@ import {
   type ReactElement,
   type ReactNode,
 } from 'react'
-import { useLocation, useSearchParams } from 'react-router-dom'
+import { useSearchParams } from 'react-router-dom'
 import AccountWindow from '@/components/AccountWindow'
 import AccountActions, {
   Confirmation,
@@ -16,7 +16,6 @@ import AddAccountForm from '@/components/AddAccountForm'
 import InitialMark from '@/components/InitialMark'
 import LaunchOperations from '@/components/LaunchOperations'
 import NotImplemented from '@/components/NotImplemented'
-import OrcaAccounts from '@/components/OrcaAccounts'
 import PageHeader from '@/components/PageHeader'
 import { MultiAccountUsage } from '@/components/ProviderUsagePanel'
 import SelectedAccountObservation from '@/components/SelectedAccountObservation'
@@ -43,7 +42,6 @@ import type {
  * incomplete slots (`FR-1`, `NFR-8`).
  */
 export default function Accounts() {
-  const location = useLocation()
   const [params, setParams] = useSearchParams()
   const providerFilter = params.get('provider')
   const [providers, setProviders] = useState<ProviderDescriptor[]>([])
@@ -154,7 +152,6 @@ export default function Accounts() {
         description="Every account this application can see, grouped by provider. Some adapters switch the tool itself; launch-selected adapters change only which account this application uses for a child process it launches."
       />
       <LaunchOperations />
-      <OrcaAccounts key={location.key} />
       {loading && (
         <p className="text-sm text-ink-muted" role="status">
           Loading accounts…
@@ -604,7 +601,7 @@ function AccountTable({
                 Status
               </th>
               <th scope="col" className="py-2 pr-3">
-                Quota left
+                Quota used
               </th>
               {showExpires && (
                 <th scope="col" className={showActions ? 'py-2 pr-3' : 'py-2'}>

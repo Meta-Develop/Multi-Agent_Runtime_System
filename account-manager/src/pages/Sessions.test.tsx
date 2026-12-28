@@ -411,7 +411,6 @@ describe('Sessions operator workflow', () => {
     render(<Sidebar />, { wrapper: MemoryRouter })
     for (const label of [
       'Overview',
-      'Workbench',
       'Accounts',
       'Providers',
       'Relay',

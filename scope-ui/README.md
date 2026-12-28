@@ -145,12 +145,11 @@ embeds via `include_str!`. Do not edit that generated file by hand.
 
 ## Verification
 
-The default suite uses Node's test runner. Two explicit local acceptance checks
-skip when their inputs are absent; no tools are installed or downloaded:
+The default suite uses Node's test runner. One explicit local acceptance check
+skips when its input is absent; no tools are installed or downloaded:
 
 ```bash
 SCOPE_CHROMIUM=/path/to/installed/chromium node --test tests/mobile-renderer.test.mjs
-ORCA_ASAR_PATH=/path/to/installed/orca/resources/app.asar node --test tests/orca-contract.test.mjs
 ```
 
 On Windows PowerShell, use an installed or extracted portable Chromium executable:
@@ -175,16 +174,11 @@ has explicit timeouts. No browser sandbox is disabled; the environment must
 support Chromium's normal sandbox. The injected fixture is syntax-checked and
 smoke-tested even when the renderer check skips. The fixture supplies API/stream
 responses without credentials; the test blocks external DNS, uses no owner
-profile and never contacts a phone or Orca runtime. This verifies the real
+profile and never contacts a phone. This verifies the real
 application renderer, not an isolated component. The embedded freshness and Rust
 Scope server regressions remain the checks for the normal HTTP entry.
 
-The contract check reads the installed 1.4.282 archive and its MIT notice, then
-runs the real pairing handler in a VM with all runtime calls/output stubbed. It
-checks default flags, unavailable offers and invalid flag combinations without
-creating or reading any invitation. Neither acceptance check runs the Orca CLI.
-
-See [the mobile operator guide](../docs/mobile-scope-operator.md) for the official
-Orca pairing/reconnect workflow, read-only exact-run status, device boundaries,
+See [the mobile operator guide](../docs/mobile-scope-operator.md) for the read-only
+exact-run status, device boundaries,
 and existing private-route prerequisites. Scope remains loopback-only and adds
 no authentication or public network surface.

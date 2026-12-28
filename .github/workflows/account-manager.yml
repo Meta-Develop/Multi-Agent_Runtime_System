@@ -410,13 +410,12 @@ jobs:
           }
           function Check-Overview($expectedGeneration = $null) {
             Wait-Page 'Overview'
-            $null = Wait-UI 'Selected workspace' ([System.Windows.Automation.ControlType]::Text)
             $null = Wait-UI 'Session progress' ([System.Windows.Automation.ControlType]::Text)
             $null = Wait-UI 'Refresh account summary' ([System.Windows.Automation.ControlType]::Button)
             # These lower-page texts may be outside the viewport. They must be
             # present in the real WebView tree, with no synthetic account rows.
             $null = Wait-UI 'Account quota' ([System.Windows.Automation.ControlType]::Text) $true $true
-            $null = Wait-UI 'Provider selections below are independent of the workspace and session. Quota is a recorded observation, not a live balance.' ([System.Windows.Automation.ControlType]::Text) $true $true
+            $null = Wait-UI 'Provider selections below are independent of the session. Quota is a recorded observation, not a live balance.' ([System.Windows.Automation.ControlType]::Text) $true $true
             $null = Wait-UI 'Account availability is unverified. Open Accounts to inspect provider results, then refresh this summary.' ([System.Windows.Automation.ControlType]::Text) $true $true
             $details = Wait-UI 'Account authority technical details' ([System.Windows.Automation.ControlType]::Button)
             Activate-UI $details
@@ -459,12 +458,7 @@ jobs:
             if ($retried.Generation -ne ($settings.Generation + 1)) { throw 'Settings retry did not complete exactly one native check' }
             Open-Page 'Overview'
             $returned = Check-Overview ($retried.Generation + 1)
-            Open-NextPage 'Overview' 'Workbench'
-            $null = Wait-UI 'Check again' ([System.Windows.Automation.ControlType]::Button)
-            Wait-Text '^No supported local Orca installation found\. This unit supports Orca 1\.4\.282'
-            $null = Wait-UI 'Local runtime' ([System.Windows.Automation.ControlType]::ComboBox) $false
-            $null = Wait-UI 'Connect' ([System.Windows.Automation.ControlType]::Button) $false
-            Open-NextPage 'Workbench' 'Sessions'
+            Open-NextPage 'Overview' 'Sessions'
             Wait-Text '^Not connected . choose a route and connect\.$'
             $null = Wait-UI 'Connect route' ([System.Windows.Automation.ControlType]::Button) $false
             $discover = Wait-UI 'Discover routes' ([System.Windows.Automation.ControlType]::Button)
@@ -476,20 +470,14 @@ jobs:
             Wait-Text '^Not connected . choose a route and connect\.$'
             $null = Wait-UI 'Connect route' ([System.Windows.Automation.ControlType]::Button) $false
             Open-NextPage 'Sessions' 'Accounts'
-            $null = Wait-UI 'Local Orca provider accounts' ([System.Windows.Automation.ControlType]::Text)
             # MARS's provider registry remains available without authority.
-            # Orca's separate provider picker requires a real installation.
             $null = Wait-UI 'Provider' ([System.Windows.Automation.ControlType]::ComboBox)
             foreach ($provider in @('Claude Code', 'Codex CLI', 'Cursor', 'Grok CLI', 'Gemini CLI')) {
               $null = Wait-UI $provider ([System.Windows.Automation.ControlType]::Text) $true $true
             }
-            $find = Wait-UI 'Find local Orca' ([System.Windows.Automation.ControlType]::Button)
-            Activate-UI $find
-            $null = Wait-UI 'Check Orca installation again' ([System.Windows.Automation.ControlType]::Button)
-            Wait-Text '^No supported local Orca installation found\. This section requires the native Windows user installation\.'
             $link = Wait-UI 'Accounts' ([System.Windows.Automation.ControlType]::Hyperlink)
             $link.SetFocus()
-            foreach ($previous in @('Sessions', 'Workbench', 'Overview')) {
+            foreach ($previous in @('Sessions', 'Overview')) {
               Send-UIKeys '+{TAB}'
               Wait-FocusedLink $previous
             }
@@ -519,7 +507,7 @@ jobs:
               if ($forbidden) { throw 'First run unexpectedly wrote account/authority state' }
             }
             Assert-Alive
-            Write-Output 'Real MARS Desktop preview passed Overview, Settings typed Retry, Workbench/Accounts disconnected states, Sessions discovery, keyboard navigation and idle checks without authority.'
+            Write-Output 'Real MARS Desktop preview passed Overview, Settings typed Retry, Sessions discovery, Accounts provider registry, keyboard navigation and idle checks without authority.'
           } finally {
             if ($null -ne $process) {
               $process.Refresh()

@@ -223,7 +223,6 @@ beforeEach(() => {
       expect(expected).toEqual(request.command === 'list' ? undefined : binding)
       return handler(request)
     }
-    if (command === 'workbench_runtimes') return []
     if (['list_providers', 'list_accounts', 'list_quota'].includes(command))
       return []
     if (command === 'account_authority_state')
@@ -281,8 +280,8 @@ async function submitCorrection() {
 }
 async function reopenSessions(user: ReturnType<typeof userEvent.setup>) {
   const before = calls().length
-  await user.click(screen.getByRole('link', { name: 'Workbench' }))
-  await screen.findByRole('heading', { name: 'Workbench' })
+  await user.click(screen.getByRole('link', { name: 'Accounts' }))
+  await screen.findByRole('heading', { name: 'Accounts' })
   await user.click(screen.getByRole('link', { name: 'Sessions' }))
   await screen.findByRole('heading', { name: 'Sessions' })
   expect(calls()).toHaveLength(before)
@@ -771,8 +770,8 @@ it('uses the real app entry for exact preview confirmation, candidate changes, d
     }),
   ).toBeDisabled()
   expect(screen.getByRole('status', { name: 'Action result' })).toHaveFocus()
-  await user.click(screen.getByRole('link', { name: 'Workbench' }))
-  await screen.findByRole('heading', { name: 'Workbench' })
+  await user.click(screen.getByRole('link', { name: 'Accounts' }))
+  await screen.findByRole('heading', { name: 'Accounts' })
   await user.click(screen.getByRole('link', { name: 'Sessions' }))
   await screen.findByRole('heading', { name: 'Sessions' }, { timeout: 15000 })
   expect(calls().filter((r) => r.command === 'apply')).toHaveLength(1)
@@ -932,8 +931,8 @@ it('discards a late preview after leaving Sessions and never replays an uncertai
     'worker-1',
   )
   await user.click(screen.getByRole('button', { name: 'Preview candidate' }))
-  await user.click(screen.getByRole('link', { name: 'Workbench' }))
-  await screen.findByRole('heading', { name: 'Workbench' })
+  await user.click(screen.getByRole('link', { name: 'Accounts' }))
+  await screen.findByRole('heading', { name: 'Accounts' })
   await act(async () => {
     release?.({ ...projected(), preview: fixture.preview.result })
   })

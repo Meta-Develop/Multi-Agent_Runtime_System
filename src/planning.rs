@@ -9464,7 +9464,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             ("account-manager/core/LICENSE", "License terms"),
             ("account-manager/core/build.rs", "fn main() {}"),
             (
-                "scripts/workbench/workbench-evaluation.py",
+                "scripts/workbench/workbench-package.py",
                 "def evaluate(): pass",
             ),
             (

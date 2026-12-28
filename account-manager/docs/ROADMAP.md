@@ -347,9 +347,7 @@ isolation, login flags, and usage/billing shapes are `[verified-source]` only.
 Physical acceptance remains pending.
 
 The Providers page also shows `agy` installation and sign-in guidance without
-Orca. Saved-account management through the Orca Accounts UI still requires a
-supported Orca installation. See
-[`WORKBENCH.md`](WORKBENCH.md#first-run-without-account-authority).
+other tooling.
 
 ---
 

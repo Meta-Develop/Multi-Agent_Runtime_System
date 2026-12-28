@@ -71,7 +71,7 @@ describe('Accounts page', () => {
       within(card).getByRole('link', { name: 'Manage Codex CLI accounts' }),
     )
     const row = await screen.findByRole('row', { name: /work/ })
-    expect(within(row).getByText('79%')).toBeVisible()
+    expect(within(row).getByText('21% used')).toBeVisible()
     expect(within(row).getByText('5 hours')).toBeVisible()
     expect(
       within(screen.getByRole('row', { name: /other/ })).getByText('Unknown'),
