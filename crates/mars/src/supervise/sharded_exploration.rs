@@ -69,6 +69,15 @@ pub(super) fn lower(
     super::plan_api::parse_supervisor_plan_with_consultant(&serde_json::to_string(&value)?)
 }
 
+#[inline(never)]
+pub(super) fn parse_manifest(value: Option<&Value>) -> Result<Option<Box<ShardManifest>>> {
+    value
+        .map(|manifest| serde_json::from_value(manifest.clone()))
+        .transpose()
+        .context("invalid shard_manifest")
+}
+
+#[inline(never)]
 pub(super) fn validate_plan(
     plan: &SupervisorPlan,
     metadata: &SupervisorPlanMetadata,
@@ -154,6 +163,7 @@ pub(super) fn validate_assignment_metadata(
     Ok(())
 }
 
+#[inline(never)]
 pub(super) fn validate_launch(
     repo: &Path,
     metadata: &SupervisorPlanMetadata,
@@ -192,7 +202,7 @@ pub(super) fn validate_launch(
 #[serde(deny_unknown_fields)]
 struct AuthenticatedShardManifest {
     run_id: RunId,
-    manifest: ShardManifest,
+    manifest: Box<ShardManifest>,
     hmac_sha256: crate::artifacts::state_auth::AuthenticationTag,
 }
 
@@ -205,7 +215,7 @@ impl AuthenticatedShardManifest {
         let payload = serde_json::to_vec(&(run_id, manifest))?;
         Ok(Self {
             run_id: run_id.clone(),
-            manifest: manifest.clone(),
+            manifest: Box::new(manifest.clone()),
             hmac_sha256: auth.sign(MANIFEST_DOMAIN, &payload)?,
         })
     }
@@ -217,12 +227,16 @@ impl AuthenticatedShardManifest {
     }
 }
 
+#[inline(never)]
 pub(super) fn write_authenticated_manifest(
     repo: &Path,
     writer: &mut ArtifactRunWriter,
     run_id: &RunId,
-    manifest: &ShardManifest,
+    manifest: Option<&ShardManifest>,
 ) -> Result<()> {
+    let Some(manifest) = manifest else {
+        return Ok(());
+    };
     let auth = crate::artifacts::repository_authenticator_key_only(repo)?;
     let receipt = AuthenticatedShardManifest::new(&auth, run_id, manifest)?;
     write_artifact_json(
@@ -259,7 +273,7 @@ pub(super) fn verify_completed_coverage(
 fn verify_coverage(
     report: &SupervisorFinalReport,
     has_manifest: bool,
-    read_manifest: impl FnOnce() -> Result<ShardManifest>,
+    read_manifest: impl FnOnce() -> Result<Box<ShardManifest>>,
 ) -> Result<()> {
     let Some(coverage) = &report.shard_coverage else {
         ensure!(
@@ -289,12 +303,13 @@ fn verify_coverage(
     Ok(())
 }
 
+#[inline(never)]
 pub(super) fn read_paused_manifest(
     repo: &Path,
     writer: &ArtifactRunWriter,
     plan: &SupervisorPlan,
     report: &SupervisorFinalReport,
-) -> Result<Option<ShardManifest>> {
+) -> Result<Option<Box<ShardManifest>>> {
     let bytes = writer
         .read_optional_authenticated(Path::new(MANIFEST_PATH), MAX_SUPERVISOR_REPORT_BYTES)?;
     let Some(bytes) = bytes else {
@@ -307,7 +322,11 @@ pub(super) fn read_paused_manifest(
     verify_manifest_receipt(repo, &bytes, &report.run_id).map(Some)
 }
 
-fn verify_manifest_receipt(repo: &Path, bytes: &[u8], run_id: &RunId) -> Result<ShardManifest> {
+fn verify_manifest_receipt(
+    repo: &Path,
+    bytes: &[u8],
+    run_id: &RunId,
+) -> Result<Box<ShardManifest>> {
     let receipt: AuthenticatedShardManifest =
         serde_json::from_slice(bytes).context("invalid authenticated exploration manifest")?;
     let auth = crate::artifacts::repository_authenticator_key_only(repo)?;
@@ -336,6 +355,31 @@ pub(super) fn snapshot(assignment: &OrchestratorAssignment) -> Option<&str> {
         return None;
     }
     assignment.notes.as_deref()?.strip_prefix(SNAPSHOT_NOTE)
+}
+
+#[inline(never)]
+pub(super) fn verify_prepared_head(assignment: &OrchestratorAssignment, head: Oid) -> Result<()> {
+    if let Some(snapshot) = snapshot(assignment) {
+        ensure!(
+            head.to_string() == snapshot,
+            "exploration worktree HEAD differs from the pinned shard snapshot"
+        );
+    }
+    Ok(())
+}
+
+#[inline(never)]
+pub(super) fn verify_launch_head(
+    assignment: &OrchestratorAssignment,
+    worktree: &Path,
+) -> Result<()> {
+    if let Some(snapshot) = snapshot(assignment) {
+        ensure!(
+            current_head_oid(worktree)?.to_string() == snapshot,
+            "exploration worktree changed HEAD before launch"
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn inspection_command(snapshot: &str, path: &Path) -> String {
@@ -424,6 +468,30 @@ pub enum ShardStatus {
     Incomplete,
     Rejected,
     Accepted,
+}
+
+#[inline(never)]
+pub(super) fn record_shard_coverage(
+    manifest: Option<&crate::sharding::ShardManifest>,
+    slot: &mut Option<Box<ShardCoverage>>,
+    reports: &[OrchestratorReviewReport],
+    inspections: &BTreeMap<String, SupervisorCandidateInspection>,
+    findings: &mut Vec<Finding>,
+    success: &mut bool,
+) {
+    let Some(manifest) = manifest else {
+        return;
+    };
+    let coverage = reduce(manifest, reports, inspections);
+    if !coverage.complete {
+        *success = false;
+        findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message: "sharded exploration did not establish complete accepted coverage; inspect shard_coverage".to_owned(),
+            paths: Vec::new(),
+        });
+    }
+    *slot = Some(Box::new(coverage));
 }
 
 fn normalize_finding(finding: &Finding, scope: &[PathBuf]) -> Result<Finding> {
@@ -533,6 +601,11 @@ pub(super) fn reduce(
             Vec::new()
         },
     }
+}
+
+#[inline(never)]
+pub(super) fn auditor_report_shape_is_valid(contents: Option<&[u8]>, path: &Path) -> bool {
+    read_auditor_report(contents, path).is_ok()
 }
 
 pub(super) fn read_shard_auditor_report(
@@ -800,7 +873,7 @@ mod tests {
             let mut success = true;
             let mut coverage = None;
             let mut findings = Vec::new();
-            super::super::reporting::record_shard_coverage(
+            record_shard_coverage(
                 Some(&manifest),
                 &mut coverage,
                 reports,
@@ -836,7 +909,7 @@ mod tests {
                 run_id.clone(),
                 "test",
             )?;
-            write_authenticated_manifest(repo.path(), &mut writer, &run_id, &manifest)?;
+            write_authenticated_manifest(repo.path(), &mut writer, &run_id, Some(&manifest))?;
             let binding = writer.resume_binding()?;
             drop(writer);
             let writer = ArtifactRunWriter::reopen_unfinalized(repo.path(), &binding)?;
@@ -886,7 +959,7 @@ mod tests {
             .iter()
             .flat_map(|shard| shard.paths())
             .collect();
-        report.shard_coverage = Some(coverage);
+        report.shard_coverage = Some(Box::new(coverage));
         Ok(report)
     }
 
@@ -916,7 +989,7 @@ mod tests {
         let manifest = crate::sharding::preview(repo.path(), &goal(AgentRole::Researcher))?;
         let report = finalized_report(&manifest, RunId::new("exploration-finalized-coverage")?)?;
         assert_coverage_checks(&report, |report| {
-            verify_coverage(report, true, || Ok(manifest.clone()))
+            verify_coverage(report, true, || Ok(Box::new(manifest.clone())))
         })?;
         let contents = super::super::schema_artifacts::encode_final_report(&report)?;
         let collect = super::super::plan_api::SupervisorCollectReport::finalized(
@@ -963,7 +1036,7 @@ mod tests {
         let family = RunArtifactFamily::Supervise;
         let auth = crate::artifacts::repository_auth_writer(repo.path())?.into_authenticator()?;
         let mut writer = ArtifactRunWriter::reserve(repo.path(), family, run_id.clone(), "test")?;
-        write_authenticated_manifest(repo.path(), &mut writer, &run_id, &manifest)?;
+        write_authenticated_manifest(repo.path(), &mut writer, &run_id, Some(&manifest))?;
         let report = finalized_report(&manifest, run_id.clone())?;
         super::super::schema_artifacts::write_final_report(&mut writer, &report)?;
         let report_path = family.final_report_relative_path();
@@ -980,7 +1053,7 @@ mod tests {
         let mut receipt = AuthenticatedShardManifest::new(&auth, &run_id, &manifest)?;
         let mut changed_goal = manifest.goal.clone();
         changed_goal.task.push_str(" with changed intent");
-        receipt.manifest = planning::enumerate_exploration_shards(repo.path(), changed_goal)?;
+        *receipt.manifest = planning::enumerate_exploration_shards(repo.path(), changed_goal)?;
         receipt.manifest.validate_digest()?;
         let mut writer = ArtifactRunWriter::reserve(repo.path(), family, run_id.clone(), "test")?;
         write_artifact_json(
@@ -1032,7 +1105,7 @@ mod tests {
         receipt.run_id = run_id;
         let mut changed_goal = manifest.goal;
         changed_goal.task.push_str(" with changed intent");
-        receipt.manifest = planning::enumerate_exploration_shards(repo.path(), changed_goal)?;
+        *receipt.manifest = planning::enumerate_exploration_shards(repo.path(), changed_goal)?;
         receipt.manifest.validate_digest()?;
         assert!(receipt.verify(&auth).is_err());
         Ok(())

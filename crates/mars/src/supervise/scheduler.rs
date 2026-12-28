@@ -2038,7 +2038,7 @@ struct CollectedAssignmentOutcomes {
     usage_samples: Vec<RoleUsageSample>,
     usage_incomplete: bool,
     orchestrator_reports: Vec<OrchestratorReviewReport>,
-    shard_coverage: Option<super::sharded_exploration::ShardCoverage>,
+    shard_coverage: Option<Box<super::sharded_exploration::ShardCoverage>>,
     escalation_ledger: super::escalation::RunEscalationLedger,
     plan_revisions: Vec<super::dynamic_replan::PlanRevision>,
     gate_denials: Vec<GateDenial>,
@@ -6267,14 +6267,12 @@ fn prepare_supervisor_run(
         )
         .with_inbox_pr_source_head(worktree_creation.expected_inbox_pr_source_head()),
     )?;
-    if let Some(manifest) = &plan_metadata.shard_manifest {
-        super::sharded_exploration::write_authenticated_manifest(
-            &repo,
-            &mut artifact_writer,
-            &options.run_id,
-            manifest,
-        )?;
-    }
+    super::sharded_exploration::write_authenticated_manifest(
+        &repo,
+        &mut artifact_writer,
+        &options.run_id,
+        plan_metadata.shard_manifest.as_deref(),
+    )?;
     let run_dir = artifact_writer.run_dir().to_path_buf();
     let dirs = RunDirs::for_writer(&artifact_writer);
     let manager = WorktreeManager::new(&repo);
@@ -10234,8 +10232,8 @@ fn persist_supervisor_predispatch_failure(
         paths: Vec::new(),
     });
     let mut success = false;
-    super::reporting::record_shard_coverage(
-        plan_metadata.shard_manifest.as_ref(),
+    super::sharded_exploration::record_shard_coverage(
+        plan_metadata.shard_manifest.as_deref(),
         &mut collected.shard_coverage,
         &collected.orchestrator_reports,
         &collected.candidate_inspections,
@@ -11260,8 +11258,8 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         || field_guide_mutation_failed
         || !environment_failures.is_empty()
         || collected.orchestrator_reports.iter().any(report_failed));
-    super::reporting::record_shard_coverage(
-        plan_metadata.shard_manifest.as_ref(),
+    super::sharded_exploration::record_shard_coverage(
+        plan_metadata.shard_manifest.as_deref(),
         &mut collected.shard_coverage,
         &collected.orchestrator_reports,
         &collected.candidate_inspections,
@@ -11754,7 +11752,7 @@ fn finalize_paused_run_from_rejections_with_retention(
         &report,
     )?;
     apply_paused_rejection_outcome(
-        manifest.as_ref(),
+        manifest.as_deref(),
         &mut report,
         &paused_state.plan,
         paused_state.execution_runtime,
@@ -11804,7 +11802,7 @@ pub(super) fn apply_paused_rejection_outcome(
     inspections: &BTreeMap<String, SupervisorCandidateInspection>,
 ) {
     let mut success = true;
-    super::reporting::record_shard_coverage(
+    super::sharded_exploration::record_shard_coverage(
         manifest,
         &mut report.shard_coverage,
         &report.orchestrator_reports,
@@ -12667,8 +12665,8 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         || field_guide_mutation_failed
         || !environment_failures.is_empty()
         || collected.orchestrator_reports.iter().any(report_failed));
-    super::reporting::record_shard_coverage(
-        plan_metadata.shard_manifest.as_ref(),
+    super::sharded_exploration::record_shard_coverage(
+        plan_metadata.shard_manifest.as_deref(),
         &mut collected.shard_coverage,
         &collected.orchestrator_reports,
         &collected.candidate_inspections,

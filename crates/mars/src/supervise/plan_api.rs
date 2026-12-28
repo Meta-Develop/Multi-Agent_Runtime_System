@@ -6074,11 +6074,7 @@ fn supervisor_plan_metadata_from_value(
         .and_then(Value::as_array)
         .context("supervisor plan assignments must be an array")?;
     let mut metadata = SupervisorPlanMetadata {
-        shard_manifest: value
-            .get("shard_manifest")
-            .map(|manifest| serde_json::from_value(manifest.clone()))
-            .transpose()
-            .context("invalid shard_manifest")?,
+        shard_manifest: super::sharded_exploration::parse_manifest(value.get("shard_manifest"))?,
         bounded_code_change: value
             .get("bounded_code_change")
             .map(|v| serde_json::from_value(v.clone()))
