@@ -1,9 +1,13 @@
 """Static regression checks for the Phase 5v-e guest units in image.nix."""
 
+import os
 import pathlib
 import re
+import shlex
 import shutil
+import stat
 import subprocess
+import tempfile
 import textwrap
 import unittest
 
@@ -36,7 +40,7 @@ class DarwinVmImageGuestServiceTests(unittest.TestCase):
             ["nix-instantiate", "--parse", str(IMAGE_NIX)], check=True, capture_output=True
         )
 
-    def test_agent_unit_is_ordered_fail_closed_and_enabled(self) -> None:
+    def test_agent_unit_is_ordered_fail_closed_and_disabled(self) -> None:
         unit = self._unit("mars-guest-agent.service")
         for line in (
             "After=mars-guest-firewall.service mars-guest-preflight.service "
@@ -52,11 +56,18 @@ class DarwinVmImageGuestServiceTests(unittest.TestCase):
             "RestrictAddressFamilies=AF_UNIX AF_VSOCK",
         ):
             self.assertIn(line, unit)
+        self.assertIn(f'chmod 0444 "{UNIT_DIR}/mars-guest-agent.service"', self.text)
+        self.assertNotIn(f"{UNIT_DIR}/multi-user.target.wants/mars-guest-agent", self.text)
+        for name in ("firewall", "preflight", "seed"):
+            self.assertNotIn("mars-guest-agent", "\n".join(self._unit(f"mars-guest-{name}.service")))
+
+    def test_seed_unit_is_enabled(self) -> None:
         self.assertIn(
-            '"$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-agent.service"',
+            f"ln -s /etc/systemd/system/mars-guest-seed.service \\\n"
+            f'      "{UNIT_DIR}/multi-user.target.wants/mars-guest-seed.service"',
             self.text,
         )
-        self.assertIn(f'chmod 0444 "{UNIT_DIR}/mars-guest-agent.service"', self.text)
+        self.assertIn("WantedBy=multi-user.target", self._unit("mars-guest-seed.service"))
 
     def test_seed_discovery_is_content_based_and_matches_rust_contract(self) -> None:
         unit = self._unit("mars-guest-seed.service")
@@ -70,7 +81,7 @@ class DarwinVmImageGuestServiceTests(unittest.TestCase):
         self.assertIsNotNone(magic)
         self.assertIn(magic.group(1).encode("ascii").hex(), script)
         self.assertIn("DARWIN_VM_MAX_SEED_DISK_BYTES: u64 = 1024 * 1024;", rust)
-        self.assertIn('[ "$sectors" -gt 2048 ]', script)
+        self.assertIn('[ "$bytes" -gt 1048576 ]', script)
         self.assertIn('[ "$read_only" = 1 ] || continue', script)
         self.assertNotIn("/dev/vdb", script)
 
@@ -97,6 +108,114 @@ class DarwinVmImageGuestServiceTests(unittest.TestCase):
         self.assertIn("ExecStart=/usr/sbin/nft -f /etc/mars/firewall.nft", firewall)
         self.assertIn('receipt_path = out / "image-receipt.json"', self.text)
         self.assertIn('sort_keys=True, separators=(",", ":")', self.text)
+
+
+@unittest.skipIf(shutil.which("bash") is None, "bash not available")
+class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
+    """Execute the exact stage-seed-disk script against fixture directories."""
+
+    MAGIC = b"MARSSEED"
+    LIMIT = 1024 * 1024
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name)
+        self.sys_block = root / "sys-block"
+        self.dev = root / "dev"
+        self.run_dir = root / "run-mars"
+        for directory in (self.sys_block, self.dev, self.run_dir):
+            directory.mkdir()
+
+        match = re.search(
+            rf'cat > "{re.escape(SEED_SCRIPT)}" <<\'EOF\'\n(.*?\n)\s*EOF\n',
+            IMAGE_NIX.read_text(encoding="utf-8"),
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        # Apply only what Nix would: strip indentation, unescape ''${, and
+        # resolve the coreutils store path to the host PATH.
+        script = textwrap.dedent(match.group(1)).replace("''${", "${")
+        pinned = "export PATH=${pkgs.coreutils}/bin\n"
+        self.assertIn(pinned, script)
+        script = script.replace(pinned, f"export PATH={shlex.quote(os.environ['PATH'])}\n")
+        self.assertNotIn("pkgs.", script)
+        self.script = root / "stage-seed-disk"
+        self.script.write_text(script, encoding="utf-8")
+
+    def _disk(self, name: str, content: bytes, read_only: bool = True) -> None:
+        (self.sys_block / name).mkdir()
+        (self.sys_block / name / "ro").write_text("1\n" if read_only else "0\n")
+        (self.dev / name).write_bytes(content)
+
+    def _seed(self, size: int = 4096) -> bytes:
+        return self.MAGIC + b"\x5a" * (size - len(self.MAGIC))
+
+    def _run(self) -> subprocess.CompletedProcess:
+        env = dict(
+            os.environ,
+            MARS_SEED_SYS_BLOCK=str(self.sys_block),
+            MARS_SEED_DEV_ROOT=str(self.dev),
+            MARS_SEED_RUN_DIR=str(self.run_dir),
+        )
+        return subprocess.run(
+            ["bash", "--posix", str(self.script)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def _assert_published(self, expected: bytes) -> None:
+        result = self._run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(os.listdir(self.run_dir), ["seed.img"])
+        seed = self.run_dir / "seed.img"
+        self.assertEqual(seed.read_bytes(), expected)
+        self.assertEqual(stat.S_IMODE(seed.stat().st_mode), 0o400)
+
+    def _assert_nothing_published(self, error: str = "") -> None:
+        result = self._run()
+        if error:
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(error, result.stderr)
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(os.listdir(self.run_dir), [])
+
+    def test_no_candidates_is_a_clean_noop(self) -> None:
+        self._assert_nothing_published()
+
+    def test_single_candidate_is_published_exactly_among_other_disks(self) -> None:
+        self._disk("vdb", b"not a seed" * 100)
+        self._disk("vdc", self._seed())
+        self._disk("vdd", b"")
+        self._assert_published(self._seed())
+
+    def test_two_candidates_fail_closed(self) -> None:
+        self._disk("vdb", self._seed())
+        self._disk("vdc", self._seed())
+        self._assert_nothing_published("multiple seed disks")
+
+    def test_writable_candidate_is_skipped(self) -> None:
+        self._disk("vdb", self._seed(), read_only=False)
+        self._assert_nothing_published()
+
+    def test_root_disk_is_skipped(self) -> None:
+        self._disk("vda", self._seed())
+        self._assert_nothing_published()
+
+    def test_exact_limit_succeeds(self) -> None:
+        self._disk("vdb", self._seed(self.LIMIT))
+        self._assert_published(self._seed(self.LIMIT))
+
+    def test_oversized_candidate_fails_closed(self) -> None:
+        for size in (self.LIMIT + 1, self.LIMIT + 512):
+            with self.subTest(size=size):
+                if not (self.sys_block / "vdb").exists():
+                    self._disk("vdb", self._seed(size))
+                (self.dev / "vdb").write_bytes(self._seed(size))
+                self._assert_nothing_published("exceeds 1 MiB")
 
 
 if __name__ == "__main__":

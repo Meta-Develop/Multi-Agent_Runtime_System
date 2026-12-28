@@ -601,27 +601,59 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     # Helper.swift attaches it after the optional scratch and credential disks.
     # Select the one read-only non-root virtio disk carrying the `MARSSEED`
     # magic and stage it root-only under /run/mars. No seed disk is a clean
-    # no-op; an ambiguous or oversized seed fails the unit. Full framing,
-    # digest, and schema verification stays with the guest agent.
+    # no-op; an ambiguous or oversized seed fails closed. Each candidate is
+    # opened once, and the published bytes are bounded and verified from that
+    # same descriptor. Full framing, digest, and schema verification stays with
+    # the guest agent. The MARS_SEED_* roots exist only for behavioral tests.
     ${pkgs.coreutils}/bin/cat > "$rootfs_dir/usr/libexec/mars/stage-seed-disk" <<'EOF'
     #!/bin/sh
     set -euo pipefail
     export PATH=${pkgs.coreutils}/bin
+    umask 077
+
+    sys_block="''${MARS_SEED_SYS_BLOCK:-/sys/block}"
+    dev_root="''${MARS_SEED_DEV_ROOT:-/dev}"
+    run_dir="''${MARS_SEED_RUN_DIR:-/run/mars}"
+
+    partial=""
+    staged=""
+    trap 'rm -f "$partial" "$staged"' EXIT
 
     found=""
-    for sys_dev in /sys/block/vd*; do
+    for sys_dev in "$sys_block"/vd*; do
       [ -e "$sys_dev" ] || continue
       name="$(basename "$sys_dev")"
       [ "$name" != vda ] || continue
       read_only="$(cat "$sys_dev/ro")"
       [ "$read_only" = 1 ] || continue
-      magic="$(head -c 8 "/dev/$name" | od -An -tx1 | tr -d ' \n')"
-      [ "$magic" = 4d41525353454544 ] || continue
+
+      partial="$(mktemp "$run_dir/seed.img.partial.XXXXXX")"
+      exec 3< "$dev_root/$name"
+      # bs=1 leaves the descriptor at offset 8 for the bounded read below.
+      dd bs=1 count=8 <&3 > "$partial" 2>/dev/null
+      magic="$(od -An -tx1 "$partial" | tr -d ' \n')"
+      if [ "$magic" != 4d41525353454544 ]; then
+        exec 3<&-
+        rm -f "$partial"
+        continue
+      fi
       if [ -n "$found" ]; then
         echo "mars-guest-seed: multiple seed disks ($found, $name); refusing" >&2
         exit 1
       fi
+
+      # Read at most 1 MiB + 1 in total (DARWIN_VM_MAX_SEED_DISK_BYTES + 1).
+      head -c 1048569 <&3 >> "$partial"
+      exec 3<&-
+      bytes="$(wc -c < "$partial")"
+      if [ "$bytes" -gt 1048576 ]; then
+        echo "mars-guest-seed: seed disk $name exceeds 1 MiB; refusing" >&2
+        exit 1
+      fi
+      chmod 0400 "$partial"
       found="$name"
+      staged="$partial"
+      partial=""
     done
 
     if [ -z "$found" ]; then
@@ -629,16 +661,7 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
       exit 0
     fi
 
-    # 1 MiB ceiling (DARWIN_VM_MAX_SEED_DISK_BYTES) in 512-byte sectors.
-    sectors="$(cat "/sys/block/$found/size")"
-    if [ "$sectors" -gt 2048 ]; then
-      echo "mars-guest-seed: seed disk $found exceeds 1 MiB; refusing" >&2
-      exit 1
-    fi
-
-    umask 077
-    cat "/dev/$found" > /run/mars/seed.img.partial
-    mv /run/mars/seed.img.partial /run/mars/seed.img
+    mv -f "$staged" "$run_dir/seed.img"
     EOF
     ${pkgs.coreutils}/bin/chmod 0555 "$rootfs_dir/usr/libexec/mars/stage-seed-disk"
 
@@ -667,14 +690,19 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     ProtectControlGroups=yes
     RestrictAddressFamilies=AF_UNIX
     ExecStart=/usr/libexec/mars/stage-seed-disk
+
+    [Install]
+    WantedBy=multi-user.target
     EOF
     ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/systemd/system/mars-guest-seed.service"
 
-    # Phase 5v-e guest agent unit. NOT live-qualified: the `darwin-vm-guest`
-    # entrypoint (and its `--seed-disk` flag) is a placeholder until it is wired
-    # in src/cli.rs, so a boot with a seed disk currently leaves this unit
-    # failed. Boots without a seed disk skip it via ConditionPathExists=.
-    # The seed reaches the unprivileged agent only as a systemd credential.
+    # Phase 5v-e guest agent unit, installed DISABLED and NOT live-qualified:
+    # the `darwin-vm-guest` entrypoint (and its `--seed-disk` flag) does not
+    # exist yet, and `mars` treats an unknown first word as a literal goal
+    # prompt. Do not link this unit into multi-user.target.wants (or pull it in
+    # from another unit) until an explicit `darwin-vm-guest` subcommand is
+    # registered in src/cli.rs. The seed reaches the unprivileged agent only as
+    # a systemd credential.
     ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/systemd/system/mars-guest-agent.service" <<'EOF'
     [Unit]
     Description=MARS Embedded Linux Guest Agent
@@ -712,8 +740,9 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
       "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-firewall.service"
     ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-preflight.service \
       "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-preflight.service"
-    ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-agent.service \
-      "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-agent.service"
+    # mars-guest-agent.service is deliberately not enabled; see its comment above.
+    ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-seed.service \
+      "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-seed.service"
 
     ${pkgs.coreutils}/bin/cp "$rootfs_dir/etc/mars/firewall.nft" "$out/firewall.nft"
     ${pkgs.coreutils}/bin/chmod 0444 "$out/firewall.nft"
