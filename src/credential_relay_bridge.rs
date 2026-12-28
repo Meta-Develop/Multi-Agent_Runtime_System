@@ -20,7 +20,14 @@ pub static HOST_PROVIDER_SECRET_ENV_VARS: &[&str] = &[
     "XAI_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
     "ANTHROPIC_AUTH_TOKEN",
+    "DEEPSEEK_API_KEY",
+    "MISTRAL_API_KEY",
+    "CURSOR_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
 ];
 
 const BASE_URL_VARS: &[&str] = &[
@@ -322,6 +329,48 @@ mod tests {
     #[test]
     fn scrub_preserves_unrelated_entries() {
         assert_eq!(scrub_wslenv_value("PATH/l:OPENAI_API_KEY/u:anthropic_api_key:MARS_STATE/p:GEMINI_API_KEY/p:OpenAi_Base_Url:FOO"),"PATH/l:MARS_STATE/p:FOO");
+        assert_eq!(
+            scrub_wslenv_value(
+                "PATH/l:CODEX_ACCESS_TOKEN/u:DEEPSEEK_API_KEY:MISTRAL_API_KEY/u:CURSOR_API_KEY:AZURE_OPENAI_API_KEY:OPENROUTER_API_KEY:GOOGLE_APPLICATION_CREDENTIALS/p:FOO"
+            ),
+            "PATH/l:FOO"
+        );
+        let session = WslRelaySession::start(
+            config(RelayProviderKind::OpenAi),
+            WslRelayAddressMode::MirroredLoopback,
+            Mock,
+        )
+        .unwrap();
+        let base = BTreeMap::from([
+            ("CODEX_ACCESS_TOKEN".into(), "host-codex-secret".into()),
+            ("DEEPSEEK_API_KEY".into(), "host-deepseek-secret".into()),
+            ("MISTRAL_API_KEY".into(), "host-mistral-secret".into()),
+            ("CURSOR_API_KEY".into(), "host-cursor-secret".into()),
+            ("AZURE_OPENAI_API_KEY".into(), "host-azure-secret".into()),
+            ("OPENROUTER_API_KEY".into(), "host-openrouter-secret".into()),
+            (
+                "GOOGLE_APPLICATION_CREDENTIALS".into(),
+                r"C:\Users\alice\creds.json".into(),
+            ),
+            (
+                "WSLENV".into(),
+                "CODEX_ACCESS_TOKEN/u:GOOGLE_APPLICATION_CREDENTIALS/p:KEEP/l".into(),
+            ),
+        ]);
+        let merged = session.sanitized_scope_env(&base);
+        session.shutdown();
+        for key in [
+            "CODEX_ACCESS_TOKEN",
+            "DEEPSEEK_API_KEY",
+            "MISTRAL_API_KEY",
+            "CURSOR_API_KEY",
+            "AZURE_OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ] {
+            assert!(!merged.contains_key(key), "leaked {key}");
+        }
+        assert_eq!(merged.get("WSLENV").map(String::as_str), Some("KEEP/l"));
         assert_eq!(scrub_wslenv_value(":A/lu::B/p:"), ":A/lu::B/p:");
         for name in HOST_PROVIDER_SECRET_ENV_VARS.iter().chain(BASE_URL_VARS) {
             assert_eq!(
