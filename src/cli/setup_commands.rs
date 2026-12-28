@@ -12,10 +12,10 @@ use crate::wsl_route::{
     distributions::Distribution,
     managed_distro::{
         plan_managed_distro_staged_import, valid_inventory_distro_name,
-        validate_managed_distro_name, verify_rootfs_archive_sha256, ManagedDistroInventory,
-        ManagedDistroLayout, ManagedDistroRootfsSpec, StagedManagedDistroImportPlan,
-        WslOnboardingChecklist, WslOnboardingStatus, WslPrerequisiteProbe,
-        MARS_MANAGED_WSL_DISTRO_NAME,
+        validate_managed_distro_name, validate_windows_rootfs_path, verify_rootfs_archive_sha256,
+        ManagedDistroInventory, ManagedDistroLayout, ManagedDistroRootfsSpec,
+        StagedManagedDistroImportPlan, WslOnboardingChecklist, WslOnboardingStatus,
+        WslPrerequisiteProbe, MARS_MANAGED_WSL_DISTRO_NAME,
     },
     LaunchOutcome, LaunchOutput, Refusal, RouteRequest, RouteWarning, VerifiedCheckout,
 };
@@ -1059,17 +1059,27 @@ const STAGED_COPY_VERIFICATION: &str =
 
 impl WslDistroPlanArgs {
     fn report(self) -> Result<DistroPlanReport> {
-        let metadata = std::fs::symlink_metadata(&self.rootfs)
-            .with_context(|| format!("cannot inspect rootfs {}", self.rootfs.display()))?;
-        let spec = ManagedDistroRootfsSpec {
-            version_tag: self.version_tag,
-            expected_sha256: self.rootfs_sha256,
-            expected_size_bytes: metadata.len(),
-        };
-        let archive = verify_rootfs_archive_sha256(&self.rootfs, &spec)?;
         #[cfg(windows)]
-        if self.rootfs_windows_path.is_some() {
-            bail!("--rootfs-windows-path is only for planning on non-Windows hosts");
+        {
+            if self.rootfs_windows_path.is_some() {
+                bail!("--rootfs-windows-path is only for planning on non-Windows hosts");
+            }
+            let raw_rootfs = self
+                .rootfs
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("--rootfs must be a valid local Windows path"))?;
+            validate_windows_rootfs_path(raw_rootfs)?;
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(raw_rootfs) = self.rootfs.to_str() {
+                if raw_rootfs.starts_with(r"\\") {
+                    bail!("--rootfs must not be a UNC or \\\\wsl.localhost path");
+                }
+            }
+            if let Some(win_path) = self.rootfs_windows_path.as_deref() {
+                validate_windows_rootfs_path(win_path)?;
+            }
         }
         let install_dir = format!(
             "{}\\MARS\\wsl-runtime\\{}",
@@ -1078,6 +1088,14 @@ impl WslDistroPlanArgs {
         );
         let layout = ManagedDistroLayout::new(&self.local_appdata, &self.distro, &install_dir)?;
         let inventory = ManagedDistroInventory::from_distributions(self.existing_distro)?;
+        let metadata = std::fs::symlink_metadata(&self.rootfs)
+            .with_context(|| format!("cannot inspect rootfs {}", self.rootfs.display()))?;
+        let spec = ManagedDistroRootfsSpec {
+            version_tag: self.version_tag,
+            expected_sha256: self.rootfs_sha256,
+            expected_size_bytes: metadata.len(),
+        };
+        let archive = verify_rootfs_archive_sha256(&self.rootfs, &spec)?;
         // No marker store is read here, so any existing use of the name refuses.
         let plan = plan_managed_distro_staged_import(
             &layout,
@@ -1580,6 +1598,7 @@ mod tests {
         ] {
             assert!(parse_existing_distro(existing).is_err(), "{existing}");
         }
+        assert!(validate_windows_rootfs_path(r"\\wsl.localhost\Ubuntu\rootfs.tar").is_err());
     }
 
     fn onboard(extra: &[&str]) -> WslOnboardArgs {

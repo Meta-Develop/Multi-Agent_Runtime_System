@@ -333,44 +333,60 @@ fn strip_probe_exit_prefix(normalized: &str) -> &str {
 
 fn is_no_distributions_diagnostic(normalized: &str) -> bool {
     let body = strip_probe_exit_prefix(normalized);
-    let has_conflict =
-        body.contains("0x") || body.contains("access denied") || body.contains("e_accessdenied");
-    if has_conflict {
+
+    // Strip a single terminal symbolic error-code suffix when present.
+    let (prefix_body, had_code) = if let Some(prefix) = body
+        .strip_suffix("error code: wsl/wsl_e_default_distro_not_found")
+        .or_else(|| body.strip_suffix("error code: wsl_e_default_distro_not_found"))
+        .or_else(|| body.strip_suffix("エラー コード: wsl/wsl_e_default_distro_not_found"))
+        .or_else(|| body.strip_suffix("エラー コード: wsl_e_default_distro_not_found"))
+    {
+        (prefix.trim(), true)
+    } else {
+        (body, false)
+    };
+
+    // Reject any remaining or conflicting error codes anywhere in the text.
+    if prefix_body.contains("error code:")
+        || prefix_body.contains("エラー コード:")
+        || prefix_body.contains("0x")
+    {
         return false;
     }
 
-    let mut saw_error_code = false;
-    for marker in ["error code:", "エラー コード:"] {
-        let mut rest = body;
-        while let Some(idx) = rest.find(marker) {
-            saw_error_code = true;
-            let after = rest[idx + marker.len()..].trim_start();
-            let code = after.split_whitespace().next().unwrap_or("");
-            if !matches!(
-                code,
-                "wsl/wsl_e_default_distro_not_found" | "wsl_e_default_distro_not_found"
-            ) {
-                return false;
-            }
-            rest = after;
-        }
-    }
-    if saw_error_code {
-        return body.ends_with("wsl/wsl_e_default_distro_not_found")
-            || body.ends_with("wsl_e_default_distro_not_found");
+    if had_code {
+        return prefix_body.is_empty()
+            || matches_known_no_distributions_body(prefix_body)
+            || prefix_body == "既定のディストリビューションが見つかりません。";
     }
 
     matches!(
-        body,
+        prefix_body,
         "no installed distributions"
-            | "windows subsystem for linux has no installed distributions"
-            | "linux 用 windows サブシステムにインストールされているディストリビューションはありません"
             | "wsl/wsl_e_default_distro_not_found"
             | "wsl_e_default_distro_not_found"
-    ) || body.starts_with("windows subsystem for linux has no installed distributions.")
-        || body.starts_with(
-            "linux 用 windows サブシステムにインストールされているディストリビューションはありません。",
-        )
+    ) || matches_known_no_distributions_body(prefix_body)
+}
+
+fn matches_known_no_distributions_body(text: &str) -> bool {
+    if let Some(rest) =
+        text.strip_prefix("windows subsystem for linux has no installed distributions")
+    {
+        let rest = rest.trim_start_matches('.').trim();
+        return rest.is_empty()
+            || rest.starts_with("distributions can be installed")
+            || rest.starts_with("to resolve this issue")
+            || rest.starts_with("use 'wsl.exe --list --online'");
+    }
+    if let Some(rest) = text.strip_prefix(
+        "linux 用 windows サブシステムにインストールされているディストリビューションはありません",
+    ) {
+        let rest = rest.trim_start_matches('。').trim();
+        return rest.is_empty()
+            || rest.starts_with("この問題を解決するには")
+            || rest.starts_with("'wsl.exe --list --online'");
+    }
+    false
 }
 
 impl ManagedDistroInventory {
@@ -576,6 +592,12 @@ pub fn plan_managed_distro_import(
         plan_managed_distro_staged_import(layout, archive, None, inventory, marker, registration)?
             .plan,
     )
+}
+
+pub(crate) fn validate_windows_rootfs_path(path: &str) -> Result<String> {
+    local_drive_path(path)
+        .filter(|validated| validated.len() > 3)
+        .ok_or(ManagedDistroError::InvalidRootfsPath)
 }
 
 /// Plan an import when the archive is verified locally and optionally staged
@@ -1442,6 +1464,16 @@ mod tests {
             "Windows Subsystem for Linux has no installed distributions. Error code: Wsl/E_ACCESSDENIED"
         )
         .is_err());
+        assert!(ManagedDistroInventory::from_no_distributions_diagnostic(
+            "Windows Subsystem for Linux has no installed distributions. Access is denied."
+        )
+        .is_err());
+        assert_eq!(
+            WslOnboardingStatus::for_wsl(WslPrerequisiteProbe::Failed(
+                "Windows Subsystem for Linux has no installed distributions. Access is denied."
+            )),
+            WslOnboardingStatus::WslProbeFailed
+        );
         assert_eq!(
             WslOnboardingStatus::for_wsl(WslPrerequisiteProbe::Failed(
                 "既定のディストリビューションが見つかりません。 Error code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND"
