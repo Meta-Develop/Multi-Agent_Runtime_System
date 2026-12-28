@@ -298,8 +298,8 @@ jobs:
             echo "Expected one .deb and one .rpm bundle, found deb=${#debs[@]} rpm=${#rpms[@]}" >&2
             exit 1
           fi
-          dpkg-deb -c "${debs[0]}" | grep -E '\./usr/bin/mars$' >/dev/null || { echo "deb does not contain /usr/bin/mars" >&2; exit 1; }
-          rpm -qlp "${rpms[0]}" | grep -Fx '/usr/bin/mars' >/dev/null || { echo "rpm does not contain /usr/bin/mars" >&2; exit 1; }
+          dpkg-deb -c "${debs[0]}" | grep -E '(^|[[:space:]])(\.?/)?usr/bin/mars$' >/dev/null || { echo "deb does not contain /usr/bin/mars; contents:" >&2; dpkg-deb -c "${debs[0]}" >&2; exit 1; }
+          rpm -qlp "${rpms[0]}" | grep -Fx '/usr/bin/mars' >/dev/null || { echo "rpm does not contain /usr/bin/mars; contents:" >&2; rpm -qlp "${rpms[0]}" >&2; exit 1; }
           version="$(python3 -I -B scripts/package-mars-suite.py print-version)"
           stage="${RUNNER_TEMP}/suite-stage-linux-x86_64"
           mkdir -p "${stage}"

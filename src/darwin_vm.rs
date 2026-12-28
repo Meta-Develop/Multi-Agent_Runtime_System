@@ -1,6 +1,6 @@
 //! Embedded Linux micro-VM contracts for macOS (`Virtualization.framework`).
 //!
-//! Covers Phases 5v-a through 5v-d:
+//! Covers Phases 5v-a through 5v-e guest runtime building blocks:
 //! - 5v-a: portable build, provenance, permit, helper identity, release-policy,
 //!   and offline preflight contracts.
 //! - 5v-b: host custodian boot configuration, `(dev, ino)` incarnation binding,
@@ -10,10 +10,12 @@
 //!   seed disk materialization + destruction proofs.
 //! - 5v-d: six-class teardown taxonomy, protected-session freeze/thaw state
 //!   machine, and strictly ordered teardown receipt sealing.
+//! - 5v-e: guest seed reader, firewall loading, scoped execution and vsock server.
 //!
 //! Native Darwin paths continue to refuse writable containment with
 //! `MacOsHasNoReviewedProfile` until Phase 5v-e signed physical qualification.
 
+pub mod guest_agent;
 pub mod lifecycle;
 pub mod manifest;
 pub mod permit;
