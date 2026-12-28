@@ -573,6 +573,8 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     Description=MARS Embedded Linux Guest Boot Preflight Probe
     After=mars-guest-firewall.service dbus.service
     Requires=mars-guest-firewall.service
+    AssertFileNotEmpty=/etc/mars/firewall.nft
+    AssertFileNotEmpty=/etc/mars/firewall-policy.json
 
     [Service]
     Type=oneshot
@@ -591,7 +593,8 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     ProtectControlGroups=yes
     RestrictAddressFamilies=AF_UNIX AF_VSOCK
     SystemCallFilter=@system-service
-    ExecStart=/usr/bin/mars doctor --json
+    ExecStart=/usr/bin/mars --version
+    ExecStart=/usr/bin/mars darwin-vm-guest --help
 
     [Install]
     WantedBy=multi-user.target

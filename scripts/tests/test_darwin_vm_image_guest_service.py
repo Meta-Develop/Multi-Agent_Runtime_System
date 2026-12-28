@@ -99,7 +99,19 @@ class DarwinVmImageGuestServiceTests(unittest.TestCase):
         self.assertIn('name = "darwin-vm-guest"', cli_text)
         self.assertIn("DarwinVmGuest(DarwinVmGuestArgs)", cli_text)
         guest_cli_text = GUEST_CLI_RS.read_text(encoding="utf-8")
-        self.assertIn("seed_disk: PathBuf", guest_cli_text)
+        self.assertRegex(
+            guest_cli_text,
+            r"#\[arg\([^\]]*\blong\b[^\]]*\)\]\s*(?:pub(?:\([^)]*\))?\s+)?seed_disk:\s*PathBuf",
+        )
+        preflight = self._unit("mars-guest-preflight.service")
+        self.assertNotIn("mars doctor", preflight)
+        for line in (
+            "AssertFileNotEmpty=/etc/mars/firewall.nft",
+            "AssertFileNotEmpty=/etc/mars/firewall-policy.json",
+            "ExecStart=/usr/bin/mars --version",
+            "ExecStart=/usr/bin/mars darwin-vm-guest --help",
+        ):
+            self.assertIn(line, preflight)
 
     def test_seed_unit_is_enabled(self) -> None:
         self.assertIn(
