@@ -36,6 +36,10 @@ pub struct HelperStopOutcome {
 pub trait DarwinVmHypervisorControl {
     fn pause_vm(&mut self) -> Result<()>;
     fn resume_vm(&mut self) -> Result<()>;
+    /// For NormalExit, wait for or gently nudge graceful shutdown. Never send
+    /// SIGTERM to a guest already shutting down cleanly. For every other class,
+    /// actively terminate the live helper. Report a missed signal as an error
+    /// so the runner can distinguish an independent cancellation.
     fn request_stop(&mut self, class: Class) -> Result<()>;
     fn wait_stopped(&mut self) -> Result<HelperStopOutcome>;
     fn destroy_ephemeral_seed(&mut self, seed_path: &Path) -> Result<()> {
@@ -58,6 +62,12 @@ pub struct EphemeralSessionConfig {
 }
 
 impl EphemeralSessionConfig {
+    fn unlink_verified_seed(&self) {
+        if self.check_seed(true).is_ok() {
+            let _ = fs::remove_file(&self.seed_path);
+        }
+    }
+
     // Validate before unlink as well as before hello. Never delete a replacement
     // file or follow a redirected shred root, even during failed establishment.
     fn check_seed(&self, allow_absent: bool) -> Result<()> {
@@ -96,6 +106,16 @@ impl EphemeralSessionConfig {
     }
 }
 
+#[cfg(unix)]
+struct LaunchGuard<'a>(&'a EphemeralSessionConfig);
+
+#[cfg(unix)]
+impl Drop for LaunchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.unlink_verified_seed();
+    }
+}
+
 // Arm cleanup before any fallible boot or attestation work. Track each resource
 // separately so proof errors never cause signals to an already reaped PID.
 struct Resources<H: DarwinVmHypervisorControl> {
@@ -108,9 +128,7 @@ struct Resources<H: DarwinVmHypervisorControl> {
 impl<H: DarwinVmHypervisorControl> Resources<H> {
     fn destroy(&mut self) -> Result<()> {
         self.config.check_seed(true)?;
-        self.helper.destroy_ephemeral_seed(&self.config.seed_path)?;
-        self.destroyed = true;
-        Ok(())
+        self.helper.destroy_ephemeral_seed(&self.config.seed_path)
     }
 }
 
@@ -122,6 +140,7 @@ impl<H: DarwinVmHypervisorControl> Drop for Resources<H> {
         }
         if !self.destroyed {
             let _ = self.destroy();
+            self.config.unlink_verified_seed();
         }
     }
 }
@@ -133,6 +152,7 @@ pub struct DarwinVmEphemeralSession<S: Read + Write, H: DarwinVmHypervisorContro
     ack: GuestHelloAck,
     // Align whole-second machine deadlines to the start of each freeze.
     freeze_offset_ms: u64,
+    frozen_since: Option<Instant>,
 }
 
 impl<S: Read + Write, H: DarwinVmHypervisorControl> DarwinVmEphemeralSession<S, H> {
@@ -171,18 +191,10 @@ impl<S: Read + Write, H: DarwinVmHypervisorControl> DarwinVmEphemeralSession<S, 
             seed_record: record,
             helper_pid: 0,
         };
-        let (helper, pid) = match launch(&config.seed_record) {
-            Ok(pair) => pair,
-            Err(error) => {
-                config.check_seed(true)?;
-                if let Err(e) = fs::remove_file(&config.seed_path) {
-                    if e.kind() != ErrorKind::NotFound {
-                        return Err(error.context(e));
-                    }
-                }
-                return Err(error);
-            }
-        };
+        let guard = LaunchGuard(&config);
+        let (helper, pid) = launch(&config.seed_record)?;
+        // Transfer cleanup to Resources before connecting.
+        std::mem::forget(guard);
         config.helper_pid = pid;
         let mut resources = Resources {
             config,
@@ -249,6 +261,7 @@ impl<S: Read + Write, H: DarwinVmHypervisorControl> DarwinVmEphemeralSession<S, 
             machine,
             ack,
             freeze_offset_ms: 0,
+            frozen_since: None,
         })
     }
 
@@ -307,7 +320,9 @@ impl<S: Read + Write, H: DarwinVmHypervisorControl> DarwinVmEphemeralSession<S, 
                 &ack.freeze_nonce_hex,
                 ack.state_digest_hex,
                 now + start.elapsed().as_secs(),
-            )
+            )?;
+            session.frozen_since = Some(Instant::now());
+            Ok(())
         })
     }
 
@@ -330,7 +345,9 @@ impl<S: Read + Write, H: DarwinVmHypervisorControl> DarwinVmEphemeralSession<S, 
             let ack = session.client.thaw(freeze_nonce_hex)?;
             session
                 .machine
-                .confirm_thawed(&ack.freeze_nonce_hex, now + start.elapsed().as_secs())
+                .confirm_thawed(&ack.freeze_nonce_hex, now + start.elapsed().as_secs())?;
+            session.frozen_since = None;
+            Ok(())
         })
     }
 
@@ -348,30 +365,87 @@ impl<S: Read + Write, H: DarwinVmHypervisorControl> DarwinVmEphemeralSession<S, 
         }
     }
 
-    pub fn teardown(mut self, requested_class: Class) -> Result<DarwinVmTeardownReceipt> {
+    pub fn teardown(self, requested_class: Class) -> Result<DarwinVmTeardownReceipt> {
+        self.teardown_at(requested_class, 0)
+    }
+
+    /// Use the same clock as freeze. A stale timestamp cannot extend a freeze
+    /// beyond its monotonic deadline.
+    pub fn teardown_at(
+        mut self,
+        requested_class: Class,
+        now_ms: u64,
+    ) -> Result<DarwinVmTeardownReceipt> {
+        if let State::Frozen {
+            frozen_at_unix_secs,
+            ..
+        } = self.machine.state()
+        {
+            let elapsed = self.frozen_since.context("missing freeze clock")?.elapsed();
+            let now = now_ms.saturating_sub(self.freeze_offset_ms) / 1000;
+            self.machine.enforce_freeze_deadline(
+                now.max(frozen_at_unix_secs.saturating_add(elapsed.as_secs())),
+            )?;
+        }
+        let mut shutdown_failed = false;
         let class = match self.machine.state() {
             State::TearingDown { class } => *class,
-            state => {
-                let class = match requested_class {
-                    Class::NormalExit if state != &State::Running => Class::FreezeAbandoned,
-                    Class::NormalExit if self.client.shutdown().is_err() => Class::GuestCrash,
-                    other => other,
-                };
-                self.machine.begin_teardown(class)?;
-                class
+            state if requested_class == Class::NormalExit && state != &State::Running => {
+                Class::FreezeAbandoned
             }
+            _ if requested_class == Class::NormalExit && self.client.shutdown().is_err() => {
+                shutdown_failed = true;
+                Class::GuestCrash
+            }
+            _ => requested_class,
         };
         let resources = &mut self.resources;
         let stop = resources.helper.request_stop(class);
-        let outcome = resources.helper.wait_stopped()?;
-        resources.reaped = outcome.helper_reaped;
-        ensure!(resources.reaped, "helper was not reaped");
-        // A helper may have already exited before the stop signal arrived.
+        let outcome = match resources.helper.wait_stopped() {
+            Ok(outcome) if outcome.helper_reaped => outcome,
+            result => {
+                stop?;
+                result?;
+                anyhow::bail!("helper was not reaped");
+            }
+        };
+        resources.reaped = true;
         let event = outcome.stopped_event.as_ref();
-        let effective = self.machine.record_vm_stopped(event, outcome.exit_code)?;
-        if effective != Class::HelperLost {
-            stop?;
+        let observed = Class::classify_helper_outcome(event, outcome.exit_code)?;
+        // A failed shutdown only suggests a crash. Prefer a definitive helper
+        // failure before committing the one-shot teardown class.
+        if !matches!(self.machine.state(), State::TearingDown { .. }) {
+            let requested = match observed {
+                Class::RuntimeTimeout
+                | Class::FreezeAbandoned
+                | Class::HelperLost
+                | Class::GuestCrash
+                    if shutdown_failed =>
+                {
+                    observed
+                }
+                _ => class,
+            };
+            self.machine.begin_teardown(requested)?;
         }
+        // A successful crash stop generates SIGTERM, which the helper reports
+        // as cancellation. Normalize only for the machine's reconciliation,
+        // retaining the original event for the proof and receipt.
+        let normalized;
+        let machine_event = if class == Class::GuestCrash
+            && stop.is_ok()
+            && observed == Class::OperatorCancellation
+        {
+            normalized = DarwinVmLifecycleEvent {
+                teardown_class: Some(Class::GuestCrash.as_str().into()),
+                ..event.context("missing cancellation event")?.clone()
+            };
+            Some(&normalized)
+        } else {
+            event
+        };
+        self.machine
+            .record_vm_stopped(machine_event, outcome.exit_code)?;
         self.machine
             .record_helper_reaped(resources.config.helper_pid)?;
         resources.destroy()?;
@@ -390,9 +464,15 @@ impl<S: Read + Write, H: DarwinVmHypervisorControl> DarwinVmEphemeralSession<S, 
                 paths,
             )?,
         };
+        resources.destroyed = true;
         self.machine.record_seed_destroyed(proof)?;
-        self.machine
-            .seal_teardown_receipt(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+        let receipt = self
+            .machine
+            .seal_teardown_receipt(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+        Ok(DarwinVmTeardownReceipt {
+            observed_helper_class: observed,
+            ..receipt
+        })
     }
 }
 
@@ -506,6 +586,8 @@ mod tests {
         observed: Option<Class>,
         reaped: bool,
         fail_pause: bool,
+        fail_stop: bool,
+        destroy: fn(&Path) -> Result<()>,
         shredded: usize,
     }
     impl Helper {
@@ -515,6 +597,8 @@ mod tests {
                 observed,
                 reaped: true,
                 fail_pause: false,
+                fail_stop: false,
+                destroy: |path| Ok(fs::remove_file(path)?),
                 shredded: 1,
             }
         }
@@ -531,7 +615,11 @@ mod tests {
         }
         fn request_stop(&mut self, class: Class) -> Result<()> {
             self.log.borrow_mut().push(Action::Stop(class));
+            ensure!(!self.fail_stop, "stop failed");
             Ok(())
+        }
+        fn destroy_ephemeral_seed(&mut self, path: &Path) -> Result<()> {
+            (self.destroy)(path)
         }
         fn wait_stopped(&mut self) -> Result<HelperStopOutcome> {
             self.log.borrow_mut().push(Action::Wait);
@@ -588,10 +676,20 @@ mod tests {
 
     type Session = DarwinVmEphemeralSession<Duplex, Helper>;
     fn establish(dir: &Path, helper: Helper, delegated: bool, digest: &str) -> Result<Session> {
+        establish_with(dir, helper, delegated, digest, |_| {})
+    }
+
+    fn establish_with(
+        dir: &Path,
+        helper: Helper,
+        delegated: bool,
+        digest: &str,
+        configure: impl FnOnce(&mut EphemeralSessionConfig),
+    ) -> Result<Session> {
         let payload = seed();
         let record = materialize(dir, &payload)?;
         let path = PathBuf::from(&record.attachment.path);
-        let config = EphemeralSessionConfig {
+        let mut config = EphemeralSessionConfig {
             incarnation_id: payload.incarnation_id.clone(),
             expected_guest_mars_sha256: digest.into(),
             expected_firewall_policy_sha256: record.firewall_policy_sha256.clone(),
@@ -604,6 +702,7 @@ mod tests {
             seed_record: record,
             helper_pid: 42,
         };
+        configure(&mut config);
         let tracker = VsockSessionTracker::new(
             payload.incarnation_id.clone(),
             payload.session_nonce_hex.clone(),
@@ -662,6 +761,216 @@ mod tests {
                 [Action::Stop(Class::HelperLost), Action::Wait]
             );
             assert!(!dir.path().join("seed.img").try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mismatched_hello_cleans_up() -> Result<()> {
+        for firewall in [false, true] {
+            let dir = directory()?;
+            let result = establish_with(
+                dir.path(),
+                Helper::new(&Log::default(), None),
+                true,
+                &"b".repeat(64),
+                |config| {
+                    if firewall {
+                        // Keep the host pins consistent so the guest reply is checked.
+                        config.expected_firewall_policy_sha256 = "c".repeat(64);
+                        config.seed_record.firewall_policy_sha256 = "c".repeat(64);
+                    } else {
+                        config.incarnation_id = "vm-other".into();
+                    }
+                },
+            );
+            assert!(result.is_err());
+            assert!(!dir.path().join("seed.img").try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_guard_preserves_errors_and_handles_unwind() -> Result<()> {
+        for stage in ["launch", "replacement", "panic", "connect"] {
+            let dir = directory()?;
+            let path = dir.path().join("seed.img");
+            let log = Log::default();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Session::start(
+                    dir.path(),
+                    "seed.img",
+                    &seed(),
+                    "b".repeat(64),
+                    Default::default(),
+                    |_| {
+                        match stage {
+                            "connect" => return Ok((Helper::new(&log, None), 42)),
+                            "panic" => panic!("launch panic"),
+                            "replacement" => fs::write(&path, b"replacement")?,
+                            _ => {}
+                        }
+                        anyhow::bail!("launch failed")
+                    },
+                    |_, _| anyhow::bail!("connect failed"),
+                )
+            }));
+            if stage == "panic" {
+                assert!(result.is_err());
+            } else {
+                let error = result
+                    .unwrap()
+                    .err()
+                    .context("unexpected startup success")?;
+                if stage == "connect" {
+                    assert_eq!(error.to_string(), "connect failed");
+                    assert_eq!(
+                        *log.borrow(),
+                        [Action::Stop(Class::HelperLost), Action::Wait]
+                    );
+                } else {
+                    assert_eq!(error.to_string(), "launch failed");
+                }
+            }
+            if stage == "replacement" {
+                assert_eq!(fs::read(path)?, b"replacement");
+            } else {
+                assert!(!path.try_exists()?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn crash_stop_preserves_observation_and_adopts_prior_failures() -> Result<()> {
+        for (requested, observed, expected) in [
+            (
+                Class::NormalExit,
+                Class::OperatorCancellation,
+                Class::GuestCrash,
+            ),
+            (
+                Class::GuestCrash,
+                Class::OperatorCancellation,
+                Class::GuestCrash,
+            ),
+            (
+                Class::NormalExit,
+                Class::RuntimeTimeout,
+                Class::RuntimeTimeout,
+            ),
+            (
+                Class::NormalExit,
+                Class::FreezeAbandoned,
+                Class::FreezeAbandoned,
+            ),
+            (Class::NormalExit, Class::HelperLost, Class::HelperLost),
+            (Class::NormalExit, Class::GuestCrash, Class::GuestCrash),
+        ] {
+            let dir = directory()?;
+            let log = Log::default();
+            let mut helper = Helper::new(&log, Some(observed));
+            helper.fail_stop = observed != Class::OperatorCancellation;
+            let mut session = establish(dir.path(), helper, true, &"b".repeat(64))?;
+            // Close the client so the runner's graceful shutdown fails.
+            session.client.shutdown()?;
+            let receipt = session.teardown(requested)?;
+            assert_eq!(receipt.teardown_class, expected);
+            assert_eq!(receipt.observed_helper_class, observed);
+            assert_eq!(
+                *log.borrow(),
+                [Action::Stop(Class::GuestCrash), Action::Wait]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stop_error_requires_reaping_and_consistent_evidence() -> Result<()> {
+        for class in [
+            Class::NormalExit,
+            Class::RuntimeTimeout,
+            Class::FreezeAbandoned,
+            Class::HelperLost,
+        ] {
+            let dir = directory()?;
+            let mut helper = Helper::new(
+                &Log::default(),
+                (class != Class::HelperLost).then_some(class),
+            );
+            helper.fail_stop = true;
+            let session = establish(dir.path(), helper, true, &"b".repeat(64))?;
+            assert_eq!(session.teardown(class)?.teardown_class, class);
+        }
+        for reaped in [true, false] {
+            let dir = directory()?;
+            let mut helper = Helper::new(&Log::default(), Some(Class::OperatorCancellation));
+            helper.fail_stop = true;
+            helper.reaped = reaped;
+            let session = establish(dir.path(), helper, true, &"b".repeat(64))?;
+            let error = session.teardown(Class::GuestCrash).unwrap_err();
+            assert_eq!(error.to_string() == "stop failed", !reaped);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_destruction_cannot_seal_and_drop_unlinks_original() -> Result<()> {
+        for fail in [false, true] {
+            let dir = directory()?;
+            let mut helper = Helper::new(&Log::default(), Some(Class::NormalExit));
+            helper.destroy = if fail {
+                |_| anyhow::bail!("destroy failed")
+            } else {
+                |_| Ok(())
+            };
+            let session = establish(dir.path(), helper, true, &"b".repeat(64))?;
+            assert!(session.teardown(Class::NormalExit).is_err());
+            assert!(!dir.path().join("seed.img").try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_leaves_symlink_replacement_untouched() -> Result<()> {
+        let dir = directory()?;
+        let mut helper = Helper::new(&Log::default(), Some(Class::NormalExit));
+        helper.destroy = |path| {
+            fs::rename(path, path.with_extension("original"))?;
+            std::os::unix::fs::symlink("seed.original", path)?;
+            Ok(())
+        };
+        let session = establish(dir.path(), helper, true, &"b".repeat(64))?;
+        assert!(session.teardown(Class::NormalExit).is_err());
+        assert!(dir.path().join("seed.img").is_symlink());
+        assert!(dir.path().join("seed.original").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn teardown_checks_both_freeze_clocks() -> Result<()> {
+        for now in [Some(6499), Some(6500), None] {
+            let dir = directory()?;
+            let helper = Helper::new(&Log::default(), Some(Class::OperatorCancellation));
+            let mut session = establish(dir.path(), helper, true, &"b".repeat(64))?;
+            session.freeze("d".repeat(64), 1500)?;
+            let receipt = if let Some(ms) = now {
+                session.teardown_at(Class::OperatorCancellation, ms)?
+            } else {
+                session.frozen_since =
+                    Instant::now().checked_sub(std::time::Duration::from_secs(5));
+                session.teardown(Class::OperatorCancellation)?
+            };
+            assert_eq!(
+                receipt.teardown_class,
+                if now == Some(6499) {
+                    Class::OperatorCancellation
+                } else {
+                    Class::FreezeAbandoned
+                }
+            );
         }
         Ok(())
     }
