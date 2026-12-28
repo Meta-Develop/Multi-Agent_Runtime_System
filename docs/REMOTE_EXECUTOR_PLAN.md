@@ -1,6 +1,6 @@
 # Remote Agent Executor Plan
 
-**Status:** Persistent server compute offload and distributed remote execution are P2 future work on the [product roadmap](../README.md#roadmap), following local-first execution on Linux, in a macOS Linux micro-VM and in Windows WSL2. Linux already has an opt-in SSH candidate route, including owner-paired peer placement, whose live qualification is still open. Local execution remains the default. See [supervised SSH qualification](qualification/supervised-ssh.md) for current behavior, validation and open gates. The phases below describe the design and its acceptance criteria.
+**Status:** Persistent server compute offload and distributed remote execution are P2 future work on the [product roadmap](../README.md#roadmap), following local-first execution on Linux, in a macOS Linux micro-VM and in Windows WSL2. Linux already has an opt-in SSH candidate route (`SupervisedSshExecutor` under `src/external_agent/executor/`), including owner-paired peer placement, whose live qualification is still open, alongside the separate atomic command executor (`src/executor.rs`, `src/executor/ssh.rs`). Local execution remains the default. See [supervised SSH qualification](qualification/supervised-ssh.md) for current behavior, validation and open gates. The design sections, source anchor table, and phase sequence below are preserved as historical design context.
 
 ## Motivation
 
@@ -30,9 +30,9 @@ The target is an executor abstraction, not a second orchestration system. The co
                                human preview / merge / apply
 ```
 
-## Verified current anchors
+## Historical design anchors
 
-The following anchors describe the current tree and supersede older design notes whose line references or symbol names have drifted.
+The following anchors capture the original pre-implementation design snapshot and have since drifted as the codebase evolved. See `src/executor.rs`, `src/executor/ssh.rs`, `src/external_agent/executor/`, and [supervised SSH qualification](qualification/supervised-ssh.md) for current code and qualification status.
 
 | Concern | Current source anchor | Design consequence |
 | --- | --- | --- |
@@ -64,7 +64,7 @@ The following anchors describe the current tree and supersede older design notes
 - The old patch-writer name has been replaced; implementation should follow the writer at the current `src/orchestrator.rs` anchors rather than resurrecting `write_agent_patch`.
 - There are two checkpoint families: the orchestration checkpoint/journal and the separate supervise checkpoint. A remote schema change must version both.
 
-## Current local-only assumptions
+## Original local-only assumptions
 
 Remote support requires exactly three categories of local assumptions to be made explicit:
 
