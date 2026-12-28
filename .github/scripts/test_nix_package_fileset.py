@@ -51,9 +51,9 @@ def check_fileset(root: Path) -> None:
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(root / relative, destination, follow_symlinks=False)
 
-        required = source / "build.rs"
+        required = source / "crates/mars/build.rs"
         if not required.is_file() or required.is_symlink():
-            raise RuntimeError("The complete source fixture must contain build.rs")
+            raise RuntimeError("The complete source fixture must contain crates/mars/build.rs")
         positive = evaluate(nix, source)
         if positive.returncode != 0:
             raise RuntimeError(
