@@ -14,9 +14,9 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 IMAGE_NIX = REPO_ROOT / "packaging" / "darwin-vm" / "image.nix"
-SEED_RS = REPO_ROOT / "src" / "darwin_vm" / "seed.rs"
-CLI_RS = REPO_ROOT / "src" / "cli.rs"
-GUEST_CLI_RS = REPO_ROOT / "src" / "cli" / "darwin_vm_guest.rs"
+SEED_RS = REPO_ROOT / "crates" / "mars" / "src" / "darwin_vm" / "seed.rs"
+CLI_RS = REPO_ROOT / "crates" / "mars" / "src" / "cli.rs"
+GUEST_CLI_RS = REPO_ROOT / "crates" / "mars" / "src" / "cli" / "darwin_vm_guest.rs"
 UNIT_DIR = "$rootfs_dir/etc/systemd/system"
 SEED_SOURCE = IMAGE_NIX.with_name("stage_seed_disk.c")
 # systemd caps a unit's credentials at 1 MiB and counts the credential name:
