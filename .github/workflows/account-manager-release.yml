@@ -9,7 +9,7 @@ on:
         required: false
         default: ""
       require_changelog:
-        description: Require a dated, non-empty section in account-manager/CHANGELOG.md matching the current version
+        description: Require a dated, non-empty section in apps/desktop/CHANGELOG.md matching the current version
         type: boolean
         required: false
         default: false
@@ -78,7 +78,7 @@ jobs:
           fi
       - name: Build cam-relay container image
         run: |
-          docker build -f account-manager/Dockerfile -t mars-cam-relay:staging .
+          docker build -f apps/desktop/Dockerfile -t mars-cam-relay:staging .
       - name: Smoke-test non-root execution and fail-closed startup guards
         run: |
           set -euo pipefail
@@ -104,7 +104,7 @@ jobs:
           stage="${RUNNER_TEMP}/mars-workbench-relay-container"
           mkdir -p "${stage}"
           docker save mars-cam-relay:staging | gzip -n > "${stage}/mars-cam-relay-linux-amd64.oci.tar.gz"
-          cp account-manager/LICENSE account-manager/NOTICE "${stage}/"
+          cp apps/desktop/LICENSE apps/desktop/NOTICE "${stage}/"
           cat > "${stage}/staging-receipt.json" <<EOF
           {
             "schema_version": 1,
@@ -145,11 +145,11 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version-file: account-manager/.nvmrc
+          node-version-file: apps/desktop/.nvmrc
           cache: npm
-          cache-dependency-path: account-manager/package-lock.json
+          cache-dependency-path: apps/desktop/package-lock.json
       - name: Install pinned Rust toolchain and target
-        working-directory: account-manager
+        working-directory: apps/desktop
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -157,7 +157,7 @@ jobs:
           rustup target add "${TARGET}"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: account-manager/src-tauri -> target
+          workspaces: apps/desktop/src-tauri -> target
           cache-workspace-crates: "false"
           cache-bin: "false"
           shared-key: macos-workbench-staging-${{ matrix.target }}
@@ -169,10 +169,10 @@ jobs:
             exit 1
           fi
       - name: Install locked frontend dependencies
-        working-directory: account-manager
+        working-directory: apps/desktop
         run: npm ci
       - name: Build unsigned macOS DMG
-        working-directory: account-manager
+        working-directory: apps/desktop
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -188,7 +188,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          images=(account-manager/src-tauri/target/"${TARGET}"/release/bundle/dmg/*.dmg)
+          images=(apps/desktop/src-tauri/target/"${TARGET}"/release/bundle/dmg/*.dmg)
           if [[ ${#images[@]} -ne 1 ]]; then
             echo "Expected exactly one disk image, found ${#images[@]}" >&2
             exit 1
@@ -197,7 +197,7 @@ jobs:
           stage="${RUNNER_TEMP}/mars-workbench-macos-${ARCH}"
           mkdir -p "${stage}"
           cp "${images[0]}" "${stage}/"
-          cp account-manager/LICENSE account-manager/NOTICE "${stage}/"
+          cp apps/desktop/LICENSE apps/desktop/NOTICE "${stage}/"
           cat > "${stage}/staging-receipt.json" <<EOF
           {
             "schema_version": 1,
@@ -231,20 +231,20 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version-file: account-manager/.nvmrc
+          node-version-file: apps/desktop/.nvmrc
           cache: npm
-          cache-dependency-path: account-manager/package-lock.json
+          cache-dependency-path: apps/desktop/package-lock.json
       - name: Install Linux desktop prerequisites
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libdbus-1-dev libwebkit2gtk-4.1-dev \
             libappindicator3-dev librsvg2-dev libsoup-3.0-dev libsecret-1-dev patchelf rpm
       - name: Install pinned Rust toolchain
-        working-directory: account-manager
+        working-directory: apps/desktop
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: account-manager/src-tauri -> target
+          workspaces: apps/desktop/src-tauri -> target
           cache-workspace-crates: "false"
           cache-bin: "false"
           shared-key: linux-workbench-staging-x86_64
@@ -256,10 +256,10 @@ jobs:
             exit 1
           fi
       - name: Install locked frontend dependencies
-        working-directory: account-manager
+        working-directory: apps/desktop
         run: npm ci
       - name: Build unsigned Linux deb and rpm bundles
-        working-directory: account-manager
+        working-directory: apps/desktop
         run: |
           if compgen -e | LC_ALL=C grep -Eq '^(APPLE_|TAURI_SIGNING_|WINDOWS_SIGNING_|GPG_)'; then
             echo 'Unsigned staging build step must not receive signing variables' >&2
@@ -270,15 +270,15 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          debs=(account-manager/src-tauri/target/release/bundle/deb/*.deb)
-          rpms=(account-manager/src-tauri/target/release/bundle/rpm/*.rpm)
+          debs=(apps/desktop/src-tauri/target/release/bundle/deb/*.deb)
+          rpms=(apps/desktop/src-tauri/target/release/bundle/rpm/*.rpm)
           if [[ ${#debs[@]} -ne 1 || ${#rpms[@]} -ne 1 ]]; then
             echo "Expected one .deb and one .rpm bundle, found deb=${#debs[@]} rpm=${#rpms[@]}" >&2
             exit 1
           fi
           stage="${RUNNER_TEMP}/mars-workbench-linux-x86_64"
           mkdir -p "${stage}"
-          cp "${debs[0]}" "${rpms[0]}" account-manager/LICENSE account-manager/NOTICE "${stage}/"
+          cp "${debs[0]}" "${rpms[0]}" apps/desktop/LICENSE apps/desktop/NOTICE "${stage}/"
           cat > "${stage}/staging-receipt.json" <<EOF
           {
             "schema_version": 1,
@@ -311,16 +311,16 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version-file: account-manager/.nvmrc
+          node-version-file: apps/desktop/.nvmrc
           cache: npm
-          cache-dependency-path: account-manager/package-lock.json
+          cache-dependency-path: apps/desktop/package-lock.json
       - name: Install pinned Rust toolchain
-        working-directory: account-manager
+        working-directory: apps/desktop
         shell: pwsh
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: account-manager/src-tauri -> target
+          workspaces: apps/desktop/src-tauri -> target
           cache-workspace-crates: "false"
           cache-bin: "false"
           shared-key: windows-workbench-staging-x86_64
@@ -333,7 +333,7 @@ jobs:
             throw 'Unsigned staging job must not receive signing variables'
           }
       - name: Install locked frontend dependencies and build
-        working-directory: account-manager
+        working-directory: apps/desktop
         shell: pwsh
         run: |
           npm ci
@@ -345,15 +345,15 @@ jobs:
           if ($forbidden) {
             throw 'Unsigned staging build step must not receive signing variables'
           }
-          cargo build --manifest-path account-manager/src-tauri/Cargo.toml --locked --release --target x86_64-pc-windows-msvc --features desktop,tauri/custom-protocol --bin mars-workbench
+          cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --release --target x86_64-pc-windows-msvc --features desktop,tauri/custom-protocol --bin mars-workbench
       - name: Stage and checksum unsigned Windows artifact
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $stage = Join-Path $env:RUNNER_TEMP 'mars-workbench-windows-x86_64'
           New-Item -ItemType Directory -Path $stage | Out-Null
-          Copy-Item -LiteralPath 'account-manager/src-tauri/target/x86_64-pc-windows-msvc/release/mars-workbench.exe' -Destination $stage
-          Copy-Item -LiteralPath 'account-manager/LICENSE', 'account-manager/NOTICE' -Destination $stage
+          Copy-Item -LiteralPath 'apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/mars-workbench.exe' -Destination $stage
+          Copy-Item -LiteralPath 'apps/desktop/LICENSE', 'apps/desktop/NOTICE' -Destination $stage
           python scripts/workbench/workbench-package.py (Join-Path $stage 'mars-workbench.pyz')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $receipt = [ordered]@{

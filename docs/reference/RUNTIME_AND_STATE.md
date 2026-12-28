@@ -448,8 +448,8 @@ intent from being claimed, while advisory conflicts can warn about likely
 overlap without reserving files. MVP semantic analysis is Rust-only.
 
 ```bash
-mars coord preview agent-a --path src/lib.rs --symbol WorktreeManager --repo . --json
-mars coord claim agent-a --path src/lib.rs --module crate::worktree --repo . --json
+mars coord preview agent-a --path crates/mars/src/lib.rs --symbol WorktreeManager --repo . --json
+mars coord claim agent-a --path crates/mars/src/lib.rs --module crate::worktree --repo . --json
 mars coord status --repo . --json
 mars coord release <token> --repo . --json
 mars coord release-agent agent-a --repo . --json
@@ -819,7 +819,7 @@ cargo run -- consult ask \
   --runtime codex \
   --consultant-bin codex \
   --question-file consult-question.md \
-  --context-path src/supervise.rs \
+  --context-path crates/mars/src/supervise.rs \
   --json
 ```
 
@@ -841,7 +841,7 @@ does not apply an explicit thinking setting.
 Partial released runs retain known token lower bounds; worker logs and terminal
 JSON cannot establish usage or identity. Real substantive route qualification
 and independent acceptance remain required. See the
-[Gemini managed contract](../../src/runtime_adapter/gemini_managed_bootstrap.md).
+[Gemini managed contract](../../crates/mars/src/runtime_adapter/gemini_managed_bootstrap.md).
 
 ```bash
 cargo run -- consult ask \
@@ -849,7 +849,7 @@ cargo run -- consult ask \
   --runtime claude \
   --consultant-bin claude \
   --question "What narrow fix should I inspect next?" \
-  --context-path tests/supervise_cli.rs \
+  --context-path crates/mars/tests/supervise_cli.rs \
   --json
 ```
 

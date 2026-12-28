@@ -3,7 +3,7 @@
 ## Status and enforcement boundary
 
 This document defines version 9 of MARS's mutation taxonomy in
-`src/mutation_taxonomy.rs`. The policy is enforced at both autonomous child
+`crates/mars/src/mutation_taxonomy.rs`. The policy is enforced at both autonomous child
 dispatch boundaries:
 
 - Autopilot checks its exact loaded source plan before admitting the source

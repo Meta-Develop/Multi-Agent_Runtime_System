@@ -26,11 +26,11 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
-  DESKTOP_MANIFEST: account-manager/src-tauri/Cargo.toml
+  DESKTOP_MANIFEST: apps/desktop/src-tauri/Cargo.toml
 
 defaults:
   run:
-    working-directory: account-manager
+    working-directory: apps/desktop
 
 jobs:
   desktop-lock:
@@ -64,9 +64,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version-file: account-manager/.nvmrc
+          node-version-file: apps/desktop/.nvmrc
           cache: npm
-          cache-dependency-path: account-manager/package-lock.json
+          cache-dependency-path: apps/desktop/package-lock.json
       - run: npm ci
       - run: npm run typecheck
       - run: npm run lint
@@ -163,7 +163,7 @@ jobs:
           })
           if ($tests.Count -ne 1) { throw "Expected one session_ipc executable, found $($tests.Count)" }
           $testExecutable = $tests[0].executable
-          python account-manager/src-tauri/tests/windows_loader_diagnostics.py "$testExecutable"
+          python apps/desktop/src-tauri/tests/windows_loader_diagnostics.py "$testExecutable"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   windows-preview:
@@ -184,9 +184,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version-file: account-manager/.nvmrc
+          node-version-file: apps/desktop/.nvmrc
           cache: npm
-          cache-dependency-path: account-manager/package-lock.json
+          cache-dependency-path: apps/desktop/package-lock.json
       - name: Install repository Rust toolchain
         run: |
           rustup toolchain install
@@ -197,7 +197,7 @@ jobs:
       - name: Cache Windows desktop dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: account-manager/src-tauri -> target
+          workspaces: apps/desktop/src-tauri -> target
           cache-workspace-crates: "false"
           cache-bin: "false"
           shared-key: windows-workbench-preview-x86_64-msvc
@@ -205,10 +205,10 @@ jobs:
       - name: Require cache to preserve checked-out source and lockfiles
         run: git diff --no-ext-diff --no-textconv --exit-code HEAD -- .
       - name: Install locked frontend dependencies
-        working-directory: account-manager
+        working-directory: apps/desktop
         run: npm ci
       - name: Build production frontend
-        working-directory: account-manager
+        working-directory: apps/desktop
         run: npm run build
       - name: Build portable Windows desktop with embedded frontend
         # Direct Cargo build avoids installers and signing. The manifest's
@@ -218,7 +218,7 @@ jobs:
           cargo build --locked --release --manifest-path "$env:DESKTOP_MANIFEST"
           --bin mars-workbench --features custom-protocol
           --target x86_64-pc-windows-msvc
-          --target-dir account-manager/src-tauri/target
+          --target-dir apps/desktop/src-tauri/target
       - name: Smoke real Windows first run and usable UI without authority
         timeout-minutes: 3
         # Windows PowerShell includes the .NET Framework UI Automation assemblies.
@@ -244,7 +244,7 @@ jobs:
             if (Test-Path -LiteralPath $path) { throw "First-run smoke requires isolated empty app data: $path" }
             New-Item -ItemType Directory -Path $path -Force | Out-Null
           }
-          $exe = (Resolve-Path 'account-manager/src-tauri/target/x86_64-pc-windows-msvc/release/mars-workbench.exe').Path
+          $exe = (Resolve-Path 'apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/mars-workbench.exe').Path
           $process = $null
           $deadline = [DateTime]::UtcNow.AddSeconds(100)
           $script:waitingFor = 'native window'
@@ -410,13 +410,12 @@ jobs:
           }
           function Check-Overview($expectedGeneration = $null) {
             Wait-Page 'Overview'
-            $null = Wait-UI 'Selected workspace' ([System.Windows.Automation.ControlType]::Text)
             $null = Wait-UI 'Session progress' ([System.Windows.Automation.ControlType]::Text)
             $null = Wait-UI 'Refresh account summary' ([System.Windows.Automation.ControlType]::Button)
             # These lower-page texts may be outside the viewport. They must be
             # present in the real WebView tree, with no synthetic account rows.
             $null = Wait-UI 'Account quota' ([System.Windows.Automation.ControlType]::Text) $true $true
-            $null = Wait-UI 'Provider selections below are independent of the workspace and session. Quota is a recorded observation, not a live balance.' ([System.Windows.Automation.ControlType]::Text) $true $true
+            $null = Wait-UI 'Provider selections below are independent of the session. Quota is a recorded observation, not a live balance.' ([System.Windows.Automation.ControlType]::Text) $true $true
             $null = Wait-UI 'Account availability is unverified. Open Accounts to inspect provider results, then refresh this summary.' ([System.Windows.Automation.ControlType]::Text) $true $true
             $details = Wait-UI 'Account authority technical details' ([System.Windows.Automation.ControlType]::Button)
             Activate-UI $details
@@ -459,12 +458,7 @@ jobs:
             if ($retried.Generation -ne ($settings.Generation + 1)) { throw 'Settings retry did not complete exactly one native check' }
             Open-Page 'Overview'
             $returned = Check-Overview ($retried.Generation + 1)
-            Open-NextPage 'Overview' 'Workbench'
-            $null = Wait-UI 'Check again' ([System.Windows.Automation.ControlType]::Button)
-            Wait-Text '^No supported local Orca installation found\. This unit supports Orca 1\.4\.282'
-            $null = Wait-UI 'Local runtime' ([System.Windows.Automation.ControlType]::ComboBox) $false
-            $null = Wait-UI 'Connect' ([System.Windows.Automation.ControlType]::Button) $false
-            Open-NextPage 'Workbench' 'Sessions'
+            Open-NextPage 'Overview' 'Sessions'
             Wait-Text '^Not connected . choose a route and connect\.$'
             $null = Wait-UI 'Connect route' ([System.Windows.Automation.ControlType]::Button) $false
             $discover = Wait-UI 'Discover routes' ([System.Windows.Automation.ControlType]::Button)
@@ -476,20 +470,14 @@ jobs:
             Wait-Text '^Not connected . choose a route and connect\.$'
             $null = Wait-UI 'Connect route' ([System.Windows.Automation.ControlType]::Button) $false
             Open-NextPage 'Sessions' 'Accounts'
-            $null = Wait-UI 'Local Orca provider accounts' ([System.Windows.Automation.ControlType]::Text)
             # MARS's provider registry remains available without authority.
-            # Orca's separate provider picker requires a real installation.
             $null = Wait-UI 'Provider' ([System.Windows.Automation.ControlType]::ComboBox)
             foreach ($provider in @('Claude Code', 'Codex CLI', 'Cursor', 'Grok CLI', 'Gemini CLI')) {
               $null = Wait-UI $provider ([System.Windows.Automation.ControlType]::Text) $true $true
             }
-            $find = Wait-UI 'Find local Orca' ([System.Windows.Automation.ControlType]::Button)
-            Activate-UI $find
-            $null = Wait-UI 'Check Orca installation again' ([System.Windows.Automation.ControlType]::Button)
-            Wait-Text '^No supported local Orca installation found\. This section requires the native Windows user installation\.'
             $link = Wait-UI 'Accounts' ([System.Windows.Automation.ControlType]::Hyperlink)
             $link.SetFocus()
-            foreach ($previous in @('Sessions', 'Workbench', 'Overview')) {
+            foreach ($previous in @('Sessions', 'Overview')) {
               Send-UIKeys '+{TAB}'
               Wait-FocusedLink $previous
             }
@@ -519,7 +507,7 @@ jobs:
               if ($forbidden) { throw 'First run unexpectedly wrote account/authority state' }
             }
             Assert-Alive
-            Write-Output 'Real MARS Desktop preview passed Overview, Settings typed Retry, Workbench/Accounts disconnected states, Sessions discovery, keyboard navigation and idle checks without authority.'
+            Write-Output 'Real MARS Desktop preview passed Overview, Settings typed Retry, Sessions discovery, Accounts provider registry, keyboard navigation and idle checks without authority.'
           } finally {
             if ($null -ne $process) {
               $process.Refresh()
@@ -537,13 +525,13 @@ jobs:
           git diff --no-ext-diff --no-textconv --exit-code HEAD -- .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $exe = 'account-manager/src-tauri/target/x86_64-pc-windows-msvc/release/mars-workbench.exe'
+          $exe = 'apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/mars-workbench.exe'
           if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Desktop executable is missing' }
           if ((Get-Item -LiteralPath $exe).Length -eq 0) { throw 'Desktop executable is empty' }
           $stage = Join-Path $env:RUNNER_TEMP 'mars-workbench-windows-preview'
           New-Item -ItemType Directory -Path $stage | Out-Null
           Copy-Item -LiteralPath $exe -Destination $stage
-          Copy-Item -LiteralPath 'account-manager/LICENSE', 'account-manager/NOTICE' -Destination $stage
+          Copy-Item -LiteralPath 'apps/desktop/LICENSE', 'apps/desktop/NOTICE' -Destination $stage
           python scripts/workbench/workbench-package.py (Join-Path $stage 'mars-workbench.pyz')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item -LiteralPath 'scripts/workbench/workbench-SOURCE.json' -Destination $stage
@@ -610,11 +598,11 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version-file: account-manager/.nvmrc
+          node-version-file: apps/desktop/.nvmrc
           cache: npm
-          cache-dependency-path: account-manager/package-lock.json
+          cache-dependency-path: apps/desktop/package-lock.json
       - name: Install repository Rust toolchain and target
-        working-directory: account-manager
+        working-directory: apps/desktop
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -625,7 +613,7 @@ jobs:
       - name: Cache macOS desktop dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: account-manager/src-tauri -> target
+          workspaces: apps/desktop/src-tauri -> target
           cache-workspace-crates: "false"
           cache-bin: "false"
           shared-key: macos-workbench-preview-${{ matrix.target }}
@@ -633,10 +621,10 @@ jobs:
       - name: Require cache to preserve checked-out source and lockfiles
         run: git diff --no-ext-diff --no-textconv --exit-code HEAD -- .
       - name: Install locked frontend dependencies
-        working-directory: account-manager
+        working-directory: apps/desktop
         run: npm ci
       - name: Build unsigned preview disk image
-        working-directory: account-manager
+        working-directory: apps/desktop
         env:
           TARGET: ${{ matrix.target }}
         # Tauri CLI 2.11.4 enables tauri/custom-protocol and runs beforeBuildCommand.
@@ -654,7 +642,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           shopt -s nullglob
-          images=(account-manager/src-tauri/target/"$TARGET"/release/bundle/dmg/*.dmg)
+          images=(apps/desktop/src-tauri/target/"$TARGET"/release/bundle/dmg/*.dmg)
           if [[ ${#images[@]} -ne 1 ]]; then
             echo "Expected exactly one disk image, found ${#images[@]}" >&2
             exit 1

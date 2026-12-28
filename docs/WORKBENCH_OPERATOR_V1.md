@@ -185,7 +185,7 @@ Bounded code/test fixes use an explicit named check, including an ordinary
 scoped start for a genuine issue or an authenticated planning `answer`:
 
 ```json
-{"confirmed":true,"paths":["src/review.rs","src/supervise/acceptance.rs","src/supervise/tests/review_lens_evidence.rs"],"verification_target":"src/supervise/tests/review_lens_evidence.rs","task":"Fix the confirmed review lens regression within these three files and preserve the diagnostic.","check":{"kind":"operator_policy_command","command_sha256":"<SHA-256 of the exact configured command UTF-8 bytes>"}}
+{"confirmed":true,"paths":["crates/mars/src/review.rs","crates/mars/src/supervise/acceptance.rs","crates/mars/src/supervise/tests/review_lens_evidence.rs"],"verification_target":"crates/mars/src/supervise/tests/review_lens_evidence.rs","task":"Fix the confirmed review lens regression within these three files and preserve the diagnostic.","check":{"kind":"operator_policy_command","command_sha256":"<SHA-256 of the exact configured command UTF-8 bytes>"}}
 ```
 
 This additive answer/scope form permits 1–3 existing tracked regular files. The
@@ -215,7 +215,7 @@ this feature supplies no model/runtime selection. Builds without the feature
 return `native_unsupported` with an upgrade instruction. The native request is:
 
 ```json
-{"kind":"bounded_code_change","version":1,"paths":["src/review.rs"],"verification_target":"src/review.rs","task":"Fix the confirmed regression and its inline test.","command_sha256":"<exact configured command SHA-256>","validation_policy":"/private/operator/validation-policy.json"}
+{"kind":"bounded_code_change","version":1,"paths":["crates/mars/src/review.rs"],"verification_target":"crates/mars/src/review.rs","task":"Fix the confirmed regression and its inline test.","command_sha256":"<exact configured command SHA-256>","validation_policy":"/private/operator/validation-policy.json"}
 ```
 
 Rust policies must explicitly declare a standalone public dependency bundle;
@@ -348,7 +348,7 @@ The opt-in Rust process fixture is
 owner-private external policy with exactly
 `<bundle>/toolchain/bin/cargo test --offline --locked --lib lib_tests::uses_vendored_dependency`,
 set `MARS_BOUNDED_RUST_FIXTURE_POLICY` to that policy path, and include the
-`tests/fixtures/bounded_rust/vendor` files and their exact hashes in its public
+`crates/mars/tests/fixtures/bounded_rust/vendor` files and their exact hashes in its public
 bundle manifest along with the complete toolchain. This tiny unpublished fixture
 uses a synthetic package checksum consistent between its lockfile and vendored
 checksum file. It checks actual positive/negative Cargo observations, exact

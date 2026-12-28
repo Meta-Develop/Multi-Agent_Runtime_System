@@ -69,7 +69,7 @@ those requirements independently.
 
 For USD ceilings or rolling USD quotas, prepare a
 [dated operator pricing contract](OPERATOR_PRICING.md) using the deliberately
-invalid [fill-in template](../examples/supervise/operator-pricing.template.json).
+invalid [fill-in template](examples/supervise/operator-pricing.template.json).
 No real prices ship with that template.
 
 ## Host
@@ -305,7 +305,7 @@ review, and candidate gates as a direct Linux launch. The
 [manual Linux route](qualification/macos.md#interim-supported-route) is also
 available in a dedicated VM or over SSH. Separately, supervised remote
 SSH orchestration using `--ssh-trust TRUST.json` currently binds only on Linux
-coordinator hosts: `src/cli.rs` rejects the option on non-Linux hosts with
+coordinator hosts: `crates/mars/src/cli.rs` rejects the option on non-Linux hosts with
 `supervised SSH requires Linux`. It is subject to the existing [supervised SSH
 limitations and qualification gates](qualification/supervised-ssh.md): it is
 candidate-only and not qualified. Neither route grants local macOS writable
@@ -848,7 +848,7 @@ Prerequisites:
 
 - Install Codex at the trusted path and check the selected account's
   `codex debug models` catalog. The
-  [model compatibility policy](../src/selection/data/runtime-model-policy.json)
+  [model compatibility policy](../crates/mars/src/selection/data/runtime-model-policy.json)
   requires **codex-cli 0.177.0 or newer** for `gpt-6.3-astra`, **0.169.1
   or newer** for `gpt-6.2-sol`, and **0.162.0 or newer** for `gpt-6.1-sol`.
   The selector ranks available, compatible models and efforts for each role
@@ -1044,7 +1044,7 @@ check, not proof of vendor acceptance. A stale incarnation, invalid auth, or an
 active login lease refuses completion. There is no import, overwrite, or delete
 command; retained homes are never adopted.
 
-This follows [ADR 0008](../account-manager/docs/adr/0008-vendor-written-auth-json-for-stored-codex-accounts.md):
+This follows [ADR 0008](../apps/desktop/docs/adr/0008-vendor-written-auth-json-for-stored-codex-accounts.md):
 the vendor writes auth inside a private managed directory; setup never rewrites
 the file or changes its mode. Selecting this account changes CAM metadata only.
 Supervised Codex launches project the selected auth into a private runtime
@@ -1134,11 +1134,11 @@ A writable fixture repository has to satisfy these conditions before `mars run -
 Copy the complete example plan for the exact README append task:
 
 ```bash
-install -m 0600 examples/supervise/mixed-codex-grok-plan.json "$base/plan.json"
+install -m 0600 docs/examples/supervise/mixed-codex-grok-plan.json "$base/plan.json"
 "$mars" run --dry-run "$base/plan.json" --repo "$repo" --json
 ```
 
-[examples/supervise/mixed-codex-grok-plan.json](../examples/supervise/mixed-codex-grok-plan.json) assigns one direct, non-delegating
+[docs/examples/supervise/mixed-codex-grok-plan.json](examples/supervise/mixed-codex-grok-plan.json) assigns one direct, non-delegating
 Grok Worker to `README.md`, with `grok-4.6` / `xhigh` and fail-closed model
 fallback. It also includes `resolved_routing_policy` and
 `task_routing_assessment`. The assessment replays the exact declared task,
@@ -1408,7 +1408,7 @@ format. Rows extend or update bundled evidence, must satisfy the validation
 and date floors (the bundled dataset is published 2026-10-15), and do not
 replace live catalog or authority gates. `models` arrays may be empty to retain
 the bundled rows; the optional file is unnecessary for that case. See the
-full [`ModelPrior` fields](../src/selection/types.rs#L317) for prior rows.
+full [`ModelPrior` fields](../crates/mars/src/selection/types.rs#L317) for prior rows.
 
 Use `"$mars" run --help` for execution options and
 `"$mars" run --dry-run --help` for validation options.
@@ -1427,15 +1427,15 @@ Dry-run form: mars run --dry-run [OPTIONS] [TASK_FILE]
 ```
 
 The argument declarations and source exclusivity are in
-[`RunSuperviseArgs`](../src/cli.rs#L1815); optional prior binding is in
-[`SuperviseSubcommand::Run`](../src/cli.rs#L1299). The prior format and bounded
+[`RunSuperviseArgs`](../crates/mars/src/cli.rs#L1815); optional prior binding is in
+[`SuperviseSubcommand::Run`](../crates/mars/src/cli.rs#L1299). The prior format and bounded
 repository-local reader are in
-[`prior_input.rs`](../src/supervise/prior_input.rs#L48), with row merging and
+[`prior_input.rs`](../crates/mars/src/supervise/prior_input.rs#L48), with row merging and
 validation in `bind_from_bytes`. The bundled Grok prior is constructed in
-[`base_selector_priors_with_terminal_worker_economics`](../src/supervise/selection_bridge.rs#L2518),
-using [`grok-4.6` / `xhigh` constants](../src/optimizer/objective.rs#L479).
+[`base_selector_priors_with_terminal_worker_economics`](../crates/mars/src/supervise/selection_bridge.rs#L2518),
+using [`grok-4.6` / `xhigh` constants](../crates/mars/src/optimizer/objective.rs#L479).
 The explicit worker category check is in
-[`validate_supervisor_plan_in_repo`](../src/supervise/plan_validation.rs#L349).
+[`validate_supervisor_plan_in_repo`](../crates/mars/src/supervise/plan_validation.rs#L349).
 
 Validate locally without starting a runtime:
 
@@ -1492,7 +1492,7 @@ not establish that gate or production cost/quality economics.
 The report path is the same
 `<repo>/.mars/o2/runs/<run-id>/reports/supervisor-final.json` path as Codex.
 
-The example [`examples/supervise/mixed-codex-grok-plan.json`](../examples/supervise/mixed-codex-grok-plan.json)
+The example [`docs/examples/supervise/mixed-codex-grok-plan.json`](examples/supervise/mixed-codex-grok-plan.json)
 and executable [`scripts/operator/run-mixed-codex-grok.sh`](../scripts/operator/run-mixed-codex-grok.sh)
 use this contract for the exact README append task. Export `mars`, `repo`, `base`, `codex_executable`,
 `run_id`, and `OUT` together with the session and Grok variables above, then
@@ -1538,7 +1538,7 @@ The adapter and published npm package are pinned to **0.2.2-alpha.3**
 (`@deepseek-ai/dsh@0.2.2-alpha.3`, including the exact published headless/base
 bundles, permission presets, and JSON stream projector). The offline source audit
 and registry integrity values are recorded in
-[`published-contract.json`](../src/runtime_adapter/fixtures/deepseek/published-contract.json).
+[`published-contract.json`](../crates/mars/src/runtime_adapter/fixtures/deepseek/published-contract.json).
 Version `0.2.1-rc.5` rejects the permission flags used by this
 adapter. Record `dsh --version` and `node --version` and refuse a
 headless help or flag mismatch. See
