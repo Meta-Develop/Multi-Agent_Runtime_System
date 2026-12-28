@@ -8,6 +8,8 @@ pub use coding_agent_manager_core::{
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub mod authority_client;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub mod cli_install;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub mod launch_client;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 mod login_client;

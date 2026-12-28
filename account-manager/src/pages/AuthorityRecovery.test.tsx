@@ -6,7 +6,24 @@ import { describe, expect, it, vi } from 'vitest'
 import App from '@/App'
 import Dashboard from '@/pages/Dashboard'
 import Settings from '@/pages/Settings'
-import { loginStart, type AccountAuthorityState } from '@/lib/tauri'
+import {
+  loginStart,
+  type AccountAuthorityState,
+  type CliInstallStatus,
+} from '@/lib/tauri'
+
+const IDLE_CLI_STATUS: CliInstallStatus = {
+  platform: 'macos',
+  bundledBinaryPath: null,
+  bundledAvailable: false,
+  installTargetPath: null,
+  installedViaBundle: false,
+  existingNonBundleBinary: false,
+  onPath: false,
+  needsShellPathHint: false,
+  shellPathSnippet: null,
+  detail: 'No bundled mars CLI detected.',
+}
 
 function mount(state: Omit<AccountAuthorityState, 'checkGeneration'>) {
   let current = state
@@ -21,6 +38,9 @@ function mount(state: Omit<AccountAuthorityState, 'checkGeneration'>) {
         return []
       case 'list_quota':
         return []
+        return []
+      case 'cli_install_status':
+        return IDLE_CLI_STATUS
       default:
         throw new Error(`Unexpected command: ${command}`)
     }
@@ -115,6 +135,7 @@ describe('first-run account authority recovery', () => {
               'list_accounts',
               'list_providers',
               'list_quota',
+              'cli_install_status',
             ].includes(command),
           ),
       ).toBe(true)
@@ -131,23 +152,32 @@ describe('first-run account authority recovery', () => {
     async (state, label, key) => {
       const user = userEvent.setup()
       const message = 'Configure the genuine managed authority, then retry.'
-      vi.mocked(invoke).mockResolvedValueOnce({
-        state: 'setup-required',
-        message,
-        checkGeneration: 41,
+      let authorityCall = 0
+      let complete!: (value: AccountAuthorityState) => void
+      vi.mocked(invoke).mockImplementation((command) => {
+        if (command === 'cli_install_status') {
+          return Promise.resolve(IDLE_CLI_STATUS)
+        }
+        if (command === 'account_authority_state') {
+          authorityCall += 1
+          if (authorityCall === 1) {
+            return Promise.resolve({
+              state: 'setup-required',
+              message,
+              checkGeneration: 41,
+            })
+          }
+          return new Promise<AccountAuthorityState>((resolve) => {
+            complete = resolve
+          })
+        }
+        return Promise.reject(new Error(`Unexpected command: ${command}`))
       })
       render(<Settings />)
       await screen.findByText('Last completed check 41: Setup required.')
-      let complete!: (value: AccountAuthorityState) => void
-      vi.mocked(invoke).mockImplementationOnce(
-        () =>
-          new Promise<AccountAuthorityState>((resolve) => {
-            complete = resolve
-          }),
-      )
       screen.getByRole('button', { name: 'Retry account authority' }).focus()
       await user.keyboard(key)
-      expect(invoke).toHaveBeenNthCalledWith(2, 'account_authority_state')
+      expect(authorityCall).toBe(2)
       expect(
         screen.getByRole('button', { name: 'Checking account authority…' }),
       ).toBeDisabled()
@@ -167,7 +197,11 @@ describe('first-run account authority recovery', () => {
       expect(
         screen.getByRole('button', { name: 'Retry account authority' }),
       ).toBeEnabled()
-      expect(invoke).toHaveBeenCalledTimes(2)
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.filter(([cmd]) => cmd === 'account_authority_state'),
+      ).toHaveLength(2)
     },
   )
 
@@ -178,10 +212,23 @@ describe('first-run account authority recovery', () => {
       message: 'Configure the genuine managed authority, then retry.',
       checkGeneration: 12,
     }
-    vi.mocked(invoke).mockResolvedValueOnce(result)
+    let authorityCall = 0
+    vi.mocked(invoke).mockImplementation((command) => {
+      if (command === 'cli_install_status') {
+        return Promise.resolve(IDLE_CLI_STATUS)
+      }
+      if (command === 'account_authority_state') {
+        authorityCall += 1
+        if (authorityCall === 1) return Promise.resolve(result)
+        if (authorityCall === 2) {
+          return Promise.reject(new Error('private IPC details'))
+        }
+        return Promise.resolve({ ...result, checkGeneration: 13 })
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`))
+    })
     render(<Settings />)
     await screen.findByText('Last completed check 12: Setup required.')
-    vi.mocked(invoke).mockRejectedValueOnce(new Error('private IPC details'))
     await user.click(
       screen.getByRole('button', { name: 'Retry account authority' }),
     )
@@ -192,7 +239,6 @@ describe('first-run account authority recovery', () => {
       screen.getByText('Last completed check 12: Setup required.'),
     ).toBeVisible()
     expect(screen.queryByText(/private IPC details/)).not.toBeInTheDocument()
-    vi.mocked(invoke).mockResolvedValueOnce({ ...result, checkGeneration: 13 })
     await user.click(
       screen.getByRole('button', { name: 'Retry account authority' }),
     )

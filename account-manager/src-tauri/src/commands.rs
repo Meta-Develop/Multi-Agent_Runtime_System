@@ -1467,6 +1467,8 @@ pub fn invoke_handler<R: tauri::Runtime>(
         crate::session_prepared::session_setup,
         crate::session_prepared::session_wsl_readiness,
         crate::vm_cam::vm_cam_readiness,
+        crate::cli_install::cli_install_status,
+        crate::cli_install::install_bundled_cli_to_path,
         account_authority_state,
         list_providers,
         list_accounts,

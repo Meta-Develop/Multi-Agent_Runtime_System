@@ -298,6 +298,91 @@ x86_64 (`.zip`). Each artifact includes a verified `SHA256SUMS` beside the
 archive. The archive contains the CLI, license, README, and
 `staging-receipt.json`. The workflow does not publish a release.
 
+## MARS Suite installers (MARS Desktop + bundled `mars`)
+
+The MARS Suite is the MARS Desktop app (`account-manager/`) built with the
+`account-manager/src-tauri/tauri.suite.conf.json` overlay, which bundles the
+`mars` CLI as a Tauri sidecar. Installing the app therefore installs `mars`.
+The suite version is the root `Cargo.toml` package version, and release tags
+are bare `vX.Y.Z` tags.
+
+[`scripts/package-mars-suite.py`](../scripts/package-mars-suite.py) is the
+stdlib-only, fail-closed entry point (Python 3.9+, macOS, Linux and Windows):
+
+- `stage-cli --target <triple> (--build | --mars-bin <path>) [--skip-version-exec]`
+  builds `cargo build --locked --release --bin mars --target <triple>` or takes
+  a prebuilt binary. It requires `mars --version` to print `mars <version>` (and
+  a matching `package_version=` line) for the `Cargo.toml` version, then
+  atomically copies it to `account-manager/src-tauri/binaries/mars-<triple>`
+  (`.exe` on Windows, mode `0755` on POSIX). It refuses symlinked sources,
+  destinations and `binaries/` directories. `--skip-version-exec` is only for
+  cross-architecture targets the host cannot run, such as
+  `x86_64-apple-darwin` on an Apple Silicon runner.
+- `build --target <triple> --bundles <app,dmg,nsis,deb,rpm> [--mars-bin <path>] [--no-sign] [--skip-cli-build] [--skip-version-exec]`
+  stages the sidecar, runs `npx tauri build --ci --config src-tauri/tauri.suite.conf.json --features desktop --target <triple> --bundles <list> -- --locked`
+  from `account-manager/` (after `npm ci`), checks that each requested bundle
+  exists, and prints a JSON summary.
+- `install-macos [--target <triple>] [--applications-dir /Applications] [--bin-dir ~/.local/bin] [--mars-bin <path>] [--skip-build] [--remove-legacy-workbench] [--replace-existing-cli]`
+  builds the `.app` for the host architecture, verifies
+  `MARS Desktop.app/Contents/MacOS/mars` and its `--version`, installs the app
+  by copying to a sibling staging directory and swapping it in (restoring the
+  previous app if any later check fails), atomically points
+  `<bin-dir>/mars` at the bundled CLI, and verifies `<bin-dir>/mars --version`.
+  An existing standalone regular file at `<bin-dir>/mars` (for example a prior
+  `cargo install` binary) is never overwritten unless `--replace-existing-cli`
+  is passed; with it the file is atomically replaced by the symlink. If the
+  post-install `mars --version` check fails, the previous app, and the previous
+  file or symlink target at `<bin-dir>/mars`, are restored.
+  It never overwrites a non-symlink `<bin-dir>/mars` without that flag (and never
+  a directory), and removes
+  `MARS Workbench.app` only with `--remove-legacy-workbench`.
+- `print-version` prints the root package version.
+
+[`mars-suite-release.yml`](../.github/workflows/mars-suite-release.yml) runs on
+`vX.Y.Z` tag pushes and `workflow_dispatch` (`release_tag`,
+`publish_draft_release`). It is read-only (`contents: read`) except for the
+final `publish-draft-release` job (`contents: write`). A preflight checks
+portability, `verify_workbench_release.py check-all`, tag/`Cargo.toml` parity
+and the suite unit tests, then builds in parallel:
+
+| Platform | Runner / target                             | Installer                                                    |
+| -------- | ------------------------------------------- | ------------------------------------------------------------ |
+| macOS    | `macos-latest`, `aarch64-apple-darwin`      | `mars-suite-<version>-aarch64-apple-darwin.dmg`              |
+| macOS    | `macos-latest`, `x86_64-apple-darwin`       | `mars-suite-<version>-x86_64-apple-darwin.dmg`               |
+| Windows  | `windows-latest`, `x86_64-pc-windows-msvc`  | `mars-suite-<version>-x86_64-pc-windows-msvc-setup.exe`      |
+| Linux    | `ubuntu-latest`, `x86_64-unknown-linux-gnu` | `mars-suite-<version>-x86_64-unknown-linux-gnu.deb` / `.rpm` |
+
+Each job writes a per-platform `SHA256SUMS.txt`. The Linux job also checks that
+both packages contain `/usr/bin/mars`. The publish job verifies every
+per-platform manifest, flattens the installers (failing on any name collision),
+writes an aggregate `SHA256SUMS.txt`, uploads it as `mars-suite-release-assets`,
+and creates or updates a **draft** GitHub Release. It refuses to touch a release
+that is already published; a human publishes the draft after review.
+
+Where `mars` lands after install:
+
+- macOS: `MARS Desktop.app/Contents/MacOS/mars`. It is not on `PATH` by
+  default; run `install-macos` (links `~/.local/bin/mars`) or link it manually.
+- Linux: the deb and rpm install `/usr/bin/mars`, already on `PATH`.
+- Windows: the per-user NSIS installer puts `mars.exe` beside the MARS Desktop
+  executable and adds that directory to the current user's `PATH`
+  (`windows/nsis-hooks.nsh`; the uninstaller removes it). Open a new terminal
+  to pick it up.
+
+Signing is optional. Without secrets, every installer is unsigned: macOS
+Gatekeeper requires `xattr -cr "/Applications/MARS Desktop.app"` after copying
+the app, and Windows SmartScreen requires **More info**, **Run anyway**. Setting
+the `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`,
+`APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID` repository secrets makes the
+macOS jobs sign and notarize. The Windows job is always built with `--no-sign`:
+Tauri v2 does not read a bare certificate-thumbprint variable, so Windows
+signing needs a certificate-import step plus Tauri signing config, which is
+follow-up work. The draft-release job also fails closed if tag `vX.Y.Z` already
+exists on the remote at a commit other than `GITHUB_SHA`. Unsigned open-source builds are
+acceptable as long as the checksums are published beside them. The staging
+workflows `mars-cli-release.yml` and `account-manager-release.yml` are
+separate, manual-only and unsigned.
+
 ## macOS embedded Linux VM distribution (Phase 5v-a contracts)
 
 The embedded macOS containment architecture runs one headless,
