@@ -121,6 +121,24 @@ pub(crate) fn acquire_cursor_launch_authority(
             "no frozen Cursor selection binding from Coding Agent Manager authority observation"
         ));
     }
+    let data_dir = project_dirs()
+        .map(|dirs| dirs.data_dir().to_path_buf())
+        .context("Coding Agent Manager data directory is unavailable")?;
+    let registry = StoredAccountRegistry::new(stored_accounts_path(&data_dir));
+    // Multi-account `Auto` accepts any complete account of the frozen
+    // incarnation; `Pinned` and single-account providers stay strict.
+    let reconciled = carried
+        .map(|frozen| {
+            let mut refreshed = frozen.clone();
+            refreshed.selection_revision = super::auto_selection::reconciled_selection_revision(
+                &registry,
+                &frozen.to_selected_binding(),
+                frozen.authority_id.as_deref(),
+            )?;
+            Ok::<_, anyhow::Error>(refreshed)
+        })
+        .transpose()?;
+    let carried = reconciled.as_ref();
     if let (Some(socket), Some(frozen)) = (socket.as_ref(), carried) {
         let live = super::selected_binding_via_authority_socket(socket, CURSOR_PROVIDER_ID)
             .context("failed to revalidate frozen Cursor selection via authority socket")?;
@@ -135,10 +153,6 @@ pub(crate) fn acquire_cursor_launch_authority(
             return Err(anyhow!("frozen Cursor authority binding is stale"));
         }
     }
-    let data_dir = project_dirs()
-        .map(|dirs| dirs.data_dir().to_path_buf())
-        .context("Coding Agent Manager data directory is unavailable")?;
-    let registry = StoredAccountRegistry::new(stored_accounts_path(&data_dir));
     acquire_from_registry(
         &registry,
         &CursorAdapter::default(),

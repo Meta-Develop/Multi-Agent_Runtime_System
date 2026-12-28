@@ -99,6 +99,19 @@ impl AntigravityCatalogCommandSpec {
         self
     }
 
+    /// Run the command against one managed multi-account Antigravity `HOME`
+    /// instead of the ambient operator home (`<HOME>/.gemini/antigravity-cli`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn with_home(mut self, home: &Path) -> Result<Self> {
+        let home = home
+            .to_str()
+            .filter(|home| Path::new(home).is_absolute())
+            .context("managed Antigravity home must be an absolute UTF-8 path")?;
+        self.environment
+            .insert("HOME".to_string(), home.to_string());
+        Ok(self)
+    }
+
     pub fn program(&self) -> &Path {
         &self.program
     }
@@ -905,6 +918,18 @@ pub fn discover_antigravity_usage(
         );
     }
     parse_antigravity_usage(&output.stdout, observed_at)
+}
+
+/// [`discover_antigravity_usage`] for one managed multi-account Antigravity home.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn discover_antigravity_usage_with_home(
+    runner: &dyn AntigravityCatalogCommandRunner,
+    spec: &AntigravityCatalogCommandSpec,
+    home: &Path,
+    observed_at_unix_millis: Option<u64>,
+) -> Result<AntigravityUsageObservation> {
+    let spec = spec.clone().with_home(home)?;
+    discover_antigravity_usage(runner, &spec, observed_at_unix_millis)
 }
 
 impl AntigravityUsageObservation {
@@ -2243,6 +2268,7 @@ mod tests {
         assert_eq!(mid_summary.reset_remaining_basis_points, None);
         assert!(!mid_summary.exhausted);
         let mid_pool = crate::selection::RuntimePoolState {
+            account_id: None,
             runtime: "antigravity".to_string(),
             admission_open: true,
             pool_reference: None,
@@ -2300,6 +2326,22 @@ mod tests {
             }
         }
         let spec = AntigravityCatalogCommandSpec::new_usage("/workspace");
+        let homed = spec
+            .clone()
+            .with_home(Path::new("/data/accounts/agy/work"))?;
+        assert_eq!(
+            homed.environment().get("HOME").map(String::as_str),
+            Some("/data/accounts/agy/work")
+        );
+        assert!(spec.environment().get("HOME").is_none());
+        assert!(spec.clone().with_home(Path::new("relative")).is_err());
+        let discovered = discover_antigravity_usage_with_home(
+            &FakeUsageRunner(real_json.to_vec()),
+            &spec,
+            Path::new("/data/accounts/agy/work"),
+            Some((now as u64) * 1_000),
+        )?;
+        assert_eq!(discovered, obs);
         let discovered = discover_antigravity_usage(
             &FakeUsageRunner(real_json.to_vec()),
             &spec,
@@ -2432,6 +2474,7 @@ mod tests {
         };
         let burndown_bp = |summary: &AntigravityGroupQuotaSummary| {
             crate::selection::expiring_quota_burndown_bp(&crate::selection::RuntimePoolState {
+                account_id: None,
                 runtime: "antigravity".to_string(),
                 admission_open: !summary.exhausted,
                 pool_reference: None,

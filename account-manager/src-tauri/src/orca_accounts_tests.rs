@@ -263,6 +263,10 @@ fn production_registry_keeps_account_state_and_all_existing_handlers() {
         "observe_commands::selected_account_binding",
         "crate::cli_install::cli_install_status",
         "crate::cli_install::install_bundled_cli_to_path",
+        "usage_commands::list_account_usage",
+        "usage_commands::refresh_account_usage",
+        "usage_commands::get_selection_policy",
+        "usage_commands::set_selection_policy",
     ];
     let expected_set = expected.into_iter().collect();
     assert_eq!(actual, expected_set, "production command surface changed");

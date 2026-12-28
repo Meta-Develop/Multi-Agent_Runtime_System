@@ -192,6 +192,19 @@ const PROVIDER_GUIDES: Record<string, ProviderOnboardingGuide> = {
     cliLoginCommand: 'agy login --no-browser',
     note: 'Recommended Google CLI for personal Google AI Pro/Ultra and Workspace plans. In-app GUI OAuth is not yet registered for Antigravity.',
   },
+  'antigravity-cli': {
+    providerId: 'antigravity-cli',
+    cliInstallCommand:
+      'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+    cliLoginCommand: 'agy login --no-browser',
+    note: 'Antigravity CLI (`agy`) for personal Google AI Pro/Ultra and Workspace plans. Add several accounts on the Accounts page; MARS ranks them by verified `agy usage` and reset timing.',
+  },
+  'vibe-cli': {
+    providerId: 'vibe-cli',
+    cliInstallCommand: 'uv tool install mistral-vibe',
+    cliLoginCommand: 'vibe --setup',
+    note: 'Mistral Vibe supports OAuth and API-key accounts. Add several accounts on the Accounts page; MARS ranks them by verified billing/usage and reset timing.',
+  },
   'grok-cli': {
     providerId: 'grok-cli',
     cliInstallCommand: null,

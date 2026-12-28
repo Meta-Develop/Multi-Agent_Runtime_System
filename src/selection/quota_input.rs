@@ -6,7 +6,7 @@
 //! represented without fabricating capacity fail closed. No network call is
 //! made.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::optimizer::quota_pools::{
     build_quota_selector_input, ConsumptionLedger, EntitlementDescriptor, NominalCapacity,
@@ -32,7 +32,21 @@ pub fn runtime_pool_states(
     input: &QuotaSelectorInput,
 ) -> Result<Vec<RuntimePoolState>, SelectionError> {
     let mut pools = Vec::with_capacity(input.pools.len());
+    let mut accounts_per_runtime: BTreeMap<&str, usize> = BTreeMap::new();
     for pool in &input.pools {
+        *accounts_per_runtime
+            .entry(pool.runtime.as_str())
+            .or_default() += 1;
+    }
+    for pool in &input.pools {
+        // Legacy single-account runtimes keep `account_id: None` so their wire
+        // form and digests are unchanged; only multi-account runtimes name it.
+        let account_id = (accounts_per_runtime
+            .get(pool.runtime.as_str())
+            .copied()
+            .unwrap_or(0)
+            > 1)
+        .then(|| pool.account.as_str().to_string());
         let (entitlement_bounded, capacity, remaining) = match pool.capacity {
             NominalCapacity::Units(capacity) => {
                 let remaining = pool.remaining_units.ok_or_else(|| {
@@ -61,6 +75,7 @@ pub fn runtime_pool_states(
         };
         pools.push(RuntimePoolState {
             runtime: pool.runtime.to_string(),
+            account_id,
             admission_open: pool.admission_open,
             pool_reference: Some(PoolReference {
                 runtime: pool.runtime.clone(),
@@ -89,7 +104,8 @@ pub fn runtime_pool_states(
 
 /// Replace `input.pools` with a fail-closed local quota projection.
 ///
-/// Catalog runtimes and quota runtimes must match exactly. The returned
+/// Catalog runtimes and quota runtimes must match exactly; several accounts
+/// may serve one catalog runtime. The returned
 /// [`QuotaSelectorInput`] is the auditable source; fabricated billing is
 /// never written into the selector input.
 pub fn apply_fail_closed_quota_pools(
@@ -112,16 +128,19 @@ pub fn apply_fail_closed_quota_pools(
     }
     let mut ordered = Vec::with_capacity(pools.len());
     for catalog in &input.catalogs {
-        let pool = pools
-            .iter()
-            .find(|pool| pool.runtime == catalog.runtime)
-            .ok_or_else(|| {
-                SelectionError::InvalidInput(format!(
-                    "quota selector input is missing catalog runtime '{}'",
-                    catalog.runtime
-                ))
-            })?;
-        ordered.push(pool.clone());
+        let before = ordered.len();
+        ordered.extend(
+            pools
+                .iter()
+                .filter(|pool| pool.runtime == catalog.runtime)
+                .cloned(),
+        );
+        if ordered.len() == before {
+            return Err(SelectionError::InvalidInput(format!(
+                "quota selector input is missing catalog runtime '{}'",
+                catalog.runtime
+            )));
+        }
     }
     let requested_source = input.quota_source.clone();
     input.quota_source = match requested_source.as_ref() {
@@ -237,6 +256,7 @@ mod tests {
     fn dummy_pool(runtime: &str) -> RuntimePoolState {
         RuntimePoolState {
             runtime: runtime.to_string(),
+            account_id: None,
             admission_open: true,
             pool_reference: None,
             pool_kind: None,
@@ -400,5 +420,78 @@ mod tests {
             .expect_err("ambiguous source");
         assert!(error.to_string().contains("quota_source"), "{error}");
         assert_eq!(input.pools[0].observation_revision, "codex-dummy");
+    }
+
+    fn account_entitlement(name: &str, account: &str, capacity: u64) -> EntitlementDescriptor {
+        let mut entitlement = included(name, capacity);
+        entitlement.account = AccountId::new(account).expect("account");
+        entitlement
+    }
+
+    #[test]
+    fn single_account_runtime_keeps_legacy_account_id_none() {
+        let (entitlement, ledger) = snapshot(&included("codex", 100), 0);
+        let quota = fail_closed_quota_selector_input(&[entitlement], &ledger).expect("quota");
+        let pools = runtime_pool_states(&quota).expect("wire");
+        assert_eq!(pools[0].account_id, None);
+        let json = serde_json::to_value(&pools[0]).expect("json");
+        assert!(json.get("account_id").is_none());
+    }
+
+    #[test]
+    fn same_runtime_two_accounts_project_distinct_pools() {
+        let entitlements = vec![
+            account_entitlement("codex", "work", 100),
+            account_entitlement("codex", "personal", 200),
+        ];
+        let mut ledger = ConsumptionLedger::new();
+        for entitlement in &entitlements {
+            ledger
+                .insert_snapshot(
+                    entitlement.key(),
+                    LedgerEntry::local(10, 0, format!("{}-obs", entitlement.account.as_str())),
+                )
+                .expect("snapshot");
+        }
+        let mut input = selection_shell(&["codex"]);
+        input.quota_source = Some(PoolReference {
+            runtime: runtime("codex"),
+            account: AccountId::new("work").expect("account"),
+            window: ResetWindow::CalendarMonth,
+        });
+        apply_fail_closed_quota_pools(&mut input, &entitlements, &ledger).expect("apply");
+        assert_eq!(input.pools.len(), 2);
+        let mut accounts: Vec<_> = input
+            .pools
+            .iter()
+            .map(|pool| pool.account_id.clone().expect("account id"))
+            .collect();
+        accounts.sort();
+        assert_eq!(accounts, vec!["personal".to_string(), "work".to_string()]);
+        assert_eq!(
+            input
+                .quota_source
+                .as_ref()
+                .map(|source| source.account.as_str()),
+            Some("work")
+        );
+    }
+
+    #[test]
+    fn same_runtime_two_accounts_without_source_fail_closed() {
+        let entitlements = vec![
+            account_entitlement("codex", "work", 100),
+            account_entitlement("codex", "personal", 100),
+        ];
+        let mut ledger = ConsumptionLedger::new();
+        for entitlement in &entitlements {
+            ledger
+                .insert_snapshot(entitlement.key(), LedgerEntry::local(0, 0, "obs"))
+                .expect("snapshot");
+        }
+        let mut input = selection_shell(&["codex"]);
+        let error = apply_fail_closed_quota_pools(&mut input, &entitlements, &ledger)
+            .expect_err("ambiguous source");
+        assert!(error.to_string().contains("quota_source"), "{error}");
     }
 }

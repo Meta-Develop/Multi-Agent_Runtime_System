@@ -45,6 +45,7 @@ fn selected_candidate_for_model(role: AgentRole, model: &str) -> Result<Selectio
             .context("selected candidate")?
             .candidate,
         CandidateKey {
+            account_id: None,
             runtime: "codex".into(),
             model: model.into(),
             effort: ReasoningEffort::Xhigh,

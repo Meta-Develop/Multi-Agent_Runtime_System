@@ -6,6 +6,7 @@ import { rememberedRun, runOutcome } from '@/lib/sessions'
 import { accountDisplayName } from '@/components/AccountActions'
 import AccountQuotaCard, { type QuotaView } from '@/components/AccountQuotaCard'
 import PageHeader from '@/components/PageHeader'
+import { MultiAccountUsage } from '@/components/ProviderUsagePanel'
 import {
   accountAuthorityState,
   listAccounts,
@@ -16,6 +17,7 @@ import {
 } from '@/lib/tauri'
 import type {
   ProviderAccountList,
+  ProviderAccountUsage,
   ProviderDescriptor,
   ProviderQuotaList,
 } from '@/types'
@@ -33,6 +35,7 @@ export default function Dashboard() {
   const [quotaError, setQuotaError] = useState<unknown>(null)
   const [quotaLoading, setQuotaLoading] = useState(true)
   const [quotaView, setQuotaView] = useState<QuotaView>('grid')
+  const [accountUsage, setAccountUsage] = useState<ProviderAccountUsage[]>([])
   const [authority, setAuthority] = useState<AccountAuthorityState | null>(null)
   const [authorityLoading, setAuthorityLoading] = useState(true)
   const [authorityFailed, setAuthorityFailed] = useState(false)
@@ -275,7 +278,16 @@ export default function Dashboard() {
           </p>
         )}
 
-      <section className="mt-2" aria-labelledby="quota-heading">
+      <MultiAccountUsage
+        key={retryVersion}
+        providerNames={Object.fromEntries(
+          providers.map((provider) => [provider.id, provider.displayName]),
+        )}
+        emptyMessage="No registered accounts to rank yet. Add accounts on the Accounts page."
+        onUsageChange={setAccountUsage}
+      />
+
+      <section className="mt-10" aria-labelledby="quota-heading">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2
@@ -383,6 +395,11 @@ export default function Dashboard() {
                     }
                     loading={quotaLoading}
                     view={quotaView}
+                    usage={accountUsage
+                      .find((item) => item.providerId === row.provider.id)
+                      ?.accounts.find(
+                        (account) => account.accountId === row.accountId,
+                      )}
                   />
                 </li>
               )

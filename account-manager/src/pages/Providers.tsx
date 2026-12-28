@@ -164,6 +164,10 @@ export default function Providers() {
       </p>
 
       {(() => {
+        // Once the `antigravity-cli` adapter is registered it has its own row above.
+        if (providers.some((provider) => provider.id === 'antigravity-cli')) {
+          return null
+        }
         const antigravity = providerOnboardingGuide('antigravity')
         if (!antigravity) return null
         return (

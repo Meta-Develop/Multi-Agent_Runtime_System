@@ -35,6 +35,7 @@ pub mod launch_lifecycle;
 pub mod observe;
 pub use observe::{observe_selected_account, observe_selected_account_with_deadline};
 
+pub mod antigravity_cli;
 pub(crate) mod catalog_refresh;
 pub mod claude_code;
 pub mod codex_cli;
@@ -43,6 +44,7 @@ pub mod gemini_cli;
 pub(crate) mod gemini_oauth;
 pub mod github_copilot;
 pub mod grok_cli;
+pub mod vibe_cli;
 
 pub(crate) use gemini_oauth::{OAuthLoginRunError, LOGIN_DEADLINE};
 
@@ -912,6 +914,8 @@ pub fn registry() -> Vec<Box<dyn ProviderAdapter>> {
         Box::new(grok_cli::GrokCliAdapter::default()),
         Box::new(gemini_cli::GeminiCliAdapter::default()),
         Box::new(github_copilot::GithubCopilotAdapter::default()),
+        Box::new(antigravity_cli::AntigravityCliAdapter::default()),
+        Box::new(vibe_cli::VibeCliAdapter::default()),
     ]
 }
 

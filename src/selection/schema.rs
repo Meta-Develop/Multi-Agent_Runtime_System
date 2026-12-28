@@ -37,6 +37,14 @@ fn nullable(schema: Value) -> Value {
     json!({"oneOf": [schema, {"type": "null"}]})
 }
 
+/// Add an optional (not `required`) property to a strict object schema.
+fn with_optional_property(mut schema: Value, name: &str, property: Value) -> Value {
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert(name.to_string(), property);
+    }
+    schema
+}
+
 fn array(items: Value) -> Value {
     json!({"type": "array", "items": items})
 }
@@ -117,10 +125,14 @@ fn task_profile(include_unknown_shape: bool) -> Value {
 }
 
 fn candidate_key() -> Value {
-    strict_object!(
-        "runtime" => nonempty_string(),
-        "model" => nonempty_string(),
-        "effort" => reasoning_effort(),
+    with_optional_property(
+        strict_object!(
+            "runtime" => nonempty_string(),
+            "model" => nonempty_string(),
+            "effort" => reasoning_effort(),
+        ),
+        "account_id",
+        nullable(nonempty_string()),
     )
 }
 
@@ -193,6 +205,14 @@ fn consumption_source() -> Value {
 }
 
 fn runtime_pool_state() -> Value {
+    with_optional_property(
+        runtime_pool_state_required(),
+        "account_id",
+        nullable(nonempty_string()),
+    )
+}
+
+fn runtime_pool_state_required() -> Value {
     strict_object!(
         "runtime" => nonempty_string(),
         "admission_open" => json!({"type": "boolean"}),
@@ -1084,11 +1104,23 @@ mod tests {
                     } else {
                         &[][..]
                     };
-                        assert_eq!(required.len() + optional.len(), properties.len(), "{path}");
+                        // `account_id` is an additive optional field on every
+                        // embedded `CandidateKey` and `RuntimePoolState`.
+                        let nullable_account = properties
+                            .get("account_id")
+                            .is_some_and(|schema| schema.get("oneOf").is_some());
+                        let account_optional =
+                            usize::from(nullable_account && !optional.contains(&"account_id"));
+                        assert_eq!(
+                            required.len() + optional.len() + account_optional,
+                            properties.len(),
+                            "{path}"
+                        );
                         for field in properties.keys() {
                             assert_eq!(
                                 required.iter().any(|required| required == field),
-                                !optional.contains(&field.as_str()),
+                                !(optional.contains(&field.as_str())
+                                    || (nullable_account && field == "account_id")),
                                 "{path}/{field}"
                             );
                         }

@@ -1113,7 +1113,7 @@ fn legacy_and_shaped_completion_reject_unregistered_or_mismatched_root_identitie
         .provenance
         .normalized_input
         .signals
-        .previous_choice = Some(CandidateKey {
+        .previous_choice = Some(CandidateKey { account_id: None,
         runtime: "codex".to_string(),
         model: "tampered-legacy-initial".to_string(),
         effort: SelectorEffort::Low,
@@ -1609,7 +1609,7 @@ fn repeated_child_capacity_retries_across_enclosing_attempts_commit_and_reject_t
         .provenance
         .normalized_input
         .signals
-        .previous_choice = Some(CandidateKey {
+        .previous_choice = Some(CandidateKey { account_id: None,
         runtime: "codex".to_string(),
         model: "tampered-child-previous".to_string(),
         effort: SelectorEffort::Low,

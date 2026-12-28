@@ -1403,3 +1403,130 @@ fn production_port_refuses_caller_managed_mode_for_other_providers_before_regist
     assert_eq!(response["error"]["code"], "unsupported-operation");
     assert!(ctx.registry.load().expect("metadata").is_empty());
 }
+
+#[test]
+fn observe_accepts_a_specific_unselected_account_without_changing_selection() {
+    let (_dir, registry) = isolated_registry();
+    seed_complete(&registry, "work");
+    let selected = registry
+        .select_complete_revision("gemini-cli", "work", None)
+        .expect("select");
+    let other_incarnation = seed_complete(&registry, "other");
+    let ctx = context_with_probe(registry, Arc::new(AtomicBool::new(false)));
+
+    let observed = dispatch_json(
+        &ctx,
+        &serde_json::json!({
+            "protocolVersion": 1,
+            "requestId": "per-account",
+            "operation": "account.observe",
+            "authorityId": ctx.authority_id,
+            "providerId": "gemini-cli",
+            "accountId": "other",
+            "accountIncarnation": other_incarnation,
+            "categories": ["quota"]
+        })
+        .to_string(),
+    );
+    assert!(observed["error"].is_null(), "{observed}");
+    assert_eq!(observed["result"]["binding"]["accountId"], "other");
+    assert_eq!(
+        observed["result"]["binding"]["accountIncarnation"],
+        other_incarnation
+    );
+    assert_eq!(observed["result"]["quota"]["outcome"]["kind"], "unknown");
+    assert!(!observed.to_string().contains("utilization"));
+
+    // Observation never moves the selection.
+    let still_selected = ctx
+        .registry
+        .selected_binding("gemini-cli")
+        .expect("binding")
+        .expect("selected");
+    assert_eq!(still_selected, selected);
+}
+
+#[test]
+fn observe_per_account_form_is_closed_and_fail_closed() {
+    let (_dir, registry) = isolated_registry();
+    let incarnation = seed_complete(&registry, "work");
+    let binding = registry
+        .select_complete_revision("gemini-cli", "work", None)
+        .expect("select");
+    let ctx = context_with_probe(registry, Arc::new(AtomicBool::new(false)));
+    let authority_id = ctx.authority_id.clone();
+    let send = |extra: serde_json::Value| {
+        let mut body = serde_json::json!({
+            "protocolVersion": 1,
+            "requestId": "closed",
+            "operation": "account.observe",
+            "authorityId": authority_id,
+            "categories": ["quota"]
+        });
+        for (key, value) in extra.as_object().expect("object") {
+            body[key] = value.clone();
+        }
+        let decoded = decode_request(body.to_string().as_bytes());
+        match decoded {
+            Ok(decoded) => serde_json::to_value(dispatch(&ctx, &decoded)).expect("json"),
+            Err(failure) => serde_json::json!({
+                "error": { "code": serde_json::to_value(failure.code).expect("code") }
+            }),
+        }
+    };
+
+    // `binding` and the per-account fields are mutually exclusive.
+    let both = send(serde_json::json!({
+        "binding": binding.clone(),
+        "providerId": "gemini-cli",
+        "accountId": "work",
+        "accountIncarnation": incarnation
+    }));
+    assert_eq!(both["error"]["code"], "invalid-request");
+
+    // Partial per-account fields and a missing identity are refused.
+    let partial = send(serde_json::json!({
+        "providerId": "gemini-cli",
+        "accountId": "work"
+    }));
+    assert_eq!(partial["error"]["code"], "invalid-request");
+    let none = send(serde_json::json!({}));
+    assert_eq!(none["error"]["code"], "invalid-request");
+    let blank = send(serde_json::json!({
+        "providerId": "gemini-cli",
+        "accountId": "",
+        "accountIncarnation": incarnation
+    }));
+    assert_eq!(blank["error"]["code"], "invalid-request");
+
+    // A stale incarnation never observes (and never auto-selects).
+    let stale = send(serde_json::json!({
+        "providerId": "gemini-cli",
+        "accountId": "work",
+        "accountIncarnation": "0".repeat(32)
+    }));
+    assert!(!stale["error"].is_null(), "{stale}");
+    assert!(stale["result"].is_null());
+
+    // Unknown providers are refused.
+    let unknown = send(serde_json::json!({
+        "providerId": "no-such-provider",
+        "accountId": "work",
+        "accountIncarnation": incarnation
+    }));
+    assert!(!unknown["error"].is_null(), "{unknown}");
+
+    // Another authority cannot observe through this one.
+    let cross = serde_json::json!({
+        "protocolVersion": 1,
+        "requestId": "cross",
+        "operation": "account.observe",
+        "authorityId": "0".repeat(64),
+        "providerId": "gemini-cli",
+        "accountId": "work",
+        "accountIncarnation": incarnation,
+        "categories": ["quota"]
+    });
+    let denied = dispatch_json(&ctx, &cross.to_string());
+    assert_eq!(denied["error"]["code"], "access-denied");
+}

@@ -161,6 +161,13 @@ export default function Relay() {
         title="Relay"
         description="Local HTTP endpoint that adapts between OpenAI, Anthropic, and Gemini wire formats."
       />
+      <p className="mb-4 text-sm text-ink-muted" data-relay-account-routing>
+        Routing rules pick a provider; the relay then ranks every registered
+        account of that provider by verified usage and reset timing and fails
+        over to a sibling account automatically when one is rate limited (429).
+        A provider pinned on the Accounts page always uses its pinned account.
+        Observed usage and cooldowns persist across restarts.
+      </p>
       {loading && (
         <p className="text-sm text-ink-muted" role="status">
           Loading relay state…
@@ -396,11 +403,13 @@ export default function Relay() {
                     <span className="mt-1 block text-ink-muted">
                       Off by default (environment variables only). When enabled,
                       starting the desktop relay resolves uncovered routing
-                      rules from selected CredentialStore API-key accounts
-                      (Gemini CLI and Claude Code) pinned to each vendor&apos;s
-                      official HTTPS host. Vendor OAuth homes are never
-                      extracted, and headless <code>cam-relay</code> refuses
-                      this setting.
+                      rules from CredentialStore API-key accounts (Gemini CLI
+                      and Claude Code) pinned to each vendor&apos;s official
+                      HTTPS host. By default (Auto) every registered API-key
+                      account of a rule&apos;s provider is a relay target; a
+                      provider pinned on the Accounts page relays only its
+                      pinned account. Vendor OAuth homes are never extracted,
+                      and headless <code>cam-relay</code> refuses this setting.
                     </span>
                   </span>
                 </label>

@@ -113,6 +113,23 @@ impl StoredAccountRegistry {
         self.with_locked(|document| Ok(document.accounts.clone()))
     }
 
+    /// Every `Complete` account registered for `provider_id`, selected or not,
+    /// in registry order. Incomplete (`Pending`/`Deleting`) rows are never
+    /// returned, so every result is a valid automatic-selection candidate.
+    pub fn list_complete_accounts(&self, provider_id: &str) -> Result<Vec<StoredAccountMetadata>> {
+        self.with_locked(|document| {
+            Ok(document
+                .accounts
+                .iter()
+                .filter(|account| {
+                    account.provider_id == provider_id
+                        && account.state == StoredAccountState::Complete
+                })
+                .cloned()
+                .collect())
+        })
+    }
+
     /// Run `operation` while holding both the in-process guard and cross-process
     /// registry file lock so callers can inspect current metadata and execute
     /// fenced disk cleanup without racing concurrent account enrollment.
@@ -1008,6 +1025,79 @@ impl StoredAccountRegistry {
                 SelectedUseLease::acquire_while_registry_held_until(&self.path, expected, deadline)?
             }
             None => SelectedUseLease::acquire_while_registry_held(&self.path, expected)?,
+        };
+        Ok((lease, account.clone()))
+    }
+
+    /// Acquire a shared use lease on one exact complete account incarnation,
+    /// whether or not the account is the provider's selected account.
+    ///
+    /// Fails with [`Error::UnknownAccount`] when the account is absent or not
+    /// `Complete` and with [`Error::StaleAccount`] when it was replaced and no
+    /// longer matches `expected_incarnation`. Leases on different accounts of
+    /// the same provider are independent, so they can be held concurrently.
+    pub fn acquire_account_use(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        expected_incarnation: &str,
+    ) -> Result<SelectedUseLease> {
+        self.acquire_account_use_impl(provider_id, account_id, expected_incarnation, None)
+            .map(|(lease, _account)| lease)
+    }
+
+    /// [`Self::acquire_account_use`] optionally bounded by an absolute
+    /// `deadline` and returning the metadata frozen together with the lease.
+    pub(crate) fn acquire_account_use_snapshot(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        expected_incarnation: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(SelectedUseLease, StoredAccountMetadata)> {
+        self.acquire_account_use_impl(provider_id, account_id, expected_incarnation, deadline)
+    }
+
+    fn acquire_account_use_impl(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        expected_incarnation: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(SelectedUseLease, StoredAccountMetadata)> {
+        let _process = match deadline {
+            Some(deadline) => in_process_guard_until(deadline)?,
+            None => in_process_guard()?,
+        };
+        let _registry = match deadline {
+            Some(deadline) => RegistryFileLock::acquire_until(&self.path, deadline)?,
+            None => RegistryFileLock::acquire(&self.path)?,
+        };
+        let document = self.read_document_under_lock()?;
+        let account = document
+            .accounts
+            .iter()
+            .find(|account| account.provider_id == provider_id && account.id == account_id)
+            .ok_or_else(|| Error::UnknownAccount(account_id.to_string()))?;
+        if account.state != StoredAccountState::Complete {
+            return Err(Error::UnknownAccount(account_id.to_string()));
+        }
+        if account.account_incarnation != expected_incarnation {
+            return Err(Error::StaleAccount {
+                account_id: account_id.to_string(),
+            });
+        }
+        let binding = SelectedAccountBinding {
+            provider_id: account.provider_id.clone(),
+            account_id: account.id.clone(),
+            account_incarnation: account.account_incarnation.clone(),
+            selection_revision: selection_revision_for(&document, provider_id),
+        };
+        let lease = match deadline {
+            Some(deadline) => {
+                SelectedUseLease::acquire_while_registry_held_until(&self.path, &binding, deadline)?
+            }
+            None => SelectedUseLease::acquire_while_registry_held(&self.path, &binding)?,
         };
         Ok((lease, account.clone()))
     }

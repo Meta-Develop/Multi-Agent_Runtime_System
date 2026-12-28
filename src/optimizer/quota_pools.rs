@@ -268,7 +268,7 @@ impl QuotaConfig {
         }
 
         let mut keys = BTreeSet::new();
-        let mut runtimes = BTreeSet::new();
+        let mut accounts = BTreeSet::new();
         for pool in &self.pools {
             pool.validate()?;
             if !keys.insert(pool.key()) {
@@ -277,10 +277,15 @@ impl QuotaConfig {
                     pool.runtime, pool.account, pool.window
                 )));
             }
-            if !runtimes.insert(pool.runtime.clone()) {
+            // Several accounts may serve one runtime, but each (runtime, account)
+            // contributes exactly one pool so live selection stays unambiguous.
+            if !accounts.insert((
+                pool.runtime.as_str().to_string(),
+                pool.account.as_str().to_string(),
+            )) {
                 return Err(OptimizerError::invalid(format!(
-                    "multiple quota pools for runtime '{}' are ambiguous for live selection",
-                    pool.runtime
+                    "duplicate quota pool for runtime '{}' account '{}'",
+                    pool.runtime, pool.account
                 )));
             }
         }
@@ -583,7 +588,6 @@ pub fn build_quota_selector_input(
     ledger.validate()?;
 
     let mut seen_pairs = BTreeSet::new();
-    let mut seen_runtimes = BTreeSet::new();
     let mut expected_keys = BTreeSet::new();
     for entitlement in entitlements {
         entitlement.validate()?;
@@ -595,12 +599,6 @@ pub fn build_quota_selector_input(
             return Err(OptimizerError::invalid(format!(
                 "duplicate entitlement for runtime '{}' account '{}'",
                 entitlement.runtime, entitlement.account
-            )));
-        }
-        if !seen_runtimes.insert(entitlement.runtime.as_str().to_string()) {
-            return Err(OptimizerError::invalid(format!(
-                "duplicate entitlement runtime '{}' is ambiguous for selector input",
-                entitlement.runtime
             )));
         }
         expected_keys.insert(entitlement.key());
@@ -997,6 +995,7 @@ mod tests {
 
     #[test]
     fn duplicate_runtime_fails_closed() {
+        // Two distinct accounts on one runtime are a supported multi-account setup.
         let first = included();
         let mut second = included();
         second.account = AccountId::new("other").expect("account");
@@ -1007,8 +1006,68 @@ mod tests {
         ledger
             .insert_snapshot(second.key(), LedgerEntry::local(0, 0, "b-obs"))
             .expect("second");
-        let error = build_quota_selector_input(&[first, second], &ledger).expect_err("dup runtime");
-        assert!(error.to_string().contains("ambiguous"), "{error}");
+        let input = build_quota_selector_input(&[first.clone(), second.clone()], &ledger)
+            .expect("two accounts on one runtime are accepted");
+        assert_eq!(input.pools.len(), 2);
+        assert!(input.pools.iter().all(|pool| pool.runtime == first.runtime));
+        let accounts: Vec<_> = input
+            .pools
+            .iter()
+            .map(|pool| pool.account.as_str())
+            .collect();
+        assert_eq!(accounts.len(), 2);
+        assert_ne!(accounts[0], accounts[1]);
+
+        let config = QuotaConfig {
+            version: QUOTA_CONFIG_VERSION,
+            pools: vec![first, second],
+        };
+        config.validate().expect("config accepts two accounts");
+    }
+
+    #[test]
+    fn duplicate_runtime_account_pair_is_rejected() {
+        let first = included();
+        let mut second = included();
+        second.window = ResetWindow::RollingHours { hours: 5 };
+        assert_eq!(first.runtime, second.runtime);
+        assert_eq!(first.account, second.account);
+        let mut ledger = ConsumptionLedger::new();
+        ledger
+            .insert_snapshot(first.key(), LedgerEntry::local(0, 0, "a-obs"))
+            .expect("first");
+        ledger
+            .insert_snapshot(second.key(), LedgerEntry::local(0, 0, "b-obs"))
+            .expect("second");
+        let error = build_quota_selector_input(&[first.clone(), second.clone()], &ledger)
+            .expect_err("duplicate runtime/account");
+        assert!(
+            error.to_string().contains("duplicate entitlement"),
+            "{error}"
+        );
+
+        let error = QuotaConfig {
+            version: QUOTA_CONFIG_VERSION,
+            pools: vec![first.clone(), second],
+        }
+        .validate()
+        .expect_err("config duplicate runtime/account");
+        assert!(
+            error.to_string().contains("duplicate quota pool"),
+            "{error}"
+        );
+
+        // Identical (runtime, account, window) is also rejected.
+        let error = QuotaConfig {
+            version: QUOTA_CONFIG_VERSION,
+            pools: vec![first.clone(), first],
+        }
+        .validate()
+        .expect_err("config duplicate window");
+        assert!(
+            error.to_string().contains("duplicate quota pool"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1099,18 +1158,16 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_runtime_and_unconfigured_alternative_fail_closed() {
+    fn same_runtime_accounts_validate_and_unconfigured_alternative_fail_closed() {
         let first = included();
-        let mut ambiguous = included();
-        ambiguous.account = AccountId::new("other").expect("other account");
-        assert!(QuotaConfig {
+        let mut sibling = included();
+        sibling.account = AccountId::new("other").expect("other account");
+        QuotaConfig {
             version: QUOTA_CONFIG_VERSION,
-            pools: vec![first.clone(), ambiguous],
+            pools: vec![first.clone(), sibling],
         }
         .validate()
-        .expect_err("ambiguous runtime")
-        .to_string()
-        .contains("ambiguous"));
+        .expect("distinct accounts on one runtime are valid");
 
         let undeclared = metered();
         let mut degrading = first;

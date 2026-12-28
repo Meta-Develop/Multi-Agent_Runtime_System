@@ -330,3 +330,49 @@ export interface QuotaObservation {
   snapshots: QuotaSnapshot[]
   planLabel?: string
 }
+
+/** How a provider's account is chosen: usage-aware `auto` (default) or one `pinned` account. */
+export type AccountSelectionMode = 'auto' | 'pinned'
+
+/** Non-secret per-provider selection policy persisted by the Rust core. */
+export interface ProviderSelectionPolicy {
+  providerId: ProviderId
+  mode: AccountSelectionMode
+  /** Present exactly when `mode` is `pinned`. */
+  pinnedAccountId?: string | null
+}
+
+/** Why an account can or cannot be selected right now (Rust `AccountEligibility`). */
+export type AccountEligibility = 'eligible' | 'throttled' | 'exhausted'
+
+/** One registered account with its rank and verified usage. */
+export interface RankedAccountUsage {
+  accountId: string
+  label: string
+  /** One-based position in the ranking, best first. */
+  rank: number
+  eligibility: AccountEligibility
+  /** Verified utilization is at or above the near-exhaustion threshold. */
+  nearExhaustion: boolean
+  /** The account `auto` mode would use right now. */
+  isAutoSelected: boolean
+  isPinned: boolean
+  /** Selected for the next app-owned launch. */
+  isSelected: boolean
+  /** RFC 3339 end of an observed 429 cooldown, when active. */
+  throttledUntil: string | null
+  /** Verified, non-expired snapshots only; empty means no signal. */
+  quota: QuotaSnapshot[]
+  /** The latest refresh probe for this account failed. */
+  refreshFailed: boolean
+}
+
+/** Per-provider multi-account usage summary from `list_account_usage`. */
+export interface ProviderAccountUsage {
+  providerId: ProviderId
+  selectionMode: AccountSelectionMode
+  pinnedAccountId: string | null
+  /** Set only in `auto` mode when an eligible account exists. */
+  autoSelectedAccountId: string | null
+  accounts: RankedAccountUsage[]
+}

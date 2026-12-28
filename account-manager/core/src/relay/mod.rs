@@ -104,8 +104,10 @@ pub use documents::{
     RELAY_SETTINGS_FILE, ROUTE_RULES_FILE,
 };
 pub use managed_targets::{
-    resolve_managed_account_relay_targets, resolve_routed_targets_preferring_environment,
-    ManagedRelayEndpointPolicy, ANTHROPIC_OFFICIAL_API_BASE_URL, GEMINI_OFFICIAL_API_BASE_URL,
+    resolve_all_managed_account_relay_targets, resolve_managed_account_relay_targets,
+    resolve_managed_account_relay_targets_with_policy,
+    resolve_routed_targets_preferring_environment, ManagedRelayEndpointPolicy,
+    ANTHROPIC_OFFICIAL_API_BASE_URL, GEMINI_OFFICIAL_API_BASE_URL,
 };
 pub use server::routed_targets_from_environment;
 pub use server::{

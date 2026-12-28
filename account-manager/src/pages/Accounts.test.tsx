@@ -17,6 +17,7 @@ import type {
   LoginAccountBinding,
   LoginStatus,
   ProviderAccountList,
+  ProviderAccountUsage,
   ProviderDescriptor,
   ProviderQuotaList,
 } from '@/types'
@@ -143,6 +144,7 @@ describe('Accounts page', () => {
               'list_providers',
               'list_accounts',
               'list_quota',
+              'list_account_usage',
             ].includes(command),
           ),
       ).toBe(true)
@@ -269,9 +271,12 @@ describe('Accounts page', () => {
             vi
               .mocked(invoke)
               .mock.calls.every(([command]) =>
-                ['list_providers', 'list_accounts', 'list_quota'].includes(
-                  command,
-                ),
+                [
+                  'list_providers',
+                  'list_accounts',
+                  'list_quota',
+                  'list_account_usage',
+                ].includes(command),
               ),
           ).toBe(true)
         },
@@ -1836,6 +1841,7 @@ function renderApp(path = '/accounts') {
 
 function stubInvoke(options: {
   quota?: ProviderQuotaList[]
+  usage?: ProviderAccountUsage[]
   providers?: ProviderDescriptor[]
   listings?: ProviderAccountList[] | (() => ProviderAccountList[])
   add?: (
@@ -1889,6 +1895,11 @@ function stubInvoke(options: {
         return { state: 'ready', message: 'Account authority is ready.' }
       case 'list_quota':
         return options.quota ?? []
+      case 'list_account_usage':
+      case 'refresh_account_usage':
+        return options.usage ?? []
+      case 'get_selection_policy':
+        return []
       case 'list_providers':
         return providers
       case 'list_accounts':
