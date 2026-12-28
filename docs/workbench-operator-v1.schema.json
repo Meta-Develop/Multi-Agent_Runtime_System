@@ -4,6 +4,209 @@
   "$comment": "Component schema: reference a $defs entry. Runtime also checks UTF-8 byte limits, canonical path components, tracked files, target equality, and authenticated native evidence. This root validates the native evidence object.",
   "$ref": "#/$defs/OperatorEvidence",
   "$defs": {
+    "TopologyRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "command", "run_id", "attempt"],
+      "properties": {
+        "version": { "const": 1 },
+        "command": { "const": "topology" },
+        "run_id": { "$ref": "#/$defs/TopologyRunId" },
+        "attempt": { "type": "integer", "minimum": 1 },
+        "expected_service_id": { "type": "string", "pattern": "^s-[0-9a-f]{64}$" }
+      }
+    },
+    "TopologyResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run_id", "native_run_id", "attempt", "topology"],
+      "properties": {
+        "run_id": { "$ref": "#/$defs/TopologyRunId" },
+        "native_run_id": { "$ref": "#/$defs/TopologyRunId" },
+        "attempt": { "type": "integer", "minimum": 1 },
+        "topology": { "$ref": "#/$defs/WorkbenchTopology" }
+      }
+    },
+    "TopologyCapability": { "const": "run_topology_v1_redacted" },
+    "TopologyRunId": { "type": "string", "pattern": "^wb-[0-9a-f]{32}$" },
+    "TopologyIdentifier": {
+      "type": "string", "pattern": "^[A-Za-z0-9_.:@+-]{1,256}$", "not": { "enum": [".", ".."] }
+    },
+    "TopologyStatus": {
+      "enum": ["unknown", "planned", "admitted", "running", "retrying", "parked", "awaiting_human",
+        "succeeded", "failed", "rejected", "cancelled", "stale"]
+    },
+    "TopologyRole": { "enum": ["root", "o2", "o1", "worker", "researcher", "auditor", "gate", "unknown"] },
+    "TopologyReviewOutcome": { "enum": [null, "approve", "request_changes", "reject", "inconclusive", "blocked"] },
+    "TopologyProvenance": { "enum": ["configured", "selected", "launch_requested", "observed", "unknown"] },
+    "TopologySelectionLabel": {
+      "type": ["string", "null"],
+      "maxLength": 128,
+      "pattern": "^(?!.*\\.\\.)[A-Za-z0-9_.:@+-]+(?:/[A-Za-z0-9_.:@+-]+)*$"
+    },
+    "TopologyNullableIdentifier": { "anyOf": [{ "$ref": "#/$defs/TopologyIdentifier" }, { "type": "null" }] },
+    "TopologyTimestamp": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "TopologyNullableTimestamp": { "anyOf": [{ "$ref": "#/$defs/TopologyTimestamp" }, { "type": "null" }] },
+    "TopologyCount": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+    "TopologyNullableCount": { "anyOf": [{ "$ref": "#/$defs/TopologyCount" }, { "type": "null" }] },
+    "WorkbenchTopology": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "projection", "key", "revision", "observed_at", "lifecycle",
+        "observed_coordination_depth", "root_task_summary", "nodes", "waves", "reviews", "coverage"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "projection": { "const": "workbench" },
+        "key": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["repo", "family", "run"],
+          "properties": {
+            "repo": { "$ref": "#/$defs/TopologyIdentifier" },
+            "family": { "const": "o2" },
+            "run": { "$ref": "#/$defs/TopologyRunId" }
+          }
+        },
+        "revision": { "type": "string", "pattern": "^[0-9a-fA-F]{1,128}$" },
+        "observed_at": { "$ref": "#/$defs/TopologyTimestamp" },
+        "lifecycle": { "$ref": "#/$defs/TopologyStatus" },
+        "observed_coordination_depth": { "$ref": "#/$defs/TopologyCount" },
+        "root_task_summary": { "type": "null" },
+        "nodes": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/WorkbenchTopologyNode" } },
+        "waves": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/WorkbenchTopologyWave" } },
+        "reviews": {
+          "type": "array", "maxItems": 64,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["reviewer_node_id", "subject_node_id", "execution_status", "outcome", "evidence"],
+            "properties": {
+              "reviewer_node_id": { "$ref": "#/$defs/TopologyIdentifier" },
+              "subject_node_id": { "$ref": "#/$defs/TopologyIdentifier" },
+              "execution_status": { "$ref": "#/$defs/TopologyStatus" },
+              "outcome": { "$ref": "#/$defs/TopologyReviewOutcome" },
+              "evidence": { "enum": ["observed", "authenticated"] }
+            }
+          }
+        },
+        "coverage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["truncated", "omitted_nodes", "omitted_waves", "omitted_reviews", "unavailable_sources"],
+          "properties": {
+            "truncated": { "type": "boolean" },
+            "omitted_nodes": { "$ref": "#/$defs/TopologyCount" },
+            "omitted_waves": { "$ref": "#/$defs/TopologyCount" },
+            "omitted_reviews": { "$ref": "#/$defs/TopologyCount" },
+            "unavailable_sources": {
+              "type": "array", "maxItems": 11,
+              "items": { "enum": ["orchestration_journal", "supervisor_plan", "plan_revisions", "selection_decisions",
+                "preclaim_decisions", "budget_dispatches", "invocation_telemetry", "reports", "heartbeat",
+                "pause_state", "agent_registry"] }
+            }
+          }
+        }
+      }
+    },
+    "WorkbenchTopologyNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "assignment_id", "parent_id", "role", "depth", "wave", "attempt", "status",
+        "task_summary", "assigned_paths", "selection", "started_at", "finished_at", "last_seen_at",
+        "elapsed_ms", "pid_alive", "usage", "review_verdict", "preclaim_disposition", "error_summary", "orphan"],
+      "properties": {
+        "id": { "$ref": "#/$defs/TopologyIdentifier" },
+        "assignment_id": { "$ref": "#/$defs/TopologyNullableIdentifier" },
+        "parent_id": { "$ref": "#/$defs/TopologyNullableIdentifier" },
+        "role": { "$ref": "#/$defs/TopologyRole" },
+        "depth": { "$ref": "#/$defs/TopologyCount" },
+        "wave": { "$ref": "#/$defs/TopologyCount" },
+        "attempt": { "$ref": "#/$defs/TopologyCount" },
+        "status": { "$ref": "#/$defs/TopologyStatus" },
+        "task_summary": { "anyOf": [{ "$ref": "#/$defs/TopologyRole" }, { "type": "null" }] },
+        "assigned_paths": {
+          "type": ["array", "null"], "maxItems": 128,
+          "items": { "type": "string", "minLength": 1, "maxLength": 4096 }
+        },
+        "selection": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["runtime", "model", "reasoning_effort", "service_tier", "account_id", "provenance"],
+          "properties": {
+            "runtime": { "$ref": "#/$defs/TopologySelectionLabel" },
+            "model": { "$ref": "#/$defs/TopologySelectionLabel" },
+            "reasoning_effort": { "$ref": "#/$defs/TopologySelectionLabel" },
+            "service_tier": { "$ref": "#/$defs/TopologySelectionLabel" },
+            "account_id": { "$ref": "#/$defs/TopologySelectionLabel" },
+            "provenance": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["runtime", "model", "reasoning_effort", "service_tier"],
+              "properties": {
+                "runtime": { "$ref": "#/$defs/TopologyProvenance" },
+                "model": { "$ref": "#/$defs/TopologyProvenance" },
+                "reasoning_effort": { "$ref": "#/$defs/TopologyProvenance" },
+                "service_tier": { "$ref": "#/$defs/TopologyProvenance" }
+              }
+            }
+          }
+        },
+        "started_at": { "$ref": "#/$defs/TopologyNullableTimestamp" },
+        "finished_at": { "$ref": "#/$defs/TopologyNullableTimestamp" },
+        "last_seen_at": { "$ref": "#/$defs/TopologyNullableTimestamp" },
+        "elapsed_ms": { "$ref": "#/$defs/TopologyNullableCount" },
+        "pid_alive": { "type": ["boolean", "null"] },
+        "usage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["input_tokens", "output_tokens", "cached_input_tokens", "charged_tokens", "cost_usd", "completeness"],
+          "properties": {
+            "input_tokens": { "$ref": "#/$defs/TopologyNullableCount" },
+            "output_tokens": { "$ref": "#/$defs/TopologyNullableCount" },
+            "cached_input_tokens": { "$ref": "#/$defs/TopologyNullableCount" },
+            "charged_tokens": { "$ref": "#/$defs/TopologyNullableCount" },
+            "cost_usd": { "type": ["number", "null"], "minimum": 0 },
+            "completeness": { "enum": ["unknown", "partial", "complete"] }
+          }
+        },
+        "review_verdict": { "$ref": "#/$defs/TopologyReviewOutcome" },
+        "preclaim_disposition": { "enum": [null, "claim", "park", "reject", "parked", "rejected"] },
+        "error_summary": {
+          "enum": [null, "failed", "rejected", "cancelled", "stale", "unknown", "timeout", "blocked", "launch_failed",
+            "execution_failed", "validation_failed", "report_invalid", "provider_error", "runtime_error",
+            "preclaim_denied", "budget_exhausted", "preclaim_parked", "preclaim_rejected",
+            "selection_refused", "invocation_failed"]
+        },
+        "orphan": { "type": "boolean" }
+      }
+    },
+    "WorkbenchTopologyWave": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["revision", "status", "node_ids", "trigger_proposal_ids", "dependency_edges", "rationale_summary"],
+      "properties": {
+        "revision": { "$ref": "#/$defs/TopologyCount" },
+        "status": { "enum": ["provisional", "admitted", "finalized"] },
+        "node_ids": { "type": "array", "maxItems": 128, "items": { "$ref": "#/$defs/TopologyIdentifier" } },
+        "trigger_proposal_ids": { "type": "array", "maxItems": 128, "items": { "$ref": "#/$defs/TopologyIdentifier" } },
+        "dependency_edges": {
+          "type": "array", "maxItems": 256,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["from", "to"],
+            "properties": {
+              "from": { "$ref": "#/$defs/TopologyIdentifier" },
+              "to": { "$ref": "#/$defs/TopologyIdentifier" }
+            }
+          }
+        },
+        "rationale_summary": { "type": "null" }
+      }
+    },
     "CorrectionTarget": {
       "type": "object",
       "additionalProperties": false,

@@ -299,6 +299,7 @@ without per-attempt native IDs continues to use its original run ID.
 | `start` | `request_id`, exactly one of `task` or `issue`, optional issue-only `scope` | Tasks (1–65536 UTF-8 bytes), or verified public issue snapshots, submit one persistent service through the existing MARS gates. |
 | `list` | optional `limit`, `after` | Return a bounded page of saved snapshots, without invoking any subprocess. |
 | `status` | `run_id` | Return actual systemd execution state and a bounded projection of native MARS status. |
+| `topology` | `run_id`, `attempt` | Read the redacted Scope topology for the exact current attempt without publishing a new status observation. |
 | `cancel` | `run_id` | Stop only the verified run unit and its cgroup; preserve artifacts. |
 | `questions` | `run_id` | Expose an authenticated preclaim planning clarification when eligible. Native running-agent questions remain unavailable. |
 | `answer` | `run_id`, `question_id`, `request_id`, `answer` | Confirm a bounded replacement task and tracked files, obtain a native authored plan, and submit one new native attempt under this logical run. |
@@ -307,6 +308,13 @@ without per-attempt native IDs continues to use its original run ID.
 | `apply` | `run_id`, `preview_id`, `request_id` | Validate and conditionally apply the exact stored preview through native `--validation-command`, `--reviewed-watermark`, `--require-validation`, and `--block-megafiles`. Requires operator branch and validation policy. |
 | `retry` | `run_id`, `request_id` | Invoke `mars resume` only when the previous service is terminal and native MARS status is `resumable`. |
 | `review` | `run_id`, `assignment_id`, `request_id` | Create a new run using `mars re-audit SOURCE_RUN ASSIGNMENT`; reuse the runtime reported by the authenticated finalized source. |
+
+Clients can poll `topology` when the service advertises
+`capabilities.topology: "run_topology_v1_redacted"`. Use the attempt from
+the selected run and the verified `expected_service_id` for the connection.
+A service with an older installed MARS binary may respond with
+`unsupported_topology`. On `stale_attempt`, refresh the run list. See the
+[operator topology contract](WORKBENCH_OPERATOR_V1.md#read-only-run-topology).
 
 Issue input is a structured reference, scoped to the configured repository:
 

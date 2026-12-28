@@ -15,6 +15,8 @@ pub mod launch_client;
 mod login_client;
 mod login_ipc;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub mod scope_client;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub mod session_client;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub mod session_prepared;
