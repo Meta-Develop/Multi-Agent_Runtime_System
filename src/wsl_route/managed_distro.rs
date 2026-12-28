@@ -332,24 +332,33 @@ impl ManagedDistroInventory {
         };
         let first = lines.next().ok_or_else(invalid)?;
         let first_cols: Vec<&str> = first.split_whitespace().collect();
-        let first_is_row = first_cols
-            .last()
-            .is_some_and(|col| col.parse::<u8>().is_ok());
-        // Accept a single localized 3-column header (e.g. "  NAME  STATE  VERSION"
-        // or "  名前 状態 バージョン"): real `wsl --list --verbose` headers carry
-        // the two-space default-marker indent and three purely alphabetic labels.
+        // Accept only explicit known `wsl --list --verbose` headers so a
+        // malformed first data row (e.g. `  Alpine  Stopped  unknown`) can
+        // never be silently discarded as a header.
         let header = first.starts_with("  ")
-            && !first.trim_start().starts_with('*')
-            && !first_is_row
-            && first_cols.len() == 3
-            && first_cols
-                .iter()
-                .all(|col| col.chars().all(char::is_alphabetic));
-        let row_count = lines.count() + usize::from(!header);
+            && (first_cols.as_slice() == ["NAME", "STATE", "VERSION"]
+                || first_cols.as_slice() == ["名前", "状態", "バージョン"]);
+        let data_lines: Vec<&str> = if header {
+            lines.collect()
+        } else {
+            std::iter::once(first).chain(lines).collect()
+        };
+        // Reject noncanonical version tokens (such as `02`), which would
+        // misalign column slicing in the shared parser.
+        let valid_version_tokens = data_lines.iter().all(|row| {
+            row.split_whitespace().next_back().is_some_and(|token| {
+                token
+                    .parse::<u8>()
+                    .ok()
+                    .is_some_and(|version| version > 0 && version.to_string() == token)
+            })
+        });
+        if !valid_version_tokens {
+            return Err(invalid());
+        }
+        let row_count = data_lines.len();
         let installed =
             distributions(output).map_err(ManagedDistroError::InvalidDistributionList)?;
-        // The shared parser tolerates nonnumeric lines before the first row.
-        // Here only a single first-line 3-column header may be skipped.
         if installed.is_empty() || installed.len() != row_count {
             return Err(invalid());
         }
@@ -1259,6 +1268,14 @@ mod tests {
         .is_err());
         assert!(ManagedDistroInventory::from_wsl_list(
             "  mars-runtime  Stopped  unknown\n  Ubuntu  Running  2\n"
+        )
+        .is_err());
+        assert!(ManagedDistroInventory::from_wsl_list(
+            "  Alpine  Stopped  unknown\n  Ubuntu  Running  2\n"
+        )
+        .is_err());
+        assert!(ManagedDistroInventory::from_wsl_list(
+            "  NAME   STATE   VERSION\n  mars-runtime  Stopped  02\n"
         )
         .is_err());
     }
