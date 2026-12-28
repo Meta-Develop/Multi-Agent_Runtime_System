@@ -532,7 +532,9 @@ pub(super) fn configure_coordinator_dispatch_budget<'a>(
             coordinators.push(assignment);
         } else if assignment.role == AgentRole::Worker {
             direct_workers.push(assignment);
-        } else if assignment.role == AgentRole::Researcher {
+        } else if assignment.role == AgentRole::Researcher
+            || super::sharded_exploration::is_shard(assignment)
+        {
             researchers.push(assignment);
         }
     }
@@ -561,6 +563,15 @@ pub(super) fn configure_coordinator_dispatch_budget<'a>(
     };
     for assignment in researchers.into_iter().chain(direct_workers) {
         add(&assignment.id, assignment.role, assignment.id.clone())?;
+        if super::sharded_exploration::is_shard(assignment) {
+            for index in 0..review_lens_count {
+                add(
+                    &assignment.id,
+                    AgentRole::Auditor,
+                    review_lens_auditor_id(assignment, index),
+                )?;
+            }
+        }
     }
     for coordinator in coordinators {
         // The managed source and continuation use the same task identity.
@@ -2027,6 +2038,7 @@ struct CollectedAssignmentOutcomes {
     usage_samples: Vec<RoleUsageSample>,
     usage_incomplete: bool,
     orchestrator_reports: Vec<OrchestratorReviewReport>,
+    shard_coverage: Option<Box<super::sharded_exploration::ShardCoverage>>,
     escalation_ledger: super::escalation::RunEscalationLedger,
     plan_revisions: Vec<super::dynamic_replan::PlanRevision>,
     gate_denials: Vec<GateDenial>,
@@ -4982,6 +4994,7 @@ fn build_supervisor_final_report(
             accepted: success,
         }),
         primary_base_snapshot: primary_base_snapshot.map(PrimaryBaseSnapshotSummary::from),
+        shard_coverage: collected.shard_coverage,
         assigned_paths: plan
             .assignments
             .iter()
@@ -5633,6 +5646,14 @@ fn write_scheduler_evidence(
     {
         write_researcher_schemas(initialization.artifact_writer)?;
     }
+    if initialization
+        .plan
+        .assignments
+        .iter()
+        .any(|assignment| assignment.role == AgentRole::Auditor)
+    {
+        super::schema_artifacts::write_exploration_auditor_schemas(initialization.artifact_writer)?;
+    }
     write_codex_worker_schema(
         initialization.artifact_writer,
         Path::new("schemas/worker-report.codex-output.schema.json"),
@@ -5953,6 +5974,12 @@ fn prepare_supervisor_run(
     )?;
     let runtime = options.runtime;
     let repo = discover_repo_root(&options.repo)?;
+    super::sharded_exploration::validate_launch(
+        &repo,
+        &plan_metadata,
+        options,
+        execution_runtime == SupervisorExecutionRuntime::Verified,
+    )?;
     super::prior_input::require_binding_repo(&repo)?;
     super::runtime_executables::require_binding_repo_run(&repo, &options.run_id)?;
     super::runtime_executables::validate_plan(&plan, options)?;
@@ -5979,6 +6006,10 @@ fn prepare_supervisor_run(
         options.run_id.clone(),
         "mars-supervise",
     )?;
+    if plan_metadata.shard_manifest.is_some() && worktree_creation.primary_base_snapshot().is_some()
+    {
+        bail!("sharded exploration cannot use a primary worktree snapshot");
+    }
     if let Some(record) = worktree_creation.primary_base_snapshot() {
         if record.run_id != options.run_id.as_str() || options.allow_dirty_primary {
             bail!("primary base snapshot requires its bound run and explicit snapshot admission");
@@ -6235,6 +6266,12 @@ fn prepare_supervisor_run(
             budget_ledger.report()?,
         )
         .with_inbox_pr_source_head(worktree_creation.expected_inbox_pr_source_head()),
+    )?;
+    super::sharded_exploration::write_authenticated_manifest(
+        &repo,
+        &mut artifact_writer,
+        &options.run_id,
+        plan_metadata.shard_manifest.as_deref(),
     )?;
     let run_dir = artifact_writer.run_dir().to_path_buf();
     let dirs = RunDirs::for_writer(&artifact_writer);
@@ -8683,7 +8720,7 @@ fn terminal_publishable(
                 == Some(&inspection.changed_paths)
             && inspection.changed_paths.iter().all(|path| {
                 assignment.phase == AssignmentPhase::Execution
-                    && assignment.role != AgentRole::Researcher
+                    && !matches!(assignment.role, AgentRole::Researcher | AgentRole::Auditor)
                     && assignment
                         .assigned_paths
                         .iter()
@@ -10194,6 +10231,15 @@ fn persist_supervisor_predispatch_failure(
         message: finding_message,
         paths: Vec::new(),
     });
+    let mut success = false;
+    super::sharded_exploration::record_shard_coverage(
+        plan_metadata.shard_manifest.as_deref(),
+        &mut collected.shard_coverage,
+        &collected.orchestrator_reports,
+        &collected.candidate_inspections,
+        &mut collected.findings,
+        &mut success,
+    );
     let mut final_report = build_supervisor_final_report(SupervisorFinalReportConstruction {
         plan,
         runtime_model_catalog,
@@ -10206,7 +10252,7 @@ fn persist_supervisor_predispatch_failure(
         report_run_dir,
         runtime: options.runtime,
         execution_runtime: SupervisorExecutionRuntime::NonpublishableSimulation,
-        success: false,
+        success,
         run_budget_report: Some(run_budget_report.clone()),
         budget_degradations: Vec::new(),
         assignment_effort_bindings: Vec::new(),
@@ -11200,7 +11246,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     }
     let environment_failures =
         aggregate_environment_failures(&collected.command_records, &collected.orchestrator_reports);
-    let failed = run_result.is_err()
+    let mut success = !(run_result.is_err()
         || !release_errors.is_empty()
         || !semantic_release_errors.is_empty()
         || collected.assignment_execution_failed
@@ -11211,12 +11257,19 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         || breaker_tripped
         || field_guide_mutation_failed
         || !environment_failures.is_empty()
-        || collected.orchestrator_reports.iter().any(report_failed);
-    let success = !failed;
+        || collected.orchestrator_reports.iter().any(report_failed));
+    super::sharded_exploration::record_shard_coverage(
+        plan_metadata.shard_manifest.as_deref(),
+        &mut collected.shard_coverage,
+        &collected.orchestrator_reports,
+        &collected.candidate_inspections,
+        &mut collected.findings,
+        &mut success,
+    );
     let (report_plan_file, report_run_dir) =
         supervisor_report_paths(&repo, &options.plan_file, &run_dir, &options.run_id);
     let usage_complete = !collected.usage_incomplete;
-    let awaiting_human = !failed && collected.escalation_ledger.has_awaiting_human();
+    let awaiting_human = success && collected.escalation_ledger.has_awaiting_human();
     // Same-run continuation requires the ordinary clean primary base. End a
     // snapshot run at this boundary so new work must bind a new capture.
     let pause_eligible = awaiting_human && primary_base_snapshot.is_none();
@@ -11692,37 +11745,19 @@ fn finalize_paused_run_from_rejections_with_retention(
     let mut report = paused_state.paused_report;
     report.escalation_records = ledger.records();
     report.findings = paused_state.prior_findings;
-    let publishable = terminal_publishable(
-        true,
-        paused_state.runtime,
-        paused_state.execution_runtime,
+    let manifest = super::sharded_exploration::read_paused_manifest(
+        repo,
+        &artifact_writer,
         &paused_state.plan,
-        &report.orchestrator_reports,
+        &report,
+    )?;
+    apply_paused_rejection_outcome(
+        manifest.as_deref(),
+        &mut report,
+        &paused_state.plan,
+        paused_state.execution_runtime,
         &paused_state.candidate_inspections,
-    ) && report.release_errors.is_empty()
-        && report.semantic_release_errors.is_empty()
-        && report.environment_failures.is_empty()
-        && report.breaker_trip.is_none();
-    report.success = true;
-    report.publishable = publishable;
-    report.accepted = publishable;
-    report.rejected = false;
-    report.status = ReviewStatus::Succeeded;
-    report.run_lifecycle = SupervisorRunLifecycle::Finalized;
-    report.remaining_risk = if publishable {
-        "none".to_string()
-    } else {
-        nonpublishable_success_guidance(report.runtime)
-            .0
-            .to_string()
-    };
-    report.next_safe_action = if publishable {
-        "review the finalized run report and merge approved worktrees".to_string()
-    } else {
-        nonpublishable_success_guidance(report.runtime)
-            .1
-            .to_string()
-    };
+    );
 
     let mut orchestration_journal = initialize_orchestration_event_journal(repo, run_id, None);
     if let Some(journal) = orchestration_journal.as_mut() {
@@ -11757,6 +11792,60 @@ fn finalize_paused_run_from_rejections_with_retention(
         Some((repo, &paused_state.created_worktree_incarnations)),
         retention,
     )
+}
+
+pub(super) fn apply_paused_rejection_outcome(
+    manifest: Option<&crate::sharding::ShardManifest>,
+    report: &mut SupervisorFinalReport,
+    plan: &SupervisorPlan,
+    execution_runtime: SupervisorExecutionRuntime,
+    inspections: &BTreeMap<String, SupervisorCandidateInspection>,
+) {
+    let mut success = true;
+    super::sharded_exploration::record_shard_coverage(
+        manifest,
+        &mut report.shard_coverage,
+        &report.orchestrator_reports,
+        inspections,
+        &mut report.findings,
+        &mut success,
+    );
+    let publishable = terminal_publishable(
+        success,
+        report.runtime,
+        execution_runtime,
+        plan,
+        &report.orchestrator_reports,
+        inspections,
+    ) && report.release_errors.is_empty()
+        && report.semantic_release_errors.is_empty()
+        && report.environment_failures.is_empty()
+        && report.breaker_trip.is_none();
+    report.success = success;
+    report.publishable = publishable;
+    report.accepted = publishable;
+    report.rejected = !success;
+    report.status = if success {
+        ReviewStatus::Succeeded
+    } else {
+        ReviewStatus::Failed
+    };
+    report.run_lifecycle = SupervisorRunLifecycle::Finalized;
+    let (risk, action) = if publishable {
+        (
+            "none",
+            "review the finalized run report and merge approved worktrees",
+        )
+    } else if success {
+        nonpublishable_success_guidance(report.runtime)
+    } else {
+        (
+            "sharded exploration coverage is incomplete",
+            "inspect shard_coverage and rerun the exploration with complete shard evidence",
+        )
+    };
+    report.remaining_risk = risk.to_string();
+    report.next_safe_action = action.to_string();
 }
 
 /// Resumes a paused `AwaitingHuman` Run in the exact same Run after authenticated
@@ -11977,6 +12066,12 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         coverage_gaps: paused_state.plan_coverage_gaps.clone(),
         assignment_schedule: assignment_schedule.clone(),
         dynamic_o1_expansion: Some(paused_state.dynamic_o1_expansion.clone()),
+        shard_manifest: super::sharded_exploration::read_paused_manifest(
+            &repo,
+            &artifact_writer,
+            &plan,
+            &paused_state.paused_report,
+        )?,
         ..SupervisorPlanMetadata::default()
     };
 
@@ -12558,7 +12653,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     };
     let environment_failures =
         aggregate_environment_failures(&collected.command_records, &collected.orchestrator_reports);
-    let failed = run_result.is_err()
+    let mut success = !(run_result.is_err()
         || !release_errors.is_empty()
         || !semantic_release_errors.is_empty()
         || collected.assignment_execution_failed
@@ -12569,10 +12664,17 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         || breaker_tripped
         || field_guide_mutation_failed
         || !environment_failures.is_empty()
-        || collected.orchestrator_reports.iter().any(report_failed);
-    let success = !failed;
+        || collected.orchestrator_reports.iter().any(report_failed));
+    super::sharded_exploration::record_shard_coverage(
+        plan_metadata.shard_manifest.as_deref(),
+        &mut collected.shard_coverage,
+        &collected.orchestrator_reports,
+        &collected.candidate_inspections,
+        &mut collected.findings,
+        &mut success,
+    );
     let usage_complete = !collected.usage_incomplete;
-    let pause_again = !failed && collected.escalation_ledger.has_awaiting_human();
+    let pause_again = success && collected.escalation_ledger.has_awaiting_human();
     let pause_again_inputs = pause_again.then(|| {
         (
             collected.usage_samples.clone(),

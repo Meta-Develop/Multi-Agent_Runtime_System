@@ -137,6 +137,32 @@
       }
     },
     {
+      "if": {
+        "properties": {
+          "shard_coverage": {
+            "properties": {
+              "complete": {
+                "const": false
+              }
+            }
+          }
+        },
+        "required": [
+          "shard_coverage"
+        ]
+      },
+      "then": {
+        "properties": {
+          "publishable": {
+            "const": false
+          },
+          "success": {
+            "const": false
+          }
+        }
+      }
+    },
+    {
       "oneOf": [
         {
           "not": {
@@ -14708,7 +14734,8 @@
             "enum": [
               "child_orchestrator",
               "worker",
-              "researcher"
+              "researcher",
+              "auditor"
             ],
             "type": "string"
           },
@@ -28486,6 +28513,144 @@
         "type": "string"
       },
       "type": "array"
+    },
+    "shard_coverage": {
+      "additionalProperties": false,
+      "else": {
+        "properties": {
+          "findings": {
+            "maxItems": 0
+          },
+          "shards": {
+            "contains": {
+              "properties": {
+                "status": {
+                  "enum": [
+                    "unexecuted",
+                    "incomplete",
+                    "rejected"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "complete": {
+            "const": true
+          }
+        }
+      },
+      "properties": {
+        "complete": {
+          "type": "boolean"
+        },
+        "findings": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "paths": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "severity": {
+                "enum": [
+                  "info",
+                  "warning",
+                  "error"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "severity",
+              "message",
+              "paths"
+            ],
+            "type": "object"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "manifest_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "shards": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "pattern": "^exploration-shard-[0-9a-f]{24}$",
+                "type": "string"
+              },
+              "paths": {
+                "items": {
+                  "minLength": 1,
+                  "not": {
+                    "pattern": "(^|[\\\\/])\\.\\.([\\\\/]|$)"
+                  },
+                  "pattern": "^([A-Za-z]($|[^:\\u0000-\\u001F])|[^A-Za-z\\\\/\\u0000-\\u001F])[^\\u0000-\\u001F]*$",
+                  "type": "string"
+                },
+                "maxItems": 32,
+                "minItems": 1,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "status": {
+                "enum": [
+                  "unexecuted",
+                  "incomplete",
+                  "rejected",
+                  "accepted"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "paths",
+              "status"
+            ],
+            "type": "object"
+          },
+          "maxItems": 128,
+          "minItems": 1,
+          "type": "array"
+        },
+        "snapshot_oid": {
+          "pattern": "^[0-9a-f]{40}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "manifest_sha256",
+        "snapshot_oid",
+        "complete",
+        "shards",
+        "findings"
+      ],
+      "then": {
+        "properties": {
+          "shards": {
+            "items": {
+              "properties": {
+                "status": {
+                  "const": "accepted"
+                }
+              }
+            }
+          }
+        }
+      },
+      "type": "object"
     },
     "status": {
       "enum": [

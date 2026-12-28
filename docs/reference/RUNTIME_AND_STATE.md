@@ -98,8 +98,9 @@ The current implementation covers a local-first command-line slice:
   with the same inner command, cwd, status and exit code; every execution must be claimed.
   Claims are never unwrapped, so a claimed `-c` wrapper cannot stand in for native `-lc`.
   Validation entries cite distinct successful command entries with the same command array.
-  Generated goal/provider lowering
-  does not emit Researchers. For source packets, an operator-authored Researcher assignment
+  A typed sharded exploration goal can also generate terminal Researcher or Auditor
+  assignments through deterministic lowering. For source packets, an
+  operator-authored Researcher assignment
   may declare `"source_inputs": [{"path": "review-packets/source.diff", "sha256": "<64 lowercase hex digits>"}]`.
   These are exact, non-hidden, repo-relative regular files **already present in the selected
   managed snapshot**, not parent-machine paths. Prepare/commit the packet in the chosen
@@ -875,3 +876,31 @@ Durable project guidance under `.agents/docs`, `.agents/skills`, and
 `.agents/workflows` may appear in repository maps. Local-only agent scratch
 state under `.agents/temp`, `.agents/storage`, and `.agents/live` is excluded
 from repository maps, semantic maps, and task-path proposal helpers.
+
+### Sharded exploration evidence
+
+A `sharded_exploration` goal is lowered before provider planning. The
+`--shard-preview` option on `mars plan --from-goal` emits a deterministic
+portable manifest. Its content address covers the exact file, blob, and selected symbol
+identities, pinned snapshot, limits, resolved strategy, ordered shard IDs,
+and goal. A plan load with repository context re-enumerates the manifest from
+Git. Launch requires the pinned commit at HEAD and the usual clean managed
+worktree admission. Snapshot and comparison commits require 40-character
+hexadecimal SHA-1 OIDs. Enumeration is bounded to 100,000 Git tree entries
+and 64 MiB of candidate blob data across the run. Per-shard limits include
+8 KiB of combined path and symbol text and 128 symbol identities.
+The scheduler records a repository-keyed HMAC over the
+run ID and manifest in the private `assignments/shard-manifest.json` artifact.
+The normalized plan digest also binds the manifest in the authenticated
+scheduler checkpoint.
+
+`shard_coverage` in the supervisor final and collect reports binds the
+manifest digest and lists each shard as `accepted`, `rejected`, `incomplete`,
+or `unexecuted`. Missing read evidence, mismatched scope, changed files,
+and missing or non-accepting review-lens aggregates prevent complete coverage.
+Resume and operator-rejection finalization recompute coverage using the
+authenticated manifest and retained shard evidence. The reducer normalizes
+repo-relative finding locations, sorts by severity, path list, and message,
+and deduplicates exact findings. Incomplete waves yield an empty reduced
+findings list and an unsuccessful run. Repository shard targets are separate
+from operator-supplied `source_inputs` packets.

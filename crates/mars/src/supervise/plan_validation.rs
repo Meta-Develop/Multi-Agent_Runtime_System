@@ -428,6 +428,7 @@ pub(super) fn validate_supervisor_plan_in_repo(
                     );
                 }
             }
+            AgentRole::Auditor if metadata.shard_manifest.is_some() => {}
             AgentRole::Worker => {
                 if assignment.role_category != Some(RoleCategory::NonDelegatingTerminalWorker) {
                     bail!(
@@ -592,6 +593,7 @@ pub(super) fn validate_supervisor_plan_in_repo(
 
     validate_assignment_decision_refs_for_repo(&plan.assignments, repo)?;
     assignment_shape::validate_assignment_shapes(&plan, &metadata)?;
+    super::sharded_exploration::validate_plan(&plan, &metadata, repo)?;
     Ok((plan, metadata))
 }
 

@@ -81,3 +81,65 @@ Relying on prompt-level rules to tidy up temporary branches leaves stale worktre
 | **Phase 3** | Single-O2 dynamic O1 expansion controller (`crates/mars/src/supervise/dynamic_replan.rs`) enforcing `AgentRole::Supervisor`-only expansion authority, fixed 3-tier hierarchy (`O2 -> O1 -> Terminal`), `max_replan_rounds`, shared `max_child_assignments` and remaining budget headroom checks, `PlanRevision` audit trail, automatic disjoint claim-scope dependency edge serialization, and opt-in live mid-run O2 wave dispatch in `crates/mars/src/supervise/scheduler.rs` with authenticated `plan_revision_admitted` checkpoint records. | Implemented and validated via unit, checkpoint, and multi-wave scheduler tests on macOS + Linux (`mars-linux`). Opt-in via plan `dynamic_o1_expansion`; plans without `autonomous_within_budget: true` (or proposals requiring human decisions, missing/protected `suggested_paths`, failing pre-claim viability, overlapping failed assignments, targeting a primary worktree, running under evidence-only re-audit, or exceeding round/capacity/budget limits) fail closed into `AwaitingHuman` or `Pending` while preserving child worktrees for inspection. |
 | **Phase 3.5** | `AwaitingHuman` operator inspection, authenticated decision recording (`mars supervise resolve-escalation`), same-run continuation (`mars supervise resume --continue-approved`), and selector-linked conservative cost headroom projection for dynamic O1 waves. | Implemented and validated on Linux (delegated systemd user scope on `mars-linux`) plus cross-platform unit tests on macOS. Preserves frozen executable allowlist, archived operator prior data, cumulative run-budget ledger, and non-publishable simulation boundaries across pause/resume waves. |
 | **Phase 4** | Authenticated write-once `assignments/plan-revision-<N>.json` artifacts (`PlanRevisionArtifact`) written at every live dynamic O1 admission site and verified post-run indexing of dynamic O1 assignment IDs in `merge --source-run-id` and `evidence_only_reaudit`. | Implemented and validated: pure-logic path/shape/artifact validation runs on macOS and Linux; authenticated `ArtifactRunWriter`/`ArtifactRunReader` persistence, `merge --source-run-id`, `evidence_only_reaudit`, and live multi-wave / `AwaitingHuman` resume E2E tests are verified on Linux (including delegated systemd user scope on `mars-linux`), as `safe_state` temp scavenging for authenticated artifact writes is Linux-only. Preserves initial `assignments/supervisor-plan.json` digest immutability and fails closed run-wide on missing, out-of-order, colliding, non-canonical, out-of-shape, or unindexed revision artifacts. |
+
+## Repository-wide read-only exploration
+
+Use a typed goal file to select deterministic sharding.
+
+```json
+{
+  "kind": "sharded_exploration",
+  "task": "Inventory public interfaces and cite their defining files",
+  "role": "researcher",
+  "paths": ["src/**/*.rs", "docs/**"],
+  "strategy": "semantic",
+  "max_shards": 32,
+  "max_bytes_per_shard": 65536,
+  "max_lines_per_shard": 1600,
+  "hard_tokens": 4000000
+}
+```
+
+```sh
+mars plan --repo . --from-goal ../exploration.json --shard-preview --json
+mars plan --repo . --from-goal ../exploration.json --json > ../exploration-plan.json
+mars run --repo . --runtime codex ../exploration-plan.json
+```
+
+Use the normal machine-global runtime options when running the plan. You can
+also run the typed goal directly with `mars run --from-goal ../exploration.json`.
+Set `role` to `auditor` to request typed Auditor reports. Preview and planning
+read Git objects and require no provider calls. The verified Linux runtime is
+required for dispatch.
+
+The manifest defaults to repository HEAD and records its full commit OID.
+Supply `snapshot_oid` to preview a particular commit and `changed_since_oid`
+to select files added, modified, or mode-changed relative to another commit.
+Both fields require full 40-character hexadecimal SHA-1 commit OIDs.
+An omitted `paths` list selects all eligible tracked regular files. `*` and
+`?` match within a path segment and a complete `**` segment can cross
+directories. `contains` filters by literal blob bytes. `symbol` selects Rust
+or Python files with an exact declaration name or `::`-qualified name and
+records the matching symbol identities. Standard repository-map exclusions,
+symlinks and submodules are excluded. Deleted paths fall outside the pinned
+snapshot. A single file that exceeds a shard budget refuses planning. Narrow
+the scope or explicitly raise the byte and line budgets.
+
+Locality orders paths lexically so neighboring directory entries tend to stay
+together. Semantic mode groups resolved dependency neighborhoods from bounded
+Rust and Python parsing when it finds usable edges. Other files use locality.
+Large neighborhoods can span shards when they exceed a shard budget. The
+planner also enforces a 128-shard ceiling, a 32-file limit per shard, and enough
+estimated token budget for every initial shard and its configured parent
+review lenses. Enumeration visits at most 100,000 Git tree entries and scans
+at most 64 MiB of candidate blobs in total. Each shard may carry at most
+8 KiB of combined path and symbol text and at most 128 symbol identities.
+
+The scheduler admits independent shards through its existing process capacity,
+provider quota, budget, and circuit-breaker gates. Each runs against the pinned
+commit in a managed read-only worktree. The supervisor checks the exact
+snapshot read commands against the held transcript, requires a zero diff, and
+applies the existing parent review gates. The finalized report records every
+manifest shard, including assignments that never ran. Reduced findings are
+available once every shard is accepted. Coverage measures observed reads and
+accepted reports, while the quality of the analysis remains subject to review.

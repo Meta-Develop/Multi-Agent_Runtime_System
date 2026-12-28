@@ -1,0 +1,79 @@
+{
+  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/sharded-exploration-goal-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "changed_since_oid": {
+      "pattern": "^[0-9a-f]{40}$",
+      "type": "string"
+    },
+    "contains": {
+      "maxLength": 256,
+      "minLength": 1,
+      "type": "string"
+    },
+    "hard_tokens": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "kind": {
+      "const": "sharded_exploration"
+    },
+    "max_bytes_per_shard": {
+      "maximum": 4194304,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "max_lines_per_shard": {
+      "maximum": 100000,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "max_shards": {
+      "maximum": 128,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "paths": {
+      "items": {
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "maxItems": 32,
+      "type": "array"
+    },
+    "role": {
+      "enum": [
+        "researcher",
+        "auditor"
+      ]
+    },
+    "snapshot_oid": {
+      "pattern": "^[0-9a-f]{40}$",
+      "type": "string"
+    },
+    "strategy": {
+      "enum": [
+        "locality",
+        "semantic"
+      ]
+    },
+    "symbol": {
+      "maxLength": 256,
+      "minLength": 1,
+      "type": "string"
+    },
+    "task": {
+      "maxLength": 8192,
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "required": [
+    "kind",
+    "task"
+  ],
+  "title": "Sharded exploration goal",
+  "type": "object"
+}

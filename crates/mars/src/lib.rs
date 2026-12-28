@@ -81,6 +81,7 @@ pub mod scope;
 pub mod secret_lifecycle;
 pub mod selection;
 pub mod semantic_coord;
+mod sharding;
 pub(crate) mod shared_quota_cli;
 pub mod steering;
 pub mod supervise;

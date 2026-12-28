@@ -266,12 +266,16 @@ fn bind_runtime_output_schema(
 
 fn direct_assignment_report_schema_path(
     role: AgentRole,
+    sharded: bool,
     orchestrator_schema_path: &Path,
     worker_schema_path: &Path,
 ) -> Result<PathBuf> {
     match role {
         AgentRole::ChildOrchestrator => Ok(orchestrator_schema_path.to_path_buf()),
         AgentRole::Worker => Ok(worker_schema_path.to_path_buf()),
+        AgentRole::Auditor if sharded => {
+            Ok(orchestrator_schema_path.with_file_name("shard-auditor-report.schema.json"))
+        }
         AgentRole::Researcher => {
             Ok(orchestrator_schema_path.with_file_name("researcher-report.schema.json"))
         }
@@ -284,12 +288,16 @@ fn direct_assignment_report_schema_path(
 
 fn direct_assignment_report_is_valid(
     role: AgentRole,
+    assignment: &OrchestratorAssignment,
     contents: Option<&[u8]>,
     display_path: &Path,
 ) -> Result<bool> {
     match role {
         AgentRole::ChildOrchestrator => Ok(read_child_report(contents, display_path).is_ok()),
         AgentRole::Worker => Ok(read_worker_report(contents, display_path).is_ok()),
+        AgentRole::Auditor if super::sharded_exploration::snapshot(assignment).is_some() => Ok(
+            super::sharded_exploration::auditor_report_shape_is_valid(contents, display_path),
+        ),
         // Shape probing does not grant acceptance; the final runtime-specific
         // consumer verifies either Codex command custody or Gemini native custody.
         AgentRole::Researcher => Ok(read_researcher_report(contents, display_path).is_ok()
@@ -301,11 +309,16 @@ fn direct_assignment_report_is_valid(
     }
 }
 
-fn direct_assignment_orchestration_role(role: AgentRole) -> Result<OrchestrationRole> {
-    match role {
+fn direct_assignment_orchestration_role(
+    assignment: &OrchestratorAssignment,
+) -> Result<OrchestrationRole> {
+    match assignment.role {
         AgentRole::ChildOrchestrator => Ok(OrchestrationRole::Orchestrator),
         AgentRole::Worker => Ok(OrchestrationRole::Worker),
         AgentRole::Researcher => Ok(OrchestrationRole::Researcher),
+        AgentRole::Auditor if super::sharded_exploration::snapshot(assignment).is_some() => {
+            Ok(OrchestrationRole::Auditor)
+        }
         unsupported => bail!(
             "assignment role '{}' has no direct orchestration role contract",
             unsupported.as_str()
@@ -696,6 +709,11 @@ fn bind_selected_runtime_launch(
     // Vibe admission is decided on the effective launch runtime, before any
     // researcher or read-only admission, so a selector override cannot bypass
     // the direct execution-phase terminal Worker requirement.
+    if super::sharded_exploration::is_shard(assignment)
+        && launch_runtime != SupervisorRuntime::Codex
+    {
+        bail!("exploration shards require a verified Codex launch");
+    }
     super::vibe_worker::validate_assignment(assignment, launch_runtime)?;
     super::deepseek_qualification::validate_assignment(assignment, launch_runtime)?;
     if assignment.role == AgentRole::Researcher {
@@ -2627,9 +2645,13 @@ fn prepare_assignment_execution_with_claim<'a>(
         let create_options = WorktreeCreateOptions {
             agent_id: worktree_agent_id.clone(),
             branch: None,
-            base: worktree_creation
-                .expected_source_head()
-                .map(|head| head.to_string()),
+            base: super::sharded_exploration::snapshot(&effective_assignment)
+                .map(str::to_owned)
+                .or_else(|| {
+                    worktree_creation
+                        .expected_source_head()
+                        .map(|head| head.to_string())
+                }),
             worktree_root: None,
         };
         let create_result = match worktree_creation {
@@ -2834,6 +2856,7 @@ fn prepare_assignment_execution_with_claim<'a>(
             return Ok(AssignmentExecutionDisposition::Complete);
         }
     }
+    super::sharded_exploration::verify_prepared_head(&effective_assignment, child_base_head)?;
     let semantic_token = if plan.semantic_coordination == SemanticCoordinationMode::Warn {
         if let Some(planned_intents) = serial_semantic_warn_intents {
             let coordination_result = {
@@ -2976,7 +2999,9 @@ fn bind_codex_assignment_native_delegation(
     role: AgentRole,
     managed_parent: bool,
 ) -> ExternalAgentCommand {
-    if runtime == SupervisorRuntime::Codex && (managed_parent || role == AgentRole::Worker) {
+    if runtime == SupervisorRuntime::Codex
+        && (managed_parent || matches!(role, AgentRole::Worker | AgentRole::Auditor))
+    {
         command.with_codex_native_delegation_disabled()
     } else {
         command
@@ -3601,6 +3626,7 @@ fn prepare_child_attempt_with_purpose<'a>(
         ..
     } = context;
     let assignment = &preflight.assignment;
+    super::sharded_exploration::verify_launch_head(assignment, &preflight.worktree.path)?;
     if let Some(continuation) = continuation {
         if retry_feedback.is_some() {
             bail!("yield continuation cannot be combined with corrective retry feedback");
@@ -3870,6 +3896,7 @@ fn prepare_child_attempt_with_purpose<'a>(
             nested_worker_runtime,
         )?
     };
+    let sharded = super::sharded_exploration::snapshot(assignment).is_some();
     if evidence_only_reaudit.is_none() {
         let (assignment_journal_role, assignment_prompt_role) = match assignment.role {
             AgentRole::ChildOrchestrator => (
@@ -3879,6 +3906,10 @@ fn prepare_child_attempt_with_purpose<'a>(
             AgentRole::Worker => (
                 OrchestrationRole::Worker,
                 SupervisePromptRole::TerminalWorker,
+            ),
+            AgentRole::Auditor if sharded => (
+                OrchestrationRole::Auditor,
+                SupervisePromptRole::ReviewAuditor,
             ),
             AgentRole::Researcher => (
                 OrchestrationRole::Researcher,
@@ -4027,6 +4058,7 @@ fn prepare_child_attempt_with_purpose<'a>(
         Some(path) => path.to_path_buf(),
         None => direct_assignment_report_schema_path(
             assignment_attempt_report_role(assignment.role, evidence_only_reaudit.is_some()),
+            sharded,
             schema_path,
             worker_schema_path,
         )?,
@@ -4038,7 +4070,9 @@ fn prepare_child_attempt_with_purpose<'a>(
     } else {
         vec![schema_path, worker_schema_path, auditor_schema_path]
     };
-    if continuation.is_none() && assignment.role == AgentRole::Researcher {
+    if continuation.is_none()
+        && matches!(assignment.role, AgentRole::Researcher | AgentRole::Auditor)
+    {
         read_only_schemas.push(&direct_report_schema_path);
     }
     command = bind_runtime_read_only_schema_files(command, launch_runtime, &read_only_schemas);
@@ -4057,7 +4091,8 @@ fn prepare_child_attempt_with_purpose<'a>(
         apply_canonical_environment_requirements(command, &preflight.environment_requirements);
     command = if assignment.role == AgentRole::Researcher {
         configure_researcher_command(command, launch_runtime)?
-    } else if evidence_only_reaudit.is_some()
+    } else if assignment.role == AgentRole::Auditor
+        || evidence_only_reaudit.is_some()
         || managed_parent
         || (matches!(
             launch_runtime,
@@ -4065,10 +4100,7 @@ fn prepare_child_attempt_with_purpose<'a>(
                 | SupervisorRuntime::Antigravity
                 | SupervisorRuntime::ClaudeCode
                 | SupervisorRuntime::Vibe
-        ) && matches!(
-            assignment.role,
-            AgentRole::Auditor | AgentRole::GateClassifier
-        ))
+        ) && assignment.role == AgentRole::GateClassifier)
     {
         configure_read_only_auditor_command(command)?
     } else {
@@ -5361,7 +5393,7 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
             return Err(error);
         }
     }
-    let assignment_journal_role = direct_assignment_orchestration_role(assignment.role)?;
+    let assignment_journal_role = direct_assignment_orchestration_role(assignment)?;
     if let Some(expected) = context.worktree_creation.expected_source_head() {
         let observed = current_head_oid(&worktree.path)?;
         if observed != expected {
@@ -6499,7 +6531,7 @@ fn dispatch_and_capture_attached_parent_attempt<'budget, 'turn>(
             }
         }
     }
-    let assignment_journal_role = match direct_assignment_orchestration_role(assignment.role) {
+    let assignment_journal_role = match direct_assignment_orchestration_role(assignment) {
         Ok(role) => role,
         Err(error) => {
             abandon_unstarted_attached_parent(context.artifacts, prepared)?;
@@ -7522,6 +7554,7 @@ fn collect_captured_child_attempt<'a>(
                 assignment.role,
                 context.evidence_only_reaudit.is_some(),
             ),
+            assignment,
             external_run.output_last_message(),
             &attempt_artifacts.raw_report_relative,
         )?
@@ -8064,7 +8097,7 @@ fn decide_child_attempt(
         plan, artifacts, ..
     } = context;
     let assignment = &preflight.assignment;
-    let assignment_journal_role = direct_assignment_orchestration_role(assignment.role)?;
+    let assignment_journal_role = direct_assignment_orchestration_role(assignment)?;
     let CollectedChildAttempt {
         attempt: _,
         mut attempt_report,
@@ -8543,7 +8576,7 @@ fn decide_child_attempt(
         report: attempt_report,
         containment_verified: true,
         // Parent review cannot authenticate rejected research execution evidence.
-        gate_terminal: assignment.role == AgentRole::Researcher
+        gate_terminal: matches!(assignment.role, AgentRole::Researcher | AgentRole::Auditor)
             && !report_shape_problems.is_empty(),
     })
 }
@@ -10806,7 +10839,7 @@ pub(super) fn persist_final_assignment_report(
     report: &OrchestratorReviewReport,
 ) -> Result<OrchestratorReviewReport> {
     match assignment.role {
-        AgentRole::ChildOrchestrator => {
+        AgentRole::ChildOrchestrator | AgentRole::Auditor => {
             write_child_report(writer, final_report_relative, report)?;
             record_final_report_decisions(journal, writer, journal_parent_id, report);
         }
@@ -19152,6 +19185,7 @@ done
         assert_eq!(
             direct_assignment_report_schema_path(
                 AgentRole::ChildOrchestrator,
+                false,
                 orchestrator_schema,
                 worker_schema,
             )?,
@@ -19159,12 +19193,14 @@ done
         );
         let direct_worker_schema = direct_assignment_report_schema_path(
             AgentRole::Worker,
+            false,
             orchestrator_schema,
             worker_schema,
         )?;
         assert_eq!(direct_worker_schema, worker_schema);
         let reaudit_schema = direct_assignment_report_schema_path(
             assignment_attempt_report_role(AgentRole::Worker, true),
+            false,
             orchestrator_schema,
             worker_schema,
         )?;
@@ -19186,6 +19222,7 @@ done
             SupervisorRuntime::Codex,
             &direct_assignment_report_schema_path(
                 AgentRole::ChildOrchestrator,
+                false,
                 orchestrator_schema,
                 worker_schema,
             )?,
@@ -19245,6 +19282,7 @@ done
         ] {
             let error = direct_assignment_report_schema_path(
                 unsupported,
+                false,
                 orchestrator_schema,
                 worker_schema,
             )
@@ -19256,6 +19294,15 @@ done
                 "{error:#}"
             );
         }
+        assert_eq!(
+            direct_assignment_report_schema_path(
+                AgentRole::Auditor,
+                true,
+                orchestrator_schema,
+                worker_schema,
+            )?,
+            orchestrator_schema.with_file_name("shard-auditor-report.schema.json")
+        );
         Ok(())
     }
 

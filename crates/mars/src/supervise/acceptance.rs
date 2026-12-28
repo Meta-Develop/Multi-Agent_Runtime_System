@@ -514,6 +514,12 @@ fn collect_child_report_from_source(
                         }
                     },
                 )
+            } else if assignment.role == AgentRole::Auditor {
+                super::sharded_exploration::read_shard_auditor_report(
+                    assignment,
+                    external_run.output_last_message(),
+                    report_path,
+                )
             } else if assignment.role == AgentRole::Researcher {
                 if (runtime == SupervisorRuntime::GeminiCli
                     && external_command.uses_gemini_bridge())
@@ -540,6 +546,12 @@ fn collect_child_report_from_source(
             }
         }
     };
+    let parsed_report = parsed_report.and_then(|parsed| {
+        if super::sharded_exploration::is_shard(assignment) {
+            super::schema_artifacts::validate_shard_findings(external_run.output_last_message())?;
+        }
+        Ok(parsed)
+    });
     let mut report = match parsed_report {
         Ok(parsed) => {
             let mut report = parsed.report;
@@ -682,7 +694,7 @@ fn collect_child_report_from_source(
     }
     prepare_licensed_breakage_review(assignment, &mut report);
     enforce_researcher_zero_diff(&mut report);
-    if assignment.role == AgentRole::Researcher {
+    if matches!(assignment.role, AgentRole::Researcher | AgentRole::Auditor) {
         let observed = if runtime == SupervisorRuntime::Codex
             && external_run.program_trust == ExternalProgramTrust::TrustedSystemCodex
             && external_command.workspace_access == WorkspaceAccess::ReadOnly
@@ -806,8 +818,24 @@ fn collect_child_report_from_source(
                 "researcher command evidence requires a trusted read-only Codex launch"
             ))
         };
+        let observed = observed.and_then(|()| {
+            if super::sharded_exploration::is_shard(assignment)
+                && report.status == ReviewStatus::Succeeded
+            {
+                super::sharded_exploration::verify_inspection(
+                    assignment,
+                    &report,
+                    worktree_path,
+                    child_base_head,
+                )?;
+            }
+            Ok(())
+        });
         if let Err(error) = observed {
-            let message = format!("researcher host command evidence rejected: {error:#}");
+            let message = format!(
+                "{} host command evidence rejected: {error:#}",
+                assignment.role.as_str()
+            );
             report_shape_problems.push(message.clone());
             report.status = ReviewStatus::Failed;
             report.accepted = false;
@@ -2106,7 +2134,7 @@ pub(super) fn parent_auditor_required(
     assignment: &OrchestratorAssignment,
     report: &OrchestratorReviewReport,
 ) -> bool {
-    matches!(assignment.role, AgentRole::Worker | AgentRole::Researcher)
+    matches!(assignment.role, AgentRole::Worker | AgentRole::Researcher | AgentRole::Auditor)
         // A read-only planning decision can authorize an entire execution subtree.
         // Bind that decision to parent review even when it has no diff or Workers.
         || (assignment.role == AgentRole::ChildOrchestrator
@@ -2341,9 +2369,11 @@ fn required_auditor_review_subject_ids(
     assignment: &OrchestratorAssignment,
     report: &OrchestratorReviewReport,
 ) -> BTreeSet<String> {
-    if matches!(assignment.role, AgentRole::Worker | AgentRole::Researcher)
-        || (assignment.role == AgentRole::ChildOrchestrator
-            && assignment.phase == AssignmentPhase::Planning)
+    if matches!(
+        assignment.role,
+        AgentRole::Worker | AgentRole::Researcher | AgentRole::Auditor
+    ) || (assignment.role == AgentRole::ChildOrchestrator
+        && assignment.phase == AssignmentPhase::Planning)
     {
         BTreeSet::from([assignment.id.clone()])
     } else if assignment.worker_assignments.is_empty() {
