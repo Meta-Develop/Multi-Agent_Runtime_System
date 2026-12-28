@@ -17719,6 +17719,13 @@
                   "quota_evidence": {
                     "additionalProperties": false,
                     "properties": {
+                      "account_id": {
+                        "minLength": 1,
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
                       "admission_open": {
                         "type": "boolean"
                       },

@@ -9223,7 +9223,19 @@ fn ledger_entry_for_event(
             .normalized_input
             .pools
             .iter()
-            .find(|pool| pool.runtime == choice.candidate.runtime)
+            .find(|pool| {
+                pool.runtime == choice.candidate.runtime
+                    && match choice.candidate.account_id.as_deref() {
+                        Some(account) => {
+                            pool.account_id.as_deref().or_else(|| {
+                                pool.pool_reference
+                                    .as_ref()
+                                    .map(|reference| reference.account.as_str())
+                            }) == Some(account)
+                        }
+                        None => true,
+                    }
+            })
             .filter(|pool| pool.pool_reference.is_some())
             .cloned(),
         None => event.provenance.quota.as_ref().and_then(|quota| {
@@ -13809,6 +13821,75 @@ pub(super) mod tests {
         ])?;
         apply_managed_account_pools(&mut swapped.pools, "codex", pools)?;
         assert_eq!(select_account(&swapped)?.as_deref(), Some("fresh"));
+        Ok(())
+    }
+
+    #[test]
+    fn ledger_quota_evidence_records_the_winning_second_account_pool() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let catalog = codex_catalog()?;
+        let mut plan = test_plan();
+        let resolution = initialize_supervisor_selection(
+            &mut plan,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &test_admission(),
+            &AdvertisedCatalogSet::default(),
+        )?;
+        let mut event = resolution
+            .decisions
+            .iter()
+            .find(|decision| decision.role == AgentRole::Worker)
+            .context("worker decision")?
+            .clone();
+        let mut input = event.provenance.normalized_input.clone();
+        // `expiring` resets soon, so the second listed account wins.
+        let pools = managed_pools(&[
+            managed_usage("fresh", 3_000, Some(9_500), false),
+            managed_usage("expiring", 3_000, Some(500), false),
+        ])?;
+        apply_managed_account_pools(&mut input.pools, "codex", pools)?;
+        let decision = selection::select(&input)?;
+        let winner = decision
+            .choice
+            .as_ref()
+            .and_then(|choice| choice.candidate.account_id.clone());
+        assert_eq!(winner.as_deref(), Some("expiring"));
+        event.provenance = decision;
+        for pool in &mut event.provenance.normalized_input.pools {
+            if pool.runtime == "codex" {
+                let account = pool.account_id.clone().context("account id")?;
+                pool.pool_reference = Some(serde_json::from_value(json!({
+                    "runtime": "codex", "account": account, "window": "none"
+                }))?);
+                pool.pool_kind = Some(serde_json::from_value(json!("subscription_included"))?);
+                pool.exhaustion_behavior = Some(serde_json::from_value(json!("fail_closed"))?);
+                pool.observation_source = Some(serde_json::from_value(json!("local_observed"))?);
+            }
+        }
+        let entry = ledger_entry_for_event(
+            "supervisor-gate",
+            AgentRole::Worker,
+            Some(&event),
+            None,
+            SupervisorRuntime::Codex,
+            &plan,
+        );
+        let evidence = entry.quota_evidence.context("quota evidence")?;
+        assert_eq!(evidence.account_id.as_deref(), Some("expiring"));
+        assert_eq!(evidence.reset_remaining_basis_points, Some(500));
+        let instance = serde_json::to_value(&evidence)?;
+        let tracked: serde_json::Value = serde_json::from_str(include_str!(
+            "../../schemas/supervisor-final-report-v1.schema.json"
+        ))?;
+        let schema = &tracked["properties"]["role_economics_profile"]["properties"]["execution"]
+            ["properties"]["assignment_selection_ledger"]["items"]["properties"]["quota_evidence"];
+        assert!(schema.is_object(), "quota_evidence schema path moved");
+        assert!(
+            crate::supervise::schema_artifacts::selection_schema_tests::schema_accepts_instance(
+                schema, &instance
+            )
+        );
         Ok(())
     }
 
