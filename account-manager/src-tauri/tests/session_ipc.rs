@@ -126,6 +126,38 @@ mod tests {
                 "{command}: {error}"
             );
         }
+        // CLI install commands are registered. Status only inspects the host. The
+        // installer is probed with an invalid argument so deserialization fails before
+        // any filesystem or PATH change can happen.
+        let status = call("cli_install_status", json!({})).expect("cli_install_status");
+        let status: Value = match status {
+            tauri::ipc::InvokeResponseBody::Json(text) => serde_json::from_str(&text).unwrap(),
+            other => panic!("unexpected response body: {other:?}"),
+        };
+        for key in [
+            "platform",
+            "bundledBinaryPath",
+            "bundledAvailable",
+            "installTargetPath",
+            "installedViaBundle",
+            "existingNonBundleBinary",
+            "onPath",
+            "needsShellPathHint",
+            "shellPathSnippet",
+            "detail",
+        ] {
+            assert!(
+                status.get(key).is_some(),
+                "cli_install_status.{key}: {status}"
+            );
+        }
+        let error = call(
+            "install_bundled_cli_to_path",
+            json!({"replaceExisting": "not-a-bool"}),
+        )
+        .unwrap_err();
+        assert!(error.as_str().unwrap().contains("invalid args"), "{error}");
+
         app.manage(coding_agent_manager_desktop_lib::workbench::WorkbenchState::default());
         for (command, body) in [
             ("workbench_daily", json!({"worktreeHandle":"expired"})),
