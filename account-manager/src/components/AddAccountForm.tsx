@@ -1,4 +1,10 @@
-import { useId, useState, type FormEvent, type ReactNode } from 'react'
+import {
+  Fragment,
+  useId,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from 'react'
 import {
   CLI_LOGIN_DISCLOSURE,
   macosGuestCliCommand,
@@ -6,6 +12,7 @@ import {
 } from '@/lib/onboarding'
 import type { AuthKind, ProviderDescriptor } from '@/types'
 
+const COPILOT_PROVIDER_ID = 'github-copilot'
 const ACCOUNT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
 const ACCOUNT_ID_MAX_LENGTH = 128
 
@@ -15,10 +22,15 @@ const PARENT_API_KEY_ENV: Readonly<Record<string, string>> = {
   'vibe-cli': 'MISTRAL_API_KEY',
 }
 
+/** The GitHub token variables the native process imports, in precedence order. */
+const COPILOT_TOKEN_ENV = ['COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN']
+
 /**
  * Adds a stored account for one adapter. The nickname is the account id.
  * OAuth adapters use the core login lifecycle. Gemini and Mistral Vibe can
  * also import GEMINI_API_KEY / MISTRAL_API_KEY from the native parent process.
+ * GitHub Copilot imports a token from the native parent process here (the
+ * OAuth device flow prints its code in a terminal: `mars account add copilot`).
  * Every added account joins the provider's multi-account usage ranking. This
  * webview never accepts a secret.
  */
@@ -62,6 +74,11 @@ export default function AddAccountForm({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (provider.id === COPILOT_PROVIDER_ID) {
+      // The device-flow code is shown on a terminal, never in this window.
+      await add('api-key')
+      return
+    }
     await add(provider.authKinds.includes('oauth') ? 'oauth' : undefined)
   }
 
@@ -217,6 +234,34 @@ function addFlow(provider: ProviderDescriptor): {
       submitLabel: `Sign in to ${provider.displayName}`,
       submitHint:
         'Registered accounts are ranked by verified usage and reset timing. This window never takes a password or token.',
+    }
+  }
+  if (provider.id === COPILOT_PROVIDER_ID) {
+    return {
+      heading: `Add a ${provider.displayName} account`,
+      steps: [
+        <>
+          Start or restart this application with{' '}
+          {COPILOT_TOKEN_ENV.map((name, index) => (
+            <Fragment key={name}>
+              {index > 0 &&
+                (index === COPILOT_TOKEN_ENV.length - 1 ? ' or ' : ', ')}
+              <code className="font-mono">{name}</code>
+            </Fragment>
+          ))}{' '}
+          set to that account&apos;s GitHub token in the native parent process
+          (the first one set is used). Restart again with a different token
+          before importing another account.
+        </>,
+        <>
+          Prefer the OAuth device flow? Run{' '}
+          <code className="font-mono">mars account add copilot</code> in a
+          terminal, which shows the verification code there.
+        </>,
+      ],
+      submitLabel: `Import GitHub token for ${provider.displayName}`,
+      submitHint:
+        'The token is copied into CredentialStore and used only for this account’s launches and live Copilot quota. It is never typed into or returned to this window.',
     }
   }
   if (provider.id === 'vibe-cli') {

@@ -10,6 +10,7 @@ use coding_agent_manager_lib::model::{
     StoredAccountMetadata, StoredAccountState,
 };
 use coding_agent_manager_lib::providers::antigravity_cli::AntigravityCliAdapter;
+use coding_agent_manager_lib::providers::github_copilot::GithubCopilotAdapter;
 use coding_agent_manager_lib::providers::vibe_cli::VibeCliAdapter;
 use coding_agent_manager_lib::providers::{
     add_managed_account, delete_managed_account, launch_spec_for, managed_account_dir,
@@ -293,6 +294,27 @@ fn core_sets_and_removes_exact_child_environment_without_mutating_its_own() {
     assert!(std::env::var_os("CAM_PLAIN_SELECTION").is_none());
     assert!(std::env::var_os("CAM_SECRET_SELECTION").is_none());
     assert!(std::env::var_os("PATH").is_some());
+}
+
+#[test]
+fn github_copilot_launch_replaces_its_token_and_removes_lower_precedence_variables() {
+    let home = tempfile::tempdir().expect("home");
+    let adapter = GithubCopilotAdapter::with_home(home.path());
+    let account = selected_account("github-copilot", StoredAccountMaterial::CredentialStore);
+
+    let spec = launch_spec_for(&adapter, &account).expect("copilot launch spec");
+    assert!(spec.requires_credential(), "the token comes from the store");
+    assert!(
+        spec.plain_environment().is_empty(),
+        "no token or home may be declared as plain data"
+    );
+    let mut removed = spec.environment_removals();
+    removed.sort();
+    assert_eq!(removed, vec!["GH_TOKEN", "GITHUB_TOKEN"]);
+
+    // A vendor-home binding is never a Copilot lifecycle.
+    let foreign = selected_account("github-copilot", StoredAccountMaterial::VendorHome);
+    assert!(launch_spec_for(&adapter, &foreign).is_err());
 }
 
 #[test]

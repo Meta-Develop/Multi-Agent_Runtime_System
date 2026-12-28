@@ -2181,7 +2181,38 @@ mod tests {
         let temp = tempfile::tempdir().expect("isolated unimplemented adapter");
         let home = temp.path().join("home");
         let metadata_path = crate::paths::stored_accounts_path(&temp.path().join("data"));
-        let adapter = providers::github_copilot::GithubCopilotAdapter::with_home(&home);
+        // GitHub Copilot now has a managed account lifecycle, so a local adapter
+        // that implements only the required methods stands in for "inert".
+        struct InertAdapter;
+        impl ProviderAdapter for InertAdapter {
+            fn id(&self) -> &'static str {
+                "inert-fixture"
+            }
+            fn descriptor(&self) -> crate::model::ProviderDescriptor {
+                crate::model::ProviderDescriptor {
+                    id: self.id().to_string(),
+                    display_name: "Inert fixture".to_string(),
+                    vendor: "Fixture".to_string(),
+                    auth_kinds: Vec::new(),
+                    maturity: crate::model::Maturity::Planned,
+                    install_state: crate::model::InstallState::NotInstalled,
+                    capabilities: Vec::new(),
+                }
+            }
+            fn config_paths(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn detect(&self) -> crate::model::InstallState {
+                crate::model::InstallState::NotInstalled
+            }
+            fn list_accounts(&self) -> Result<Vec<Account>> {
+                Ok(Vec::new())
+            }
+            fn activate_account(&self, _account_id: &str) -> Result<()> {
+                Err(Error::NotImplemented("inert-fixture::activate_account"))
+            }
+        }
+        let adapter = InertAdapter;
         let authority = AccountAuthority::InProcess(
             crate::account_authority::StoredAccountRegistry::new(metadata_path.clone()),
         );

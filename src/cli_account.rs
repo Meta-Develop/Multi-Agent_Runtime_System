@@ -107,7 +107,7 @@ enum AuthKindArg {
 
 #[derive(Debug, Args)]
 struct AddArgs {
-    /// Provider id or alias (`codex`, `claude`, `agy`, `vibe`, `grok`, `gemini`, ...).
+    /// Provider id or alias (`codex`, `claude`, `agy`, `vibe`, `grok`, `gemini`, `copilot`, ...).
     #[arg(value_name = "PROVIDER", value_parser = parse_provider)]
     provider: String,
     /// Human-readable account label (never put a secret here).
@@ -213,6 +213,9 @@ mod imp {
     use coding_agent_manager_lib::providers::codex_cli::CodexCliAdapter;
     use coding_agent_manager_lib::providers::cursor::CursorAdapter;
     use coding_agent_manager_lib::providers::gemini_cli::GeminiCliAdapter;
+    use coding_agent_manager_lib::providers::github_copilot::{
+        GithubCopilotAdapter, TOKEN_IMPORT_ENV as COPILOT_TOKEN_ENV,
+    };
     use coding_agent_manager_lib::providers::grok_cli::GrokCliAdapter;
     use coding_agent_manager_lib::providers::vibe_cli::VibeCliAdapter;
     use coding_agent_manager_lib::providers::{
@@ -301,6 +304,7 @@ mod imp {
                     Box::new(AntigravityCliAdapter::default().with_data_dir(dir))
                 }
                 "vibe-cli" => Box::new(VibeCliAdapter::default().with_data_dir(dir)),
+                "github-copilot" => Box::new(GithubCopilotAdapter::default().with_data_dir(dir)),
                 other => bail!(
                     "provider `{other}` cannot be re-rooted at a custom --data-dir; use the default account directory"
                 ),
@@ -431,6 +435,7 @@ mod imp {
         match provider {
             "gemini-cli" => Some("GEMINI_API_KEY"),
             "vibe-cli" => Some("MISTRAL_API_KEY"),
+            "github-copilot" => Some(COPILOT_TOKEN_ENV[0]),
             _ => None,
         }
     }
@@ -567,7 +572,16 @@ mod imp {
         let canonical = canonical_api_key_env(provider).ok_or_else(|| {
             anyhow!("provider `{provider}` does not import API keys from the environment")
         })?;
-        let source = named.unwrap_or(canonical);
+        let source = match named {
+            Some(name) => name,
+            // Copilot reads a documented chain; use the first variable that is set.
+            None if provider == "github-copilot" => COPILOT_TOKEN_ENV
+                .iter()
+                .copied()
+                .find(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+                .unwrap_or(canonical),
+            None => canonical,
+        };
         if !env_name_is_valid(source) {
             bail!("`{source}` is not a valid environment variable name");
         }
