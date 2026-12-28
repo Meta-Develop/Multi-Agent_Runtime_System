@@ -153,7 +153,7 @@ jobs:
               assert source.read(4) == b"\x7fELF"
           manifest_sha = digest(manifest_path)
           binary_sha = digest(binary)
-          entry_sha = digest(pathlib.Path("src/bin/mars.rs"))
+          entry_sha = digest(pathlib.Path("crates/mars/src/bin/mars.rs"))
           assert json.loads(declaration_path.read_text()) == {
               "schema": "mars-source-bound-mars-helper-v1",
               "binary_sha256": binary_sha,
@@ -174,7 +174,7 @@ jobs:
               "schema": "mars-source-bound-grok-setup-helper-v1",
               "binary_sha256": setup_sha,
               "source_manifest_sha256": manifest_sha,
-              "setup_entry_sha256": digest(pathlib.Path("account-manager/core/src/bin/grok_setup.rs")),
+              "setup_entry_sha256": digest(pathlib.Path("crates/account-manager/src/bin/grok_setup.rs")),
           }
           closure = sorted(set(command("nix-store", "--query", "--requisites", str(mars), str(helpers)).splitlines()))
           assert str(mars) in closure and str(helpers) in closure

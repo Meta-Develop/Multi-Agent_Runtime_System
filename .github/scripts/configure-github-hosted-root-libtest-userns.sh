@@ -71,6 +71,11 @@ root_manifest="${workspace}/Cargo.toml"
   die "refusing: root manifest is not a regular file at ${root_manifest}"
 [[ "$(realpath -e "${root_manifest}")" == "${root_manifest}" ]] || \
   die "refusing: root manifest is not the canonical path"
+package_manifest="${workspace}/crates/mars/Cargo.toml"
+[[ -f "${package_manifest}" && ! -L "${package_manifest}" ]] || \
+  die "refusing: root package manifest is not a regular file at ${package_manifest}"
+[[ "$(realpath -e "${package_manifest}")" == "${package_manifest}" ]] || \
+  die "refusing: root package manifest is not the canonical path"
 
 [[ -n "${RUNNER_TEMP:-}" && -d "${RUNNER_TEMP}" ]] || \
   die "refusing: RUNNER_TEMP is not a usable directory"
@@ -128,9 +133,9 @@ meta = json.loads(pathlib.Path(metadata_path).read_text(encoding="utf-8"))
 meta_ws = pathlib.Path(meta["workspace_root"]).resolve(strict=True)
 if meta_ws != ws:
     raise SystemExit(f"refusing: metadata workspace_root is not the owned root repo ({meta_ws})")
-manifest = (ws / "Cargo.toml").resolve(strict=True)
-if manifest != ws / "Cargo.toml":
-    raise SystemExit("refusing: root manifest is not canonical")
+manifest = (ws / "crates/mars/Cargo.toml").resolve(strict=True)
+if manifest != ws / "crates/mars/Cargo.toml":
+    raise SystemExit("refusing: root package manifest is not canonical")
 root = None
 for pkg in meta["packages"]:
     mp = pathlib.Path(pkg["manifest_path"]).resolve(strict=True)

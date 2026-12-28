@@ -53,7 +53,7 @@ replacement. No guest or provider is required for these selectors.
 python -B -m unittest discover -s scripts/tests -p test_mars_wsl_setup.py
 ```
 
-From `account-manager/`, run the authority recovery tests with
+From `apps/desktop/`, run the authority recovery tests with
 the app's locked dependencies. The tests render the UI and mock native IPC.
 They cover missing runtime discovery, retry, interruption during connection,
 explicit reconnection, project/worktree selection, and account authority

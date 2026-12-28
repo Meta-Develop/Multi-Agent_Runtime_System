@@ -3,7 +3,7 @@
 Status: prepared; Linux credential-confined, account-bound ACP execution remains
 unproven. Follow the [shared preparation contract](README.md) and
 [managed Grok prerequisites](../OPERATOR_QUICKSTART.md#grok-runtime).
-The [fixture](../../examples/supervise/qualification-grok47-acp.json) reuses
+The [fixture](../examples/supervise/qualification-grok47-acp.json) reuses
 #688's substantive ledger repair and frozen task assessment, changing only
 Worker selection to `grok-4.7` / `xhigh`. It has one non-delegating terminal
 Worker, Codex supervision/control/review, 160,000 hard tokens, a 1,200-second
@@ -54,7 +54,7 @@ accounts, install replacements or retry a paid failure to evade these gates.
 Offline validation (does not contact a provider):
 
 ```bash
-fixture=examples/supervise/qualification-grok47-acp.json
+fixture=docs/examples/supervise/qualification-grok47-acp.json
 sha256sum "$fixture" > "$OUT/fixture-sha256.txt"
 "$mars" run --dry-run "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
 ```
@@ -106,7 +106,7 @@ Acceptance requires all of the following evidence from the same live run:
   client-resolved 4.7/xhigh identity; client resolution is not backend attestation.
 - Complete native whole-invocation usage, budget settlement, parent-bound
   read/command/edit/check journal, candidate manifest/diff, and no out-of-scope
-  changes. Only `examples/supervise/qualification-data/test_grok_ledger.py`
+  changes. Only `docs/examples/supervise/qualification-data/test_grok_ledger.py`
   may change. No outstanding reservation or surviving exact owned child.
 - Independent default review lenses and final Codex acceptance after checking
   the actual candidate with the command below. Keep the original test bodies
@@ -116,7 +116,7 @@ Acceptance requires all of the following evidence from the same live run:
   refuse unknown usage or conflicting replay before effects.
 
 ```bash
-python3 -B -m unittest discover -s examples/supervise/qualification-data -p test_grok_ledger.py -v
+python3 -B -m unittest discover -s docs/examples/supervise/qualification-data -p test_grok_ledger.py -v
 git diff --check
 ```
 

@@ -1,0 +1,14 @@
+# Allow-list for `docker build -f apps/desktop/Dockerfile .` run from the
+# repository root: only exact build inputs for `cam-relay` enter the context.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/mars/Cargo.toml
+!crates/mars/build.rs
+!crates/mars/src/lib.rs
+!crates/mars/src/main.rs
+!crates/mars/src/bin/mars.rs
+!crates/mars/benches/coordination.rs
+!crates/account-manager/Cargo.toml
+!crates/account-manager/LICENSE
+!crates/account-manager/src/**/*.rs

@@ -6,9 +6,9 @@ command in these examples with an installed binary, confirm that `mars --help`
 lists its top-level command. Earlier builds can interpret an unrecognized
 command name as an instruction.
 
-The owned [MARS Desktop source](account-manager/) is included with its
+The owned [MARS Desktop source](apps/desktop/) is included with its
 desktop application and a native core build. Its separate lockfiles and
-[build instructions](account-manager/docs/MARS_SOURCE.md) keep it independent of
+[build instructions](apps/desktop/docs/MARS_SOURCE.md) keep it independent of
 the orchestrator's Cargo package. Account-backed MARS execution and a shared
 account authority are still being integrated.
 
@@ -47,7 +47,7 @@ with your own. Writable tasks run on Linux, including inside Lima and WSL2.
    ```bash
    nix profile install github:Meta-Develop/Multi-Agent_Runtime_System#mars
    # Or, from the MARS checkout:
-   # cargo install --locked --path . --bin mars
+   # cargo install --locked --path crates/mars --bin mars
    ```
 
 2. Create the directories and save the [reviewed configuration below](#quickstart-one-supervised-codex-task-on-linux)
@@ -204,16 +204,15 @@ Cursor managed writable qualification remains pending (#693).
 
 | Path | Responsibility |
 | --- | --- |
-| `src/` | Main `mars` CLI and runtime Rust crate (including embedded worktree guards under `src/worktree/assets/`). |
-| `tests/` | Rust integration tests and shared fixtures (`tests/fixtures/`). |
-| `benches/` | Criterion coordination and envelope benchmarks. |
-| `schemas/` | Versioned JSON Schema contracts for CLI, supervisor, merge, and operator reports. |
-| `examples/` | Authored supervisor plans and qualification fixture data. |
-| `docs/` | Operator guides, qualification runbooks (`docs/qualification/`), detailed references (`docs/reference/`), and design notes (`docs/notes/`). |
+| `crates/mars/` | Main `mars` CLI and runtime Rust crate: `src/` (including embedded worktree guards under `src/worktree/assets/`), `tests/` (Rust integration tests and shared fixtures in `tests/fixtures/`), and `benches/` (Criterion coordination and envelope benchmarks). |
+| `crates/account-manager/` | Headless `coding-agent-manager` Rust crate (account authority, relay and setup binaries; Cargo workspace member). |
+| `apps/desktop/` | Owned MARS Desktop shell (Tauri `src-tauri/`, React `src/`, `docs/`) with its own lockfiles. |
+| `apps/scope-ui/` | Zero-dependency loopback web client for `mars scope serve`; its build writes `crates/mars/src/scope/placeholder.html`. |
+| `schemas/` | Versioned JSON Schema contracts for CLI, supervisor, merge, and operator reports (kept at the root for stable raw URLs). |
+| `docs/` | Operator guides, qualification runbooks (`docs/qualification/`), detailed references (`docs/reference/`), design notes (`docs/notes/`), and authored supervisor plans and qualification fixture data (`docs/examples/`). |
 | `packaging/` | Packaging and platform image definitions (`packaging/darwin-vm/`). |
 | `scripts/` | Organized helper scripts (`ci/`, `darwin-vm/`, `macos/`, `wsl/`, `workbench/`, `operator/`) and Python unit tests (`scripts/tests/`). |
-| `account-manager/` | Owned MARS Desktop shell (`src-tauri/`) and headless Rust crate (`core/`, Cargo workspace member). |
-| `scope-ui/` | Zero-dependency loopback web client for `mars scope serve`. |
+| `.github/` | Workflows, CI helper scripts, and community health files ([CONTRIBUTING](.github/CONTRIBUTING.md), [SECURITY](.github/SECURITY.md)). |
 
 ## Roadmap
 
@@ -240,7 +239,7 @@ available today.
   existing qualified baseline.
 - **macOS:** an embedded Linux micro-VM on Apple `Virtualization.framework`
   ([Swift helper](packaging/darwin-vm/Helper.swift), [host
-  contracts](src/darwin_vm/)), created and torn down for each task, with no
+  contracts](crates/mars/src/darwin_vm/)), created and torn down for each task, with no
   separate VM software for end users to install. A host-to-VM relay provides
   provider credentials and proxied access; long-lived credentials stay on the
   host. Guest runtime work and Phase 5v-e signed live qualification
@@ -266,7 +265,7 @@ exercise above is the release gate.
 
 Reuse compatible upstream components where they fit, pin the source revision
 and retain its notices. MARS owns run lifecycle, account authority, worktrees
-and acceptance. The [account manager roadmap](account-manager/docs/ROADMAP.md)
+and acceptance. The [account manager roadmap](apps/desktop/docs/ROADMAP.md)
 tracks provider-specific work.
 
 ## Install and Development
@@ -295,4 +294,4 @@ Local read and planning commands run portably across Linux, macOS, and Windows. 
   - [Operator Quickstart](docs/OPERATOR_QUICKSTART.md) · [Interactive Sessions](docs/INTERACTIVE_SESSIONS.md) · [First-Run Setup](docs/FIRST_RUN_SETUP.md) · [Packaging](docs/PACKAGING.md) · [Versioning](docs/VERSIONING.md) · [Testing](docs/TESTING.md) · [State Recovery](docs/STATE_RECOVERY.md)
   - [Qualification Plans](docs/qualification/README.md) · [Run-Scoped Orchestration](docs/RUN_SCOPED_ORCHESTRATION.md) · [Remote Executor Plan](docs/REMOTE_EXECUTOR_PLAN.md) · [Mutation Reversibility](docs/MUTATION_REVERSIBILITY.md)
   - [Workbench Sessions](docs/WORKBENCH_SESSIONS.md) · [Workbench Operator V1](docs/WORKBENCH_OPERATOR_V1.md) · [Mobile Scope Operator](docs/mobile-scope-operator.md)
-  - [Contributing](CONTRIBUTING.md) · [Release Notes](RELEASE_NOTES.md) · [Security](SECURITY.md)
+  - [Contributing](.github/CONTRIBUTING.md) · [Release Notes](RELEASE_NOTES.md) · [Security](.github/SECURITY.md)

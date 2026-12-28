@@ -62,7 +62,7 @@ unknown; known floors and explicitly observed zeros remain distinguishable.
 ## Cursor: pinned managed ACP lane
 
 - Pin: CLI `2026.04.08-a41fba1`, with the entry and four chunk SHA256 values in
-  [`managed_bridge.rs`](../../src/runtime_adapter/cursor/managed_bridge.rs).
+  [`managed_bridge.rs`](../../crates/mars/src/runtime_adapter/cursor/managed_bridge.rs).
   `CursorManagedInstall::bind` resolves the selected `cursor-agent` launcher,
   checks its supported package layout and binds the package's Node executable.
 - Launch: the existing parent-controlled bootstrap imports only source-bound
@@ -182,7 +182,7 @@ not establish the actual provider bill.
 
 ## Antigravity CLI: active Google CLI managed stream lane
 
-In [`capabilities.rs`](../../src/runtime_adapter/capabilities.rs),
+In [`capabilities.rs`](../../crates/mars/src/runtime_adapter/capabilities.rs),
 `RuntimeCapabilities::ANTIGRAVITY` keeps static managed-worktree admission
 closed (`side_effect_confinement: Unverified`) and primary-worktree admission
 refused. The per-launch `RuntimeCapabilities::ANTIGRAVITY_MANAGED` descriptor
@@ -244,7 +244,7 @@ qualification is planned.
   `MARS_GEMINI_PINNED_NODE_RESOLVED`, `MARS_GEMINI_PINNED_NODE_SHA256`,
   `MARS_GEMINI_PINNED_BIN`, `MARS_GEMINI_PINNED_VENDOR_ROOT`) validated by
   `GeminiBootstrapDescriptor` and the imported closure/digests in
-  [`gemini_managed_bootstrap.mjs`](../../src/runtime_adapter/gemini_managed_bootstrap.mjs).
+  [`gemini_managed_bootstrap.mjs`](../../crates/mars/src/runtime_adapter/gemini_managed_bootstrap.mjs).
   Both the resolved Node executable and `MARS_GEMINI_PINNED_VENDOR_ROOT` must be
   canonical immutable paths under `/nix/store` (the read-only store mounted into
   the confined bridge profile); the bridge verifies and launches the resolved
@@ -290,8 +290,8 @@ defaults prevent these telemetry documents from proving provider billing.
 Neither observer grants MARS usage custody, pricing or confinement. The private
 managed bootstrap/wire route is the accounting path.
 
-See [bootstrap contract](../../src/runtime_adapter/gemini_managed_bootstrap.md)
-and [wire contract](../../src/runtime_adapter/gemini_code_assist_wire.md).
+See [bootstrap contract](../../crates/mars/src/runtime_adapter/gemini_managed_bootstrap.md)
+and [wire contract](../../crates/mars/src/runtime_adapter/gemini_code_assist_wire.md).
 Reliable supervised settlement requires successful safe identity-matching
 completion with complete private usage; other released runs retain estimates
 or missing usage. Refund without release still requires verified quiescence.
@@ -316,7 +316,7 @@ containment. Windows/macOS execution does not qualify these Linux managed lanes.
 
 Offline regressions cover parser failures, observed-zero versus absent usage,
 identity contradictions, delegation, stale evidence and widened paths. The
-common regressions in `src/runtime_adapter/managed_confinement_tests.rs` run as
+common regressions in `crates/mars/src/runtime_adapter/managed_confinement_tests.rs` run as
 `external_agent::managed_confinement_tests`; they exercise actual common
 selection methods without spawning vendor programs. Runtime-specific suites
 exercise the existing private receivers and supervisor consumers. Synthetic
