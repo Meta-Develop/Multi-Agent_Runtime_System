@@ -62,12 +62,66 @@ const PROC_PGRP_ONLY: u32 = 2;
 /// Most group members inspected at once. A fuller group cannot be inspected.
 #[cfg(target_os = "macos")]
 const MAX_LISTED_GROUP_MEMBERS: usize = 1024;
-/// Unreaped helpers awaiting cleanup at which no further helper is spawned.
-const MAX_PENDING_REAPERS: usize = 16;
+/// Most helpers that may be owned or awaiting cleanup at once.
+const MAX_PENDING_REAPERS: usize = 32;
 
-/// Children that outlived their adapter's bounded reap. Ownership stays here
-/// until a sweep reaps them or finds that they were reaped elsewhere.
-static PENDING_REAPERS: Mutex<Vec<OwnedHelperProcess>> = Mutex::new(Vec::new());
+/// Each helper takes a slot before it is spawned and, if handed off, turns it
+/// into its queue entry, so `pending.len() + reserved` never exceeds
+/// [`MAX_PENDING_REAPERS`] and a handoff always has room.
+struct ReaperQueue {
+    /// Children that outlived their adapter's bounded reap. Ownership stays
+    /// here until a sweep reaps them or finds that they were reaped elsewhere.
+    /// They hold no slot, so they can be dropped under the queue lock.
+    pending: Vec<OwnedHelperProcess>,
+    /// Slots held by helpers that are not queued.
+    reserved: usize,
+}
+
+impl ReaperQueue {
+    const fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            reserved: 0,
+        }
+    }
+
+    /// Sweep on the calling thread, without blocking on any child.
+    fn sweep(&mut self) {
+        #[cfg(test)]
+        if held_by_another_test() {
+            return;
+        }
+        sweep_children(&mut self.pending);
+    }
+
+    fn try_reserve(&mut self, limit: usize) -> Result<()> {
+        let (pending, reserved) = (self.pending.len(), self.reserved);
+        ensure!(
+            pending.saturating_add(reserved) < limit,
+            "refusing to spawn Darwin VM helper with {pending} unreaped helpers pending cleanup \
+             and {reserved} slots reserved"
+        );
+        self.reserved += 1;
+        Ok(())
+    }
+}
+
+/// One reserved place in the reaper queue, released on drop.
+struct ReaperSlot {
+    /// Cleared once the reservation has become a queue entry.
+    active: bool,
+}
+
+impl Drop for ReaperSlot {
+    fn drop(&mut self) {
+        if self.active {
+            let mut queue = reaper_queue();
+            queue.reserved = queue.reserved.saturating_sub(1);
+        }
+    }
+}
+
+static REAPER_QUEUE: Mutex<ReaperQueue> = Mutex::new(ReaperQueue::new());
 /// Wakes the reaper thread when a child is queued.
 static REAPER_WAKE: Condvar = Condvar::new();
 /// Set once the single, process-lifetime reaper thread has started.
@@ -77,8 +131,8 @@ static REAPER_STARTED: Mutex<bool> = Mutex::new(false);
 #[cfg(test)]
 static SWEEP_OWNER: Mutex<Option<thread::ThreadId>> = Mutex::new(None);
 
-fn pending_reapers() -> MutexGuard<'static, Vec<OwnedHelperProcess>> {
-    PENDING_REAPERS.lock().unwrap_or_else(|e| e.into_inner())
+fn reaper_queue() -> MutexGuard<'static, ReaperQueue> {
+    REAPER_QUEUE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -95,27 +149,16 @@ fn is_ownership_lost(error: &io::Error) -> bool {
 
 /// Sweep the queue on the calling thread, without blocking on any child.
 fn sweep_pending_reapers() {
-    let mut pending = pending_reapers();
-    #[cfg(test)]
-    if held_by_another_test() {
-        return;
-    }
-    sweep_children(&mut pending);
-}
-
-fn admit_spawn(pending: usize) -> Result<()> {
-    ensure!(
-        pending < MAX_PENDING_REAPERS,
-        "refusing to spawn Darwin VM helper while {pending} unreaped helpers remain pending cleanup"
-    );
-    Ok(())
+    reaper_queue().sweep();
 }
 
 /// A queued child is never abandoned, so the queue is bounded by refusing to
-/// spawn while it is full.
-fn ensure_pending_reaper_capacity() -> Result<()> {
-    sweep_pending_reapers();
-    admit_spawn(pending_reapers().len())
+/// spawn once every slot is taken.
+fn reserve_reaper_slot() -> Result<ReaperSlot> {
+    let mut queue = reaper_queue();
+    queue.sweep();
+    queue.try_reserve(MAX_PENDING_REAPERS)?;
+    Ok(ReaperSlot { active: true })
 }
 
 /// Reap whatever is ready and `SIGKILL` the rest. Children whose ownership is
@@ -149,15 +192,15 @@ fn spawn_reaper_thread() -> io::Result<()> {
 
 /// Park while the queue is empty, and sweep periodically while it is not.
 fn run_reaper() {
-    let mut pending = pending_reapers();
+    let mut queue = reaper_queue();
     loop {
-        sweep_children(&mut pending);
+        sweep_children(&mut queue.pending);
         // Waiting releases the lock atomically, so no notification is missed.
-        pending = if pending.is_empty() {
-            REAPER_WAKE.wait(pending).unwrap_or_else(|e| e.into_inner())
+        queue = if queue.pending.is_empty() {
+            REAPER_WAKE.wait(queue).unwrap_or_else(|e| e.into_inner())
         } else {
             REAPER_WAKE
-                .wait_timeout(pending, REAPER_SWEEP_INTERVAL)
+                .wait_timeout(queue, REAPER_SWEEP_INTERVAL)
                 .unwrap_or_else(|e| e.into_inner())
                 .0
         };
@@ -166,8 +209,16 @@ fn run_reaper() {
 
 /// Give an unreaped child to the reaper thread, which was started before the
 /// child was spawned.
-fn handoff_unreaped_process(process: OwnedHelperProcess) {
-    pending_reapers().push(process);
+fn handoff_unreaped_process(mut process: OwnedHelperProcess) {
+    // Taken out first, as dropping an active slot locks the queue.
+    let slot = process.reaper_slot.take();
+    let mut queue = reaper_queue();
+    if let Some(mut slot) = slot {
+        // The reservation becomes the queue entry under one lock.
+        slot.active = false;
+        queue.reserved = queue.reserved.saturating_sub(1);
+    }
+    queue.pending.push(process);
     REAPER_WAKE.notify_one();
 }
 
@@ -530,18 +581,22 @@ fn has_live_group_members(pgid: libc::pid_t) -> io::Result<bool> {
 fn has_live_group_members(pgid: libc::pid_t) -> io::Result<bool> {
     // SAFETY: `geteuid` has no preconditions.
     let own_uid = unsafe { libc::geteuid() };
-    scan_proc_for_live_group_members(std::path::Path::new("/proc"), pgid, own_uid)
+    scan_proc_for_live_group_members(std::path::Path::new("/proc"), pgid, pgid, own_uid)
 }
 
 /// `Ok(false)` only after every process under `proc_root` that could belong to
-/// this user's group was read and none was a live member.
+/// the group was read and none was a live member. The unreaped leader must be
+/// among those read, or the view is incomplete and the scan fails.
 #[cfg(any(target_os = "linux", test))]
 fn scan_proc_for_live_group_members(
     proc_root: &std::path::Path,
+    leader_pid: libc::pid_t,
     pgid: libc::pid_t,
     own_uid: u32,
 ) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
+    let leader_name = leader_pid.to_string();
+    let mut saw_leader = false;
     for entry in std::fs::read_dir(proc_root)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -551,42 +606,47 @@ fn scan_proc_for_live_group_members(
         }
         match std::fs::read(entry.path().join("stat")) {
             Ok(stat) => {
-                if is_live_group_member(&String::from_utf8_lossy(&stat), pgid) {
+                if is_live_group_member(&String::from_utf8_lossy(&stat), pgid)? {
                     return Ok(true);
                 }
+                saw_leader |= name == leader_name.as_bytes();
             }
             // The process vanished during the scan.
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound
                     || error.raw_os_error() == Some(libc::ESRCH) => {}
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            // Under `no_new_privs`, an unprivileged helper's descendants keep
+            // this user. A root helper's descendants may run as anyone.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && own_uid != 0 => {
                 match entry.metadata() {
-                    // Another user's process cannot be in the helper's group.
                     Ok(metadata) if metadata.uid() != own_uid => {}
-                    Err(gone) if gone.kind() == io::ErrorKind::NotFound => {}
-                    Ok(_) | Err(_) => return Err(error),
+                    _ => return Err(error),
                 }
             }
             Err(error) => return Err(error),
         }
+    }
+    if !saw_leader {
+        return Err(io::Error::other("helper leader not visible in /proc"));
     }
     Ok(false)
 }
 
 /// Parse `/proc/<pid>/stat`, whose command name may hold spaces and parentheses.
 #[cfg(any(target_os = "linux", test))]
-fn is_live_group_member(stat: &str, pgid: libc::pid_t) -> bool {
-    let Some((_, fields)) = stat.rsplit_once(')') else {
-        return false;
+fn is_live_group_member(stat: &str, pgid: libc::pid_t) -> io::Result<bool> {
+    let parsed = stat.rsplit_once(')').and_then(|(_, fields)| {
+        let mut fields = fields.split_ascii_whitespace();
+        let state = fields.next()?;
+        let group: libc::pid_t = fields.nth(1)?.parse().ok()?;
+        let threads: u32 = fields.nth(14)?.parse().ok()?;
+        Some((state, group, threads))
+    });
+    let Some((state, group, threads)) = parsed else {
+        return Err(io::Error::other("malformed /proc stat"));
     };
-    let mut fields = fields.split_ascii_whitespace();
-    let state = fields.next();
-    if fields.nth(1).and_then(|field| field.parse().ok()) != Some(pgid) {
-        return false;
-    }
     // A zombie leader may still have other threads holding files open.
-    let threads = fields.nth(14).and_then(|field| field.parse::<u32>().ok());
-    !matches!(state, Some("Z" | "X" | "x")) || threads.is_some_and(|threads| threads > 1)
+    Ok(group == pgid && (!matches!(state, "Z" | "X" | "x") || threads > 1))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -692,6 +752,26 @@ fn kill_group_without_waitid(
     }
 }
 
+/// Set `no_new_privs` in the child before it executes. It is inherited by every
+/// descendant and cannot be cleared, so setuid, setgid and file capabilities
+/// cannot move an unprivileged helper tree to other credentials.
+#[cfg(target_os = "linux")]
+fn forbid_new_privileges(command: &mut Command) {
+    let hook = || {
+        let (enable, unused): (libc::c_ulong, libc::c_ulong) = (1, 0);
+        // SAFETY: this operation takes only integer arguments.
+        let result =
+            unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, enable, unused, unused, unused) };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    // SAFETY: between fork and exec the hook only makes a system call and reads
+    // `errno`, without allocating or locking.
+    unsafe { command.pre_exec(hook) };
+}
+
 /// An unreaped helper, spawned leading its own process group. Ownership is verified
 /// before anything is signalled or reaped; `ECHILD` from any method means it is
 /// permanently lost.
@@ -701,13 +781,17 @@ struct OwnedHelperProcess {
     pid: libc::pid_t,
     /// `None` only while discarding a child that could not be bound.
     handle: Option<ProcessHandle>,
+    /// `None` once handed to the reaper queue.
+    reaper_slot: Option<ReaperSlot>,
 }
 
 impl OwnedHelperProcess {
     fn spawn(command: &mut Command) -> Result<Self> {
         ensure_exclusive_reaping_supported()?;
         ensure_process_capabilities_supported()?;
-        ensure_pending_reaper_capacity()?;
+        let reaper_slot = reserve_reaper_slot()?;
+        #[cfg(target_os = "linux")]
+        forbid_new_privileges(command);
         let child = command
             .process_group(0)
             .spawn()
@@ -721,6 +805,7 @@ impl OwnedHelperProcess {
             child,
             pid,
             handle: None,
+            reaper_slot: Some(reaper_slot),
         };
         process.bind_handle(ProcessHandle::bind)
     }
@@ -974,10 +1059,10 @@ impl EventMessage {
 /// elsewhere, for example with `waitpid(-1)`.
 ///
 /// Descendants that leave the group, through `setsid` or `setpgid`, are not
-/// contained.
+/// contained. On Linux the helper and its descendants run with `no_new_privs`.
 pub struct HelperProcessHypervisor {
     /// `None` once the child is reaped, once ownership of it is lost, or once
-    /// `Drop` has moved it to `PENDING_REAPERS`.
+    /// `Drop` has moved it to the reaper queue.
     process: Option<OwnedHelperProcess>,
     pid: u32,
     events: Receiver<EventMessage>,
@@ -1827,7 +1912,11 @@ while True:
             handoff_unreaped_process(process);
             // Shorter than the child's lifetime, so it must have been killed.
             let deadline = Instant::now() + Duration::from_secs(4);
-            while pending_reapers().iter().any(|held| held.child.id() == pid) {
+            while reaper_queue()
+                .pending
+                .iter()
+                .any(|held| held.child.id() == pid)
+            {
                 assert!(Instant::now() < deadline, "the child was not reaped");
                 thread::sleep(EXIT_POLL_INTERVAL);
             }
@@ -2254,6 +2343,7 @@ while True:
                 child,
                 pid,
                 handle: None,
+                reaper_slot: Some(reserve_reaper_slot()?),
             })
         };
         let lost = |error: anyhow::Error| {
@@ -2284,56 +2374,163 @@ while True:
     }
 
     #[test]
-    fn spawn_fails_closed_when_pending_reaper_queue_is_full() {
-        assert!(admit_spawn(MAX_PENDING_REAPERS - 1).is_ok());
-        for pending in [MAX_PENDING_REAPERS, MAX_PENDING_REAPERS + 1] {
-            assert!(admit_spawn(pending)
-                .is_err_and(|error| error.to_string().contains("refusing to spawn")));
-        }
+    fn reaper_queue_bounds_concurrent_reservations() {
+        let mut queue = ReaperQueue::new();
+        assert!(queue.try_reserve(2).is_ok());
+        assert!(queue.try_reserve(2).is_ok());
+        assert!(queue
+            .try_reserve(2)
+            .is_err_and(|error| error.to_string().contains("refusing to spawn")));
+        assert_eq!(queue.reserved, 2);
     }
 
     #[test]
-    fn proc_group_scan_fails_closed_on_missing_root_and_unreadable_own_stat() -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
+    fn spawn_enforces_pending_reaper_reservation_limit() -> Result<()> {
+        // Filling the process-wide queue would fail concurrently running tests,
+        // so this test reruns itself alone in a child process.
+        const ISOLATED: &str = "HELPER_REAPER_LIMIT_ISOLATED";
+        if std::env::var_os(ISOLATED).is_none() {
+            let (_, module) = module_path!().split_once("::").context("module path")?;
+            let name = format!("{module}::spawn_enforces_pending_reaper_reservation_limit");
+            let output = Command::new(std::env::current_exe()?)
+                .args([name.as_str(), "--exact", "--test-threads=1"])
+                .env(ISOLATED, "1")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let occupancy = || {
+            let queue = reaper_queue();
+            (queue.pending.len(), queue.reserved)
+        };
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("spawned");
+        let mut slots = (0..MAX_PENDING_REAPERS)
+            .map(|_| reserve_reaper_slot())
+            .collect::<Result<Vec<_>>>()?;
+        assert!(
+            OwnedHelperProcess::spawn(Command::new("touch").arg(&marker))
+                .is_err_and(|error| error.to_string().contains("refusing to spawn"))
+        );
+        assert!(!marker.try_exists()?);
+
+        slots.pop();
+        let process = OwnedHelperProcess::spawn(Command::new("sleep").arg("5"))?;
+        let pid = process.child.id();
+        assert_eq!(occupancy(), (0, MAX_PENDING_REAPERS));
+        assert!(reserve_reaper_slot().is_err());
+
+        // A handoff moves the slot into the queue without freeing it.
+        handoff_unreaped_process(process);
+        assert_eq!(occupancy(), (1, MAX_PENDING_REAPERS - 1));
+
+        // Reserving sweeps, which frees the slot once the child is reaped.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let slot = loop {
+            match reserve_reaper_slot() {
+                Ok(slot) => break slot,
+                Err(error) => ensure!(Instant::now() < deadline, "no slot freed: {error}"),
+            }
+            thread::sleep(EXIT_POLL_INTERVAL);
+        };
+        assert_reaped(pid);
+        assert_eq!(occupancy(), (0, MAX_PENDING_REAPERS));
+
+        drop((slot, slots));
+        assert_eq!(occupancy(), (0, 0));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawned_helper_cannot_gain_privileges() -> Result<()> {
+        let process = OwnedHelperProcess::spawn(Command::new("sleep").arg("5"))?;
+        let status = fs::read_to_string(format!("/proc/{}/status", process.pid))?;
+        assert!(status
+            .lines()
+            .any(|line| line.split_whitespace().eq(["NoNewPrivs:", "1"])));
+        process.discard();
+        Ok(())
+    }
+
+    /// A `/proc/<pid>/stat` line in process group 7.
+    fn group_stat(pid: u32, state: &str) -> String {
+        format!("{pid} (a) {state} 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5")
+    }
+
+    #[test]
+    fn proc_group_scan_requires_a_visible_leader() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
-        let own_uid = fs::metadata(root)?.uid();
-        let scan = |root: &Path| scan_proc_for_live_group_members(root, 7, own_uid);
+        let scan = |root: &Path| scan_proc_for_live_group_members(root, 7, 7, 501);
         assert!(scan(&root.join("missing")).is_err());
 
         // A vanished process and a non-process entry are both skipped.
         fs::create_dir(root.join("8"))?;
         fs::create_dir(root.join("self"))?;
         fs::create_dir(root.join("9"))?;
-        let stat = root.join("9/stat");
-        fs::write(&stat, "9 (a) Z 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5")?;
+        fs::write(root.join("9/stat"), group_stat(9, "Z"))?;
+        assert!(scan(root).is_err_and(|error| error.to_string().contains("leader not visible")));
+
+        fs::create_dir(root.join("7"))?;
+        fs::write(root.join("7/stat"), group_stat(7, "Z"))?;
         assert!(!scan(root)?);
-        fs::write(&stat, "9 (a) S 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5")?;
+
+        fs::write(root.join("9/stat"), group_stat(9, "S"))?;
         assert!(scan(root)?);
 
-        fs::set_permissions(&stat, fs::Permissions::from_mode(0o000))?;
-        // A privileged user reads the file regardless of its mode.
-        if fs::read(&stat).is_err() {
-            assert!(scan(root).is_err());
-            let other_uid = own_uid.wrapping_add(1);
-            assert!(!scan_proc_for_live_group_members(root, 7, other_uid)?);
-        }
-        // Any other read failure also fails closed.
-        fs::remove_file(&stat)?;
-        fs::create_dir(&stat)?;
+        fs::write(root.join("9/stat"), "9 (truncated")?;
         assert!(scan(root).is_err());
         Ok(())
     }
 
     #[test]
-    fn proc_stat_reports_only_unfinished_group_members() {
+    fn proc_group_scan_fails_closed_on_unreadable_stat() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let own_uid = fs::metadata(root)?.uid();
+        let scan = |uid: u32| scan_proc_for_live_group_members(root, 7, 7, uid);
+        fs::create_dir(root.join("7"))?;
+        fs::write(root.join("7/stat"), group_stat(7, "Z"))?;
+        fs::create_dir(root.join("9"))?;
+        let stat = root.join("9/stat");
+        fs::write(&stat, group_stat(9, "S"))?;
+
+        fs::set_permissions(&stat, fs::Permissions::from_mode(0o000))?;
+        // A privileged user reads the file regardless of its mode.
+        if fs::read(&stat).is_err() {
+            assert!(scan(own_uid).is_err());
+            // Another user's process is skipped, but never by a root supervisor.
+            assert!(!scan(own_uid.wrapping_add(1))?);
+            assert!(scan(0).is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied));
+        }
+        // Any other read failure also fails closed.
+        fs::remove_file(&stat)?;
+        fs::create_dir(&stat)?;
+        assert!(scan(own_uid).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn proc_stat_reports_only_unfinished_group_members() -> Result<()> {
         let stat = |state: &str, pgrp: u32, threads: u32| {
             format!("9 (a) b) {state} 1 {pgrp} 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 5")
         };
-        assert!(is_live_group_member(&stat("S", 7, 1), 7));
-        assert!(is_live_group_member(&stat("Z", 7, 2), 7));
-        assert!(!is_live_group_member(&stat("Z", 7, 1), 7));
-        assert!(!is_live_group_member(&stat("S", 8, 1), 7));
+        assert!(is_live_group_member(&stat("S", 7, 1), 7)?);
+        assert!(is_live_group_member(&stat("Z", 7, 2), 7)?);
+        assert!(!is_live_group_member(&stat("Z", 7, 1), 7)?);
+        assert!(!is_live_group_member(&stat("S", 8, 1), 7)?);
+        for malformed in ["", "9 (a", "9 (a) S 1", "9 (a) S 1 x", "9 (a) Z 1 7 7"] {
+            assert!(is_live_group_member(malformed, 7).is_err(), "{malformed:?}");
+        }
+        Ok(())
     }
 
     #[test]
