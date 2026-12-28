@@ -333,6 +333,33 @@ fn strip_probe_exit_prefix(normalized: &str) -> &str {
 
 fn is_no_distributions_diagnostic(normalized: &str) -> bool {
     let body = strip_probe_exit_prefix(normalized);
+    let has_conflict =
+        body.contains("0x") || body.contains("access denied") || body.contains("e_accessdenied");
+    if has_conflict {
+        return false;
+    }
+
+    let mut saw_error_code = false;
+    for marker in ["error code:", "エラー コード:"] {
+        let mut rest = body;
+        while let Some(idx) = rest.find(marker) {
+            saw_error_code = true;
+            let after = rest[idx + marker.len()..].trim_start();
+            let code = after.split_whitespace().next().unwrap_or("");
+            if !matches!(
+                code,
+                "wsl/wsl_e_default_distro_not_found" | "wsl_e_default_distro_not_found"
+            ) {
+                return false;
+            }
+            rest = after;
+        }
+    }
+    if saw_error_code {
+        return body.ends_with("wsl/wsl_e_default_distro_not_found")
+            || body.ends_with("wsl_e_default_distro_not_found");
+    }
+
     matches!(
         body,
         "no installed distributions"
@@ -340,8 +367,6 @@ fn is_no_distributions_diagnostic(normalized: &str) -> bool {
             | "linux 用 windows サブシステムにインストールされているディストリビューションはありません"
             | "wsl/wsl_e_default_distro_not_found"
             | "wsl_e_default_distro_not_found"
-            | "error code: wsl/wsl_e_default_distro_not_found"
-            | "error code: wsl_e_default_distro_not_found"
     ) || body.starts_with("windows subsystem for linux has no installed distributions.")
         || body.starts_with(
             "linux 用 windows サブシステムにインストールされているディストリビューションはありません。",
@@ -1409,6 +1434,26 @@ mod tests {
             "Error code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND"
         )
         .is_ok());
+        assert!(ManagedDistroInventory::from_no_distributions_diagnostic(
+            "既定のディストリビューションが見つかりません。 Error code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND"
+        )
+        .is_ok());
+        assert!(ManagedDistroInventory::from_no_distributions_diagnostic(
+            "Windows Subsystem for Linux has no installed distributions. Error code: Wsl/E_ACCESSDENIED"
+        )
+        .is_err());
+        assert_eq!(
+            WslOnboardingStatus::for_wsl(WslPrerequisiteProbe::Failed(
+                "既定のディストリビューションが見つかりません。 Error code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND"
+            )),
+            WslOnboardingStatus::WslInstalled
+        );
+        assert_eq!(
+            WslOnboardingStatus::for_wsl(WslPrerequisiteProbe::Failed(
+                "Windows Subsystem for Linux has no installed distributions. Error code: Wsl/E_ACCESSDENIED"
+            )),
+            WslOnboardingStatus::WslProbeFailed
+        );
         assert_eq!(
             WslOnboardingStatus::for_wsl(WslPrerequisiteProbe::Failed(
                 "Error code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND"
