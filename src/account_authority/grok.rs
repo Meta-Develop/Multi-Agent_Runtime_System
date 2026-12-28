@@ -1705,6 +1705,12 @@ mod tests {
 
         select_launch_account(&fixture.registry, &fixture.adapter, "account-b")
             .map_err(map_cam_error)?;
+        // Pin account-b so the switch from account-a to account-b represents an
+        // explicit operator pin; under default Auto policy both complete accounts
+        // are valid candidates and run A would legitimately promote account-a.
+        SelectionPolicyStore::load(&fixture.data_dir)
+            .and_then(|mut store| store.set_pinned(GROK_CLI_PROVIDER_ID, "account-b"))
+            .map_err(|error| anyhow!("{error}"))?;
         let frozen_b = frozen_from_registry(&fixture.registry, true);
         let listen_registry = StoredAccountRegistry::new(fixture.registry.metadata_path());
         let (_socket_dir, socket_path, _server) = serve_registry_on_socket(listen_registry);
@@ -1743,6 +1749,7 @@ mod tests {
                 assert!(
                     message.contains("is stale")
                         || message.contains("is not the selected account")
+                        || message.contains("is not the account pinned")
                         || message.contains("does not match"),
                     "unexpected refusal: {message}"
                 );
