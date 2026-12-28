@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail when a consuming Cargo.lock is incompatible with account-manager/core."""
+"""Fail when a consuming Cargo.lock is incompatible with crates/account-manager."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Mapping, Sequence
 
 
 CORE_PACKAGE = "coding-agent-manager"
-CORE_MANIFEST = Path("account-manager/core/Cargo.toml")
+CORE_MANIFEST = Path("crates/account-manager/Cargo.toml")
 
 
 @dataclass(frozen=True)
@@ -27,8 +27,8 @@ CONSUMERS = (
     Consumer("root workspace", Path("Cargo.lock"), ()),
     Consumer(
         "desktop workspace",
-        Path("account-manager/src-tauri/Cargo.lock"),
-        ("--manifest-path", "account-manager/src-tauri/Cargo.toml"),
+        Path("apps/desktop/src-tauri/Cargo.lock"),
+        ("--manifest-path", "apps/desktop/src-tauri/Cargo.toml"),
     ),
 )
 

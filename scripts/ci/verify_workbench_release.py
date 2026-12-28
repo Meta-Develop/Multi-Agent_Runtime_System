@@ -5,8 +5,8 @@ Fail-closed stdlib-only verifier covering:
 - Version parity across all synchronized MARS Desktop / coding-agent-manager files
   (manifests, lockfiles, Tauri config, cargo-deny policy, Nix wrapper, optional tag
   and CHANGELOG release heading).
-- Headless relay container (`account-manager/Dockerfile` and
-  `account-manager/Dockerfile.dockerignore`) build-input completeness, toolchain pin,
+- Headless relay container (`apps/desktop/Dockerfile` and
+  `apps/desktop/Dockerfile.dockerignore`) build-input completeness, toolchain pin,
   non-root runtime user, and no-baked-secrets invariants.
 - Deterministic `SHA256SUMS.txt` generation and fail-closed verification with
   O_NOFOLLOW descriptor traversal, symlink/traversal/duplicate refusal, and directory
@@ -174,10 +174,10 @@ def check_versions(
     require_changelog: bool = False,
 ) -> dict[str, Any]:
     """Verify synchronized version parity across all MARS Desktop files."""
-    am_dir = repo_root / "account-manager"
+    am_dir = repo_root / "apps" / "desktop"
     pkg_json = _read_json(am_dir / "package.json")
     pkg_lock = _read_json(am_dir / "package-lock.json")
-    core_toml = _read_toml(am_dir / "core" / "Cargo.toml")
+    core_toml = _read_toml(repo_root / "crates" / "account-manager" / "Cargo.toml")
     tauri_toml = _read_toml(am_dir / "src-tauri" / "Cargo.toml")
     tauri_conf = _read_json(am_dir / "src-tauri" / "tauri.conf.json")
     deny_toml = _read_toml(am_dir / "src-tauri" / "deny.toml")
@@ -185,12 +185,12 @@ def check_versions(
     try:
         nix_text = (am_dir / "nix" / "package.nix").read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
-        raise VerificationError(f"failed to read account-manager/nix/package.nix: {exc}") from exc
+        raise VerificationError(f"failed to read apps/desktop/nix/package.nix: {exc}") from exc
 
     nix_matches = NIX_VERSION_RE.findall(nix_text)
     if len(nix_matches) != 1:
         raise VerificationError(
-            f"account-manager/nix/package.nix must declare exactly one version attribute (found {nix_matches!r})"
+            f"apps/desktop/nix/package.nix must declare exactly one version attribute (found {nix_matches!r})"
         )
 
     root_lock_core = _extract_lock_versions(repo_root / "Cargo.lock", "coding-agent-manager")
@@ -204,16 +204,16 @@ def check_versions(
     desktop_lock_app = _extract_lock_versions(desktop_lock, "coding-agent-manager-desktop")
     if len(desktop_lock_core) != 1:
         raise VerificationError(
-            f"account-manager/src-tauri/Cargo.lock must contain exactly one coding-agent-manager entry (found {desktop_lock_core!r})"
+            f"apps/desktop/src-tauri/Cargo.lock must contain exactly one coding-agent-manager entry (found {desktop_lock_core!r})"
         )
     if len(desktop_lock_app) != 1:
         raise VerificationError(
-            f"account-manager/src-tauri/Cargo.lock must contain exactly one coding-agent-manager-desktop entry (found {desktop_lock_app!r})"
+            f"apps/desktop/src-tauri/Cargo.lock must contain exactly one coding-agent-manager-desktop entry (found {desktop_lock_app!r})"
         )
 
     exceptions = deny_toml.get("licenses", {}).get("exceptions", [])
     if not isinstance(exceptions, list):
-        raise VerificationError("account-manager/src-tauri/deny.toml licenses.exceptions must be a list")
+        raise VerificationError("apps/desktop/src-tauri/deny.toml licenses.exceptions must be a list")
 
     deny_core = [
         entry["crate"].split("@", 1)[1]
@@ -231,37 +231,37 @@ def check_versions(
     ]
     if len(deny_core) != 1:
         raise VerificationError(
-            f"account-manager/src-tauri/deny.toml must pin exactly one coding-agent-manager@<version> exception (found {deny_core!r})"
+            f"apps/desktop/src-tauri/deny.toml must pin exactly one coding-agent-manager@<version> exception (found {deny_core!r})"
         )
     if len(deny_desktop) != 1:
         raise VerificationError(
-            f"account-manager/src-tauri/deny.toml must pin exactly one coding-agent-manager-desktop@<version> exception (found {deny_desktop!r})"
+            f"apps/desktop/src-tauri/deny.toml must pin exactly one coding-agent-manager-desktop@<version> exception (found {deny_desktop!r})"
         )
 
     lock_root_pkg = pkg_lock.get("packages", {}).get("", {})
     if not isinstance(lock_root_pkg, dict):
-        raise VerificationError("account-manager/package-lock.json missing packages[''] entry")
+        raise VerificationError("apps/desktop/package-lock.json missing packages[''] entry")
 
     core_dep = tauri_toml.get("dependencies", {}).get("coding_agent_manager_core", {})
     if not isinstance(core_dep, dict) or not isinstance(core_dep.get("version"), str):
         raise VerificationError(
-            "account-manager/src-tauri/Cargo.toml missing dependencies.coding_agent_manager_core.version"
+            "apps/desktop/src-tauri/Cargo.toml missing dependencies.coding_agent_manager_core.version"
         )
 
     sources = {
-        "account-manager/package.json": pkg_json.get("version"),
-        "account-manager/package-lock.json (top-level)": pkg_lock.get("version"),
-        "account-manager/package-lock.json (packages[''])": lock_root_pkg.get("version"),
-        "account-manager/core/Cargo.toml": core_toml.get("package", {}).get("version"),
-        "account-manager/src-tauri/Cargo.toml": tauri_toml.get("package", {}).get("version"),
-        "account-manager/src-tauri/Cargo.toml (core dep)": core_dep.get("version"),
-        "account-manager/src-tauri/tauri.conf.json": tauri_conf.get("version"),
-        "account-manager/src-tauri/deny.toml (core)": deny_core[0],
-        "account-manager/src-tauri/deny.toml (desktop)": deny_desktop[0],
-        "account-manager/nix/package.nix": nix_matches[0],
+        "apps/desktop/package.json": pkg_json.get("version"),
+        "apps/desktop/package-lock.json (top-level)": pkg_lock.get("version"),
+        "apps/desktop/package-lock.json (packages[''])": lock_root_pkg.get("version"),
+        "crates/account-manager/Cargo.toml": core_toml.get("package", {}).get("version"),
+        "apps/desktop/src-tauri/Cargo.toml": tauri_toml.get("package", {}).get("version"),
+        "apps/desktop/src-tauri/Cargo.toml (core dep)": core_dep.get("version"),
+        "apps/desktop/src-tauri/tauri.conf.json": tauri_conf.get("version"),
+        "apps/desktop/src-tauri/deny.toml (core)": deny_core[0],
+        "apps/desktop/src-tauri/deny.toml (desktop)": deny_desktop[0],
+        "apps/desktop/nix/package.nix": nix_matches[0],
         "Cargo.lock (coding-agent-manager)": root_lock_core[0],
-        "account-manager/src-tauri/Cargo.lock (coding-agent-manager)": desktop_lock_core[0],
-        "account-manager/src-tauri/Cargo.lock (coding-agent-manager-desktop)": desktop_lock_app[0],
+        "apps/desktop/src-tauri/Cargo.lock (coding-agent-manager)": desktop_lock_core[0],
+        "apps/desktop/src-tauri/Cargo.lock (coding-agent-manager-desktop)": desktop_lock_app[0],
     }
 
     validated: dict[str, str] = {}
@@ -491,7 +491,7 @@ def _is_valid_non_root_user_spec(spec: str) -> bool:
 
 def check_dockerfile(repo_root: pathlib.Path) -> dict[str, Any]:
     """Verify headless relay Dockerfile and .dockerignore packaging/security invariants."""
-    am_dir = repo_root / "account-manager"
+    am_dir = repo_root / "apps" / "desktop"
     dockerfile_path = am_dir / "Dockerfile"
     dockerignore_path = am_dir / "Dockerfile.dockerignore"
     toolchain_path = am_dir / "rust-toolchain.toml"
@@ -520,7 +520,7 @@ def check_dockerfile(repo_root: pathlib.Path) -> dict[str, Any]:
     ]
     if not ignore_lines or ignore_lines[0] != "*":
         raise VerificationError(
-            "account-manager/Dockerfile.dockerignore must start with deny-all `*` rule"
+            "apps/desktop/Dockerfile.dockerignore must start with deny-all `*` rule"
         )
     for line in ignore_lines[1:]:
         if line.startswith("!"):
@@ -627,7 +627,7 @@ def check_dockerfile(repo_root: pathlib.Path) -> dict[str, Any]:
 
     joined_builder_runs = "\n".join(builder_runs)
     for required_flag in (
-        "--manifest-path account-manager/core/Cargo.toml",
+        "--manifest-path crates/account-manager/Cargo.toml",
         "--locked",
         "--release",
         "--bin cam-relay",
@@ -1246,7 +1246,7 @@ def check_workflow(repo_root: pathlib.Path) -> dict[str, Any]:
         "verify-checksums",
         "APPLE_",
         "TAURI_SIGNING_",
-        "account-manager/Dockerfile",
+        "apps/desktop/Dockerfile",
     ):
         if required_token not in release_text:
             raise VerificationError(
@@ -1300,10 +1300,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument(
         "--require-changelog",
         action="store_true",
-        help="Require a dated, non-empty section in account-manager/CHANGELOG.md.",
+        help="Require a dated, non-empty section in apps/desktop/CHANGELOG.md.",
     )
 
-    sub.add_parser("check-dockerfile", help="Verify account-manager/Dockerfile security & completeness.")
+    sub.add_parser("check-dockerfile", help="Verify apps/desktop/Dockerfile security & completeness.")
     sub.add_parser("check-workflow", help="Verify account-manager release workflow supply-chain guards.")
 
     p_all = sub.add_parser("check-all", help="Run versions, Dockerfile, and workflow checks.")
@@ -1311,7 +1311,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_all.add_argument(
         "--require-changelog",
         action="store_true",
-        help="Require a dated, non-empty section in account-manager/CHANGELOG.md.",
+        help="Require a dated, non-empty section in apps/desktop/CHANGELOG.md.",
     )
 
     p_gen = sub.add_parser("generate-checksums", help="Generate deterministic SHA256SUMS.txt.")

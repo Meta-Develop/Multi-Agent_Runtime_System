@@ -8,7 +8,7 @@ or three-task pilot cannot establish superiority, production economics or a
 named default. Reports always retain those restrictions, including for real runs.
 
 The contract follows [the evaluation guidance](reference/DEVELOPMENT_AND_EVALUATION.md#provisional-model-mix-evaluation-fixtures),
-[`src/evaluation.rs`](../src/evaluation.rs), the
+[`crates/mars/src/evaluation.rs`](../crates/mars/src/evaluation.rs), the
 [operator quickstart](OPERATOR_QUICKSTART.md),
 [pricing guidance](OPERATOR_PRICING.md) and
 [qualification evidence rules](qualification/README.md).
@@ -26,7 +26,7 @@ native admission, containment, review or publication gates.
 
 ## Freeze the matrix before either arm starts
 
-[`examples/workbench-evaluation-plan.json`](../examples/workbench-evaluation-plan.json)
+[`docs/examples/workbench-evaluation-plan.json`](examples/workbench-evaluation-plan.json)
 is the concrete machine-readable matrix. Its full base commit is
 `eb65786a6810091869b180829ca11b4044ce8857`. Each arm gets the exact registered
 prompt, acceptance argv, quality criteria and file scope from that document.
@@ -89,13 +89,13 @@ outside evaluated checkouts:
 ```bash
 python3 scripts/workbench/workbench-evaluation.py --help
 python3 scripts/workbench/workbench-evaluation.py validate \
-  examples/workbench-evaluation-plan.json \
+  docs/examples/workbench-evaluation-plan.json \
   --repo /path/to/repo-containing-base-snapshot
 python3 -m unittest scripts.tests.test_workbench_evaluation -v
 
 # With no run indices this deliberately returns 1: all six cells are missing.
 python3 scripts/workbench/workbench-evaluation.py report \
-  examples/workbench-evaluation-plan.json \
+  docs/examples/workbench-evaluation-plan.json \
   --repo /path/to/repo-containing-base-snapshot
 ```
 
@@ -151,11 +151,11 @@ absolute paths for your own evidence location and evaluated checkout:
 
 ```bash
 python3 scripts/workbench/workbench-evaluation.py snapshot \
-  examples/workbench-evaluation-plan.json --repo /path/to/mars-checkout \
+  docs/examples/workbench-evaluation-plan.json --repo /path/to/mars-checkout \
   --task strict-version-core --product mars --repetition 1 \
   --output /path/to/evidence/mars-start.json
 python3 scripts/workbench/workbench-evaluation.py template \
-  examples/workbench-evaluation-plan.json \
+  docs/examples/workbench-evaluation-plan.json \
   --repo /path/to/repo-containing-base-snapshot \
   --task strict-version-core --product mars --repetition 1 \
   --output /path/to/evidence/mars-run.json
@@ -242,10 +242,10 @@ Seal a completed normalized form and report all indices, including failed ones:
 
 ```bash
 python3 scripts/workbench/workbench-evaluation.py record \
-  examples/workbench-evaluation-plan.json /path/to/evidence/mars-run.json \
+  docs/examples/workbench-evaluation-plan.json /path/to/evidence/mars-run.json \
   --repo /path/to/local-object-repository --output /path/to/evidence/mars-index.json
 python3 scripts/workbench/workbench-evaluation.py report \
-  examples/workbench-evaluation-plan.json /path/to/evidence/mars-index.json \
+  docs/examples/workbench-evaluation-plan.json /path/to/evidence/mars-index.json \
   /path/to/evidence/orca-index.json --repo /path/to/local-object-repository
 ```
 
@@ -338,7 +338,7 @@ paid execution was launched. This checked the recorder, not product performance.
 | `template` same cell | 0, unmeasured form created |
 | `report` with no run indices | 1, 0/3 matched pairs; all three cells missing for each product |
 | `record` unfilled form | 2, required evidence absent |
-| `record` existing `tests/fixtures/model_mix_evaluation/runs-v1.json` | 2, incompatible schema refused |
+| `record` existing `crates/mars/tests/fixtures/model_mix_evaluation/runs-v1.json` | 2, incompatible schema refused |
 
 Both product summaries had zero verified attempts and zero independently
 accepted changes; elapsed totals, intervention ratios and cost totals were null.

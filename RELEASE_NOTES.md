@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Reorganized the repository into a standard monorepo layout: the `mars` crate
+  moved to `crates/mars/`, the headless account-manager crate to
+  `crates/account-manager/`, the desktop app to `apps/desktop/`, the Scope UI
+  to `apps/scope-ui/`, examples to `docs/examples/`, and `CONTRIBUTING.md` and
+  `SECURITY.md` to `.github/`. The root `Cargo.toml` is now a virtual
+  workspace manifest; `schemas/` stays at the root so published raw schema URLs
+  keep resolving. Use `cargo install --locked --path crates/mars --bin mars`
+  to install from a checkout.
+
 - Qualified managed writable Antigravity CLI (`agy` `1.6.0`) on 2026-12-26
   from macOS arm64 through Lima `mars-linux` at `5cc00010`. The writable Worker
   uses the bound `journal-append` helper and opt-in private `devpts` for
@@ -214,7 +223,7 @@ CLI name.
 
 This document does not authorize tagging, pushing, publishing a crate, or
 creating a GitHub release. Before any separate release-manager operation, run
-the pinned Nix checks documented in `CONTRIBUTING.md` from a clean working
+the pinned Nix checks documented in `.github/CONTRIBUTING.md` from a clean working
 tree.
 
 ## 0.3.0

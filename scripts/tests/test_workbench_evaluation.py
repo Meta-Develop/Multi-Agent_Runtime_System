@@ -355,7 +355,7 @@ class WorkbenchTests(unittest.TestCase):
             WB.checked_reference(WB.reference(source), self.root, "real")
 
     def test_repository_fixture_only_notice_cannot_support_real_evidence(self):
-        source = SCRIPT.parents[2] / "tests/fixtures/model_mix_evaluation/supervisor-final-execution-v2.json"
+        source = SCRIPT.parents[2] / "crates/mars/tests/fixtures/model_mix_evaluation/supervisor-final-execution-v2.json"
         ref = WB.reference(source)
         self.assertEqual(WB.checked_reference(ref, self.root, "fixture"), source)
         with self.assertRaisesRegex(ValueError, "fixture source"):

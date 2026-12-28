@@ -1,0 +1,83 @@
+[package]
+name = "multi-agent-runtime-system"
+version = "0.4.0"
+edition = "2021"
+rust-version = "1.89"
+description = "MARS CLI — local-first multi-agent runtime system"
+license = "AGPL-3.0-or-later"
+license-file = "../../LICENSE"
+readme = "../../README.md"
+documentation = "https://docs.rs/multi-agent-runtime-system"
+repository = "https://github.com/Meta-Develop/Multi-Agent_Runtime_System"
+keywords = ["orchestration", "agents", "git", "worktree", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = [
+    ".agent/**",
+    ".agents/**",
+    ".mars/**",
+    ".mars-cache/**",
+    "AGENTS.md",
+]
+default-run = "mars"
+autobenches = false
+
+[[bin]]
+name = "mars"
+path = "src/bin/mars.rs"
+
+[[bin]]
+name = "multi-agent-runtime-system"
+path = "src/main.rs"
+
+[[bench]]
+name = "coordination"
+harness = false
+
+[dependencies]
+anyhow = "1.0.103"
+boon = { version = "=0.6.1", default-features = false }
+clap = { version = "4", features = ["derive", "env"] }
+dashmap = "6"
+ed25519-compact = { version = "2", default-features = false }
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
+libc = "0.2"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+syn = { version = "3", features = ["full", "extra-traits"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2.5.9"
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+coding_agent_manager_lib = { path = "../account-manager", package = "coding-agent-manager", version = "0.1.0", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Already used by git2; expose its fixed-buffer decoder for untrusted binary patches.
+libz-sys = { version = "1.1.33", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+base64 = "0.22"
+libc = "0.2"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "rustls"] }
+zeroize = "1.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+criterion = "0.8.2"

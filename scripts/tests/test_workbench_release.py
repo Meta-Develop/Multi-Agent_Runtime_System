@@ -18,26 +18,33 @@ import verify_workbench_release as vwr  # noqa: E402
 
 def _create_minimal_repo_fixture(root: pathlib.Path, version: str = "0.1.0") -> None:
     """Build an isolated minimal repo tree satisfying all verify_workbench_release checks."""
-    am = root / "account-manager"
-    (am / "core" / "src").mkdir(parents=True)
+    am = root / "apps" / "desktop"
+    core = root / "crates" / "account-manager"
+    mars = root / "crates" / "mars"
+    (core / "src").mkdir(parents=True)
     (am / "src-tauri").mkdir(parents=True)
     (am / "nix").mkdir(parents=True)
-    (root / "src" / "bin").mkdir(parents=True)
-    (root / "benches").mkdir(parents=True)
+    (mars / "src" / "bin").mkdir(parents=True)
+    (mars / "benches").mkdir(parents=True)
     (root / ".github" / "workflows").mkdir(parents=True)
 
     (root / "Cargo.toml").write_text(
-        '[workspace]\nmembers = ["account-manager/core"]\n', encoding="utf-8"
+        '[workspace]\nmembers = ["crates/mars", "crates/account-manager"]\n',
+        encoding="utf-8",
     )
     (root / "Cargo.lock").write_text(
         f'[[package]]\nname = "coding-agent-manager"\nversion = "{version}"\n',
         encoding="utf-8",
     )
-    (root / "build.rs").write_text("fn main() {}\n", encoding="utf-8")
-    (root / "src" / "lib.rs").write_text("", encoding="utf-8")
-    (root / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
-    (root / "src" / "bin" / "mars.rs").write_text("fn main() {}\n", encoding="utf-8")
-    (root / "benches" / "coordination.rs").write_text("fn main() {}\n", encoding="utf-8")
+    (mars / "Cargo.toml").write_text(
+        '[package]\nname = "multi-agent-runtime-system"\nversion = "0.0.0"\n',
+        encoding="utf-8",
+    )
+    (mars / "build.rs").write_text("fn main() {}\n", encoding="utf-8")
+    (mars / "src" / "lib.rs").write_text("", encoding="utf-8")
+    (mars / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+    (mars / "src" / "bin" / "mars.rs").write_text("fn main() {}\n", encoding="utf-8")
+    (mars / "benches" / "coordination.rs").write_text("fn main() {}\n", encoding="utf-8")
 
     (am / "rust-toolchain.toml").write_text(
         '[toolchain]\nchannel = "1.94.1"\ncomponents = ["clippy", "rustfmt"]\n',
@@ -60,16 +67,16 @@ def _create_minimal_repo_fixture(root: pathlib.Path, version: str = "0.1.0") -> 
         + "\n",
         encoding="utf-8",
     )
-    (am / "core" / "Cargo.toml").write_text(
+    (core / "Cargo.toml").write_text(
         f'[package]\nname = "coding-agent-manager"\nversion = "{version}"\n',
         encoding="utf-8",
     )
-    (am / "core" / "LICENSE").write_text("GPL-3.0-or-later\n", encoding="utf-8")
-    (am / "core" / "src" / "lib.rs").write_text("", encoding="utf-8")
+    (core / "LICENSE").write_text("GPL-3.0-or-later\n", encoding="utf-8")
+    (core / "src" / "lib.rs").write_text("", encoding="utf-8")
 
     (am / "src-tauri" / "Cargo.toml").write_text(
         f'[package]\nname = "coding-agent-manager-desktop"\nversion = "{version}"\n\n'
-        f'[dependencies]\ncoding_agent_manager_core = {{ package = "coding-agent-manager", path = "../core", version = "{version}" }}\n',
+        f'[dependencies]\ncoding_agent_manager_core = {{ package = "coding-agent-manager", path = "../../../crates/account-manager", version = "{version}" }}\n',
         encoding="utf-8",
     )
     (am / "src-tauri" / "Cargo.lock").write_text(
@@ -97,9 +104,9 @@ def _create_minimal_repo_fixture(root: pathlib.Path, version: str = "0.1.0") -> 
         f"## [{version}] - 2026-12-22\n\n- Added release verification tooling.\n",
         encoding="utf-8",
     )
-    shutil.copyfile(REPO_ROOT / "account-manager" / "Dockerfile", am / "Dockerfile")
+    shutil.copyfile(REPO_ROOT / "apps" / "desktop" / "Dockerfile", am / "Dockerfile")
     shutil.copyfile(
-        REPO_ROOT / "account-manager" / "Dockerfile.dockerignore",
+        REPO_ROOT / "apps" / "desktop" / "Dockerfile.dockerignore",
         am / "Dockerfile.dockerignore",
     )
     shutil.copyfile(
@@ -115,7 +122,7 @@ def _create_minimal_repo_fixture(root: pathlib.Path, version: str = "0.1.0") -> 
 class WorkbenchReleaseVerificationTests(unittest.TestCase):
     def test_live_repository_passes_check_all_cli_under_isolated_python(self) -> None:
         expected_version = json.loads(
-            (REPO_ROOT / "account-manager" / "package.json").read_text(encoding="utf-8")
+            (REPO_ROOT / "apps" / "desktop" / "package.json").read_text(encoding="utf-8")
         )["version"]
         proc = subprocess.run(
             [sys.executable, "-I", "-B", str(SCRIPT_PATH), "--json", "check-all"],
@@ -151,7 +158,7 @@ class WorkbenchReleaseVerificationTests(unittest.TestCase):
                     vwr.check_versions(root, tag=bad_tag)
 
             # Missing changelog section fails closed.
-            (root / "account-manager" / "CHANGELOG.md").write_text(
+            (root / "apps" / "desktop" / "CHANGELOG.md").write_text(
                 "# Changelog\n\n## [Unreleased]\n\n- Pending item.\n",
                 encoding="utf-8",
             )
@@ -159,7 +166,7 @@ class WorkbenchReleaseVerificationTests(unittest.TestCase):
                 vwr.check_versions(root, require_changelog=True)
 
             # Reject "various fixes" placeholder in CHANGELOG.
-            (root / "account-manager" / "CHANGELOG.md").write_text(
+            (root / "apps" / "desktop" / "CHANGELOG.md").write_text(
                 "# Changelog\n\n## [0.2.0] - 2026-12-22\n\n- Various fixes.\n",
                 encoding="utf-8",
             )
@@ -167,7 +174,7 @@ class WorkbenchReleaseVerificationTests(unittest.TestCase):
                 vwr.check_versions(root, require_changelog=True)
 
             # Reject version mismatch in any synchronized file (e.g. nix/package.nix).
-            (root / "account-manager" / "nix" / "package.nix").write_text(
+            (root / "apps" / "desktop" / "nix" / "package.nix").write_text(
                 'stdenv.mkDerivation {\n  pname = "coding-agent-manager";\n  version = "0.1.9";\n}\n',
                 encoding="utf-8",
             )
@@ -178,8 +185,8 @@ class WorkbenchReleaseVerificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             _create_minimal_repo_fixture(root)
-            df = root / "account-manager" / "Dockerfile"
-            ignore = root / "account-manager" / "Dockerfile.dockerignore"
+            df = root / "apps" / "desktop" / "Dockerfile"
+            ignore = root / "apps" / "desktop" / "Dockerfile.dockerignore"
             original = df.read_text(encoding="utf-8")
             original_ignore = ignore.read_text(encoding="utf-8")
 
@@ -190,8 +197,8 @@ class WorkbenchReleaseVerificationTests(unittest.TestCase):
             # Valid JSON-form COPY passes.
             df.write_text(
                 original.replace(
-                    "COPY Cargo.toml Cargo.lock build.rs ./",
-                    'COPY ["Cargo.toml", "Cargo.lock", "build.rs", "./"]',
+                    "COPY Cargo.toml Cargo.lock ./",
+                    'COPY ["Cargo.toml", "Cargo.lock", "./"]',
                 ),
                 encoding="utf-8",
             )
@@ -199,10 +206,10 @@ class WorkbenchReleaseVerificationTests(unittest.TestCase):
             df.write_text(original, encoding="utf-8")
 
             # Missing COPY source file fails closed.
-            (root / "benches" / "coordination.rs").unlink()
+            (root / "crates" / "mars" / "benches" / "coordination.rs").unlink()
             with self.assertRaisesRegex(vwr.VerificationError, "does not exist"):
                 vwr.check_dockerfile(root)
-            (root / "benches" / "coordination.rs").write_text("fn main() {}\n", encoding="utf-8")
+            (root / "crates" / "mars" / "benches" / "coordination.rs").write_text("fn main() {}\n", encoding="utf-8")
 
             # Root user, root group, variable-expanded, or shell-injected USER specs all fail closed.
             for bad_user in (
@@ -343,7 +350,7 @@ class WorkbenchReleaseVerificationTests(unittest.TestCase):
             # JSON-form COPY with missing source fails closed.
             df.write_text(
                 original.replace(
-                    "COPY Cargo.toml Cargo.lock build.rs ./",
+                    "COPY Cargo.toml Cargo.lock ./",
                     'COPY ["Cargo.toml", "nonexistent.txt", "./"]',
                 ),
                 encoding="utf-8",

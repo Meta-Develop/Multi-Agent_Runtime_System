@@ -4,7 +4,7 @@ Status: Linux contained qualification accepted on 2026-11-02: run -06 on `e8eae3
 under the owner's final helper-scope decision below. Windows/WSL remain unproven.
 Preserve earlier qualification records (`qualification-nested-budget-01`, `-03`, AUD714 and the earlier failure records).
 Follow the [shared evidence contract](README.md); never run in the owner desktop
-or an occupied checkout. The [fixture](../../examples/supervise/nested-codex-budget-qualification.json)
+or an occupied checkout. The [fixture](../examples/supervise/nested-codex-budget-qualification.json)
 uses two execution parents, three terminal Workers, and effective width one.
 Both parents and Workers use `gpt-6.1-sol/high`; independent review retains
 `xhigh` and the three default review lenses. No retries or gate corrections.
@@ -102,7 +102,7 @@ compare with the admission receipt's `command_sha256`. No credential contents ar
 included. A `local_auth` route must not be relabelled as a selected account.
 
 ```bash
-fixture=examples/supervise/nested-codex-budget-qualification.json
+fixture=docs/examples/supervise/nested-codex-budget-qualification.json
 run_id=qualification-nested-budget-02
 sha256sum "$fixture" > "$OUT/fixture-sha256.txt"
 "$mars" plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
@@ -204,8 +204,8 @@ for a changed Worker's candidate. This review is an independent offline step
 after quiescence; exhaustion authorizes no further provider review call:
 
 ```bash
-python3 -B -m unittest discover -s examples/supervise/qualification-data -p test_admission.py -v
-python3 -B -m unittest discover -s examples/supervise/qualification-data -p test_settlement.py -v
+python3 -B -m unittest discover -s docs/examples/supervise/qualification-data -p test_admission.py -v
+python3 -B -m unittest discover -s docs/examples/supervise/qualification-data -p test_settlement.py -v
 git diff --check
 ```
 

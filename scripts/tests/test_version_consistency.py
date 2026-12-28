@@ -14,7 +14,9 @@ HELPER_VERSION_RE = re.compile(r'^\s*private\s+let\s+helperVersion\s*=\s*"([^"]+
 
 
 def read_root_package_version() -> str:
-    with (REPOSITORY_ROOT / "Cargo.toml").open("rb") as manifest_file:
+    with (REPOSITORY_ROOT / "crates" / "mars" / "Cargo.toml").open(
+        "rb"
+    ) as manifest_file:
         manifest = tomllib.load(manifest_file)
     return manifest["package"]["version"]
 

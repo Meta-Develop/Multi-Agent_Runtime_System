@@ -4,7 +4,7 @@ MARS CLI is the command-line application, invoked as `mars`. The supported
 invocation surface is a machine-global `mars` on `PATH`, not a per-repository `cargo run` wrapper
 around a pinned checkout.
 
-The CLI is built from `src/bin/mars.rs`.
+The CLI is built from `crates/mars/src/bin/mars.rs`.
 
 ## Nix
 
@@ -45,14 +45,14 @@ package writes `share/mars/mars-helper.json` with exactly four fields:
   "schema": "mars-source-bound-mars-helper-v1",
   "binary_sha256": "<SHA-256 of final bin/mars>",
   "source_manifest_sha256": "<SHA-256 of installed manifest bytes>",
-  "main_entry_sha256": "<SHA-256 of immutable src/bin/mars.rs>"
+  "main_entry_sha256": "<SHA-256 of immutable crates/mars/src/bin/mars.rs>"
 }
 ```
 
 The setup declaration has schema `mars-source-bound-grok-setup-helper-v1`
 and exactly `binary_sha256`, `source_manifest_sha256`, and `setup_entry_sha256`
 in addition to `schema`. It binds the final setup ELF, the same source manifest,
-and immutable `account-manager/core/src/bin/grok_setup.rs`. Packaging checks
+and immutable `crates/account-manager/src/bin/grok_setup.rs`. Packaging checks
 its metadata-only `--help` route without preparing an account or starting
 vendor login. At runtime, `complete` and `refresh-models` on `cam-codex-setup`
 and `cam-grok-setup` run one catalog-only vendor command and report the
@@ -93,7 +93,7 @@ Before building, the producer runs
 `python3 -I -B .github/scripts/test_nix_package_fileset.py`. This standard-library
 fixture copies Git-listed source files into a temporary directory and first
 requires locked `x86_64-linux` package evaluation to succeed. It then removes
-`build.rs` from that copy and requires evaluation to reject the missing fileset
+`crates/mars/build.rs` from that copy and requires evaluation to reject the missing fileset
 input explicitly. Missing Nix, prerequisite failures and unrelated evaluation
 errors fail the fixture. The checkout is never modified, and both evaluations
 must preserve the copied lockfile bytes. This check shares the producer's
@@ -243,7 +243,7 @@ source_revision={40-lowercase-hex-or-empty}
 source_state={clean|dirty|unknown}
 ```
 
-`package_version` is the crate version defined in `Cargo.toml` and governed by
+`package_version` is the crate version defined in `crates/mars/Cargo.toml` and governed by
 the SemVer criteria in [docs/VERSIONING.md](VERSIONING.md). `source_revision`
 is empty, or 40 lowercase hexadecimal digits. `source_state` is `clean`,
 `dirty`, or `unknown`. Bump `package_version` (and its synchronized files listed
@@ -255,7 +255,7 @@ A Cargo install from a git checkout records that identity at compile time by
 probing git in `CARGO_MANIFEST_DIR`.
 
 The Nix package fileset does not include `.git`, so that probe cannot see the
-flake checkout. It does include `build.rs`, which applies the packager
+flake checkout. It does include `crates/mars/build.rs`, which applies the packager
 environment before the values are compiled in. The derivation passes
 `MARS_SOURCE_REVISION` and `MARS_SOURCE_STATE`. When `self.rev` is a non-null
 string, the state is `clean` and the revision is `self.rev`. Otherwise, when
@@ -291,7 +291,7 @@ deferred and is not part of this identity surface.
 
 Run [MARS CLI Unsigned Release Staging](../.github/workflows/mars-cli-release.yml)
 manually with `workflow_dispatch`. The optional `release_tag` must match `v`
-followed by the package version in `Cargo.toml`. Each run checks the binary's
+followed by the package version in `crates/mars/Cargo.toml`. Each run checks the binary's
 version and clean source revision against the selected commit, then uploads
 unsigned archives for Linux x86_64 and macOS arm64 (`.tar.gz`) and Windows
 x86_64 (`.zip`). Each artifact includes a verified `SHA256SUMS` beside the

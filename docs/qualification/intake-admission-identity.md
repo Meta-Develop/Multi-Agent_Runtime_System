@@ -2,7 +2,7 @@
 
 The baseline production functions come from
 `d190d335211c9da2627a407de50776676a7430ef`. The repaired functions come from the
-current worktree. The production catalog issuer in `src/supervise.rs` retains
+current worktree. The production catalog issuer in `crates/mars/src/supervise.rs` retains
 its trusted canonical identity comparison and sealed-grant requirements.
 
 ## Before/after source observations

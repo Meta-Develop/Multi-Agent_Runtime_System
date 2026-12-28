@@ -126,12 +126,12 @@ nested checkout that loses its metadata, and a selection changed from A
 to B and back to A while doctor runs. On macOS, store tests cover refused ACL grants on
 the checkpoint, the lock and the directory, and refused creation beneath an
 inheritable grant. The Windows-only process code is in
-`src/wsl_route/native.rs`. It covers creation inside the Job Object for the
+`crates/mars/src/wsl_route/native.rs`. It covers creation inside the Job Object for the
 launch, every preflight probe and native doctor observations, the inherited
 handle list, the lifetime pipe and its authorization line, console
 cancellation, console window selection and system-directory resolution.
 The anchored checkpoint storage and ACL checks are in
-`src/first_run/store.rs`. These need native validation on a Windows 10 or
+`crates/mars/src/first_run/store.rs`. These need native validation on a Windows 10 or
 11 host with an ordinary (non-root) default guest user, systemd enabled in
 `/etc/wsl.conf`, lingering enabled, Git, `/usr/bin/python3`, and a release
 build of the same revision installed in the guest. Use a dedicated fixture checkout on a
