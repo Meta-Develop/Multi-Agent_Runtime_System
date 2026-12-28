@@ -1077,9 +1077,10 @@ impl WslDistroPlanArgs {
                     bail!("--rootfs must not be a UNC or \\\\wsl.localhost path");
                 }
             }
-            if let Some(win_path) = self.rootfs_windows_path.as_deref() {
-                validate_windows_rootfs_path(win_path)?;
-            }
+            let Some(win_path) = self.rootfs_windows_path.as_deref() else {
+                bail!("--rootfs-windows-path is required when planning on a non-Windows host");
+            };
+            validate_windows_rootfs_path(win_path)?;
         }
         let install_dir = format!(
             "{}\\MARS\\wsl-runtime\\{}",
@@ -1599,6 +1600,24 @@ mod tests {
             assert!(parse_existing_distro(existing).is_err(), "{existing}");
         }
         assert!(validate_windows_rootfs_path(r"\\wsl.localhost\Ubuntu\rootfs.tar").is_err());
+        #[cfg(not(windows))]
+        {
+            let Ok(WslSubcommand::DistroPlan(args)) = parse_wsl(&[
+                "distro-plan",
+                "--rootfs",
+                "/nonexistent/never-hashed.tar",
+                "--rootfs-sha256",
+                ABC_SHA256,
+                "--version-tag",
+                "v0.4.0",
+                "--local-appdata",
+                r"C:\Users\alice\AppData\Local",
+            ]) else {
+                panic!("expected distro-plan");
+            };
+            let err = args.report().unwrap_err().to_string();
+            assert!(err.contains("--rootfs-windows-path is required"), "{err}");
+        }
     }
 
     fn onboard(extra: &[&str]) -> WslOnboardArgs {

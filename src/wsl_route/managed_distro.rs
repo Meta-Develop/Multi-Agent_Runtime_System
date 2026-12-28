@@ -374,6 +374,7 @@ fn matches_known_no_distributions_body(text: &str) -> bool {
     {
         let rest = rest.trim_start_matches('.').trim();
         return rest.is_empty()
+            || rest.starts_with("you can resolve this by installing a distribution")
             || rest.starts_with("distributions can be installed")
             || rest.starts_with("to resolve this issue")
             || rest.starts_with("use 'wsl.exe --list --online'");
@@ -1435,10 +1436,16 @@ mod tests {
         )
         .is_err());
         let empty = ManagedDistroInventory::from_no_distributions_diagnostic(
-            "Windows Subsystem for Linux has no installed distributions.",
+            "Windows Subsystem for Linux has no installed distributions.\nYou can resolve this by installing a distribution with the instructions below:\n\nUse 'wsl.exe --list --online' to list available distributions\nand 'wsl.exe --install <Distro>' to install.",
         )
         .unwrap();
         assert!(empty.installed.is_empty());
+        assert_eq!(
+            WslOnboardingStatus::for_wsl(WslPrerequisiteProbe::Failed(
+                "Windows Subsystem for Linux has no installed distributions.\nYou can resolve this by installing a distribution with the instructions below:\n\nUse 'wsl.exe --list --online' to list available distributions\nand 'wsl.exe --install <Distro>' to install."
+            )),
+            WslOnboardingStatus::WslInstalled
+        );
         assert!(ManagedDistroInventory::from_no_distributions_diagnostic("access denied").is_err());
         assert!(ManagedDistroInventory::from_no_distributions_diagnostic(
             "0x8007019e: no installed distributions"
