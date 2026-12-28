@@ -37,6 +37,8 @@ pub const MAX_IN_FLIGHT_CEILING: usize = 64;
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 const MAX_IO_TIMEOUT: Duration = Duration::from_secs(600);
+/// Upper bound on the whole-exchange timeout of an upstream transport.
+pub const MAX_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(3600);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const LINGER_TIMEOUT: Duration = Duration::from_millis(500);
@@ -388,7 +390,8 @@ pub fn validate_relay_request_target(
     for escape in path.split('%').skip(1) {
         let byte = decode_escape(escape).context("path contains a malformed escape")?;
         ensure!(
-            !matches!(byte, b'.' | b'/' | b'\\' | b'%') && !byte.is_ascii_control(),
+            !matches!(byte, b'.' | b'/' | b'\\' | b'%' | b'#' | b';' | b'?')
+                && !byte.is_ascii_control(),
             "path contains a forbidden escape"
         );
     }
@@ -565,7 +568,10 @@ pub struct ReqwestUpstreamTransport {
 impl ReqwestUpstreamTransport {
     /// `timeout` bounds the whole exchange, including reading the response.
     pub fn new(timeout: Duration) -> Result<Self> {
-        ensure!(!timeout.is_zero(), "upstream timeout must be positive");
+        ensure!(
+            !timeout.is_zero() && timeout <= MAX_UPSTREAM_TIMEOUT,
+            "upstream timeout is out of range"
+        );
         let client = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .https_only(true)
@@ -585,7 +591,9 @@ impl UpstreamTransport for ReqwestUpstreamTransport {
     ) -> Result<UpstreamHttpResponse, RelayUpstreamError> {
         use reqwest::header::{HeaderName, HeaderValue};
         // One deadline spans connecting, sending and reading the whole body.
-        let deadline = Instant::now() + self.timeout;
+        let deadline = Instant::now()
+            .checked_add(self.timeout)
+            .ok_or(RelayUpstreamError::Timeout)?;
         let failed = |error: reqwest::Error| {
             if error.is_timeout() {
                 RelayUpstreamError::Timeout
@@ -907,15 +915,22 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
 
 /// Runs on the listener thread, so it must not wait for the peer.
 fn reject_busy(mut stream: TcpStream) {
-    // The request is never read here, so its method is unknown.
-    let response = render_error(503, false);
+    // The request is never read here, so its method may be HEAD: send no body.
+    const RESPONSE: &[u8] =
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     if stream
         .set_write_timeout(Some(Duration::from_millis(100)))
         .is_ok()
     {
         // Best effort: the connection is dropped either way.
-        let _ = stream.write_all(&response);
+        let _ = stream.write_all(RESPONSE);
         let _ = stream.shutdown(Shutdown::Write);
+        // Drain already-buffered request bytes without waiting so closing
+        // does not emit a TCP RST that discards the 503 response.
+        if stream.set_nonblocking(true).is_ok() {
+            let mut junk = [0_u8; 4096];
+            let _ = stream.read(&mut junk);
+        }
     }
 }
 
@@ -1520,6 +1535,9 @@ mod tests {
             "/v1/%00",
             "/v1/%zz",
             "/v1/%+1",
+            "/v1/models%3badmin",
+            "/v1/models%23frag",
+            "/v1/models%3fkey=1",
             "/v1/..;/x",
             "/v1//x",
             "/v1/a\\b",
@@ -1781,6 +1799,21 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn upstream_timeout_is_bounded() {
+        for timeout in [
+            Duration::ZERO,
+            MAX_UPSTREAM_TIMEOUT + Duration::from_nanos(1),
+            Duration::MAX,
+        ] {
+            assert!(
+                ReqwestUpstreamTransport::new(timeout).is_err(),
+                "{timeout:?}"
+            );
+        }
+    }
+
     #[test]
     fn expect_continue_and_head_are_handled() {
         let mock = Mock::default();
@@ -1827,7 +1860,10 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(status(&read_all(connect(&server))), 503);
+        let busy = get(&server, "HEAD /v1/x", "");
+        assert_eq!(status(&busy), 503);
+        assert!(busy.contains("\r\nContent-Length: 0\r\n"), "{busy}");
+        assert!(busy.ends_with("\r\n\r\n"), "{busy}");
         release.send(()).unwrap();
         assert_eq!(status(&read_all(first)), 201);
         assert_eq!(mock.calls(), 1);
