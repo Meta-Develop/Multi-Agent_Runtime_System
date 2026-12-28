@@ -185,7 +185,8 @@ class SuiteReleaseWorkflowTests(unittest.TestCase):
         )
         self.assertIn("dpkg-deb -c", job)
         self.assertIn("rpm -qlp", job)
-        self.assertEqual(job.count("/usr/bin/mars"), 4)
+        self.assertIn(r"(^|[[:space:]])(\.?/)?usr/bin/mars$", job)
+        self.assertEqual(job.count("usr/bin/mars"), 4)
         self.assertIn("name: suite-stage-linux-x86_64", job)
 
     def test_all_four_targets_covered(self):
