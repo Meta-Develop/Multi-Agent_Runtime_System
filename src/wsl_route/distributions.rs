@@ -35,11 +35,17 @@ pub(crate) fn decode_output(bytes: &[u8]) -> Result<String, String> {
 /// combined detail is capped at 256 chars. An over-long detail is classified
 /// whole first: a complete canonical "no installed distributions" diagnostic
 /// becomes a fixed summary, and anything else is cut from the front with a
-/// trailing `...`, so it cannot read as a complete canonical body.
+/// trailing `...`, so it cannot read as a complete canonical body. A non-empty
+/// stream that cannot be decoded is marked beside any decoded text, so partial
+/// evidence never reads as a complete diagnostic.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn format_probe_failure_detail(code: u32, stdout: &[u8], stderr: &[u8]) -> String {
-    let sanitize = |bytes: &[u8]| -> Option<String> {
-        let text = decode_output(bytes).ok()?;
+    let mut undecodable = false;
+    let mut sanitize = |bytes: &[u8]| -> Option<String> {
+        let Ok(text) = decode_output(bytes) else {
+            undecodable |= !bytes.is_empty();
+            return None;
+        };
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
         let text = text.trim();
         if text.is_empty() {
@@ -55,10 +61,15 @@ pub(crate) fn format_probe_failure_detail(code: u32, stdout: &[u8], stderr: &[u8
     if let Some(output) = sanitize(stdout) {
         parts.push(output);
     }
+    if undecodable && !parts.is_empty() {
+        parts.push("(undecodable stream)".to_owned());
+    }
     let combined = parts.join(" ");
     let detail = if combined.chars().count() <= 256 {
         combined
-    } else if super::managed_distro::is_complete_no_distributions_diagnostic(&combined) {
+    } else if !undecodable
+        && super::managed_distro::is_complete_no_distributions_diagnostic(&combined)
+    {
         "Windows Subsystem for Linux has no installed distributions. \
          Error code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND"
             .to_owned()

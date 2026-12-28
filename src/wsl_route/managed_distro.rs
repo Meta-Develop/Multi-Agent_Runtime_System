@@ -1590,6 +1590,44 @@ mod tests {
     }
 
     #[test]
+    fn onboarding_rejects_incomplete_no_distributions_evidence() {
+        use crate::wsl_route::distributions::format_probe_failure_detail;
+
+        const SHORT: &str = "Windows Subsystem for Linux has no installed distributions.";
+        const LONG: &str = "Windows Subsystem for Linux has no installed distributions.\r\n\
+            You can resolve this by installing a distribution with the instructions below:\r\n\r\n\
+            Use 'wsl.exe --list --online' to list available distributions\r\n\
+            and 'wsl.exe --install <Distro>' to install.\r\n\
+            Error code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND\r\n";
+
+        let mut details = Vec::new();
+        for message in [SHORT, LONG] {
+            details.push(format_probe_failure_detail(1, message.as_bytes(), &[0xff]));
+            details.push(format_probe_failure_detail(1, &[0xff], message.as_bytes()));
+        }
+        details.extend(
+            [
+                "WSL probe exited with status 1 (cannot read WSL probe output)",
+                "WSL probe exited with status 1 (WSL probe exceeded the output limit)",
+            ]
+            .map(str::to_owned),
+        );
+
+        for detail in details {
+            let checklist = WslOnboardingChecklist::new(
+                WslPrerequisiteProbe::Failed(&detail),
+                Some(WslOnboardingStatus::ManagedDistroNotProvisioned),
+            );
+            assert_eq!(
+                checklist.wsl.status,
+                WslOnboardingStatus::WslProbeFailed,
+                "{detail}"
+            );
+            assert!(checklist.managed_distro.is_none(), "{detail}");
+        }
+    }
+
+    #[test]
     fn onboarding_keeps_error_codes_of_long_no_distributions_diagnostics() {
         use crate::wsl_route::distributions::format_probe_failure_detail;
 

@@ -596,9 +596,20 @@ pub(crate) fn probe_contained(
         // Keep the probe's own diagnostic text: a failed listing's stderr
         // (for example "no installed distributions" or the optional-component
         // error) is how read-only detection tells failure classes apart.
-        let stdout = stdout.unwrap_or_default();
-        let stderr = stderr.unwrap_or_default();
-        return Err(format_probe_failure_detail(code as u32, &stdout, &stderr).into());
+        // An unread or over-limit stream is incomplete evidence, so its text
+        // must not be classified.
+        let code = code as u32;
+        let (Ok(stdout), Ok(stderr)) = (stdout, stderr) else {
+            return Err(ProbeFailure::Failed(format!(
+                "WSL probe exited with status {code} (cannot read WSL probe output)"
+            )));
+        };
+        if stdout.len() as u64 > MAX_OUTPUT || stderr.len() as u64 > MAX_OUTPUT {
+            return Err(ProbeFailure::Failed(format!(
+                "WSL probe exited with status {code} (WSL probe exceeded the output limit)"
+            )));
+        }
+        return Err(format_probe_failure_detail(code, &stdout, &stderr).into());
     }
     check_interruption(Some(until), &cancelled)?;
     let stdout =
