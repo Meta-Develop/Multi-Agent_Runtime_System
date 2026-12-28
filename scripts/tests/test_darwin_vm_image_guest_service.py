@@ -1,22 +1,22 @@
-"""Static regression checks for the Phase 5v-e guest units in image.nix."""
+"""Regression checks for the Phase 5v-e guest units in image.nix."""
 
+import errno
 import os
 import pathlib
 import re
-import shlex
 import shutil
 import stat
 import subprocess
-import sys
 import tempfile
 import textwrap
+import time
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 IMAGE_NIX = REPO_ROOT / "packaging" / "darwin-vm" / "image.nix"
 SEED_RS = REPO_ROOT / "src" / "darwin_vm" / "seed.rs"
 UNIT_DIR = "$rootfs_dir/etc/systemd/system"
-SEED_SCRIPT = "$rootfs_dir/usr/libexec/mars/stage-seed-disk"
+SEED_SOURCE = IMAGE_NIX.with_name("stage_seed_disk.c")
 # systemd caps a unit's credentials at 1 MiB and counts the credential name:
 # 1044480 (255 * 4096) + len("mars-seed") == 1044489 <= 1048576.
 SYSTEMD_CREDENTIAL_LIMIT = 1024 * 1024
@@ -80,58 +80,49 @@ class DarwinVmImageGuestServiceTests(unittest.TestCase):
         self.assertIn("After=mars-guest-firewall.service", unit)
         self.assertIn("DeviceAllow=block-virtblk r", unit)
 
-        script = self._heredoc(SEED_SCRIPT)
+        source = SEED_SOURCE.read_text(encoding="utf-8")
         rust = SEED_RS.read_text(encoding="utf-8")
         magic = re.search(r'SEED_IMAGE_MAGIC: &\[u8; 8\] = b"(\w{8})";', rust)
         self.assertIsNotNone(magic)
-        self.assertIn(magic.group(1).encode("ascii").hex(), script)
+        self.assertIn(f'"{magic.group(1)}"', source)
         self.assertIn("DARWIN_VM_MAX_SEED_DISK_BYTES: u64 = 1024 * 1024;", rust)
         self.assertEqual(STAGED_SEED_LIMIT, 1044480)
         self.assertLessEqual(STAGED_SEED_LIMIT + len("mars-seed"), SYSTEMD_CREDENTIAL_LIMIT)
-        self.assertIn(f'[ "$bytes" -gt {STAGED_SEED_LIMIT} ]', script)
-        self.assertIn('[ "$read_only" = 1 ] || continue', script)
-        self.assertNotIn("/dev/vdb", script)
+        self.assertIn(f"#define MAX_SEED_BYTES {STAGED_SEED_LIMIT}", source)
+        self.assertNotIn("/dev/vdb", source)
 
-    def test_seed_script_verifies_device_and_never_follows_links(self) -> None:
-        script = self._heredoc(SEED_SCRIPT)
-        for check in (
-            '[ ! -L "$dev" ]',
-            '[ -b "$dev" ]',
-            "[ -b /proc/self/fd/3 ]",
-            "stat -c '%d:%i' \"$dev\"",
-            "stat -L -c '%d:%i' /proc/self/fd/3",
-            "stat -L -c '%t:%T' /proc/self/fd/3",
-            '[ "$node_id" = "$fd_id" ]',
-            '[ "$actual_dev" = "$(cat "$sys_dev/dev")" ]',
-            '[ "$(cat "$sys_dev/ro")" = 1 ]',
-            '[ "$(cat "$sys_dev_block/$actual_dev/ro")" = 1 ]',
-        ):
-            self.assertIn(check, script)
-        # The node is opened exactly once; every read comes from that fd.
-        self.assertEqual(script.count('< "$dev"'), 1)
-        self.assertEqual(script.count('exec 3< "$dev"'), 1)
-        self.assertNotIn('if="$dev"', script)
-        probe = script.index("dd bs=1 count=8 <&3")
-        copy = script.index('head -c 1044473 <&3 >> "$partial"')
-        verify = re.search(r"^\s*verify_fd$", script, re.MULTILINE)
-        self.assertIsNotNone(verify)
-        self.assertLess(script.index('exec 3< "$dev"'), verify.start())
-        self.assertLess(verify.start(), probe)
-        self.assertLess(probe, copy)
-        self.assertIn("MARS_SEED_SYS_DEV_BLOCK:-/sys/dev/block}", script)
-        # The test-only waiver must never be set by any shipped unit.
-        self.assertNotIn("MARS_SEED_", "\n".join(self._unit("mars-guest-seed.service")))
-
-    @unittest.skipUnless(os.name == "posix", "POSIX shell syntax test requires a POSIX host")
-    @unittest.skipIf(shutil.which("bash") is None, "bash not available")
-    def test_seed_script_is_valid_shell(self) -> None:
-        subprocess.run(
-            ["bash", "--posix", "-n"],
-            input=self._heredoc(SEED_SCRIPT),
-            text=True,
-            check=True,
-            capture_output=True,
+    def test_seed_stager_is_static_and_reads_only_the_verified_fd(self) -> None:
+        self.assertIn("staticCC = pkgs.pkgsStatic.stdenv.cc;", self.text)
+        self.assertIn(
+            "${staticCC}/bin/${staticCC.targetPrefix}cc -static -O2 -Wall -Wextra -Werror",
+            self.text,
         )
+        self.assertIn("${imageSrc}/packaging/darwin-vm/stage_seed_disk.c", self.text)
+        self.assertIn('chmod 0555 "$rootfs_dir/usr/libexec/mars/stage-seed-disk"', self.text)
+        unit = self._unit("mars-guest-seed.service")
+        self.assertIn("ExecStart=/usr/libexec/mars/stage-seed-disk", unit)
+        self.assertNotIn("MARS_SEED_", "\n".join(unit))
+        source = SEED_SOURCE.read_text(encoding="utf-8")
+        self.assertEqual(source.count("open(dev_path,"), 1)
+        checks = (
+            "open(dev_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)",
+            "errno == ELOOP",
+            "fstat(fd, &st)",
+            "S_ISREG(st.st_mode)",
+            "S_ISBLK(st.st_mode)",
+            "major(st.st_rdev)",
+            "minor(st.st_rdev)",
+            'setting("MARS_SEED_SYS_DEV_BLOCK", "/sys/dev/block")',
+            "read_up_to(fd, magic",
+            "read_up_to(fd, seed",
+            "open(run_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)",
+            "openat(run_fd, tmp_name",
+            "fsync(tmp_fd)",
+            "close(tmp_fd)",
+            'renameat(run_fd, tmp_name, run_fd, "seed.img")',
+        )
+        positions = [source.index(check) for check in checks]
+        self.assertEqual(positions, sorted(positions))
 
     def test_vsock_kernel_features_are_mandatory(self) -> None:
         self.assertIn('("CONFIG_VSOCKETS", "vsock", True)', self.text)
@@ -153,13 +144,23 @@ class DarwinVmImageGuestServiceTests(unittest.TestCase):
         self.assertIn("AssertPathExists=/etc/mars/darwin-vm-guest-entrypoint-enabled", unit)
 
 
-@unittest.skipUnless(os.name == "posix", "POSIX shell behavioral tests require a POSIX host")
-@unittest.skipIf(shutil.which("bash") is None, "bash not available")
+@unittest.skipUnless(os.name == "posix", "seed discovery requires POSIX")
+@unittest.skipUnless(shutil.which("cc"), "cc not available")
 class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
-    """Execute the exact stage-seed-disk script against fixture directories."""
+    """Compile the guest stager and exercise it against unprivileged fixtures."""
 
     MAGIC = b"MARSSEED"
     LIMIT = STAGED_SEED_LIMIT
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(build.cleanup)
+        cls.binary = pathlib.Path(build.name) / "stage-seed-disk"
+        subprocess.run(
+            ["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-o", cls.binary, SEED_SOURCE],
+            check=True,
+        )
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -169,77 +170,9 @@ class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
         self.dev = root / "dev"
         self.run_dir = root / "run-mars"
         self.sys_dev_block = root / "sys-dev-block"
-        stub_bin = root / "bin"
-        for directory in (self.sys_block, self.dev, self.run_dir, self.sys_dev_block, stub_bin):
-            directory.mkdir()
-
-        # Unprivileged fixtures have no device numbers, so stub `stat`. A path
-        # is inspected without following links; /proc/self/fd/3 is answered by
-        # fstat on the descriptor the stub really inherited, with that inode's
-        # fixture major:minor. Optional hooks replace the node on disk before
-        # the lstat (open-time race) or once fd 3 is being verified.
-        self.swap_before_lstat = root / "swap-before-lstat"
-        self.swap_after_verify = root / "swap-after-verify"
         self.numbers = root / "dev-numbers"
-        self.numbers.write_text("")
-        stub = stub_bin / "stat"
-        stub.write_text(
-            f"#!{sys.executable}\n"
-            + textwrap.dedent(
-                f"""\
-                import os, sys
-
-                def swap(marker):
-                    if not os.path.exists(marker):
-                        return
-                    with open(marker) as handle:
-                        node, replacement = handle.read().split()
-                    os.rename(node, node + ".moved")
-                    os.rename(replacement, node)
-                    os.remove(marker)
-
-                args = sys.argv[1:]
-                if args[:2] == ["-c", "%d:%i"] and len(args) == 3:
-                    swap({str(self.swap_before_lstat)!r})
-                    info = os.lstat(args[2])
-                    print(f"{{info.st_dev}}:{{info.st_ino}}")
-                    sys.exit(0)
-                assert args[:2] == ["-L", "-c"] and args[3:] == ["/proc/self/fd/3"], args
-                info = os.fstat(3)
-                if args[2] == "%d:%i":
-                    print(f"{{info.st_dev}}:{{info.st_ino}}")
-                    sys.exit(0)
-                assert args[2] == "%t:%T", args
-                swap({str(self.swap_after_verify)!r})
-                with open({str(self.numbers)!r}) as handle:
-                    for line in handle:
-                        key, value = line.split()
-                        if key == str(info.st_ino):
-                            print(value)
-                            sys.exit(0)
-                sys.exit("unknown inode")
-                """
-            ),
-            encoding="utf-8",
-        )
-        stub.chmod(0o755)
-
-        match = re.search(
-            rf'cat > "{re.escape(SEED_SCRIPT)}" <<\'EOF\'\n(.*?\n)\s*EOF\n',
-            IMAGE_NIX.read_text(encoding="utf-8"),
-            re.DOTALL,
-        )
-        self.assertIsNotNone(match)
-        # Apply only what Nix would: strip indentation, unescape ''${, and
-        # resolve the coreutils store path to the host PATH.
-        script = textwrap.dedent(match.group(1)).replace("''${", "${")
-        pinned = "export PATH=${pkgs.coreutils}/bin\n"
-        self.assertIn(pinned, script)
-        path = f"{stub_bin}{os.pathsep}{os.environ['PATH']}"
-        script = script.replace(pinned, f"export PATH={shlex.quote(path)}\n")
-        self.assertNotIn("pkgs.", script)
-        self.script = root / "stage-seed-disk"
-        self.script.write_text(script, encoding="utf-8")
+        for directory in (self.sys_block, self.dev, self.run_dir, self.sys_dev_block, self.numbers):
+            directory.mkdir()
 
     def _disk(self, name: str, content: bytes, read_only: bool = True) -> None:
         (self.sys_block / name).mkdir()
@@ -250,29 +183,35 @@ class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
         (self.sys_block / name / "dev").write_text(f"254:{minor}\n")
         (self.sys_dev_block / f"254:{minor}").mkdir()
         (self.sys_dev_block / f"254:{minor}" / "ro").write_text("1\n" if read_only else "0\n")
-        with self.numbers.open("a") as numbers:
-            numbers.write(f"{(self.dev / name).stat().st_ino} fe:{minor:x}\n")
+        info = (self.dev / name).stat()
+        mapping = self.numbers / f"{info.st_dev}:{info.st_ino}"
+        mapping.mkdir()
+        (mapping / "dev").write_text(f"254:{minor}\n")
 
     def _seed(self, size: int = 4096) -> bytes:
         return self.MAGIC + b"\x5a" * (size - len(self.MAGIC))
 
-    def _run(self, allow_regular: bool = True) -> subprocess.CompletedProcess:
+    def _env(self, allow_regular: bool = True) -> dict[str, str]:
         env = dict(
             os.environ,
             MARS_SEED_SYS_DEV_BLOCK=str(self.sys_dev_block),
             MARS_SEED_SYS_BLOCK=str(self.sys_block),
             MARS_SEED_DEV_ROOT=str(self.dev),
+            MARS_SEED_TEST_RDEV_MAP=str(self.numbers),
             MARS_SEED_RUN_DIR=str(self.run_dir),
         )
         env.pop("MARS_SEED_ALLOW_REGULAR_FILES", None)
         if allow_regular:
             env["MARS_SEED_ALLOW_REGULAR_FILES"] = "1"
+        return env
+
+    def _run(self, allow_regular: bool = True) -> subprocess.CompletedProcess:
         return subprocess.run(
-            ["bash", "--posix", str(self.script)],
-            env=env,
+            [self.binary],
+            env=self._env(allow_regular),
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=5,
         )
 
     def _assert_published(self, expected: bytes) -> None:
@@ -290,6 +229,10 @@ class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
             self.assertIn(error, result.stderr)
         else:
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                result.stdout,
+                "mars-guest-seed: no seed disk attached; guest agent stays inactive\n",
+            )
         self.assertEqual(os.listdir(self.run_dir), [])
 
     def test_no_candidates_is_a_clean_noop(self) -> None:
@@ -298,7 +241,7 @@ class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
     def test_single_candidate_is_published_exactly_among_other_disks(self) -> None:
         self._disk("vdb", b"not a seed" * 100)
         self._disk("vdc", self._seed())
-        self._disk("vdd", b"")
+        self._disk("vdd", self.MAGIC[:-1])
         self._assert_published(self._seed())
 
     def test_two_candidates_fail_closed(self) -> None:
@@ -308,6 +251,11 @@ class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
 
     def test_writable_candidate_is_skipped(self) -> None:
         self._disk("vdb", self._seed(), read_only=False)
+        self._assert_nothing_published()
+
+    def test_unrelated_and_invalid_names_are_skipped(self) -> None:
+        self._disk("sdb", self._seed())
+        self._disk("vd..c", self._seed())
         self._assert_nothing_published()
 
     def test_root_disk_is_skipped(self) -> None:
@@ -327,37 +275,61 @@ class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
                 (self.dev / "vdb").write_bytes(self._seed(size))
                 self._assert_nothing_published("exceeds 1020 KiB")
 
-    def _arm_swap(self, marker: pathlib.Path, symlink: bool) -> None:
-        """Make the stat stub replace vdb with different seed bytes."""
-        other = self.dev / "other"
-        other.write_bytes(self.MAGIC + b"\x11" * 100)
-        replacement = other
-        if symlink:
-            replacement = self.dev / "link"
-            replacement.symlink_to(other)
-        marker.write_text(f"{self.dev / 'vdb'} {replacement}\n")
-
-    def test_descriptor_and_node_identity_mismatch_fails_closed(self) -> None:
-        self._disk("vdb", self._seed())
-        self._arm_swap(self.swap_before_lstat, symlink=False)
-        self._assert_nothing_published("does not match device node")
-        self.assertFalse(self.swap_before_lstat.exists())
-
-    def test_symlink_race_at_open_time_fails_closed(self) -> None:
-        self._disk("vdb", self._seed())
-        self._arm_swap(self.swap_before_lstat, symlink=True)
-        self._assert_nothing_published("does not match device node")
-        self.assertFalse(self.swap_before_lstat.exists())
-
     def test_staged_bytes_come_from_the_verified_descriptor(self) -> None:
-        for symlink in (False, True):
-            with self.subTest(symlink=symlink):
-                self.setUp()
-                self._disk("vdb", self._seed())
-                self._arm_swap(self.swap_after_verify, symlink)
-                self._assert_published(self._seed())
-                self.assertFalse(self.swap_after_verify.exists())
-                self.assertNotEqual((self.dev / "vdb").read_bytes(), self._seed())
+        self._disk("vdb", self._seed())
+        # Synchronize on the final read-only check, after open and fstat.
+        ro = self.sys_dev_block / "254:16" / "ro"
+        ro.unlink()
+        os.mkfifo(ro)
+        with subprocess.Popen([self.binary], env=self._env(), stderr=subprocess.PIPE) as proc:
+            try:
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        writer = os.open(ro, os.O_WRONLY | os.O_NONBLOCK)
+                        break
+                    except OSError as exc:
+                        if (
+                            exc.errno != errno.ENXIO
+                            or proc.poll() is not None
+                            or time.monotonic() >= deadline
+                        ):
+                            raise
+                        time.sleep(0.01)
+                with os.fdopen(writer, "wb") as stream:
+                    node = self.dev / "vdb"
+                    node.rename(self.dev / "original")
+                    node.write_bytes(self.MAGIC + b"replacement")
+                    stream.write(b"1\n")
+                _, stderr = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 0, stderr)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        self.assertEqual((self.run_dir / "seed.img").read_bytes(), self._seed())
+
+    def test_fifo_is_refused_without_waiting_for_a_writer(self) -> None:
+        self._disk("vdb", self._seed())
+        node = self.dev / "vdb"
+        node.unlink()
+        os.mkfifo(node)
+        self._assert_nothing_published("not a regular file")
+        self._assert_nothing_published("not a block device", allow_regular=False)
+
+    def test_failed_rename_leaves_no_temporary_file(self) -> None:
+        self._disk("vdb", self._seed())
+        (self.run_dir / "seed.img").mkdir()
+        result = self._run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot publish seed", result.stderr)
+        self.assertEqual(os.listdir(self.run_dir), ["seed.img"])
+
+    def test_symlinked_runtime_directory_is_refused(self) -> None:
+        self._disk("vdb", self._seed())
+        target = self.run_dir.with_name("target")
+        self.run_dir.rename(target)
+        self.run_dir.symlink_to(target)
+        self._assert_nothing_published("cannot open runtime directory")
 
     def test_symlinked_device_node_fails_closed(self) -> None:
         self._disk("vdb", self._seed())
@@ -366,7 +338,7 @@ class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
         (self.dev / "vdb").symlink_to(target)
         for allow_regular in (True, False):
             with self.subTest(allow_regular=allow_regular):
-                self._assert_nothing_published("is a symlink", allow_regular)
+                self._assert_nothing_published("symlinked device refused", allow_regular)
 
     def test_regular_file_is_rejected_by_default(self) -> None:
         self._disk("vdb", self._seed())

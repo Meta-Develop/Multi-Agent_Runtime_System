@@ -28,6 +28,7 @@ let
   # Static BusyBox for early initrd userspace (verified static ELF at build time),
   # paired with kmod + its complete Nix store closure for compressed .ko loading.
   initrdBusybox = pkgs.pkgsStatic.busybox;
+  staticCC = pkgs.pkgsStatic.stdenv.cc;
   initrdKmodClosure = pkgs.closureInfo { rootPaths = [ pkgs.kmod ]; };
 
   # Phase 5v-a..5v-d guest package set: Linux mars closure + systemd (delegated
@@ -602,115 +603,13 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     # Select the one read-only non-root virtio disk carrying the `MARSSEED`
     # magic and stage it root-only under /run/mars. No seed disk is a clean
     # no-op; an ambiguous or oversized seed fails closed. Each candidate is
-    # opened exactly once on fd 3. That descriptor is bound to the unfollowed
-    # node by (st_dev, st_ino), its device identity and read-only state are
-    # verified, and the magic probe and bounded copy read only from it. Full
-    # framing, digest, and schema verification stays with the guest agent. The
-    # MARS_SEED_* roots exist only for behavioral tests.
-    #
-    # Staged size cap: systemd limits a unit's credentials to 1 MiB (1048576
-    # bytes) and counts the credential name, so `LoadCredential=mars-seed:`
-    # needs size + len("mars-seed") <= 1048576. The cap is 255 * 4096 = 1044480
-    # (1044480 + 9 <= 1048576), 4 KiB aligned and well above the largest seed
-    # src/darwin_vm/seed.rs produces (266240 bytes).
-    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/usr/libexec/mars/stage-seed-disk" <<'EOF'
-    #!/bin/sh
-    set -euo pipefail
-    export PATH=${pkgs.coreutils}/bin
-    umask 077
-
-    sys_block="''${MARS_SEED_SYS_BLOCK:-/sys/block}"
-    dev_root="''${MARS_SEED_DEV_ROOT:-/dev}"
-    run_dir="''${MARS_SEED_RUN_DIR:-/run/mars}"
-    sys_dev_block="''${MARS_SEED_SYS_DEV_BLOCK:-/sys/dev/block}"
-    # Test-only: waives the block-device requirement for unprivileged fixtures.
-    allow_regular="''${MARS_SEED_ALLOW_REGULAR_FILES:-0}"
-
-    refuse() {
-      echo "mars-guest-seed: $1; refusing" >&2
-      exit 1
-    }
-
-    partial=""
-    staged=""
-    trap 'rm -f "$partial" "$staged"' EXIT
-
-    # Verify the already opened fd 3, which is the only source of staged bytes.
-    # Matching the node's lstat identity against fstat of fd 3 proves the open
-    # did not follow a symlink to another inode.
-    verify_fd() {
-      if [ "$allow_regular" != 1 ]; then
-        [ -b /proc/self/fd/3 ] || refuse "opened $dev is not a block device"
-      fi
-      [ ! -L "$dev" ] || refuse "device node $dev is a symlink"
-      node_id="$(stat -c '%d:%i' "$dev")"
-      fd_id="$(stat -L -c '%d:%i' /proc/self/fd/3)"
-      [ "$node_id" = "$fd_id" ] \
-        || refuse "opened descriptor does not match device node $dev"
-      dev_numbers="$(stat -L -c '%t:%T' /proc/self/fd/3)"
-      actual_dev="$(printf '%d:%d' "0x''${dev_numbers%:*}" "0x''${dev_numbers#*:}")"
-      [ "$actual_dev" = "$(cat "$sys_dev/dev")" ] \
-        || refuse "$dev ($actual_dev) does not match $sys_dev/dev"
-      [ "$(cat "$sys_dev/ro")" = 1 ] || refuse "$name is no longer read-only"
-      [ "$(cat "$sys_dev_block/$actual_dev/ro")" = 1 ] \
-        || refuse "device $actual_dev is not read-only"
-    }
-
-    magic_hex() {
-      od -An -tx1 | tr -d ' \n'
-    }
-
-    found=""
-    for sys_dev in "$sys_block"/vd*; do
-      [ -e "$sys_dev" ] || continue
-      name="$(basename "$sys_dev")"
-      [ "$name" != vda ] || continue
-      read_only="$(cat "$sys_dev/ro")"
-      [ "$read_only" = 1 ] || continue
-
-      dev="$dev_root/$name"
-      [ ! -L "$dev" ] || refuse "device node $dev is a symlink"
-      if [ "$allow_regular" != 1 ]; then
-        [ -b "$dev" ] || refuse "$dev is not a block device"
-      fi
-      exec 3< "$dev"
-      verify_fd
-
-      # Probe only the magic so other disks are never copied anywhere.
-      magic="$(dd bs=1 count=8 <&3 2>/dev/null | magic_hex)"
-      if [ "$magic" != 4d41525353454544 ]; then
-        exec 3<&-
-        continue
-      fi
-      if [ -n "$found" ]; then
-        echo "mars-guest-seed: multiple seed disks ($found, $name); refusing" >&2
-        exit 1
-      fi
-
-      # fd 3 is now past the verified magic. At most 8 + 1044473 = 1044481
-      # bytes are read: one past the cap, enough to detect an oversized disk.
-      partial="$(mktemp "$run_dir/seed.img.partial.XXXXXX")"
-      printf 'MARSSEED' > "$partial"
-      head -c 1044473 <&3 >> "$partial"
-      exec 3<&-
-      bytes="$(wc -c < "$partial")"
-      if [ "$bytes" -gt 1044480 ]; then
-        echo "mars-guest-seed: seed disk $name exceeds 1020 KiB; refusing" >&2
-        exit 1
-      fi
-      chmod 0400 "$partial"
-      found="$name"
-      staged="$partial"
-      partial=""
-    done
-
-    if [ -z "$found" ]; then
-      echo "mars-guest-seed: no seed disk attached; guest agent stays inactive"
-      exit 0
-    fi
-
-    mv -f "$staged" "$run_dir/seed.img"
-    EOF
+    # opened once without following links or blocking on a FIFO. The same
+    # descriptor supplies the device identity, magic and bounded payload.
+    # Full framing, digest and schema verification stays with the guest agent.
+    # Static linking keeps the stager independent of the guest store closure.
+    ${staticCC}/bin/${staticCC.targetPrefix}cc -static -O2 -Wall -Wextra -Werror \
+      -o "$rootfs_dir/usr/libexec/mars/stage-seed-disk" \
+      "${imageSrc}/packaging/darwin-vm/stage_seed_disk.c"
     ${pkgs.coreutils}/bin/chmod 0555 "$rootfs_dir/usr/libexec/mars/stage-seed-disk"
 
     ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/systemd/system/mars-guest-seed.service" <<'EOF'
