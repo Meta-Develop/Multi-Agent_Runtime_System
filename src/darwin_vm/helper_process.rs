@@ -5,8 +5,9 @@
 //! environment, reports NDJSON [`DarwinVmLifecycleEvent`]s on stdout, and is
 //! driven by `SIGUSR1` (freeze), `SIGUSR2` (thaw) and `SIGTERM` (stop). Every
 //! wait is bounded and any unexpected event fails a transition closed. The
-//! helper leads its own process group, and every teardown, including dropping
-//! the adapter, kills the rest of that group before reaping the helper. The pipe
+//! helper is spawned leading its own process group, and every teardown,
+//! including dropping the adapter, kills the helper and the rest of that group
+//! before reaping it. The pipe
 //! readers are cancellable, so a process that left the group and holds a pipe
 //! open cannot outlive them.
 
@@ -334,7 +335,6 @@ impl ProcessHandle {
 struct DarwinProcessIdentity {
     pid: u32,
     ppid: u32,
-    pgid: u32,
     start_tvsec: u64,
     start_tvusec: u64,
 }
@@ -372,26 +372,26 @@ impl DarwinProcessIdentity {
         Ok(Self {
             pid: info.pbi_pid,
             ppid: info.pbi_ppid,
-            pgid: info.pbi_pgid,
             start_tvsec: info.pbi_start_tvsec,
             start_tvusec: info.pbi_start_tvusec,
         })
     }
 
-    /// Read `pid`, failing with `ECHILD` unless it names a child of this process
-    /// that leads its own group. Zombies are included.
+    /// Read `pid`, failing with `ECHILD` unless it names a child of this
+    /// process. Zombies are included. The child may change its process group,
+    /// so group membership is not part of its identity.
     fn read_child(pid: libc::pid_t) -> io::Result<Self> {
         let identity = Self::read(pid).map_err(esrch_as_ownership_lost)?;
         let expected = u32::try_from(pid).map_err(io::Error::other)?;
         // SAFETY: `getpid` has no preconditions.
         let parent = u32::try_from(unsafe { libc::getpid() }).map_err(io::Error::other)?;
-        if identity.pid != expected || identity.ppid != parent || identity.pgid != expected {
+        if identity.pid != expected || identity.ppid != parent {
             return Err(io::Error::from_raw_os_error(libc::ECHILD));
         }
         Ok(identity)
     }
 
-    /// Identify `pid`, which must be an unreaped child leading its own group.
+    /// Identify `pid`, which must be an unreaped child.
     fn capture(pid: libc::pid_t) -> io::Result<Self> {
         let id = libc::id_t::try_from(pid).map_err(io::Error::other)?;
         // First, so that an already reaped child is reported as lost.
@@ -469,7 +469,8 @@ impl ProcessHandle {
 /// confirmed empty; a failed inspection is an error.
 ///
 /// `killpg` skips a member that is still exiting, before its files are closed,
-/// so an empty answer is confirmed against the group's member list.
+/// so an empty answer is confirmed against the group's member list. `pgid` is
+/// also the PID of the unreaped leader.
 #[cfg(target_os = "macos")]
 fn has_live_group_members(pgid: libc::pid_t) -> io::Result<bool> {
     // SAFETY: signal 0 only checks for signalable members.
@@ -484,6 +485,8 @@ fn has_live_group_members(pgid: libc::pid_t) -> io::Result<bool> {
     let capacity = mem::size_of_val(&members);
     let group = u32::try_from(pgid).map_err(io::Error::other)?;
     let buffer_size = libc::c_int::try_from(capacity).map_err(io::Error::other)?;
+    // SAFETY: `__error` returns the calling thread's `errno`.
+    unsafe { *libc::__error() = 0 };
     // SAFETY: `members` is writable for `buffer_size` bytes.
     let bytes = unsafe {
         libc::proc_listpids(
@@ -493,9 +496,14 @@ fn has_live_group_members(pgid: libc::pid_t) -> io::Result<bool> {
             buffer_size,
         )
     };
-    // The unreaped leader is always listed, so an empty answer is a failure, and
-    // a full one may be truncated.
+    // A failed listing returns zero with `errno` set.
+    let listing_errno = io::Error::last_os_error().raw_os_error();
     let bytes = usize::try_from(bytes).map_err(io::Error::other)?;
+    // The unreaped leader is listed unless it has left the group, so any other
+    // empty answer is a failure, and a full one may be truncated.
+    if bytes == 0 && listing_errno == Some(0) && read_bsd_info(pgid)?.pbi_pgid != group {
+        return Ok(false);
+    }
     if bytes == 0 || bytes >= capacity {
         return Err(io::Error::other(format!(
             "process group listing returned {bytes} of {capacity} bytes"
@@ -586,6 +594,56 @@ fn has_live_group_members(_pgid: libc::pid_t) -> io::Result<bool> {
     Ok(false)
 }
 
+/// Show that `pid` is a child of `parent_pid`, running or an unreaped zombie.
+/// `ECHILD` means it is not; any other error leaves that unknown.
+#[cfg(any(target_os = "linux", test))]
+fn verify_linux_child_via_proc(
+    proc_root: &std::path::Path,
+    pid: libc::pid_t,
+    parent_pid: libc::pid_t,
+) -> io::Result<()> {
+    let lost = || io::Error::from_raw_os_error(libc::ECHILD);
+    let stat = match std::fs::read(proc_root.join(pid.to_string()).join("stat")) {
+        Ok(stat) => stat,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            return Err(lost());
+        }
+        Err(error) => return Err(error),
+    };
+    // The parent follows the state, after the parenthesized command name.
+    let ppid: libc::pid_t = String::from_utf8_lossy(&stat)
+        .rsplit_once(')')
+        .and_then(|(_, fields)| fields.split_ascii_whitespace().nth(1)?.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed process stat"))?;
+    if parent_pid != ppid {
+        return Err(lost());
+    }
+    Ok(())
+}
+
+/// Ownership proof for a child without a handle, not relying on `waitid`.
+/// Succeeds for a running child and for an unreaped zombie.
+#[cfg(target_os = "macos")]
+fn verify_unbound_child(pid: libc::pid_t) -> io::Result<()> {
+    DarwinProcessIdentity::read_child(pid).map(drop)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_unbound_child(pid: libc::pid_t) -> io::Result<()> {
+    // SAFETY: `getpid` has no preconditions.
+    let parent = unsafe { libc::getpid() };
+    verify_linux_child_via_proc(std::path::Path::new("/proc"), pid, parent)
+}
+
+/// An exited child cannot be told from a running one here without `waitid`.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn verify_unbound_child(_pid: libc::pid_t) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::ENOSYS))
+}
+
 /// Decide whether the group may be signalled by number after the direct signal.
 /// `Err` forbids it: ownership is lost or cannot be verified. `Ok` carries a
 /// direct failure to report once the group has been signalled.
@@ -634,12 +692,12 @@ fn kill_group_without_waitid(
     }
 }
 
-/// An unreaped helper that leads its own process group. Ownership is verified
+/// An unreaped helper, spawned leading its own process group. Ownership is verified
 /// before anything is signalled or reaped; `ECHILD` from any method means it is
 /// permanently lost.
 struct OwnedHelperProcess {
     child: Child,
-    /// Greater than 1, and also the process group ID.
+    /// Greater than 1, and also the ID of the group spawned for the helper.
     pid: libc::pid_t,
     /// `None` only while discarding a child that could not be bound.
     handle: Option<ProcessHandle>,
@@ -729,29 +787,15 @@ impl OwnedHelperProcess {
         self.reap_if_group_empty()
     }
 
-    /// Recovery for a child that could not be bound, while discarding it.
+    /// Recovery for a child that could not be bound, while discarding it. The
+    /// leader may have exited with descendants still running, so it is not
+    /// reaped until its group has been killed.
     fn reap_unbound_without_waitid(&mut self) -> io::Result<Option<ExitStatus>> {
         let pid = self.pid;
-        // Process information identifies even an exited leader.
-        #[cfg(target_os = "macos")]
-        match DarwinProcessIdentity::read_child(pid) {
-            Ok(_) => {
-                let verify = || DarwinProcessIdentity::read_child(pid).map(drop);
-                kill_group_without_waitid(pid, kill_pid(pid, libc::SIGKILL), verify)?;
-                return self.reap_if_group_empty();
-            }
-            Err(error) if is_ownership_lost(&error) => return Err(error),
-            Err(_) => {}
-        }
-        // Otherwise only a running result from `waitpid` proves that `pid` still
-        // names the helper.
-        if let Some(status) = self.child.try_wait()? {
-            return Ok(Some(status));
-        }
-        kill_group_without_waitid(pid, kill_pid(pid, libc::SIGKILL), || Ok(()))?;
-        // An inspection failure is reported; a later step reaps.
-        has_live_group_members(pid)?;
-        Ok(None)
+        let verify = || verify_unbound_child(pid);
+        verify()?;
+        kill_group_without_waitid(pid, kill_pid(pid, libc::SIGKILL), verify)?;
+        self.reap_if_group_empty()
     }
 
     /// Reap without blocking, but only once the group is confirmed to have no
@@ -774,9 +818,12 @@ impl OwnedHelperProcess {
         }
     }
 
-    /// Signal the helper alone, after verifying ownership.
+    /// Signal the running helper alone, after verifying ownership. `ESRCH`
+    /// means it has exited; a zombie would otherwise accept the signal.
     fn signal(&self, signal: libc::c_int) -> io::Result<()> {
-        self.exited_without_reap()?;
+        if self.exited_without_reap()? {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
         match &self.handle {
             Some(handle) => handle.signal(self.pid, signal),
             None => kill_pid(self.pid, signal),
@@ -921,7 +968,7 @@ impl EventMessage {
 /// observed with `WNOWAIT`, so the helper stays a zombie until teardown reaps it.
 /// On Linux, signals to the helper go through a `pidfd`, so the kernel binds
 /// them to that process. macOS has no unprivileged equivalent: the helper's
-/// parent, group and start time are checked before each signal, which narrows
+/// parent and start time are checked before each signal, which narrows
 /// but cannot close the window against a competing reaper. On both, the process
 /// group is signalled by number. The host must therefore not reap this child
 /// elsewhere, for example with `waitpid(-1)`.
@@ -1495,6 +1542,11 @@ signal.signal(signal.SIGTERM, terminate)
 
 if mode == "early_exit":
     os._exit(3)
+if mode == "exit_after_start":
+    emit("started")
+    os._exit(0)
+if mode == "leave_group":
+    os.setpgid(0, os.getpgid(os.getppid()))
 if mode == "unterminated":
     os.write(1, b'{"schema_version":1,"event":"started","architecture":"arm64","network_profile":"none"}')
     os._exit(0)
@@ -2071,11 +2123,19 @@ while True:
         Ok(())
     }
 
-    #[test]
-    fn recovery_without_waitid_kills_descendant_before_reaping_exited_leader() -> Result<()> {
-        let mock = Mock::new("orphan")?;
+    fn wait_until_exited(process: &OwnedHelperProcess) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !process.exited_without_reap()? {
+            ensure!(Instant::now() < deadline, "the child did not exit");
+            thread::sleep(EXIT_POLL_INTERVAL);
+        }
+        Ok(())
+    }
+
+    /// An exited, unreaped leader whose descendant still holds the returned lock.
+    fn spawn_orphaning_leader(mock: &Mock) -> Result<(OwnedHelperProcess, fs::File)> {
         // Running the interpreter directly cannot fail with `ETXTBSY`.
-        let mut process = OwnedHelperProcess::spawn(
+        let process = OwnedHelperProcess::spawn(
             Command::new("python3")
                 .arg(&mock.config.helper_executable)
                 .arg("--boot-config")
@@ -2085,16 +2145,103 @@ while True:
                 .stdout(Stdio::null())
                 .stderr(Stdio::null()),
         )?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !process.exited_without_reap()? {
-            assert!(Instant::now() < deadline, "the leader did not exit");
-            thread::sleep(EXIT_POLL_INTERVAL);
-        }
+        wait_until_exited(&process)?;
         let lock = fs::File::open(mock.dir.path().join("boot.json.lock"))?;
-        assert!(!try_lock_exclusive(&lock)?, "the lock is not held");
+        ensure!(!try_lock_exclusive(&lock)?, "the lock is not held");
+        Ok((process, lock))
+    }
+
+    #[test]
+    fn recovery_without_waitid_kills_descendant_before_reaping_exited_leader() -> Result<()> {
+        let mock = Mock::new("orphan")?;
+        let (mut process, lock) = spawn_orphaning_leader(&mock)?;
         let status = recover_without_waitid(&mut process)?;
         assert!(try_lock_exclusive(&lock)?, "the descendant survived");
         assert_eq!(status.code(), Some(0));
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn recovery_without_waitid_kills_descendant_for_unbound_exited_leader() -> Result<()> {
+        let mock = Mock::new("orphan")?;
+        let (mut process, lock) = spawn_orphaning_leader(&mock)?;
+        process.handle = None;
+        let status = recover_without_waitid(&mut process)?;
+        assert!(try_lock_exclusive(&lock)?, "the descendant survived");
+        assert_eq!(status.code(), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn linux_proc_child_verification_checks_ppid_and_fails_closed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::create_dir(root.join("42"))?;
+        let stat = root.join("42/stat");
+        for state in ["S", "Z"] {
+            fs::write(&stat, format!("42 (a) b) {state} 7 42 42 0 -1"))?;
+            verify_linux_child_via_proc(root, 42, 7)?;
+            assert!(verify_linux_child_via_proc(root, 42, 8)
+                .is_err_and(|error| is_ownership_lost(&error)));
+        }
+        assert!(
+            verify_linux_child_via_proc(root, 43, 7).is_err_and(|error| is_ownership_lost(&error))
+        );
+
+        let unknown = || {
+            verify_linux_child_via_proc(root, 42, 7).is_err_and(|error| !is_ownership_lost(&error))
+        };
+        fs::write(&stat, "42 (truncated")?;
+        assert!(unknown());
+        // Unreadable even to a privileged user.
+        fs::remove_file(&stat)?;
+        fs::create_dir(&stat)?;
+        assert!(unknown());
+        Ok(())
+    }
+
+    #[test]
+    fn helper_changing_process_group_is_still_killed_and_reaped() -> Result<()> {
+        for wait in [true, false] {
+            let mut mock = Mock::new("leave_group")?;
+            mock.config.timeouts.stop_grace_timeout = Duration::from_millis(200);
+            let mut helper = mock.spawn()?;
+            let pid = helper.pid();
+            let raw_pid = libc::pid_t::try_from(pid)?;
+            // SAFETY: neither call takes a pointer.
+            let (group, own_group) = unsafe { (libc::getpgid(raw_pid), libc::getpgrp()) };
+            assert_eq!(group, own_group);
+            let process = helper.process.as_ref().context("helper was released")?;
+            assert!(!process.exited_without_reap()?);
+            if wait {
+                let outcome = helper.wait_stopped()?;
+                assert!(outcome.helper_reaped);
+                assert_eq!(outcome.exit_code, 128 + libc::SIGKILL);
+                assert_reaped(pid);
+            }
+            drop(helper);
+            assert_reaped(pid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn signal_rejects_already_exited_unreaped_helper() -> Result<()> {
+        let process = OwnedHelperProcess::spawn(&mut Command::new("true"))?;
+        wait_until_exited(&process)?;
+        assert!(process
+            .signal(libc::SIGTERM)
+            .is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH)));
+        process.discard();
+
+        let mock = Mock::new("exit_after_start")?;
+        let mut helper = mock.spawn()?;
+        assert!(helper.wait_exit(Duration::from_secs(10))?);
+        assert!(helper
+            .request_stop(DarwinVmTeardownClass::OperatorCancellation)
+            .is_err());
+        assert!(!helper.reaped);
         Ok(())
     }
 
