@@ -368,6 +368,22 @@ pub trait ProviderAdapter: Send + Sync {
         Ok((snapshots, plan_label))
     }
 
+    /// Store-aware variant of
+    /// [`Self::quota_and_plan_for_account_with_deadline`].
+    ///
+    /// Adapters whose live quota probe needs the account's credential (for
+    /// example a bearer held only in the `CredentialStore`) override this
+    /// method. The default ignores the store, so every other adapter keeps its
+    /// existing behavior.
+    fn quota_and_plan_for_account_with_store_and_deadline(
+        &self,
+        account: &StoredAccountMetadata,
+        _credential_store: Option<&dyn CredentialStore>,
+        deadline: Option<Instant>,
+    ) -> Result<(Vec<QuotaSnapshot>, Option<String>)> {
+        self.quota_and_plan_for_account_with_deadline(account, deadline)
+    }
+
     /// Observe the exact selected binding within an optional request deadline.
     ///
     /// Preserves binding-aware adapter overrides (`observe_account_for_binding`)
@@ -445,7 +461,11 @@ pub trait ProviderAdapter: Send + Sync {
                 None => None,
             };
             payload.quota = Some(
-                match self.quota_and_plan_for_account_with_deadline(account, probe_deadline) {
+                match self.quota_and_plan_for_account_with_store_and_deadline(
+                    account,
+                    credential_store,
+                    probe_deadline,
+                ) {
                     Ok((snapshots, _)) if snapshots.is_empty() => CategoryObservation::unknown(),
                     Ok((snapshots, plan_label)) => {
                         if let Some(message) = observe::invalid_quota_snapshot_message(&snapshots) {

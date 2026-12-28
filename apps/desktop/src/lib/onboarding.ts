@@ -219,9 +219,9 @@ const PROVIDER_GUIDES: Record<string, ProviderOnboardingGuide> = {
   },
   'github-copilot': {
     providerId: 'github-copilot',
-    cliInstallCommand: null,
-    cliLoginCommand: 'gh auth login',
-    note: 'Authenticate GitHub CLI for Copilot access.',
+    cliInstallCommand: 'npm install -g @github/copilot',
+    cliLoginCommand: 'copilot login',
+    note: 'GitHub Copilot supports OAuth device-flow and token accounts. Import a token on the Accounts page, or run `mars account add copilot` for the device flow; MARS ranks accounts by live Copilot quota from the `/copilot_internal/user` endpoint.',
   },
 }
 

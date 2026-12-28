@@ -140,6 +140,17 @@ describe('onboarding helpers', () => {
     expect(providerOnboardingGuide('vibe-cli')?.note).toMatch(
       /OAuth and API-key accounts/,
     )
+    expect(providerOnboardingGuide('github-copilot')).toMatchObject({
+      providerId: 'github-copilot',
+      cliInstallCommand: 'npm install -g @github/copilot',
+      cliLoginCommand: 'copilot login',
+    })
+    expect(providerOnboardingGuide('github-copilot')?.note).toMatch(
+      /device-flow and token accounts/i,
+    )
+    expect(providerOnboardingGuide('github-copilot')?.note).toMatch(
+      /copilot_internal\/user/,
+    )
     expect(providerOnboardingGuide('unknown-provider')).toBeNull()
     expect(providerOnboardingGuide('constructor')).toBeNull()
     expect(providerOnboardingGuide('toString')).toBeNull()

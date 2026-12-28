@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use coding_agent_manager_lib::error::{Error, Result};
 use coding_agent_manager_lib::model::{
@@ -601,4 +602,170 @@ fn tree_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut output = BTreeMap::new();
     visit(root, root, &mut output);
     output
+}
+
+// ---------------------------------------------------------------------------
+// Live quota probe wiring (hermetic: injected runner or no network at all)
+// ---------------------------------------------------------------------------
+
+const FAR_FUTURE_MS: u64 = 4_102_444_800_000;
+
+fn write_creds(home: &Path, token: &str, expiry_ms: u64) -> Result<()> {
+    fs::create_dir_all(home.join(".gemini")).expect("oauth dir");
+    fs::write(
+        home.join(".gemini/oauth_creds.json"),
+        format!(r#"{{"access_token":"{token}","expiry_date":{expiry_ms},"token_type":"Bearer"}}"#),
+    )
+    .expect("creds");
+    fs::write(
+        home.join(".gemini/google_accounts.json"),
+        br#"{"active":"FAKE-user-0001@example.invalid","old":[]}"#,
+    )
+    .expect("accounts");
+    Ok(())
+}
+
+fn write_creds_a(home: &Path) -> Result<()> {
+    write_creds(home, "FAKE-quota-token-A", FAR_FUTURE_MS)
+}
+
+fn write_creds_b(home: &Path) -> Result<()> {
+    write_creds(home, "FAKE-quota-token-B", FAR_FUTURE_MS)
+}
+
+/// Responds from the isolated home it is handed, proving per-account scoping.
+fn quota_by_home(home: &Path) -> std::io::Result<Vec<u8>> {
+    let creds = fs::read_to_string(home.join(".gemini/oauth_creds.json"))?;
+    let (model, remaining, reset) = if creds.contains("FAKE-quota-token-A") {
+        ("gemini-2.5-pro", 0.75, "2027-01-01T00:00:00Z")
+    } else if creds.contains("FAKE-quota-token-B") {
+        ("gemini-2.5-flash", 0.10, "2027-02-02T00:00:00Z")
+    } else {
+        return Ok(Vec::new());
+    };
+    Ok(format!(
+        r#"{{"buckets":[{{"modelId":"{model}","remainingFraction":{remaining},"resetTime":"{reset}","tokenType":"REQUESTS"}}]}}"#
+    )
+    .into_bytes())
+}
+
+#[test]
+fn managed_oauth_accounts_probe_only_their_own_home() {
+    let fixture = Fixture::new();
+    let registry = fixture.registry();
+    let adapter = fixture
+        .adapter(None)
+        .with_oauth_completer(write_creds_a)
+        .with_quota_runner(quota_by_home);
+    add_managed_account_for(
+        &registry,
+        &adapter,
+        "alpha",
+        "Alpha",
+        None,
+        Some(AuthKind::OAuth),
+    )
+    .expect("add alpha");
+    let adapter = fixture
+        .adapter(None)
+        .with_oauth_completer(write_creds_b)
+        .with_quota_runner(quota_by_home);
+    add_managed_account_for(
+        &registry,
+        &adapter,
+        "beta",
+        "Beta",
+        None,
+        Some(AuthKind::OAuth),
+    )
+    .expect("add beta");
+
+    let alpha = registry.account(PROVIDER_ID, "alpha").expect("alpha meta");
+    let beta = registry.account(PROVIDER_ID, "beta").expect("beta meta");
+    let alpha_quota = adapter.quota_for_account(&alpha).expect("alpha quota");
+    let beta_quota = adapter.quota_for_account(&beta).expect("beta quota");
+
+    assert_eq!(alpha_quota.len(), 1);
+    assert_eq!(alpha_quota[0].account_id, "alpha");
+    assert_eq!(alpha_quota[0].model.as_deref(), Some("gemini-2.5-pro"));
+    assert!((alpha_quota[0].utilization - 0.25).abs() < 1e-6);
+    assert_eq!(
+        alpha_quota[0].resets_at.as_deref(),
+        Some("2027-01-01T00:00:00Z")
+    );
+
+    assert_eq!(beta_quota.len(), 1);
+    assert_eq!(beta_quota[0].account_id, "beta");
+    assert_eq!(beta_quota[0].model.as_deref(), Some("gemini-2.5-flash"));
+    assert!((beta_quota[0].utilization - 0.90).abs() < 1e-6);
+    assert_eq!(
+        beta_quota[0].resets_at.as_deref(),
+        Some("2027-02-02T00:00:00Z")
+    );
+
+    let (with_deadline, plan) = adapter
+        .quota_and_plan_for_account_with_deadline(
+            &beta,
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .expect("deadline quota");
+    assert_eq!(with_deadline.len(), 1);
+    assert_eq!(with_deadline[0].account_id, "beta");
+    assert_eq!(with_deadline[0].model, beta_quota[0].model);
+    assert_eq!(with_deadline[0].resets_at, beta_quota[0].resets_at);
+    assert_eq!(plan, None);
+
+    let surfaces = format!("{alpha_quota:?} {beta_quota:?} {adapter:?}");
+    assert!(!surfaces.contains("FAKE-quota-token"));
+}
+
+#[test]
+fn quota_without_runner_is_offline_empty_for_injected_homes() {
+    let fixture = Fixture::new();
+    let registry = fixture.registry();
+    let adapter = fixture.adapter(None).with_oauth_completer(write_creds_a);
+    add_managed_account_for(
+        &registry,
+        &adapter,
+        "alpha",
+        "Alpha",
+        None,
+        Some(AuthKind::OAuth),
+    )
+    .expect("add alpha");
+    let alpha = registry.account(PROVIDER_ID, "alpha").expect("alpha meta");
+    assert!(adapter.quota_for_account(&alpha).expect("quota").is_empty());
+    let (snapshots, plan) = adapter
+        .quota_and_plan_for_account_with_deadline(
+            &alpha,
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .expect("deadline quota");
+    assert!(snapshots.is_empty());
+    assert_eq!(plan, None);
+
+    // Live on-disk login in the injected home must not trigger a network call.
+    write_creds(
+        &fixture.config.join("home"),
+        "FAKE-live-token",
+        FAR_FUTURE_MS,
+    )
+    .expect("live");
+    assert!(adapter.quota().expect("ambient quota").is_empty());
+}
+
+#[test]
+fn api_key_accounts_have_no_quota_even_with_a_runner() {
+    let fixture = Fixture::new();
+    let adapter = fixture.adapter(None).with_quota_runner(quota_by_home);
+    let account = complete_account("work");
+    assert!(adapter
+        .quota_for_account(&account)
+        .expect("api key quota")
+        .is_empty());
+    let (snapshots, plan) = adapter
+        .quota_and_plan_for_account_with_deadline(&account, None)
+        .expect("api key deadline quota");
+    assert!(snapshots.is_empty());
+    assert_eq!(plan, None);
 }

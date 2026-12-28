@@ -851,7 +851,7 @@ function progressMessage(
 ): string {
   if (kind === 'add') {
     if (importsParentApiKey(provider, authKind)) {
-      return `Importing API key for ${accountId} from the native parent process into CredentialStore…`
+      return `Importing ${importedSecretNoun(provider)} for ${accountId} from the native parent process into CredentialStore…`
     }
     if (provider.id === 'gemini-cli') {
       return `Signing in to ${provider.displayName} as ${accountId}. Finish Google sign-in in the browser; this window never takes a password. Leaving this page does not cancel it.`
@@ -888,7 +888,7 @@ function successMessage(
 ): string {
   if (kind === 'add') {
     if (importsParentApiKey(provider, authKind)) {
-      return `Imported API key for ${accountId}.`
+      return `Imported ${importedSecretNoun(provider)} for ${accountId}.`
     }
     return `Signed in to ${provider.displayName} as ${accountId}.`
   }
@@ -916,7 +916,7 @@ function failureLead(
 ): string {
   if (kind === 'add') {
     if (importsParentApiKey(provider, authKind)) {
-      return `Could not import API key for ${accountId}:`
+      return `Could not import ${importedSecretNoun(provider)} for ${accountId}:`
     }
     return `Could not sign in to ${provider.displayName} as ${accountId}:`
   }
@@ -935,6 +935,11 @@ function failureLead(
   return `Could not delete ${accountName}:`
 }
 
+/** What a parent-process import is called for this provider. */
+function importedSecretNoun(provider: ProviderDescriptor): string {
+  return provider.id === 'github-copilot' ? 'GitHub token' : 'API key'
+}
+
 /** Providers whose API key is imported from the native parent process environment. */
 function importsParentApiKey(
   provider: ProviderDescriptor,
@@ -942,7 +947,9 @@ function importsParentApiKey(
 ): boolean {
   return (
     authKind === 'api-key' &&
-    (provider.id === 'gemini-cli' || provider.id === 'vibe-cli')
+    (provider.id === 'gemini-cli' ||
+      provider.id === 'vibe-cli' ||
+      provider.id === 'github-copilot')
   )
 }
 

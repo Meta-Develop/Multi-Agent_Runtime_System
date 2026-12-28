@@ -16,10 +16,13 @@
 
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
+use zeroize::Zeroizing;
 
 use super::{
     account_id_is_safe, binary_on_path, home_dir, managed_account_dir, ActivationMechanism,
@@ -43,6 +46,10 @@ const API_KEY_AUTH_TYPE: &str = "gemini-api-key";
 const OAUTH_AUTH_TYPE: &str = "oauth-personal";
 const AMBIENT_API_KEY_ACCOUNT_ID: &str = "gemini-cli-ambient-api-key";
 const LIVE_OAUTH_ACCOUNT_ID: &str = "gemini-cli-on-disk";
+/// Pinned Code Assist origin. The bearer token is never sent anywhere else.
+const CODE_ASSIST_ORIGIN: &str = "https://cloudcode-pa.googleapis.com";
+const MAX_PROBE_BYTES: usize = 64 * 1024;
+const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const REMOVED_AUTH_ENVIRONMENT: &[&str] = &[
     "GOOGLE_GENAI_USE_GCA",
@@ -315,6 +322,41 @@ impl GeminiCliAdapter {
             PROVIDER_ID,
             &account.id,
         ))
+    }
+
+    /// Account-scoped quota. API-key accounts have no quota endpoint. Managed
+    /// OAuth accounts probe their own isolated home only.
+    fn quota_for_account_until(
+        &self,
+        account: &StoredAccountMetadata,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<crate::model::QuotaSnapshot>> {
+        if self.quota_runner.is_none() && self.home.is_some() {
+            return Ok(Vec::new());
+        }
+        self.validate_metadata(account)?;
+        if account.material != StoredAccountMaterial::VendorHome {
+            return Ok(Vec::new());
+        }
+        let home = self.managed_home(account)?;
+        let Some(runner) = self.quota_runner else {
+            if account.state != StoredAccountState::Complete
+                || validate_directory(&home, "managed Gemini home").is_err()
+            {
+                return Ok(Vec::new());
+            }
+            return Ok(live_quota_snapshots(&account.id, &home, deadline));
+        };
+        let bytes = runner(&home).map_err(|error| {
+            config_read(format!("Gemini quota probe failed ({})", error.kind()))
+        })?;
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let payload: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| config_read("Gemini quota probe returned invalid JSON"))?;
+        parse_gemini_user_quota_response(&account.id, &payload, time::OffsetDateTime::now_utc())
+            .map_err(config_read)
     }
 
     fn complete_oauth(&self, home: &Path) -> Result<()> {
@@ -774,8 +816,16 @@ impl ProviderAdapter for GeminiCliAdapter {
 
     fn quota(&self) -> Result<Vec<crate::model::QuotaSnapshot>> {
         let Some(runner) = self.quota_runner else {
-            // No local quota file exists without a live Code Assist call (`docs/research/gemini-cli.md` §6).
-            return Ok(Vec::new());
+            // Hermetic (injected-home) contexts never touch the network.
+            if self.home.is_some() {
+                return Ok(Vec::new());
+            }
+            // Production: live Code Assist probe for the on-disk OAuth login.
+            // Every failure is "no signal" (`docs/research/gemini-cli.md` §6).
+            let Some(home) = self.cwd().and_then(|cwd| self.resolved_home_for(&cwd)).ok() else {
+                return Ok(Vec::new());
+            };
+            return Ok(live_quota_snapshots(LIVE_OAUTH_ACCOUNT_ID, &home, None));
         };
         let home =
             self.home.clone().or_else(home_dir).ok_or_else(|| {
@@ -801,24 +851,17 @@ impl ProviderAdapter for GeminiCliAdapter {
         &self,
         account: &StoredAccountMetadata,
     ) -> Result<Vec<crate::model::QuotaSnapshot>> {
-        let Some(runner) = self.quota_runner else {
-            return Ok(Vec::new());
-        };
-        self.validate_metadata(account)?;
-        if account.material != StoredAccountMaterial::VendorHome {
-            return Ok(Vec::new());
-        }
-        let home = self.managed_home(account)?;
-        let bytes = runner(&home).map_err(|error| {
-            config_read(format!("Gemini quota probe failed ({})", error.kind()))
-        })?;
-        if bytes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let payload: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|_| config_read("Gemini quota probe returned invalid JSON"))?;
-        parse_gemini_user_quota_response(&account.id, &payload, time::OffsetDateTime::now_utc())
-            .map_err(config_read)
+        self.quota_for_account_until(account, None)
+    }
+
+    fn quota_and_plan_for_account_with_deadline(
+        &self,
+        account: &StoredAccountMetadata,
+        deadline: Option<Instant>,
+    ) -> Result<(Vec<crate::model::QuotaSnapshot>, Option<String>)> {
+        // Code Assist exposes no plan label that is safe to publish (§6a), so
+        // the plan stays unknown and only the bounded quota probe runs.
+        Ok((self.quota_for_account_until(account, deadline)?, None))
     }
 
     fn observe_auth_for_account(
@@ -945,6 +988,215 @@ pub fn parse_gemini_user_quota_response(
         });
     }
     Ok(snapshots)
+}
+
+// ---------------------------------------------------------------------------
+// Live Code Assist quota probe
+// ---------------------------------------------------------------------------
+
+const LOAD_CODE_ASSIST_BODY: &str = r#"{"metadata":{"ideType":"IDE_UNSPECIFIED","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}"#;
+
+/// Bounded, non-following read of a regular file. Token bytes stay zeroized.
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> io::Result<Zeroizing<Vec<u8>>> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if usize::try_from(metadata.len()).map_or(true, |len| len > max_bytes) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+/// Extract a non-expired `access_token` from `oauth_creds.json`. A missing,
+/// unreadable, symlinked, oversized, malformed or expired file yields `None`
+/// without any network call. A missing `expiry_date` is treated as expired.
+fn read_access_token(home: &Path, now: time::OffsetDateTime) -> Option<Zeroizing<String>> {
+    let gemini_dir = fs::symlink_metadata(home.join(".gemini")).ok()?;
+    if gemini_dir.file_type().is_symlink() || !gemini_dir.is_dir() {
+        return None;
+    }
+    let bytes = read_bounded_regular_file(&oauth_creds_path(home), MAX_PROBE_BYTES).ok()?;
+    let root: Value = serde_json::from_slice(&bytes).ok()?;
+    drop(bytes);
+    let object = root.as_object()?;
+    let expiry_ms = object.get("expiry_date").and_then(Value::as_f64)?;
+    let now_ms = now.unix_timestamp_nanos() as f64 / 1.0e6;
+    if !expiry_ms.is_finite() || expiry_ms <= now_ms {
+        return None;
+    }
+    let token = object
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    Some(Zeroizing::new(token.to_string()))
+}
+
+/// `Ok(Some(id))` for a string `cloudaicompanionProject`, `Ok(None)` for valid
+/// JSON without one, `Err(())` for a malformed or non-object body.
+fn parse_load_code_assist_project(bytes: &[u8]) -> std::result::Result<Option<String>, ()> {
+    if bytes.is_empty() || bytes.len() > MAX_PROBE_BYTES {
+        return Err(());
+    }
+    let Value::Object(object) = serde_json::from_slice::<Value>(bytes).map_err(|_| ())? else {
+        return Err(());
+    };
+    Ok(object
+        .get("cloudaicompanionProject")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned))
+}
+
+async fn post_json_bounded(
+    client: &reqwest::Client,
+    url: &str,
+    authorization: &reqwest::header::HeaderValue,
+    body: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let mut response = client
+        .post(url)
+        .header(reqwest::header::AUTHORIZATION, authorization.clone())
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::ACCEPT, "application/json")
+        .body(body)
+        .send()
+        .await
+        .ok()?;
+    if response.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if out.len().saturating_add(chunk.len()) > MAX_PROBE_BYTES {
+            return None;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Some(out)
+}
+
+/// `loadCodeAssist` then `retrieveUserQuota` against `origin`. Production
+/// always passes [`CODE_ASSIST_ORIGIN`]; the parameter is a test seam only.
+async fn fetch_user_quota(origin: String, token: Zeroizing<String>) -> Option<Vec<u8>> {
+    let header = Zeroizing::new(format!("Bearer {}", token.as_str()));
+    let mut authorization = reqwest::header::HeaderValue::from_str(&header).ok()?;
+    authorization.set_sensitive(true);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .ok()?;
+    let loaded = post_json_bounded(
+        &client,
+        &format!("{origin}/v1internal:loadCodeAssist"),
+        &authorization,
+        LOAD_CODE_ASSIST_BODY.as_bytes().to_vec(),
+    )
+    .await?;
+    let project = parse_load_code_assist_project(&loaded).ok()?;
+    let request = match project {
+        Some(project) => serde_json::json!({ "project": project }),
+        None => serde_json::json!({}),
+    };
+    post_json_bounded(
+        &client,
+        &format!("{origin}/v1internal:retrieveUserQuota"),
+        &authorization,
+        serde_json::to_vec(&request).ok()?,
+    )
+    .await
+}
+
+/// Blocking wrapper: dedicated thread with a private current-thread runtime so
+/// it is safe from any calling context.
+fn http_quota_probe(origin: &str, token: &Zeroizing<String>, timeout: Duration) -> Option<Vec<u8>> {
+    let origin = origin.to_string();
+    let token = Zeroizing::new(token.as_str().to_string());
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("gemini-quota-probe".into())
+        .spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()
+                .and_then(|runtime| {
+                    runtime.block_on(async {
+                        tokio::time::timeout(timeout, fetch_user_quota(origin, token))
+                            .await
+                            .ok()
+                            .flatten()
+                    })
+                });
+            let _ = sender.send(result);
+        })
+        .ok()?;
+    receiver
+        .recv_timeout(timeout + Duration::from_millis(500))
+        .ok()
+        .flatten()
+}
+
+/// Total probe budget: `min(5s, remaining deadline)`; `None` when exhausted.
+fn probe_timeout(deadline: Option<Instant>) -> Option<Duration> {
+    match deadline {
+        None => Some(MAX_PROBE_TIMEOUT),
+        Some(deadline) => deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .map(|remaining| remaining.min(MAX_PROBE_TIMEOUT)),
+    }
+}
+
+fn probe_snapshots(
+    account_id: &str,
+    home: &Path,
+    origin: &str,
+    deadline: Option<Instant>,
+) -> Vec<crate::model::QuotaSnapshot> {
+    let now = time::OffsetDateTime::now_utc();
+    let Some(timeout) = probe_timeout(deadline) else {
+        return Vec::new();
+    };
+    let Some(token) = read_access_token(home, now) else {
+        return Vec::new();
+    };
+    let Some(bytes) = http_quota_probe(origin, &token, timeout) else {
+        return Vec::new();
+    };
+    drop(token);
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|payload| parse_gemini_user_quota_response(account_id, &payload, now).ok())
+        .unwrap_or_default()
+}
+
+/// Live probe against the pinned Code Assist origin. Fails closed to empty.
+fn live_quota_snapshots(
+    account_id: &str,
+    home: &Path,
+    deadline: Option<Instant>,
+) -> Vec<crate::model::QuotaSnapshot> {
+    probe_snapshots(account_id, home, CODE_ASSIST_ORIGIN, deadline)
 }
 
 #[derive(Clone, Default)]
@@ -1926,5 +2178,383 @@ mod tests {
         assert!(adapter
             .provision_stored_account(&oauth_metadata("work", StoredAccountState::Pending))
             .is_err());
+    }
+
+    // -- Live Code Assist quota probe ------------------------------------
+
+    use std::io::Write as _;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    const FAR_FUTURE_MS: u64 = 4_102_444_800_000;
+    const PROBE_TOKEN: &str = "FAKE-probe-access-token-0001";
+
+    fn probe_home(creds: Option<&str>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        if let Some(creds) = creds {
+            fs::create_dir_all(dir.path().join(".gemini")).expect("gemini dir");
+            fs::write(dir.path().join(".gemini/oauth_creds.json"), creds).expect("creds");
+        }
+        dir
+    }
+
+    fn valid_creds() -> String {
+        format!(
+            r#"{{"access_token":"{PROBE_TOKEN}","expiry_date":{FAR_FUTURE_MS},"token_type":"Bearer"}}"#
+        )
+    }
+
+    fn now() -> time::OffsetDateTime {
+        time::OffsetDateTime::now_utc()
+    }
+
+    #[test]
+    fn load_code_assist_project_extraction() {
+        assert_eq!(
+            parse_load_code_assist_project(br#"{"cloudaicompanionProject":"proj-123"}"#),
+            Ok(Some("proj-123".to_string()))
+        );
+        assert_eq!(
+            parse_load_code_assist_project(br#"{"currentTier":{"id":"free-tier"}}"#),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_load_code_assist_project(br#"{"cloudaicompanionProject":"  "}"#),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_load_code_assist_project(br#"{"cloudaicompanionProject":{"id":"x"}}"#),
+            Ok(None)
+        );
+        assert!(parse_load_code_assist_project(b"not json").is_err());
+        assert!(parse_load_code_assist_project(b"[]").is_err());
+        assert!(parse_load_code_assist_project(b"").is_err());
+        assert!(parse_load_code_assist_project(&vec![b' '; MAX_PROBE_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn access_token_requires_unexpired_regular_creds() {
+        let home = probe_home(Some(&valid_creds()));
+        let token = read_access_token(home.path(), now()).expect("token");
+        assert_eq!(token.as_str(), PROBE_TOKEN);
+
+        let expired = probe_home(Some(
+            r#"{"access_token":"FAKE-x","expiry_date":1700000000000}"#,
+        ));
+        assert!(read_access_token(expired.path(), now()).is_none());
+        let no_expiry = probe_home(Some(r#"{"access_token":"FAKE-x"}"#));
+        assert!(read_access_token(no_expiry.path(), now()).is_none());
+        let null_expiry = probe_home(Some(r#"{"access_token":"FAKE-x","expiry_date":null}"#));
+        assert!(read_access_token(null_expiry.path(), now()).is_none());
+        let empty_token = probe_home(Some(&format!(
+            r#"{{"access_token":" ","expiry_date":{FAR_FUTURE_MS}}}"#
+        )));
+        assert!(read_access_token(empty_token.path(), now()).is_none());
+        let malformed = probe_home(Some("{"));
+        assert!(read_access_token(malformed.path(), now()).is_none());
+        let missing = probe_home(None);
+        assert!(read_access_token(missing.path(), now()).is_none());
+        let oversized = probe_home(Some(&format!(
+            r#"{{"access_token":"{}","expiry_date":{FAR_FUTURE_MS}}}"#,
+            "A".repeat(MAX_PROBE_BYTES)
+        )));
+        assert!(read_access_token(oversized.path(), now()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn access_token_rejects_symlinked_creds_and_gemini_dir() {
+        let target = probe_home(Some(&valid_creds()));
+        let linked_file = probe_home(None);
+        fs::create_dir_all(linked_file.path().join(".gemini")).expect("dir");
+        std::os::unix::fs::symlink(
+            target.path().join(".gemini/oauth_creds.json"),
+            linked_file.path().join(".gemini/oauth_creds.json"),
+        )
+        .expect("symlink file");
+        assert!(read_access_token(linked_file.path(), now()).is_none());
+
+        let linked_dir = probe_home(None);
+        std::os::unix::fs::symlink(
+            target.path().join(".gemini"),
+            linked_dir.path().join(".gemini"),
+        )
+        .expect("symlink dir");
+        assert!(read_access_token(linked_dir.path(), now()).is_none());
+    }
+
+    #[derive(Clone)]
+    struct Canned {
+        status: &'static str,
+        headers: String,
+        body: Vec<u8>,
+    }
+
+    fn ok(body: &str) -> Canned {
+        Canned {
+            status: "200 OK",
+            headers: String::new(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    /// Minimal loopback HTTP/1.1 server answering one canned response per
+    /// connection and recording `(request head, body)` pairs.
+    struct FakeServer {
+        origin: String,
+        listener: TcpListener,
+        seen: Arc<Mutex<Vec<(String, String)>>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeServer {
+        fn start(responses: Vec<Canned>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let origin = format!("http://{}", listener.local_addr().expect("addr"));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let worker = listener.try_clone().expect("clone");
+            let log = Arc::clone(&seen);
+            let thread = std::thread::spawn(move || {
+                for canned in responses {
+                    let Ok((mut stream, _)) = worker.accept() else {
+                        return;
+                    };
+                    let Some((head, body)) = read_request(&mut stream) else {
+                        return;
+                    };
+                    log.lock().expect("log").push((head, body));
+                    let mut response = format!(
+                        "HTTP/1.1 {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        canned.status,
+                        canned.headers,
+                        canned.body.len()
+                    )
+                    .into_bytes();
+                    response.extend_from_slice(&canned.body);
+                    let _ = stream.write_all(&response);
+                }
+            });
+            Self {
+                origin,
+                listener,
+                seen,
+                thread: Some(thread),
+            }
+        }
+
+        fn requests(&self) -> Vec<(String, String)> {
+            self.seen.lock().expect("log").clone()
+        }
+
+        /// Whether any connection is queued that the server never accepted.
+        fn untouched(&self) -> bool {
+            self.listener.set_nonblocking(true).expect("nonblocking");
+            let idle = matches!(
+                self.listener.accept(),
+                Err(ref error) if error.kind() == io::ErrorKind::WouldBlock
+            );
+            idle && self.requests().is_empty()
+        }
+    }
+
+    impl Drop for FakeServer {
+        fn drop(&mut self) {
+            // Unblock a still-waiting accept, then join.
+            if let Some(thread) = self.thread.take() {
+                if let Ok(addr) = self.listener.local_addr() {
+                    let _ = TcpStream::connect(addr);
+                }
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn read_request(stream: &mut TcpStream) -> Option<(String, String)> {
+        let mut data = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        loop {
+            if let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&data[..end]).into_owned();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while data.len() < end + 4 + length {
+                    let read = stream.read(&mut chunk).ok()?;
+                    if read == 0 {
+                        return None;
+                    }
+                    data.extend_from_slice(&chunk[..read]);
+                }
+                let body = String::from_utf8_lossy(&data[end + 4..end + 4 + length]).into_owned();
+                return Some((head, body));
+            }
+            let read = stream.read(&mut chunk).ok()?;
+            if read == 0 {
+                return None;
+            }
+            data.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    const QUOTA_BODY: &str = r#"{"buckets":[{"modelId":"gemini-2.5-pro","remainingFraction":0.4,"resetTime":"2027-01-01T00:00:00Z","tokenType":"REQUESTS"}]}"#;
+
+    #[test]
+    fn loopback_probe_runs_load_then_quota_with_project() {
+        let server = FakeServer::start(vec![
+            ok(r#"{"cloudaicompanionProject":"proj-123"}"#),
+            ok(QUOTA_BODY),
+        ]);
+        let home = probe_home(Some(&valid_creds()));
+        let snapshots = probe_snapshots("acct", home.path(), &server.origin, None);
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].account_id, "acct");
+        assert_eq!(snapshots[0].model.as_deref(), Some("gemini-2.5-pro"));
+        assert!((snapshots[0].utilization - 0.6).abs() < 1e-6);
+        assert_eq!(
+            snapshots[0].resets_at.as_deref(),
+            Some("2027-01-01T00:00:00Z")
+        );
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0]
+            .0
+            .starts_with("POST /v1internal:loadCodeAssist "));
+        assert!(requests[1]
+            .0
+            .starts_with("POST /v1internal:retrieveUserQuota "));
+        for (head, _) in &requests {
+            let lower = head.to_ascii_lowercase();
+            assert!(lower.contains(&format!(
+                "authorization: bearer {}",
+                PROBE_TOKEN.to_ascii_lowercase()
+            )));
+            assert!(lower.contains("content-type: application/json"));
+        }
+        assert_eq!(requests[0].1, LOAD_CODE_ASSIST_BODY);
+        assert_eq!(requests[1].1, r#"{"project":"proj-123"}"#);
+    }
+
+    #[test]
+    fn loopback_probe_sends_empty_object_without_project() {
+        let server = FakeServer::start(vec![ok(r#"{"currentTier":{}}"#), ok(QUOTA_BODY)]);
+        let home = probe_home(Some(&valid_creds()));
+        let snapshots = probe_snapshots("acct", home.path(), &server.origin, None);
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(server.requests()[1].1, "{}");
+    }
+
+    #[test]
+    fn loopback_probe_fails_closed_on_bad_responses() {
+        let home = probe_home(Some(&valid_creds()));
+        let cases: Vec<Vec<Canned>> = vec![
+            // loadCodeAssist non-200
+            vec![Canned {
+                status: "500 Internal Server Error",
+                headers: String::new(),
+                body: b"{}".to_vec(),
+            }],
+            // loadCodeAssist malformed JSON
+            vec![ok("nope")],
+            // quota non-200
+            vec![
+                ok(r#"{"cloudaicompanionProject":"p"}"#),
+                Canned {
+                    status: "403 Forbidden",
+                    headers: String::new(),
+                    body: b"{}".to_vec(),
+                },
+            ],
+            // quota malformed JSON
+            vec![ok(r#"{"cloudaicompanionProject":"p"}"#), ok("not json")],
+            // quota out-of-range fraction
+            vec![
+                ok(r#"{"cloudaicompanionProject":"p"}"#),
+                ok(r#"{"buckets":[{"remainingFraction":7}]}"#),
+            ],
+            // quota response over the body cap
+            vec![
+                ok(r#"{"cloudaicompanionProject":"p"}"#),
+                Canned {
+                    status: "200 OK",
+                    headers: String::new(),
+                    body: vec![b' '; MAX_PROBE_BYTES + 1],
+                },
+            ],
+        ];
+        for responses in cases {
+            let server = FakeServer::start(responses);
+            assert!(probe_snapshots("acct", home.path(), &server.origin, None).is_empty());
+        }
+    }
+
+    #[test]
+    fn loopback_probe_never_follows_redirects() {
+        let target = FakeServer::start(vec![ok(QUOTA_BODY)]);
+        let location = format!(
+            "Location: {}/v1internal:retrieveUserQuota\r\n",
+            target.origin
+        );
+        let server = FakeServer::start(vec![Canned {
+            status: "302 Found",
+            headers: location,
+            body: Vec::new(),
+        }]);
+        let home = probe_home(Some(&valid_creds()));
+        assert!(probe_snapshots("acct", home.path(), &server.origin, None).is_empty());
+        assert!(
+            target.untouched(),
+            "redirect target must never be contacted"
+        );
+    }
+
+    #[test]
+    fn probe_makes_no_network_call_without_a_usable_token_or_budget() {
+        let server = FakeServer::start(vec![ok("{}"), ok("{}")]);
+        let expired = probe_home(Some(
+            r#"{"access_token":"FAKE-x","expiry_date":1700000000000}"#,
+        ));
+        assert!(probe_snapshots("acct", expired.path(), &server.origin, None).is_empty());
+        let missing = probe_home(None);
+        assert!(probe_snapshots("acct", missing.path(), &server.origin, None).is_empty());
+        let valid = probe_home(Some(&valid_creds()));
+        let spent = Some(Instant::now());
+        assert!(probe_snapshots("acct", valid.path(), &server.origin, spent).is_empty());
+        assert!(server.untouched());
+    }
+
+    #[test]
+    fn probe_timeout_is_capped_and_respects_the_deadline() {
+        assert_eq!(probe_timeout(None), Some(MAX_PROBE_TIMEOUT));
+        let far = Instant::now() + Duration::from_secs(60);
+        assert_eq!(probe_timeout(Some(far)), Some(MAX_PROBE_TIMEOUT));
+        let near = probe_timeout(Some(Instant::now() + Duration::from_millis(800)))
+            .expect("near deadline");
+        assert!(near <= Duration::from_millis(800));
+        assert_eq!(probe_timeout(Some(Instant::now())), None);
+    }
+
+    #[test]
+    fn hermetic_adapter_never_probes_and_never_leaks_the_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        fs::create_dir_all(home.join(".gemini")).expect("dir");
+        fs::write(home.join(".gemini/oauth_creds.json"), valid_creds()).expect("creds");
+        let adapter = GeminiCliAdapter::with_home(&home);
+        assert!(adapter.quota().expect("quota").is_empty());
+        assert!(!format!("{adapter:?}").contains(PROBE_TOKEN));
+
+        fn failing(_: &Path) -> io::Result<Vec<u8>> {
+            Err(io::Error::new(io::ErrorKind::TimedOut, PROBE_TOKEN))
+        }
+        let adapter = GeminiCliAdapter::with_home(&home).with_quota_runner(failing);
+        let error = adapter.quota().expect_err("runner failure");
+        assert!(!format!("{error} {error:?}").contains(PROBE_TOKEN));
     }
 }

@@ -1705,8 +1705,9 @@ mod tests {
 
         select_launch_account(&fixture.registry, &fixture.adapter, "account-b")
             .map_err(map_cam_error)?;
-        // A manual pin keeps the strict contract: the default `Auto` policy
-        // deliberately promotes any complete account of the frozen incarnation.
+        // Pin account-b so the switch from account-a to account-b represents an
+        // explicit operator pin; under default Auto policy both complete accounts
+        // are valid candidates and run A would legitimately promote account-a.
         SelectionPolicyStore::load(&fixture.data_dir)
             .and_then(|mut store| store.set_pinned(GROK_CLI_PROVIDER_ID, "account-b"))
             .map_err(|error| anyhow!("{error}"))?;

@@ -179,6 +179,40 @@ fn live_quota_adapters_fail_closed_and_read_only_without_a_probe() {
     }
 }
 
+/// GitHub Copilot's live usage needs the account's own credential. A hermetic
+/// adapter, a missing store or a pending account is "no signal" and never a
+/// fabricated number or a network request.
+#[test]
+fn github_copilot_live_quota_is_no_signal_without_a_credential_or_transport() {
+    let fixture = StagedFixture::new("github-copilot");
+    let adapter = GithubCopilotAdapter::with_home(fixture.root().join("home"));
+    let account = coding_agent_manager_lib::model::StoredAccountMetadata {
+        id: "work".to_string(),
+        provider_id: "github-copilot".to_string(),
+        label: "Work".to_string(),
+        auth_kind: coding_agent_manager_lib::model::AuthKind::ApiKey,
+        state: coding_agent_manager_lib::model::StoredAccountState::Complete,
+        material: coding_agent_manager_lib::model::StoredAccountMaterial::CredentialStore,
+        is_selected: true,
+        account_incarnation: "0123456789abcdef0123456789abcdef".to_string(),
+    };
+    let before = TreeSnapshot::capture(fixture.root());
+
+    let (snapshots, plan) = adapter
+        .quota_and_plan_for_account_with_store_and_deadline(&account, None, None)
+        .expect("no store is no signal");
+    assert!(snapshots.is_empty(), "fabricated live quota");
+    assert_eq!(plan, None, "fabricated a plan label");
+    assert!(adapter
+        .quota_for_account(&account)
+        .expect("store-less account quota")
+        .is_empty());
+    assert!(
+        TreeSnapshot::capture(fixture.root()) == before,
+        "quota collection modified the fixture tree"
+    );
+}
+
 fn adapter_for_fixture(id: &str, root: &Path) -> Box<dyn ProviderAdapter> {
     let home = root.join("home");
     let data_dir = root.join("data");

@@ -464,6 +464,41 @@ fn listed_is_stored_matches_delete_account() {
     }
 }
 
+/// GitHub Copilot manages only credential-store tokens. It must not read or
+/// list Copilot's own plaintext state, and an unsupported auth kind has no plan.
+#[test]
+fn github_copilot_plans_are_credential_store_only_and_never_read_vendor_state() {
+    let home = TempDir::new().expect("home");
+    let state = home.path().join(".copilot");
+    fs::create_dir_all(&state).expect("state directory");
+    fs::write(
+        state.join("config.json"),
+        format!("{{\"loggedInUsers\":[\"{FAKE_PREFIX}copilot-plaintext-token\"]}}"),
+    )
+    .expect("write Copilot state");
+    let adapter = GithubCopilotAdapter::with_home(home.path());
+    let before = tree_digest(home.path());
+
+    assert_eq!(adapter.descriptor().maturity, Maturity::Experimental);
+    for kind in [AuthKind::OAuth, AuthKind::ApiKey] {
+        let plan = adapter
+            .managed_account_plan_for(kind)
+            .unwrap_or_else(|| panic!("github-copilot must manage {kind:?} accounts"));
+        assert_eq!(plan.auth_kind, kind);
+        assert_eq!(plan.material, StoredAccountMaterial::CredentialStore);
+    }
+    assert!(adapter
+        .managed_account_plan_for(AuthKind::Unknown)
+        .is_none());
+
+    let listed = adapter.list_accounts().expect("list accounts");
+    assert!(
+        listed.is_empty(),
+        "plaintext Copilot state must never become an account: {listed:?}"
+    );
+    assert_eq!(tree_digest(home.path()), before, "listing mutated the home");
+}
+
 fn registry_ids() -> Vec<&'static str> {
     providers::registry()
         .iter()

@@ -1,0 +1,31 @@
+{
+  "login": "fixture-user",
+  "copilot_plan": "individual_pro",
+  "quota_reset_date_utc": "2027-01-01T00:00:00.000Z",
+  "quota_reset_date": "2027-01-02",
+  "quota_snapshots": {
+    "premium_interactions": {
+      "entitlement": 1500,
+      "remaining": 1125,
+      "percent_remaining": 75.0,
+      "unlimited": false,
+      "overage_permitted": false,
+      "overage_count": 0,
+      "quota_id": "premium_interactions"
+    },
+    "chat": {
+      "entitlement": 0,
+      "remaining": 0,
+      "percent_remaining": 100.0,
+      "unlimited": true,
+      "quota_id": "chat"
+    },
+    "completions": {
+      "entitlement": 4000,
+      "remaining": 1000,
+      "percent_remaining": 25.0,
+      "unlimited": false,
+      "quota_id": "completions"
+    }
+  }
+}
