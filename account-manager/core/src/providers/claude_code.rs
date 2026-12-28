@@ -49,8 +49,12 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+use zeroize::Zeroizing;
 
 use super::{
     account_id_is_safe, ambient_identity_token, binary_on_path, home_dir, managed_account_dir,
@@ -64,7 +68,7 @@ use crate::error::{Error, Result};
 use crate::fsx;
 use crate::model::{
     Account, AuthKind, InstallState, Maturity, ProviderCapability, ProviderDescriptor,
-    StoredAccountMaterial, StoredAccountMetadata, StoredAccountState,
+    QuotaSnapshot, QuotaSource, StoredAccountMaterial, StoredAccountMetadata, StoredAccountState,
 };
 use crate::paths;
 use claude_switch::{ACCOUNT_KEY, OAUTH_KEY};
@@ -98,6 +102,18 @@ impl std::fmt::Debug for TestPathHook {
 
 type ClaudeAmbientLiveSnapshot = ([u8; 32], Option<Vec<u8>>);
 
+/// Hermetic seam for the live usage probe: given a Claude config directory
+/// whose `.credentials.json` already passed token validation, return the raw
+/// `GET /api/oauth/usage` response body. The bearer token is never handed to
+/// the runner.
+type QuotaRunner = fn(&Path) -> std::io::Result<Vec<u8>>;
+
+const MAX_CLAUDE_USAGE_BYTES: usize = 64 * 1024;
+const MAX_CLAUDE_CREDENTIALS_BYTES: usize = 64 * 1024;
+const CLAUDE_USAGE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
+const CLAUDE_OAUTH_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+
 #[derive(Debug, Default)]
 pub struct ClaudeCodeAdapter {
     /// Injected home directory. `None` means the real user home, which is
@@ -115,6 +131,9 @@ pub struct ClaudeCodeAdapter {
     /// Override for `claude auth login`. `None` means spawn the real CLI,
     /// except when `home` is injected.
     login_runner: Option<fn(&Path) -> std::io::Result<i32>>,
+    /// Override for the live `/api/oauth/usage` probe. `None` means use the
+    /// real HTTPS probe, except when `home` is injected (then no probe runs).
+    quota_runner: Option<QuotaRunner>,
     #[cfg(test)]
     fault: SwitchFault,
     #[cfg(test)]
@@ -152,6 +171,12 @@ impl ClaudeCodeAdapter {
         self
     }
 
+    /// Drive the live usage probe with a stub instead of the real HTTPS call.
+    pub fn with_quota_runner(mut self, runner: QuotaRunner) -> Self {
+        self.quota_runner = Some(runner);
+        self
+    }
+
     /// Clone adapter configuration for a background login task.
     pub(crate) fn clone_for_login_task(&self) -> Self {
         Self {
@@ -159,6 +184,7 @@ impl ClaudeCodeAdapter {
             data_dir: self.data_dir.clone(),
             injected_tool_running: self.injected_tool_running,
             login_runner: self.login_runner,
+            quota_runner: self.quota_runner,
             #[cfg(test)]
             fault: self.fault,
             #[cfg(test)]
@@ -1220,6 +1246,89 @@ impl ClaudeCodeAdapter {
     }
 }
 
+impl ClaudeCodeAdapter {
+    /// Probe live usage for one Claude config directory. Every failure
+    /// (disabled probe, missing/expired credentials, transport, HTTP, parse)
+    /// fails closed to `None`; nothing is fabricated.
+    fn live_usage(
+        &self,
+        config_dir: &Path,
+        account_id: &str,
+        incarnation: Option<&str>,
+        deadline: Option<Instant>,
+    ) -> Option<(Vec<QuotaSnapshot>, bool)> {
+        // An injected home is a hermetic test root: never reach the network
+        // unless the test also injected a stub runner.
+        if self.home.is_some() && self.quota_runner.is_none() {
+            return None;
+        }
+        let timeout = match deadline {
+            Some(deadline) => deadline
+                .checked_duration_since(Instant::now())?
+                .min(CLAUDE_USAGE_TIMEOUT),
+            None => CLAUDE_USAGE_TIMEOUT,
+        };
+        if timeout.is_zero() {
+            return None;
+        }
+        let now = OffsetDateTime::now_utc();
+        let token = read_claude_oauth_access_token(config_dir, now)?;
+        let body = match self.quota_runner {
+            Some(runner) => {
+                drop(token);
+                runner(config_dir).ok()?
+            }
+            None => fetch_claude_oauth_usage(token, timeout)?,
+        };
+        let (mut snapshots, extra_usage_enabled) =
+            parse_claude_oauth_usage_snapshots(account_id, &body, now).ok()?;
+        for snapshot in &mut snapshots {
+            snapshot.account_incarnation = incarnation.map(str::to_owned);
+        }
+        Some((snapshots, extra_usage_enabled))
+    }
+
+    /// Live usage for a complete managed OAuth account, read only from that
+    /// account's own managed home (never the ambient `~/.claude`).
+    fn managed_live_usage(
+        &self,
+        account: &StoredAccountMetadata,
+        deadline: Option<Instant>,
+    ) -> Result<Option<(Vec<QuotaSnapshot>, bool)>> {
+        if account.provider_id != self.id()
+            || !account_id_is_safe(&account.id)
+            || account.state != StoredAccountState::Complete
+            || account.auth_kind != AuthKind::OAuth
+            || account.material != StoredAccountMaterial::VendorHome
+        {
+            return Ok(None);
+        }
+        let Some(data_dir) = self.resolved_data_dir() else {
+            return Ok(None);
+        };
+        let dir = managed_account_dir(&data_dir, self.id(), &account.id);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(self.config_read(format!(
+                    "{} is not a managed account directory",
+                    dir.display()
+                )));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(self.config_read(format!("{} ({})", dir.display(), error.kind())));
+            }
+        }
+        Ok(self.live_usage(
+            &dir,
+            &account.id,
+            Some(account.account_incarnation.as_str()),
+            deadline,
+        ))
+    }
+}
+
 impl ProviderAdapter for ClaudeCodeAdapter {
     fn id(&self) -> &'static str {
         "claude-code"
@@ -1334,10 +1443,40 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             .map(|(accounts, _live_error)| accounts)
     }
 
-    fn quota(&self) -> Result<Vec<crate::model::QuotaSnapshot>> {
-        // `rateLimitTier` is a tier, and cached utilization is not a
-        // dependable signal (`docs/research/claude-code.md` section 6).
-        Ok(Vec::new())
+    fn quota(&self) -> Result<Vec<QuotaSnapshot>> {
+        // `rateLimitTier` is a tier and cached utilization is not a dependable
+        // signal (`docs/research/claude-code.md` section 6); only the verified
+        // live `/api/oauth/usage` observation of the ambient login is reported.
+        let Some(home) = self.resolved_home() else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .live_usage(&home.join(".claude"), ON_DISK_ACCOUNT_ID, None, None)
+            .map(|(snapshots, _)| snapshots)
+            .unwrap_or_default())
+    }
+
+    fn quota_for_account(&self, account: &StoredAccountMetadata) -> Result<Vec<QuotaSnapshot>> {
+        self.managed_live_usage(account, None)
+            .map(|usage| usage.map(|(snapshots, _)| snapshots).unwrap_or_default())
+    }
+
+    fn quota_and_plan_for_account_with_deadline(
+        &self,
+        account: &StoredAccountMetadata,
+        deadline: Option<Instant>,
+    ) -> Result<(Vec<QuotaSnapshot>, Option<String>)> {
+        let Some((snapshots, extra_usage_enabled)) = self.managed_live_usage(account, deadline)?
+        else {
+            return Ok((Vec::new(), None));
+        };
+        if snapshots.is_empty() {
+            return Ok((snapshots, None));
+        }
+        let plan = self
+            .plan_label_for_account(account)?
+            .map(|label| with_extra_usage_label(label, extra_usage_enabled));
+        Ok((snapshots, plan))
     }
 
     fn observe_models_for_account(
@@ -1733,6 +1872,255 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             }
         }
     }
+}
+
+fn with_extra_usage_label(label: String, extra_usage_enabled: bool) -> String {
+    const SUFFIX: &str = " (extra usage)";
+    if extra_usage_enabled && !label.contains(SUFFIX.trim()) {
+        format!("{label}{SUFFIX}")
+    } else {
+        label
+    }
+}
+
+/// Read the non-expired OAuth bearer from `<config_dir>/.credentials.json`.
+///
+/// Rejects symlinks, non-regular and oversized files; `None` on any problem or
+/// when `expiresAt` has passed. Token bytes live only in zeroizing buffers and
+/// never reach an error or log.
+fn read_claude_oauth_access_token(
+    config_dir: &Path,
+    now: OffsetDateTime,
+) -> Option<Zeroizing<String>> {
+    use std::io::Read;
+
+    let path = config_dir.join(".credentials.json");
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > MAX_CLAUDE_CREDENTIALS_BYTES as u64
+    {
+        return None;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = options.open(&path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(MAX_CLAUDE_CREDENTIALS_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_CLAUDE_CREDENTIALS_BYTES {
+        return None;
+    }
+    claude_oauth_access_token_from_credentials(&bytes, now)
+}
+
+fn claude_oauth_access_token_from_credentials(
+    bytes: &[u8],
+    now: OffsetDateTime,
+) -> Option<Zeroizing<String>> {
+    #[derive(serde::Deserialize)]
+    struct Credentials {
+        #[serde(rename = "claudeAiOauth")]
+        oauth: Option<OAuth>,
+    }
+    #[derive(serde::Deserialize)]
+    struct OAuth {
+        #[serde(rename = "accessToken")]
+        access_token: Option<String>,
+        #[serde(rename = "expiresAt", default)]
+        expires_at: Option<serde_json::Number>,
+    }
+    let credentials: Credentials = serde_json::from_slice(bytes).ok()?;
+    let oauth = credentials.oauth?;
+    let token = Zeroizing::new(oauth.access_token?);
+    if let Some(expires_at) = oauth.expires_at {
+        let expires_ms = expires_at
+            .as_i64()
+            .or_else(|| expires_at.as_f64().map(|value| value as i64))?;
+        let now_ms = i64::try_from(now.unix_timestamp_nanos() / 1_000_000).ok()?;
+        if expires_ms <= now_ms {
+            return None;
+        }
+    }
+    if token.is_empty()
+        || token.trim().len() != token.len()
+        || token.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return None;
+    }
+    Some(token)
+}
+
+/// Bounded live probe: pinned URL, no redirects, no retries, capped body.
+/// Runs on a dedicated thread with a private runtime so it is safe to call
+/// from any context, including inside a Tokio runtime.
+#[cfg(unix)]
+fn fetch_claude_oauth_usage(token: Zeroizing<String>, timeout: Duration) -> Option<Vec<u8>> {
+    async fn fetch(token: Zeroizing<String>) -> Option<Vec<u8>> {
+        let authorization = Zeroizing::new(format!("Bearer {}", token.as_str()));
+        let mut header = reqwest::header::HeaderValue::from_str(authorization.as_str()).ok()?;
+        header.set_sensitive(true);
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .ok()?;
+        let mut response = client
+            .get(CLAUDE_OAUTH_USAGE_URL)
+            .header(reqwest::header::AUTHORIZATION, header)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header("anthropic-beta", "oauth-2025-04-20")
+            .send()
+            .await
+            .ok()?;
+        if response.status() != reqwest::StatusCode::OK {
+            return None;
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if body.len().saturating_add(chunk.len()) > MAX_CLAUDE_USAGE_BYTES {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Some(body)
+    }
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("claude-usage-probe".into())
+        .spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()
+                .and_then(|runtime| {
+                    runtime.block_on(async {
+                        tokio::time::timeout(timeout, fetch(token))
+                            .await
+                            .ok()
+                            .flatten()
+                    })
+                });
+            let _ = sender.send(result);
+        })
+        .ok()?;
+    receiver
+        .recv_timeout(timeout + Duration::from_millis(500))
+        .ok()
+        .flatten()
+}
+
+/// Non-Unix builds have no live usage transport and never observe usage.
+#[cfg(not(unix))]
+fn fetch_claude_oauth_usage(token: Zeroizing<String>, timeout: Duration) -> Option<Vec<u8>> {
+    let _ = (token, timeout);
+    None
+}
+
+fn parse_claude_usage_window(
+    root: &Map<String, Value>,
+    key: &str,
+    window_label: &str,
+    model: Option<&str>,
+    account_id: &str,
+    captured_at: &str,
+) -> std::result::Result<Option<QuotaSnapshot>, String> {
+    let Some(raw) = root.get(key).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let object = raw
+        .as_object()
+        .ok_or_else(|| format!("usage window {key} must be a JSON object"))?;
+    let utilization = match object.get("utilization_precise") {
+        Some(value) if !value.is_null() => value,
+        _ => object.get("utilization").unwrap_or(&Value::Null),
+    }
+    .as_f64()
+    .ok_or_else(|| format!("usage window {key} has no numeric utilization"))?;
+    if !utilization.is_finite() || utilization < 0.0 {
+        return Err(format!("usage window {key} utilization is out of range"));
+    }
+    let resets_at = match object.get("resets_at") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            if OffsetDateTime::parse(text, &Rfc3339).is_err() {
+                return Err(format!("usage window {key} resets_at is not RFC 3339"));
+            }
+            Some(text.clone())
+        }
+        Some(_) => return Err(format!("usage window {key} resets_at must be a string")),
+    };
+    Ok(Some(QuotaSnapshot {
+        account_id: account_id.to_owned(),
+        model: model.map(str::to_owned),
+        // The endpoint reports percent used; an overspent window is exhausted,
+        // not malformed.
+        utilization: (utilization / 100.0).clamp(0.0, 1.0) as f32,
+        window_label: Some(window_label.to_owned()),
+        resets_at,
+        captured_at: captured_at.to_owned(),
+        source: QuotaSource::Api,
+        account_incarnation: None,
+    }))
+}
+
+/// Parse a Claude Code `GET /api/oauth/usage` body into verified quota
+/// snapshots plus whether pay-as-you-go extra usage is enabled.
+///
+/// Fails closed with a static, secret-free message on any malformed payload.
+pub fn parse_claude_oauth_usage_snapshots(
+    account_id: &str,
+    bytes: &[u8],
+    now: OffsetDateTime,
+) -> std::result::Result<(Vec<QuotaSnapshot>, bool), String> {
+    if bytes.is_empty() {
+        return Err("Claude Code usage response is empty".to_string());
+    }
+    if bytes.len() > MAX_CLAUDE_USAGE_BYTES {
+        return Err(format!(
+            "Claude Code usage response exceeds {MAX_CLAUDE_USAGE_BYTES} bytes"
+        ));
+    }
+    let root = match serde_json::from_slice::<Value>(bytes) {
+        Ok(Value::Object(root)) => root,
+        Ok(_) => return Err("Claude Code usage response must be a JSON object".to_string()),
+        Err(_) => return Err("Claude Code usage response is not valid JSON".to_string()),
+    };
+    let captured_at = now
+        .format(&Rfc3339)
+        .map_err(|_| "Claude Code usage capture time cannot be formatted".to_string())?;
+    let mut snapshots = Vec::new();
+    for (key, label, model) in [
+        ("five_hour", "5h", None),
+        ("seven_day", "7d", None),
+        ("seven_day_opus", "7d", Some("opus")),
+        ("seven_day_sonnet", "7d", Some("sonnet")),
+    ] {
+        if let Some(snapshot) =
+            parse_claude_usage_window(&root, key, label, model, account_id, &captured_at)?
+        {
+            snapshots.push(snapshot);
+        }
+    }
+    if snapshots.is_empty() {
+        return Err("Claude Code usage response contains no subscription windows".to_string());
+    }
+    let extra_usage_enabled = root
+        .get("extra_usage")
+        .and_then(|value| value.get("is_enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok((snapshots, extra_usage_enabled))
 }
 
 #[cfg(unix)]
@@ -2302,6 +2690,401 @@ mod tests {
             .expect_err("malformed plan state must fail");
         assert!(matches!(error, Error::ConfigRead { .. }));
         assert_no_fake("quota ConfigRead", &format!("{error} {error:?}"));
+    }
+
+    // ---- live /api/oauth/usage probe ------------------------------------
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const USAGE_BODY: &str = r#"{
+        "five_hour": {"utilization": 42.5, "resets_at": "2027-01-01T05:00:00Z"},
+        "seven_day": {"utilization": 10, "resets_at": "2027-01-07T00:00:00+00:00"},
+        "seven_day_opus": {"utilization": 80.0, "resets_at": "2027-01-07T00:00:00Z"},
+        "seven_day_sonnet": null,
+        "extra_usage": {"is_enabled": true, "monthly_limit": 100}
+    }"#;
+
+    fn usage_now() -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("timestamp")
+    }
+
+    fn parse(body: &str) -> std::result::Result<(Vec<QuotaSnapshot>, bool), String> {
+        parse_claude_oauth_usage_snapshots("acct", body.as_bytes(), usage_now())
+    }
+
+    #[test]
+    fn usage_parser_maps_windows_models_resets_and_extra_usage() {
+        let (snapshots, extra) = parse(USAGE_BODY).expect("parse");
+        assert!(extra);
+        assert_eq!(snapshots.len(), 3, "null windows are skipped");
+        let five = &snapshots[0];
+        assert_eq!(five.window_label.as_deref(), Some("5h"));
+        assert_eq!(five.model, None);
+        assert!((five.utilization - 0.425).abs() < 1e-6);
+        assert_eq!(five.resets_at.as_deref(), Some("2027-01-01T05:00:00Z"));
+        assert_eq!(five.account_id, "acct");
+        assert_eq!(five.source, QuotaSource::Api);
+        assert_eq!(five.captured_at, usage_now().format(&Rfc3339).expect("fmt"));
+        let seven = &snapshots[1];
+        assert_eq!(seven.window_label.as_deref(), Some("7d"));
+        assert_eq!(seven.model, None);
+        assert!((seven.utilization - 0.10).abs() < 1e-6);
+        let opus = &snapshots[2];
+        assert_eq!(opus.window_label.as_deref(), Some("7d"));
+        assert_eq!(opus.model.as_deref(), Some("opus"));
+        assert!((opus.utilization - 0.80).abs() < 1e-6);
+    }
+
+    #[test]
+    fn usage_parser_maps_sonnet_window_and_defaults_extra_usage_off() {
+        let (snapshots, extra) = parse(
+            r#"{"seven_day_sonnet":{"utilization":5,"resets_at":null},"five_hour":{"utilization":0}}"#,
+        )
+        .expect("parse");
+        assert!(!extra);
+        assert_eq!(snapshots.len(), 2);
+        let sonnet = snapshots
+            .iter()
+            .find(|snapshot| snapshot.model.as_deref() == Some("sonnet"))
+            .expect("sonnet");
+        assert_eq!(sonnet.window_label.as_deref(), Some("7d"));
+        assert_eq!(sonnet.resets_at, None);
+    }
+
+    #[test]
+    fn usage_parser_clamps_overspent_windows_to_full() {
+        let (snapshots, _) =
+            parse(r#"{"five_hour":{"utilization":137.2},"seven_day":{"utilization":100}}"#)
+                .expect("parse");
+        assert!(snapshots
+            .iter()
+            .all(|snapshot| (snapshot.utilization - 1.0).abs() < f32::EPSILON));
+    }
+
+    #[test]
+    fn usage_parser_fails_closed_on_malformed_payloads() {
+        for body in [
+            "",
+            "   ",
+            "[]",
+            "null",
+            "{not json",
+            "{}",
+            r#"{"extra_usage":{"is_enabled":true}}"#,
+            r#"{"five_hour":{"utilization":-1}}"#,
+            r#"{"five_hour":{"utilization":"12"}}"#,
+            r#"{"five_hour":{}}"#,
+            r#"{"five_hour":5}"#,
+            r#"{"five_hour":{"utilization":1,"resets_at":"tomorrow"}}"#,
+            r#"{"five_hour":{"utilization":1,"resets_at":12}}"#,
+            r#"{"five_hour":{"utilization":1},"seven_day_opus":{"utilization":-0.5}}"#,
+        ] {
+            assert!(parse(body).is_err(), "must fail closed: {body:?}");
+        }
+    }
+
+    #[test]
+    fn usage_parser_rejects_oversized_bodies() {
+        let mut body = String::from(r#"{"five_hour":{"utilization":1},"pad":""#);
+        body.push_str(&"x".repeat(MAX_CLAUDE_USAGE_BYTES));
+        body.push_str(r#""}"#);
+        assert!(parse(&body).is_err());
+    }
+
+    #[test]
+    fn usage_parser_errors_never_echo_payload_text() {
+        for body in [
+            r#"{"five_hour":{"utilization":"FAKE-secret-body"}}"#,
+            r#"{"five_hour":{"utilization":1,"resets_at":"FAKE-secret-body"}}"#,
+            "FAKE-secret-body",
+        ] {
+            let error = parse(body).expect_err("malformed");
+            assert_no_fake("usage parse error", &error);
+        }
+    }
+
+    fn write_managed_home(data: &Path, id: &str, token: &str, expires_at: i64, usage: &str) {
+        let dir = managed_account_dir(data, "claude-code", id);
+        fs::create_dir_all(&dir).expect("managed home");
+        fs::write(
+            dir.join(".credentials.json"),
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"{token}","refreshToken":"FAKE-refresh","expiresAt":{expires_at}}}}}"#
+            ),
+        )
+        .expect("credentials");
+        fs::write(
+            dir.join(".claude.json"),
+            r#"{"oauthAccount":{"billingType":"pro"}}"#,
+        )
+        .expect("identity");
+        fs::write(dir.join("usage-fixture.json"), usage).expect("usage fixture");
+    }
+
+    fn oauth_account(id: &str) -> StoredAccountMetadata {
+        StoredAccountMetadata {
+            id: id.to_string(),
+            provider_id: "claude-code".to_string(),
+            label: id.to_string(),
+            auth_kind: AuthKind::OAuth,
+            state: StoredAccountState::Complete,
+            material: StoredAccountMaterial::VendorHome,
+            is_selected: false,
+            account_incarnation: format!("incarnation-{id}"),
+        }
+    }
+
+    const FAR_FUTURE_MS: i64 = 4_102_444_800_000;
+
+    fn fixture_runner(dir: &Path) -> std::io::Result<Vec<u8>> {
+        fs::read(dir.join("usage-fixture.json"))
+    }
+
+    static EXPIRED_CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn counting_runner(dir: &Path) -> std::io::Result<Vec<u8>> {
+        EXPIRED_CALLS.fetch_add(1, Ordering::SeqCst);
+        fixture_runner(dir)
+    }
+
+    #[test]
+    fn injected_home_without_runner_never_probes_and_stays_empty() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("data");
+        write_managed_home(&data, "acct-a", "FAKE-token-a", FAR_FUTURE_MS, USAGE_BODY);
+        write_credentials(
+            tmp.path(),
+            r#"{"claudeAiOauth":{"accessToken":"FAKE-ambient","expiresAt":4102444800000}}"#,
+        );
+        let adapter = ClaudeCodeAdapter::with_home(tmp.path()).with_data_dir(&data);
+        assert!(adapter.quota().expect("quota").is_empty());
+        let account = oauth_account("acct-a");
+        assert!(adapter.quota_for_account(&account).expect("q").is_empty());
+        let (snapshots, plan) = adapter
+            .quota_and_plan_for_account_with_deadline(&account, None)
+            .expect("q+plan");
+        assert!(snapshots.is_empty());
+        assert_eq!(plan, None);
+    }
+
+    #[test]
+    fn managed_accounts_use_only_their_own_homes_and_plan_gets_extra_usage() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("data");
+        write_managed_home(&data, "acct-a", "FAKE-token-a", FAR_FUTURE_MS, USAGE_BODY);
+        write_managed_home(
+            &data,
+            "acct-b",
+            "FAKE-token-b",
+            FAR_FUTURE_MS,
+            r#"{"five_hour":{"utilization":7}}"#,
+        );
+        // Ambient login with a loud, different signal that must never surface.
+        let ambient = tmp.path().join(".claude");
+        fs::create_dir_all(&ambient).expect("ambient");
+        fs::write(
+            ambient.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"FAKE-ambient","expiresAt":4102444800000}}"#,
+        )
+        .expect("ambient creds");
+        fs::write(
+            ambient.join("usage-fixture.json"),
+            r#"{"five_hour":{"utilization":99}}"#,
+        )
+        .expect("ambient usage");
+        let adapter = ClaudeCodeAdapter::with_home(tmp.path())
+            .with_data_dir(&data)
+            .with_quota_runner(fixture_runner);
+
+        let (a, plan_a) = adapter
+            .quota_and_plan_for_account_with_deadline(&oauth_account("acct-a"), None)
+            .expect("a");
+        let (b, plan_b) = adapter
+            .quota_and_plan_for_account_with_deadline(&oauth_account("acct-b"), None)
+            .expect("b");
+        assert_eq!(a.len(), 3);
+        assert!(a.iter().all(|snapshot| snapshot.account_id == "acct-a"
+            && snapshot.account_incarnation.as_deref() == Some("incarnation-acct-a")));
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].account_id, "acct-b");
+        assert!((b[0].utilization - 0.07).abs() < 1e-6);
+        assert_eq!(plan_a.as_deref(), Some("pro (extra usage)"));
+        assert_eq!(plan_b.as_deref(), Some("pro"));
+        assert!(!a.iter().chain(&b).any(|s| s.utilization > 0.9));
+        assert_eq!(
+            adapter
+                .quota_for_account(&oauth_account("acct-b"))
+                .expect("b only")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn expired_missing_or_invalid_credentials_skip_the_probe() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("data");
+        write_managed_home(&data, "acct-old", "FAKE-token", 1_000, USAGE_BODY);
+        write_managed_home(
+            &data,
+            "acct-bad",
+            "FAKE-token\\u0001",
+            FAR_FUTURE_MS,
+            USAGE_BODY,
+        );
+        let nocreds = managed_account_dir(&data, "claude-code", "acct-none");
+        fs::create_dir_all(&nocreds).expect("home without credentials");
+        let adapter = ClaudeCodeAdapter::with_home(tmp.path())
+            .with_data_dir(&data)
+            .with_quota_runner(counting_runner);
+        for id in ["acct-old", "acct-bad", "acct-none", "acct-missing-home"] {
+            let (snapshots, plan) = adapter
+                .quota_and_plan_for_account_with_deadline(&oauth_account(id), None)
+                .expect(id);
+            assert!(snapshots.is_empty(), "{id}");
+            assert_eq!(plan, None, "{id}");
+        }
+        assert_eq!(EXPIRED_CALLS.load(Ordering::SeqCst), 0);
+        // An already-passed deadline never probes either.
+        write_managed_home(&data, "acct-ok", "FAKE-token", FAR_FUTURE_MS, USAGE_BODY);
+        let past = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        let (snapshots, _) = adapter
+            .quota_and_plan_for_account_with_deadline(&oauth_account("acct-ok"), Some(past))
+            .expect("expired deadline");
+        assert!(snapshots.is_empty());
+        assert_eq!(EXPIRED_CALLS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn ineligible_accounts_never_probe() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("data");
+        write_managed_home(&data, "acct-a", "FAKE-token", FAR_FUTURE_MS, USAGE_BODY);
+        let adapter = ClaudeCodeAdapter::with_home(tmp.path())
+            .with_data_dir(&data)
+            .with_quota_runner(fixture_runner);
+        let mut pending = oauth_account("acct-a");
+        pending.state = StoredAccountState::Pending;
+        let mut api_key = oauth_account("acct-a");
+        api_key.auth_kind = AuthKind::ApiKey;
+        api_key.material = StoredAccountMaterial::CredentialStore;
+        let mut foreign = oauth_account("acct-a");
+        foreign.provider_id = "codex-cli".to_string();
+        for account in [pending, api_key, foreign, oauth_account("../evil")] {
+            assert!(adapter.quota_for_account(&account).expect("q").is_empty());
+        }
+    }
+
+    #[test]
+    fn ambient_quota_reads_the_live_home_with_on_disk_id() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ambient = tmp.path().join(".claude");
+        fs::create_dir_all(&ambient).expect("ambient");
+        fs::write(
+            ambient.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"FAKE-ambient","expiresAt":4102444800000}}"#,
+        )
+        .expect("creds");
+        fs::write(ambient.join("usage-fixture.json"), USAGE_BODY).expect("usage");
+        let snapshots = ClaudeCodeAdapter::with_home(tmp.path())
+            .with_quota_runner(fixture_runner)
+            .quota()
+            .expect("quota");
+        assert_eq!(snapshots.len(), 3);
+        assert!(snapshots
+            .iter()
+            .all(|snapshot| snapshot.account_id == ON_DISK_ACCOUNT_ID));
+    }
+
+    #[test]
+    fn runner_failure_or_garbage_fails_closed_without_leaking_secrets() {
+        fn failing(_: &Path) -> std::io::Result<Vec<u8>> {
+            Err(std::io::Error::other("FAKE-token-leak"))
+        }
+        fn garbage(_: &Path) -> std::io::Result<Vec<u8>> {
+            Ok(br#"{"five_hour":{"utilization":"FAKE-token-leak"}}"#.to_vec())
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("data");
+        write_managed_home(&data, "acct-a", "FAKE-token", FAR_FUTURE_MS, USAGE_BODY);
+        for runner in [failing as QuotaRunner, garbage] {
+            let adapter = ClaudeCodeAdapter::with_home(tmp.path())
+                .with_data_dir(&data)
+                .with_quota_runner(runner);
+            let result =
+                adapter.quota_and_plan_for_account_with_deadline(&oauth_account("acct-a"), None);
+            let (snapshots, plan) = result.expect("fail closed, not an error");
+            assert!(snapshots.is_empty());
+            assert_eq!(plan, None);
+            assert_no_fake("adapter debug", &format!("{adapter:?}"));
+        }
+    }
+
+    #[test]
+    fn credential_reader_rejects_symlinks_oversize_and_non_regular_files() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let good = r#"{"claudeAiOauth":{"accessToken":"FAKE-token","expiresAt":4102444800000}}"#;
+        // Symlink to a valid credentials file.
+        let linked = tmp.path().join("linked");
+        fs::create_dir_all(&linked).expect("linked");
+        fs::write(tmp.path().join("real.json"), good).expect("real");
+        symlink(
+            tmp.path().join("real.json"),
+            linked.join(".credentials.json"),
+        )
+        .expect("symlink");
+        assert!(read_claude_oauth_access_token(&linked, usage_now()).is_none());
+        // Oversized file.
+        let big = tmp.path().join("big");
+        fs::create_dir_all(&big).expect("big");
+        let padding = " ".repeat(MAX_CLAUDE_CREDENTIALS_BYTES);
+        fs::write(big.join(".credentials.json"), format!("{good}{padding}")).expect("big file");
+        assert!(read_claude_oauth_access_token(&big, usage_now()).is_none());
+        // Directory in place of the file.
+        let dir = tmp.path().join("dir");
+        fs::create_dir_all(dir.join(".credentials.json")).expect("dir creds");
+        assert!(read_claude_oauth_access_token(&dir, usage_now()).is_none());
+        // Control group: a plain file works, and expiry is exclusive.
+        let ok = tmp.path().join("ok");
+        fs::create_dir_all(&ok).expect("ok");
+        fs::write(ok.join(".credentials.json"), good).expect("ok file");
+        assert_eq!(
+            read_claude_oauth_access_token(&ok, usage_now())
+                .as_deref()
+                .map(String::as_str),
+            Some("FAKE-token")
+        );
+        let expired = OffsetDateTime::from_unix_timestamp(4_102_444_800).expect("ts");
+        assert!(read_claude_oauth_access_token(&ok, expired).is_none());
+    }
+
+    #[test]
+    fn credential_parser_never_echoes_secret_in_failures() {
+        for body in [
+            r#"{"claudeAiOauth":{"accessToken":"FAKE-token","expiresAt":"soon"}}"#,
+            r#"{"claudeAiOauth":{"accessToken":" FAKE-token"}}"#,
+            r#"{"claudeAiOauth":{"expiresAt":4102444800000}}"#,
+            "FAKE-token not json",
+        ] {
+            assert!(
+                claude_oauth_access_token_from_credentials(body.as_bytes(), usage_now()).is_none(),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn extra_usage_label_is_appended_once_and_only_when_enabled() {
+        assert_eq!(with_extra_usage_label("max".into(), false), "max");
+        assert_eq!(
+            with_extra_usage_label("max".into(), true),
+            "max (extra usage)"
+        );
+        assert_eq!(
+            with_extra_usage_label("max (extra usage)".into(), true),
+            "max (extra usage)"
+        );
     }
 
     #[test]

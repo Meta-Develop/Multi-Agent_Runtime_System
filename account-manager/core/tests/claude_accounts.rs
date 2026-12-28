@@ -9,9 +9,14 @@ use std::path::Path;
 
 use coding_agent_manager_lib::backup::BackupStore;
 use coding_agent_manager_lib::error::Error;
-use coding_agent_manager_lib::model::{AuthKind, ProviderCapability};
-use coding_agent_manager_lib::providers::claude_code::ClaudeCodeAdapter;
-use coding_agent_manager_lib::providers::ProviderAdapter;
+use coding_agent_manager_lib::model::{
+    AuthKind, ProviderCapability, QuotaSource, StoredAccountMaterial, StoredAccountMetadata,
+    StoredAccountState,
+};
+use coding_agent_manager_lib::providers::claude_code::{
+    parse_claude_oauth_usage_snapshots, ClaudeCodeAdapter,
+};
+use coding_agent_manager_lib::providers::{managed_account_dir, ProviderAdapter};
 
 const FIXTURE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/claude-code");
 const FAKE_PREFIX: &str = "FAKE-";
@@ -263,4 +268,215 @@ fn activate_account_refuses_an_unsafe_id() {
         matches!(error, Error::UnknownAccount(ref id) if id == "../etc"),
         "{error:?}"
     );
+}
+
+// ---- live /api/oauth/usage probe (hermetic: stub runner, no network) -------
+
+const FAR_FUTURE_MS: i64 = 4_102_444_800_000;
+const USAGE_FILE: &str = "usage-fixture.json";
+
+/// Stub transport: returns the usage body staged beside the credentials the
+/// adapter validated, so each account can only ever see its own home.
+fn staged_usage_runner(dir: &Path) -> std::io::Result<Vec<u8>> {
+    fs::read(dir.join(USAGE_FILE))
+}
+
+fn write_login(dir: &Path, token: &str, expires_at: i64, usage: &str) {
+    fs::create_dir_all(dir).expect("login dir");
+    fs::write(
+        dir.join(".credentials.json"),
+        format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"{token}","refreshToken":"FAKE-refresh","expiresAt":{expires_at}}}}}"#
+        ),
+    )
+    .expect("credentials");
+    fs::write(dir.join(USAGE_FILE), usage).expect("usage");
+}
+
+fn managed_login(data: &Path, id: &str, token: &str, expires_at: i64, usage: &str) {
+    let dir = managed_account_dir(data, "claude-code", id);
+    write_login(&dir, token, expires_at, usage);
+    fs::write(
+        dir.join(".claude.json"),
+        r#"{"oauthAccount":{"billingType":"max"}}"#,
+    )
+    .expect("identity");
+}
+
+fn oauth_account(id: &str) -> StoredAccountMetadata {
+    StoredAccountMetadata {
+        id: id.to_string(),
+        provider_id: "claude-code".to_string(),
+        label: id.to_string(),
+        auth_kind: AuthKind::OAuth,
+        state: StoredAccountState::Complete,
+        material: StoredAccountMaterial::VendorHome,
+        is_selected: false,
+        account_incarnation: format!("incarnation-{id}"),
+    }
+}
+
+#[test]
+fn usage_parser_is_public_and_maps_windows_and_extra_usage() {
+    let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("now");
+    let body = br#"{
+        "five_hour":{"utilization":25,"resets_at":"2027-01-01T05:00:00Z"},
+        "seven_day":{"utilization":250,"resets_at":"2027-01-07T00:00:00Z"},
+        "seven_day_opus":{"utilization":50},
+        "extra_usage":{"is_enabled":true}
+    }"#;
+    let (snapshots, extra) = parse_claude_oauth_usage_snapshots("acct", body, now).expect("parse");
+    assert!(extra);
+    assert_eq!(snapshots.len(), 3);
+    assert!(snapshots.iter().all(|s| s.source == QuotaSource::Api));
+    assert_eq!(snapshots[0].window_label.as_deref(), Some("5h"));
+    assert!((snapshots[0].utilization - 0.25).abs() < 1e-6);
+    assert!(
+        (snapshots[1].utilization - 1.0).abs() < f32::EPSILON,
+        "clamped"
+    );
+    assert_eq!(snapshots[2].model.as_deref(), Some("opus"));
+    for bad in [
+        &b""[..],
+        b"{}",
+        b"[]",
+        br#"{"five_hour":{"utilization":-3}}"#,
+        br#"{"five_hour":{"utilization":3,"resets_at":"FAKE-soon"}}"#,
+    ] {
+        let error = parse_claude_oauth_usage_snapshots("acct", bad, now).expect_err("closed");
+        assert_no_fake("usage parse error", &error);
+    }
+}
+
+#[test]
+fn two_managed_accounts_report_independent_usage_without_ambient_reads() {
+    let home = tempfile::tempdir().expect("home");
+    let data = tempfile::tempdir().expect("data");
+    // The ambient login carries a loud signal that must never be attributed.
+    write_login(
+        &home.path().join(".claude"),
+        "FAKE-ambient-token",
+        FAR_FUTURE_MS,
+        r#"{"five_hour":{"utilization":99}}"#,
+    );
+    managed_login(
+        data.path(),
+        "acct-one",
+        "FAKE-token-one",
+        FAR_FUTURE_MS,
+        r#"{"five_hour":{"utilization":10},"extra_usage":{"is_enabled":true}}"#,
+    );
+    managed_login(
+        data.path(),
+        "acct-two",
+        "FAKE-token-two",
+        FAR_FUTURE_MS,
+        r#"{"five_hour":{"utilization":60},"seven_day":{"utilization":30}}"#,
+    );
+    let adapter = ClaudeCodeAdapter::with_home(home.path())
+        .with_data_dir(data.path())
+        .with_quota_runner(staged_usage_runner);
+
+    let (one, plan_one) = adapter
+        .quota_and_plan_for_account_with_deadline(&oauth_account("acct-one"), None)
+        .expect("one");
+    let (two, plan_two) = adapter
+        .quota_and_plan_for_account_with_deadline(&oauth_account("acct-two"), None)
+        .expect("two");
+    assert_eq!(one.len(), 1);
+    assert_eq!(two.len(), 2);
+    assert!(one.iter().all(|s| s.account_id == "acct-one"));
+    assert!(two.iter().all(|s| s.account_id == "acct-two"));
+    assert!((one[0].utilization - 0.10).abs() < 1e-6);
+    assert!((two[0].utilization - 0.60).abs() < 1e-6);
+    assert_eq!(plan_one.as_deref(), Some("max (extra usage)"));
+    assert_eq!(plan_two.as_deref(), Some("max"));
+    assert_eq!(
+        adapter
+            .quota_for_account(&oauth_account("acct-two"))
+            .expect("two only")
+            .len(),
+        2
+    );
+    assert!(one.iter().chain(&two).all(|s| s.utilization < 0.9));
+    assert_no_fake(
+        "usage output",
+        &format!("{one:?} {two:?} {plan_one:?} {plan_two:?} {adapter:?}"),
+    );
+}
+
+#[test]
+fn expired_or_missing_credentials_return_empty_without_invoking_transport() {
+    fn must_not_run(_: &Path) -> std::io::Result<Vec<u8>> {
+        panic!("transport must not run without a live, unexpired token");
+    }
+    let home = tempfile::tempdir().expect("home");
+    let data = tempfile::tempdir().expect("data");
+    managed_login(data.path(), "acct-old", "FAKE-token", 1_000, "{}");
+    fs::create_dir_all(managed_account_dir(data.path(), "claude-code", "acct-bare"))
+        .expect("bare home");
+    let adapter = ClaudeCodeAdapter::with_home(home.path())
+        .with_data_dir(data.path())
+        .with_quota_runner(must_not_run);
+    for id in ["acct-old", "acct-bare", "acct-nonexistent"] {
+        let (snapshots, plan) = adapter
+            .quota_and_plan_for_account_with_deadline(&oauth_account(id), None)
+            .expect(id);
+        assert!(snapshots.is_empty(), "{id}");
+        assert!(plan.is_none(), "{id}");
+        assert!(adapter
+            .quota_for_account(&oauth_account(id))
+            .expect(id)
+            .is_empty());
+    }
+    // Ambient quota with no login at all is empty too.
+    assert!(adapter.quota().expect("ambient").is_empty());
+}
+
+#[test]
+fn injected_home_without_runner_never_reaches_the_network() {
+    let home = tempfile::tempdir().expect("home");
+    let data = tempfile::tempdir().expect("data");
+    write_login(
+        &home.path().join(".claude"),
+        "FAKE-ambient",
+        FAR_FUTURE_MS,
+        "{}",
+    );
+    managed_login(data.path(), "acct-one", "FAKE-token", FAR_FUTURE_MS, "{}");
+    let adapter = ClaudeCodeAdapter::with_home(home.path()).with_data_dir(data.path());
+    assert!(adapter.quota().expect("ambient").is_empty());
+    assert!(adapter
+        .quota_for_account(&oauth_account("acct-one"))
+        .expect("managed")
+        .is_empty());
+}
+
+#[test]
+fn failing_or_hostile_transport_fails_closed_without_secret_leaks() {
+    fn failing(_: &Path) -> std::io::Result<Vec<u8>> {
+        Err(std::io::Error::other("FAKE-token-leak"))
+    }
+    fn hostile(_: &Path) -> std::io::Result<Vec<u8>> {
+        Ok(br#"{"five_hour":{"utilization":"FAKE-token-leak"}}"#.to_vec())
+    }
+    let home = tempfile::tempdir().expect("home");
+    let data = tempfile::tempdir().expect("data");
+    managed_login(
+        data.path(),
+        "acct-one",
+        "FAKE-token-leak",
+        FAR_FUTURE_MS,
+        "{}",
+    );
+    for runner in [failing as fn(&Path) -> std::io::Result<Vec<u8>>, hostile] {
+        let adapter = ClaudeCodeAdapter::with_home(home.path())
+            .with_data_dir(data.path())
+            .with_quota_runner(runner);
+        let outcome = adapter
+            .quota_and_plan_for_account_with_deadline(&oauth_account("acct-one"), None)
+            .expect("closed");
+        assert!(outcome.0.is_empty() && outcome.1.is_none());
+        assert_no_fake("debug", &format!("{adapter:?} {outcome:?}"));
+    }
 }
