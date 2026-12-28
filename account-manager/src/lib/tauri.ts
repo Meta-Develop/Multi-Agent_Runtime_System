@@ -226,6 +226,37 @@ export function stopRelay(): Promise<RelayStatus> {
   return invoke<RelayStatus>('stop_relay')
 }
 
+/** Mirrors the Rust `CliInstallStatus` for the bundled `mars` CLI. */
+export type CliInstallStatus = {
+  platform: 'macos' | 'linux' | 'windows'
+  bundledBinaryPath: string | null
+  bundledAvailable: boolean
+  installTargetPath: string | null
+  installedViaBundle: boolean
+  existingNonBundleBinary: boolean
+  onPath: boolean
+  needsShellPathHint: boolean
+  shellPathSnippet: string | null
+  detail: string
+}
+
+/** Read-only: reports whether the bundled `mars` CLI is present and on PATH. */
+export function cliInstallStatus(): Promise<CliInstallStatus> {
+  return invoke<CliInstallStatus>('cli_install_status')
+}
+
+/**
+ * Puts the bundled `mars` CLI on the user's PATH. An unrelated existing `mars` is
+ * only replaced when `replaceExisting` is true.
+ */
+export function installBundledCliToPath(
+  replaceExisting?: boolean,
+): Promise<CliInstallStatus> {
+  return invoke<CliInstallStatus>('install_bundled_cli_to_path', {
+    replaceExisting: replaceExisting ?? false,
+  })
+}
+
 export function loginStart(input: {
   providerId: string
   accountId: string

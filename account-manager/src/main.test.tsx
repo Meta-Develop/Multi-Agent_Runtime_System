@@ -44,6 +44,19 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
         }
       case 'get_relay_settings':
         return { defaultReasoningBudget: null }
+      case 'cli_install_status':
+        return {
+          platform: 'macos',
+          bundledBinaryPath: null,
+          bundledAvailable: false,
+          installTargetPath: null,
+          installedViaBundle: false,
+          existingNonBundleBinary: false,
+          onPath: false,
+          needsShellPathHint: false,
+          shellPathSnippet: null,
+          detail: 'The bundled `mars` CLI was not found beside this app.',
+        }
       default:
         throw new Error(`Unexpected startup IPC: ${command}`)
     }
@@ -115,6 +128,7 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
             'list_route_rules',
             'relay_status',
             'get_relay_settings',
+            'cli_install_status',
           ].includes(name),
         ),
     ).toBe(true)
