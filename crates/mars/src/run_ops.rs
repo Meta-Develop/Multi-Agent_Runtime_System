@@ -849,12 +849,23 @@ mod tests {
     fn current_process_is_excluded_from_collision() {
         let (_temp, repo) = test_repo();
         let run_id = RunId::new("self-run").expect("run id");
-        let _guard = register_current_supervisor_process(&repo, "autopilot", &run_id)
-            .expect("register")
-            .expect("new registration");
+        let registry = AgentRegistry::open(&repo).expect("registry");
+        let metadata = AgentLaunchMetadata::new(&repo, "autopilot", run_id.as_str(), "autopilot")
+            .expect("metadata");
+        let executable = std::env::current_exe().expect("current executable");
+        // A CI shard can pass more test filters than the registry's argv limit.
+        registry
+            .register(
+                &metadata,
+                std::process::id(),
+                vec![executable.to_string_lossy().into_owned()],
+            )
+            .expect("register current process");
+        let inspections = registry.inspect().expect("inspect registration");
+        assert_eq!(inspections.len(), 1);
+        assert_eq!(inspections[0].identity, AgentIdentityLiveness::Live);
         let report = refuse_live_run_collision(&repo, RunArtifactFamily::Autopilot, &run_id, false)
             .expect("self identity is not a collision");
-        assert!(report.live.is_empty());
-        assert!(report.uncertain.is_empty());
+        assert_eq!(report, LiveRunCollisionReport::empty());
     }
 }
