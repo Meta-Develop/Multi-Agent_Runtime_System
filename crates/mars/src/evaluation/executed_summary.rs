@@ -1236,6 +1236,7 @@ mod tests {
             run_lifecycle: SupervisorRunLifecycle::Finalized,
             evidence_only_reaudit: None,
             primary_base_snapshot: None,
+            shard_coverage: None,
             assigned_paths: Vec::new(),
             semantic_symbols: Vec::new(),
             semantic_modules: Vec::new(),

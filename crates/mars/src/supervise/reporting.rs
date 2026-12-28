@@ -433,6 +433,29 @@ pub(super) fn finalized_direct_worker_report(
     report
 }
 
+pub(super) fn record_shard_coverage(
+    manifest: Option<&crate::sharding::ShardManifest>,
+    slot: &mut Option<super::sharded_exploration::ShardCoverage>,
+    reports: &[OrchestratorReviewReport],
+    inspections: &BTreeMap<String, SupervisorCandidateInspection>,
+    findings: &mut Vec<Finding>,
+    success: &mut bool,
+) {
+    let Some(manifest) = manifest else {
+        return;
+    };
+    let coverage = super::sharded_exploration::reduce(manifest, reports, inspections);
+    if !coverage.complete {
+        *success = false;
+        findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message: "sharded exploration did not establish complete accepted coverage; inspect shard_coverage".to_owned(),
+            paths: Vec::new(),
+        });
+    }
+    *slot = Some(coverage);
+}
+
 pub(super) fn read_auditor_report(
     contents: Option<&[u8]>,
     display_path: &Path,
