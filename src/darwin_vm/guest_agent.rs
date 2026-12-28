@@ -91,7 +91,10 @@ pub fn systemd_run_args(request: &GuestExecRequest) -> Result<Vec<String>> {
         "--".into(),
     ];
     args.extend(request.env.iter().map(|(k, v)| format!("{k}={v}")));
-    ensure!(!request.argv[0].contains('='), "ambiguous env executable");
+    ensure!(
+        request.argv[0] != "-" && !request.argv[0].contains('='),
+        "ambiguous env executable"
+    );
     args.extend_from_slice(&request.argv);
     Ok(args)
 }
@@ -643,6 +646,14 @@ mod tests {
             network_profile: DarwinVmNetworkProfile::None,
             credential_handle_ref: None,
         }
+    }
+
+    #[test]
+    fn scope_rejects_env_dash_before_assignments() {
+        let mut req = request();
+        req.env.clear();
+        req.argv = vec!["-".into(), "LD_PRELOAD=x".into(), "/bin/sh".into()];
+        assert!(systemd_run_args(&req).is_err());
     }
 
     #[test]
