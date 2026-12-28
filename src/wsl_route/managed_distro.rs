@@ -351,11 +351,14 @@ fn strip_probe_exit_prefix(normalized: &str) -> &str {
     trimmed
 }
 
+/// Classifies a complete, untruncated diagnostic. The probe formatter calls
+/// this before it bounds the detail.
+pub(crate) fn is_complete_no_distributions_diagnostic(raw: &str) -> bool {
+    is_no_distributions_diagnostic(&raw.to_lowercase())
+}
+
 fn is_no_distributions_diagnostic(normalized: &str) -> bool {
     let body = strip_probe_exit_prefix(normalized);
-    // Measured before the error code is stripped: the probe formatter keeps a
-    // complete code inside its 256-char cap by shortening the leading text.
-    let probe_truncated = body.chars().count() == 256;
 
     // Strip a single terminal symbolic error-code suffix when present.
     let (prefix_body, had_code) = if let Some(prefix) = body
@@ -381,7 +384,7 @@ fn is_no_distributions_diagnostic(normalized: &str) -> bool {
 
     if had_code {
         return prefix_body.is_empty()
-            || matches_known_no_distributions_body(prefix_body, probe_truncated)
+            || matches_known_no_distributions_body(prefix_body)
             || prefix_body == "既定のディストリビューションが見つかりません。";
     }
 
@@ -390,17 +393,17 @@ fn is_no_distributions_diagnostic(normalized: &str) -> bool {
         "no installed distributions"
             | "wsl/wsl_e_default_distro_not_found"
             | "wsl_e_default_distro_not_found"
-    ) || matches_known_no_distributions_body(prefix_body, probe_truncated)
+    ) || matches_known_no_distributions_body(prefix_body)
 }
 
-fn matches_known_no_distributions_body(text: &str, probe_truncated: bool) -> bool {
+fn matches_known_no_distributions_body(text: &str) -> bool {
     const EN_SENTENCE: &str = "windowssubsystemforlinuxhasnoinstalleddistributions";
     const JA_SENTENCE: &str =
         "linux用windowsサブシステムにインストールされているディストリビューションはありません";
     // Exact official en-US and ja-JP WSL MessageNoDefaultDistro strings with
     // whitespace/linebreaks removed so both raw output and `format_probe_failure_detail`
-    // (which strips CR/LF and truncates at 256 chars) match strictly without
-    // admitting any trailing non-canonical error text.
+    // (which strips CR/LF) match strictly without admitting any trailing
+    // non-canonical error text.
     const CANONICAL_BODIES: &[(&str, &str)] = &[
         (
             EN_SENTENCE,
@@ -432,9 +435,6 @@ fn matches_known_no_distributions_body(text: &str, probe_truncated: bool) -> boo
         compact == *min_sentence
             || min_with_punct.is_some_and(|punct| compact == punct)
             || compact == *canonical
-            || (probe_truncated
-                && compact.starts_with(min_sentence)
-                && canonical.starts_with(&compact))
     })
 }
 
@@ -1650,6 +1650,26 @@ mod tests {
                 "{codes}"
             );
             assert!(checklist.managed_distro.is_none(), "{codes}");
+        }
+
+        // R21: contradictory text must survive classification, not be dropped
+        // to make room for the trailing error code.
+        let code = "Error code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND";
+        let before_code = format!("{EN}\r\n0x8007019e");
+        let after_sentence = EN.replacen(
+            "distributions.",
+            &format!("distributions.{}0x8007019e", " ".repeat(200)),
+            1,
+        );
+        // Just before the code, `0x8007019e` stays inside the cap and takes
+        // the optional-component path; pushed past the cap, the probe fails.
+        for (message, expected) in [
+            (before_code, WslOnboardingStatus::WslMissing),
+            (after_sentence, WslOnboardingStatus::WslProbeFailed),
+        ] {
+            let checklist = classify(&message, code);
+            assert_eq!(checklist.wsl.status, expected, "{message}");
+            assert!(checklist.managed_distro.is_none(), "{message}");
         }
     }
 

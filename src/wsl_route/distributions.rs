@@ -32,9 +32,10 @@ pub(crate) fn decode_output(bytes: &[u8]) -> Result<String, String> {
 /// stream is preferred; stdout is the fallback, and both are combined when
 /// both carry text. Each stream is decoded with [`decode_output`] rules
 /// (UTF-8 or legacy UTF-16LE), stripped of control characters, and the
-/// combined detail is capped at 256 chars. When capping would cut into the
-/// symbolic error code, the leading text is shortened instead so that
-/// everything from the first error-code marker survives.
+/// combined detail is capped at 256 chars. An over-long detail is classified
+/// whole first: a complete canonical "no installed distributions" diagnostic
+/// becomes a fixed summary, and anything else is cut from the front with a
+/// trailing `...`, so it cannot read as a complete canonical body.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn format_probe_failure_detail(code: u32, stdout: &[u8], stderr: &[u8]) -> String {
     let sanitize = |bytes: &[u8]| -> Option<String> {
@@ -54,40 +55,24 @@ pub(crate) fn format_probe_failure_detail(code: u32, stdout: &[u8], stderr: &[u8
     if let Some(output) = sanitize(stdout) {
         parts.push(output);
     }
-    let detail = bound_probe_failure_detail(&parts.join(" "));
+    let combined = parts.join(" ");
+    let detail = if combined.chars().count() <= 256 {
+        combined
+    } else if super::managed_distro::is_complete_no_distributions_diagnostic(&combined) {
+        "Windows Subsystem for Linux has no installed distributions. \
+         Error code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND"
+            .to_owned()
+    } else {
+        let mut detail: String = combined.chars().take(253).collect();
+        detail.push_str("...");
+        detail
+    };
     let detail = detail.trim();
     if detail.is_empty() {
         format!("WSL probe exited with status {code}")
     } else {
         format!("WSL probe exited with status {code}: {detail}")
     }
-}
-
-/// Caps `combined` at 256 chars. A trailing error code of at most 96 chars,
-/// taken from the first marker so that no earlier code is hidden, is kept
-/// whole after the leading text.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn bound_probe_failure_detail(combined: &str) -> String {
-    const MAX_CHARS: usize = 256;
-    const MAX_SUFFIX_CHARS: usize = 96;
-    if combined.chars().count() > MAX_CHARS {
-        // ASCII case folding preserves byte offsets into `combined`.
-        let folded = combined.to_ascii_lowercase();
-        let marker = ["error code:", "エラー コード:"]
-            .iter()
-            .filter_map(|marker| folded.find(marker))
-            .min();
-        if let Some(index) = marker {
-            let (head, suffix) = combined.split_at(index);
-            let suffix = suffix.trim();
-            let suffix_chars = suffix.chars().count();
-            if suffix_chars <= MAX_SUFFIX_CHARS {
-                let head: String = head.chars().take(MAX_CHARS - 1 - suffix_chars).collect();
-                return format!("{head} {suffix}");
-            }
-        }
-    }
-    combined.chars().take(MAX_CHARS).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
