@@ -64,7 +64,10 @@ pub fn read_framed_seed_disk_path(_: &Path) -> Result<DarwinVmSeedPayloadV1> {
     bail!("safe guest seed disk access requires Unix")
 }
 
-/// Read the whole credential device as for the seed, then wipe the raw image.
+/// Read the whole credential device, including padding, then wipe the raw image.
+/// Reading `DARWIN_VM_MAX_CRED_DISK_BYTES + 1` (65,537 bytes) is an intentional
+/// +1 overflow probe, as for the seed disk: an oversized credential disk fails
+/// closed without trusting device metadata or the payload length.
 pub fn read_framed_credential_disk(reader: impl Read) -> Result<GuestCredentialBundleV1> {
     const LIMIT: u64 = DARWIN_VM_MAX_CRED_DISK_BYTES + 1;
     // Reserving the full bound avoids unwiped copies left by reallocation.
@@ -361,9 +364,13 @@ impl fmt::Debug for SeededGuestCredentialStore {
     }
 }
 
+/// Variables `systemd-run --user` needs to reach the user manager. A
+/// credentialed launcher receives them, and the scope drops them again.
+const USER_BUS_ENV_KEYS: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
+
 /// Variables a credentialed request may not supply, in any letter case: they
-/// would replace the relay token or URL, add another credential, or proxy the
-/// relay traffic elsewhere.
+/// would replace the relay token or URL, add another credential, proxy the
+/// relay traffic elsewhere, or restore user bus access.
 const RELAY_PROTECTED_ENV_KEYS: &[&str] = &[
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
@@ -379,6 +386,8 @@ const RELAY_PROTECTED_ENV_KEYS: &[&str] = &[
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
+    USER_BUS_ENV_KEYS[0],
+    USER_BUS_ENV_KEYS[1],
 ];
 
 /// Arguments after /usr/bin/systemd-run. Keep request environment out of the
@@ -387,31 +396,30 @@ pub fn systemd_run_args(request: &GuestExecRequest) -> Result<Vec<String>> {
     systemd_run_args_with_credential(request, None)
 }
 
-/// [`systemd_run_args`] plus the relay variables resolved for the request's
-/// credential handle.
+/// [`systemd_run_args`] for a request whose credential handle was resolved.
+///
+/// The relay variables never appear in the arguments. The launcher must start
+/// `systemd-run` with an environment cleared of everything except the user bus
+/// variables and [`ResolvedGuestRelayEnv::variables`], which the scope inherits.
 pub fn systemd_run_args_with_credential(
     request: &GuestExecRequest,
     credential: Option<&ResolvedGuestRelayEnv>,
 ) -> Result<Vec<String>> {
     request.validate()?;
-    let relay = match credential {
-        Some(credential) => {
+    if credential.is_some() {
+        ensure!(
+            request.credential_handle_ref.is_some(),
+            "guest credential supplied for a request without a credential handle"
+        );
+        for key in request.env.keys() {
             ensure!(
-                request.credential_handle_ref.is_some(),
-                "guest credential supplied for a request without a credential handle"
+                !RELAY_PROTECTED_ENV_KEYS
+                    .iter()
+                    .any(|protected| key.eq_ignore_ascii_case(protected)),
+                "exec.env key '{key}' would override the guest credential relay"
             );
-            for key in request.env.keys() {
-                ensure!(
-                    !RELAY_PROTECTED_ENV_KEYS
-                        .iter()
-                        .any(|protected| key.eq_ignore_ascii_case(protected)),
-                    "exec.env key '{key}' would override the guest credential relay"
-                );
-            }
-            Some(credential.variables()?)
         }
-        None => None,
-    };
+    }
     let limits = &request.limits;
     let mut args = vec![
         "--user".into(),
@@ -426,38 +434,72 @@ pub fn systemd_run_args_with_credential(
         "--property=KillMode=control-group".into(),
         "--property=KillSignal=SIGKILL".into(),
     ];
-    if relay.is_some() {
-        // The default unit description is the command line, which would record
-        // the token in the journal.
-        args.push("--description=mars-guest-exec".into());
+    if credential.is_some() {
+        // The default unit description is the command line.
+        args.push("--description=mars-guest-credentialed-task".into());
     }
-    args.extend([
-        "--".into(),
-        "/usr/bin/env".into(),
-        "-i".into(),
-        format!("--chdir={}", request.working_dir),
-        "--".into(),
-    ]);
+    args.extend(["--".into(), "/usr/bin/env".into()]);
+    if credential.is_some() {
+        // Inherit the cleared launcher environment, minus the user bus and
+        // the invocation ID that `systemd-run` adds to a scope's command.
+        for key in USER_BUS_ENV_KEYS.into_iter().chain(["INVOCATION_ID"]) {
+            args.extend(["-u".into(), key.into()]);
+        }
+    } else {
+        args.push("-i".into());
+    }
+    args.extend([format!("--chdir={}", request.working_dir), "--".into()]);
     args.extend(request.env.iter().map(|(k, v)| format!("{k}={v}")));
-    args.extend(relay.iter().flatten().map(|(k, v)| format!("{k}={v}")));
     ensure!(!request.argv[0].contains('='), "ambiguous env executable");
     args.extend_from_slice(&request.argv);
     Ok(args)
 }
 
+/// Arguments for one scope, with the credential its launcher must carry.
+#[cfg(any(target_os = "linux", test))]
+struct GuestScopeLaunch {
+    args: Vec<String>,
+    credential: Option<ResolvedGuestRelayEnv>,
+}
+
 /// Resolve the request's handle, if any, before building launch arguments.
 #[cfg(any(target_os = "linux", test))]
-fn resolve_systemd_run_args(
+fn resolve_scope_launch(
     request: &GuestExecRequest,
     resolver: Option<&dyn GuestCredentialResolver>,
-) -> Result<Vec<String>> {
-    let Some(handle_ref) = request.credential_handle_ref.as_deref() else {
-        return systemd_run_args(request);
+) -> Result<GuestScopeLaunch> {
+    let credential = match request.credential_handle_ref.as_deref() {
+        Some(handle_ref) => Some(
+            resolver
+                .context("credential resolution unavailable")?
+                .resolve(handle_ref)?,
+        ),
+        None => None,
     };
-    let resolved = resolver
-        .context("credential resolution unavailable")?
-        .resolve(handle_ref)?;
-    systemd_run_args_with_credential(request, Some(&resolved))
+    let args = systemd_run_args_with_credential(request, credential.as_ref())?;
+    Ok(GuestScopeLaunch { args, credential })
+}
+
+/// Start the launcher command. With a credential, its environment is exactly
+/// the user bus variables present in `ambient` and the two relay variables.
+#[cfg(any(target_os = "linux", test))]
+fn scope_command(
+    program: &str,
+    credential: Option<&ResolvedGuestRelayEnv>,
+    ambient: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<std::process::Command> {
+    let mut command = std::process::Command::new(program);
+    if let Some(credential) = credential {
+        command.env_clear();
+        for key in USER_BUS_ENV_KEYS {
+            if let Some(value) = ambient(key) {
+                command.env(key, value);
+            }
+        }
+        // Pass the borrowed token straight through; never format it.
+        command.envs(credential.variables()?);
+    }
+    Ok(command)
 }
 
 #[derive(Default)]
@@ -796,7 +838,8 @@ pub mod linux {
                 self.cgroup_v2_delegated(),
                 "missing delegated guest controllers"
             );
-            let args = resolve_systemd_run_args(request, self.credential_resolver.as_deref())?;
+            let GuestScopeLaunch { args, credential } =
+                resolve_scope_launch(request, self.credential_resolver.as_deref())?;
             static UNIT: AtomicU64 = AtomicU64::new(1);
             let unit = format!(
                 "mars-guest-{}-{}.scope",
@@ -804,13 +847,17 @@ pub mod linux {
                 UNIT.fetch_add(1, Ordering::Relaxed)
             );
             let started = Instant::now();
-            let mut child = Process::new("/usr/bin/systemd-run")
-                .arg(format!("--unit={unit}"))
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
+            let mut child = scope_command("/usr/bin/systemd-run", credential.as_ref(), |key| {
+                std::env::var_os(key)
+            })?
+            .arg(format!("--unit={unit}"))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+            // Wipe the token once the launcher has it.
+            drop(credential);
             let stdout = child.stdout.take().context("missing scope stdout")?;
             let stderr = child.stderr.take().context("missing scope stderr")?;
             // On wait or cleanup failure, drop the handles without waiting
@@ -1688,26 +1735,46 @@ mod tests {
         let resolved = store.resolve("openai")?;
         let request_with_handle = relay_request("openai");
         let args = systemd_run_args_with_credential(&request_with_handle, Some(&resolved))?;
-        let separator = args
+        let token = "1".repeat(64);
+        assert!(!args.iter().any(|arg| arg.contains(&token)));
+        assert!(!args.iter().any(|arg| arg.contains("OPENAI_")));
+        let env_at = args
             .iter()
-            .position(|arg| arg.starts_with("--chdir="))
-            .context("missing chdir")?;
+            .position(|arg| arg == "/usr/bin/env")
+            .context("missing env")?;
         assert_eq!(
-            args[separator + 1..],
+            args[env_at..],
             [
-                "--".to_owned(),
-                "LANG=C".to_owned(),
-                format!("OPENAI_API_KEY={}", "1".repeat(64)),
-                "OPENAI_BASE_URL=http://192.168.64.1:48123/v1".to_owned(),
-                "/usr/bin/mars".to_owned(),
-                "--help".to_owned(),
+                "/usr/bin/env",
+                "-u",
+                "XDG_RUNTIME_DIR",
+                "-u",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "-u",
+                "INVOCATION_ID",
+                "--chdir=/workspace",
+                "--",
+                "LANG=C",
+                "/usr/bin/mars",
+                "--help",
             ]
         );
-        assert!(args.contains(&"--description=mars-guest-exec".to_owned()));
+        assert!(args.contains(&"--description=mars-guest-credentialed-task".to_owned()));
         // Without a credential the arguments are unchanged.
-        assert!(!systemd_run_args(&request())?
-            .iter()
-            .any(|arg| arg.starts_with("--description")));
+        let plain = systemd_run_args(&request())?;
+        assert!(!plain.iter().any(|arg| arg.starts_with("--description")));
+        assert_eq!(
+            plain[plain.len() - 7..],
+            [
+                "/usr/bin/env",
+                "-i",
+                "--chdir=/workspace",
+                "--",
+                "LANG=C",
+                "/usr/bin/mars",
+                "--help",
+            ]
+        );
 
         assert!(systemd_run_args_with_credential(&request(), Some(&resolved)).is_err());
         for protected in RELAY_PROTECTED_ENV_KEYS {
@@ -1721,24 +1788,84 @@ mod tests {
             }
         }
 
-        assert_eq!(
-            resolve_systemd_run_args(&request_with_handle, Some(&store))?,
-            args
-        );
-        let Err(error) = resolve_systemd_run_args(&request_with_handle, None) else {
+        let launch = resolve_scope_launch(&request_with_handle, Some(&store))?;
+        assert_eq!(launch.args, args);
+        assert!(launch.credential.is_some());
+        let Err(error) = resolve_scope_launch(&request_with_handle, None) else {
             bail!("a handle without a resolver must fail closed");
         };
         assert_eq!(error.to_string(), "credential resolution unavailable");
-        assert_eq!(
-            resolve_systemd_run_args(&request(), None)?,
-            systemd_run_args(&request())?
-        );
+        let launch = resolve_scope_launch(&request(), None)?;
+        assert_eq!(launch.args, plain);
+        assert!(launch.credential.is_none());
         Ok(())
     }
 
+    /// Variables explicitly set on a command, sorted by name.
+    fn command_env(command: &std::process::Command) -> Vec<(String, String)> {
+        command
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((key.to_str()?.to_owned(), value?.to_str()?.to_owned()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn credentialed_launcher_environment_is_only_bus_and_relay() -> Result<()> {
+        let resolved = relay_store()?.resolve("openai")?;
+        let relay = [
+            ("OPENAI_API_KEY".to_owned(), "1".repeat(64)),
+            (
+                "OPENAI_BASE_URL".to_owned(),
+                "http://192.168.64.1:48123/v1".to_owned(),
+            ),
+        ];
+        for present in [&USER_BUS_ENV_KEYS[..], &USER_BUS_ENV_KEYS[..1], &[]] {
+            let ambient = |key: &str| {
+                (present.contains(&key) || !USER_BUS_ENV_KEYS.contains(&key))
+                    .then(|| std::ffi::OsString::from("bus"))
+            };
+            let mut expected = relay.to_vec();
+            expected.extend(
+                present
+                    .iter()
+                    .map(|key| ((*key).to_owned(), "bus".to_owned())),
+            );
+            expected.sort();
+            let mut command = scope_command("/usr/bin/env", Some(&resolved), ambient)?;
+            assert_eq!(command_env(&command), expected);
+
+            // Running it shows that nothing is inherited from this process.
+            #[cfg(unix)]
+            if Path::new("/usr/bin/env").exists() {
+                let output = command.output()?;
+                assert!(output.status.success());
+                let mut lines: Vec<_> = std::str::from_utf8(&output.stdout)?
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+                lines.sort();
+                assert_eq!(
+                    lines,
+                    expected
+                        .iter()
+                        .map(|(key, value)| format!("{key}={value}"))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        let plain = scope_command("/usr/bin/env", None, |_| Some("bus".into()))?;
+        assert_eq!(plain.get_envs().count(), 0);
+        Ok(())
+    }
+
+    /// Arguments and explicitly set launcher environment.
+    type Launched = (Vec<String>, Vec<(String, String)>);
+
     struct RelayExecutor {
         store: SeededGuestCredentialStore,
-        launched: Vec<Vec<String>>,
+        launched: Vec<Launched>,
     }
 
     impl GuestCommandExecutor for RelayExecutor {
@@ -1746,8 +1873,9 @@ mod tests {
             true
         }
         fn execute(&mut self, request: &GuestExecRequest) -> Result<GuestCommandOutput> {
-            let args = resolve_systemd_run_args(request, Some(&self.store))?;
-            self.launched.push(args);
+            let launch = resolve_scope_launch(request, Some(&self.store))?;
+            let command = scope_command("systemd-run", launch.credential.as_ref(), |_| None)?;
+            self.launched.push((launch.args, command_env(&command)));
             Ok(GuestCommandOutput::default())
         }
     }
@@ -1779,9 +1907,10 @@ mod tests {
             )?,
             Reply::ExecCompleted { exit_code: 0, .. }
         ));
-        assert!(
-            guest.executor.launched[0].contains(&format!("ANTHROPIC_API_KEY={}", "2".repeat(64)))
-        );
+        let (args, env) = &guest.executor.launched[0];
+        let token = "2".repeat(64);
+        assert!(!args.iter().any(|arg| arg.contains(&token)));
+        assert!(env.contains(&("ANTHROPIC_API_KEY".to_owned(), token)));
 
         let unknown = Command::Exec {
             request: relay_request("missing"),
