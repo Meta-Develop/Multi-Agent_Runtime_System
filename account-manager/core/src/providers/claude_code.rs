@@ -111,7 +111,6 @@ type QuotaRunner = fn(&Path) -> std::io::Result<Vec<u8>>;
 const MAX_CLAUDE_USAGE_BYTES: usize = 64 * 1024;
 const MAX_CLAUDE_CREDENTIALS_BYTES: usize = 64 * 1024;
 const CLAUDE_USAGE_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(unix)]
 const CLAUDE_OAUTH_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 
 #[derive(Debug, Default)]
