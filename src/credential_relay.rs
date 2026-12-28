@@ -1363,8 +1363,13 @@ fn reason(status: u16) -> &'static str {
 /// `omit_body` answers `HEAD`: same status and headers, no body bytes.
 fn render_error(status: u16, omit_body: bool) -> Vec<u8> {
     let body = format!("{{\"error\":\"{}\"}}", reason(status));
+    let extra = match status {
+        401 => "WWW-Authenticate: Bearer realm=\"mars-credential-relay\"\r\n",
+        405 => "Allow: GET, HEAD, POST, PUT, PATCH, DELETE\r\n",
+        _ => "",
+    };
     let mut output = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         reason(status),
         body.len()
     )
@@ -2219,6 +2224,15 @@ mod tests {
     fn shutdown_joins_the_listener_without_a_wake_up_connection() {
         let mock = Mock::default();
         let mut server = start(config(RelayProviderKind::OpenAi), &mock);
+        // Complete one exchange so the listener is confirmed inside its accept loop.
+        assert_eq!(status(&get(&server, "GET /v1/models", "")), 201);
+        assert!(String::from_utf8(render_error(401, false))
+            .unwrap()
+            .contains("WWW-Authenticate: Bearer realm=\"mars-credential-relay\"\r\n"));
+        assert!(String::from_utf8(render_error(405, false))
+            .unwrap()
+            .contains("Allow: GET, HEAD, POST, PUT, PATCH, DELETE\r\n"));
+        thread::sleep(Duration::from_millis(30));
         let shared = Arc::downgrade(&server.shared);
         // Port 0 is never connectable, so nothing can wake a blocked `accept`.
         server.local_addr.set_port(0);
