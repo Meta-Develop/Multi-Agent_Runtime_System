@@ -105,6 +105,10 @@ pub(crate) fn acquire_gemini_launch_authority(
         carried.and_then(|frozen| frozen.authority_socket.as_deref()),
     )?;
     let frozen = require_carried_gemini_launch_binding(carried, socket_path.is_some())?;
+    // Multi-account `Auto` accepts any complete account of the frozen
+    // incarnation; `Pinned` and single-account providers stay strict.
+    let reconciled = frozen.map(reconcile_frozen_for_launch).transpose()?;
+    let frozen = reconciled.as_ref();
     if let Some(socket_path) = socket_path.as_ref() {
         let frozen = frozen.context(
             "no frozen Gemini selection binding from Coding Agent Manager authority socket observation",
@@ -113,6 +117,22 @@ pub(crate) fn acquire_gemini_launch_authority(
         return acquire_from_execution_registry(Some(frozen), Some(socket_path.clone()), admission);
     }
     acquire_from_execution_registry(frozen, socket_path, admission)
+}
+
+fn reconcile_frozen_for_launch(
+    frozen: &FrozenGeminiSelectedBinding,
+) -> Result<FrozenGeminiSelectedBinding> {
+    let Some(data_dir) = project_dirs().map(|dirs| dirs.data_dir().to_path_buf()) else {
+        return Ok(frozen.clone());
+    };
+    let registry = StoredAccountRegistry::new(stored_accounts_path(&data_dir));
+    let mut refreshed = frozen.clone();
+    refreshed.selection_revision = super::auto_selection::reconciled_selection_revision(
+        &registry,
+        &frozen.to_selected_binding(),
+        frozen.authority_id.as_deref(),
+    )?;
+    Ok(refreshed)
 }
 
 fn revalidate_frozen_selection_via_socket(

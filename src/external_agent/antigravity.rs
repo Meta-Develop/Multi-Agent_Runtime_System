@@ -271,15 +271,60 @@ fn write_private(_directory: &SecureOutputRoot, _name: &str, _bytes: &[u8]) -> R
 /// Stages the private home and tmp, plus the operator's OAuth session when one
 /// exists. A missing session is refused later by [`apply_environment`].
 pub(super) fn stage(staging_root: &mut SecureOutputRoot) -> Result<AntigravityStaging> {
-    // Unit tests never read the real operator home.
+    // A managed account assignment never falls back to the ambient operator
+    // session. Unit tests never read the real operator home.
+    let assigned = assigned_account_home().map(|home| session_dir_in_home(&home));
     #[cfg(test)]
-    let source: Option<PathBuf> = None;
+    let source: Option<PathBuf> = assigned;
     #[cfg(not(test))]
-    let source = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
-        .map(|home| home.join(".gemini").join("antigravity-cli"));
+    let source = assigned.or_else(|| {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute())
+            .map(|home| session_dir_in_home(&home))
+    });
     stage_from_dir(staging_root, source.as_deref())
+}
+
+fn session_dir_in_home(home: &Path) -> PathBuf {
+    home.join(".gemini").join("antigravity-cli")
+}
+
+thread_local! {
+    /// Managed account `HOME` assigned to the launches staged on this thread.
+    static ASSIGNED_ACCOUNT_HOME: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the previously assigned managed account home when dropped.
+#[must_use = "the assignment ends when the guard is dropped"]
+pub(crate) struct AssignedAntigravityAccountHome {
+    previous: Option<PathBuf>,
+}
+
+impl Drop for AssignedAntigravityAccountHome {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        ASSIGNED_ACCOUNT_HOME.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+/// Stage the OAuth session from a managed multi-account Antigravity `HOME`
+/// instead of the ambient `$HOME` while the returned guard is alive.
+///
+/// The override is scoped to the calling thread, so concurrent assignments
+/// bound to different accounts never observe each other's home.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn assign_managed_account_home(home: &Path) -> Result<AssignedAntigravityAccountHome> {
+    if !home.is_absolute() {
+        bail!("managed Antigravity account home must be an absolute path");
+    }
+    let previous = ASSIGNED_ACCOUNT_HOME.with(|slot| slot.borrow_mut().replace(home.to_path_buf()));
+    Ok(AssignedAntigravityAccountHome { previous })
+}
+
+fn assigned_account_home() -> Option<PathBuf> {
+    ASSIGNED_ACCOUNT_HOME.with(|slot| slot.borrow().clone())
 }
 
 fn stage_from_dir(
@@ -474,6 +519,55 @@ mod tests {
         staging.cleanup()?;
         assert!(!home.exists() && !tmp.exists());
         assert!(source.path().join(TOKEN_FILE).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn assigned_managed_account_home_sources_the_staged_session() -> Result<()> {
+        // Managed multi-account home: `<HOME>/.gemini/antigravity-cli/<token>`.
+        let account_home = private_dir()?;
+        let cli = account_home.path().join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(&cli)?;
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700))?;
+        let document = token_document();
+        write_mode(&cli.join(TOKEN_FILE), document.as_bytes(), 0o600)?;
+
+        assert!(assign_managed_account_home(Path::new("relative/home")).is_err());
+        assert!(assigned_account_home().is_none());
+
+        let staged = private_dir()?;
+        let mut root = open_root(&staged)?;
+        {
+            let _assigned = assign_managed_account_home(account_home.path())?;
+            assert_eq!(
+                assigned_account_home().as_deref(),
+                Some(account_home.path())
+            );
+            let staging = stage(&mut root)?;
+            let staged_cli = root.path().join("antigravity-home/.gemini/antigravity-cli");
+            assert_eq!(fs::read(staged_cli.join(TOKEN_FILE))?, document.as_bytes());
+            staging.cleanup()?;
+        }
+        assert!(assigned_account_home().is_none(), "guard restores the home");
+
+        // Without an assignment the test build never reads an ambient home.
+        let staging = stage(&mut root)?;
+        assert!(!staging.oauth_staged);
+        staging.cleanup()
+    }
+
+    #[test]
+    fn assigned_managed_account_home_guards_nest_and_restore() -> Result<()> {
+        let outer = private_dir()?;
+        let inner = private_dir()?;
+        let outer_guard = assign_managed_account_home(outer.path())?;
+        {
+            let _inner_guard = assign_managed_account_home(inner.path())?;
+            assert_eq!(assigned_account_home().as_deref(), Some(inner.path()));
+        }
+        assert_eq!(assigned_account_home().as_deref(), Some(outer.path()));
+        drop(outer_guard);
+        assert!(assigned_account_home().is_none());
         Ok(())
     }
 

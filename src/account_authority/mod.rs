@@ -8,6 +8,8 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
 pub(crate) mod authority_socket_config;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod auto_selection;
 #[cfg(target_os = "linux")]
 pub(crate) mod claude;
 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]

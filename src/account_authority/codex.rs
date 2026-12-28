@@ -74,11 +74,27 @@ pub(crate) fn acquire_codex_launch_authority(
     admission: Option<LaunchAdmission<'_>>,
 ) -> Result<CodexLaunchAuthority> {
     let socket_path = cam_socket_for_frozen_selection(frozen.authority_socket.as_deref())?;
+    let registry = execution_registry()?;
+    // Multi-account `Auto` accepts any complete account of the frozen
+    // incarnation; `Pinned` and single-account providers stay strict.
+    let frozen = &reconcile_frozen(&registry, frozen)?;
     if let Some(path) = &socket_path {
         revalidate_socket(path, frozen)?;
     }
-    let registry = execution_registry()?;
     finish_codex_launch_authority(&registry, frozen, socket_path, admission)
+}
+
+fn reconcile_frozen(
+    registry: &StoredAccountRegistry,
+    frozen: &FrozenCodexSelectedBinding,
+) -> Result<FrozenCodexSelectedBinding> {
+    let mut refreshed = frozen.clone();
+    refreshed.selection_revision = super::auto_selection::reconciled_selection_revision(
+        registry,
+        &frozen.to_selected_binding(),
+        Some(frozen.authority_id.as_str()),
+    )?;
+    Ok(refreshed)
 }
 
 fn execution_registry() -> Result<StoredAccountRegistry> {
