@@ -4,16 +4,31 @@ import { runInNewContext } from 'node:vm';
 import { test } from 'node:test';
 
 const html = readFileSync(new URL('../../../crates/mars/src/scope/placeholder.html', import.meta.url), 'utf8');
-function node() {
+function descendants(root) {
+  return root.children.flatMap(child => [child, ...descendants(child)]);
+}
+
+function node(tag = "") {
   const listeners = new Map(), attrs = new Map();
-  const n = { children: [], dataset: {}, style: {}, value: '', hidden: false, textContent: '',
+  const n = { tag, children: [], dataset: {}, style: {}, value: '', hidden: false, textContent: '',
     classList: { toggle() {} }, getContext: () => ({}),
     setAttribute: (k, v) => attrs.set(k, v), removeAttribute: k => attrs.delete(k),
     getAttribute: k => attrs.get(k),
     replaceChildren(...children) { this.children = children; },
     appendChild(child) { this.children.push(child); return child; },
     append(...children) { this.children.push(...children); },
-    querySelectorAll: () => [], querySelector: () => node(),
+    contains: child => descendants(n).includes(child),
+    focus() {},
+    querySelectorAll(selector) {
+      const matches = {
+        details: child => child.tag === 'details',
+        button: child => child.tag === 'button',
+        'button[data-node-id]': child => child.tag === 'button' && child.dataset.nodeId,
+        'button[aria-pressed="true"]': child => child.tag === 'button' && child.getAttribute('aria-pressed') === 'true',
+      };
+      return matches[selector] ? descendants(n).filter(matches[selector]) : [];
+    },
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? node(); },
     addEventListener(type, fn) { listeners.set(type, [...(listeners.get(type) || []), fn]); },
     dispatchEvent(event) { return Promise.all((listeners.get(event.type) || []).map(fn => fn(event))); },
   };
@@ -21,16 +36,29 @@ function node() {
 }
 async function entry(search = '', projects = [{id: 'repo / 日本', path: '/fixture/repo', runs: [{family:'o2', run:'durable & exact',event_count:1}]}], initialApi = {}) {
   const nodes = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(m => [m[1], node()]));
-  const document = Object.assign(node(), { body: node(), getElementById: id => nodes.get(id), createElement: () => node() });
+  const document = Object.assign(node(), { body: node(), getElementById: id => nodes.get(id), createElement: tag => node(tag) });
   const calls = [], streams = [];
   const location = {search, pathname:'/', hash:'#/live'};
   const window = {location, history:{replaceState: (_a,_b,url) => { window.lastUrl=url; }},
     matchMedia: () => ({matches:true}), requestAnimationFrame: () => 1, cancelAnimationFrame() {},
-    addEventListener() {}, clearTimeout() {}, setTimeout() { throw Error('unexpected timer'); } };
+    addEventListener() {}, clearTimeout() {}, setTimeout() { throw Error('unexpected timer'); },
+    setInterval: () => 1, clearInterval() {} };
   const api = {ok:true, status:200, body:{projects}, ...initialApi};
-  const context = { document, window, URLSearchParams, console, CustomEvent: class {constructor(type, options) {this.type=type;this.detail=options.detail;}},
-    fetch: async (url, options) => { calls.push({url, options}); return {ok:api.ok,status:api.status,json:async()=>api.body}; },
-    EventSource: class {constructor(url) {this.url=url; streams.push(this);} close() {this.closed=true;}},
+  const context = { document, window, performance: { now: () => 0 }, setInterval: window.setInterval, clearInterval: window.clearInterval, URLSearchParams, console, CustomEvent: class {constructor(type, options) {this.type=type;this.detail=options.detail;}},
+    fetch: async (url, options) => {
+      calls.push({url, options});
+      if (url.endsWith('/topology')) return api.topology
+        ? {ok:true,status:200,json:async()=>api.topology}
+        : {ok:false,status:404};
+      return {ok:api.ok,status:api.status,json:async()=>api.body};
+    },
+    EventSource: class {
+      listeners = new Map();
+      constructor(url) {this.url=url; streams.push(this);}
+      close() {this.closed=true;}
+      addEventListener(name, listener) {this.listeners.set(name, listener);}
+      emitTopology(payload) {this.listeners.get('topology')?.({data:JSON.stringify(payload)});}
+    },
     localStorage: new Proxy({}, {get() {throw Error('unexpected persistence');}}),
     WebSocket: class {constructor() {throw Error('unexpected socket');}},
   };
@@ -60,8 +88,8 @@ async function entry(search = '', projects = [{id: 'repo / 日本', path: '/fixt
 test('normal shipped Scope entry uses only the read-only API and preserves exact identity', async () => {
   const e = await entry('?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact');
   assert.equal(e.document.body.dataset.marsPage, 'live');
-  assert.deepEqual(e.calls.map(c=>c.url), ['/api/projects']);
-  assert.equal(e.streams[0].url, '/api/stream?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact');
+  assert.deepEqual(e.calls.map(c=>c.url), ['/api/projects', '/api/runs/repo%20%2F%20%E6%97%A5%E6%9C%AC/o2/durable%20%26%20exact/topology']);
+  assert.equal(e.streams[0].url, '/api/stream?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact&topology=1');
   assert.equal(e.nodes.get('exactRunLink').hidden, false);
   assert.equal(e.nodes.get('exactRunLink').href, '?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact#/live');
   assert.match(e.nodes.get('runLocation').textContent, /\/fixture\/repo/);
@@ -76,6 +104,66 @@ test('normal shipped Scope entry uses only the read-only API and preserves exact
   stream.onopen();
   assert.equal(e.nodes.get('connection').dataset.state, 'live');
   assert.match(e.nodes.get('statusMessage').textContent, /Partial history.*stale.*Refresh runs/);
+});
+
+test('shipped Scope renders researcher topology as text and retains branch state on a named update', async () => {
+  const task = '<img src=x onerror=alert(1)>';
+  const topologyNode = (id, role, parent_id, extra = {}) => ({
+    id, role, parent_id, task_summary: task, wave: 0, attempt: 1, status: 'running',
+    assigned_paths: ['src/topology.mjs'], elapsed_ms: 2000,
+    selection: {runtime:'codex', model:'gpt-6.2-sol', reasoning_effort:'medium', provenance:{model:'observed'}},
+    usage: {input_tokens:0, cost_usd:0.042, completeness:'partial'},
+    ...extra,
+  });
+  const initial = {
+    schema_version: 1, projection: 'local', revision: 'first',
+    key: {repo:'repo / 日本', family:'o2', run:'durable & exact'},
+    nodes: [topologyNode('root', 'root', null), topologyNode('research', 'researcher', 'root')],
+    waves: [], reviews: [], coverage:{truncated:false, unavailable_sources:[]},
+  };
+  const e = await entry('?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact', undefined, {topology:initial});
+  const panel = e.nodes.get('topologyPanel');
+  const tree = e.nodes.get('topologyTree');
+  const inspector = e.nodes.get('topologyInspector');
+  const button = id => tree.querySelectorAll('button').find(child => child.dataset.nodeId === id);
+  const texts = element => descendants(element).map(child => child.textContent);
+  assert.equal(panel.hidden, false);
+  assert.ok(texts(button('research')).includes('codex · gpt-6.2-sol (medium)'));
+  assert.ok(descendants(button('research')).some(child => child.className === 'topology-researcher'));
+  await button('research').dispatchEvent({type:'click'});
+  assert.ok(texts(inspector).includes(task));
+  assert.ok(texts(inspector).includes('$0.042'));
+  assert.ok(!descendants(inspector).some(child => child.tag === 'img'));
+
+  const branch = tree.querySelector('details');
+  branch.open = false;
+  const stream = e.streams[0];
+  stream.emitTopology({
+    ...initial, revision:'second',
+    waves:[{revision:1, status:'admitted', node_ids:['audit']}],
+    nodes:[...initial.nodes, topologyNode('audit', 'auditor', 'root', {wave:1})],
+    reviews:[{reviewer_node_id:'audit', subject_node_id:'research', execution_status:'succeeded', outcome:'approve', evidence:'observed'}],
+  });
+  assert.equal(e.nodes.get('waveAnnouncement').textContent, 'Wave 1 admitted');
+  assert.equal(tree.querySelector('details').open, false);
+  assert.equal(button('research').getAttribute('aria-pressed'), 'true');
+  assert.ok(texts(button('audit')).includes('Wave 1 · admitted'));
+  await inspector.querySelector('button').dispatchEvent({type:'click'});
+  assert.equal(tree.querySelector('details').open, true);
+  assert.equal(button('audit').getAttribute('aria-pressed'), 'true');
+  assert.equal(e.nodes.get('scrubber').max, '0', 'topology events do not advance the numeric cursor');
+
+  emit(stream, 'running', '1', {role:'researcher'});
+  emit(stream, 'accepted', '2');
+  e.nodes.get('scrubber').value = '1';
+  await e.nodes.get('scrubber').dispatchEvent({type:'input'});
+  assert.equal(panel.hidden, true);
+  assert.match(statuses(e)[0].textContent, /researcher/);
+  await e.nodes.get('jumpToLive').dispatchEvent({type:'click'});
+  assert.equal(panel.hidden, false);
+  assert.equal(button('audit').getAttribute('aria-pressed'), 'true');
+  stream.onerror();
+  assert.match(e.nodes.get('topologyFeedback').textContent, /last observation/);
 });
 
 function emit(stream, status, id = '1', identity = {}) {
@@ -182,7 +270,7 @@ test('exact link opens a fresh entry with the same project, family and run', asy
   const saved = new URL(original.nodes.get('exactRunLink').href, 'http://127.0.0.1/');
   const returned = await entry(saved.search);
   assert.notEqual(returned.streams[0], original.streams[0]);
-  assert.equal(returned.calls.length, 1);
+  assert.equal(returned.calls.length, 2);
   assert.equal(returned.streams.length, 1);
   assert.equal(returned.streams[0].url, original.streams[0].url);
   for (const [id, value] of [['projectSelect', 'repo / 日本'], ['familySelect', 'o2'], ['runSelect', 'durable & exact']]) {
@@ -208,7 +296,7 @@ test('missing route stays selected, API failure closes stream and explicit refre
   await e.nodes.get('refreshProjects').dispatchEvent({type:'click'});
   assert.equal(e.nodes.get('runSelect').value, 'gone');
   assert.equal(e.nodes.get('refreshProjects').disabled, false);
-  assert.ok(e.calls.every(c=>c.url==='/api/projects' && !c.options.method));
+  assert.ok(e.calls.every(c=>['/api/projects', '/api/runs/missing/o2/gone/topology'].includes(c.url) && !c.options.method));
 });
 
 test('initial unavailable access route does not connect a stream or expose an exact run action', async () => {

@@ -27,12 +27,21 @@ export async function fetchRunEvents(repo, family, run, fetcher = fetch) {
   return Array.isArray(events) ? events : [];
 }
 
+export async function fetchRunTopology(repo, family, run, fetcher = fetch) {
+  const path = "/api/runs/" + [repo, family, run].map(encodeURIComponent).join("/") + "/topology";
+  const response = await fetcher(path, { cache: "no-store" });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error("run topology request returned HTTP " + response.status);
+  return response.json();
+}
+
 export function streamUrl(filter, mode) {
   const params = new URLSearchParams();
   if (filter && filter.repo) params.set("repo", filter.repo);
   if (filter && filter.family) params.set("family", filter.family);
   if (filter && filter.run) params.set("run", filter.run);
   if (mode === "archive") params.set("since", "0");
+  else if (mode === "live" && filter?.repo && filter.family && filter.run) params.set("topology", "1");
   return "/api/stream" + (params.toString() ? "?" + params.toString() : "");
 }
 

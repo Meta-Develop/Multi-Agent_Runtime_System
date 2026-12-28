@@ -113,6 +113,7 @@ export function displayRole(event) {
   if (event.role === "root") return "root";
   if (event.role === "supervisor") return "o2";
   if (event.role === "orchestrator") return "o1";
+  if (event.role === "researcher") return "researcher";
   if (event.role === "auditor") return "auditor";
   return "worker";
 }

@@ -37,7 +37,12 @@ const MODULES = [
   {
     file: "src/api.mjs",
     globalName: "api",
-    names: ["fetchProjects", "fetchRunEvents", "streamUrl", "parseProjectsPayload"],
+    names: ["fetchProjects", "fetchRunEvents", "fetchRunTopology", "streamUrl", "parseProjectsPayload"],
+  },
+  {
+    file: "src/topology.mjs",
+    globalName: "topology",
+    names: ["normalizeTopology", "formatModelBadge", "formatSelection", "formatUsage", "waveLabels", "admittedWaves"],
   },
   {
     file: "src/catalog.mjs",

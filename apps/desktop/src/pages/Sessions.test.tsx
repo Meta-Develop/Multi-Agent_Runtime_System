@@ -1,11 +1,19 @@
 import { StrictMode } from 'react'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import Sessions from '@/pages/Sessions'
 import Sidebar from '@/components/Sidebar'
+import type { WorkbenchTopologyResult } from '@/lib/topology'
 import {
   readPending,
   runOutcome,
@@ -1083,4 +1091,120 @@ it('submits an ordinary explicitly scoped issue with exact task bytes and confir
       task,
     },
   })
+})
+
+it('links older Workbench sessions to direct organization inspection', async () => {
+  mockTransport(async () => reply([run]))
+  mount()
+  await ready()
+  await userEvent.click(screen.getByRole('button', { name: new RegExp(ID) }))
+  expect(screen.getByText(/does not advertise live topology/)).toBeVisible()
+  expect(
+    screen.getByRole('link', { name: 'Open the organization monitor' }),
+  ).toHaveAttribute('href', '#/organization')
+  expect(requests().some(({ command }) => command === 'topology')).toBe(false)
+})
+
+it('discards a pending topology response after a Workbench attempt changes', async () => {
+  vi.useFakeTimers()
+  const initialRun = { ...run, native_run_id: 'native-1' }
+  const nextRun = { ...run, attempt: 2, native_run_id: 'native-2' }
+  let currentRun = initialRun
+  function result(
+    current: typeof initialRun,
+    lifecycle: 'running' | 'succeeded',
+  ): WorkbenchTopologyResult {
+    return {
+      run_id: ID,
+      attempt: current.attempt,
+      native_run_id: current.native_run_id,
+      topology: {
+        schema_version: 1,
+        projection: 'workbench',
+        key: { repo: 'fixture', family: 'o2', run: current.native_run_id },
+        lifecycle,
+        revision: 'topology',
+        observed_at: new Date().toISOString(),
+        observed_coordination_depth: 0,
+        root_task_summary: null,
+        nodes: [],
+        waves: [],
+        reviews: [],
+        coverage: {
+          truncated: false,
+          omitted_nodes: 0,
+          omitted_waves: 0,
+          omitted_reviews: 0,
+          unavailable_sources: [],
+        },
+      },
+    }
+  }
+  let finish!: (response: SessionResponse) => void
+  const requestPending = new Promise<SessionResponse>((resolve) => {
+    finish = resolve
+  })
+  const supported = { ...capabilities, topology: 'run_topology_v1_redacted' }
+  mockTransport(async (_command, input) => {
+    const { request } = input as { request: SessionRequest }
+    if (request.command === 'topology' && request.attempt === 1)
+      return requestPending
+    if (request.command === 'topology')
+      return {
+        ...reply(),
+        capabilities: supported,
+        topology: result(nextRun, 'succeeded'),
+      }
+    return { ...reply([currentRun]), capabilities: supported }
+  })
+  try {
+    await act(async () => {
+      mount()
+    })
+    await act(async () => {
+      fireEvent.change(
+        screen.getByRole('combobox', { name: 'Session route' }),
+        { target: { value: ROUTE.handle } },
+      )
+      fireEvent.click(screen.getByRole('button', { name: 'Connect route' }))
+    })
+    const selectRun = () =>
+      fireEvent.click(
+        within(screen.getByRole('list', { name: 'Sessions' })).getByRole(
+          'button',
+          { name: new RegExp(ID) },
+        ),
+      )
+    await act(async () => {
+      selectRun()
+    })
+    await act(async () => vi.advanceTimersByTimeAsync(0))
+    currentRun = nextRun
+    await act(async () => {
+      selectRun()
+    })
+    await act(async () => vi.advanceTimersByTimeAsync(6000))
+    expect(requests().filter(({ command }) => command === 'topology')).toEqual([
+      { command: 'topology', run_id: ID, attempt: 1 },
+    ])
+    await act(async () =>
+      finish({
+        ...reply(),
+        capabilities: supported,
+        topology: result(initialRun, 'running'),
+      }),
+    )
+    const region = screen.getByRole('region', { name: 'Live Organization' })
+    expect(within(region).getByRole('status')).toHaveTextContent('Run finished')
+    expect(requests().filter(({ command }) => command === 'topology')).toEqual([
+      { command: 'topology', run_id: ID, attempt: 1 },
+      { command: 'topology', run_id: ID, attempt: 2 },
+    ])
+    await act(async () => vi.advanceTimersByTimeAsync(6000))
+    expect(
+      requests().filter(({ command }) => command === 'topology'),
+    ).toHaveLength(2)
+  } finally {
+    vi.useRealTimers()
+  }
 })
