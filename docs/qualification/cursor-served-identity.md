@@ -1,7 +1,7 @@
 # Cursor served identity gate
 
 The managed route is bound to Cursor CLI `2026.04.08-a41fba1` and the entry
-and chunk digests in `src/runtime_adapter/cursor/managed_bridge.rs`. Source
+and chunk digests in `crates/mars/src/runtime_adapter/cursor/managed_bridge.rs`. Source
 inspection of that exact installed package establishes the following limits;
 it does not qualify a real execution or prove provider-side behavior.
 

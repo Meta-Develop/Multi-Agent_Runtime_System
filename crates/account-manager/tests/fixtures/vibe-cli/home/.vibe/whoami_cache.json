@@ -1,0 +1,7 @@
+{
+  "payload": {
+    "api_base": "https://api.mistral.ai/v1",
+    "email": "FAKE-vibe-user@example.invalid"
+  },
+  "stored_at_timestamp": 1790000000
+}

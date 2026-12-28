@@ -2,7 +2,7 @@
 
 `mars session` runs and operates **interactive** agent CLIs in detached,
 persistent terminals. It is separate from `mars run`, which keeps using the
-non-interactive, cgroup-contained subprocess runner (`src/process_runner/`)
+non-interactive, cgroup-contained subprocess runner (`crates/mars/src/process_runner/`)
 unchanged. This is "Option B" from the original proposal: the tmux backend is
 opt-in alongside the existing runner, and `ExecutionBackend` keeps tmux
 replaceable.
@@ -103,7 +103,7 @@ claims; they are operator tools. Managed launches (below) do register there.
 
 `mars session start` without `--role` is an operator tool. With `--role`,
 `--run-id` and `--task-id` the launch goes through `ManagedSessions`
-(`src/execution_backend/managed.rs`), the path a supervisor uses:
+(`crates/mars/src/execution_backend/managed.rs`), the path a supervisor uses:
 
 1. **Admission.** The same role/model admission as every `process_runner`
    child (`authorize_process_launch_before_spawn`) runs before anything is
@@ -206,7 +206,7 @@ exits; the exit status is reported as `exited(<code>)` until `stop`.
 
 Implement `execution_backend::ExecutionBackend` (`spawn`, `send`, `capture`,
 `terminate`, `inspect`, `list`, `attach_plan`, optional `pause`/`resume`), add a
-`BackendKind` variant and its arm in `src/cli/session_commands.rs`, and keep
+`BackendKind` variant and its arm in `crates/mars/src/cli/session_commands.rs`, and keep
 `Containment` honest: a container backend should add a containment variant
 rather than reuse `Containment::None`. `SessionManager` and the durable store
 are backend-independent.

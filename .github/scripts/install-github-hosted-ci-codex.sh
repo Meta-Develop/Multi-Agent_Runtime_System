@@ -9,7 +9,7 @@ if [[ "$#" -ne 0 ]]; then
 fi
 
 # Keep this pin compatible with the model version floors in
-# src/selection/data/runtime-model-policy.json for the Linux dispatch fixtures.
+# crates/mars/src/selection/data/runtime-model-policy.json for the Linux dispatch fixtures.
 # Provenance: openai/codex release rust-v0.179.0 (native musl binaries, not npm).
 readonly CODEX_VERSION=0.179.0
 readonly RELEASE_TAG=rust-v0.179.0
