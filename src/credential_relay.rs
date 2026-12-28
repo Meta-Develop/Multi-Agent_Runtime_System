@@ -38,6 +38,7 @@ pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 const MAX_IO_TIMEOUT: Duration = Duration::from_secs(600);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const LINGER_TIMEOUT: Duration = Duration::from_millis(500);
 const LINGER_MAX_BYTES: usize = 1024 * 1024;
 const TOKEN_BYTES: usize = 32;
@@ -659,7 +660,7 @@ struct Shared {
     io_timeout: Duration,
     expires_at: Option<Instant>,
     transport: Box<dyn UpstreamTransport>,
-    stop: AtomicBool,
+    shutdown: AtomicBool,
     /// Sockets of in-flight connections; its size is the concurrency count.
     active: Mutex<HashMap<u64, TcpStream>>,
 }
@@ -724,6 +725,10 @@ impl CredentialRelayServer {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .context("cannot bind the loopback relay")?;
         let local_addr = listener.local_addr()?;
+        // Polling lets the accept loop observe shutdown without being woken.
+        listener
+            .set_nonblocking(true)
+            .context("cannot make the relay listener non-blocking")?;
         let shared = Arc::new(Shared {
             policy: RelayRoutePolicy::for_provider(config.provider)?,
             credential: Arc::new(config.credential),
@@ -733,7 +738,7 @@ impl CredentialRelayServer {
             io_timeout: config.io_timeout,
             expires_at: config.expires_at,
             transport: Box::new(transport),
-            stop: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
             active: Mutex::new(HashMap::new()),
         });
         let accept_shared = Arc::clone(&shared);
@@ -782,11 +787,8 @@ impl CredentialRelayServer {
         let Some(listener) = self.listener.take() else {
             return;
         };
-        self.shared.stop.store(true, Ordering::SeqCst);
-        // Without a successful wake-up the listener stays in `accept`; detach it.
-        if TcpStream::connect_timeout(&self.local_addr, Duration::from_secs(1)).is_ok()
-            && listener.join().is_err()
-        {
+        self.shared.shutdown.store(true, Ordering::Release);
+        if listener.join().is_err() {
             tracing::warn!("credential relay listener panicked");
         }
     }
@@ -800,14 +802,27 @@ impl Drop for CredentialRelayServer {
 
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
-    for (id, incoming) in (0_u64..).zip(listener.incoming()) {
-        if shared.stop.load(Ordering::SeqCst) {
-            break;
-        }
-        let Ok(stream) = incoming else {
-            thread::sleep(Duration::from_millis(20));
-            continue;
+    let mut next_id = 0_u64;
+    while !shared.shutdown.load(Ordering::Acquire) {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            // Includes `WouldBlock`: nothing is pending yet.
+            Err(_) => {
+                thread::sleep(ACCEPT_POLL_INTERVAL);
+                continue;
+            }
         };
+        // Accepted sockets can inherit non-blocking mode from the listener, but
+        // connection I/O relies on blocking calls bounded by timeouts.
+        if stream.set_nonblocking(false).is_err()
+            || stream.set_read_timeout(Some(shared.io_timeout)).is_err()
+            || stream.set_write_timeout(Some(shared.io_timeout)).is_err()
+        {
+            continue;
+        }
+        let id = next_id;
+        next_id += 1;
         workers.retain(|worker| !worker.is_finished());
         let Ok(tracked) = stream.try_clone() else {
             continue;
@@ -1115,7 +1130,7 @@ fn handle_request(stream: &mut TcpStream, shared: &Shared) -> Result<Vec<u8>, u1
     }
 
     // The body may have arrived slowly; re-check before spending the credential.
-    if shared.expired() || shared.stop.load(Ordering::SeqCst) {
+    if shared.expired() || shared.shutdown.load(Ordering::Acquire) {
         return Err(401);
     }
     let request = UpstreamHttpRequest {
@@ -1718,5 +1733,110 @@ mod tests {
         assert!(began.elapsed() < Duration::from_secs(5));
         assert!(TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err());
         drop(idle);
+    }
+
+    /// Sends the worker's panic state once the last owner of the relay is gone.
+    struct BlockingTransport {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+        dropped: mpsc::Sender<bool>,
+    }
+
+    impl UpstreamTransport for BlockingTransport {
+        fn forward(
+            &self,
+            _request: UpstreamHttpRequest,
+        ) -> Result<UpstreamHttpResponse, RelayUpstreamError> {
+            self.entered.send(()).unwrap();
+            // Returns when the test sends or drops the release sender.
+            let _ = self.release.lock().unwrap().recv();
+            Err(RelayUpstreamError::Transport)
+        }
+    }
+
+    impl Drop for BlockingTransport {
+        fn drop(&mut self) {
+            let _ = self.dropped.send(thread::panicking());
+        }
+    }
+
+    #[test]
+    fn drop_stops_the_listener_and_rejects_new_connections() {
+        let mock = Mock::default();
+        let server = start(config(RelayProviderKind::OpenAi), &mock);
+        assert_eq!(status(&get(&server, "GET /v1/models", "")), 201);
+        let address = server.local_addr();
+        let shared = Arc::downgrade(&server.shared);
+
+        let began = Instant::now();
+        drop(server);
+        assert!(began.elapsed() < SHUTDOWN_GRACE);
+        // The listener thread held a strong reference until it exited.
+        assert_eq!(shared.strong_count(), 0);
+        assert!(TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn shutdown_joins_the_listener_without_a_wake_up_connection() {
+        let mock = Mock::default();
+        let mut server = start(config(RelayProviderKind::OpenAi), &mock);
+        let shared = Arc::downgrade(&server.shared);
+        // Port 0 is never connectable, so nothing can wake a blocked `accept`.
+        server.local_addr.set_port(0);
+
+        let (done, finished) = mpsc::channel();
+        let stopper = thread::spawn(move || {
+            server.shutdown();
+            done.send(()).unwrap();
+        });
+        finished.recv_timeout(SHUTDOWN_GRACE).unwrap();
+        stopper.join().unwrap();
+        assert_eq!(shared.strong_count(), 0);
+    }
+
+    #[test]
+    fn shutdown_detaches_a_worker_stuck_in_the_transport() {
+        let (entered, in_transport) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let (dropped, transport_dropped) = mpsc::channel();
+        let server = CredentialRelayServer::start_with_token(
+            config(RelayProviderKind::OpenAi),
+            BlockingTransport {
+                entered,
+                release: Mutex::new(gate),
+                dropped,
+            },
+            EphemeralToken::deterministic(0xab).unwrap(),
+        )
+        .unwrap();
+        let mut client = connect(&server);
+        write!(
+            client,
+            "GET /v1/x HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+            token()
+        )
+        .unwrap();
+        in_transport.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let began = Instant::now();
+        server.shutdown();
+        let elapsed = began.elapsed();
+        assert!(elapsed >= SHUTDOWN_GRACE);
+        assert!(elapsed < SHUTDOWN_GRACE + Duration::from_secs(5));
+        // The client is severed even though its worker is still blocked.
+        match client.read(&mut [0_u8; 1]) {
+            Ok(count) => assert_eq!(count, 0),
+            Err(error) => assert!(!matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )),
+        }
+        assert!(transport_dropped.try_recv().is_err());
+
+        release.send(()).unwrap();
+        let panicked = transport_dropped
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(!panicked);
     }
 }
