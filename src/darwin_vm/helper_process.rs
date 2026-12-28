@@ -701,7 +701,7 @@ fn verify_procfs_mount(path: &std::path::Path) -> io::Result<()> {
     if unsafe { libc::statfs(path.as_ptr(), &mut info) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    if info.f_type != libc::PROC_SUPER_MAGIC as _ {
+    if info.f_type != libc::PROC_SUPER_MAGIC {
         return Err(io::Error::other("/proc is not a procfs mount"));
     }
     Ok(())
