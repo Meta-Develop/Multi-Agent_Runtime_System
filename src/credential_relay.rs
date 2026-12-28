@@ -10,6 +10,7 @@
 //! the listener binds host loopback only, so the caller must provide the
 //! guest-to-host forwarding path named by the guest base URL.
 
+use crate::darwin_vm::StreamingSha256;
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashMap;
 use std::fmt;
@@ -62,15 +63,45 @@ fn wipe(buffer: &mut Vec<u8>) {
 
 /// Compare equal-length inputs without stopping at the first mismatch.
 /// Lengths are not treated as secret.
+///
+/// The XOR accumulator is accessed through volatile reads and writes so that it
+/// is not turned into an early exit; Rust offers no formal timing guarantee.
+/// Bearer authentication therefore never compares token bytes directly: it
+/// compares HMAC-SHA256 tags under a random per-server key, so any timing
+/// variation reveals nothing usable about the token.
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    let difference = left
-        .iter()
-        .zip(right)
-        .fold(0_u8, |acc, (a, b)| std::hint::black_box(acc | (a ^ b)));
-    difference == 0
+    let mut difference = 0_u8;
+    for (a, b) in left.iter().zip(right) {
+        // SAFETY: every pointer comes from a live reference to an initialized
+        // `u8`, and `difference` is exclusively owned by this frame.
+        unsafe {
+            let next = std::ptr::read_volatile(&difference)
+                | (std::ptr::read_volatile(a) ^ std::ptr::read_volatile(b));
+            std::ptr::write_volatile(&mut difference, next);
+        }
+    }
+    // SAFETY: `difference` is a live, initialized local.
+    unsafe { std::ptr::read_volatile(&difference) == 0 }
+}
+
+/// RFC 2104 HMAC-SHA256 for a key shorter than the 64-byte hash block.
+fn hmac_sha256(key: &[u8; TOKEN_BYTES], message: &[u8]) -> [u8; 32] {
+    let mut inner_pad = [0x36_u8; 64];
+    let mut outer_pad = [0x5c_u8; 64];
+    for ((inner, outer), byte) in inner_pad.iter_mut().zip(&mut outer_pad).zip(key) {
+        *inner ^= byte;
+        *outer ^= byte;
+    }
+    let mut inner = StreamingSha256::new();
+    inner.update(&inner_pad);
+    inner.update(message);
+    let mut outer = StreamingSha256::new();
+    outer.update(&outer_pad);
+    outer.update(&inner.finalize());
+    outer.finalize()
 }
 
 /// A header-safe secret that is wiped on drop and never printed.
@@ -370,16 +401,15 @@ pub fn validate_relay_request_target(
         target.starts_with('/'),
         "request target must be origin-form"
     );
-    ensure!(
-        target
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && b != b'\\' && b != b'#'),
-        "request target contains a forbidden byte"
-    );
     let (path, query) = match target.split_once('?') {
         Some((path, query)) => (path, Some(query)),
         None => (target, None),
     };
+    ensure!(
+        path.bytes()
+            .all(|b| is_pchar_byte(b) || matches!(b, b'/' | b'%')),
+        "path contains a forbidden byte"
+    );
     ensure!(!path.contains("//"), "path contains an empty segment");
     ensure!(!path.contains(';'), "path parameters are not allowed");
     ensure!(
@@ -401,6 +431,21 @@ pub fn validate_relay_request_target(
             .any(|prefix| path.starts_with(prefix)),
         "path is outside the allowed prefixes"
     );
+    if let Some(query) = query {
+        ensure!(
+            query
+                .bytes()
+                .all(|b| is_pchar_byte(b) || matches!(b, b'/' | b'?' | b'%')),
+            "query contains a forbidden byte"
+        );
+        ensure!(
+            query
+                .split('%')
+                .skip(1)
+                .all(|escape| decode_escape(escape).is_some()),
+            "query contains a malformed escape"
+        );
+    }
     for parameter in query.into_iter().flat_map(|q| q.split(['&', ';'])) {
         let name = parameter.split('=').next().unwrap_or_default();
         let name = url::form_urlencoded::parse(name.as_bytes())
@@ -416,6 +461,11 @@ pub fn validate_relay_request_target(
         );
     }
     Ok(ValidatedTarget(target.to_owned()))
+}
+
+/// RFC 3986 `pchar` without the leading `%` of a percent-escape.
+fn is_pchar_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&byte)
 }
 
 fn decode_escape(after_percent: &str) -> Option<u8> {
@@ -700,6 +750,9 @@ struct Shared {
     policy: RelayRoutePolicy,
     credential: Arc<RedactedSecret>,
     token: EphemeralToken,
+    /// Random key blinding token comparisons.
+    token_mac_key: [u8; TOKEN_BYTES],
+    expected_token_mac: [u8; 32],
     max_body_bytes: usize,
     max_in_flight: usize,
     io_timeout: Duration,
@@ -774,10 +827,15 @@ impl CredentialRelayServer {
         listener
             .set_nonblocking(true)
             .context("cannot make the relay listener non-blocking")?;
+        let mut token_mac_key = [0_u8; TOKEN_BYTES];
+        fill_entropy(&mut token_mac_key).context("OS entropy is unavailable")?;
+        let expected_token_mac = hmac_sha256(&token_mac_key, token.expose_secret());
         let shared = Arc::new(Shared {
             policy: RelayRoutePolicy::for_provider(config.provider)?,
             credential: Arc::new(config.credential),
             token,
+            token_mac_key,
+            expected_token_mac,
             max_body_bytes: config.max_body_bytes,
             max_in_flight: config.max_in_flight,
             io_timeout: config.io_timeout,
@@ -1045,10 +1103,40 @@ fn parse_head(block: &[u8]) -> Result<RequestHead, u16> {
             ))
         })
         .collect::<Result<Vec<_>, u16>>()?;
-    Ok(RequestHead {
+    let head = RequestHead {
         method,
         target: target.to_owned(),
         headers,
+    };
+    // RFC 9112 section 3.2: exactly one valid `Host` for HTTP/1.1.
+    let mut host_count = 0_usize;
+    for host in head.values("host") {
+        if !is_valid_host(host) {
+            return Err(400);
+        }
+        host_count += 1;
+    }
+    if host_count > 1 || (version == "HTTP/1.1" && host_count == 0) {
+        return Err(400);
+    }
+    Ok(head)
+}
+
+/// RFC 9110 `Host = uri-host [ ":" port ]`.
+fn is_valid_host(value: &str) -> bool {
+    // The byte allowlist excludes whitespace, controls, userinfo and any path,
+    // query or fragment delimiter, several of which the URL parser would accept.
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=%:[]".contains(&b);
+    if value.is_empty() || !value.bytes().all(allowed) {
+        return false;
+    }
+    Url::parse(&format!("http://{value}/")).is_ok_and(|url| {
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.host().is_some()
     })
 }
 
@@ -1073,7 +1161,9 @@ fn authenticate(head: &RequestHead, shared: &Shared) -> Result<(), u16> {
         return Err(401);
     };
     let token = header.token(value).ok_or(401_u16)?;
-    if !constant_time_eq(token.as_bytes(), shared.token.expose_secret()) || shared.expired() {
+    // Compare fixed-size keyed tags, never the token bytes or their length.
+    let candidate_mac = hmac_sha256(&shared.token_mac_key, token.as_bytes());
+    if !constant_time_eq(&candidate_mac, &shared.expected_token_mac) || shared.expired() {
         return Err(401);
     }
     Ok(())
@@ -1518,7 +1608,13 @@ mod tests {
 
     #[test]
     fn request_targets_fail_closed() {
-        for target in ["/v1/models", "/v1/models/m:generate?alt=sse", "/v1/a%20b"] {
+        for target in [
+            "/v1/models",
+            "/v1/models/m:generate?alt=sse",
+            "/v1/a%20b",
+            "/v1/a@b!$&'()*+,=:-._~",
+            "/v1/x?a=/b?c;d=%2F%25&e=@:",
+        ] {
             assert!(
                 validate_relay_request_target(target, &["/v1/"]).is_ok(),
                 "{target}"
@@ -1551,6 +1647,14 @@ mod tests {
             "/v1",
             "/v1/x?key=abc",
             "/v1/x?a=1&%6Bey=abc",
+            "/v1/<x",
+            "/v1/{x",
+            "/v1/`x",
+            "/v1/x?a=<script>",
+            "/v1/x?a=%ZZ",
+            "/v1/x?a=%2",
+            "/v1/x?a=%",
+            "/v1/x?a=foo|bar",
         ] {
             assert!(
                 validate_relay_request_target(target, &["/v1/"]).is_err(),
@@ -1613,7 +1717,10 @@ mod tests {
             let server = start(config(provider), &mock);
             let response = send(
                 &server,
-                &format!("GET {path} HTTP/1.1\r\n{header}: {}\r\n\r\n", token()),
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: relay\r\n{header}: {}\r\n\r\n",
+                    token()
+                ),
             );
             assert_eq!(status(&response), 201);
             let seen = mock.seen.lock().unwrap();
@@ -1637,7 +1744,7 @@ mod tests {
         ] {
             let response = send(
                 &server,
-                &format!("GET /v1/models HTTP/1.1\r\n{headers}\r\n"),
+                &format!("GET /v1/models HTTP/1.1\r\nHost: relay\r\n{headers}\r\n"),
             );
             assert_eq!(status(&response), 401, "{headers}");
         }
@@ -1692,6 +1799,68 @@ mod tests {
         let old = send(&server, "GET /v1/x HTTP/2.0\r\n\r\n");
         assert_eq!(status(&old), 505);
         assert_eq!(mock.calls(), 0);
+    }
+
+    #[test]
+    fn host_header_is_required_and_validated() {
+        let mock = Mock::default();
+        let server = start(config(RelayProviderKind::OpenAi), &mock);
+        let request = |version: &str, hosts: &str| {
+            send(
+                &server,
+                &format!(
+                    "GET /v1/models {version}\r\n{hosts}Authorization: Bearer {}\r\n\r\n",
+                    token()
+                ),
+            )
+        };
+        let malformed = [
+            "",
+            "a b",
+            "a\tb",
+            "user@relay",
+            "@relay",
+            "relay/",
+            "relay/path",
+            "relay?q",
+            "relay#f",
+            "relay\\x",
+            "relay:port",
+            "relay:65536",
+            "::1",
+            "[::1",
+        ];
+        for version in ["HTTP/1.1", "HTTP/1.0"] {
+            for host in malformed {
+                let response = request(version, &format!("Host: {host}\r\n"));
+                assert_eq!(status(&response), 400, "{version} {host:?}");
+            }
+            let response = request(version, "Host: relay\r\nhost: relay\r\n");
+            assert_eq!(status(&response), 400, "{version} duplicate");
+        }
+        assert_eq!(status(&request("HTTP/1.1", "")), 400);
+        assert_eq!(mock.calls(), 0);
+
+        for host in ["relay", "relay:8080", "127.0.0.1:9", "[::1]:9"] {
+            let response = request("HTTP/1.1", &format!("Host: {host}\r\n"));
+            assert_eq!(status(&response), 201, "{host}");
+        }
+        assert_eq!(status(&request("HTTP/1.0", "")), 201);
+    }
+
+    #[test]
+    fn token_tags_use_hmac_sha256() {
+        // RFC 4231 test case 1; zero-padding the 20-byte key leaves the tag unchanged.
+        let mut key = [0_u8; TOKEN_BYTES];
+        key[..20].fill(0x0b);
+        let tag: String = hmac_sha256(&key, b"Hi There")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            tag,
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
     }
 
     #[test]
@@ -1756,7 +1925,7 @@ mod tests {
         let server = start(config(RelayProviderKind::OpenAi), &mock);
         let bad_token = send(
             &server,
-            "HEAD /v1/models HTTP/1.1\r\nAuthorization: Bearer wrong\r\n\r\n",
+            "HEAD /v1/models HTTP/1.1\r\nHost: relay\r\nAuthorization: Bearer wrong\r\n\r\n",
         );
         for (response, expected) in [
             (bad_token, 401),
@@ -1825,7 +1994,7 @@ mod tests {
         let mut stream = connect(&server);
         write!(
             stream,
-            "POST /v1/x HTTP/1.1\r\nAuthorization: Bearer {}\r\n\
+            "POST /v1/x HTTP/1.1\r\nHost: relay\r\nAuthorization: Bearer {}\r\n\
              Expect: 100-continue\r\nContent-Length: 2\r\n\r\n",
             token()
         )
@@ -1851,7 +2020,7 @@ mod tests {
         let mut first = connect(&server);
         write!(
             first,
-            "GET /v1/x HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+            "GET /v1/x HTTP/1.1\r\nHost: relay\r\nAuthorization: Bearer {}\r\n\r\n",
             token()
         )
         .unwrap();
@@ -2004,7 +2173,7 @@ mod tests {
         let mut client = connect(&server);
         write!(
             client,
-            "GET /v1/x HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+            "GET /v1/x HTTP/1.1\r\nHost: relay\r\nAuthorization: Bearer {}\r\n\r\n",
             token()
         )
         .unwrap();
