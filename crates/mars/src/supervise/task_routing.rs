@@ -772,6 +772,69 @@ mod tests {
     }
 
     #[test]
+    fn authentication_scope_rule_matches_legacy_and_relocated_account_authority_paths() -> Result<()>
+    {
+        let frozen = estimation_policy()?;
+        let baseline = assess_task_routing("Review documentation.", &proposal(), &frozen)?;
+        for (path, rule_id) in [
+            (
+                "crates/mars/src/account_authority/server.rs",
+                "declared-authentication-scope-workspace",
+            ),
+            (
+                "src/account_authority/server.rs",
+                "declared-authentication-scope",
+            ),
+            (
+                "crates/mars/src/account_authority",
+                "declared-authentication-scope-workspace",
+            ),
+        ] {
+            let mut scoped = proposal();
+            scoped.assignments[0].assigned_paths = vec![path.into()];
+            let assessed = assess_task_routing("Review documentation.", &scoped, &frozen)?;
+            assert_eq!(
+                assessed.features.risk,
+                baseline.features.risk + 3500,
+                "{path}"
+            );
+            assert_eq!(
+                assessed.features.complexity,
+                baseline.features.complexity + 500,
+                "{path}"
+            );
+            assert_eq!(
+                assessed.features.horizon, baseline.features.horizon,
+                "{path}"
+            );
+            let applied: Vec<_> = assessed
+                .features
+                .evidence
+                .iter()
+                .filter(|value| value.starts_with("policy_heuristic_rule:declared-authentication"))
+                .collect();
+            assert_eq!(
+                applied,
+                [&format!("policy_heuristic_rule:{rule_id}")],
+                "{path}"
+            );
+        }
+        for unrelated in [
+            "crates/mars/src/account_authority_other/server.rs",
+            "crates/account-manager/src/account_authority/server.rs",
+        ] {
+            let mut scoped = proposal();
+            scoped.assignments[0].assigned_paths = vec![unrelated.into()];
+            let assessed = assess_task_routing("Review documentation.", &scoped, &frozen)?;
+            assert_eq!(
+                assessed.features.risk, baseline.features.risk,
+                "{unrelated}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn repeated_specification_views_count_once_in_size_terms() -> Result<()> {
         let frozen = estimation_policy()?;
         let task = "Edit exactly the dictated lines of one file. ".repeat(300);

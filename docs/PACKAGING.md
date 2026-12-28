@@ -168,7 +168,7 @@ From a checkout, install the `mars` binary
 into Cargo's binary directory:
 
 ```bash
-cargo install --locked --path . --bin mars
+cargo install --locked --path crates/mars --bin mars
 mars --version
 ```
 

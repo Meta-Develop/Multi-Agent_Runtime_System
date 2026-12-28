@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "task": "Read `examples/supervise/qualification-data/source-packet.md` through the contained command channel and perform a substantive read-only review. Report function and actual line ranges, concrete counterexamples for all five cases, corrected ordering and idempotency invariants, and distinguish source defects from untested runtime claims. Do not merely echo the case list. Do not edit any file or delegate. Use authentic command observations and the native Researcher report schema with read_only and no_further_delegation. Independent reviewers must check the cited source before acceptance; an empty diff or a visibility receipt alone is insufficient.",
+  "task": "Read `docs/examples/supervise/qualification-data/source-packet.md` through the contained command channel and perform a substantive read-only review. Report function and actual line ranges, concrete counterexamples for all five cases, corrected ordering and idempotency invariants, and distinguish source defects from untested runtime claims. Do not merely echo the case list. Do not edit any file or delegate. Use authentic command observations and the native Researcher report schema with read_only and no_further_delegation. Independent reviewers must check the cited source before acceptance; an empty diff or a visibility receipt alone is insufficient.",
   "max_depth": 3,
   "max_child_assignments": 3,
   "max_child_retries": 0,
@@ -55,12 +55,12 @@
       "role_category": "read_only_researcher",
       "runtime": "codex",
       "assigned_paths": [
-        "examples/supervise/qualification-data/source-packet.md"
+        "docs/examples/supervise/qualification-data/source-packet.md"
       ],
-      "task": "Read `examples/supervise/qualification-data/source-packet.md` through the contained command channel and perform a substantive read-only review. Report function and actual line ranges, concrete counterexamples for all five cases, corrected ordering and idempotency invariants, and distinguish source defects from untested runtime claims. Do not merely echo the case list. Do not edit any file or delegate. Use authentic command observations and the native Researcher report schema with read_only and no_further_delegation. Independent reviewers must check the cited source before acceptance; an empty diff or a visibility receipt alone is insufficient.",
+      "task": "Read `docs/examples/supervise/qualification-data/source-packet.md` through the contained command channel and perform a substantive read-only review. Report function and actual line ranges, concrete counterexamples for all five cases, corrected ordering and idempotency invariants, and distinguish source defects from untested runtime claims. Do not merely echo the case list. Do not edit any file or delegate. Use authentic command observations and the native Researcher report schema with read_only and no_further_delegation. Independent reviewers must check the cited source before acceptance; an empty diff or a visibility receipt alone is insufficient.",
       "source_inputs": [
         {
-          "path": "examples/supervise/qualification-data/source-packet.md",
+          "path": "docs/examples/supervise/qualification-data/source-packet.md",
           "sha256": "1cfe51c5e96a38d3dabe431faf3b50e34b2512221c585e80d3b313cd3a87f53e"
         }
       ]
@@ -268,6 +268,14 @@
             "match_kind": "scope_path_prefix",
             "pattern": "src/account_authority",
             "risk_basis_points": 3500
+          },
+          {
+            "complexity_basis_points": 500,
+            "horizon_basis_points": 0,
+            "id": "declared-authentication-scope-workspace",
+            "match_kind": "scope_path_prefix",
+            "pattern": "crates/mars/src/account_authority",
+            "risk_basis_points": 3500
           }
         ],
         "score_cap_basis_points": 10000
@@ -284,27 +292,27 @@
       },
       "unknown_access_policy": "unknown_access_for_productive_attempt"
     },
-    "sha256": "2e6677b5701098e85608076ca1f6d08459e486e5e6cb602701c891b4fcbfb074",
+    "sha256": "34156e015352632859c8828c780f9bf481bcdaf2a986e9dbe1291201e33c55f8",
     "source": "bundled-routing-policy"
   },
   "task_routing_assessment": {
     "declaration": {
-      "declared_task": "Read `examples/supervise/qualification-data/source-packet.md` through the contained command channel and perform a substantive read-only review. Report function and actual line ranges, concrete counterexamples for all five cases, corrected ordering and idempotency invariants, and distinguish source defects from untested runtime claims. Do not merely echo the case list. Do not edit any file or delegate. Use authentic command observations and the native Researcher report schema with read_only and no_further_delegation. Independent reviewers must check the cited source before acceptance; an empty diff or a visibility receipt alone is insufficient.",
+      "declared_task": "Read `docs/examples/supervise/qualification-data/source-packet.md` through the contained command channel and perform a substantive read-only review. Report function and actual line ranges, concrete counterexamples for all five cases, corrected ordering and idempotency invariants, and distinguish source defects from untested runtime claims. Do not merely echo the case list. Do not edit any file or delegate. Use authentic command observations and the native Researcher report schema with read_only and no_further_delegation. Independent reviewers must check the cited source before acceptance; an empty diff or a visibility receipt alone is insufficient.",
       "fragments": [
         {
           "id": "source-packet-researcher-scope",
-          "text": "Read `examples/supervise/qualification-data/source-packet.md` through the contained command channel and perform a substantive read-only review. Report function and actual line ranges, concrete counterexamples for all five cases, corrected ordering and idempotency invariants, and distinguish source defects from untested runtime claims. Do not merely echo the case list. Do not edit any file or delegate. Use authentic command observations and the native Researcher report schema with read_only and no_further_delegation. Independent reviewers must check the cited source before acceptance; an empty diff or a visibility receipt alone is insufficient."
+          "text": "Read `docs/examples/supervise/qualification-data/source-packet.md` through the contained command channel and perform a substantive read-only review. Report function and actual line ranges, concrete counterexamples for all five cases, corrected ordering and idempotency invariants, and distinguish source defects from untested runtime claims. Do not merely echo the case list. Do not edit any file or delegate. Use authentic command observations and the native Researcher report schema with read_only and no_further_delegation. Independent reviewers must check the cited source before acceptance; an empty diff or a visibility receipt alone is insufficient."
         }
       ],
       "assignments": [
         {
           "id": "source-packet-researcher",
-          "task": "Read `examples/supervise/qualification-data/source-packet.md` through the contained command channel and perform a substantive read-only review. Report function and actual line ranges, concrete counterexamples for all five cases, corrected ordering and idempotency invariants, and distinguish source defects from untested runtime claims. Do not merely echo the case list. Do not edit any file or delegate. Use authentic command observations and the native Researcher report schema with read_only and no_further_delegation. Independent reviewers must check the cited source before acceptance; an empty diff or a visibility receipt alone is insufficient.",
+          "task": "Read `docs/examples/supervise/qualification-data/source-packet.md` through the contained command channel and perform a substantive read-only review. Report function and actual line ranges, concrete counterexamples for all five cases, corrected ordering and idempotency invariants, and distinguish source defects from untested runtime claims. Do not merely echo the case list. Do not edit any file or delegate. Use authentic command observations and the native Researcher report schema with read_only and no_further_delegation. Independent reviewers must check the cited source before acceptance; an empty diff or a visibility receipt alone is insufficient.",
           "fragment_ids": [
             "source-packet-researcher-scope"
           ],
           "assigned_paths": [
-            "examples/supervise/qualification-data/source-packet.md"
+            "docs/examples/supervise/qualification-data/source-packet.md"
           ],
           "semantic_symbols": [],
           "semantic_modules": [],
@@ -312,7 +320,7 @@
         }
       ]
     },
-    "declared_input_sha256": "9338a2b03563eb7743471b657200447f8648d150d2608536c5c3223d6f4f6465",
+    "declared_input_sha256": "99a5aa3f62818f103bca1c2ff5b495ea724d0ed8519e59a76d54f08aa30d7e39",
     "features": {
       "scope_paths": 1,
       "scope_modules": 0,
@@ -330,9 +338,9 @@
       "complexity": 1750,
       "risk": 540,
       "horizon": 1680,
-      "context_tokens": 1784
+      "context_tokens": 1787
     },
-    "policy_sha256": "2e6677b5701098e85608076ca1f6d08459e486e5e6cb602701c891b4fcbfb074",
+    "policy_sha256": "34156e015352632859c8828c780f9bf481bcdaf2a986e9dbe1291201e33c55f8",
     "provenance": "policy_heuristic"
   }
 }

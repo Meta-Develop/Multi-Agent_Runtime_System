@@ -324,7 +324,7 @@ mod tests {
     fn tracked_tree_contains_no_campaign_model_policy_markdown() {
         let output = std::process::Command::new("git")
             .args(["ls-files", "-z", "--", "*.md"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
             .output()
             .expect("git ls-files");
         assert!(output.status.success(), "git ls-files failed");

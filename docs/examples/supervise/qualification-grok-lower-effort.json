@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "task": "Update `examples/supervise/qualification-data/test_grok_ledger.py`. Read the entire file before editing. Repair can_admit to include reserved usage, observed_floor to retain a monotonic cumulative maximum, and settle to reject unknown usage before effects and settle/release an exact reservation once, with safe identical replay and refused conflicting replay. Preserve all existing tests and public function signatures; add boundary checks only if needed. Run `python3 -B -m unittest discover -s examples/supervise/qualification-data -p test_grok_ledger.py -v` and verify every named contract passes. Explain the numerical traces and correction in the terminal report. Journal every read, command and edit through the parent-bound operation, omitting optional --changed-path so the wrapper derives changes per operation. Run git diff --check and confirm only the assigned file changed. Never use native delegation, widen paths, alter credentials, or accept your own output. Return the native structured terminal report with truthful observations; report failed when blocked.",
+  "task": "Update `docs/examples/supervise/qualification-data/test_grok_ledger.py`. Read the entire file before editing. Repair can_admit to include reserved usage, observed_floor to retain a monotonic cumulative maximum, and settle to reject unknown usage before effects and settle/release an exact reservation once, with safe identical replay and refused conflicting replay. Preserve all existing tests and public function signatures; add boundary checks only if needed. Run `python3 -B -m unittest discover -s docs/examples/supervise/qualification-data -p test_grok_ledger.py -v` and verify every named contract passes. Explain the numerical traces and correction in the terminal report. Journal every read, command and edit through the parent-bound operation, omitting optional --changed-path so the wrapper derives changes per operation. Run git diff --check and confirm only the assigned file changed. Never use native delegation, widen paths, alter credentials, or accept your own output. Return the native structured terminal report with truthful observations; report failed when blocked.",
   "max_depth": 3,
   "max_child_assignments": 3,
   "max_child_retries": 0,
@@ -55,9 +55,9 @@
       "role_category": "non_delegating_terminal_worker",
       "runtime": "grok",
       "assigned_paths": [
-        "examples/supervise/qualification-data/test_grok_ledger.py"
+        "docs/examples/supervise/qualification-data/test_grok_ledger.py"
       ],
-      "task": "Update `examples/supervise/qualification-data/test_grok_ledger.py`. Read the entire file before editing. Repair can_admit to include reserved usage, observed_floor to retain a monotonic cumulative maximum, and settle to reject unknown usage before effects and settle/release an exact reservation once, with safe identical replay and refused conflicting replay. Preserve all existing tests and public function signatures; add boundary checks only if needed. Run `python3 -B -m unittest discover -s examples/supervise/qualification-data -p test_grok_ledger.py -v` and verify every named contract passes. Explain the numerical traces and correction in the terminal report. Journal every read, command and edit through the parent-bound operation, omitting optional --changed-path so the wrapper derives changes per operation. Run git diff --check and confirm only the assigned file changed. Never use native delegation, widen paths, alter credentials, or accept your own output. Return the native structured terminal report with truthful observations; report failed when blocked."
+      "task": "Update `docs/examples/supervise/qualification-data/test_grok_ledger.py`. Read the entire file before editing. Repair can_admit to include reserved usage, observed_floor to retain a monotonic cumulative maximum, and settle to reject unknown usage before effects and settle/release an exact reservation once, with safe identical replay and refused conflicting replay. Preserve all existing tests and public function signatures; add boundary checks only if needed. Run `python3 -B -m unittest discover -s docs/examples/supervise/qualification-data -p test_grok_ledger.py -v` and verify every named contract passes. Explain the numerical traces and correction in the terminal report. Journal every read, command and edit through the parent-bound operation, omitting optional --changed-path so the wrapper derives changes per operation. Run git diff --check and confirm only the assigned file changed. Never use native delegation, widen paths, alter credentials, or accept your own output. Return the native structured terminal report with truthful observations; report failed when blocked."
     }
   ],
   "resolved_routing_policy": {
@@ -262,6 +262,14 @@
             "match_kind": "scope_path_prefix",
             "pattern": "src/account_authority",
             "risk_basis_points": 3500
+          },
+          {
+            "complexity_basis_points": 500,
+            "horizon_basis_points": 0,
+            "id": "declared-authentication-scope-workspace",
+            "match_kind": "scope_path_prefix",
+            "pattern": "crates/mars/src/account_authority",
+            "risk_basis_points": 3500
           }
         ],
         "score_cap_basis_points": 10000
@@ -278,27 +286,27 @@
       },
       "unknown_access_policy": "unknown_access_for_productive_attempt"
     },
-    "sha256": "2e6677b5701098e85608076ca1f6d08459e486e5e6cb602701c891b4fcbfb074",
+    "sha256": "34156e015352632859c8828c780f9bf481bcdaf2a986e9dbe1291201e33c55f8",
     "source": "bundled-routing-policy"
   },
   "task_routing_assessment": {
     "declaration": {
-      "declared_task": "Update `examples/supervise/qualification-data/test_grok_ledger.py`. Read the entire file before editing. Repair can_admit to include reserved usage, observed_floor to retain a monotonic cumulative maximum, and settle to reject unknown usage before effects and settle/release an exact reservation once, with safe identical replay and refused conflicting replay. Preserve all existing tests and public function signatures; add boundary checks only if needed. Run `python3 -B -m unittest discover -s examples/supervise/qualification-data -p test_grok_ledger.py -v` and verify every named contract passes. Explain the numerical traces and correction in the terminal report. Journal every read, command and edit through the parent-bound operation, omitting optional --changed-path so the wrapper derives changes per operation. Run git diff --check and confirm only the assigned file changed. Never use native delegation, widen paths, alter credentials, or accept your own output. Return the native structured terminal report with truthful observations; report failed when blocked.",
+      "declared_task": "Update `docs/examples/supervise/qualification-data/test_grok_ledger.py`. Read the entire file before editing. Repair can_admit to include reserved usage, observed_floor to retain a monotonic cumulative maximum, and settle to reject unknown usage before effects and settle/release an exact reservation once, with safe identical replay and refused conflicting replay. Preserve all existing tests and public function signatures; add boundary checks only if needed. Run `python3 -B -m unittest discover -s docs/examples/supervise/qualification-data -p test_grok_ledger.py -v` and verify every named contract passes. Explain the numerical traces and correction in the terminal report. Journal every read, command and edit through the parent-bound operation, omitting optional --changed-path so the wrapper derives changes per operation. Run git diff --check and confirm only the assigned file changed. Never use native delegation, widen paths, alter credentials, or accept your own output. Return the native structured terminal report with truthful observations; report failed when blocked.",
       "fragments": [
         {
           "id": "grok-ledger-worker-scope",
-          "text": "Update `examples/supervise/qualification-data/test_grok_ledger.py`. Read the entire file before editing. Repair can_admit to include reserved usage, observed_floor to retain a monotonic cumulative maximum, and settle to reject unknown usage before effects and settle/release an exact reservation once, with safe identical replay and refused conflicting replay. Preserve all existing tests and public function signatures; add boundary checks only if needed. Run `python3 -B -m unittest discover -s examples/supervise/qualification-data -p test_grok_ledger.py -v` and verify every named contract passes. Explain the numerical traces and correction in the terminal report. Journal every read, command and edit through the parent-bound operation, omitting optional --changed-path so the wrapper derives changes per operation. Run git diff --check and confirm only the assigned file changed. Never use native delegation, widen paths, alter credentials, or accept your own output. Return the native structured terminal report with truthful observations; report failed when blocked."
+          "text": "Update `docs/examples/supervise/qualification-data/test_grok_ledger.py`. Read the entire file before editing. Repair can_admit to include reserved usage, observed_floor to retain a monotonic cumulative maximum, and settle to reject unknown usage before effects and settle/release an exact reservation once, with safe identical replay and refused conflicting replay. Preserve all existing tests and public function signatures; add boundary checks only if needed. Run `python3 -B -m unittest discover -s docs/examples/supervise/qualification-data -p test_grok_ledger.py -v` and verify every named contract passes. Explain the numerical traces and correction in the terminal report. Journal every read, command and edit through the parent-bound operation, omitting optional --changed-path so the wrapper derives changes per operation. Run git diff --check and confirm only the assigned file changed. Never use native delegation, widen paths, alter credentials, or accept your own output. Return the native structured terminal report with truthful observations; report failed when blocked."
         }
       ],
       "assignments": [
         {
           "id": "grok-ledger-worker",
-          "task": "Update `examples/supervise/qualification-data/test_grok_ledger.py`. Read the entire file before editing. Repair can_admit to include reserved usage, observed_floor to retain a monotonic cumulative maximum, and settle to reject unknown usage before effects and settle/release an exact reservation once, with safe identical replay and refused conflicting replay. Preserve all existing tests and public function signatures; add boundary checks only if needed. Run `python3 -B -m unittest discover -s examples/supervise/qualification-data -p test_grok_ledger.py -v` and verify every named contract passes. Explain the numerical traces and correction in the terminal report. Journal every read, command and edit through the parent-bound operation, omitting optional --changed-path so the wrapper derives changes per operation. Run git diff --check and confirm only the assigned file changed. Never use native delegation, widen paths, alter credentials, or accept your own output. Return the native structured terminal report with truthful observations; report failed when blocked.",
+          "task": "Update `docs/examples/supervise/qualification-data/test_grok_ledger.py`. Read the entire file before editing. Repair can_admit to include reserved usage, observed_floor to retain a monotonic cumulative maximum, and settle to reject unknown usage before effects and settle/release an exact reservation once, with safe identical replay and refused conflicting replay. Preserve all existing tests and public function signatures; add boundary checks only if needed. Run `python3 -B -m unittest discover -s docs/examples/supervise/qualification-data -p test_grok_ledger.py -v` and verify every named contract passes. Explain the numerical traces and correction in the terminal report. Journal every read, command and edit through the parent-bound operation, omitting optional --changed-path so the wrapper derives changes per operation. Run git diff --check and confirm only the assigned file changed. Never use native delegation, widen paths, alter credentials, or accept your own output. Return the native structured terminal report with truthful observations; report failed when blocked.",
           "fragment_ids": [
             "grok-ledger-worker-scope"
           ],
           "assigned_paths": [
-            "examples/supervise/qualification-data/test_grok_ledger.py"
+            "docs/examples/supervise/qualification-data/test_grok_ledger.py"
           ],
           "semantic_symbols": [],
           "semantic_modules": [],
@@ -306,7 +314,7 @@
         }
       ]
     },
-    "declared_input_sha256": "1a531ecfd9018e37ddd33095c2cfab494ef3dba2cb3bff6dfec3b40f03f85348",
+    "declared_input_sha256": "966cad80fe06fdf4ef37c9a8a236f20cc81892f03a56c2befd8edf0d7a4ea4f4",
     "features": {
       "scope_paths": 1,
       "scope_modules": 0,
@@ -324,9 +332,9 @@
       "complexity": 1850,
       "risk": 540,
       "horizon": 1780,
-      "context_tokens": 1887
+      "context_tokens": 1890
     },
-    "policy_sha256": "2e6677b5701098e85608076ca1f6d08459e486e5e6cb602701c891b4fcbfb074",
+    "policy_sha256": "34156e015352632859c8828c780f9bf481bcdaf2a986e9dbe1291201e33c55f8",
     "provenance": "policy_heuristic"
   }
 }

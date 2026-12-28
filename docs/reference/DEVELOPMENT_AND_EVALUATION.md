@@ -32,7 +32,7 @@ mars --version
 On hosts without Nix:
 
 ```bash
-cargo install --locked --path . --bin mars
+cargo install --locked --path crates/mars --bin mars
 mars --version
 ```
 

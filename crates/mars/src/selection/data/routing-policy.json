@@ -124,6 +124,14 @@
         "complexity_basis_points": 500,
         "risk_basis_points": 3500,
         "horizon_basis_points": 0
+      },
+      {
+        "id": "declared-authentication-scope-workspace",
+        "match_kind": "scope_path_prefix",
+        "pattern": "crates/mars/src/account_authority",
+        "complexity_basis_points": 500,
+        "risk_basis_points": 3500,
+        "horizon_basis_points": 0
       }
     ],
     "context": {
