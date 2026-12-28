@@ -1606,6 +1606,9 @@ mod tests {
             "Ubuntu:+2",
             "Ubuntu:02",
             "Ubuntu:two",
+            "mars-runtime,Ubuntu:2",
+            "foo/bar:2",
+            r"foo\bar:2",
         ] {
             assert!(parse_existing_distro(existing).is_err(), "{existing}");
         }

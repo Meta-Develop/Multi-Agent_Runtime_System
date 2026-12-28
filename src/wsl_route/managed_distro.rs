@@ -316,11 +316,22 @@ pub struct ManagedDistroInventory {
 }
 
 pub(crate) fn valid_inventory_distro_name(name: &str) -> bool {
-    // A leading `*` is WSL's default-distribution marker, never part of a name.
+    // Path separators, wildcards and list delimiters are refused so a malformed
+    // entry such as `mars-runtime,Ubuntu` cannot slip past collision checks.
+    // `*` also covers WSL's default-distribution marker.
     !name.is_empty()
-        && !name.starts_with('*')
+        && name.len() <= 255
+        && !matches!(name, "." | "..")
         && name.trim() == name
-        && !name.chars().any(char::is_control)
+        && !name.contains("  ")
+        && !name.chars().any(|ch| {
+            ch.is_control()
+                || (ch.is_whitespace() && ch != ' ')
+                || matches!(
+                    ch,
+                    '/' | '\\' | ',' | ';' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                )
+        })
 }
 
 fn valid_inventory_wsl_version(version: u8) -> bool {
@@ -644,12 +655,19 @@ fn is_virtual_disk(path: &str) -> bool {
     name.ends_with(".vhd") || name.ends_with(".vhdx")
 }
 
+/// Unicode-aware case-insensitive comparison of one Windows path component.
+fn windows_segment_eq(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+        || left.to_uppercase() == right.to_uppercase()
+        || left.to_lowercase() == right.to_lowercase()
+}
+
 /// Whether normalized Windows paths are equal or one contains the other,
-/// ignoring ASCII case and matching only whole components.
+/// ignoring Unicode case and matching only whole components.
 fn paths_overlap(left: &str, right: &str) -> bool {
     left.split('\\')
         .zip(right.split('\\'))
-        .all(|(left, right)| left.eq_ignore_ascii_case(right))
+        .all(|(left, right)| windows_segment_eq(left, right))
 }
 
 /// Plan an import when the archive is verified locally and optionally staged
@@ -1221,6 +1239,78 @@ mod tests {
             r"C:\Users\Example User\AppData\Local\MARS\wsl".to_owned(),
         ] {
             assert!(staged_import(&path).is_ok(), "{path}");
+        }
+    }
+
+    #[test]
+    fn import_overlap_ignores_unicode_case() {
+        const BASE: &str = r"C:\Users\Élodie\AppData\Local";
+        let install_dir = format!(r"{BASE}\MARS\wsl-runtime\{DISTRO}");
+        let layout = ManagedDistroLayout::new(BASE, DISTRO, &install_dir).unwrap();
+        let archive_spec = spec();
+        let archive = archive_for_planning(ROOTFS_PATH, &archive_spec);
+        let staged = |path: &str| {
+            plan_managed_distro_staged_import(
+                &layout,
+                &archive,
+                Some(path),
+                &other_distro_inventory(),
+                None,
+                None,
+            )
+        };
+        assert!(matches!(
+            staged(r"C:\Users\élodie\AppData\Local\MARS\wsl-runtime\mars-runtime\rootfs.tar.gz"),
+            Err(ManagedDistroError::InvalidRootfsPath)
+        ));
+        assert!(staged(r"C:\Users\élodie\staging\rootfs.tar.gz").is_ok());
+    }
+
+    #[test]
+    fn inventory_refuses_malformed_names() {
+        let entry = |name: &str| {
+            ManagedDistroInventory::from_distributions(vec![Distribution {
+                name: name.into(),
+                version: 2,
+                default: false,
+            }])
+        };
+        let too_long = "a".repeat(256);
+        for name in [
+            "",
+            ".",
+            "..",
+            "mars-runtime,Ubuntu",
+            "foo/bar",
+            r"foo\bar",
+            "foo;bar",
+            "foo:bar",
+            "foo*",
+            "foo?",
+            "foo\"bar",
+            "foo<bar",
+            "foo>bar",
+            "foo|bar",
+            "Ubuntu  24.04",
+            "Ubuntu\t24.04",
+            "Ubuntu\r24.04",
+            "Ubuntu\n24.04",
+            "Ubuntu\u{00a0}24.04",
+            "Ubuntu\u{3000}24.04",
+            "Ubuntu\0",
+            "Ubuntu\u{0085}",
+            &too_long,
+        ] {
+            assert!(
+                matches!(
+                    entry(name),
+                    Err(ManagedDistroError::InvalidDistributionList(_))
+                ),
+                "{name:?}"
+            );
+        }
+        for name in ["Ubuntu 24.04", &"a".repeat(255)] {
+            assert!(entry(name).is_ok(), "{name}");
         }
     }
 
