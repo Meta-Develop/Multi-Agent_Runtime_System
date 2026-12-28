@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub(crate) mod distributions;
+pub mod managed_distro;
 
 /// Commands that the native binary also exposes directly at the top level.
 pub(crate) const FLAT_COMMANDS: &[&str] = &[
