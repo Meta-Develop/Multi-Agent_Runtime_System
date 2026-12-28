@@ -1030,10 +1030,11 @@ fn parse_existing_distro(value: &str) -> std::result::Result<Distribution, Strin
         .split_once(':')
         .filter(|(name, version)| !version.contains(':') && valid_inventory_distro_name(name))
         .and_then(|(name, raw_version)| {
-            let version: u8 = raw_version
-                .parse()
-                .ok()
-                .filter(|version: &u8| *version > 0 && version.to_string() == raw_version)?;
+            let version = match raw_version {
+                "1" => 1,
+                "2" => 2,
+                _ => return None,
+            };
             Some(Distribution {
                 name: name.to_owned(),
                 version,
@@ -1597,12 +1598,23 @@ mod tests {
             "mars-runtime :2",
             " mars-runtime:2",
             "   :2",
+            "* mars-runtime:2",
+            "*mars-runtime:2",
             "Ubuntu:0",
+            "Ubuntu:3",
+            "Ubuntu:255",
             "Ubuntu:+2",
             "Ubuntu:02",
             "Ubuntu:two",
         ] {
             assert!(parse_existing_distro(existing).is_err(), "{existing}");
+        }
+        for name in ["Legacy", "legacy"] {
+            let (_, _, output) = distro_plan(ABC_SHA256, &["--distro", name]);
+            assert!(
+                output.unwrap_err().to_string().contains("distro name"),
+                "{name}"
+            );
         }
         assert!(validate_windows_rootfs_path(r"\\wsl.localhost\Ubuntu\rootfs.tar").is_err());
         #[cfg(not(windows))]

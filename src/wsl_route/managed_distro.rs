@@ -62,7 +62,8 @@ pub enum ManagedDistroError {
 type Result<T> = std::result::Result<T, ManagedDistroError>;
 
 pub fn validate_managed_distro_name(name: &str) -> Result<()> {
-    if valid_distro(name) && !name.contains('.') {
+    // WSL reserves `Legacy` (`LxssUserSession.cpp`).
+    if valid_distro(name) && !name.contains('.') && !name.eq_ignore_ascii_case("legacy") {
         Ok(())
     } else {
         Err(ManagedDistroError::InvalidDistroName)
@@ -315,7 +316,15 @@ pub struct ManagedDistroInventory {
 }
 
 pub(crate) fn valid_inventory_distro_name(name: &str) -> bool {
-    !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control)
+    // A leading `*` is WSL's default-distribution marker, never part of a name.
+    !name.is_empty()
+        && !name.starts_with('*')
+        && name.trim() == name
+        && !name.chars().any(char::is_control)
+}
+
+fn valid_inventory_wsl_version(version: u8) -> bool {
+    matches!(version, 1 | 2)
 }
 
 fn strip_probe_exit_prefix(normalized: &str) -> &str {
@@ -463,12 +472,7 @@ impl ManagedDistroInventory {
         let valid_rows = data_lines.iter().all(|row| {
             let has_prefix = row.starts_with("* ") || row.starts_with("  ");
             let mut tokens = row.split_whitespace().rev();
-            let valid_version = tokens.next().is_some_and(|token| {
-                token
-                    .parse::<u8>()
-                    .ok()
-                    .is_some_and(|version| version > 0 && version.to_string() == token)
-            });
+            let valid_version = matches!(tokens.next(), Some("1" | "2"));
             let valid_state = tokens
                 .next()
                 .is_some_and(|state| allowed_states.contains(&state));
@@ -515,6 +519,14 @@ impl ManagedDistroInventory {
         {
             return Err(ManagedDistroError::InvalidDistributionList(
                 "invalid WSL distribution name".into(),
+            ));
+        }
+        if installed
+            .iter()
+            .any(|distro| !valid_inventory_wsl_version(distro.version))
+        {
+            return Err(ManagedDistroError::InvalidDistributionList(
+                "WSL distribution version must be 1 or 2".into(),
             ));
         }
         Ok(Self { installed })
@@ -960,6 +972,9 @@ mod tests {
             "name.exe",
             "name/path",
             "名前",
+            "Legacy",
+            "legacy",
+            "LEGACY",
             &"a".repeat(129),
         ] {
             assert!(
@@ -1220,6 +1235,41 @@ mod tests {
                 }]),
                 Err(ManagedDistroError::InvalidDistributionList(_))
             ));
+        }
+    }
+
+    #[test]
+    fn inventory_refuses_default_marker_names_and_unknown_versions() {
+        for (name, version) in [
+            ("* mars-runtime", 2),
+            ("*mars-runtime", 2),
+            ("Ubuntu", 0),
+            ("Ubuntu", 3),
+            ("Ubuntu", 255),
+        ] {
+            assert!(
+                matches!(
+                    ManagedDistroInventory::from_distributions(vec![Distribution {
+                        name: name.into(),
+                        version,
+                        default: false,
+                    }]),
+                    Err(ManagedDistroError::InvalidDistributionList(_))
+                ),
+                "{name}:{version}"
+            );
+        }
+        for row in [
+            "* * mars-runtime  Stopped  2",
+            "  Ubuntu  Stopped  0",
+            "  Ubuntu  Stopped  3",
+            "  Ubuntu  Stopped  255",
+        ] {
+            let table = format!("  NAME   STATE   VERSION\n{row}\n");
+            assert!(
+                ManagedDistroInventory::from_wsl_list(&table).is_err(),
+                "{row}"
+            );
         }
     }
 
