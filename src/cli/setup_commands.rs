@@ -1639,22 +1639,31 @@ mod tests {
 
     #[test]
     fn wsl_list_observation_never_claims_ownership() {
-        let headers = ["  NAME  STATE  VERSION\n", "  名前  状態  バージョン\n"];
-        for (row, expected) in [
+        for (header, row, expected) in [
             (
+                "  NAME  STATE  VERSION\n",
                 "  Ubuntu  Running  2\n",
                 WslOnboardingStatus::ManagedDistroNotProvisioned,
             ),
             (
+                "  NAME  STATE  VERSION\n",
                 "  MARS-runtime  Stopped  2\n",
                 WslOnboardingStatus::UnmanagedDistroCollision,
             ),
+            (
+                "  名前  状態  バージョン\n",
+                "  Ubuntu  実行中  2\n",
+                WslOnboardingStatus::ManagedDistroNotProvisioned,
+            ),
+            (
+                "  名前  状態  バージョン\n",
+                "  MARS-runtime  停止  2\n",
+                WslOnboardingStatus::UnmanagedDistroCollision,
+            ),
         ] {
-            for header in headers {
-                let table = format!("{header}{row}");
-                let checklist = checklist_from_list(&table, "mars-runtime");
-                assert_eq!(checklist.managed_distro.unwrap().status, expected);
-            }
+            let table = format!("{header}{row}");
+            let checklist = checklist_from_list(&table, "mars-runtime");
+            assert_eq!(checklist.managed_distro.unwrap().status, expected);
             let headerless = checklist_from_list(row, "mars-runtime");
             assert_eq!(headerless.wsl.status, WslOnboardingStatus::WslProbeFailed);
         }

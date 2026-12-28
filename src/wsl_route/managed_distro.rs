@@ -318,6 +318,16 @@ pub(crate) fn valid_inventory_distro_name(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control)
 }
 
+fn is_no_distributions_diagnostic(lower: &str) -> bool {
+    [
+        "wsl_e_default_distro_not_found",
+        "no installed distributions",
+        "has no installed distribution",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 impl ManagedDistroInventory {
     /// Parse a complete `wsl.exe --list --verbose` table with at least one row.
     pub fn from_wsl_list(output: &str) -> Result<Self> {
@@ -332,19 +342,36 @@ impl ManagedDistroInventory {
         };
         let first = lines.next().ok_or_else(invalid)?;
         let first_cols: Vec<&str> = first.split_whitespace().collect();
-        // Require an explicit known `wsl --list --verbose` header so malformed
-        // prose (e.g. `Error code 2`) or a malformed first data row (e.g.
-        // `  Alpine  Stopped  unknown`) can never be misparsed as an inventory.
-        let header = first.starts_with("  ")
-            && (first_cols.as_slice() == ["NAME", "STATE", "VERSION"]
-                || first_cols.as_slice() == ["名前", "状態", "バージョン"]);
-        if !header {
+        // Require an explicit known `wsl --list --verbose` header and matching
+        // row structure so malformed prose (e.g. `Error code 2`) can never be
+        // misparsed as a distribution row.
+        let allowed_states: &[&str] = if first.starts_with("  ")
+            && first_cols.as_slice() == ["NAME", "STATE", "VERSION"]
+        {
+            &[
+                "Running",
+                "Stopped",
+                "Installing",
+                "Uninstalling",
+                "Converting",
+            ]
+        } else if first.starts_with("  ") && first_cols.as_slice() == ["名前", "状態", "バージョン"]
+        {
+            &[
+                "実行中",
+                "停止",
+                "インストール中",
+                "アンインストール中",
+                "変換中",
+            ]
+        } else {
             return Err(invalid());
-        }
+        };
         let data_lines: Vec<&str> = lines.collect();
-        // Reject noncanonical version tokens (such as `02`) and malformed state
-        // columns (such as extra numeric columns in `mars-runtime  Stopped  2  2`).
+        // Require the two-character default-marker prefix (`* ` or `  `), a
+        // known WSL state for the header locale, and a canonical version token.
         let valid_rows = data_lines.iter().all(|row| {
+            let has_prefix = row.starts_with("* ") || row.starts_with("  ");
             let mut tokens = row.split_whitespace().rev();
             let valid_version = tokens.next().is_some_and(|token| {
                 token
@@ -354,8 +381,8 @@ impl ManagedDistroInventory {
             });
             let valid_state = tokens
                 .next()
-                .is_some_and(|state| !state.is_empty() && state.chars().all(char::is_alphabetic));
-            valid_version && valid_state
+                .is_some_and(|state| allowed_states.contains(&state));
+            has_prefix && valid_version && valid_state
         });
         if !valid_rows {
             return Err(invalid());
@@ -370,6 +397,22 @@ impl ManagedDistroInventory {
             return Err(invalid());
         }
         Self::from_distributions(installed)
+    }
+
+    /// Construct a confirmed-empty inventory from a recognized
+    /// no-distributions `wsl.exe` diagnostic so first-time callers can plan an
+    /// import without treating arbitrary blank output as vacant.
+    pub fn from_no_distributions_diagnostic(detail: &str) -> Result<Self> {
+        let lower = detail.to_ascii_lowercase();
+        if is_no_distributions_diagnostic(&lower) {
+            Ok(Self {
+                installed: Vec::new(),
+            })
+        } else {
+            Err(ManagedDistroError::InvalidDistributionList(
+                "unrecognized no-distributions diagnostic".into(),
+            ))
+        }
     }
 
     /// For live observations, an empty list requires a recognized
@@ -644,11 +687,7 @@ impl WslOnboardingStatus {
             "wsl needs to be updated",
         ]) {
             Self::WslUpdateRequired
-        } else if contains(&[
-            "wsl_e_default_distro_not_found",
-            "no installed distributions",
-            "has no installed distribution",
-        ]) {
+        } else if is_no_distributions_diagnostic(&detail) {
             Self::WslInstalled
         } else {
             Self::WslProbeFailed
@@ -1315,5 +1354,19 @@ mod tests {
         )
         .is_err());
         assert!(ManagedDistroInventory::from_wsl_list("Error code 2\n").is_err());
+        assert!(
+            ManagedDistroInventory::from_wsl_list("  NAME   STATE   VERSION\nError code 2\n")
+                .is_err()
+        );
+        assert!(ManagedDistroInventory::from_wsl_list(
+            "  NAME   STATE   VERSION\n  Error  code  2\n"
+        )
+        .is_err());
+        let empty = ManagedDistroInventory::from_no_distributions_diagnostic(
+            "Windows Subsystem for Linux has no installed distributions.",
+        )
+        .unwrap();
+        assert!(empty.installed.is_empty());
+        assert!(ManagedDistroInventory::from_no_distributions_diagnostic("access denied").is_err());
     }
 }
