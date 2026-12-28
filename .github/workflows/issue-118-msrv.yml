@@ -46,7 +46,7 @@ jobs:
           import re
           import tomllib
 
-          with pathlib.Path("Cargo.toml").open("rb") as manifest_file:
+          with pathlib.Path("crates/mars/Cargo.toml").open("rb") as manifest_file:
               manifest = tomllib.load(manifest_file)
           value = manifest["package"].get("rust-version")
           if not isinstance(value, str) or not re.fullmatch(

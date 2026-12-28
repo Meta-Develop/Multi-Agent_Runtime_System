@@ -6,9 +6,9 @@ command in these examples with an installed binary, confirm that `mars --help`
 lists its top-level command. Earlier builds can interpret an unrecognized
 command name as an instruction.
 
-The owned [MARS Desktop source](account-manager/) is included with its
+The owned [MARS Desktop source](apps/desktop/) is included with its
 desktop application and a native core build. Its separate lockfiles and
-[build instructions](account-manager/docs/MARS_SOURCE.md) keep it independent of
+[build instructions](apps/desktop/docs/MARS_SOURCE.md) keep it independent of
 the orchestrator's Cargo package. Account-backed MARS execution and a shared
 account authority are still being integrated.
 
@@ -47,7 +47,7 @@ with your own. Writable tasks run on Linux, including inside Lima and WSL2.
    ```bash
    nix profile install github:Meta-Develop/Multi-Agent_Runtime_System#mars
    # Or, from the MARS checkout:
-   # cargo install --locked --path . --bin mars
+   # cargo install --locked --path crates/mars --bin mars
    ```
 
 2. Create the directories and save the [reviewed configuration below](#quickstart-one-supervised-codex-task-on-linux)
@@ -204,40 +204,68 @@ Cursor managed writable qualification remains pending (#693).
 
 | Path | Responsibility |
 | --- | --- |
-| `src/` | Main `mars` CLI and runtime Rust crate (including embedded worktree guards under `src/worktree/assets/`). |
-| `tests/` | Rust integration tests and shared fixtures (`tests/fixtures/`). |
-| `benches/` | Criterion coordination and envelope benchmarks. |
-| `schemas/` | Versioned JSON Schema contracts for CLI, supervisor, merge, and operator reports. |
-| `examples/` | Authored supervisor plans and qualification fixture data. |
-| `docs/` | Operator guides, qualification runbooks (`docs/qualification/`), detailed references (`docs/reference/`), and design notes (`docs/notes/`). |
+| `crates/mars/` | Main `mars` CLI and runtime Rust crate: `src/` (including embedded worktree guards under `src/worktree/assets/`), `tests/` (Rust integration tests and shared fixtures in `tests/fixtures/`), and `benches/` (Criterion coordination and envelope benchmarks). |
+| `crates/account-manager/` | Headless `coding-agent-manager` Rust crate (account authority, relay and setup binaries; Cargo workspace member). |
+| `apps/desktop/` | Owned MARS Desktop shell (Tauri `src-tauri/`, React `src/`, `docs/`) with its own lockfiles. |
+| `apps/scope-ui/` | Zero-dependency loopback web client for `mars scope serve`; its build writes `crates/mars/src/scope/placeholder.html`. |
+| `schemas/` | Versioned JSON Schema contracts for CLI, supervisor, merge, and operator reports (kept at the root for stable raw URLs). |
+| `docs/` | Operator guides, qualification runbooks (`docs/qualification/`), detailed references (`docs/reference/`), design notes (`docs/notes/`), and authored supervisor plans and qualification fixture data (`docs/examples/`). |
 | `packaging/` | Packaging and platform image definitions (`packaging/darwin-vm/`). |
 | `scripts/` | Organized helper scripts (`ci/`, `darwin-vm/`, `macos/`, `wsl/`, `workbench/`, `operator/`) and Python unit tests (`scripts/tests/`). |
-| `account-manager/` | Owned MARS Desktop shell (`src-tauri/`) and headless Rust crate (`core/`, Cargo workspace member). |
-| `scope-ui/` | Zero-dependency loopback web client for `mars scope serve`. |
+| `.github/` | Workflows, CI helper scripts, and community health files ([CONTRIBUTING](.github/CONTRIBUTING.md), [SECURITY](.github/SECURITY.md)). |
 
 ## Roadmap
 
 The product target is an everyday multi-agent environment for coding, research,
-documents, and operations, with Orca's desktop, remote and mobile workflows,
-plus MARS's role selection, path claims and exact-candidate review. Compatibility
-with Orca's protocols is optional.
+documents, and operations, with native desktop, remote and mobile workflows,
+plus MARS's role selection, path claims and exact-candidate review.
 
-| Priority | Deliverable                                                                                                                                                                                                     | Release evidence                                                                                                                                                                                                                       |
-| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| P0       | Submit one issue from Windows to a persistent server run. Show progress, questions, account selection, stop/retry, diff feedback, validation and guarded apply.                                                 | Disconnect the client, reconnect from another device to the same run, answer a question, request a revision, and apply the exact reviewed and tested candidate. Record the outcome on a real issue without manual SSH or state repair. |
-| P1       | Complete the daily workbench across desktop and mobile: chat, terminal, editor, browser, concurrent worktrees, account usage and switching, GitHub/Linear intake, CI feedback, notifications and reusable bots. | Replay representative Orca workflows on the supported clients, including returning failed CI to its worker and reviewing the revision.                                                                                                 |
-| P2       | Improve allocation and integration on the same work.                                                                                                                                                            | Compare matched tasks from identical commits with the same eligible models and budget. Report human interventions per accepted change, completion rate, quality, elapsed time, cost and failures.                                      |
+For Mac and Windows users, MARS is to be distributed with local execution first:
+writable tasks run isolated in Linux on the user's own machine. Persistent server
+compute offload and distributed remote execution are
+[future work](docs/REMOTE_EXECUTOR_PLAN.md). This section states targets, not
+shipped behavior; [Current Status](#current-status) describes the routes
+available today.
 
-**P0 delivery order.** Start with provider accounts, selection and quota in
-the existing desktop app. Connect task submission and resumable run status
-next, followed by questions, stop/retry and exact-candidate review. The server
-owns attempts and worktrees across disconnects. The first supported route
-needs one qualified runtime on one server. The account screen is one slice of
-P0; the real-issue exercise above is the release gate.
+| Priority | Deliverable                                                                                                                                                                                                                                                      | Release evidence                                                                                                                                                                                                                                                                                |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P0       | Local-first isolated execution on Linux, macOS and Windows, driven from the desktop app: provider account selection, prerequisite onboarding, local task submission, progress, questions, stop/retry, exact-candidate diff review, validation and guarded apply. | On each OS, complete a real issue from the desktop app: answer a question, request a revision, and apply the exact reviewed and tested candidate without manual state repair. Show that per-task isolation was torn down and that no long-lived credential entered a macOS or Windows guest.    |
+| P1       | Complete the daily workbench and multi-provider workflows across desktop and mobile: chat, terminal, editor, browser, concurrent worktrees, account usage and switching, GitHub/Linear intake, CI feedback, notifications and reusable bots.                     | Replay representative daily workflows on the supported clients, including returning failed CI to its worker and reviewing the revision.                                                                                                                                                         |
+| P2       | Future work: offload execution to a persistent remote Linux server or multiple hosts, with server-owned attempts and worktrees and reconnection across devices. Improve allocation and integration on the same work.                                             | Disconnect a client, reconnect from another device to the same run and finish it without manual SSH. Compare matched tasks from identical commits with the same eligible models and budget: human interventions per accepted change, completion rate, quality, elapsed time, cost and failures. |
+
+**P0 isolation by platform.**
+
+- **Linux:** native delegated systemd user manager on unified cgroup v2, the
+  existing qualified baseline.
+- **macOS:** an embedded Linux micro-VM on Apple `Virtualization.framework`
+  ([Swift helper](packaging/darwin-vm/Helper.swift), [host
+  contracts](crates/mars/src/darwin_vm/)), created and torn down for each task, with no
+  separate VM software for end users to install. A host-to-VM relay provides
+  provider credentials and proxied access; long-lived credentials stay on the
+  host. Guest runtime work and Phase 5v-e signed live qualification
+  [remain open](docs/qualification/macos.md), and the scripted Lima route above
+  is the current Mac route.
+- **Windows:** WSL2 as a documented prerequisite, set up with guidance in the
+  desktop app alongside agent CLI installation. MARS is to import its own minimal
+  distro (`wsl --import`), never modify user distros, and run each task in
+  ephemeral systemd/cgroup v2 isolation with a host-to-WSL credential and proxy
+  relay. The current WSL2 route above instead uses a distro the user has
+  installed.
+
+The initial workload boundary is projects that build and test on Linux.
+Isolated validation of builds that need native macOS or Windows toolchains
+(Xcode, or MSVC/Win32) is out of scope.
+
+**P0 delivery order.** Start with provider accounts, selection and quota, and
+CLI and WSL2 prerequisite onboarding, in the existing desktop app. Connect local
+task submission and resumable run status next, followed by questions, stop/retry
+and exact-candidate review. Each platform needs one qualified runtime on its
+local isolation route. The account screen is one slice of P0; the real-issue
+exercise above is the release gate.
 
 Reuse compatible upstream components where they fit, pin the source revision
 and retain its notices. MARS owns run lifecycle, account authority, worktrees
-and acceptance. The [account manager roadmap](account-manager/docs/ROADMAP.md)
+and acceptance. The [account manager roadmap](apps/desktop/docs/ROADMAP.md)
 tracks provider-specific work.
 
 ## Install and Development
@@ -265,5 +293,5 @@ Local read and planning commands run portably across Linux, macOS, and Windows. 
 - **Guides and Runbooks:**
   - [Operator Quickstart](docs/OPERATOR_QUICKSTART.md) · [Interactive Sessions](docs/INTERACTIVE_SESSIONS.md) · [First-Run Setup](docs/FIRST_RUN_SETUP.md) · [Packaging](docs/PACKAGING.md) · [Versioning](docs/VERSIONING.md) · [Testing](docs/TESTING.md) · [State Recovery](docs/STATE_RECOVERY.md)
   - [Qualification Plans](docs/qualification/README.md) · [Run-Scoped Orchestration](docs/RUN_SCOPED_ORCHESTRATION.md) · [Remote Executor Plan](docs/REMOTE_EXECUTOR_PLAN.md) · [Mutation Reversibility](docs/MUTATION_REVERSIBILITY.md)
-  - [Workbench Sessions](docs/WORKBENCH_SESSIONS.md) · [Workbench Operator V1](docs/WORKBENCH_OPERATOR_V1.md) · [Workbench Comparison](docs/WORKBENCH_COMPARISON.md) · [Mobile Scope Operator](docs/mobile-scope-operator.md)
-  - [Contributing](CONTRIBUTING.md) · [Release Notes](RELEASE_NOTES.md) · [Security](SECURITY.md)
+  - [Workbench Sessions](docs/WORKBENCH_SESSIONS.md) · [Workbench Operator V1](docs/WORKBENCH_OPERATOR_V1.md) · [Mobile Scope Operator](docs/mobile-scope-operator.md)
+  - [Contributing](.github/CONTRIBUTING.md) · [Release Notes](RELEASE_NOTES.md) · [Security](.github/SECURITY.md)

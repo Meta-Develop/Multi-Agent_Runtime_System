@@ -1,0 +1,479 @@
+name: MARS Suite Release
+
+# Unified installers: MARS Desktop (GUI) with the `mars` CLI bundled as a sidecar.
+# Builds macOS (arm64 + x86_64 DMG), Windows (NSIS) and Linux (deb + rpm) installers,
+# checksums them, and (optionally) opens a DRAFT GitHub Release for human review.
+# macOS signing/notarization is optional and only active when the matching APPLE_*
+# repository secrets exist. Windows installers are always built with --no-sign: Tauri v2
+# does not read a bare certificate-thumbprint variable, so Windows signing needs a
+# certificate-import step plus Tauri signing config (follow-up work). Unsigned otherwise.
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional release tag (vX.Y.Z); must match the crates/mars/Cargo.toml package version
+        type: string
+        required: false
+        default: ""
+      publish_draft_release:
+        description: Create or update a draft GitHub Release with the installers
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mars-suite-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  preflight:
+    name: Release preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify repository portability
+        run: python3 -I -B scripts/ci/check_repository_portability.py
+      - name: Verify workbench release invariants
+        run: python3 -I -B scripts/ci/verify_workbench_release.py check-all
+      - name: Check release tag matches crates/mars/Cargo.toml version
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+        run: |
+          python3 -I -B - <<'PY'
+          import os
+          import tomllib
+
+          tag = os.environ["RELEASE_TAG"]
+          with open("crates/mars/Cargo.toml", "rb") as manifest:
+              expected = "v" + tomllib.load(manifest)["package"]["version"]
+          if tag and tag != expected:
+              raise SystemExit(f"Release tag {tag!r} does not match crates/mars/Cargo.toml version tag {expected!r}")
+          print(f"release tag check ok (tag={tag or '<none>'}, expected={expected})")
+          PY
+      - name: Run suite packaging and workflow unit tests
+        run: |
+          python3 -I -B -m unittest discover -s scripts/tests -p 'test_package_mars_suite.py' -v
+          python3 -I -B -m unittest discover -s scripts/tests -p 'test_suite_release_workflow.py' -v
+
+  build-macos:
+    name: macOS DMG (${{ matrix.arch }})
+    needs: preflight
+    runs-on: macos-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+            skip_version_exec: "false"
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            skip_version_exec: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: apps/desktop/.nvmrc
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install pinned Rust toolchains and target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install
+          rustup target add "${TARGET}"
+          (cd apps/desktop && rustup toolchain install && rustup target add "${TARGET}")
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+          cache-workspace-crates: "false"
+          cache-bin: "false"
+          shared-key: suite-macos-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build and stage the mars CLI sidecar
+        env:
+          TARGET: ${{ matrix.target }}
+          SKIP_VERSION_EXEC: ${{ matrix.skip_version_exec }}
+        run: |
+          set -euo pipefail
+          args=(stage-cli --target "${TARGET}" --build)
+          if [[ "${SKIP_VERSION_EXEC}" == "true" ]]; then
+            args+=(--skip-version-exec)
+          fi
+          python3 -I -B scripts/package-mars-suite.py "${args[@]}"
+      - name: Install locked frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+      - name: Build MARS Desktop DMG (signed and notarized only when secrets exist)
+        working-directory: apps/desktop
+        env:
+          TARGET: ${{ matrix.target }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          # Unset empty values so Tauri never sees a half-configured signing environment.
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [[ -z "${!name:-}" ]]; then
+              unset "${name}"
+            fi
+          done
+          args=(--ci --config src-tauri/tauri.suite.conf.json --bundles dmg --target "${TARGET}" --features desktop)
+          if [[ -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            echo "APPLE_SIGNING_IDENTITY is not set: building an unsigned DMG" >&2
+            args+=(--no-sign)
+          fi
+          npx tauri build "${args[@]}" -- --locked
+      - name: Verify, rename and checksum DMG
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          images=(apps/desktop/src-tauri/target/"${TARGET}"/release/bundle/dmg/*.dmg)
+          if [[ ${#images[@]} -ne 1 ]]; then
+            echo "Expected exactly one disk image, found ${#images[@]}" >&2
+            exit 1
+          fi
+          hdiutil verify "${images[0]}"
+          version="$(python3 -I -B scripts/package-mars-suite.py print-version)"
+          stage="${RUNNER_TEMP}/suite-stage-macos-${ARCH}"
+          mkdir -p "${stage}"
+          cp "${images[0]}" "${stage}/mars-suite-${version}-${TARGET}.dmg"
+          cp LICENSE apps/desktop/NOTICE "${stage}/"
+          python3 -I -B scripts/ci/verify_workbench_release.py generate-checksums --dir "${stage}"
+          python3 -I -B scripts/ci/verify_workbench_release.py verify-checksums --dir "${stage}"
+      - name: Upload macOS suite installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: suite-stage-macos-${{ matrix.arch }}
+          path: ${{ runner.temp }}/suite-stage-macos-${{ matrix.arch }}
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  build-windows:
+    name: Windows NSIS installer (x86_64)
+    needs: preflight
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: apps/desktop/.nvmrc
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install pinned Rust toolchains
+        run: |
+          rustup toolchain install
+          rustup target add "${TARGET}"
+          (cd apps/desktop && rustup toolchain install && rustup target add "${TARGET}")
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+          cache-workspace-crates: "false"
+          cache-bin: "false"
+          shared-key: suite-windows-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build and stage the mars.exe CLI sidecar
+        run: python -I -B scripts/package-mars-suite.py stage-cli --target "${TARGET}" --build
+      - name: Install locked frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+      - name: Build MARS Desktop NSIS installer (always unsigned)
+        working-directory: apps/desktop
+        # Windows code signing needs a certificate import step and Tauri signing config,
+        # which this workflow does not have yet; never imply otherwise.
+        run: npx tauri build --ci --config src-tauri/tauri.suite.conf.json --no-sign --bundles nsis --target x86_64-pc-windows-msvc --features desktop -- --locked
+      - name: Verify, rename and checksum NSIS installer
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          installers=(apps/desktop/src-tauri/target/"${TARGET}"/release/bundle/nsis/*-setup.exe)
+          if [[ ${#installers[@]} -ne 1 ]]; then
+            echo "Expected exactly one NSIS installer, found ${#installers[@]}" >&2
+            exit 1
+          fi
+          version="$(python -I -B scripts/package-mars-suite.py print-version)"
+          stage="${RUNNER_TEMP}/suite-stage-windows-x86_64"
+          mkdir -p "${stage}"
+          cp "${installers[0]}" "${stage}/mars-suite-${version}-${TARGET}-setup.exe"
+          cp LICENSE apps/desktop/NOTICE "${stage}/"
+          python -I -B scripts/ci/verify_workbench_release.py generate-checksums --dir "${stage}"
+          python -I -B scripts/ci/verify_workbench_release.py verify-checksums --dir "${stage}"
+      - name: Upload Windows suite installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: suite-stage-windows-x86_64
+          path: ${{ runner.temp }}/suite-stage-windows-x86_64
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  build-linux:
+    name: Linux deb and rpm (x86_64)
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: apps/desktop/.nvmrc
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install Linux desktop prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdbus-1-dev libwebkit2gtk-4.1-dev \
+            libappindicator3-dev librsvg2-dev libsoup-3.0-dev libsecret-1-dev patchelf rpm
+      - name: Install pinned Rust toolchains
+        run: |
+          rustup toolchain install
+          (cd apps/desktop && rustup toolchain install)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+          cache-workspace-crates: "false"
+          cache-bin: "false"
+          shared-key: suite-linux-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build and stage the mars CLI sidecar
+        run: python3 -I -B scripts/package-mars-suite.py stage-cli --target "${TARGET}" --build
+      - name: Install locked frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+      - name: Build MARS Desktop deb and rpm bundles
+        working-directory: apps/desktop
+        run: npx tauri build --ci --config src-tauri/tauri.suite.conf.json --no-sign --bundles deb,rpm --features desktop -- --locked
+      - name: Verify bundled mars, rename and checksum Linux bundles
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          debs=(apps/desktop/src-tauri/target/release/bundle/deb/*.deb)
+          rpms=(apps/desktop/src-tauri/target/release/bundle/rpm/*.rpm)
+          if [[ ${#debs[@]} -ne 1 || ${#rpms[@]} -ne 1 ]]; then
+            echo "Expected one .deb and one .rpm bundle, found deb=${#debs[@]} rpm=${#rpms[@]}" >&2
+            exit 1
+          fi
+          dpkg-deb -c "${debs[0]}" | grep -E '(^|[[:space:]])(\.?/)?usr/bin/mars$' >/dev/null || { echo "deb does not contain /usr/bin/mars; contents:" >&2; dpkg-deb -c "${debs[0]}" >&2; exit 1; }
+          rpm -qlp "${rpms[0]}" | grep -Fx '/usr/bin/mars' >/dev/null || { echo "rpm does not contain /usr/bin/mars; contents:" >&2; rpm -qlp "${rpms[0]}" >&2; exit 1; }
+          version="$(python3 -I -B scripts/package-mars-suite.py print-version)"
+          stage="${RUNNER_TEMP}/suite-stage-linux-x86_64"
+          mkdir -p "${stage}"
+          cp "${debs[0]}" "${stage}/mars-suite-${version}-${TARGET}.deb"
+          cp "${rpms[0]}" "${stage}/mars-suite-${version}-${TARGET}.rpm"
+          cp LICENSE apps/desktop/NOTICE "${stage}/"
+          python3 -I -B scripts/ci/verify_workbench_release.py generate-checksums --dir "${stage}"
+          python3 -I -B scripts/ci/verify_workbench_release.py verify-checksums --dir "${stage}"
+      - name: Upload Linux suite installers
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: suite-stage-linux-x86_64
+          path: ${{ runner.temp }}/suite-stage-linux-x86_64
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  publish-draft-release:
+    name: Assemble checksums and draft GitHub Release
+    needs: [build-macos, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/suite-stage
+          pattern: suite-stage-*
+      - name: Refuse to attach assets to an existing tag on a different commit
+        if: github.event_name == 'push' || inputs.publish_draft_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -I -B scripts/package-mars-suite.py print-version)"
+          tag="${RELEASE_TAG:-v${version}}"
+          errfile="${RUNNER_TEMP}/gh-tag-ref.err"
+          if ref="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq '.object.type + " " + .object.sha' 2>"${errfile}")"; then
+            read -r kind sha <<<"${ref}"
+            # Peel annotated tags down to the commit they point at.
+            while [[ "${kind}" == "tag" ]]; do
+              read -r kind sha < <(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq '.object.type + " " + .object.sha')
+            done
+            if [[ "${kind}" != "commit" || "${sha}" != "${GITHUB_SHA}" ]]; then
+              echo "Tag ${tag} already exists at ${sha} (${kind}), not at ${GITHUB_SHA}; refusing to attach these assets" >&2
+              exit 1
+            fi
+            echo "Tag ${tag} already points at ${GITHUB_SHA}"
+          elif grep -qE 'Not Found|HTTP 404' "${errfile}"; then
+            echo "Tag ${tag} does not exist yet; the draft release will create it at ${GITHUB_SHA}"
+          else
+            cat "${errfile}" >&2
+            exit 1
+          fi
+      - name: Collect flat release assets and verify checksums
+        run: |
+          set -euo pipefail
+          root="${RUNNER_TEMP}/suite-stage"
+          out="${RUNNER_TEMP}/suite-release"
+          mkdir -p "${out}"
+          platforms=(
+            suite-stage-macos-aarch64
+            suite-stage-macos-x86_64
+            suite-stage-windows-x86_64
+            suite-stage-linux-x86_64
+          )
+          for name in "${platforms[@]}"; do
+            if [[ ! -d "${root}/${name}" ]]; then
+              echo "Missing expected platform artifact: ${name}" >&2
+              exit 1
+            fi
+            python3 -I -B scripts/ci/verify_workbench_release.py verify-checksums --dir "${root}/${name}"
+            for file in "${root}/${name}"/*; do
+              base="$(basename "${file}")"
+              case "${base}" in
+                SHA256SUMS.txt | LICENSE | NOTICE) continue ;;
+              esac
+              if [[ -e "${out}/${base}" ]]; then
+                echo "Release asset name collision: ${base}" >&2
+                exit 1
+              fi
+              cp "${file}" "${out}/${base}"
+            done
+          done
+          cp "${root}/suite-stage-linux-x86_64/LICENSE" "${root}/suite-stage-linux-x86_64/NOTICE" "${out}/"
+          count="$(find "${out}" -maxdepth 1 -type f \( -name '*.dmg' -o -name '*-setup.exe' -o -name '*.deb' -o -name '*.rpm' \) | wc -l | tr -d ' ')"
+          if [[ "${count}" -ne 5 ]]; then
+            echo "Expected 5 installers (2 dmg, 1 exe, 1 deb, 1 rpm), found ${count}" >&2
+            exit 1
+          fi
+          python3 -I -B scripts/ci/verify_workbench_release.py generate-checksums --dir "${out}"
+          python3 -I -B scripts/ci/verify_workbench_release.py verify-checksums --dir "${out}"
+          ls -l "${out}"
+      - name: Upload combined release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mars-suite-release-assets
+          path: ${{ runner.temp }}/suite-release
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+      - name: Create or update the draft GitHub Release
+        if: github.event_name == 'push' || inputs.publish_draft_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/suite-release"
+          version="$(python3 -I -B scripts/package-mars-suite.py print-version)"
+          tag="${RELEASE_TAG:-v${version}}"
+          if [[ "${tag}" != "v${version}" ]]; then
+            echo "Release tag ${tag} does not match crates/mars/Cargo.toml version v${version}" >&2
+            exit 1
+          fi
+          notes="${RUNNER_TEMP}/release-notes.md"
+          cat > "${notes}" <<'NOTES'
+          # MARS Suite @VERSION@
+
+          MARS Desktop with the `mars` CLI bundled. Verify downloads against `SHA256SUMS.txt`
+          (`shasum -a 256 -c SHA256SUMS.txt` on macOS, `sha256sum -c SHA256SUMS.txt` on Linux).
+
+          The Windows installer is **unsigned** (Windows code signing needs a certificate-import step
+          and Tauri signing configuration that are not set up yet). macOS disk images are signed and
+          notarized only when the release was built with the `APPLE_*` signing secrets; otherwise they
+          are unsigned too. Review the draft before publishing.
+
+          ## macOS
+
+          Open `mars-suite-@VERSION@-aarch64-apple-darwin.dmg` (Apple Silicon) or
+          `mars-suite-@VERSION@-x86_64-apple-darwin.dmg` (Intel) and drag **MARS Desktop** to
+          Applications. The CLI is inside the app at
+          `/Applications/MARS Desktop.app/Contents/MacOS/mars`. To use `mars` in a shell, link it:
+
+              mkdir -p ~/.local/bin
+              ln -sf "/Applications/MARS Desktop.app/Contents/MacOS/mars" ~/.local/bin/mars
+
+          Unsigned builds are blocked by Gatekeeper. After copying the app, clear the quarantine flag:
+
+              xattr -cr "/Applications/MARS Desktop.app"
+
+          ## Windows
+
+          Run `mars-suite-@VERSION@-x86_64-pc-windows-msvc-setup.exe`. Unsigned installers trigger
+          Microsoft Defender SmartScreen: choose **More info**, then **Run anyway**, only after
+          verifying the checksum. The installer is per-user and adds `mars.exe` (installed beside
+          MARS Desktop) to your user PATH; open a new terminal to use `mars`.
+
+          ## Linux (x86_64)
+
+              sudo apt install ./mars-suite-@VERSION@-x86_64-unknown-linux-gnu.deb
+              sudo dnf install ./mars-suite-@VERSION@-x86_64-unknown-linux-gnu.rpm
+
+          Both packages install the CLI as `/usr/bin/mars`.
+          NOTES
+          sed -i.bak "s/@VERSION@/${version}/g" "${notes}"
+          rm -f "${notes}.bak"
+          errfile="${RUNNER_TEMP}/gh-release-view.err"
+          if state="$(gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq .isDraft 2>"${errfile}")"; then
+            if [[ "${state}" != "true" ]]; then
+              echo "Release ${tag} is already published; refusing to modify it" >&2
+              exit 1
+            fi
+            gh release upload "${tag}" "${out}"/* --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release edit "${tag}" --draft --title "MARS Suite ${version}" --notes-file "${notes}" --repo "${GITHUB_REPOSITORY}"
+          elif grep -qi 'release not found' "${errfile}"; then
+            gh release create "${tag}" "${out}"/* --draft --title "MARS Suite ${version}" --notes-file "${notes}" --target "${GITHUB_SHA}" --repo "${GITHUB_REPOSITORY}"
+          else
+            cat "${errfile}" >&2
+            exit 1
+          fi

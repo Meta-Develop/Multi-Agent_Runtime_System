@@ -1,0 +1,2 @@
+Gemini Models	Weekly Limit Remaining	36%	2026-12-27T14:54:52Z
+Gemini Models	Five Hour Limit Remaining	disabled	

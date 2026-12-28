@@ -100,8 +100,12 @@ def collect_testable_targets(package: Mapping[str, object]) -> list[TestableTarg
     return sorted(collected, key=lambda item: item.key())
 
 
+# The primary MARS package lives below the virtual workspace root.
+ROOT_PACKAGE_MANIFEST = Path("crates/mars/Cargo.toml")
+
+
 def load_root_package(manifest_dir: Path) -> Mapping[str, object]:
-    manifest_path = (manifest_dir / "Cargo.toml").resolve()
+    manifest_path = (manifest_dir / ROOT_PACKAGE_MANIFEST).resolve()
     completed = subprocess.run(
         [
             "cargo",
@@ -314,7 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--manifest-dir",
         type=Path,
         default=Path("."),
-        help="directory containing the root Cargo.toml",
+        help="workspace root directory containing crates/mars/Cargo.toml",
     )
     return parser
 

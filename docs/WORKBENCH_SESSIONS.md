@@ -623,26 +623,26 @@ observed zeros. The nested-worker telemetry warning alone is not evidence of a
 launch and confers no authority.
 
 Configured review lenses can appear without having run. The canonical producer
-in `src/supervise/reporting.rs` emits `observation:not_process_observable`, no
+in `crates/mars/src/supervise/reporting.rs` emits `observation:not_process_observable`, no
 usage/cost sample, and an attribution explanation for each configured lens with
 no observed sample. Such placeholders are accepted only with the independently
 authenticated zero-launch, zero-effect and preclaim-ledger facts above. Measured,
 unrecognized or ambiguous lens observations remain ineligible. No lens row is
 interpreted as approval.
 
-This follows `src/supervise/scheduler.rs`'s concurrent inner admission loop: after
+This follows `crates/mars/src/supervise/scheduler.rs`'s concurrent inner admission loop: after
 parking a parent, `select_ready_nonoverlapping_assignment` skips its child per
-`src/supervise/gate_health.rs`. With no active assignments, the scheduler emits
+`crates/mars/src/supervise/gate_health.rs`. With no active assignments, the scheduler emits
 that exact error before the next outer-loop descendant suppression. The serial
 loop does not have this consequence. Ledger provenance comes from
-`src/supervise/selection_bridge.rs` and the parked-entry normalization in the
-scheduler; trace depth and order come from `src/supervise/plan_api.rs` and
+`crates/mars/src/supervise/selection_bridge.rs` and the parked-entry normalization in the
+scheduler; trace depth and order come from `crates/mars/src/supervise/plan_api.rs` and
 `plan_validation.rs`. The native finalized-artifact reader authenticates the
 report before the adapter sees these facts.
 
 Only this corroborated hierarchy case accepts an omitted budget `charges`
-vector. `RunBudgetReport` in `src/supervise_budget.rs` gives it a Serde empty-vector
-default, and `src/supervise/schema_artifacts.rs` does not require it; native budget
+vector. `RunBudgetReport` in `crates/mars/src/supervise_budget.rs` gives it a Serde empty-vector
+default, and `crates/mars/src/supervise/schema_artifacts.rs` does not require it; native budget
 tests also cover the older schema without pricing fields. Explicit `null` or
 nonempty charges still fail. This compatibility rule does not default missing
 lifecycle counters, required evidence arrays, budget totals or hierarchy facts.
@@ -764,7 +764,7 @@ candidate-validation sandbox, with its environment clearing, strict offline
 confinement, process containment, timeout, and candidate-integrity safeguards.
 The adapter does not run an extra local shell or relax any native gate.
 
-The native facility in `src/cli/part2.rs` is
+The native facility in `crates/mars/src/cli/part2.rs` is
 `mars merge preview/apply --validation-command ...` (`CandidateValidationCommand`).
 Preview binds the exact configured command list into the native review intent;
 **it does not execute validation**. The response therefore shows

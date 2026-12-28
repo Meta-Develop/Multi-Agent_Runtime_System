@@ -1,0 +1,1258 @@
+//! Mistral Vibe CLI (`vibe`) adapter.
+//!
+//! Vibe keeps its state in `$VIBE_HOME` (default `~/.vibe`) [verified-source,
+//! `src/runtime_adapter/vibe.rs` in the orchestrator crate]: `oidc_tokens.json`
+//! (OAuth/OIDC session), `whoami_cache.json`, `model_catalog_cache.json`.
+//!
+//! Two account kinds are managed:
+//!
+//! - **OAuth (`VendorHome`)** — one isolated `VIBE_HOME` per account below the
+//!   application data directory. Login runs `vibe --setup` with `VIBE_HOME`
+//!   pointing at it; a launch sets `VIBE_HOME` to it and removes any inherited
+//!   `MISTRAL_API_KEY` so an ambient key cannot override the selected account.
+//!   This adapter never rewrites, refreshes or deletes `oidc_tokens.json`.
+//! - **API key (`CredentialStore`)** — the key lives only in the credential
+//!   store; a launch injects it as `MISTRAL_API_KEY` at spawn time. Vibe prefers
+//!   an explicit API key over any OIDC session, so `VIBE_HOME` is left as the
+//!   operator configured it and no vendor file is written.
+//!
+//! Live quota (OAuth accounts only) is the monthly Vibe subscription budget from
+//! Mistral's `/v1/billing/budget` (+ best-effort `/v1/billing/subscription`).
+//! The probe reads the account's `oidc_tokens.json` read-only, contacts only the
+//! pinned Mistral API origins (a tampered `whoami_cache.json` cannot redirect
+//! the bearer), never follows redirects, bounds time and response size, and
+//! holds the token in zeroizing memory. Every failure yields an empty vector.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+use zeroize::Zeroizing;
+
+use super::{
+    account_id_is_safe, binary_on_path, home_dir, managed_account_dir, ActivationMechanism,
+    LaunchSpec, ManagedAccountPlan, ProviderAdapter, StoredAccountRegistry,
+};
+use crate::account_authority::{AuthObservation, CategoryObservation};
+use crate::error::{Error, Result};
+use crate::model::{
+    Account, AuthKind, InstallState, Maturity, ProviderCapability, ProviderDescriptor,
+    QuotaSnapshot, QuotaSource, StoredAccountMaterial, StoredAccountMetadata, StoredAccountState,
+};
+use crate::storage::{CredentialStore, Secret, SecretRef};
+use crate::{fsx, paths};
+
+const PROVIDER_ID: &str = "vibe-cli";
+/// Stable id of the read-only row for the operator's own on-disk OIDC session.
+const AMBIENT_ACCOUNT_ID: &str = "vibe-cli-on-disk";
+const API_KEY_ENV: &str = "MISTRAL_API_KEY";
+const HOME_ENV: &str = "VIBE_HOME";
+const TOKENS_FILE: &str = "oidc_tokens.json";
+const WHOAMI_FILE: &str = "whoami_cache.json";
+/// Bound for local auth files and live billing responses.
+const MAX_PROBE_BYTES: usize = 64 * 1024;
+/// Bound for structural validation of the token file (never sent anywhere).
+const MAX_TOKEN_FILE_BYTES: usize = 1024 * 1024;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const DEFAULT_API_BASE: &str = "https://api.mistral.ai";
+/// Canonical Mistral API origins the billing probe may contact.
+const ALLOWED_API_ORIGINS: [&str; 3] = [
+    "https://api.mistral.ai",
+    "https://api.eu.mistral.ai",
+    "https://api.us.mistral.ai",
+];
+/// Vibe's OIDC token entry key inside `oidc_tokens.json` envelopes.
+const OIDC_TOKENS_ENTRY: &str = "cli-oidc:v1:tokens";
+
+type LoginRunner = fn(&Path) -> io::Result<i32>;
+
+/// Bodies returned by a billing probe: `/v1/billing/budget` and, best effort,
+/// `/v1/billing/subscription`.
+pub type BillingBodies = (Vec<u8>, Option<Vec<u8>>);
+
+/// Injectable billing transport: `(api_base, bearer, timeout) -> bodies`.
+///
+/// `api_base` has already passed the origin allowlist. Production uses a
+/// bounded HTTPS client; tests inject a local fake so no network is touched.
+pub type BillingProbe = Arc<dyn Fn(&str, &str, Duration) -> Option<BillingBodies> + Send + Sync>;
+
+#[derive(Default)]
+pub struct VibeCliAdapter {
+    /// Injected user home. `Some` is a hermetic context: no process
+    /// environment, `PATH` lookup, real application directory or network.
+    home: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    working_directory: Option<PathBuf>,
+    program: Option<PathBuf>,
+    login_runner: Option<LoginRunner>,
+    /// Hermetic API key standing in for the native process `MISTRAL_API_KEY`.
+    api_key: Option<Vec<u8>>,
+    billing_probe: Option<BillingProbe>,
+}
+
+impl std::fmt::Debug for VibeCliAdapter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VibeCliAdapter")
+            .field("home", &self.home)
+            .field("data_dir", &self.data_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VibeCliAdapter {
+    /// Root all state below `home` and ignore the process environment. Manager
+    /// metadata defaults to `{home}/.coding-agent-manager`; the ambient Vibe
+    /// home is `{home}/.vibe`.
+    pub fn with_home(home: impl Into<PathBuf>) -> Self {
+        let home = home.into();
+        Self {
+            data_dir: Some(home.join(".coding-agent-manager")),
+            working_directory: Some(home.clone()),
+            home: Some(home),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
+        self.data_dir = Some(data_dir.into());
+        self
+    }
+
+    pub fn with_working_directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.working_directory = Some(directory.into());
+        self
+    }
+
+    /// Replace `vibe` with an executable fixture (fixed arguments preserved).
+    pub fn with_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.program = Some(program.into());
+        self
+    }
+
+    /// Complete an isolated login without an interactive CLI in tests.
+    pub fn with_login_runner(mut self, runner: LoginRunner) -> Self {
+        self.login_runner = Some(runner);
+        self
+    }
+
+    /// Hermetic stand-in for the native `MISTRAL_API_KEY` import.
+    #[doc(hidden)]
+    pub fn with_test_api_key(mut self, key: &str) -> Self {
+        self.api_key = Some(key.as_bytes().to_vec());
+        self
+    }
+
+    /// Inject the billing transport. Without one, a hermetic adapter never
+    /// touches the network.
+    #[doc(hidden)]
+    pub fn with_billing_probe(mut self, probe: BillingProbe) -> Self {
+        self.billing_probe = Some(probe);
+        self
+    }
+
+    fn ambient_home(&self) -> Option<PathBuf> {
+        if let Some(home) = &self.home {
+            return Some(home.join(".vibe"));
+        }
+        if let Some(explicit) = std::env::var_os(HOME_ENV).filter(|value| !value.is_empty()) {
+            return Some(PathBuf::from(explicit));
+        }
+        home_dir().map(|home| home.join(".vibe"))
+    }
+
+    fn resolved_data_dir(&self) -> Result<PathBuf> {
+        let directory = self.data_dir.clone().or_else(|| {
+            if self.home.is_some() {
+                None
+            } else {
+                paths::project_dirs().map(|dirs| dirs.data_dir().to_path_buf())
+            }
+        });
+        let directory =
+            directory.ok_or_else(|| config_write("application data directory unavailable"))?;
+        if !directory.is_absolute() {
+            return Err(config_write(
+                "application data directory is not an absolute path",
+            ));
+        }
+        Ok(directory)
+    }
+
+    fn resolved_working_directory(&self) -> Result<PathBuf> {
+        let directory = match &self.working_directory {
+            Some(directory) => directory.clone(),
+            None => std::env::current_dir().map_err(|error| {
+                config_write(format!(
+                    "launch working directory unavailable ({})",
+                    error.kind()
+                ))
+            })?,
+        };
+        if !directory.is_absolute() {
+            return Err(config_write("launch working directory is not absolute"));
+        }
+        let metadata = fs::symlink_metadata(&directory).map_err(|error| {
+            config_write(format!(
+                "launch working directory cannot be inspected ({})",
+                error.kind()
+            ))
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(config_write(
+                "launch working directory is not a non-symlink directory",
+            ));
+        }
+        Ok(directory)
+    }
+
+    fn managed_home(&self, account: &StoredAccountMetadata) -> Result<PathBuf> {
+        validate_metadata(account)?;
+        if account.material != StoredAccountMaterial::VendorHome {
+            return Err(config_write(
+                "only an OAuth Vibe account owns a managed vendor home",
+            ));
+        }
+        Ok(managed_account_dir(
+            &self.resolved_data_dir()?,
+            PROVIDER_ID,
+            &account.id,
+        ))
+    }
+
+    fn program(&self) -> PathBuf {
+        self.program
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("vibe"))
+    }
+
+    fn stored_accounts(&self) -> Result<Vec<StoredAccountMetadata>> {
+        let Some(data_dir) = self.data_dir.clone().or_else(|| {
+            if self.home.is_some() {
+                None
+            } else {
+                paths::project_dirs().map(|dirs| dirs.data_dir().to_path_buf())
+            }
+        }) else {
+            return Ok(Vec::new());
+        };
+        let registry_path = paths::stored_accounts_path(&data_dir);
+        // Listing is read-only: an absent registry holds no accounts, and
+        // loading it would create the data directory and its lock file.
+        if matches!(
+            fs::symlink_metadata(&registry_path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        ) {
+            return Ok(Vec::new());
+        }
+        let registry = StoredAccountRegistry::new(registry_path);
+        Ok(registry
+            .load()?
+            .into_iter()
+            .filter(|account| account.provider_id == PROVIDER_ID)
+            .collect())
+    }
+
+    fn import_api_key(&self) -> Result<Secret> {
+        let bytes = match (&self.home, &self.api_key) {
+            (Some(_), key) => key.clone(),
+            (None, _) => std::env::var(API_KEY_ENV).ok().map(String::into_bytes),
+        }
+        .filter(|bytes| !bytes.is_empty());
+        let Some(bytes) = bytes else {
+            return Err(Error::CredentialStoreUnavailable(
+                "MISTRAL_API_KEY is not set for this native process".to_string(),
+            ));
+        };
+        let valid = std::str::from_utf8(&bytes)
+            .is_ok_and(|text| !text.chars().any(|c| c.is_whitespace() || c.is_control()));
+        if !valid {
+            return Err(Error::CredentialStoreUnavailable(
+                "MISTRAL_API_KEY is not a valid header-safe key".to_string(),
+            ));
+        }
+        Ok(Secret::new(bytes))
+    }
+
+    fn run_login(&self, managed_home: &Path) -> Result<()> {
+        let status = if let Some(runner) = self.login_runner {
+            runner(managed_home).map_err(|error| {
+                config_write(format!("vibe setup could not start ({})", error.kind()))
+            })?
+        } else {
+            Command::new(self.program())
+                .arg("--setup")
+                .current_dir(self.resolved_working_directory()?)
+                .env(HOME_ENV, managed_home)
+                .env_remove(API_KEY_ENV)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status()
+                .map_err(|error| {
+                    config_write(format!("vibe setup could not start ({})", error.kind()))
+                })?
+                .code()
+                .unwrap_or(-1)
+        };
+        if status != 0 {
+            return Err(config_write(format!(
+                "vibe setup exited unsuccessfully (status {status})"
+            )));
+        }
+        Ok(())
+    }
+
+    /// One bounded billing observation for a complete OAuth account.
+    ///
+    /// `Ok(None)` is "no signal" for every operational failure; only a
+    /// metadata/binding mismatch is an error.
+    fn budget_for_account(
+        &self,
+        account: &StoredAccountMetadata,
+        deadline: Option<Instant>,
+    ) -> Result<Option<VibeBudget>> {
+        validate_metadata(account)?;
+        if account.material != StoredAccountMaterial::VendorHome
+            || account.state != StoredAccountState::Complete
+        {
+            return Ok(None);
+        }
+        let home = self.managed_home(account)?;
+        let mut timeout = PROBE_TIMEOUT;
+        if let Some(deadline) = deadline {
+            match deadline.checked_duration_since(Instant::now()) {
+                Some(remaining) if !remaining.is_zero() => timeout = timeout.min(remaining),
+                _ => return Ok(None),
+            }
+        }
+        let Ok(_operation) = HomeOperationGuard::acquire(&home) else {
+            return Ok(None);
+        };
+        if validate_directory(&home, "managed Vibe home").is_err() {
+            return Ok(None);
+        }
+        Ok(self.probe_budget(&home, timeout))
+    }
+
+    fn probe_budget(&self, vibe_home: &Path, timeout: Duration) -> Option<VibeBudget> {
+        let token_bytes =
+            read_bounded_regular_file(&vibe_home.join(TOKENS_FILE), MAX_PROBE_BYTES).ok()??;
+        let token_root: Value = serde_json::from_slice(&token_bytes).ok()?;
+        drop(token_bytes);
+        let bearer = extract_bearer(&token_root)?;
+        drop(token_root);
+        if let Some(expires_at) = bearer.expires_at_secs {
+            if expires_at <= OffsetDateTime::now_utc().unix_timestamp() as f64 {
+                return None;
+            }
+        }
+        let api_base =
+            match read_bounded_regular_file(&vibe_home.join(WHOAMI_FILE), MAX_PROBE_BYTES).ok()? {
+                Some(bytes) => {
+                    let root: Value = serde_json::from_slice(&bytes).ok()?;
+                    match whoami_api_base(&root) {
+                        Some(raw) => validate_api_base(raw)?,
+                        None => DEFAULT_API_BASE.to_string(),
+                    }
+                }
+                None => DEFAULT_API_BASE.to_string(),
+            };
+        let (budget, subscription) = match &self.billing_probe {
+            Some(probe) => probe(&api_base, bearer.token.as_str(), timeout)?,
+            None if self.home.is_some() => return None,
+            None => http_billing_probe(&api_base, &bearer.token, timeout)?,
+        };
+        parse_vibe_billing_budget(&budget, subscription.as_deref())
+    }
+}
+
+fn config_write(reason: impl Into<String>) -> Error {
+    Error::ConfigWrite {
+        provider: PROVIDER_ID.to_string(),
+        reason: reason.into(),
+    }
+}
+
+fn validate_metadata(account: &StoredAccountMetadata) -> Result<()> {
+    if account.provider_id != PROVIDER_ID {
+        return Err(Error::UnknownProvider(account.provider_id.clone()));
+    }
+    if !account_id_is_safe(&account.id) || account.id == AMBIENT_ACCOUNT_ID {
+        return Err(config_write(
+            "account id is not a safe managed path component",
+        ));
+    }
+    let matches_oauth = account.auth_kind == AuthKind::OAuth
+        && account.material == StoredAccountMaterial::VendorHome;
+    let matches_api_key = account.auth_kind == AuthKind::ApiKey
+        && account.material == StoredAccountMaterial::CredentialStore;
+    if !matches_oauth && !matches_api_key {
+        return Err(config_write(
+            "stored account metadata does not match a Vibe lifecycle",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_directory(path: &Path, label: &str) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| config_write(format!("{label} cannot be inspected ({})", error.kind())))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(config_write(format!(
+            "{label} is not a non-symlink directory"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(config_write(format!("{label} is not owner-only")));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_private_managed_home(data_dir: &Path, home: &Path) -> Result<()> {
+    let accounts = data_dir.join("accounts");
+    let provider = accounts.join(PROVIDER_ID);
+    for (directory, label) in [
+        (data_dir, "application data directory"),
+        (accounts.as_path(), "managed accounts directory"),
+        (provider.as_path(), "Vibe provider directory"),
+        (home, "managed Vibe home"),
+    ] {
+        match fs::symlink_metadata(directory) {
+            Ok(_) => validate_directory(directory, label)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fsx::create_dir_all_private(directory)?;
+                validate_directory(directory, label)?;
+            }
+            Err(error) => {
+                return Err(config_write(format!(
+                    "{label} cannot be inspected ({})",
+                    error.kind()
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read a bounded regular non-symlink file; `Ok(None)` when absent. The buffer
+/// is zeroized on drop because it may hold bearer tokens.
+fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: usize,
+) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if usize::try_from(metadata.len()).map_or(true, |len| len > max_bytes) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some(bytes))
+}
+
+/// Structure and permissions of the OIDC token file; values are never exposed.
+fn validate_oidc_tokens(home: &Path) -> Result<()> {
+    let path = home.join(TOKENS_FILE);
+    let metadata = fs::symlink_metadata(&path).map_err(|error| {
+        config_write(format!(
+            "managed Vibe OIDC tokens cannot be inspected ({})",
+            error.kind()
+        ))
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(config_write(
+            "managed Vibe OIDC tokens are not a regular non-symlink file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(config_write("managed Vibe OIDC tokens are not owner-only"));
+        }
+    }
+    let bytes = read_bounded_regular_file(&path, MAX_TOKEN_FILE_BYTES)
+        .map_err(|error| {
+            config_write(format!(
+                "managed Vibe OIDC tokens cannot be read ({})",
+                error.kind()
+            ))
+        })?
+        .ok_or_else(|| config_write("managed Vibe OIDC tokens are missing"))?;
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Object(object)) if !object.is_empty() => Ok(()),
+        _ => Err(config_write(
+            "managed Vibe OIDC tokens are not a non-empty JSON object",
+        )),
+    }
+}
+
+fn gate_managed_home(home: &Path, require_tokens: bool) -> Result<()> {
+    validate_directory(home, "managed Vibe home")?;
+    if require_tokens {
+        validate_oidc_tokens(home)?;
+    }
+    Ok(())
+}
+
+fn ambient_tokens_present(vibe_home: &Path) -> bool {
+    match fs::symlink_metadata(vibe_home.join(TOKENS_FILE)) {
+        Ok(metadata) => !metadata.file_type().is_symlink() && metadata.is_file(),
+        Err(_) => false,
+    }
+}
+
+static ACTIVE_HOME_OPERATIONS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+struct HomeOperationGuard {
+    home: PathBuf,
+}
+
+impl HomeOperationGuard {
+    fn acquire(home: &Path) -> Result<Self> {
+        let mut active = active_home_operations()?;
+        if !active.insert(home.to_path_buf()) {
+            return Err(config_write(
+                "another manager operation is already using this Vibe home",
+            ));
+        }
+        Ok(Self {
+            home: home.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for HomeOperationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = active_home_operations() {
+            active.remove(&self.home);
+        }
+    }
+}
+
+fn active_home_operations() -> Result<MutexGuard<'static, HashSet<PathBuf>>> {
+    ACTIVE_HOME_OPERATIONS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .map_err(|_| config_write("Vibe home operation lock is poisoned"))
+}
+
+// ---------------------------------------------------------------------------
+// Billing probe
+// ---------------------------------------------------------------------------
+
+/// Bearer token plus optional expiry (seconds) read from `oidc_tokens.json`.
+struct Bearer {
+    token: Zeroizing<String>,
+    expires_at_secs: Option<f64>,
+}
+
+fn bearer_from_token_object(object: &Map<String, Value>) -> Option<Bearer> {
+    let token = object
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let expires_at_secs = object
+        .get("expires_at")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+        // Tolerate millisecond epochs.
+        .map(|value| {
+            if value > 1.0e11 {
+                value / 1000.0
+            } else {
+                value
+            }
+        });
+    Some(Bearer {
+        token: Zeroizing::new(token.to_string()),
+        expires_at_secs,
+    })
+}
+
+fn bearer_from_candidate(value: &Value) -> Option<Bearer> {
+    match value {
+        Value::Object(object) => bearer_from_token_object(object),
+        Value::String(text) => {
+            let text = Zeroizing::new(text.clone());
+            match serde_json::from_str::<Value>(&text).ok()? {
+                Value::Object(object) => bearer_from_token_object(&object),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extract the bearer from a flat document or a Vibe envelope. Token text never
+/// reaches an error or log.
+fn extract_bearer(root: &Value) -> Option<Bearer> {
+    if let Some(bearer) = root.as_object().and_then(bearer_from_token_object) {
+        return Some(bearer);
+    }
+    root.get(OIDC_TOKENS_ENTRY)
+        .and_then(bearer_from_candidate)
+        .or_else(|| {
+            root.get("entries")
+                .and_then(|entries| entries.get(OIDC_TOKENS_ENTRY))
+                .and_then(bearer_from_candidate)
+        })
+}
+
+fn whoami_api_base(root: &Value) -> Option<&str> {
+    if let Some(base) = root
+        .get("payload")
+        .and_then(|payload| payload.get("api_base"))
+        .and_then(Value::as_str)
+    {
+        return Some(base);
+    }
+    // Account-keyed cache layout: pick the newest entry deterministically.
+    root.as_object()?
+        .iter()
+        .filter_map(|(key, entry)| {
+            let base = entry.get("payload")?.get("api_base")?.as_str()?;
+            let stored_at = entry
+                .get("stored_at_timestamp")
+                .and_then(Value::as_i64)
+                .unwrap_or(i64::MIN);
+            Some((stored_at, key.as_str(), base))
+        })
+        .max()
+        .map(|(_, _, base)| base)
+}
+
+/// Validate an advertised API base against the canonical Mistral origins.
+///
+/// Only the exact origins in [`ALLOWED_API_ORIGINS`] are accepted (scheme and
+/// host case-insensitive; optional trailing `/`, `/v1`, or `/v1/`), so a
+/// tampered `whoami_cache.json` can never redirect the bearer to another host,
+/// port, or path. Returns the canonical origin without a trailing slash.
+pub fn validate_api_base(raw: &str) -> Option<String> {
+    const SCHEME: &str = "https://";
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_at_checked(SCHEME.len())?;
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    if !scheme.eq_ignore_ascii_case(SCHEME) || !matches!(path, "" | "/" | "/v1" | "/v1/") {
+        return None;
+    }
+    ALLOWED_API_ORIGINS
+        .iter()
+        .find(|origin| origin[SCHEME.len()..].eq_ignore_ascii_case(host))
+        .map(|origin| (*origin).to_string())
+}
+
+async fn get_bounded(
+    client: &reqwest::Client,
+    url: &str,
+    authorization: &reqwest::header::HeaderValue,
+) -> Option<Vec<u8>> {
+    let mut response = client
+        .get(url)
+        .header(reqwest::header::AUTHORIZATION, authorization.clone())
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .ok()?;
+    if response.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len().saturating_add(chunk.len()) > MAX_PROBE_BYTES {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
+}
+
+async fn fetch_billing(api_base: String, token: Zeroizing<String>) -> Option<BillingBodies> {
+    let header = Zeroizing::new(format!("Bearer {}", token.as_str()));
+    let mut authorization = reqwest::header::HeaderValue::from_str(&header).ok()?;
+    authorization.set_sensitive(true);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .ok()?;
+    let budget = get_bounded(
+        &client,
+        &format!("{api_base}/v1/billing/budget"),
+        &authorization,
+    )
+    .await?;
+    let subscription = get_bounded(
+        &client,
+        &format!("{api_base}/v1/billing/subscription"),
+        &authorization,
+    )
+    .await;
+    Some((budget, subscription))
+}
+
+/// Production billing transport. Runs on a dedicated thread with a private
+/// current-thread runtime so it is safe to call from any context.
+fn http_billing_probe(
+    api_base: &str,
+    token: &Zeroizing<String>,
+    timeout: Duration,
+) -> Option<BillingBodies> {
+    let api_base = api_base.to_string();
+    let token = Zeroizing::new(token.as_str().to_string());
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("vibe-usage-probe".into())
+        .spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()
+                .and_then(|runtime| {
+                    runtime.block_on(async {
+                        tokio::time::timeout(timeout, fetch_billing(api_base, token))
+                            .await
+                            .ok()
+                            .flatten()
+                    })
+                });
+            let _ = sender.send(result);
+        })
+        .ok()?;
+    receiver
+        .recv_timeout(timeout + Duration::from_millis(500))
+        .ok()
+        .flatten()
+}
+
+/// One parsed monthly Vibe subscription budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VibeBudget {
+    /// Remaining monthly budget in basis points (`0..=10_000`).
+    pub remaining_basis_points: u16,
+    pub reset_time: Option<String>,
+    /// Whether pay-as-you-go overage is enabled for the account.
+    pub payg_enabled: bool,
+    pub plan_name: Option<String>,
+}
+
+fn bounded_object(bytes: &[u8]) -> Option<Map<String, Value>> {
+    if bytes.is_empty() || bytes.len() > MAX_PROBE_BYTES {
+        return None;
+    }
+    match serde_json::from_slice::<Value>(bytes).ok()? {
+        Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+fn short_text(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.len() <= 64)
+        .map(str::to_string)
+}
+
+/// Parse Vibe's `/v1/billing/budget` (and optional `/v1/billing/subscription`)
+/// bodies. `None` means no monthly Vibe budget exists or the budget body is
+/// malformed (fail closed). A malformed optional subscription body is ignored
+/// rather than discarding a valid budget.
+pub fn parse_vibe_billing_budget(
+    budget_bytes: &[u8],
+    subscription_bytes: Option<&[u8]>,
+) -> Option<VibeBudget> {
+    let root = bounded_object(budget_bytes)?;
+    let budget = root.get("vibe_budget")?.as_object()?;
+    let initial_budget = budget.get("initial_budget").and_then(Value::as_f64)?;
+    if !initial_budget.is_finite() || initial_budget <= 0.0 {
+        return None;
+    }
+    let usage_percentage = budget.get("usage_percentage").and_then(Value::as_f64)?;
+    if !usage_percentage.is_finite() || usage_percentage < 0.0 {
+        return None;
+    }
+    let used_basis_points = (usage_percentage.clamp(0.0, 100.0) * 100.0).round() as u16;
+    let subscription = subscription_bytes.and_then(bounded_object);
+    let payg_enabled = budget
+        .get("payg_enabled")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            subscription
+                .as_ref()
+                .and_then(|map| map.get("vibe_payg_enabled"))
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false);
+    Some(VibeBudget {
+        remaining_basis_points: 10_000_u16.saturating_sub(used_basis_points),
+        reset_time: short_text(budget.get("reset_at")),
+        payg_enabled,
+        plan_name: subscription
+            .as_ref()
+            .and_then(|map| short_text(map.get("plan_name"))),
+    })
+}
+
+fn plan_label(budget: &VibeBudget) -> Option<String> {
+    let name = budget.plan_name.as_ref()?;
+    Some(if budget.payg_enabled {
+        format!("{name} (PAYG)")
+    } else {
+        name.clone()
+    })
+}
+
+fn budget_snapshot(account: &StoredAccountMetadata, budget: &VibeBudget) -> Option<QuotaSnapshot> {
+    let captured_at = OffsetDateTime::now_utc().format(&Rfc3339).ok()?;
+    let used = 1.0 - f32::from(budget.remaining_basis_points) / 10_000.0;
+    Some(QuotaSnapshot {
+        account_id: account.id.clone(),
+        model: None,
+        // The included monthly budget. Pay-as-you-go overage is not a number
+        // this signal can express; it is surfaced through the plan label.
+        utilization: used.clamp(0.0, 1.0),
+        window_label: Some("monthly".to_string()),
+        resets_at: budget
+            .reset_time
+            .clone()
+            .filter(|reset| OffsetDateTime::parse(reset, &Rfc3339).is_ok()),
+        captured_at,
+        source: QuotaSource::Api,
+        account_incarnation: Some(account.account_incarnation.clone()),
+    })
+}
+
+impl ProviderAdapter for VibeCliAdapter {
+    fn id(&self) -> &'static str {
+        PROVIDER_ID
+    }
+
+    fn descriptor(&self) -> ProviderDescriptor {
+        ProviderDescriptor {
+            id: self.id().to_string(),
+            display_name: "Mistral Vibe".to_string(),
+            vendor: "Mistral AI".to_string(),
+            auth_kinds: vec![AuthKind::OAuth, AuthKind::ApiKey],
+            // Isolated `VIBE_HOME`, key injection and billing parsing are
+            // implemented; no live vendor run has qualified them.
+            maturity: Maturity::Experimental,
+            install_state: self.detect(),
+            capabilities: vec![
+                ProviderCapability::AddAccount,
+                ProviderCapability::SwitchAccount,
+                ProviderCapability::DeleteAccount,
+                ProviderCapability::LaunchTool,
+            ],
+        }
+    }
+
+    fn config_paths(&self) -> Vec<PathBuf> {
+        let mut config_paths = Vec::new();
+        if let Some(ambient) = self.ambient_home() {
+            config_paths.push(ambient.join(TOKENS_FILE));
+            config_paths.push(ambient.join(WHOAMI_FILE));
+        }
+        if let Ok(data_dir) = self.resolved_data_dir() {
+            if let Ok(accounts) = self.stored_accounts() {
+                for account in accounts
+                    .iter()
+                    .filter(|account| account.material == StoredAccountMaterial::VendorHome)
+                {
+                    let home = managed_account_dir(&data_dir, PROVIDER_ID, &account.id);
+                    config_paths.push(home.join(TOKENS_FILE));
+                    config_paths.push(home.join(WHOAMI_FILE));
+                }
+            }
+        }
+        config_paths
+    }
+
+    fn detect(&self) -> InstallState {
+        let has_home = self.ambient_home().is_some_and(|home| home.is_dir());
+        // A hermetic adapter must not consult the real `PATH`.
+        let has_binary = self.home.is_none() && binary_on_path("vibe");
+        if has_binary || has_home {
+            InstallState::Installed
+        } else {
+            InstallState::NotInstalled
+        }
+    }
+
+    fn list_accounts(&self) -> Result<Vec<Account>> {
+        let mut accounts: Vec<Account> = self
+            .stored_accounts()?
+            .into_iter()
+            .map(|stored| {
+                let binding_matches = matches!(
+                    (stored.auth_kind, stored.material),
+                    (AuthKind::OAuth, StoredAccountMaterial::VendorHome)
+                        | (AuthKind::ApiKey, StoredAccountMaterial::CredentialStore)
+                );
+                let complete = stored.state == StoredAccountState::Complete && binding_matches;
+                Account {
+                    id: stored.id,
+                    provider_id: PROVIDER_ID.to_string(),
+                    label: stored.label,
+                    masked_identity: None,
+                    auth_kind: stored.auth_kind,
+                    is_active: false,
+                    is_selected_for_launch: complete && stored.is_selected,
+                    is_stored: true,
+                    is_incomplete: !complete,
+                    expires_at: None,
+                    account_incarnation: Some(stored.account_incarnation),
+                }
+            })
+            .collect();
+        if let Some(ambient) = self.ambient_home() {
+            if ambient_tokens_present(&ambient)
+                && !accounts
+                    .iter()
+                    .any(|account| account.id == AMBIENT_ACCOUNT_ID)
+            {
+                accounts.push(Account {
+                    id: AMBIENT_ACCOUNT_ID.to_string(),
+                    provider_id: PROVIDER_ID.to_string(),
+                    label: "On-disk Vibe session (not manager-stored)".to_string(),
+                    masked_identity: None,
+                    auth_kind: AuthKind::OAuth,
+                    is_active: false,
+                    is_selected_for_launch: false,
+                    is_stored: false,
+                    is_incomplete: false,
+                    expires_at: None,
+                    account_incarnation: None,
+                });
+            }
+        }
+        accounts.sort_by(|left, right| left.id.cmp(&right.id));
+        Ok(accounts)
+    }
+
+    fn activation_mechanism(&self) -> ActivationMechanism {
+        ActivationMechanism::LaunchEnvironment
+    }
+
+    fn launch_spec(&self, account: &StoredAccountMetadata) -> Result<LaunchSpec> {
+        validate_metadata(account)?;
+        if account.state != StoredAccountState::Complete {
+            return Err(Error::UnknownAccount(account.id.clone()));
+        }
+        let cwd = self.resolved_working_directory()?;
+        if account.auth_kind == AuthKind::ApiKey {
+            return Ok(LaunchSpec::new(self.program())
+                .current_dir(cwd)
+                .credential_environment_inputs([API_KEY_ENV])
+                .set_secret_env(API_KEY_ENV));
+        }
+        let home = self.managed_home(account)?;
+        let _operation = HomeOperationGuard::acquire(&home)?;
+        gate_managed_home(&home, true)?;
+        Ok(LaunchSpec::new(self.program())
+            .current_dir(cwd)
+            .credential_environment_inputs([API_KEY_ENV])
+            .set_plain_env(HOME_ENV, home.as_os_str())
+            .remove_env(API_KEY_ENV))
+    }
+
+    fn managed_account_plan(&self) -> Option<ManagedAccountPlan> {
+        Some(ManagedAccountPlan {
+            auth_kind: AuthKind::OAuth,
+            material: StoredAccountMaterial::VendorHome,
+        })
+    }
+
+    fn managed_account_plan_for(&self, auth_kind: AuthKind) -> Option<ManagedAccountPlan> {
+        match auth_kind {
+            AuthKind::OAuth => Some(ManagedAccountPlan {
+                auth_kind: AuthKind::OAuth,
+                material: StoredAccountMaterial::VendorHome,
+            }),
+            AuthKind::ApiKey => Some(ManagedAccountPlan {
+                auth_kind: AuthKind::ApiKey,
+                material: StoredAccountMaterial::CredentialStore,
+            }),
+            AuthKind::Unknown => None,
+        }
+    }
+
+    fn provision_stored_account(&self, account: &StoredAccountMetadata) -> Result<Option<Secret>> {
+        validate_metadata(account)?;
+        if account.state != StoredAccountState::Pending || account.is_selected {
+            return Err(config_write(
+                "only an unselected pending Vibe account can be provisioned",
+            ));
+        }
+        if account.auth_kind == AuthKind::ApiKey {
+            return self.import_api_key().map(Some);
+        }
+        let home = self.managed_home(account)?;
+        let _operation = HomeOperationGuard::acquire(&home)?;
+        ensure_private_managed_home(&self.resolved_data_dir()?, &home)?;
+        match fs::symlink_metadata(home.join(TOKENS_FILE)) {
+            Ok(_) => {
+                // Recovery seam: revalidate without spending a second login.
+                gate_managed_home(&home, true)?;
+                return Ok(None);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(config_write(format!(
+                    "managed Vibe OIDC tokens cannot be inspected ({})",
+                    error.kind()
+                )))
+            }
+        }
+        self.run_login(&home)?;
+        gate_managed_home(&home, true)?;
+        Ok(None)
+    }
+
+    fn validate_stored_account_delete(&self, account: &StoredAccountMetadata) -> Result<()> {
+        validate_metadata(account)?;
+        if account.material == StoredAccountMaterial::CredentialStore {
+            // Core deletes the stored secret; there is no vendor file.
+            return Ok(());
+        }
+        let home = self.managed_home(account)?;
+        match fs::symlink_metadata(&home) {
+            Ok(_) => {
+                let _operation = HomeOperationGuard::acquire(&home)?;
+                // Delete means forget metadata: the vendor home stays put.
+                gate_managed_home(&home, false)
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && account.state == StoredAccountState::Pending =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(config_write(format!(
+                "managed Vibe home cannot be inspected ({})",
+                error.kind()
+            ))),
+        }
+    }
+
+    fn activate_account(&self, _account_id: &str) -> Result<()> {
+        Err(Error::NotImplemented("vibe-cli::activate_account"))
+    }
+
+    /// Provider-wide quota is empty: the billing signal is attributed to an
+    /// isolated managed account through [`Self::quota_for_account`] only.
+    fn quota(&self) -> Result<Vec<QuotaSnapshot>> {
+        Ok(Vec::new())
+    }
+
+    fn quota_for_account(&self, account: &StoredAccountMetadata) -> Result<Vec<QuotaSnapshot>> {
+        Ok(self
+            .budget_for_account(account, None)?
+            .and_then(|budget| budget_snapshot(account, &budget))
+            .into_iter()
+            .collect())
+    }
+
+    fn plan_label_for_account(&self, account: &StoredAccountMetadata) -> Result<Option<String>> {
+        Ok(self
+            .budget_for_account(account, None)?
+            .and_then(|budget| plan_label(&budget)))
+    }
+
+    fn quota_and_plan_for_account_with_deadline(
+        &self,
+        account: &StoredAccountMetadata,
+        deadline: Option<Instant>,
+    ) -> Result<(Vec<QuotaSnapshot>, Option<String>)> {
+        // One billing probe feeds both fields.
+        let Some(budget) = self.budget_for_account(account, deadline)? else {
+            return Ok((Vec::new(), None));
+        };
+        let snapshots: Vec<QuotaSnapshot> = budget_snapshot(account, &budget).into_iter().collect();
+        let label = if snapshots.is_empty() {
+            None
+        } else {
+            plan_label(&budget)
+        };
+        Ok((snapshots, label))
+    }
+
+    fn observe_auth_for_account(
+        &self,
+        account: &StoredAccountMetadata,
+        credential_store: Option<&dyn CredentialStore>,
+    ) -> Result<CategoryObservation<AuthObservation>> {
+        if let Err(error) = validate_metadata(account) {
+            return Ok(CategoryObservation::failed(
+                super::observe::observation_error_from_core(&error),
+            ));
+        }
+        if account.auth_kind == AuthKind::ApiKey {
+            let Some(store) = credential_store else {
+                return Ok(CategoryObservation::unknown());
+            };
+            return match store.get(&SecretRef::for_account(PROVIDER_ID, &account.id))? {
+                Some(_) => Ok(CategoryObservation::observed(AuthObservation {
+                    auth_kind: AuthKind::ApiKey,
+                    masked_identity: None,
+                    expires_at: None,
+                })),
+                None => Ok(CategoryObservation::unknown()),
+            };
+        }
+        let home = match self.managed_home(account) {
+            Ok(home) => home,
+            Err(error) => {
+                return Ok(CategoryObservation::failed(
+                    super::observe::observation_error_from_core(&error),
+                ))
+            }
+        };
+        if !ambient_tokens_present(&home) {
+            return Ok(CategoryObservation::unknown());
+        }
+        match validate_oidc_tokens(&home) {
+            Ok(()) => Ok(CategoryObservation::observed(AuthObservation {
+                auth_kind: AuthKind::OAuth,
+                masked_identity: None,
+                expires_at: None,
+            })),
+            Err(error) => Ok(CategoryObservation::failed(
+                super::observe::observation_error_from_core(&error),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn budget(usage: &str, reset_at: &str, payg: Option<bool>) -> Vec<u8> {
+        let payg = payg
+            .map(|flag| format!(r#","payg_enabled":{flag}"#))
+            .unwrap_or_default();
+        format!(
+            r#"{{"vibe_budget":{{"initial_budget":1000,"usage_percentage":{usage},"reset_at":"{reset_at}"{payg}}}}}"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn budget_maps_remaining_reset_plan_and_payg() {
+        let parsed = parse_vibe_billing_budget(
+            &budget("42.5", "2027-01-01T00:00:00Z", None),
+            Some(br#"{"plan_name":"Pro","vibe_payg_enabled":true}"#),
+        )
+        .expect("budget");
+        assert_eq!(parsed.remaining_basis_points, 5_750);
+        assert_eq!(parsed.reset_time.as_deref(), Some("2027-01-01T00:00:00Z"));
+        assert!(parsed.payg_enabled);
+        assert_eq!(plan_label(&parsed).as_deref(), Some("Pro (PAYG)"));
+    }
+
+    #[test]
+    fn exhausted_budget_and_clamping() {
+        let parsed = parse_vibe_billing_budget(&budget("137", "2027-01-01T00:00:00Z", None), None)
+            .expect("budget");
+        assert_eq!(parsed.remaining_basis_points, 0);
+        assert!(!parsed.payg_enabled);
+    }
+
+    #[test]
+    fn absent_zero_negative_and_malformed_bodies_fail_closed() {
+        assert!(parse_vibe_billing_budget(br#"{}"#, None).is_none());
+        assert!(parse_vibe_billing_budget(br#"{"vibe_budget":null}"#, None).is_none());
+        assert!(parse_vibe_billing_budget(
+            br#"{"vibe_budget":{"initial_budget":0,"usage_percentage":10}}"#,
+            None
+        )
+        .is_none());
+        assert!(
+            parse_vibe_billing_budget(&budget("-1", "2027-01-01T00:00:00Z", None), None).is_none()
+        );
+        assert!(parse_vibe_billing_budget(b"[]", None).is_none());
+        assert!(parse_vibe_billing_budget(b"", None).is_none());
+        assert!(parse_vibe_billing_budget(&vec![b' '; MAX_PROBE_BYTES + 1], None).is_none());
+    }
+
+    #[test]
+    fn malformed_subscription_does_not_discard_a_valid_budget() {
+        let parsed = parse_vibe_billing_budget(
+            &budget("10", "2027-01-01T00:00:00Z", None),
+            Some(b"{broken"),
+        )
+        .expect("budget survives");
+        assert_eq!(parsed.plan_name, None);
+    }
+
+    #[test]
+    fn api_base_accepts_only_canonical_mistral_origins() {
+        for ok in [
+            "https://api.mistral.ai",
+            "HTTPS://API.EU.MISTRAL.AI/",
+            "https://api.us.mistral.ai/v1",
+            " https://api.mistral.ai/v1/ ",
+        ] {
+            assert!(validate_api_base(ok).is_some(), "{ok}");
+        }
+        for bad in [
+            "http://api.mistral.ai",
+            "https://api.mistral.ai.evil.example",
+            "https://evil.example/api.mistral.ai",
+            "https://api.mistral.ai:8443",
+            "https://api.mistral.ai/v2",
+            "https://user@api.mistral.ai",
+            "",
+        ] {
+            assert!(validate_api_base(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bearer_supports_flat_and_envelope_layouts() {
+        let flat: Value = serde_json::from_str(r#"{"access_token":"t1","expires_at":1.8e12}"#)
+            .expect("flat json");
+        let bearer = extract_bearer(&flat).expect("flat");
+        assert_eq!(bearer.token.as_str(), "t1");
+        assert_eq!(bearer.expires_at_secs, Some(1.8e9));
+        let envelope: Value =
+            serde_json::from_str(r#"{"cli-oidc:v1:tokens":"{\"access_token\":\"t2\"}"}"#)
+                .expect("envelope json");
+        assert_eq!(extract_bearer(&envelope).expect("env").token.as_str(), "t2");
+        assert!(extract_bearer(&serde_json::json!({"refresh_token":"r"})).is_none());
+    }
+}

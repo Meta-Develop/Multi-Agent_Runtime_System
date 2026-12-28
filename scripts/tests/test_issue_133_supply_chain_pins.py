@@ -8,7 +8,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 PINS = ROOT / "scripts" / "ci" / "supply_chain_pins.toml"
 WORKFLOW = ROOT / ".github" / "workflows" / "supply-chain.yml"
 FLAKE = ROOT / "flake.nix"
-CONTRIBUTING = ROOT / "CONTRIBUTING.md"
+CONTRIBUTING = ROOT / ".github" / "CONTRIBUTING.md"
 
 
 class SupplyChainPinContractTests(unittest.TestCase):
