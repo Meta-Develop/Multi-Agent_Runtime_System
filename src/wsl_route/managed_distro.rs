@@ -332,17 +332,16 @@ impl ManagedDistroInventory {
         };
         let first = lines.next().ok_or_else(invalid)?;
         let first_cols: Vec<&str> = first.split_whitespace().collect();
-        // Accept only explicit known `wsl --list --verbose` headers so a
-        // malformed first data row (e.g. `  Alpine  Stopped  unknown`) can
-        // never be silently discarded as a header.
+        // Require an explicit known `wsl --list --verbose` header so malformed
+        // prose (e.g. `Error code 2`) or a malformed first data row (e.g.
+        // `  Alpine  Stopped  unknown`) can never be misparsed as an inventory.
         let header = first.starts_with("  ")
             && (first_cols.as_slice() == ["NAME", "STATE", "VERSION"]
                 || first_cols.as_slice() == ["名前", "状態", "バージョン"]);
-        let data_lines: Vec<&str> = if header {
-            lines.collect()
-        } else {
-            std::iter::once(first).chain(lines).collect()
-        };
+        if !header {
+            return Err(invalid());
+        }
+        let data_lines: Vec<&str> = lines.collect();
         // Reject noncanonical version tokens (such as `02`) and malformed state
         // columns (such as extra numeric columns in `mars-runtime  Stopped  2  2`).
         let valid_rows = data_lines.iter().all(|row| {
@@ -456,25 +455,47 @@ impl VerifiedManagedDistro<'_> {
 /// Planned arguments for the resolved system `wsl.exe`, excluding the executable.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct ManagedDistroImportPlan {
-    pub verified_source_path: String,
-    pub staged_import_path: String,
-    pub staged_copy_requires_verification: bool,
     pub argv: Vec<String>,
     pub readiness_probe_argv: Vec<String>,
 }
 
+/// Cross-host or staged import plan keeping the verified source archive path
+/// distinct from the Windows import destination path.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct StagedManagedDistroImportPlan {
+    pub verified_source_path: String,
+    pub staged_import_path: String,
+    pub staged_copy_requires_verification: bool,
+    #[serde(flatten)]
+    pub plan: ManagedDistroImportPlan,
+}
+
 /// Only a vacant name can be imported. An existing owned registration also
 /// requires an explicit lifecycle operation before a new import can proceed.
-/// An optional Windows staging path supplies the import argument only. A
-/// separate destination must be verified on Windows before import.
 pub fn plan_managed_distro_import(
+    layout: &ManagedDistroLayout,
+    archive: &VerifiedRootfsArchive<'_>,
+    inventory: &ManagedDistroInventory,
+    marker: Option<&ManagedDistroMetadata>,
+    registration: Option<&ManagedDistroRegistration<'_>>,
+) -> Result<ManagedDistroImportPlan> {
+    Ok(
+        plan_managed_distro_staged_import(layout, archive, None, inventory, marker, registration)?
+            .plan,
+    )
+}
+
+/// Plan an import when the archive is verified locally and optionally staged
+/// to a separate Windows path. A separate destination must be re-verified on
+/// Windows before running `wsl --import`.
+pub fn plan_managed_distro_staged_import(
     layout: &ManagedDistroLayout,
     archive: &VerifiedRootfsArchive<'_>,
     windows_staging_path: Option<&str>,
     inventory: &ManagedDistroInventory,
     marker: Option<&ManagedDistroMetadata>,
     registration: Option<&ManagedDistroRegistration<'_>>,
-) -> Result<ManagedDistroImportPlan> {
+) -> Result<StagedManagedDistroImportPlan> {
     let verified_source_path = archive
         .verified_source_path
         .to_str()
@@ -488,7 +509,7 @@ pub fn plan_managed_distro_import(
         Err(ManagedDistroError::NotRegistered) => {}
         Err(error) => return Err(error),
     }
-    Ok(ManagedDistroImportPlan {
+    let plan = ManagedDistroImportPlan {
         argv: strings(&[
             "--import",
             layout.distro_name(),
@@ -498,9 +519,12 @@ pub fn plan_managed_distro_import(
             "2",
         ]),
         readiness_probe_argv: readiness_probe_argv(layout.distro_name()),
+    };
+    Ok(StagedManagedDistroImportPlan {
         verified_source_path: verified_source_path.to_owned(),
         staged_import_path,
         staged_copy_requires_verification: import_path != verified_source_path,
+        plan,
     })
 }
 
@@ -900,11 +924,14 @@ mod tests {
         let inventory = inventory("* Ubuntu 24.04  Running  2\n");
         let archive_spec = spec();
         let archive = archive_for_planning(ROOTFS_PATH, &archive_spec);
-        let plan =
-            plan_managed_distro_import(&install, &archive, None, &inventory, None, None).unwrap();
-        assert_eq!(plan.verified_source_path, ROOTFS_PATH);
-        assert_eq!(plan.staged_import_path, ROOTFS_PATH);
-        assert!(!plan.staged_copy_requires_verification);
+        let plan = plan_managed_distro_import(&install, &archive, &inventory, None, None).unwrap();
+        let staged =
+            plan_managed_distro_staged_import(&install, &archive, None, &inventory, None, None)
+                .unwrap();
+        assert_eq!(staged.verified_source_path, ROOTFS_PATH);
+        assert_eq!(staged.staged_import_path, ROOTFS_PATH);
+        assert!(!staged.staged_copy_requires_verification);
+        assert_eq!(staged.plan, plan);
         assert_eq!(
             plan.argv,
             [
@@ -933,7 +960,7 @@ mod tests {
         for path in ["--help", r"C:\", "C:/"] {
             let archive = archive_for_planning(path, &archive_spec);
             assert!(matches!(
-                plan_managed_distro_import(&install, &archive, None, &inventory, None, None),
+                plan_managed_distro_import(&install, &archive, &inventory, None, None),
                 Err(ManagedDistroError::InvalidRootfsPath)
             ));
         }
@@ -964,7 +991,6 @@ mod tests {
             plan_managed_distro_import(
                 &install,
                 &archive_for_planning(ROOTFS_PATH, &spec()),
-                None,
                 &list,
                 None,
                 Some(&registration)
@@ -1063,7 +1089,6 @@ mod tests {
             plan_managed_distro_import(
                 &install,
                 &archive_for_planning(ROOTFS_PATH, &spec()),
-                None,
                 &list,
                 Some(&marker),
                 Some(&observed)
@@ -1245,7 +1270,6 @@ mod tests {
             plan_managed_distro_import(
                 &layout,
                 &archive_for_planning(ROOTFS_PATH, &spec),
-                None,
                 &wsl1,
                 Some(&marker),
                 Some(&registration)
@@ -1290,5 +1314,6 @@ mod tests {
             "  NAME   STATE   VERSION\n  mars-runtime  Stopped  2  2\n"
         )
         .is_err());
+        assert!(ManagedDistroInventory::from_wsl_list("Error code 2\n").is_err());
     }
 }

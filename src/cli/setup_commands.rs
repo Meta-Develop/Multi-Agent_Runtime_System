@@ -11,10 +11,11 @@ use crate::wsl_route::{
     self,
     distributions::Distribution,
     managed_distro::{
-        plan_managed_distro_import, valid_inventory_distro_name, validate_managed_distro_name,
-        verify_rootfs_archive_sha256, ManagedDistroImportPlan, ManagedDistroInventory,
-        ManagedDistroLayout, ManagedDistroRootfsSpec, WslOnboardingChecklist, WslOnboardingStatus,
-        WslPrerequisiteProbe, MARS_MANAGED_WSL_DISTRO_NAME,
+        plan_managed_distro_staged_import, valid_inventory_distro_name,
+        validate_managed_distro_name, verify_rootfs_archive_sha256, ManagedDistroInventory,
+        ManagedDistroLayout, ManagedDistroRootfsSpec, StagedManagedDistroImportPlan,
+        WslOnboardingChecklist, WslOnboardingStatus, WslPrerequisiteProbe,
+        MARS_MANAGED_WSL_DISTRO_NAME,
     },
     LaunchOutcome, LaunchOutput, Refusal, RouteRequest, RouteWarning, VerifiedCheckout,
 };
@@ -1050,7 +1051,7 @@ struct DistroPlanReport {
     program: &'static str,
     staged_copy_verification: Option<&'static str>,
     #[serde(flatten)]
-    plan: ManagedDistroImportPlan,
+    plan: StagedManagedDistroImportPlan,
 }
 
 const STAGED_COPY_VERIFICATION: &str =
@@ -1078,7 +1079,7 @@ impl WslDistroPlanArgs {
         let layout = ManagedDistroLayout::new(&self.local_appdata, &self.distro, &install_dir)?;
         let inventory = ManagedDistroInventory::from_distributions(self.existing_distro)?;
         // No marker store is read here, so any existing use of the name refuses.
-        let plan = plan_managed_distro_import(
+        let plan = plan_managed_distro_staged_import(
             &layout,
             &archive,
             self.rootfs_windows_path.as_deref(),
@@ -1115,7 +1116,7 @@ impl DistroPlanReport {
             self.plan.staged_import_path,
             self.install_dir,
             self.program,
-            serde_json::to_string(&self.plan.argv)?
+            serde_json::to_string(&self.plan.plan.argv)?
         );
         if let Some(message) = self.staged_copy_verification {
             output.push('\n');
@@ -1638,7 +1639,7 @@ mod tests {
 
     #[test]
     fn wsl_list_observation_never_claims_ownership() {
-        let header = "  NAME  STATE  VERSION\n";
+        let headers = ["  NAME  STATE  VERSION\n", "  名前  状態  バージョン\n"];
         for (row, expected) in [
             (
                 "  Ubuntu  Running  2\n",
@@ -1649,10 +1650,13 @@ mod tests {
                 WslOnboardingStatus::UnmanagedDistroCollision,
             ),
         ] {
-            for table in [row.to_owned(), format!("{header}{row}")] {
+            for header in headers {
+                let table = format!("{header}{row}");
                 let checklist = checklist_from_list(&table, "mars-runtime");
                 assert_eq!(checklist.managed_distro.unwrap().status, expected);
             }
+            let headerless = checklist_from_list(row, "mars-runtime");
+            assert_eq!(headerless.wsl.status, WslOnboardingStatus::WslProbeFailed);
         }
     }
 
@@ -1667,6 +1671,7 @@ mod tests {
             "unexpected output\n  Ubuntu  Running  2\n",
             "NAME STATE VERSION\nunknown row\n  Ubuntu  Running  2\n",
             "NAME STATE VERSION\n  Ubuntu  Running  2\nunknown row\n",
+            "Error code 2\n",
         ] {
             let checklist = checklist_from_list(table, "mars-runtime");
             assert_eq!(
