@@ -286,6 +286,7 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
         ("CONFIG_VIRTIO_PCI", "virtio_pci", False),
         ("CONFIG_VIRTIO_MMIO", "virtio_mmio", False),
         ("CONFIG_VIRTIO_BLK", "virtio_blk", True),
+        ("CONFIG_VSOCKETS", "vsock", True),
         ("CONFIG_VIRTIO_VSOCKETS", "vmw_vsock_virtio_transport", True),
         ("CONFIG_HW_RANDOM_VIRTIO", "virtio_rng", True),
         ("CONFIG_EXT4_FS", "ext4", True),
@@ -389,6 +390,7 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
       "$rootfs_dir/sbin" \
       "$rootfs_dir/usr/bin" \
       "$rootfs_dir/usr/sbin" \
+      "$rootfs_dir/usr/libexec/mars" \
       "$rootfs_dir/etc/mars" \
       "$rootfs_dir/etc/systemd/system/multi-user.target.wants" \
       "$rootfs_dir/etc/systemd/system/user@.service.d" \
@@ -595,10 +597,123 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     EOF
     ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/systemd/system/mars-guest-preflight.service"
 
+    # Phase 5v-e seed-disk discovery. The seed's /dev/vdX letter is not fixed:
+    # Helper.swift attaches it after the optional scratch and credential disks.
+    # Select the one read-only non-root virtio disk carrying the `MARSSEED`
+    # magic and stage it root-only under /run/mars. No seed disk is a clean
+    # no-op; an ambiguous or oversized seed fails the unit. Full framing,
+    # digest, and schema verification stays with the guest agent.
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/usr/libexec/mars/stage-seed-disk" <<'EOF'
+    #!/bin/sh
+    set -euo pipefail
+    export PATH=${pkgs.coreutils}/bin
+
+    found=""
+    for sys_dev in /sys/block/vd*; do
+      [ -e "$sys_dev" ] || continue
+      name="$(basename "$sys_dev")"
+      [ "$name" != vda ] || continue
+      read_only="$(cat "$sys_dev/ro")"
+      [ "$read_only" = 1 ] || continue
+      magic="$(head -c 8 "/dev/$name" | od -An -tx1 | tr -d ' \n')"
+      [ "$magic" = 4d41525353454544 ] || continue
+      if [ -n "$found" ]; then
+        echo "mars-guest-seed: multiple seed disks ($found, $name); refusing" >&2
+        exit 1
+      fi
+      found="$name"
+    done
+
+    if [ -z "$found" ]; then
+      echo "mars-guest-seed: no seed disk attached; guest agent stays inactive"
+      exit 0
+    fi
+
+    # 1 MiB ceiling (DARWIN_VM_MAX_SEED_DISK_BYTES) in 512-byte sectors.
+    sectors="$(cat "/sys/block/$found/size")"
+    if [ "$sectors" -gt 2048 ]; then
+      echo "mars-guest-seed: seed disk $found exceeds 1 MiB; refusing" >&2
+      exit 1
+    fi
+
+    umask 077
+    cat "/dev/$found" > /run/mars/seed.img.partial
+    mv /run/mars/seed.img.partial /run/mars/seed.img
+    EOF
+    ${pkgs.coreutils}/bin/chmod 0555 "$rootfs_dir/usr/libexec/mars/stage-seed-disk"
+
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/systemd/system/mars-guest-seed.service" <<'EOF'
+    [Unit]
+    Description=MARS Embedded Linux Guest Seed Disk Discovery
+    After=mars-guest-firewall.service
+    Requires=mars-guest-firewall.service
+
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    RuntimeDirectory=mars
+    RuntimeDirectoryMode=0700
+    CapabilityBoundingSet=
+    AmbientCapabilities=
+    NoNewPrivileges=yes
+    PrivateTmp=yes
+    PrivateNetwork=yes
+    DevicePolicy=closed
+    DeviceAllow=block-virtblk r
+    ProtectSystem=strict
+    ProtectHome=yes
+    ProtectKernelTunables=yes
+    ProtectKernelModules=yes
+    ProtectControlGroups=yes
+    RestrictAddressFamilies=AF_UNIX
+    ExecStart=/usr/libexec/mars/stage-seed-disk
+    EOF
+    ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/systemd/system/mars-guest-seed.service"
+
+    # Phase 5v-e guest agent unit. NOT live-qualified: the `darwin-vm-guest`
+    # entrypoint (and its `--seed-disk` flag) is a placeholder until it is wired
+    # in src/cli.rs, so a boot with a seed disk currently leaves this unit
+    # failed. Boots without a seed disk skip it via ConditionPathExists=.
+    # The seed reaches the unprivileged agent only as a systemd credential.
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/systemd/system/mars-guest-agent.service" <<'EOF'
+    [Unit]
+    Description=MARS Embedded Linux Guest Agent
+    After=mars-guest-firewall.service mars-guest-preflight.service user@1000.service mars-guest-seed.service
+    Requires=mars-guest-firewall.service mars-guest-preflight.service mars-guest-seed.service
+    Wants=user@1000.service
+    ConditionPathExists=/run/mars/seed.img
+
+    [Service]
+    Type=exec
+    User=mars
+    Group=mars
+    Environment=XDG_RUNTIME_DIR=/run/user/1000
+    LoadCredential=mars-seed:/run/mars/seed.img
+    CapabilityBoundingSet=
+    AmbientCapabilities=
+    NoNewPrivileges=yes
+    PrivateTmp=yes
+    PrivateDevices=yes
+    ProtectSystem=strict
+    ProtectHome=read-only
+    ProtectKernelTunables=yes
+    ProtectKernelModules=yes
+    ProtectControlGroups=yes
+    RestrictAddressFamilies=AF_UNIX AF_VSOCK
+    SystemCallFilter=@system-service
+    ExecStart=/usr/bin/mars darwin-vm-guest --seed-disk %d/mars-seed
+
+    [Install]
+    WantedBy=multi-user.target
+    EOF
+    ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/systemd/system/mars-guest-agent.service"
+
     ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-firewall.service \
       "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-firewall.service"
     ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-preflight.service \
       "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-preflight.service"
+    ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-agent.service \
+      "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-agent.service"
 
     ${pkgs.coreutils}/bin/cp "$rootfs_dir/etc/mars/firewall.nft" "$out/firewall.nft"
     ${pkgs.coreutils}/bin/chmod 0444 "$out/firewall.nft"
@@ -619,6 +734,9 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
       "$rootfs_dir/etc/mars/firewall-policy.json" \
       "$rootfs_dir/etc/systemd/system/mars-guest-firewall.service" \
       "$rootfs_dir/etc/systemd/system/mars-guest-preflight.service" \
+      "$rootfs_dir/etc/systemd/system/mars-guest-seed.service" \
+      "$rootfs_dir/etc/systemd/system/mars-guest-agent.service" \
+      "$rootfs_dir/usr/libexec/mars/stage-seed-disk" \
       "$rootfs_dir/etc/systemd/system.conf" \
       "$rootfs_dir/etc/systemd/system/user@.service.d/delegate.conf" \
       "$rootfs_dir/etc/systemd/user.conf" \
