@@ -272,7 +272,11 @@ fn ensure_platform_capabilities_supported(pid: libc::pid_t) -> Result<()> {
     let id = libc::id_t::try_from(pidfd.as_raw_fd()).context("pidfd out of range")?;
     classify_self_wait_probe(wait_without_reap(libc::P_PIDFD, id))
         .context("probe waitid on a pidfd")?;
-    std::fs::metadata("/proc/self/stat").context("probe /proc process information")?;
+    classify_pidfd_signal_probe(send_pidfd_signal(pidfd.as_raw_fd(), 0))
+        .context("probe pidfd_send_signal")?;
+    let proc_root = std::path::Path::new("/proc");
+    verify_procfs_mount(proc_root).context("probe the /proc mount")?;
+    verify_proc_namespace(proc_root, pid).context("probe the /proc PID namespace")?;
     Ok(())
 }
 
@@ -347,6 +351,39 @@ fn open_pidfd(pid: libc::pid_t) -> io::Result<std::os::fd::OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// Send `signal` to the process bound to the `pidfd` `fd`. Signal 0 only checks
+/// that signalling is permitted.
+#[cfg(target_os = "linux")]
+fn send_pidfd_signal(fd: libc::c_int, signal: libc::c_int) -> io::Result<()> {
+    // SAFETY: the call takes a descriptor by number, and a null `siginfo_t` is
+    // permitted.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd,
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0_u32,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Every failure to probe `pidfd_send_signal`, including a sandbox denying or
+/// not implementing it, leaves a helper impossible to signal.
+#[cfg(any(target_os = "linux", test))]
+fn classify_pidfd_signal_probe(result: io::Result<()>) -> io::Result<()> {
+    result.map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("pidfd signalling is unavailable: {error}"),
+        )
+    })
+}
+
 #[cfg(target_os = "linux")]
 impl ProcessHandle {
     fn bind(pid: libc::pid_t) -> io::Result<Self> {
@@ -368,20 +405,7 @@ impl ProcessHandle {
     }
 
     fn signal(&self, _pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
-        // SAFETY: the descriptor is open, and a null `siginfo_t` is permitted.
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                self.0.as_raw_fd(),
-                signal,
-                std::ptr::null::<libc::siginfo_t>(),
-                0_u32,
-            )
-        };
-        if result != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        send_pidfd_signal(self.0.as_raw_fd(), signal)
     }
 }
 
@@ -584,22 +608,74 @@ fn has_live_group_members(pgid: libc::pid_t) -> io::Result<bool> {
 /// asynchronous, so `/proc` is consulted; a failed inspection is an error.
 #[cfg(target_os = "linux")]
 fn has_live_group_members(pgid: libc::pid_t) -> io::Result<bool> {
-    // SAFETY: `geteuid` has no preconditions.
-    let own_uid = unsafe { libc::geteuid() };
-    scan_proc_for_live_group_members(std::path::Path::new("/proc"), pgid, pgid, own_uid)
+    // SAFETY: neither call has preconditions.
+    let (self_pid, own_uid) = unsafe { (libc::getpid(), libc::geteuid()) };
+    let proc_root = std::path::Path::new("/proc");
+    verify_procfs_mount(proc_root)?;
+    scan_proc_for_live_group_members(proc_root, pgid, self_pid, pgid, own_uid)
+}
+
+/// Fail unless `path` is on a real procfs mount.
+#[cfg(target_os = "linux")]
+fn verify_procfs_mount(path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // SAFETY: all-zero bytes are a valid `statfs`.
+    let mut info: libc::statfs = unsafe { mem::zeroed() };
+    // SAFETY: `path` is NUL-terminated, and `info` is valid and exclusively
+    // borrowed for the call.
+    if unsafe { libc::statfs(path.as_ptr(), &mut info) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.f_type != libc::PROC_SUPER_MAGIC as _ {
+        return Err(io::Error::other("/proc is not a procfs mount"));
+    }
+    Ok(())
+}
+
+/// Show that `proc_root` numbers processes in this process's PID namespace. Its
+/// `self` link must name `self_pid`; a `/proc` inherited from another namespace
+/// names a different PID, or none.
+#[cfg(any(target_os = "linux", test))]
+fn verify_proc_namespace(proc_root: &std::path::Path, self_pid: libc::pid_t) -> io::Result<()> {
+    let self_link = proc_root.join("self");
+    let mismatch = || io::Error::other("/proc does not match this PID namespace");
+    if std::fs::read_link(&self_link)?.as_os_str() != self_pid.to_string().as_str() {
+        return Err(mismatch());
+    }
+    let stat = std::fs::read(self_link.join("stat"))?;
+    let stat = String::from_utf8_lossy(&stat);
+    let pid = stat
+        .split_once('(')
+        .and_then(|(pid, _)| pid.trim().parse::<libc::pid_t>().ok());
+    if pid != Some(self_pid) || parse_proc_ppid(&stat).is_none() {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+/// The parent PID in a `/proc/<pid>/stat` line. It follows the state, after the
+/// parenthesized command name.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_ppid(stat: &str) -> Option<libc::pid_t> {
+    let (_, fields) = stat.rsplit_once(')')?;
+    fields.split_ascii_whitespace().nth(1)?.parse().ok()
 }
 
 /// `Ok(false)` only after every process under `proc_root` that could belong to
-/// the group was read and none was a live member. The unreaped leader must be
-/// among those read, or the view is incomplete and the scan fails.
+/// the group was read and none was a live member. The unreaped leader, a child of
+/// `self_pid`, must be among those read, or the view is incomplete and the scan
+/// fails.
 #[cfg(any(target_os = "linux", test))]
 fn scan_proc_for_live_group_members(
     proc_root: &std::path::Path,
     leader_pid: libc::pid_t,
+    self_pid: libc::pid_t,
     pgid: libc::pid_t,
     own_uid: u32,
 ) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
+    verify_proc_namespace(proc_root, self_pid)?;
     let leader_name = leader_pid.to_string();
     let mut saw_leader = false;
     for entry in std::fs::read_dir(proc_root)? {
@@ -611,10 +687,12 @@ fn scan_proc_for_live_group_members(
         }
         match std::fs::read(entry.path().join("stat")) {
             Ok(stat) => {
-                if is_live_group_member(&String::from_utf8_lossy(&stat), pgid)? {
+                let stat = String::from_utf8_lossy(&stat);
+                if is_live_group_member(&stat, pgid)? {
                     return Ok(true);
                 }
-                saw_leader |= name == leader_name.as_bytes();
+                saw_leader |=
+                    name == leader_name.as_bytes() && parse_proc_ppid(&stat) == Some(self_pid);
             }
             // The process vanished during the scan.
             Err(error)
@@ -667,6 +745,8 @@ fn verify_linux_child_via_proc(
     pid: libc::pid_t,
     parent_pid: libc::pid_t,
 ) -> io::Result<()> {
+    // First, so that a foreign view cannot report the child as lost.
+    verify_proc_namespace(proc_root, parent_pid)?;
     let lost = || io::Error::from_raw_os_error(libc::ECHILD);
     let stat = match std::fs::read(proc_root.join(pid.to_string()).join("stat")) {
         Ok(stat) => stat,
@@ -678,10 +758,7 @@ fn verify_linux_child_via_proc(
         }
         Err(error) => return Err(error),
     };
-    // The parent follows the state, after the parenthesized command name.
-    let ppid: libc::pid_t = String::from_utf8_lossy(&stat)
-        .rsplit_once(')')
-        .and_then(|(_, fields)| fields.split_ascii_whitespace().nth(1)?.parse().ok())
+    let ppid = parse_proc_ppid(&String::from_utf8_lossy(&stat))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed process stat"))?;
     if parent_pid != ppid {
         return Err(lost());
@@ -700,7 +777,9 @@ fn verify_unbound_child(pid: libc::pid_t) -> io::Result<()> {
 fn verify_unbound_child(pid: libc::pid_t) -> io::Result<()> {
     // SAFETY: `getpid` has no preconditions.
     let parent = unsafe { libc::getpid() };
-    verify_linux_child_via_proc(std::path::Path::new("/proc"), pid, parent)
+    let proc_root = std::path::Path::new("/proc");
+    verify_procfs_mount(proc_root)?;
+    verify_linux_child_via_proc(proc_root, pid, parent)
 }
 
 /// An exited child cannot be told from a running one here without `waitid`.
@@ -2387,13 +2466,15 @@ while True:
     fn linux_proc_child_verification_checks_ppid_and_fails_closed() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
+        fake_proc_self(root, 7)?;
         fs::create_dir(root.join("42"))?;
         let stat = root.join("42/stat");
         for state in ["S", "Z"] {
+            fs::write(&stat, format!("42 (a) b) {state} 8 42 42 0 -1"))?;
+            assert!(verify_linux_child_via_proc(root, 42, 7)
+                .is_err_and(|error| is_ownership_lost(&error)));
             fs::write(&stat, format!("42 (a) b) {state} 7 42 42 0 -1"))?;
             verify_linux_child_via_proc(root, 42, 7)?;
-            assert!(verify_linux_child_via_proc(root, 42, 8)
-                .is_err_and(|error| is_ownership_lost(&error)));
         }
         assert!(
             verify_linux_child_via_proc(root, 43, 7).is_err_and(|error| is_ownership_lost(&error))
@@ -2591,26 +2672,84 @@ while True:
         Ok(())
     }
 
-    /// A `/proc/<pid>/stat` line in process group 7.
+    /// The supervising process in a fake `/proc`.
+    const SUPERVISOR: libc::pid_t = 3;
+
+    /// A `/proc/<pid>/stat` line of a `SUPERVISOR` child in process group 7.
     fn group_stat(pid: u32, state: &str) -> String {
-        format!("{pid} (a) {state} 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5")
+        format!("{pid} (a) {state} {SUPERVISOR} 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5")
+    }
+
+    /// Point `root/self` at `self_pid`, whose entry is outside process group 7.
+    fn fake_proc_self(root: &Path, self_pid: libc::pid_t) -> io::Result<()> {
+        fs::create_dir(root.join(self_pid.to_string()))?;
+        fs::write(
+            root.join(format!("{self_pid}/stat")),
+            format!("{self_pid} (a) S 1 {self_pid} {self_pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5"),
+        )?;
+        std::os::unix::fs::symlink(self_pid.to_string(), root.join("self"))
+    }
+
+    #[test]
+    fn proc_namespace_check_rejects_mismatched_self_symlink() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        assert!(verify_proc_namespace(root, 42).is_err());
+
+        fake_proc_self(root, 42)?;
+        verify_proc_namespace(root, 42)?;
+
+        fs::remove_file(root.join("self"))?;
+        std::os::unix::fs::symlink("99999", root.join("self"))?;
+        fs::create_dir(root.join("99999"))?;
+        fs::write(root.join("99999/stat"), group_stat(42, "S"))?;
+        assert!(verify_proc_namespace(root, 42).is_err());
+        // An unusable view says nothing about who owns a child.
+        assert!(verify_linux_child_via_proc(root, 99999, 42)
+            .is_err_and(|error| !is_ownership_lost(&error)));
+
+        fs::remove_file(root.join("self"))?;
+        std::os::unix::fs::symlink("42", root.join("self"))?;
+        for stat in ["99999 (a) S 1", "42 (truncated", "42 (a) S"] {
+            fs::write(root.join("42/stat"), stat)?;
+            assert!(verify_proc_namespace(root, 42).is_err(), "{stat:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pidfd_signal_probe_rejects_denied_signalling() -> Result<()> {
+        classify_pidfd_signal_probe(Ok(()))?;
+        for errno in [libc::EPERM, libc::ENOSYS, libc::EACCES] {
+            let denied = Err(io::Error::from_raw_os_error(errno));
+            assert!(classify_pidfd_signal_probe(denied).is_err(), "{errno}");
+        }
+        Ok(())
     }
 
     #[test]
     fn proc_group_scan_requires_a_visible_leader() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
-        let scan = |root: &Path| scan_proc_for_live_group_members(root, 7, 7, 501);
+        let scan = |root: &Path| scan_proc_for_live_group_members(root, 7, SUPERVISOR, 7, 501);
         assert!(scan(&root.join("missing")).is_err());
 
         // A vanished process and a non-process entry are both skipped.
+        fake_proc_self(root, SUPERVISOR)?;
         fs::create_dir(root.join("8"))?;
-        fs::create_dir(root.join("self"))?;
+        fs::create_dir(root.join("sys"))?;
         fs::create_dir(root.join("9"))?;
         fs::write(root.join("9/stat"), group_stat(9, "Z"))?;
         assert!(scan(root).is_err_and(|error| error.to_string().contains("leader not visible")));
 
         fs::create_dir(root.join("7"))?;
+        // An unrelated process holding the leader's PID is not the leader.
+        fs::write(
+            root.join("7/stat"),
+            "7 (a) Z 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5",
+        )?;
+        assert!(scan(root).is_err_and(|error| error.to_string().contains("leader not visible")));
+
         fs::write(root.join("7/stat"), group_stat(7, "Z"))?;
         assert!(!scan(root)?);
 
@@ -2628,7 +2767,8 @@ while True:
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         let own_uid = fs::metadata(root)?.uid();
-        let scan = |uid: u32| scan_proc_for_live_group_members(root, 7, 7, uid);
+        let scan = |uid: u32| scan_proc_for_live_group_members(root, 7, SUPERVISOR, 7, uid);
+        fake_proc_self(root, SUPERVISOR)?;
         fs::create_dir(root.join("7"))?;
         fs::write(root.join("7/stat"), group_stat(7, "Z"))?;
         fs::create_dir(root.join("9"))?;
