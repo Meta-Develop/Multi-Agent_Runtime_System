@@ -71,6 +71,40 @@ no Apple, Windows, GPG, or Tauri signing secrets. Adding the workflow does not
 establish a successful CI run or real-Mac acceptance; installation, Keychain
 behavior, and account-authority verification remain open.
 
+## MARS Suite installers
+
+MARS Desktop also ships inside the unified MARS Suite: the desktop app built
+with `src-tauri/tauri.suite.conf.json`, which bundles the `mars` CLI as a
+sidecar. Suite releases follow the `crates/mars/Cargo.toml` version and `vX.Y.Z` tags,
+not the `workbench-vX.Y.Z` tags above.
+
+- `scripts/package-mars-suite.py` stages the version-checked CLI as
+  `src-tauri/binaries/mars-<target-triple>` and runs `tauri build` for the
+  suite (`stage-cli`, `build`, `install-macos`). See
+  [`docs/PACKAGING.md`](../../docs/PACKAGING.md) for every option.
+- `.github/workflows/mars-suite-release.yml` builds macOS (`aarch64` and
+  `x86_64` `.dmg`), Windows (NSIS `-setup.exe`) and Linux (`.deb` and `.rpm`)
+  installers, generates and verifies `SHA256SUMS.txt`, and opens a draft
+  GitHub Release. Only its final job has `contents: write`.
+- On macOS the CLI is `MARS Desktop.app/Contents/MacOS/mars`; on Linux the
+  packages install `/usr/bin/mars`; on Windows `mars.exe` sits beside the app
+  and the per-user installer adds that directory to the user `PATH` (open a
+  new terminal). `install-macos` links `~/.local/bin/mars` to the bundled CLI (an existing
+  standalone `mars` is only replaced with `--replace-existing-cli`). The
+  in-app installer refuses to link a CLI that lives on a mounted DMG or in an
+  App Translocation location; move `MARS Desktop.app` into `/Applications`
+  first. The draft-release job fails closed when tag `vX.Y.Z` already exists on a
+  commit other than the workflow's `GITHUB_SHA`.
+- macOS disk images are signed and notarized only when the optional `APPLE_*`
+  secrets are configured; the Windows installer is always built unsigned
+  (`--no-sign`). Windows signing is follow-up work: it needs a certificate
+  import step plus Tauri signing configuration, because Tauri v2 does not read a
+  bare certificate-thumbprint variable. Unsigned
+  builds need `xattr -cr "/Applications/MARS Desktop.app"` on macOS and the
+  SmartScreen **Run anyway** prompt on Windows. For open-source distribution,
+  unsigned installers with published checksums are acceptable; signing is an
+  upgrade, not a requirement.
+
 ## Planned release steps
 
 Signed release publication and automated draft GitHub Release creation remain

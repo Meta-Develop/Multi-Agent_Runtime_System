@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "externalBin": ["binaries/mars"],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English", "Japanese"],
+        "installerHooks": "windows/nsis-hooks.nsh"
+      }
+    }
+  }
+}
