@@ -369,25 +369,38 @@ fn is_no_distributions_diagnostic(normalized: &str) -> bool {
 }
 
 fn matches_known_no_distributions_body(text: &str) -> bool {
-    if let Some(rest) =
-        text.strip_prefix("windows subsystem for linux has no installed distributions")
-    {
-        let rest = rest.trim_start_matches('.').trim();
-        return rest.is_empty()
-            || rest.starts_with("you can resolve this by installing a distribution")
-            || rest.starts_with("distributions can be installed")
-            || rest.starts_with("to resolve this issue")
-            || rest.starts_with("use 'wsl.exe --list --online'");
-    }
-    if let Some(rest) = text.strip_prefix(
-        "linux 用 windows サブシステムにインストールされているディストリビューションはありません",
-    ) {
-        let rest = rest.trim_start_matches('。').trim();
-        return rest.is_empty()
-            || rest.starts_with("この問題を解決するには")
-            || rest.starts_with("'wsl.exe --list --online'");
-    }
-    false
+    const EN_SENTENCE: &str = "windowssubsystemforlinuxhasnoinstalleddistributions";
+    const JA_SENTENCE: &str =
+        "linux用windowsサブシステムにインストールされているディストリビューションはありません";
+    // Exact official en-US and ja-JP WSL MessageNoDefaultDistro strings with
+    // whitespace/linebreaks removed so both raw output and `format_probe_failure_detail`
+    // (which strips CR/LF and truncates at 256 chars) match strictly without
+    // admitting any trailing non-canonical error text.
+    const CANONICAL_BODIES: &[(&str, &str)] = &[
+        (
+            EN_SENTENCE,
+            "windowssubsystemforlinuxhasnoinstalleddistributions.youcanresolvethisbyinstallingadistributionwiththeinstructionsbelow:use'wsl.exe--list--online'tolistavailabledistributionsand'wsl.exe--install<distro>'toinstall.",
+        ),
+        (
+            EN_SENTENCE,
+            "windowssubsystemforlinuxhasnoinstalleddistributions.distributionscanbeinstalledbyvisitingthemicrosoftstore:https://aka.ms/wslstore",
+        ),
+        (
+            JA_SENTENCE,
+            "linux用windowsサブシステムにインストールされているディストリビューションはありません。この問題を解決するには、以下の手順に従ってディストリビューションをインストールしてください:'wsl.exe--list--online'を使用して利用可能な配布を一覧表示するおよび'wsl.exe--install<distro>'を使用してインストールしてください。",
+        ),
+    ];
+
+    let compact: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect();
+    CANONICAL_BODIES.iter().any(|(min_sentence, canonical)| {
+        compact == *min_sentence
+            || (compact.len() > min_sentence.len()
+                && compact.starts_with(min_sentence)
+                && canonical.starts_with(&compact))
+    })
 }
 
 impl ManagedDistroInventory {
@@ -1475,6 +1488,18 @@ mod tests {
             "Windows Subsystem for Linux has no installed distributions. Access is denied."
         )
         .is_err());
+        assert!(ManagedDistroInventory::from_no_distributions_diagnostic(
+            "Windows Subsystem for Linux has no installed distributions.\nTo resolve this issue, contact your administrator. Access denied."
+        )
+        .is_err());
+        assert!(ManagedDistroInventory::from_no_distributions_diagnostic(
+            "Linux 用 Windows サブシステムにインストールされているディストリビューションはありません。 この問題を解決するには管理者に連絡してください。"
+        )
+        .is_err());
+        assert!(ManagedDistroInventory::from_no_distributions_diagnostic(
+            "Linux 用 Windows サブシステムにインストールされているディストリビューションはありません。\nこの問題を解決するには、以下の手順に従ってディストリビューションをインストールしてください:\n\n'wsl.exe --list --online' を使用して利用可能な配布を一覧表示する\nおよび 'wsl.exe --install <Distro>' を使用してインストールしてください。"
+        )
+        .is_ok());
         assert_eq!(
             WslOnboardingStatus::for_wsl(WslPrerequisiteProbe::Failed(
                 "Windows Subsystem for Linux has no installed distributions. Access is denied."
