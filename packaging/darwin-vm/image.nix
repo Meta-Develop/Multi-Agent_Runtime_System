@@ -601,10 +601,18 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     # Helper.swift attaches it after the optional scratch and credential disks.
     # Select the one read-only non-root virtio disk carrying the `MARSSEED`
     # magic and stage it root-only under /run/mars. No seed disk is a clean
-    # no-op; an ambiguous or oversized seed fails closed. Each candidate is
-    # opened once, and the published bytes are bounded and verified from that
-    # same descriptor. Full framing, digest, and schema verification stays with
-    # the guest agent. The MARS_SEED_* roots exist only for behavioral tests.
+    # no-op; an ambiguous or oversized seed fails closed. Every device open uses
+    # O_NOFOLLOW (`dd iflag=nofollow`), the node's device identity and
+    # read-only state are verified before and after reading, and the published
+    # bytes come from a single bounded open. Full framing, digest, and schema
+    # verification stays with the guest agent. The MARS_SEED_* roots exist only
+    # for behavioral tests.
+    #
+    # Staged size cap: systemd limits a unit's credentials to 1 MiB (1048576
+    # bytes) and counts the credential name, so `LoadCredential=mars-seed:`
+    # needs size + len("mars-seed") <= 1048576. The cap is 255 * 4096 = 1044480
+    # (1044480 + 9 <= 1048576), 4 KiB aligned and well above the largest seed
+    # src/darwin_vm/seed.rs produces (266240 bytes).
     ${pkgs.coreutils}/bin/cat > "$rootfs_dir/usr/libexec/mars/stage-seed-disk" <<'EOF'
     #!/bin/sh
     set -euo pipefail
@@ -627,6 +635,25 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     staged=""
     trap 'rm -f "$partial" "$staged"' EXIT
 
+    # Verify the node itself (never a symlink target) against the kernel's view.
+    verify_node() {
+      [ ! -L "$node" ] || refuse "device node $node is a symlink"
+      if [ "$allow_regular" != 1 ]; then
+        [ -b "$node" ] || refuse "$node is not a block device"
+      fi
+      dev_numbers="$(stat -c '%t:%T' "$node")"
+      actual_dev="$(printf '%d:%d' "0x''${dev_numbers%:*}" "0x''${dev_numbers#*:}")"
+      [ "$actual_dev" = "$(cat "$sys_dev/dev")" ] \
+        || refuse "$node ($actual_dev) does not match $sys_dev/dev"
+      [ "$(cat "$sys_dev/ro")" = 1 ] || refuse "$name is no longer read-only"
+      [ "$(cat "$sys_dev_block/$actual_dev/ro")" = 1 ] \
+        || refuse "device $actual_dev is not read-only"
+    }
+
+    magic_hex() {
+      od -An -tx1 | tr -d ' \n'
+    }
+
     found=""
     for sys_dev in "$sys_block"/vd*; do
       [ -e "$sys_dev" ] || continue
@@ -636,45 +663,27 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
       [ "$read_only" = 1 ] || continue
 
       node="$dev_root/$name"
-      [ ! -L "$node" ] || refuse "device node $node is a symlink"
-      if [ "$allow_regular" != 1 ]; then
-        [ -b "$node" ] || refuse "$node is not a block device"
-      fi
+      verify_node
 
-      partial="$(mktemp "$run_dir/seed.img.partial.XXXXXX")"
-      exec 3< "$node"
-      # Verify what was actually opened, not the name: /sys/dev/block/M:m is
-      # the kernel's view of the exact device backing fd 3.
-      if [ "$allow_regular" != 1 ]; then
-        [ -b /proc/self/fd/3 ] || refuse "opened $node is not a block device"
-      fi
-      dev_numbers="$(stat -L -c '%t:%T' /proc/self/fd/3)"
-      actual_dev="$(printf '%d:%d' "0x''${dev_numbers%:*}" "0x''${dev_numbers#*:}")"
-      [ "$actual_dev" = "$(cat "$sys_dev/dev")" ] \
-        || refuse "opened $node ($actual_dev) does not match $sys_dev/dev"
-      [ "$(cat "$sys_dev/ro")" = 1 ] || refuse "$name is no longer read-only"
-      [ "$(cat "$sys_dev_block/$actual_dev/ro")" = 1 ] \
-        || refuse "opened device $actual_dev is not read-only"
-
-      # bs=1 leaves the descriptor at offset 8 for the bounded read below.
-      dd bs=1 count=8 <&3 > "$partial" 2>/dev/null
-      magic="$(od -An -tx1 "$partial" | tr -d ' \n')"
-      if [ "$magic" != 4d41525353454544 ]; then
-        exec 3<&-
-        rm -f "$partial"
-        continue
-      fi
+      # Probe only the magic so other disks are never copied anywhere.
+      magic="$(dd if="$node" iflag=nofollow bs=8 count=1 2>/dev/null | magic_hex)" \
+        || refuse "cannot read $node without following links"
+      [ "$magic" = 4d41525353454544 ] || continue
       if [ -n "$found" ]; then
         echo "mars-guest-seed: multiple seed disks ($found, $name); refusing" >&2
         exit 1
       fi
 
-      # Read at most 1 MiB + 1 in total (DARWIN_VM_MAX_SEED_DISK_BYTES + 1).
-      head -c 1048569 <&3 >> "$partial"
-      exec 3<&-
+      # One open, at most 256 * 4096 = 1 MiB: enough to detect an oversized disk.
+      partial="$(mktemp "$run_dir/seed.img.partial.XXXXXX")"
+      dd if="$node" of="$partial" iflag=nofollow,fullblock bs=4096 count=256 2>/dev/null \
+        || refuse "cannot read $node without following links"
+      verify_node
+      [ "$(head -c 8 "$partial" | magic_hex)" = 4d41525353454544 ] \
+        || refuse "seed disk $name changed while being read"
       bytes="$(wc -c < "$partial")"
-      if [ "$bytes" -gt 1048576 ]; then
-        echo "mars-guest-seed: seed disk $name exceeds 1 MiB; refusing" >&2
+      if [ "$bytes" -gt 1044480 ]; then
+        echo "mars-guest-seed: seed disk $name exceeds 1020 KiB; refusing" >&2
         exit 1
       fi
       chmod 0400 "$partial"

@@ -17,6 +17,25 @@ IMAGE_NIX = REPO_ROOT / "packaging" / "darwin-vm" / "image.nix"
 SEED_RS = REPO_ROOT / "src" / "darwin_vm" / "seed.rs"
 UNIT_DIR = "$rootfs_dir/etc/systemd/system"
 SEED_SCRIPT = "$rootfs_dir/usr/libexec/mars/stage-seed-disk"
+# systemd caps a unit's credentials at 1 MiB and counts the credential name:
+# 1044480 (255 * 4096) + len("mars-seed") == 1044489 <= 1048576.
+SYSTEMD_CREDENTIAL_LIMIT = 1024 * 1024
+STAGED_SEED_LIMIT = 255 * 4096
+
+
+def _find_gnu_dd() -> "str | None":
+    """The shipped script needs GNU dd (`iflag=nofollow`); BSD dd lacks it."""
+    for name in ("dd", "gdd"):
+        path = shutil.which(name)
+        if path is None:
+            continue
+        version = subprocess.run([path, "--version"], capture_output=True, text=True)
+        if version.returncode == 0 and "coreutils" in version.stdout:
+            return path
+    return None
+
+
+GNU_DD = _find_gnu_dd() if os.name == "posix" else None
 
 
 class DarwinVmImageGuestServiceTests(unittest.TestCase):
@@ -82,29 +101,39 @@ class DarwinVmImageGuestServiceTests(unittest.TestCase):
         self.assertIsNotNone(magic)
         self.assertIn(magic.group(1).encode("ascii").hex(), script)
         self.assertIn("DARWIN_VM_MAX_SEED_DISK_BYTES: u64 = 1024 * 1024;", rust)
-        self.assertIn('[ "$bytes" -gt 1048576 ]', script)
+        self.assertEqual(STAGED_SEED_LIMIT, 1044480)
+        self.assertLessEqual(STAGED_SEED_LIMIT + len("mars-seed"), SYSTEMD_CREDENTIAL_LIMIT)
+        self.assertIn(f'[ "$bytes" -gt {STAGED_SEED_LIMIT} ]', script)
         self.assertIn('[ "$read_only" = 1 ] || continue', script)
         self.assertNotIn("/dev/vdb", script)
 
-    def test_seed_script_verifies_the_opened_device(self) -> None:
+    def test_seed_script_verifies_device_and_never_follows_links(self) -> None:
         script = self._heredoc(SEED_SCRIPT)
-        opened = script.index('exec 3< "$node"')
-        self.assertLess(script.index('[ ! -L "$node" ]'), opened)
-        self.assertLess(script.index('[ -b "$node" ]'), opened)
-        first_read = script.index("<&3")
         for check in (
-            "[ -b /proc/self/fd/3 ]",
-            "stat -L -c '%t:%T' /proc/self/fd/3",
+            '[ ! -L "$node" ]',
+            '[ -b "$node" ]',
+            "stat -c '%t:%T' \"$node\"",
             '[ "$actual_dev" = "$(cat "$sys_dev/dev")" ]',
             '[ "$(cat "$sys_dev/ro")" = 1 ]',
             '[ "$(cat "$sys_dev_block/$actual_dev/ro")" = 1 ]',
         ):
             self.assertIn(check, script)
-            self.assertTrue(opened < script.index(check) < first_read, check)
+        # Every open of the device node is atomic O_NOFOLLOW.
+        opens = [line for line in script.splitlines() if 'if="$node"' in line]
+        self.assertEqual(len(opens), 2)
+        for line in opens:
+            self.assertIn("iflag=nofollow", line)
+        self.assertNotIn('< "$node"', script)
+        # Identity is verified before the first read and again after the copy.
+        calls = [m.start() for m in re.finditer(r"^\s*verify_node$", script, re.MULTILINE)]
+        self.assertEqual(len(calls), 2)
+        self.assertLess(calls[0], script.index('if="$node"'))
+        self.assertGreater(calls[1], script.index('of="$partial"'))
         self.assertIn("MARS_SEED_SYS_DEV_BLOCK:-/sys/dev/block}", script)
         # The test-only waiver must never be set by any shipped unit.
         self.assertNotIn("MARS_SEED_", "\n".join(self._unit("mars-guest-seed.service")))
 
+    @unittest.skipUnless(os.name == "posix", "POSIX shell syntax test requires a POSIX host")
     @unittest.skipIf(shutil.which("bash") is None, "bash not available")
     def test_seed_script_is_valid_shell(self) -> None:
         subprocess.run(
@@ -137,11 +166,12 @@ class DarwinVmImageGuestServiceTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "posix", "POSIX shell behavioral tests require a POSIX host")
 @unittest.skipIf(shutil.which("bash") is None, "bash not available")
+@unittest.skipIf(os.name == "posix" and GNU_DD is None, "GNU dd not available")
 class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
     """Execute the exact stage-seed-disk script against fixture directories."""
 
     MAGIC = b"MARSSEED"
-    LIMIT = 1024 * 1024
+    LIMIT = STAGED_SEED_LIMIT
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -155,24 +185,32 @@ class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
         for directory in (self.sys_block, self.dev, self.run_dir, self.sys_dev_block, stub_bin):
             directory.mkdir()
 
-        # Unprivileged fixtures have no device numbers (and macOS has neither
-        # /proc nor GNU stat), so stub `stat`: it identifies the file actually
-        # open on fd 3 by inode and reports that file's fixture major:minor.
+        (stub_bin / "dd").symlink_to(GNU_DD)
+
+        # Unprivileged fixtures have no device numbers, so stub `stat`: it
+        # identifies the node by inode (without following links) and reports
+        # that file's fixture major:minor. If the swap marker exists, it then
+        # replaces the node with a symlink to simulate a check/open race.
+        self.swap = root / "swap-to-symlink"
         self.numbers = root / "dev-numbers"
         self.numbers.write_text("")
         stub = stub_bin / "stat"
         stub.write_text(
             f"#!{sys.executable}\n"
             "import os, sys\n"
-            "assert sys.argv[1:] == ['-L', '-c', '%t:%T', '/proc/self/fd/3'], sys.argv\n"
-            "inode = str(os.fstat(3).st_ino)\n"
+            "assert sys.argv[1:3] == ['-c', '%t:%T'] and len(sys.argv) == 4, sys.argv\n"
+            "node = sys.argv[3]\n"
+            "inode = str(os.lstat(node).st_ino)\n"
             f"for line in open({str(self.numbers)!r}):\n"
             "    key, value = line.split()\n"
             "    if key == inode:\n"
             "        print(value)\n"
             "        break\n"
             "else:\n"
-            "    sys.exit('unknown inode')\n",
+            "    sys.exit('unknown inode')\n"
+            f"if os.path.exists({str(self.swap)!r}):\n"
+            "    os.rename(node, node + '.moved')\n"
+            "    os.symlink(node + '.moved', node)\n",
             encoding="utf-8",
         )
         stub.chmod(0o755)
@@ -267,17 +305,23 @@ class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
         self._disk("vda", self._seed())
         self._assert_nothing_published()
 
-    def test_exact_limit_succeeds(self) -> None:
+    def test_exact_limit_fits_systemd_credential_accounting(self) -> None:
         self._disk("vdb", self._seed(self.LIMIT))
         self._assert_published(self._seed(self.LIMIT))
+        staged = (self.run_dir / "seed.img").stat().st_size
+        self.assertLessEqual(staged + len("mars-seed"), SYSTEMD_CREDENTIAL_LIMIT)
 
     def test_oversized_candidate_fails_closed(self) -> None:
-        for size in (self.LIMIT + 1, self.LIMIT + 512):
+        self._disk("vdb", self._seed())
+        for size in (self.LIMIT + 1, SYSTEMD_CREDENTIAL_LIMIT, SYSTEMD_CREDENTIAL_LIMIT + 512):
             with self.subTest(size=size):
-                if not (self.sys_block / "vdb").exists():
-                    self._disk("vdb", self._seed(size))
                 (self.dev / "vdb").write_bytes(self._seed(size))
-                self._assert_nothing_published("exceeds 1 MiB")
+                self._assert_nothing_published("exceeds 1020 KiB")
+
+    def test_symlink_swapped_in_after_checks_is_not_followed(self) -> None:
+        self._disk("vdb", self._seed())
+        self.swap.touch()
+        self._assert_nothing_published("without following links")
 
     def test_symlinked_device_node_fails_closed(self) -> None:
         self._disk("vdb", self._seed())
