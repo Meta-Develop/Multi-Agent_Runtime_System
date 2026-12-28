@@ -515,11 +515,22 @@ impl fmt::Debug for UpstreamHttpRequest {
 }
 
 /// A buffered upstream response.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct UpstreamHttpResponse {
     pub status: u16,
     pub headers: Vec<(String, Vec<u8>)>,
     pub body: Vec<u8>,
+}
+
+/// Metadata only: header values and body bytes may carry secrets.
+impl fmt::Debug for UpstreamHttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpstreamHttpResponse")
+            .field("status", &self.status)
+            .field("header_count", &self.headers.len())
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 /// Upstream failure. It deliberately carries no transport-provided text.
@@ -547,6 +558,7 @@ pub trait UpstreamTransport: Send + Sync + 'static {
 #[cfg(unix)]
 pub struct ReqwestUpstreamTransport {
     client: reqwest::blocking::Client,
+    timeout: Duration,
 }
 
 #[cfg(unix)]
@@ -561,7 +573,7 @@ impl ReqwestUpstreamTransport {
             .timeout(timeout)
             .build()
             .context("cannot build the upstream HTTPS client")?;
-        Ok(Self { client })
+        Ok(Self { client, timeout })
     }
 }
 
@@ -572,6 +584,8 @@ impl UpstreamTransport for ReqwestUpstreamTransport {
         request: UpstreamHttpRequest,
     ) -> Result<UpstreamHttpResponse, RelayUpstreamError> {
         use reqwest::header::{HeaderName, HeaderValue};
+        // One deadline spans connecting, sending and reading the whole body.
+        let deadline = Instant::now() + self.timeout;
         let failed = |error: reqwest::Error| {
             if error.is_timeout() {
                 RelayUpstreamError::Timeout
@@ -600,30 +614,53 @@ impl UpstreamTransport for ReqwestUpstreamTransport {
         if !request.body.is_empty() {
             builder = builder.body(request.body);
         }
-        let response = builder.send().map_err(failed)?;
+        let left = remaining(deadline).map_err(|_| RelayUpstreamError::Timeout)?;
+        let response = builder.timeout(left).send().map_err(failed)?;
         let status = response.status().as_u16();
         let headers = response
             .headers()
             .iter()
             .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
             .collect();
-        let mut body = Vec::new();
-        response
-            .take(MAX_RESPONSE_BYTES as u64 + 1)
-            .read_to_end(&mut body)
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::TimedOut => RelayUpstreamError::Timeout,
-                _ => RelayUpstreamError::Transport,
-            })?;
-        if body.len() > MAX_RESPONSE_BYTES {
-            return Err(RelayUpstreamError::ResponseTooLarge);
-        }
+        let body = read_response_body(response, deadline, MAX_RESPONSE_BYTES)?;
         Ok(UpstreamHttpResponse {
             status,
             headers,
             body,
         })
     }
+}
+
+/// Read at most `limit` bytes in bounded chunks, failing once `deadline` passes
+/// so that a trickling upstream cannot extend the exchange.
+#[cfg(any(unix, test))]
+fn read_response_body(
+    reader: impl Read,
+    deadline: Instant,
+    limit: usize,
+) -> Result<Vec<u8>, RelayUpstreamError> {
+    let mut reader = reader.take(limit as u64 + 1);
+    let mut body = Vec::new();
+    let mut chunk = [0_u8; 8 * 1024];
+    loop {
+        let result = reader.read(&mut chunk);
+        if Instant::now() > deadline {
+            return Err(RelayUpstreamError::Timeout);
+        }
+        match result {
+            Ok(0) => break,
+            Ok(count) => body.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                return Err(RelayUpstreamError::Timeout)
+            }
+            Err(_) => return Err(RelayUpstreamError::Transport),
+        }
+    }
+    if body.len() > limit {
+        return Err(RelayUpstreamError::ResponseTooLarge);
+    }
+    Ok(body)
 }
 
 /// Settings for one relay session.
@@ -870,7 +907,8 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
 
 /// Runs on the listener thread, so it must not wait for the peer.
 fn reject_busy(mut stream: TcpStream) {
-    let response = render_error(503);
+    // The request is never read here, so its method is unknown.
+    let response = render_error(503, false);
     if stream
         .set_write_timeout(Some(Duration::from_millis(100)))
         .is_ok()
@@ -882,7 +920,9 @@ fn reject_busy(mut stream: TcpStream) {
 }
 
 fn serve_connection(mut stream: TcpStream, shared: &Shared) {
-    let response = handle_request(&mut stream, shared).unwrap_or_else(render_error);
+    let mut is_head = false;
+    let response = handle_request(&mut stream, shared, &mut is_head)
+        .unwrap_or_else(|status| render_error(status, is_head));
     if write_before(&mut stream, &response, Instant::now() + shared.io_timeout).is_err() {
         return;
     }
@@ -1079,7 +1119,12 @@ fn scrub_request_headers(head: &RequestHead) -> Vec<(String, Vec<u8>)> {
 }
 
 /// Returns the response bytes, or the status of a fixed error response.
-fn handle_request(stream: &mut TcpStream, shared: &Shared) -> Result<Vec<u8>, u16> {
+/// `is_head` is set as soon as the method is known to be `HEAD`.
+fn handle_request(
+    stream: &mut TcpStream,
+    shared: &Shared,
+    is_head: &mut bool,
+) -> Result<Vec<u8>, u16> {
     let deadline = Instant::now() + shared.io_timeout;
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 4096];
@@ -1095,6 +1140,8 @@ fn handle_request(stream: &mut TcpStream, shared: &Shared) -> Result<Vec<u8>, u1
             return Err(400);
         }
         buffer.extend_from_slice(&chunk[..count]);
+        // Read from the request line so that early rejections honor it too.
+        *is_head = buffer.starts_with(b"HEAD ");
     };
     if head_end + 4 > MAX_HEADER_BYTES {
         return Err(431);
@@ -1179,14 +1226,19 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-fn render_error(status: u16) -> Vec<u8> {
+/// `omit_body` answers `HEAD`: same status and headers, no body bytes.
+fn render_error(status: u16, omit_body: bool) -> Vec<u8> {
     let body = format!("{{\"error\":\"{}\"}}", reason(status));
-    format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    let mut output = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         reason(status),
         body.len()
     )
-    .into_bytes()
+    .into_bytes();
+    if !omit_body {
+        output.extend_from_slice(body.as_bytes());
+    }
+    output
 }
 
 fn render_response(
@@ -1195,7 +1247,13 @@ fn render_response(
     secret: &[u8],
 ) -> Result<Vec<u8>, u16> {
     let status = response.status;
+    // An encoded body cannot be inspected for a reflected secret.
+    let encoded = response.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-encoding")
+            && !value.trim_ascii().eq_ignore_ascii_case(b"identity")
+    });
     if !(200..=599).contains(&status)
+        || encoded
         || response.body.len() > MAX_RESPONSE_BYTES
         || contains(&response.body, secret)
     {
@@ -1271,6 +1329,7 @@ mod tests {
     struct Mock {
         seen: Arc<Mutex<Vec<Seen>>>,
         reflect_secret: bool,
+        content_encoding: Option<&'static str>,
         gate: Option<Arc<Mutex<mpsc::Receiver<()>>>>,
     }
 
@@ -1303,16 +1362,20 @@ mod tests {
                 let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
             }
             let header = |n: &str, v: &str| (n.to_owned(), v.as_bytes().to_vec());
+            let mut headers = vec![
+                header("Content-Type", "application/json"),
+                header("X-Request-Id", "abc"),
+                header("Connection", "x-internal"),
+                header("X-Internal", "hidden"),
+                header("Set-Cookie", "session=1"),
+                header("Content-Length", "999"),
+            ];
+            if let Some(encoding) = self.content_encoding {
+                headers.push(header("Content-Encoding", encoding));
+            }
             Ok(UpstreamHttpResponse {
                 status: 201,
-                headers: vec![
-                    header("Content-Type", "application/json"),
-                    header("X-Request-Id", "abc"),
-                    header("Connection", "x-internal"),
-                    header("X-Internal", "hidden"),
-                    header("Set-Cookie", "session=1"),
-                    header("Content-Length", "999"),
-                ],
+                headers,
                 body,
             })
         }
@@ -1623,6 +1686,99 @@ mod tests {
         let response = get(&server, "GET /v1/models", "");
         assert_eq!(status(&response), 502);
         assert!(!response.contains(REAL));
+    }
+
+    #[test]
+    fn non_identity_content_encoding_is_withheld() {
+        for (encoding, expected) in [("gzip", 502), ("identity, gzip", 502), (" Identity ", 201)] {
+            let mock = Mock {
+                content_encoding: Some(encoding),
+                ..Mock::default()
+            };
+            let server = start(config(RelayProviderKind::OpenAi), &mock);
+            let response = get(&server, "GET /v1/models", "");
+            assert_eq!(status(&response), expected, "{encoding}");
+            assert_eq!(response.contains("{\"ok\":true}"), expected == 201);
+            assert_eq!(mock.calls(), 1);
+        }
+    }
+
+    #[test]
+    fn debug_output_is_metadata_only() {
+        let header = vec![("x-header-name".to_owned(), b"header-value".to_vec())];
+        let response = UpstreamHttpResponse {
+            status: 200,
+            headers: header.clone(),
+            body: b"body-bytes".to_vec(),
+        };
+        let request = UpstreamHttpRequest {
+            method: "POST",
+            url: "https://api.openai.com/v1/x?q=url-query".to_owned(),
+            headers: header,
+            auth_header: RelayAuthHeader::AuthorizationBearer,
+            credential: Arc::new(RedactedSecret::new(REAL).unwrap()),
+            body: b"body-bytes".to_vec(),
+        };
+        assert_eq!(
+            format!("{response:?}"),
+            "UpstreamHttpResponse { status: 200, header_count: 1, body_len: 10 }"
+        );
+        let debug = format!("{request:?}");
+        for absent in [REAL, "header-value", "body-bytes", "url-query", "98, 111"] {
+            assert!(!debug.contains(absent), "{absent}");
+        }
+    }
+
+    #[test]
+    fn head_errors_carry_no_body() {
+        let mock = Mock {
+            content_encoding: Some("gzip"),
+            ..Mock::default()
+        };
+        let server = start(config(RelayProviderKind::OpenAi), &mock);
+        let bad_token = send(
+            &server,
+            "HEAD /v1/models HTTP/1.1\r\nAuthorization: Bearer wrong\r\n\r\n",
+        );
+        for (response, expected) in [
+            (bad_token, 401),
+            (get(&server, "HEAD /admin", ""), 403),
+            (get(&server, "HEAD /v1/models", ""), 502),
+            (send(&server, "HEAD /v1/models HTTP/2.0\r\n\r\n"), 505),
+        ] {
+            assert_eq!(status(&response), expected);
+            assert!(response.contains("Content-Length: "), "{response}");
+            assert!(response.ends_with("\r\n\r\n"), "{response}");
+        }
+    }
+
+    #[test]
+    fn response_body_reads_are_bounded_by_size_and_deadline() {
+        struct Trickle;
+        impl Read for Trickle {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                thread::sleep(Duration::from_millis(5));
+                buffer[0] = b'x';
+                Ok(1)
+            }
+        }
+        let later = || Instant::now() + Duration::from_secs(5);
+        assert!(matches!(
+            read_response_body(
+                Trickle,
+                Instant::now() + Duration::from_millis(30),
+                MAX_RESPONSE_BYTES
+            ),
+            Err(RelayUpstreamError::Timeout)
+        ));
+        assert_eq!(
+            read_response_body(&b"1234"[..], later(), 4).unwrap(),
+            b"1234"
+        );
+        assert!(matches!(
+            read_response_body(&b"12345"[..], later(), 4),
+            Err(RelayUpstreamError::ResponseTooLarge)
+        ));
     }
 
     #[test]
