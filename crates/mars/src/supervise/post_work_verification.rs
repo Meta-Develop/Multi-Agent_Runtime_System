@@ -2098,5 +2098,94 @@ impl SegmentWords {
     }
 }
 
+pub(super) fn check_frozen_paths(
+    wave: Option<&contract_first::WaveExecution<'_>>,
+    assignment_id: &str,
+    changed: &[PathBuf],
+) -> Result<()> {
+    if let Some(wave) = wave {
+        contract_first::enforce_read_only(changed, wave.frozen_paths(assignment_id))?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_contract_commands(
+    context: &AssignmentExecutionContext<'_, '_>,
+    preflight: &AssignmentExecutionPreflight<'_>,
+    candidate: Option<&SupervisorCandidateInspection>,
+    report: &mut OrchestratorReviewReport,
+) -> bool {
+    let Some(wave) = context.worktree_creation.contract_wave() else {
+        return true;
+    };
+    if report_failed(report) {
+        return true;
+    }
+    let result = (|| -> Result<()> {
+        let candidate = candidate.context("contract check requires a verified candidate")?;
+        let lease = preflight
+            .worktree_write_lease
+            .as_ref()
+            .context("contract check requires an isolated worktree lease")?;
+        let commands = wave.commands(&preflight.assignment.id)?;
+        let timeout = context.plan.child_timeout_seconds.min(
+            context
+                .budget_ledger
+                .report()?
+                .remaining
+                .max_duration_seconds
+                .unwrap_or(u64::MAX),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout.min(600));
+        let cancellation = preflight.managed_process_cancellation().cancellation();
+        let mut passed = true;
+        for (index, command) in commands.iter().enumerate() {
+            let frozen = wave.frozen_paths(&preflight.assignment.id);
+            if !frozen.is_empty() {
+                contract_first::validate_implementation_check(
+                    command,
+                    frozen,
+                    &preflight.assignment.assigned_paths,
+                    Some(&lease.record().path),
+                )?;
+            }
+            let observation = crate::merge::held_out::run_workspace_contract_check(
+                &lease.record().path,
+                command,
+                deadline,
+                cancellation,
+            );
+            let success =
+                observation.status == crate::merge::held_out::CommandObservationStatus::Passed;
+            passed &= success;
+            report.validation_results.push(ValidationResult {
+                name: format!("contract check {}", index + 1),
+                status: if success {
+                    ReviewStatus::Succeeded
+                } else {
+                    ReviewStatus::Failed
+                },
+                command: command.clone(),
+                message: observation.message,
+            });
+        }
+        ensure!(
+            passed,
+            "one or more contract checks failed or could not be verified"
+        );
+        ensure!(
+            inspect_assignment_candidate(context, preflight)? == *candidate,
+            "candidate changed across contract checks"
+        );
+        Ok(())
+    })();
+    let passed = enforce(result, &preflight.assignment.assigned_paths, report);
+    if !passed {
+        report.next_safe_action =
+            "inspect the failed contract checks or request an approved contract revision".into();
+    }
+    passed
+}
+
 #[cfg(test)]
 mod tests;

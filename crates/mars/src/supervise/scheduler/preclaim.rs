@@ -507,7 +507,15 @@ impl PreclaimAssessmentProvider for DeterministicPreclaimProvider<'_> {
         risk_report: Option<&SemanticRiskReport>,
     ) -> PreclaimAssessment {
         let limited_scope = deterministic_limited_scope(assignment, repo_map);
-        let clear_verification_path = if assignment.role == AgentRole::Researcher {
+        let clear_verification_path = if self
+            .assignment_metadata
+            .contract_check_assignments
+            .contains(&assignment.id)
+            && unique_requested_assignment(requested_assignments, &assignment.id)
+                .is_some_and(|requested| requested.assigned_paths == assignment.assigned_paths)
+        {
+            ViabilityFinding::Yes
+        } else if assignment.role == AgentRole::Researcher {
             if repo_map.is_some_and(|map| {
                 requested_researcher_source_contract(
                     assignment,

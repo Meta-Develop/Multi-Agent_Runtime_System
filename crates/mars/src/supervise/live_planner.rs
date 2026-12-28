@@ -167,6 +167,15 @@ fn plan_and_bind_with_runner(
     model_selector: &ModelSelector<'_>,
     runner: &dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
 ) -> Result<LivePlannerOutcome> {
+    if planning::contract_first_goal_document(launch.goal)?.is_some() {
+        plan_api::supervisor_plan_and_consultant_from_goal_spec(
+            launch.repo,
+            "",
+            launch.goal,
+            None,
+        )?;
+        return Ok(LivePlannerOutcome::Deterministic);
+    }
     let Some(reason) = planning_need(launch.repo, "", launch.goal) else {
         return Ok(LivePlannerOutcome::Deterministic);
     };

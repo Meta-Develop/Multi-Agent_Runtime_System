@@ -875,3 +875,34 @@ Durable project guidance under `.agents/docs`, `.agents/skills`, and
 `.agents/workflows` may appear in repository maps. Local-only agent scratch
 state under `.agents/temp`, `.agents/storage`, and `.agents/live` is excluded
 from repository maps, semantic maps, and task-path proposal helpers.
+
+## Contract-first run state
+
+A validated `contract_first` plan section binds the freeze assignment, frozen
+paths and executable checks for both waves. A finalized pre-work verification
+decision can use these plan-owned commands as the declared verification path.
+Acceptance still requires supervisor-observed execution and an identical
+candidate binding afterward.
+
+`reports/contract-freeze.json` records the primary HEAD, reviewed tree and
+patch binding, frozen commit, and paths. The frozen commit lives in the
+repository object database. Managed implementation branches retain the
+commit through their creation OID and carry a frozen-base binding in the
+authenticated management registry. Ordinary `RunRetirement` removes eligible
+lane branches and registry records, leaving no extra snapshot ref to clean up.
+Dirty or otherwise ineligible lanes retain their branch under the usual
+retirement rules.
+
+Merge preview verifies the worktree is still at its frozen commit and the
+primary HEAD descends from the original base. It requires exact tree entries
+for frozen paths and for paths changed by the lane, then captures a projected
+candidate tree against the current primary HEAD. The normal freshness and
+review checks bind that HEAD, the lane's HEAD and the resulting diff.
+
+An approved revision persists the existing `assignments/plan-revision-<N>.json`
+before dispatch. Upon acceptance, `reports/contract-refreeze-<N>.json` records
+the new tree and the prior freeze as its source base. The registry marks lanes
+from the prior freeze superseded, and merge preview refuses those lanes.
+Their evidence cannot establish publication readiness for the revision.
+The schema contracts are `schemas/contract-first-v1.schema.json` and
+`schemas/contract-freeze-v1.schema.json`.

@@ -1263,6 +1263,8 @@ fn refuse_source_head_execution_base(
         .saturating_add(1);
     let (reason, base) = if creation.primary_base_snapshot().is_some() {
         ("snapshot_not_execution_base", "recorded primary snapshot")
+    } else if creation.contract_wave().is_some() {
+        ("contract_wave_base_changed", "bound contract wave base")
     } else {
         ("source_head_not_execution_base", "authenticated PR head")
     };
@@ -2429,6 +2431,12 @@ fn prepare_assignment_execution_with_claim<'a>(
         _ => None,
     };
     let mut effective_assignment = (*assignment).clone();
+    if let Some(wave) = worktree_creation.contract_wave() {
+        contract_first::enforce_read_only(
+            &effective_assignment.assigned_paths,
+            wave.frozen_paths(&effective_assignment.id),
+        )?;
+    }
     let claim = if let Some(claim) = subordinate_claim {
         if claim.agent_id != effective_assignment.id
             || claim.paths != effective_assignment.assigned_paths
@@ -2583,6 +2591,12 @@ fn prepare_assignment_execution_with_claim<'a>(
     outcome.claim_tokens.push(claim.token);
     outcome.claimed_paths = claim.paths.clone();
     let current_primary_head = current_head_oid(repo)?;
+    if worktree_creation
+        .contract_wave()
+        .is_some_and(|wave| current_primary_head != wave.primary_head)
+    {
+        bail!("primary HEAD moved after binding the contract wave");
+    }
     if let Some(snapshot) = worktree_creation.primary_base_snapshot() {
         crate::worktree::ensure_primary_snapshot_undiverged(repo, snapshot)?;
     }
@@ -2634,7 +2648,8 @@ fn prepare_assignment_execution_with_claim<'a>(
         };
         let create_result = match worktree_creation {
             SupervisorWorktreeCreation::Bound(cleanliness)
-            | SupervisorWorktreeCreation::BoundSourceHead(cleanliness, _) => manager
+            | SupervisorWorktreeCreation::BoundSourceHead(cleanliness, _)
+            | SupervisorWorktreeCreation::ContractWave(cleanliness, _) => manager
                 .create_with_repository_cleanliness_and_incarnation(create_options, cleanliness)
                 .with_context(|| {
                     format!(
@@ -2709,6 +2724,26 @@ fn prepare_assignment_execution_with_claim<'a>(
             branch: "primary_worktree".to_string(),
         },
     };
+    if let Some(wave) = worktree_creation.contract_wave().filter(|wave| {
+        wave.mode_for(&effective_assignment.id) == contract_first::WaveMode::Implementation
+    }) {
+        let lease = worktree_write_lease
+            .as_ref()
+            .context("implementation lane has no write lease")?;
+        if *reused {
+            bail!("contract-first implementation lanes require fresh managed worktrees");
+        }
+        manager.bind_frozen_contract(
+            lease,
+            crate::worktree::FrozenContractBase {
+                run_id: options.run_id.as_str().into(),
+                commit: wave.base.to_string(),
+                primary_head: wave.primary_head.to_string(),
+                paths: wave.frozen_paths(&effective_assignment.id).to_vec(),
+                superseded: false,
+            },
+        )?;
+    }
     if *reused && worktree_write_lease.is_some() {
         let lease = worktree_write_lease
             .as_ref()
@@ -3957,6 +3992,16 @@ fn prepare_child_attempt_with_purpose<'a>(
             &source_inputs,
         )?;
         format!("{attempt_prompt}\n\nOperator-declared read-only source inputs (relative to this managed workspace):\n{}\nInspect these exact files. Hash/visibility receipts prove preparation only, not source inspection or acceptance. Do not infer access to any external path from prose.\n", serde_json::to_string_pretty(&source_inputs)?)
+    };
+    let attempt_prompt = if let Some(wave) = context.worktree_creation.contract_wave() {
+        format!(
+            "{attempt_prompt}\n\nContract wave mode: {:?}. Contract checks: {}. Frozen read-only paths for this lane: {}. If an implementation lane requires a contract change, submit an architecture_conflict or scope_expansion escalation with the affected frozen paths and supporting evidence.",
+            wave.mode_for(&assignment.id),
+            serde_json::to_string(wave.commands(&assignment.id)?)?,
+            serde_json::to_string(wave.frozen_paths(&assignment.id))?,
+        )
+    } else {
+        attempt_prompt
     };
     // The messaging verifier requires this static appendix at the exact end of
     // the manifested prompt, after source context and any retry instructions.
@@ -9785,12 +9830,39 @@ pub(super) fn inspect_assignment_candidate(
     {
         return inspect_fake_simulation_candidate(context.repo, &preflight.assignment, lease);
     }
-    inspect_supervisor_candidate(
+    if let Some(frozen_paths) = context
+        .worktree_creation
+        .contract_wave()
+        .map(|wave| wave.frozen_paths(&preflight.assignment.id))
+        .filter(|paths| !paths.is_empty())
+    {
+        let repository = crate::git_repository::open(&lease.record().path)?;
+        crate::merge::verify_frozen_checkout(&repository, frozen_paths)?;
+    }
+    let inspection = inspect_guarded_supervisor_candidate(
         context.repo,
         &preflight.assignment,
         lease,
         context.worktree_creation.expected_source_head(),
-    )
+        |paths| {
+            post_work_verification::check_frozen_paths(
+                context.worktree_creation.contract_wave(),
+                &preflight.assignment.id,
+                paths,
+            )
+        },
+    )?;
+    if context
+        .worktree_creation
+        .contract_wave()
+        .is_some_and(|wave| {
+            inspection.binding.primary_head.as_deref()
+                != Some(wave.primary_head.to_string().as_str())
+        })
+    {
+        bail!("contract wave candidate is stale relative to its bound primary HEAD");
+    }
+    Ok(inspection)
 }
 
 fn parent_auditor_repair_eligible(
@@ -11275,6 +11347,12 @@ fn execute_supervisor_assignment_inner(
                     &preflight,
                     pre_auditor_candidate.as_ref(),
                     &review_worker_journals,
+                    &mut child_report,
+                );
+                child_gate_terminal |= !post_work_verification::check_contract_commands(
+                    context,
+                    &preflight,
+                    pre_auditor_candidate.as_ref(),
                     &mut child_report,
                 );
                 child_gate_terminal |= !owner_checks::check_candidate(

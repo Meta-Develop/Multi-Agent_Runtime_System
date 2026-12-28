@@ -1,0 +1,91 @@
+{
+  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/contract-first-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "contract_checks": {
+      "items": {
+        "items": {
+          "maxLength": 4096,
+          "type": "string"
+        },
+        "maxItems": 64,
+        "minItems": 1,
+        "prefixItems": [
+          {
+            "maxLength": 4096,
+            "minLength": 1,
+            "pattern": "\\S",
+            "type": "string"
+          }
+        ],
+        "type": "array"
+      },
+      "maxItems": 16,
+      "minItems": 1,
+      "type": "array"
+    },
+    "contract_wave": {
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._-]+$",
+      "type": "string"
+    },
+    "discover_semantic_contracts": {
+      "default": false,
+      "type": "boolean"
+    },
+    "frozen_contract_paths": {
+      "items": {
+        "maxLength": 4096,
+        "minLength": 1,
+        "not": {
+          "pattern": "(^|[\\\\/])\\.\\.([\\\\/]|$)"
+        },
+        "pattern": "^([A-Za-z]($|[^:\\u0000-\\u001F])|[^A-Za-z\\\\/\\u0000-\\u001F])[^\\u0000-\\u001F]*$",
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+    },
+    "parallel_impl_wave": {
+      "additionalProperties": {
+        "items": {
+          "items": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "maxItems": 64,
+          "minItems": 1,
+          "prefixItems": [
+            {
+              "maxLength": 4096,
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            }
+          ],
+          "type": "array"
+        },
+        "maxItems": 16,
+        "minItems": 1,
+        "type": "array"
+      },
+      "minProperties": 2,
+      "propertyNames": {
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9._-]+$",
+        "type": "string"
+      },
+      "type": "object"
+    }
+  },
+  "required": [
+    "contract_wave",
+    "parallel_impl_wave",
+    "frozen_contract_paths",
+    "contract_checks"
+  ],
+  "title": "Contract-first plan section",
+  "type": "object"
+}

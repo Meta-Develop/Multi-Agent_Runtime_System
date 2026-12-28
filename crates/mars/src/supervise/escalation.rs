@@ -681,6 +681,29 @@ pub(super) fn collect_escalation_records_from_orchestrator_reports(
     records.into_values().collect()
 }
 
+impl EscalationProposal {
+    pub(super) fn requests_contract_revision(
+        &self,
+        contract: &super::contract_first::ContractFirst,
+    ) -> bool {
+        self.blocking
+            && self.origin_role == AgentRole::Worker
+            && contract
+                .parallel_impl_wave
+                .contains_key(&self.origin_assignment_id)
+            && matches!(
+                self.kind,
+                EscalationProposalKind::ArchitectureConflict
+                    | EscalationProposalKind::ScopeExpansion
+            )
+            && super::dynamic_replan::validate_contract_revision_scope(
+                &self.suggested_paths,
+                &contract.frozen_contract_paths,
+            )
+            .is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

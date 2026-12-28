@@ -1282,6 +1282,22 @@ fn build_unique_dynamic_o1_id(
     )
 }
 
+pub(super) fn validate_contract_revision_scope(
+    paths: &[PathBuf],
+    frozen: &[PathBuf],
+) -> Result<()> {
+    if paths.is_empty() {
+        bail!("a contract revision requires affected frozen paths");
+    }
+    for path in paths {
+        let path = normalize_repo_relative_path(path)?;
+        if !super::contract_first::path_is_within(&path, frozen) {
+            bail!("contract revision scope escapes frozen_contract_paths");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

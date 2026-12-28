@@ -2184,15 +2184,32 @@ pub(super) fn inspect_supervisor_candidate(
     worktree_write_lease: &ManagedWorktreeWriteLease,
     source_base: Option<Oid>,
 ) -> Result<SupervisorCandidateInspection> {
+    inspect_guarded_supervisor_candidate(
+        repo,
+        assignment,
+        worktree_write_lease,
+        source_base,
+        |_| Ok(()),
+    )
+}
+
+pub(super) fn inspect_guarded_supervisor_candidate(
+    repo: &Path,
+    assignment: &OrchestratorAssignment,
+    worktree_write_lease: &ManagedWorktreeWriteLease,
+    source_base: Option<Oid>,
+    check_paths: impl FnOnce(&[PathBuf]) -> Result<()>,
+) -> Result<SupervisorCandidateInspection> {
     if let Some(base) = source_base {
         // This is source-bound supervisor evidence over B -> C, never an
         // ordinary merge candidate or permission to apply against primary A.
-        let candidate = crate::merge::capture_exact_base_worktree_with_write_lease(
+        let candidate = crate::merge::capture_guarded_exact_base_worktree(
             repo,
             &assignment.id,
             &assignment.assigned_paths,
             worktree_write_lease,
             base,
+            check_paths,
         )?;
         let binding = CandidateValidationBinding {
             version: VALIDATION_BINDING_VERSION,

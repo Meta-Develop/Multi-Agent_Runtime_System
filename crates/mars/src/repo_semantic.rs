@@ -1081,6 +1081,15 @@ fn path_key(path: &Path) -> String {
         .join("/")
 }
 
+/// Resolved imports connect parsed source files across module boundaries.
+pub(crate) fn resolved_file_imports(map: &SemanticRepoMap) -> impl Iterator<Item = (&Path, &Path)> {
+    map.dependencies.iter().filter_map(|edge| {
+        let target = edge.to_file.as_deref()?;
+        (edge.kind == SemanticDependencyKind::Import && edge.from_file != target)
+            .then_some((edge.from_file.as_path(), target))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

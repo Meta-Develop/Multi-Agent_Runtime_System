@@ -1202,6 +1202,50 @@ fn bounded_notes(mut notes: Vec<String>) -> Vec<String> {
     notes
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ContractDependencyHint {
+    #[serde(serialize_with = "serialize_path")]
+    pub(crate) contract_path: PathBuf,
+    pub(crate) consumer_lanes: BTreeSet<String>,
+    pub(crate) provider_lane: Option<String>,
+}
+
+/// Suggest shared imports and direct cross-lane dependencies using the same
+/// resolved repository map as merge analysis. Suggestions carry no claim authority.
+pub(crate) fn contract_dependency_hints(
+    map: &repo_semantic::SemanticRepoMap,
+    lanes: &BTreeMap<String, Vec<PathBuf>>,
+) -> Vec<ContractDependencyHint> {
+    let owner = |path: &Path| {
+        lanes.iter().find_map(|(lane, scope)| {
+            scope
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+                .then_some(lane)
+        })
+    };
+    let mut consumers = BTreeMap::<PathBuf, BTreeSet<String>>::new();
+    for (from, to) in repo_semantic::resolved_file_imports(map) {
+        if let Some(lane) = owner(from).filter(|lane| Some(*lane) != owner(to)) {
+            consumers.entry(to.into()).or_default().insert(lane.clone());
+        }
+    }
+    consumers
+        .into_iter()
+        .filter_map(|(path, consumer_lanes)| {
+            let provider_lane = owner(&path).cloned();
+            (consumer_lanes.len() > 1 || provider_lane.is_some()).then_some(
+                ContractDependencyHint {
+                    contract_path: path,
+                    consumer_lanes,
+                    provider_lane,
+                },
+            )
+        })
+        .take(SEMANTIC_CONFLICT_MAX_PATHS)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -53,6 +53,18 @@ pub(super) fn write_plan_snapshot(
         assignment_metadata,
         plan_metadata,
     )?;
+    if plan_metadata.contract_first.is_some() {
+        write_schema(
+            writer,
+            Path::new("schemas/contract-first-v1.schema.json"),
+            contract_first_schema_value(),
+        )?;
+        write_schema(
+            writer,
+            Path::new("schemas/contract-freeze-v1.schema.json"),
+            contract_freeze_schema_value(),
+        )?;
+    }
     if plan_metadata.operator_pricing.is_some() {
         write_schema(
             writer,
@@ -68,6 +80,95 @@ pub(super) fn write_plan_snapshot(
         ArtifactFileDisposition::PrivateEvidence,
     )
     .with_context(|| format!("failed to write plan snapshot {}", relative.display()))
+}
+
+fn contract_first_schema_value() -> Value {
+    let argv = json!({
+        "type": "array", "minItems": 1, "maxItems": 64,
+        "prefixItems": [{"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "\\S"}],
+        "items": {"type": "string", "maxLength": 4096},
+    });
+    let checks = json!({"type": "array", "minItems": 1, "maxItems": 16, "items": argv});
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/contract-first-v1.schema.json",
+        "title": "Contract-first plan section",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["contract_wave", "parallel_impl_wave", "frozen_contract_paths", "contract_checks"],
+        "properties": {
+            "contract_wave": identifier_schema_value(),
+            "parallel_impl_wave": {
+                "type": "object", "minProperties": 2,
+                "propertyNames": identifier_schema_value(),
+                "additionalProperties": checks,
+            },
+            "frozen_contract_paths": {
+                "type": "array", "minItems": 1, "uniqueItems": true,
+                "items": repository_relative_path_schema_value(),
+            },
+            "contract_checks": checks,
+            "discover_semantic_contracts": {"type": "boolean", "default": false},
+        },
+    })
+}
+
+fn contract_freeze_schema_value() -> Value {
+    let oid = json!({"type": "string", "pattern": "^[0-9a-f]{40}$"});
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/contract-freeze-v1.schema.json",
+        "title": "Authenticated contract freeze receipt",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "version", "assignment_id", "primary_head", "source_base", "frozen_base",
+            "candidate_tree", "candidate_binding", "frozen_contract_paths",
+        ],
+        "properties": {
+            "version": {"const": 1},
+            "assignment_id": identifier_schema_value(),
+            "primary_head": oid,
+            "source_base": oid,
+            "frozen_base": oid,
+            "candidate_tree": oid,
+            "candidate_binding": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["version", "agent_id", "primary_head", "agent_head", "merge_base", "diff_oid"],
+                "properties": {
+                    "version": {"const": 1},
+                    "agent_id": identifier_schema_value(),
+                    "primary_head": oid,
+                    "agent_head": oid,
+                    "merge_base": {"anyOf": [oid, {"type": "null"}]},
+                    "diff_oid": oid,
+                }
+            },
+            "frozen_contract_paths": {
+                "type": "array", "minItems": 1, "uniqueItems": true,
+                "items": repository_relative_path_schema_value(),
+            }
+        },
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn contract_first_schema_artifacts_match() -> Result<()> {
+    for (schema, checked_in) in [
+        (
+            contract_first_schema_value(),
+            include_str!("../../../../schemas/contract-first-v1.schema.json"),
+        ),
+        (
+            contract_freeze_schema_value(),
+            include_str!("../../../../schemas/contract-freeze-v1.schema.json"),
+        ),
+    ] {
+        assert_eq!(schema, serde_json::from_str::<Value>(checked_in)?);
+    }
+    Ok(())
 }
 
 pub(super) fn operator_pricing_plan_schema_value() -> serde_json::Value {
