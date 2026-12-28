@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -761,6 +761,8 @@ struct Shared {
     shutdown: AtomicBool,
     /// Sockets of in-flight connections; its size is the concurrency count.
     active: Mutex<HashMap<u64, TcpStream>>,
+    /// Workers that still hold this state; shutdown waits for zero.
+    in_flight: Arc<AtomicUsize>,
 }
 
 impl Shared {
@@ -778,11 +780,32 @@ impl Shared {
 struct Slot {
     shared: Arc<Shared>,
     id: u64,
+    /// Declared after `shared` so that it is dropped after that reference.
+    _in_flight: InFlight,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
+        if thread::panicking() {
+            tracing::warn!("credential relay worker panicked");
+        }
         self.shared.active().remove(&self.id);
+    }
+}
+
+/// Counts one worker for as long as it lives.
+struct InFlight(Arc<AtomicUsize>);
+
+impl InFlight {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -843,6 +866,7 @@ impl CredentialRelayServer {
             transport: Box::new(transport),
             shutdown: AtomicBool::new(false),
             active: Mutex::new(HashMap::new()),
+            in_flight: Arc::new(AtomicUsize::new(0)),
         });
         let accept_shared = Arc::clone(&shared);
         let listener = thread::Builder::new()
@@ -878,10 +902,11 @@ impl CredentialRelayServer {
         GuestRelayEnvSpec::for_provider(provider, guest_base_url, &self.shared.token)
     }
 
-    /// Stop accepting, sever open connections and join the threads.
+    /// Stop accepting, sever open connections and join the listener thread.
     ///
-    /// A transport that outlives the grace period is detached rather than
-    /// awaited; its client socket is already closed.
+    /// Connection workers are awaited for at most the grace period and never
+    /// joined. One that outlives it is detached; its client socket is already
+    /// closed.
     pub fn shutdown(mut self) {
         self.stop();
     }
@@ -904,7 +929,6 @@ impl Drop for CredentialRelayServer {
 }
 
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
     let mut next_id = 0_u64;
     while !shared.shutdown.load(Ordering::Acquire) {
         let stream = match listener.accept() {
@@ -926,7 +950,6 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
         }
         let id = next_id;
         next_id += 1;
-        workers.retain(|worker| !worker.is_finished());
         let Ok(tracked) = stream.try_clone() else {
             continue;
         };
@@ -942,17 +965,20 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
         let slot = Slot {
             shared: Arc::clone(&shared),
             id,
+            _in_flight: InFlight::enter(&shared.in_flight),
         };
         // On spawn failure the closure is dropped, releasing the slot and socket.
-        match thread::Builder::new()
+        // On success the handle is dropped, detaching the worker: `join` can block
+        // in thread-local destructors and so cannot be bounded.
+        let spawned = thread::Builder::new()
             .name("credential-relay-conn".to_owned())
             .spawn(move || {
                 // Move the whole guard so the slot lives as long as the worker.
                 let slot = slot;
                 serve_connection(stream, &slot.shared);
-            }) {
-            Ok(worker) => workers.push(worker),
-            Err(_) => tracing::warn!("cannot start a credential relay worker"),
+            });
+        if spawned.is_err() {
+            tracing::warn!("cannot start a credential relay worker");
         }
     }
     drop(listener);
@@ -961,13 +987,8 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
         let _ = stream.shutdown(Shutdown::Both);
     }
     let deadline = Instant::now() + SHUTDOWN_GRACE;
-    for worker in workers {
-        while !worker.is_finished() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        if worker.is_finished() && worker.join().is_err() {
-            tracing::warn!("credential relay worker panicked");
-        }
+    while shared.in_flight.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -1047,6 +1068,7 @@ fn read_status(error: &io::Error) -> u16 {
 struct RequestHead {
     method: &'static str,
     target: String,
+    is_http_1_1: bool,
     /// Lowercased names with trimmed values.
     headers: Vec<(String, String)>,
 }
@@ -1088,9 +1110,11 @@ fn parse_head(block: &[u8]) -> Result<RequestHead, u16> {
         .into_iter()
         .find(|allowed| *allowed == method)
         .ok_or(405_u16)?;
-    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
-        return Err(505);
-    }
+    let is_http_1_1 = match version {
+        "HTTP/1.1" => true,
+        "HTTP/1.0" => false,
+        _ => return Err(505),
+    };
     let headers = lines
         .map(|line| {
             let (name, value) = line.split_once(':').ok_or(400_u16)?;
@@ -1106,6 +1130,7 @@ fn parse_head(block: &[u8]) -> Result<RequestHead, u16> {
     let head = RequestHead {
         method,
         target: target.to_owned(),
+        is_http_1_1,
         headers,
     };
     // RFC 9112 section 3.2: exactly one valid `Host` for HTTP/1.1.
@@ -1116,7 +1141,7 @@ fn parse_head(block: &[u8]) -> Result<RequestHead, u16> {
         }
         host_count += 1;
     }
-    if host_count > 1 || (version == "HTTP/1.1" && host_count == 0) {
+    if host_count > 1 || (is_http_1_1 && host_count == 0) {
         return Err(400);
     }
     Ok(head)
@@ -1269,7 +1294,11 @@ fn handle_request(
         if !expectation.eq_ignore_ascii_case("100-continue") || expectations.next().is_some() {
             return Err(417);
         }
-        write_before(stream, b"HTTP/1.1 100 Continue\r\n\r\n", deadline).map_err(|_| 400_u16)?;
+        // RFC 9110 section 10.1.1: ignore the expectation from HTTP/1.0.
+        if head.is_http_1_1 {
+            write_before(stream, b"HTTP/1.1 100 Continue\r\n\r\n", deadline)
+                .map_err(|_| 400_u16)?;
+        }
     }
     while body.len() < length {
         let wanted = chunk.len().min(length - body.len());
@@ -1398,8 +1427,11 @@ fn render_response(
         output.extend_from_slice(b"\r\n");
     }
     let bodiless = method == "HEAD" || matches!(status, 204 | 304);
-    // A HEAD response describes the length of the corresponding GET body.
-    let length = if method == "HEAD" {
+    // RFC 9110 section 8.6: never on 1xx or 204. Otherwise a HEAD response
+    // describes the length of the corresponding GET body.
+    let length = if matches!(status, 100..=199 | 204) {
+        None
+    } else if method == "HEAD" {
         head_length
     } else {
         (!bodiless).then_some(response.body.len() as u64)
@@ -1435,6 +1467,7 @@ mod tests {
         seen: Arc<Mutex<Vec<Seen>>>,
         reflect_secret: bool,
         content_encoding: Option<&'static str>,
+        status: Option<u16>,
         gate: Option<Arc<Mutex<mpsc::Receiver<()>>>>,
     }
 
@@ -1479,7 +1512,7 @@ mod tests {
                 headers.push(header("Content-Encoding", encoding));
             }
             Ok(UpstreamHttpResponse {
-                status: 201,
+                status: self.status.unwrap_or(201),
                 headers,
                 body,
             })
@@ -2008,6 +2041,41 @@ mod tests {
     }
 
     #[test]
+    fn http_1_0_expect_continue_is_ignored() {
+        let mock = Mock::default();
+        let server = start(config(RelayProviderKind::OpenAi), &mock);
+        let response = send(
+            &server,
+            &format!(
+                "POST /v1/x HTTP/1.0\r\nAuthorization: Bearer {}\r\n\
+                 Expect: 100-continue\r\nContent-Length: 2\r\n\r\nhi",
+                token()
+            ),
+        );
+        assert_eq!(status(&response), 201, "{response}");
+        assert!(!response.contains("100 Continue"), "{response}");
+        assert_eq!(mock.seen.lock().unwrap()[0].body, b"hi");
+    }
+
+    #[test]
+    fn no_content_responses_omit_content_length() {
+        let mock = Mock {
+            status: Some(204),
+            ..Mock::default()
+        };
+        let server = start(config(RelayProviderKind::OpenAi), &mock);
+        for line in ["HEAD /v1/models", "GET /v1/models"] {
+            let response = get(&server, line, "");
+            assert_eq!(status(&response), 204, "{line}");
+            assert!(
+                !response.to_ascii_lowercase().contains("content-length"),
+                "{line} {response}"
+            );
+            assert!(response.ends_with("\r\n\r\n"), "{line} {response}");
+        }
+    }
+
+    #[test]
     fn concurrency_is_bounded() {
         let (release, gate) = mpsc::channel();
         let mock = Mock {
@@ -2121,6 +2189,16 @@ mod tests {
         }
     }
 
+    /// Releases a `BlockingTransport` even if the test panics.
+    struct ReleaseOnDrop(mpsc::Sender<()>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            // The receiver is gone if the transport was already dropped.
+            let _ = self.0.send(());
+        }
+    }
+
     #[test]
     fn drop_stops_the_listener_and_rejects_new_connections() {
         let mock = Mock::default();
@@ -2159,6 +2237,7 @@ mod tests {
     fn shutdown_detaches_a_worker_stuck_in_the_transport() {
         let (entered, in_transport) = mpsc::channel();
         let (release, gate) = mpsc::channel();
+        let release = ReleaseOnDrop(release);
         let (dropped, transport_dropped) = mpsc::channel();
         let server = CredentialRelayServer::start_with_token(
             config(RelayProviderKind::OpenAi),
@@ -2179,11 +2258,18 @@ mod tests {
         .unwrap();
         in_transport.recv_timeout(Duration::from_secs(5)).unwrap();
 
+        // Shut down on a helper thread so that a hang fails instead of stalling.
+        let (done, finished) = mpsc::channel();
         let began = Instant::now();
-        server.shutdown();
-        let elapsed = began.elapsed();
-        assert!(elapsed >= SHUTDOWN_GRACE);
-        assert!(elapsed < SHUTDOWN_GRACE + Duration::from_secs(5));
+        let stopper = thread::spawn(move || {
+            server.shutdown();
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(SHUTDOWN_GRACE + Duration::from_secs(2))
+            .unwrap();
+        assert!(began.elapsed() >= SHUTDOWN_GRACE);
+        stopper.join().unwrap();
         // The client is severed even though its worker is still blocked.
         match client.read(&mut [0_u8; 1]) {
             Ok(count) => assert_eq!(count, 0),
@@ -2194,7 +2280,7 @@ mod tests {
         }
         assert!(transport_dropped.try_recv().is_err());
 
-        release.send(()).unwrap();
+        drop(release);
         let panicked = transport_dropped
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
