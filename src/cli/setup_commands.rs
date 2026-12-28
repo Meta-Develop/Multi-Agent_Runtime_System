@@ -1610,6 +1610,16 @@ mod tests {
             value["managed_distro"]["status"],
             "managed_distro_not_provisioned"
         );
+        let (value, _) = onboard_json(&[
+            "--probe-error",
+            "Linux 用 Windows サブシステムにインストールされているディストリビューションはありません。",
+            "--json",
+        ]);
+        assert_eq!(value["wsl"]["status"], "wsl_installed");
+        assert_eq!(
+            value["managed_distro"]["status"],
+            "managed_distro_not_provisioned"
+        );
 
         let (text, _) = onboard(&["--probe-error", "0x80370102"]).render().unwrap();
         assert!(text.starts_with("WSL: virtualization_blocked\n"), "{text}");

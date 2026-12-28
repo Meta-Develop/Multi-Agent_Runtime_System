@@ -318,14 +318,30 @@ pub(crate) fn valid_inventory_distro_name(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control)
 }
 
-fn is_no_distributions_diagnostic(lower: &str) -> bool {
+fn strip_probe_exit_prefix(normalized: &str) -> &str {
+    let trimmed = normalized.trim();
+    if let Some(rest) = trimmed.strip_prefix("wsl probe exited with status ") {
+        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 {
+            if let Some(after_code) = rest[digits..].strip_prefix(':') {
+                return after_code.trim();
+            }
+        }
+    }
+    trimmed
+}
+
+fn is_no_distributions_diagnostic(normalized: &str) -> bool {
+    let body = strip_probe_exit_prefix(normalized);
     [
+        "windows subsystem for linux has no installed distributions",
+        "linux 用 windows サブシステムにインストールされているディストリビューションはありません",
+        "wsl/wsl_e_default_distro_not_found",
         "wsl_e_default_distro_not_found",
         "no installed distributions",
-        "has no installed distribution",
     ]
     .iter()
-    .any(|needle| lower.contains(needle))
+    .any(|prefix| body.starts_with(prefix))
 }
 
 impl ManagedDistroInventory {
@@ -1377,6 +1393,27 @@ mod tests {
             "0x8007019e: no installed distributions"
         )
         .is_err());
+        assert!(ManagedDistroInventory::from_no_distributions_diagnostic(
+            "Access denied; cannot confirm no installed distributions"
+        )
+        .is_err());
+        let jp_empty = ManagedDistroInventory::from_no_distributions_diagnostic(
+            "Linux 用 Windows サブシステムにインストールされているディストリビューションはありません。\n",
+        )
+        .unwrap();
+        assert!(jp_empty.installed.is_empty());
+        assert_eq!(
+            WslOnboardingStatus::for_wsl(WslPrerequisiteProbe::Failed(
+                "Linux 用 Windows サブシステムにインストールされているディストリビューションはありません。"
+            )),
+            WslOnboardingStatus::WslInstalled
+        );
+        assert_eq!(
+            WslOnboardingStatus::for_wsl(WslPrerequisiteProbe::Failed(
+                "Access denied; cannot confirm no installed distributions"
+            )),
+            WslOnboardingStatus::WslProbeFailed
+        );
         for state in ["Exporting", "Compacting"] {
             let table = format!("  NAME   STATE   VERSION\n  Ubuntu  {state}  2\n");
             assert_eq!(
