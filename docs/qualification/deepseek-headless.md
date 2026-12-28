@@ -22,7 +22,7 @@ Node >= 22.19 installation note does not override it. The
 [pinned npm manifest](https://unpkg.com/@deepseek-ai/dsh@0.2.2-alpha.3/package.json),
 [headless command source](https://unpkg.com/@deepseek-ai/dsh-headless@0.2.2-alpha.3/lib/startup.js),
 [headless contract](https://unpkg.com/@deepseek-ai/dsh-headless@0.2.2-alpha.3/README.md)
-and local [published-source receipt](../../src/runtime_adapter/fixtures/deepseek/published-contract.json)
+and local [published-source receipt](../../crates/mars/src/runtime_adapter/fixtures/deepseek/published-contract.json)
 describe the offline protocol. They are not installed-version/help or live receipts.
 
 This runtime supports read-only Researcher work and a separate, explicitly

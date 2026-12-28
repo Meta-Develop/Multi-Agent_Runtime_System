@@ -2,10 +2,10 @@
 
 Status: prepared; real supplied-source review is unproven. Follow the
 [shared preparation and evidence contract](README.md). The
-[fixture](../../examples/supervise/qualification-researcher-source-input.json)
+[fixture](../examples/supervise/qualification-researcher-source-input.json)
 uses one non-delegating read-only Researcher on `gpt-6.1-sol` / `xhigh` and
 independent default review lenses. It declares exactly one nonempty snapshot
-file, [source-packet.md](../../examples/supervise/qualification-data/source-packet.md),
+file, [source-packet.md](../examples/supervise/qualification-data/source-packet.md),
 SHA256 `1cfe51c5e96a38d3dabe431faf3b50e34b2512221c585e80d3b313cd3a87f53e`.
 Its flawed ledger proposal gives the review concrete source observations and
 counterexamples; it is not an empty diff or a receipt-only exercise.
@@ -21,12 +21,12 @@ visibility, or refresh the hash to excuse drift. The outer/inner profile probes
 and release-time identity/hash revalidation must succeed before provider release.
 
 ```bash
-fixture=examples/supervise/qualification-researcher-source-input.json
+fixture=docs/examples/supervise/qualification-researcher-source-input.json
 run_id=qualification-researcher-source-01
 printf '%s  %s\n' \
   1cfe51c5e96a38d3dabe431faf3b50e34b2512221c585e80d3b313cd3a87f53e \
-  examples/supervise/qualification-data/source-packet.md | sha256sum --check || exit 1
-git ls-files --error-unmatch examples/supervise/qualification-data/source-packet.md || exit 1
+  docs/examples/supervise/qualification-data/source-packet.md | sha256sum --check || exit 1
+git ls-files --error-unmatch docs/examples/supervise/qualification-data/source-packet.md || exit 1
 sha256sum "$fixture" > "$OUT/fixture-sha256.txt"
 "$mars" plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
 if timeout --signal=TERM --kill-after=30s 5400 systemd-run --user --scope --quiet -p Delegate=yes \
@@ -91,7 +91,7 @@ Required acceptance evidence:
 - Authentic contained read commands and results that inspect the actual packet.
   For Codex, each `commands_run[].command` is a one-element array holding the exact
   command submitted to the tool, for example
-  `["nl -ba examples/supervise/qualification-data/source-packet.md"]`.
+  `["nl -ba docs/examples/supervise/qualification-data/source-packet.md"]`.
   MARS decodes exactly one literal `/bin/bash -lc` or `/bin/bash -c` wrapper from
   the native event; the submitted string is compared byte-for-byte, without
   normalizing whitespace, quoting or nested shells. Unknown/malformed wrappers

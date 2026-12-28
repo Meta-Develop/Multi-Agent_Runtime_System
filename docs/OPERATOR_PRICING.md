@@ -11,7 +11,7 @@ including catalog zeros, as unavailable cost. Reports and economic comparison
 keep complete token usage separate from complete priced cost.
 
 Copy the fields from
-[`operator-pricing.template.json`](../examples/supervise/operator-pricing.template.json)
+[`operator-pricing.template.json`](examples/supervise/operator-pricing.template.json)
 into an authored supervisor plan. This is a field fragment, not a complete
 execution plan. Its rate strings are **synthetic placeholders, not real rates**.
 The template deliberately fails both rate deserialization and the

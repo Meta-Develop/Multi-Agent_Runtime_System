@@ -146,7 +146,7 @@ class SuiteReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("--no-sign", job)
         self.assertIn('if [[ -z "${APPLE_SIGNING_IDENTITY:-}" ]]', job)
         self.assertIn("hdiutil verify", job)
-        self.assertIn("LICENSE account-manager/NOTICE", job)
+        self.assertIn("LICENSE apps/desktop/NOTICE", job)
         self.assertIn("generate-checksums", job)
         self.assertIn("verify-checksums", job)
         self.assertIn("name: suite-stage-macos-${{ matrix.arch }}", job)
@@ -257,8 +257,8 @@ class SuiteReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
-NSIS_HOOKS = ROOT / "account-manager/src-tauri/windows/nsis-hooks.nsh"
-CLI_INSTALL_RS = ROOT / "account-manager/src-tauri/src/cli_install.rs"
+NSIS_HOOKS = ROOT / "apps/desktop/src-tauri/windows/nsis-hooks.nsh"
+CLI_INSTALL_RS = ROOT / "apps/desktop/src-tauri/src/cli_install.rs"
 # Longest plausible $SYSDIR, so the check does not depend on a stock C:\Windows.
 LONG_SYSDIR = "C:\\Windows\\SysWOW64" + "x" * 40
 NSIS_LIMIT = 1024

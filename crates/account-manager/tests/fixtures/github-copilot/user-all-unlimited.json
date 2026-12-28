@@ -1,0 +1,9 @@
+{
+  "copilot_plan": "enterprise",
+  "quota_reset_date_utc": "2027-01-01T00:00:00Z",
+  "quota_snapshots": {
+    "chat": { "unlimited": true, "percent_remaining": 100.0 },
+    "completions": { "unlimited": true, "percent_remaining": 100.0 },
+    "premium_interactions": { "unlimited": true, "percent_remaining": 100.0 }
+  }
+}

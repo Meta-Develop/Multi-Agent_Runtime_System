@@ -70,14 +70,14 @@ jobs:
       - name: Install supported Node runtime
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version-file: scope-ui/package.json
+          node-version-file: apps/scope-ui/package.json
           package-manager-cache: false
 
       - name: Test Scope UI
-        run: npm --prefix scope-ui test
+        run: npm --prefix apps/scope-ui test
 
       - name: Verify embedded Scope UI matches sources
-        run: npm --prefix scope-ui run check:embedded
+        run: npm --prefix apps/scope-ui run check:embedded
 
   linux-library:
     name: Linux library tests (${{ matrix.shard }})
@@ -181,7 +181,7 @@ jobs:
           assert command("git", "rev-parse", "HEAD") == revision
           assert not command("git", "status", "--porcelain")
           assert digest(pathlib.Path("flake.lock")) == expected["lock_sha256"]
-          assert digest(pathlib.Path("src/bin/mars.rs")) == expected["main_entry_sha256"]
+          assert digest(pathlib.Path("crates/mars/src/bin/mars.rs")) == expected["main_entry_sha256"]
           nix = "/nix/var/nix/profiles/default/bin/"
           clean = {"HOME": str(lane / "home"), "PATH": nix + ":/usr/bin:/bin", "NIX_REMOTE": "daemon"}
           assert subprocess.check_output([nix + "nix", "--version"], env=clean, text=True).strip() == "nix (Nix) 2.35.2"
@@ -463,7 +463,7 @@ jobs:
           assert command("git", "rev-parse", "HEAD") == revision
           assert not command("git", "status", "--porcelain")
           assert digest(pathlib.Path("flake.lock")) == expected["lock_sha256"]
-          assert digest(pathlib.Path("src/bin/mars.rs")) == expected["main_entry_sha256"]
+          assert digest(pathlib.Path("crates/mars/src/bin/mars.rs")) == expected["main_entry_sha256"]
           nix = "/nix/var/nix/profiles/default/bin/"
           clean = {"HOME": str(lane / "home"), "PATH": nix + ":/usr/bin:/bin", "NIX_REMOTE": "daemon"}
           assert subprocess.check_output([nix + "nix", "--version"], env=clean, text=True).strip() == "nix (Nix) 2.35.2"
@@ -682,7 +682,7 @@ jobs:
           cargo test --locked --test first_run_lifecycle
           cargo test --locked -p coding-agent-manager --test vm_cam_bridge
           python3 -B -m unittest discover -s scripts/tests -p 'test_mars_macos_*.py'
-          python3 -B src/macos_vm_bridge/test_guest_candidate.py
+          python3 -B crates/mars/src/macos_vm_bridge/test_guest_candidate.py
 
       - name: Compile and ad-hoc sign Darwin VM Swift helper (no-boot preflight only)
         if: matrix.os == 'macos-latest'
