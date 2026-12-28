@@ -168,6 +168,7 @@ impl CredentialStore for FakeStore {
 
 struct Fixture {
     _root: tempfile::TempDir,
+    #[cfg_attr(not(unix), allow(dead_code))]
     root: PathBuf,
     user_home: PathBuf,
     data_dir: PathBuf,

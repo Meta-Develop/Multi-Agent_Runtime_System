@@ -1861,6 +1861,12 @@ mod account_admission_tests {
             "native lease must hold selected account through drain"
         );
         registry.select_complete_revision(CODEX_CLI_PROVIDER_ID, "other-account", None)?;
+        // The default Auto policy would legitimately promote the frozen account;
+        // pin the provider so the switch is an explicit operator selection.
+        let mut policies = coding_agent_manager_lib::account_selection::SelectionPolicyStore::load(
+            dirs.data_dir(),
+        )?;
+        policies.set_pinned(CODEX_CLI_PROVIDER_ID, "other-account")?;
         auth.verify_source_unchanged()?;
         drop(auth);
         let mut next = None;
@@ -1875,6 +1881,7 @@ mod account_admission_tests {
             "a new account selection cannot reuse the frozen peer admission"
         );
         registry.select_complete_revision(CODEX_CLI_PROVIDER_ID, "test-account", None)?;
+        policies.set_auto(CODEX_CLI_PROVIDER_ID)?;
         let (fresh_dir, fresh_request) = native_stage(&root.join("fresh-peer-root"), &seed)?;
         let fresh_native =
             load(&fresh_dir, &fresh_request)?.context("fresh selected native capability")?;

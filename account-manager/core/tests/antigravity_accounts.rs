@@ -12,9 +12,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use coding_agent_manager_lib::model::{
-    Account, AuthKind, QuotaSnapshot, QuotaSource, StoredAccountMaterial, StoredAccountMetadata,
-    StoredAccountState,
+    Account, AuthKind, StoredAccountMaterial, StoredAccountMetadata, StoredAccountState,
 };
+#[cfg(unix)]
+use coding_agent_manager_lib::model::{QuotaSnapshot, QuotaSource};
 use coding_agent_manager_lib::paths::stored_accounts_path;
 use coding_agent_manager_lib::providers::antigravity_cli::{
     parse_antigravity_usage_snapshots, AntigravityCliAdapter,
@@ -120,6 +121,7 @@ fn forbidden_login(_home: &Path) -> io::Result<i32> {
 
 struct Fixture {
     _root: tempfile::TempDir,
+    #[cfg_attr(not(unix), allow(dead_code))]
     root: PathBuf,
     user_home: PathBuf,
     data_dir: PathBuf,

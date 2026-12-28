@@ -17353,6 +17353,17 @@
                           "candidate": {
                             "additionalProperties": false,
                             "properties": {
+                              "account_id": {
+                                "oneOf": [
+                                  {
+                                    "minLength": 1,
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
                               "effort": {
                                 "enum": [
                                   "none",
@@ -19280,6 +19291,17 @@
                             "candidate": {
                               "additionalProperties": false,
                               "properties": {
+                                "account_id": {
+                                  "oneOf": [
+                                    {
+                                      "minLength": 1,
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
                                 "effort": {
                                   "enum": [
                                     "none",
@@ -20290,6 +20312,17 @@
                               "candidate": {
                                 "additionalProperties": false,
                                 "properties": {
+                                  "account_id": {
+                                    "oneOf": [
+                                      {
+                                        "minLength": 1,
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
+                                  },
                                   "effort": {
                                     "enum": [
                                       "none",
@@ -20718,6 +20751,17 @@
                                   "candidate": {
                                     "additionalProperties": false,
                                     "properties": {
+                                      "account_id": {
+                                        "oneOf": [
+                                          {
+                                            "minLength": 1,
+                                            "type": "string"
+                                          },
+                                          {
+                                            "type": "null"
+                                          }
+                                        ]
+                                      },
                                       "effort": {
                                         "enum": [
                                           "none",
@@ -20801,6 +20845,17 @@
                               "source": {
                                 "additionalProperties": false,
                                 "properties": {
+                                  "account_id": {
+                                    "oneOf": [
+                                      {
+                                        "minLength": 1,
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
+                                  },
                                   "effort": {
                                     "enum": [
                                       "none",
@@ -20833,6 +20888,17 @@
                               "target": {
                                 "additionalProperties": false,
                                 "properties": {
+                                  "account_id": {
+                                    "oneOf": [
+                                      {
+                                        "minLength": 1,
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
+                                  },
                                   "effort": {
                                     "enum": [
                                       "none",
@@ -21282,6 +21348,17 @@
                                 "items": {
                                   "additionalProperties": false,
                                   "properties": {
+                                    "account_id": {
+                                      "oneOf": [
+                                        {
+                                          "minLength": 1,
+                                          "type": "string"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ]
+                                    },
                                     "effort": {
                                       "enum": [
                                         "none",
@@ -21347,6 +21424,17 @@
                                   "candidate": {
                                     "additionalProperties": false,
                                     "properties": {
+                                      "account_id": {
+                                        "oneOf": [
+                                          {
+                                            "minLength": 1,
+                                            "type": "string"
+                                          },
+                                          {
+                                            "type": "null"
+                                          }
+                                        ]
+                                      },
                                       "effort": {
                                         "enum": [
                                           "none",
@@ -21455,6 +21543,17 @@
                                 "candidate": {
                                   "additionalProperties": false,
                                   "properties": {
+                                    "account_id": {
+                                      "oneOf": [
+                                        {
+                                          "minLength": 1,
+                                          "type": "string"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ]
+                                    },
                                     "effort": {
                                       "enum": [
                                         "none",
@@ -21880,6 +21979,17 @@
                             "items": {
                               "additionalProperties": false,
                               "properties": {
+                                "account_id": {
+                                  "oneOf": [
+                                    {
+                                      "minLength": 1,
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
                                 "admission_open": {
                                   "type": "boolean"
                                 },
@@ -22601,6 +22711,17 @@
                                         {
                                           "additionalProperties": false,
                                           "properties": {
+                                            "account_id": {
+                                              "oneOf": [
+                                                {
+                                                  "minLength": 1,
+                                                  "type": "string"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ]
+                                            },
                                             "effort": {
                                               "enum": [
                                                 "none",
@@ -22996,6 +23117,17 @@
                                     "candidate": {
                                       "additionalProperties": false,
                                       "properties": {
+                                        "account_id": {
+                                          "oneOf": [
+                                            {
+                                              "minLength": 1,
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ]
+                                        },
                                         "effort": {
                                           "enum": [
                                             "none",
@@ -23063,6 +23195,17 @@
                                   {
                                     "additionalProperties": false,
                                     "properties": {
+                                      "account_id": {
+                                        "oneOf": [
+                                          {
+                                            "minLength": 1,
+                                            "type": "string"
+                                          },
+                                          {
+                                            "type": "null"
+                                          }
+                                        ]
+                                      },
                                       "effort": {
                                         "enum": [
                                           "none",
@@ -23101,6 +23244,17 @@
                                 "items": {
                                   "additionalProperties": false,
                                   "properties": {
+                                    "account_id": {
+                                      "oneOf": [
+                                        {
+                                          "minLength": 1,
+                                          "type": "string"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ]
+                                    },
                                     "effort": {
                                       "enum": [
                                         "none",
@@ -23426,6 +23580,17 @@
                             "candidate": {
                               "additionalProperties": false,
                               "properties": {
+                                "account_id": {
+                                  "oneOf": [
+                                    {
+                                      "minLength": 1,
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
                                 "effort": {
                                   "enum": [
                                     "none",
@@ -23854,6 +24019,17 @@
                                 "items": {
                                   "additionalProperties": false,
                                   "properties": {
+                                    "account_id": {
+                                      "oneOf": [
+                                        {
+                                          "minLength": 1,
+                                          "type": "string"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ]
+                                    },
                                     "effort": {
                                       "enum": [
                                         "none",
@@ -23911,6 +24087,17 @@
                                     "candidate": {
                                       "additionalProperties": false,
                                       "properties": {
+                                        "account_id": {
+                                          "oneOf": [
+                                            {
+                                              "minLength": 1,
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ]
+                                        },
                                         "effort": {
                                           "enum": [
                                             "none",
@@ -23996,6 +24183,17 @@
                                   {
                                     "additionalProperties": false,
                                     "properties": {
+                                      "account_id": {
+                                        "oneOf": [
+                                          {
+                                            "minLength": 1,
+                                            "type": "string"
+                                          },
+                                          {
+                                            "type": "null"
+                                          }
+                                        ]
+                                      },
                                       "effort": {
                                         "enum": [
                                           "none",
@@ -25029,6 +25227,17 @@
                             "candidate": {
                               "additionalProperties": false,
                               "properties": {
+                                "account_id": {
+                                  "oneOf": [
+                                    {
+                                      "minLength": 1,
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
                                 "effort": {
                                   "enum": [
                                     "none",
@@ -25428,6 +25637,17 @@
                         "items": {
                           "additionalProperties": false,
                           "properties": {
+                            "account_id": {
+                              "oneOf": [
+                                {
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
                             "admission_open": {
                               "type": "boolean"
                             },

@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use coding_agent_manager_lib::error::Error;
+#[cfg(unix)]
 use coding_agent_manager_lib::model::{
     AuthKind, StoredAccountMaterial, StoredAccountMetadata, StoredAccountState,
 };
@@ -16,8 +17,10 @@ use coding_agent_manager_lib::providers::cursor::CursorAdapter;
 use coding_agent_manager_lib::providers::gemini_cli::GeminiCliAdapter;
 use coding_agent_manager_lib::providers::github_copilot::GithubCopilotAdapter;
 use coding_agent_manager_lib::providers::grok_cli::GrokCliAdapter;
+#[cfg(unix)]
+use coding_agent_manager_lib::providers::managed_account_dir;
 use coding_agent_manager_lib::providers::vibe_cli::VibeCliAdapter;
-use coding_agent_manager_lib::providers::{self, managed_account_dir, ProviderAdapter};
+use coding_agent_manager_lib::providers::{self, ProviderAdapter};
 
 const PROVIDER_IDS: [&str; 8] = [
     "claude-code",
