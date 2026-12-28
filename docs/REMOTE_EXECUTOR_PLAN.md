@@ -1,6 +1,6 @@
 # Remote Agent Executor Plan
 
-**Status:** Linux supports an explicitly selected SSH candidate route, including owner-paired peer placement. Local execution remains the default. See [supervised SSH qualification](qualification/supervised-ssh.md) for current behavior, validation and open gates. The phases below describe the design and its acceptance criteria.
+**Status:** Persistent server compute offload and distributed remote execution are P2 future work on the [product roadmap](../README.md#roadmap), following local-first execution on Linux, in a macOS Linux micro-VM and in Windows WSL2. Linux already has an opt-in SSH candidate route (`SupervisedSshExecutor` under `crates/mars/src/external_agent/executor/`), including owner-paired peer placement, whose live qualification is still open, alongside the separate atomic command executor (`crates/mars/src/executor.rs`, `crates/mars/src/executor/ssh.rs`). Local execution remains the default. See [supervised SSH qualification](qualification/supervised-ssh.md) for current behavior, validation and open gates. The design sections, source anchor table, and phase sequence below are preserved as historical design context.
 
 ## Motivation
 
@@ -30,41 +30,41 @@ The target is an executor abstraction, not a second orchestration system. The co
                                human preview / merge / apply
 ```
 
-## Verified current anchors
+## Historical design anchors
 
-The following anchors describe the current tree and supersede older design notes whose line references or symbol names have drifted.
+The following anchors capture the original pre-implementation design snapshot and have since drifted as the codebase evolved. See `crates/mars/src/executor.rs`, `crates/mars/src/executor/ssh.rs`, `crates/mars/src/external_agent/executor/`, and [supervised SSH qualification](qualification/supervised-ssh.md) for current code and qualification status.
 
-| Concern | Current source anchor | Design consequence |
+| Concern | Historical source anchor | Design consequence |
 | --- | --- | --- |
-| External runner variants | `src/external_agent.rs:1137-1158` | Existing variants remain local implementations; remote execution belongs behind a new executor boundary. |
-| Injectable supervise callback | `src/supervise.rs:248-255` | This callback is the narrowest existing injection seam for executor-backed assignment execution. |
-| Production callback wiring | `src/supervise/plan_api.rs:871-879` | Production construction should select and inject an executor here rather than spread transport selection through the scheduler. |
-| Direct supervise invocation sites | `src/supervise/assignment_execution.rs:878-885` and `src/supervise/assignment_execution.rs:1892` | There are exactly two direct invocation sites to route through the executor seam. |
-| Command-local paths | `src/external_agent.rs:176-184` | Command data carries local `PathBuf` values that cannot be serialized as remote path identity without translation. |
-| Command construction | `src/supervise/assignment_execution.rs:658-664` | Construction currently binds coordinator-local paths before launch; the native design needs a path manifest. |
-| Prompt input | `src/external_agent.rs:1519-1557` and `src/external_agent.rs:1759-1774` | Prompts are read locally and forwarded on standard input; the remote protocol must preserve bounded stdin forwarding. |
-| Output argv and final stdin marker | `src/external_agent.rs:5733-5752` and `src/external_agent.rs:5768-5830` | Arguments include local output paths and a final `-`; remote launch must translate only declared path-bearing arguments and retain stdin semantics. |
-| Custom executable refusal | `src/external_agent.rs:1409-1474` and `src/external_agent.rs:1499-1516` | A custom `--codex-bin` is accepted only for diagnostics and is refused as a launch authority. |
-| CLI surface | `src/cli.rs:1004-1006` | The existing `--codex-bin` flag must not be described as a working remote-executor hook. |
-| Local cleanup dispatch | `src/process_runner.rs:4396-4434` | Cleanup decisions are currently dispatched against locally owned process state. |
-| Unix process control | `src/process_runner.rs:4081-4085` and `src/process_runner.rs:8425-8527` | Process groups, `TERM`, and eventual `KILL` are local Unix mechanisms and need a remote control channel. |
-| Coordinator state location | `src/sync_store.rs:220-236` | Claims and related coordination state are rooted in the coordinator's Git common directory. |
-| Platform identity limitations | `src/agent_lifecycle.rs:471-474`, `src/agent_lifecycle.rs:528-535`, and `src/agent_lifecycle.rs:554-557` | Unsupported non-Unix/Linux identity checks fail closed; they do not report a process as live by default. |
-| Process identity | `src/agent_lifecycle.rs:81-92` | Local lifecycle identity already combines PID and process start identity, establishing the minimum needed to resist PID reuse. |
-| Orchestration checkpoint family | `src/orchestrator.rs:49`, `src/orchestrator.rs:237-263`, and `src/orchestrator.rs:282-299` | The orchestration journal has its own schema version and checkpoint records. |
-| Supervise checkpoint family | `src/supervise/checkpoint.rs:9` and `src/supervise/checkpoint.rs:72-93` | Supervise checkpoints are a separate versioned family and must be migrated independently. |
-| Orchestrator patch writer | `src/orchestrator.rs:3614-3619` and `src/orchestrator.rs:4293-4320` | The current patch-writing path is the basis for patch-first collection; the old function name is no longer current. |
-| Supervise candidate inspection | `src/supervise/repository.rs:317-410` | Supervise derives the local Git diff and changed-path evidence that remote results must re-enter. |
-| Live heartbeat | `src/live_claim.rs:321-338`, `src/live_claim.rs:735-748`, `src/live_claim.rs:829-869`, and `src/live_claim.rs:2685-2721` | Existing heartbeat persistence can expose remote-run progress without transferring claim authority. |
+| External runner variants | `crates/mars/src/external_agent.rs:1137-1158` | Existing variants remain local implementations; remote execution belongs behind a new executor boundary. |
+| Injectable supervise callback | `crates/mars/src/supervise.rs:248-255` | This callback is the narrowest existing injection seam for executor-backed assignment execution. |
+| Production callback wiring | `crates/mars/src/supervise/plan_api.rs:871-879` | Production construction should select and inject an executor here rather than spread transport selection through the scheduler. |
+| Direct supervise invocation sites | `crates/mars/src/supervise/assignment_execution.rs:878-885` and `crates/mars/src/supervise/assignment_execution.rs:1892` | There are exactly two direct invocation sites to route through the executor seam. |
+| Command-local paths | `crates/mars/src/external_agent.rs:176-184` | Command data carries local `PathBuf` values that cannot be serialized as remote path identity without translation. |
+| Command construction | `crates/mars/src/supervise/assignment_execution.rs:658-664` | Construction currently binds coordinator-local paths before launch; the native design needs a path manifest. |
+| Prompt input | `crates/mars/src/external_agent.rs:1519-1557` and `crates/mars/src/external_agent.rs:1759-1774` | Prompts are read locally and forwarded on standard input; the remote protocol must preserve bounded stdin forwarding. |
+| Output argv and final stdin marker | `crates/mars/src/external_agent.rs:5733-5752` and `crates/mars/src/external_agent.rs:5768-5830` | Arguments include local output paths and a final `-`; remote launch must translate only declared path-bearing arguments and retain stdin semantics. |
+| Custom executable refusal | `crates/mars/src/external_agent.rs:1409-1474` and `crates/mars/src/external_agent.rs:1499-1516` | A custom `--codex-bin` is accepted only for diagnostics and is refused as a launch authority. |
+| CLI surface | `crates/mars/src/cli.rs:1004-1006` | The existing `--codex-bin` flag must not be described as a working remote-executor hook. |
+| Local cleanup dispatch | `crates/mars/src/process_runner.rs:4396-4434` | Cleanup decisions are currently dispatched against locally owned process state. |
+| Unix process control | `crates/mars/src/process_runner.rs:4081-4085` and `crates/mars/src/process_runner.rs:8425-8527` | Process groups, `TERM`, and eventual `KILL` are local Unix mechanisms and need a remote control channel. |
+| Coordinator state location | `crates/mars/src/sync_store.rs:220-236` | Claims and related coordination state are rooted in the coordinator's Git common directory. |
+| Platform identity limitations | `crates/mars/src/agent_lifecycle.rs:471-474`, `crates/mars/src/agent_lifecycle.rs:528-535`, and `crates/mars/src/agent_lifecycle.rs:554-557` | Unsupported non-Unix/Linux identity checks fail closed; they do not report a process as live by default. |
+| Process identity | `crates/mars/src/agent_lifecycle.rs:81-92` | Local lifecycle identity already combines PID and process start identity, establishing the minimum needed to resist PID reuse. |
+| Orchestration checkpoint family | `crates/mars/src/orchestrator.rs:49`, `crates/mars/src/orchestrator.rs:237-263`, and `crates/mars/src/orchestrator.rs:282-299` | The orchestration journal has its own schema version and checkpoint records. |
+| Supervise checkpoint family | `crates/mars/src/supervise/checkpoint.rs:9` and `crates/mars/src/supervise/checkpoint.rs:72-93` | Supervise checkpoints are a separate versioned family and must be migrated independently. |
+| Orchestrator patch writer | `crates/mars/src/orchestrator.rs:3614-3619` and `crates/mars/src/orchestrator.rs:4293-4320` | The current patch-writing path is the basis for patch-first collection; the old function name is no longer current. |
+| Supervise candidate inspection | `crates/mars/src/supervise/repository.rs:317-410` | Supervise derives the local Git diff and changed-path evidence that remote results must re-enter. |
+| Live heartbeat | `crates/mars/src/live_claim.rs:321-338`, `crates/mars/src/live_claim.rs:735-748`, `crates/mars/src/live_claim.rs:829-869`, and `crates/mars/src/live_claim.rs:2685-2721` | Existing heartbeat persistence can expose remote-run progress without transferring claim authority. |
 
-### Corrections to stale assumptions
+### Historical corrections to earlier assumptions
 
-- Old source line numbers must not be carried into implementation tasks; the table above records the current anchors.
+- Source line numbers in the historical table above must not be carried into implementation tasks; re-verify live code directly.
 - The old claim that `process_is_running` returns true on every unsupported platform is false. Current unsupported identity paths fail closed.
-- The old patch-writer name has been replaced; implementation should follow the writer at the current `src/orchestrator.rs` anchors rather than resurrecting `write_agent_patch`.
+- The old `write_agent_patch` name was superseded in `crates/mars/src/orchestrator.rs`; inspect current orchestrator code rather than relying on the historical line numbers above.
 - There are two checkpoint families: the orchestration checkpoint/journal and the separate supervise checkpoint. A remote schema change must version both.
 
-## Current local-only assumptions
+## Original local-only assumptions
 
 Remote support requires exactly three categories of local assumptions to be made explicit:
 
@@ -215,6 +215,8 @@ Remote execution adds external effects whose result can become uncertain even wh
 - No sibling repository is edited by this plan.
 
 ## Implementation sequence and dependencies
+
+> **Historical sequence note:** The numbered sequence below (steps 1–9) records the original pre-implementation design order. The atomic executor traits and implementations (`AgentExecutor`, `LocalExecutor`, `SshExecutor`) now exist in `crates/mars/src/executor.rs` and `crates/mars/src/executor/ssh.rs`, while the opt-in Linux supervised SSH candidate route uses the separate `SupervisedSshExecutor` protocol under `crates/mars/src/external_agent/executor/`. For the current live qualification gate (a verified two-host SSH run on a trusted, admitted target), see [supervised SSH qualification](qualification/supervised-ssh.md); remaining qualification, multi-host fabric work, and persistent server offload are tracked as P2 future work.
 
 1. **Preflight the pilot host.** Confirm the designated pilot host is healthy before effectful pilot work. This is a release dependency, not a reason to weaken tests or simulate production evidence.
 2. **Freeze the Phase A protocol.** Define the manifest, launch/status/termination receipts, identity tuple, checksums, bounds, and uncertain-state vocabulary. Run only the manual/out-of-band or nonpublishable protocol spike.

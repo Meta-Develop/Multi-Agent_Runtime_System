@@ -3,7 +3,7 @@ updates:
   - package-ecosystem: "cargo"
     directories:
       - "/"
-      - "/account-manager/src-tauri"
+      - "/apps/desktop/src-tauri"
     schedule:
       interval: "weekly"
       day: "monday"

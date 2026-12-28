@@ -4,7 +4,7 @@ MARS CLI is the command-line application, invoked as `mars`. The supported
 invocation surface is a machine-global `mars` on `PATH`, not a per-repository `cargo run` wrapper
 around a pinned checkout.
 
-The CLI is built from `src/bin/mars.rs`.
+The CLI is built from `crates/mars/src/bin/mars.rs`.
 
 ## Nix
 
@@ -45,14 +45,14 @@ package writes `share/mars/mars-helper.json` with exactly four fields:
   "schema": "mars-source-bound-mars-helper-v1",
   "binary_sha256": "<SHA-256 of final bin/mars>",
   "source_manifest_sha256": "<SHA-256 of installed manifest bytes>",
-  "main_entry_sha256": "<SHA-256 of immutable src/bin/mars.rs>"
+  "main_entry_sha256": "<SHA-256 of immutable crates/mars/src/bin/mars.rs>"
 }
 ```
 
 The setup declaration has schema `mars-source-bound-grok-setup-helper-v1`
 and exactly `binary_sha256`, `source_manifest_sha256`, and `setup_entry_sha256`
 in addition to `schema`. It binds the final setup ELF, the same source manifest,
-and immutable `account-manager/core/src/bin/grok_setup.rs`. Packaging checks
+and immutable `crates/account-manager/src/bin/grok_setup.rs`. Packaging checks
 its metadata-only `--help` route without preparing an account or starting
 vendor login. At runtime, `complete` and `refresh-models` on `cam-codex-setup`
 and `cam-grok-setup` run one catalog-only vendor command and report the
@@ -93,7 +93,7 @@ Before building, the producer runs
 `python3 -I -B .github/scripts/test_nix_package_fileset.py`. This standard-library
 fixture copies Git-listed source files into a temporary directory and first
 requires locked `x86_64-linux` package evaluation to succeed. It then removes
-`build.rs` from that copy and requires evaluation to reject the missing fileset
+`crates/mars/build.rs` from that copy and requires evaluation to reject the missing fileset
 input explicitly. Missing Nix, prerequisite failures and unrelated evaluation
 errors fail the fixture. The checkout is never modified, and both evaluations
 must preserve the copied lockfile bytes. This check shares the producer's
@@ -168,7 +168,7 @@ From a checkout, install the `mars` binary
 into Cargo's binary directory:
 
 ```bash
-cargo install --locked --path . --bin mars
+cargo install --locked --path crates/mars --bin mars
 mars --version
 ```
 
@@ -243,7 +243,7 @@ source_revision={40-lowercase-hex-or-empty}
 source_state={clean|dirty|unknown}
 ```
 
-`package_version` is the crate version defined in `Cargo.toml` and governed by
+`package_version` is the crate version defined in `crates/mars/Cargo.toml` and governed by
 the SemVer criteria in [docs/VERSIONING.md](VERSIONING.md). `source_revision`
 is empty, or 40 lowercase hexadecimal digits. `source_state` is `clean`,
 `dirty`, or `unknown`. Bump `package_version` (and its synchronized files listed
@@ -255,7 +255,7 @@ A Cargo install from a git checkout records that identity at compile time by
 probing git in `CARGO_MANIFEST_DIR`.
 
 The Nix package fileset does not include `.git`, so that probe cannot see the
-flake checkout. It does include `build.rs`, which applies the packager
+flake checkout. It does include `crates/mars/build.rs`, which applies the packager
 environment before the values are compiled in. The derivation passes
 `MARS_SOURCE_REVISION` and `MARS_SOURCE_STATE`. When `self.rev` is a non-null
 string, the state is `clean` and the revision is `self.rev`. Otherwise, when
@@ -291,12 +291,97 @@ deferred and is not part of this identity surface.
 
 Run [MARS CLI Unsigned Release Staging](../.github/workflows/mars-cli-release.yml)
 manually with `workflow_dispatch`. The optional `release_tag` must match `v`
-followed by the package version in `Cargo.toml`. Each run checks the binary's
+followed by the package version in `crates/mars/Cargo.toml`. Each run checks the binary's
 version and clean source revision against the selected commit, then uploads
 unsigned archives for Linux x86_64 and macOS arm64 (`.tar.gz`) and Windows
 x86_64 (`.zip`). Each artifact includes a verified `SHA256SUMS` beside the
 archive. The archive contains the CLI, license, README, and
 `staging-receipt.json`. The workflow does not publish a release.
+
+## MARS Suite installers (MARS Desktop + bundled `mars`)
+
+The MARS Suite is the MARS Desktop app (`apps/desktop/`) built with the
+`apps/desktop/src-tauri/tauri.suite.conf.json` overlay, which bundles the
+`mars` CLI as a Tauri sidecar. Installing the app therefore installs `mars`.
+The suite version is the `crates/mars/Cargo.toml` package version, and release tags
+are bare `vX.Y.Z` tags.
+
+[`scripts/package-mars-suite.py`](../scripts/package-mars-suite.py) is the
+stdlib-only, fail-closed entry point (Python 3.9+, macOS, Linux and Windows):
+
+- `stage-cli --target <triple> (--build | --mars-bin <path>) [--skip-version-exec]`
+  builds `cargo build --locked --release --bin mars --target <triple>` or takes
+  a prebuilt binary. It requires `mars --version` to print `mars <version>` (and
+  a matching `package_version=` line) for the `crates/mars/Cargo.toml` version, then
+  atomically copies it to `apps/desktop/src-tauri/binaries/mars-<triple>`
+  (`.exe` on Windows, mode `0755` on POSIX). It refuses symlinked sources,
+  destinations and `binaries/` directories. `--skip-version-exec` is only for
+  cross-architecture targets the host cannot run, such as
+  `x86_64-apple-darwin` on an Apple Silicon runner.
+- `build --target <triple> --bundles <app,dmg,nsis,deb,rpm> [--mars-bin <path>] [--no-sign] [--skip-cli-build] [--skip-version-exec]`
+  stages the sidecar, runs `npx tauri build --ci --config src-tauri/tauri.suite.conf.json --features desktop --target <triple> --bundles <list> -- --locked`
+  from `apps/desktop/` (after `npm ci`), checks that each requested bundle
+  exists, and prints a JSON summary.
+- `install-macos [--target <triple>] [--applications-dir /Applications] [--bin-dir ~/.local/bin] [--mars-bin <path>] [--skip-build] [--remove-legacy-workbench] [--replace-existing-cli]`
+  builds the `.app` for the host architecture, verifies
+  `MARS Desktop.app/Contents/MacOS/mars` and its `--version`, installs the app
+  by copying to a sibling staging directory and swapping it in (restoring the
+  previous app if any later check fails), atomically points
+  `<bin-dir>/mars` at the bundled CLI, and verifies `<bin-dir>/mars --version`.
+  An existing standalone regular file at `<bin-dir>/mars` (for example a prior
+  `cargo install` binary) is never overwritten unless `--replace-existing-cli`
+  is passed; with it the file is atomically replaced by the symlink. If the
+  post-install `mars --version` check fails, the previous app, and the previous
+  file or symlink target at `<bin-dir>/mars`, are restored.
+  It never overwrites a non-symlink `<bin-dir>/mars` without that flag (and never
+  a directory), and removes
+  `MARS Workbench.app` only with `--remove-legacy-workbench`.
+- `print-version` prints the `crates/mars` package version.
+
+[`mars-suite-release.yml`](../.github/workflows/mars-suite-release.yml) runs on
+`vX.Y.Z` tag pushes and `workflow_dispatch` (`release_tag`,
+`publish_draft_release`). It is read-only (`contents: read`) except for the
+final `publish-draft-release` job (`contents: write`). A preflight checks
+portability, `verify_workbench_release.py check-all`, tag/`crates/mars/Cargo.toml` parity
+and the suite unit tests, then builds in parallel:
+
+| Platform | Runner / target                             | Installer                                                    |
+| -------- | ------------------------------------------- | ------------------------------------------------------------ |
+| macOS    | `macos-latest`, `aarch64-apple-darwin`      | `mars-suite-<version>-aarch64-apple-darwin.dmg`              |
+| macOS    | `macos-latest`, `x86_64-apple-darwin`       | `mars-suite-<version>-x86_64-apple-darwin.dmg`               |
+| Windows  | `windows-latest`, `x86_64-pc-windows-msvc`  | `mars-suite-<version>-x86_64-pc-windows-msvc-setup.exe`      |
+| Linux    | `ubuntu-latest`, `x86_64-unknown-linux-gnu` | `mars-suite-<version>-x86_64-unknown-linux-gnu.deb` / `.rpm` |
+
+Each job writes a per-platform `SHA256SUMS.txt`. The Linux job also checks that
+both packages contain `/usr/bin/mars`. The publish job verifies every
+per-platform manifest, flattens the installers (failing on any name collision),
+writes an aggregate `SHA256SUMS.txt`, uploads it as `mars-suite-release-assets`,
+and creates or updates a **draft** GitHub Release. It refuses to touch a release
+that is already published; a human publishes the draft after review.
+
+Where `mars` lands after install:
+
+- macOS: `MARS Desktop.app/Contents/MacOS/mars`. It is not on `PATH` by
+  default; run `install-macos` (links `~/.local/bin/mars`) or link it manually.
+- Linux: the deb and rpm install `/usr/bin/mars`, already on `PATH`.
+- Windows: the per-user NSIS installer puts `mars.exe` beside the MARS Desktop
+  executable and adds that directory to the current user's `PATH`
+  (`windows/nsis-hooks.nsh`; the uninstaller removes it). Open a new terminal
+  to pick it up.
+
+Signing is optional. Without secrets, every installer is unsigned: macOS
+Gatekeeper requires `xattr -cr "/Applications/MARS Desktop.app"` after copying
+the app, and Windows SmartScreen requires **More info**, **Run anyway**. Setting
+the `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`,
+`APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID` repository secrets makes the
+macOS jobs sign and notarize. The Windows job is always built with `--no-sign`:
+Tauri v2 does not read a bare certificate-thumbprint variable, so Windows
+signing needs a certificate-import step plus Tauri signing config, which is
+follow-up work. The draft-release job also fails closed if tag `vX.Y.Z` already
+exists on the remote at a commit other than `GITHUB_SHA`. Unsigned open-source builds are
+acceptable as long as the checksums are published beside them. The staging
+workflows `mars-cli-release.yml` and `account-manager-release.yml` are
+separate, manual-only and unsigned.
 
 ## macOS embedded Linux VM distribution (Phase 5v-a contracts)
 

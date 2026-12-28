@@ -278,13 +278,15 @@ helper_src_bytes, helper_src_sha256, _, helper_src_dev, helper_src_ino = read_an
 entitlements_bytes, entitlements_sha256, _, entitlements_dev, entitlements_ino = read_and_hash_regular(
     entitlements, "Virtualization.entitlements"
 )
-cargo_toml_bytes, _, _, _, _ = read_and_hash_regular(repo_root / "Cargo.toml", "Cargo.toml")
+cargo_toml_bytes, _, _, _, _ = read_and_hash_regular(
+    repo_root / "crates/mars/Cargo.toml", "crates/mars/Cargo.toml"
+)
 _, flake_lock_sha256, _, _, _ = read_and_hash_regular(repo_root / "flake.lock", "flake.lock")
 _, cargo_lock_sha256, _, _, _ = read_and_hash_regular(repo_root / "Cargo.lock", "Cargo.lock")
 
 m_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml_bytes.decode("utf-8"))
 if not m_ver:
-    raise SystemExit("error: package version missing from Cargo.toml")
+    raise SystemExit("error: package version missing from crates/mars/Cargo.toml")
 package_version = m_ver.group(1)
 
 source_revision = subprocess.check_output(["git", "-C", str(repo_root), "rev-parse", "HEAD"], text=True).strip()

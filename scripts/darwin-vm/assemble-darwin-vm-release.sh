@@ -716,7 +716,7 @@ try:
         raise SystemExit(f"error: invalid Git HEAD revision '{source_revision}'")
 
     cargo_toml_bytes, _, _ = read_regular_bytes(
-        repo_root / "Cargo.toml", "Cargo.toml", allow_group_writable_checkout=True
+        repo_root / "crates/mars/Cargo.toml", "crates/mars/Cargo.toml", allow_group_writable_checkout=True
     )
     m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml_bytes.decode("utf-8"))
     if not m:

@@ -915,7 +915,7 @@ foreach ($function in $ast.FindAll({ param($node) $node -is [System.Management.A
 
     def test_tauri_vhd_transport_preserves_unicode_stdin_across_windows_locales(self):
         native = (Path(__file__).resolve().parents[2] /
-                  'account-manager/src-tauri/src/session_prepared.rs').read_text(encoding='utf-8')
+                  'apps/desktop/src-tauri/src/session_prepared.rs').read_text(encoding='utf-8')
         probe = native.split('const VHD_PROBE: &str = r#"', 1)[1].split('"#;', 1)[0]
         request = json.dumps({'distribution': 'Distro-\u65e5\u672c', 'source': '''
 function Get-WslVhdFootprint($Distribution) {
@@ -1023,7 +1023,7 @@ foreach ($invalid in @('', ' ', $null, 42, @('selected.vhdx'), '..\outside.vhdx'
 
     def test_guest_running_guard_is_immediate_and_vhd_probe_follows_guest_check(self):
         native = (Path(__file__).resolve().parents[2] /
-                  'account-manager/src-tauri/src/session_prepared.rs').read_text(encoding='utf-8')
+                  'apps/desktop/src-tauri/src/session_prepared.rs').read_text(encoding='utf-8')
         readiness = native.split('pub(crate) fn readiness(', 1)[1].split(
             '#[cfg(feature = "desktop")]', 1)[0]
         self.assertLess(readiness.index('let command = wsl_readiness_command'),

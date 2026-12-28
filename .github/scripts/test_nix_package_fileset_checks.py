@@ -29,9 +29,10 @@ class PackageFilesetChecks(unittest.TestCase):
     def run_fixture(self, evaluations):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            (root / "build.rs").write_text("fn main() {}\n")
+            (root / "crates/mars").mkdir(parents=True)
+            (root / "crates/mars/build.rs").write_text("fn main() {}\n")
             (root / "flake.lock").write_bytes(b"locked\n")
-            listing = subprocess.CompletedProcess([], 0, b"build.rs\0flake.lock\0")
+            listing = subprocess.CompletedProcess([], 0, b"crates/mars/build.rs\0flake.lock\0")
             with (
                 mock.patch.object(fixture.shutil, "which", return_value="/bin/nix"),
                 mock.patch.object(fixture.subprocess, "run", return_value=listing),
@@ -41,12 +42,12 @@ class PackageFilesetChecks(unittest.TestCase):
                 try:
                     fixture.check_fileset(root)
                 finally:
-                    self.assertEqual((root / "build.rs").read_text(), "fn main() {}\n")
+                    self.assertEqual((root / "crates/mars/build.rs").read_text(), "fn main() {}\n")
                     self.assertEqual((root / "flake.lock").read_bytes(), b"locked\n")
 
     def test_positive_then_missing_input_uses_disposable_copy(self):
         def evaluate(_nix, source):
-            if (source / "build.rs").exists():
+            if (source / "crates/mars/build.rs").exists():
                 return result(0, "/nix/store/complete-source.drv")
             return result(1, stderr="error: The path source/build.rs does not exist.")
 

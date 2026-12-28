@@ -48,14 +48,14 @@ class DependabotLockfileCoverageTests(unittest.TestCase):
         self.assertIn("package-ecosystem: \"cargo\"", active)
         self.assertIn("package-ecosystem: \"github-actions\"", active)
         self.assertIn('      - "/"', active)
-        self.assertIn('      - "/account-manager/src-tauri"', active)
+        self.assertIn('      - "/apps/desktop/src-tauri"', active)
         self.assertIn("group-by: dependency-name", active)
         self.assertNotIn("\t", source)
 
         cargo_block = active.split('package-ecosystem: "github-actions"', 1)[0]
         self.assertIn("directories:", cargo_block)
         self.assertIn('      - "/"', cargo_block)
-        self.assertIn('      - "/account-manager/src-tauri"', cargo_block)
+        self.assertIn('      - "/apps/desktop/src-tauri"', cargo_block)
         self.assertIn("group-by: dependency-name", cargo_block)
         self.assertNotIn("directory:", cargo_block)
 
@@ -67,7 +67,7 @@ class DependabotLockfileCoverageTests(unittest.TestCase):
         self.assertEqual(len(updates), 2)
         cargo, actions = updates
         self.assertEqual(cargo["package-ecosystem"], "cargo")
-        self.assertEqual(cargo["directories"], ["/", "/account-manager/src-tauri"])
+        self.assertEqual(cargo["directories"], ["/", "/apps/desktop/src-tauri"])
         group = cargo["groups"]["cargo-across-lockfiles"]
         self.assertEqual(group["patterns"], ["*"])
         self.assertEqual(group["group-by"], "dependency-name")
@@ -111,7 +111,7 @@ class SharedCoreConsumerTests(unittest.TestCase):
         paths = {consumer.lockfile.as_posix() for consumer in lockcheck.CONSUMERS}
         self.assertEqual(
             paths,
-            {"Cargo.lock", "account-manager/src-tauri/Cargo.lock"},
+            {"Cargo.lock", "apps/desktop/src-tauri/Cargo.lock"},
         )
         desktop = next(
             consumer
@@ -120,7 +120,7 @@ class SharedCoreConsumerTests(unittest.TestCase):
         )
         self.assertEqual(
             desktop.cargo_metadata_args,
-            ("--manifest-path", "account-manager/src-tauri/Cargo.toml"),
+            ("--manifest-path", "apps/desktop/src-tauri/Cargo.toml"),
         )
         self.assertIn("metadata", SCRIPT.read_text(encoding="utf-8"))
         self.assertIn("--locked", SCRIPT.read_text(encoding="utf-8"))
@@ -137,7 +137,7 @@ class SharedCoreConsumerTests(unittest.TestCase):
                 extra_packages=(("base64", "0.22.1"), ("serde", "1.0.0")),
             ),
             "desktop workspace",
-            Path("account-manager/src-tauri/Cargo.lock"),
+            Path("apps/desktop/src-tauri/Cargo.lock"),
         )
         self.assertTrue(any("desktop workspace" in error for error in errors))
         self.assertTrue(any("base64" in error and "0.22.1" in error for error in errors))
@@ -150,15 +150,15 @@ class SharedCoreConsumerTests(unittest.TestCase):
                 extra_packages=(("base64", "0.23.2"), ("serde", "1.0.0")),
             ),
             "desktop workspace",
-            Path("account-manager/src-tauri/Cargo.lock"),
+            Path("apps/desktop/src-tauri/Cargo.lock"),
         )
         self.assertEqual(compatible, [])
 
     def test_omitted_consumer_lockfile_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "account-manager" / "core").mkdir(parents=True)
-            (root / "account-manager" / "core" / "Cargo.toml").write_text(
+            (root / "crates" / "account-manager").mkdir(parents=True)
+            (root / "crates" / "account-manager" / "Cargo.toml").write_text(
                 CORE_TOML.format(base64_req="0.22"),
                 encoding="utf-8",
             )
@@ -171,7 +171,7 @@ class SharedCoreConsumerTests(unittest.TestCase):
             )
             errors = lockcheck.check_core_consumers(root)
         self.assertTrue(
-            any("account-manager/src-tauri/Cargo.lock" in error for error in errors)
+            any("apps/desktop/src-tauri/Cargo.lock" in error for error in errors)
         )
         self.assertTrue(any("desktop workspace" in error for error in errors))
 
@@ -199,7 +199,7 @@ class SharedCoreConsumerTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("desktop workspace", errors[0])
         self.assertIn("--locked", errors[0])
-        self.assertIn("account-manager/src-tauri/Cargo.lock", errors[0])
+        self.assertIn("apps/desktop/src-tauri/Cargo.lock", errors[0])
         self.assertIn("lock file needs to be updated", errors[0])
 
 
@@ -226,9 +226,9 @@ def write_consumer_tree(
     root_base64: str,
     desktop_base64: str,
 ) -> None:
-    (root / "account-manager" / "core").mkdir(parents=True)
-    (root / "account-manager" / "src-tauri").mkdir(parents=True)
-    (root / "account-manager" / "core" / "Cargo.toml").write_text(
+    (root / "crates" / "account-manager").mkdir(parents=True)
+    (root / "apps" / "desktop" / "src-tauri").mkdir(parents=True)
+    (root / "crates" / "account-manager" / "Cargo.toml").write_text(
         CORE_TOML.format(base64_req=base64_req),
         encoding="utf-8",
     )
@@ -239,7 +239,7 @@ def write_consumer_tree(
         ),
         encoding="utf-8",
     )
-    (root / "account-manager" / "src-tauri" / "Cargo.lock").write_text(
+    (root / "apps" / "desktop" / "src-tauri" / "Cargo.lock").write_text(
         lockfile_text(
             core_deps=[f"base64 {desktop_base64}", "serde"],
             extra_packages=(("base64", desktop_base64), ("serde", "1.0.0")),
