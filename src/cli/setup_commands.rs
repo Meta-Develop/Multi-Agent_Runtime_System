@@ -1625,6 +1625,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn wsl_distro_plan_refuses_virtual_disks_and_install_dir_overlap() {
+        const LOCAL: &str = r"C:\Users\Example\AppData\Local";
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("rootfs.tar");
+        std::fs::write(&source, b"abc").unwrap();
+        let plan = |file: &str, windows_path: &str| {
+            // Windows validates the direct path; other hosts the staged one.
+            let direct = temp.path().join(file);
+            let mut argv = vec![
+                "distro-plan",
+                "--rootfs-sha256",
+                ABC_SHA256,
+                "--version-tag",
+                "v1.0.0",
+                "--local-appdata",
+                LOCAL,
+                "--rootfs",
+            ];
+            if cfg!(windows) {
+                std::fs::write(&direct, b"abc").unwrap();
+                argv.push(direct.to_str().unwrap());
+            } else {
+                argv.extend([
+                    source.to_str().unwrap(),
+                    "--rootfs-windows-path",
+                    windows_path,
+                ]);
+            }
+            let Ok(WslSubcommand::DistroPlan(args)) = parse_wsl(&argv) else {
+                panic!("expected distro-plan");
+            };
+            args.report()
+        };
+        let rejected = "use an absolute local Windows drive path naming a rootfs archive file";
+        for file in ["rootfs.vhd", "rootfs.VHDX"] {
+            let error = plan(file, &format!(r"C:\staging\{file}")).unwrap_err();
+            assert_eq!(error.to_string(), rejected, "{file}");
+        }
+        // Only a separately named Windows path can overlap without writing
+        // into a real profile.
+        #[cfg(not(windows))]
+        {
+            let install_dir = format!(r"{LOCAL}\MARS\wsl-runtime\mars-runtime");
+            for path in [
+                install_dir.clone(),
+                format!(r"{install_dir}\rootfs.tar.gz"),
+                r"c:\users\example\appdata\local\mars\wsl-runtime\MARS-RUNTIME\rootfs.tar.gz"
+                    .to_owned(),
+                format!(r"{LOCAL}\MARS"),
+            ] {
+                let error = plan("rootfs.tar", &path).unwrap_err();
+                assert_eq!(error.to_string(), rejected, "{path}");
+            }
+            for path in [
+                format!(r"{install_dir}-staging\rootfs.tar.gz"),
+                format!("{install_dir}.tar.gz"),
+            ] {
+                assert!(plan("rootfs.tar", &path).is_ok(), "{path}");
+            }
+        }
+    }
+
     fn onboard(extra: &[&str]) -> WslOnboardArgs {
         let mut argv = vec!["onboard"];
         argv.extend_from_slice(extra);

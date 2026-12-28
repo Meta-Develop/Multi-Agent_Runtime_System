@@ -621,8 +621,23 @@ pub fn plan_managed_distro_import(
 
 pub(crate) fn validate_windows_rootfs_path(path: &str) -> Result<String> {
     local_drive_path(path)
-        .filter(|validated| validated.len() > 3)
+        .filter(|validated| validated.len() > 3 && !is_virtual_disk(validated))
         .ok_or(ManagedDistroError::InvalidRootfsPath)
+}
+
+/// The import plan omits `--vhd`, so WSL refuses virtual disk files.
+fn is_virtual_disk(path: &str) -> bool {
+    let name = path.rsplit('\\').next().unwrap_or_default();
+    let name = name.to_ascii_lowercase();
+    name.ends_with(".vhd") || name.ends_with(".vhdx")
+}
+
+/// Whether normalized Windows paths are equal or one contains the other,
+/// ignoring ASCII case and matching only whole components.
+fn paths_overlap(left: &str, right: &str) -> bool {
+    left.split('\\')
+        .zip(right.split('\\'))
+        .all(|(left, right)| left.eq_ignore_ascii_case(right))
 }
 
 /// Plan an import when the archive is verified locally and optionally staged
@@ -641,9 +656,10 @@ pub fn plan_managed_distro_staged_import(
         .to_str()
         .ok_or(ManagedDistroError::InvalidRootfsPath)?;
     let import_path = windows_staging_path.unwrap_or(verified_source_path);
-    let staged_import_path = local_drive_path(import_path)
-        .filter(|path| path.len() > 3)
-        .ok_or(ManagedDistroError::InvalidRootfsPath)?;
+    let staged_import_path = validate_windows_rootfs_path(import_path)?;
+    if paths_overlap(&staged_import_path, layout.install_dir()) {
+        return Err(ManagedDistroError::InvalidRootfsPath);
+    }
     match inventory.verify_ownership(layout, marker, registration) {
         Ok(_) => return Err(ManagedDistroError::AlreadyRegistered),
         Err(ManagedDistroError::NotRegistered) => {}
@@ -1099,6 +1115,97 @@ mod tests {
                 plan_managed_distro_import(&install, &archive, &inventory, None, None),
                 Err(ManagedDistroError::InvalidRootfsPath)
             ));
+        }
+    }
+
+    fn staged_import(path: &str) -> Result<StagedManagedDistroImportPlan> {
+        let archive_spec = spec();
+        let archive = archive_for_planning(ROOTFS_PATH, &archive_spec);
+        plan_managed_distro_staged_import(
+            &layout(),
+            &archive,
+            Some(path),
+            &other_distro_inventory(),
+            None,
+            None,
+        )
+    }
+
+    fn other_distro_inventory() -> ManagedDistroInventory {
+        inventory("* Ubuntu  Running  2\n")
+    }
+
+    #[test]
+    fn archive_only_import_refuses_virtual_disks() {
+        for path in [
+            r"C:\staging\rootfs.vhd",
+            r"C:\staging\rootfs.VHD",
+            r"C:\staging\rootfs.vhdx",
+            r"C:\staging\rootfs.VHDX",
+            "C:/staging/rootfs.VhDx",
+        ] {
+            assert!(
+                matches!(
+                    validate_windows_rootfs_path(path),
+                    Err(ManagedDistroError::InvalidRootfsPath)
+                ),
+                "{path}"
+            );
+            assert!(
+                matches!(
+                    staged_import(path),
+                    Err(ManagedDistroError::InvalidRootfsPath)
+                ),
+                "{path}"
+            );
+        }
+        for path in [r"C:\staging.vhdx\rootfs.tar", r"C:\staging\rootfs.vhd.tar"] {
+            assert!(staged_import(path).is_ok(), "{path}");
+        }
+    }
+
+    #[test]
+    fn import_refuses_archives_overlapping_the_install_dir() {
+        for path in [
+            INSTALL_DIR.to_owned(),
+            INSTALL_DIR.to_ascii_uppercase(),
+            format!(r"{INSTALL_DIR}\rootfs.tar.gz"),
+            r"c:\users\example user\appdata\local\mars\wsl-runtime\MARS-RUNTIME\rootfs.tar.gz"
+                .to_owned(),
+            format!("{}/nested/rootfs.tar", INSTALL_DIR.replace('\\', "/")),
+            r"C:\Users\Example User\AppData\Local\MARS\wsl-runtime".to_owned(),
+            r"c:\USERS".to_owned(),
+        ] {
+            // Both the direct source path and a separately staged one.
+            let archive_spec = spec();
+            let direct = archive_for_planning(&path, &archive_spec);
+            assert!(
+                matches!(
+                    plan_managed_distro_import(
+                        &layout(),
+                        &direct,
+                        &other_distro_inventory(),
+                        None,
+                        None,
+                    ),
+                    Err(ManagedDistroError::InvalidRootfsPath)
+                ),
+                "{path}"
+            );
+            assert!(
+                matches!(
+                    staged_import(&path),
+                    Err(ManagedDistroError::InvalidRootfsPath)
+                ),
+                "{path}"
+            );
+        }
+        for path in [
+            format!(r"{INSTALL_DIR}-staging\rootfs.tar.gz"),
+            format!("{INSTALL_DIR}.tar.gz"),
+            r"C:\Users\Example User\AppData\Local\MARS\wsl".to_owned(),
+        ] {
+            assert!(staged_import(&path).is_ok(), "{path}");
         }
     }
 
