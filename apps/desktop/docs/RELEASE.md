@@ -81,7 +81,7 @@ not the `workbench-vX.Y.Z` tags above.
 - `scripts/package-mars-suite.py` stages the version-checked CLI as
   `src-tauri/binaries/mars-<target-triple>` and runs `tauri build` for the
   suite (`stage-cli`, `build`, `install-macos`). See
-  [`docs/PACKAGING.md`](../../docs/PACKAGING.md) for every option.
+  [`docs/PACKAGING.md`](../../../docs/PACKAGING.md) for every option.
 - `.github/workflows/mars-suite-release.yml` builds macOS (`aarch64` and
   `x86_64` `.dmg`), Windows (NSIS `-setup.exe`) and Linux (`.deb` and `.rpm`)
   installers, generates and verifies `SHA256SUMS.txt`, and opens a draft
