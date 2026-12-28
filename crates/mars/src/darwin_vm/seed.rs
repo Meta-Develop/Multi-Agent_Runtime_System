@@ -12,6 +12,11 @@
 //!   `nftables` ruleset allowing DNS (UDP/TCP 53) strictly to the single
 //!   configured Apple NAT gateway IPv4 address *before* the private-CIDR drop
 //!   rules, plus only the allowlisted public TCP ports.
+//! - An optional host credential relay opens exactly one unprivileged TCP port
+//!   on that gateway, also ahead of the private-CIDR drop rules.
+//! - Credential disks (`MARSCRED`) reuse the seed framing and carry only
+//!   ephemeral relay tokens bound to one incarnation, nonce, gateway and port;
+//!   they never carry provider credentials.
 //! - Ephemeral seed disk images are encoded with a self-describing 48-byte
 //!   binary framing header (`MARSSEED` magic, version, length, SHA-256) padded
 //!   with zero bytes to an exact 4 KiB (`virtio-blk` sector-aligned) multiple
@@ -22,6 +27,7 @@
 //!   callers cannot fabricate a proof without running host-side `lstat` absence
 //!   verification reconciled against the helper's `stopped` lifecycle event.
 
+use crate::credential_relay::{constant_time_eq, RelayProviderKind};
 use crate::darwin_vm::lifecycle::{
     BlockAttachmentInput, DarwinVmLifecycleEvent, DarwinVmNetworkProfile,
 };
@@ -33,7 +39,8 @@ use crate::darwin_vm::{
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::net::Ipv4Addr;
+use std::fmt;
+use std::net::{Ipv4Addr, SocketAddrV4};
 #[cfg(unix)]
 use std::path::Component;
 use std::path::Path;
@@ -50,6 +57,17 @@ pub const DARWIN_VM_SEED_IMAGE_MAGIC: &[u8; 8] = b"MARSSEED";
 pub const DARWIN_VM_SEED_HEADER_BYTES: usize = 48;
 /// Maximum allowed outbound TCP ports in an `apple_nat` guest firewall policy.
 pub const DARWIN_VM_MAX_FIREWALL_EGRESS_PORTS: usize = 8;
+/// Fixed 8-byte magic prefix for framed ephemeral credential disk images.
+pub const DARWIN_VM_CRED_DISK_MAGIC: [u8; 8] = *b"MARSCRED";
+/// Maximum credential handles carried by one guest credential bundle.
+pub const DARWIN_VM_MAX_CRED_HANDLES: usize = 16;
+/// Strict maximum byte size of the serialized credential bundle (32 KiB).
+pub const DARWIN_VM_MAX_CRED_PAYLOAD_BYTES: usize = 32 * 1024;
+/// Strict maximum byte size of an ephemeral credential disk image (64 KiB).
+pub const DARWIN_VM_MAX_CRED_DISK_BYTES: u64 = 64 * 1024;
+const MAX_CRED_HANDLE_REF_BYTES: usize = 128;
+/// The host relay must listen on an unprivileged port.
+const MIN_HOST_RELAY_TCP_PORT: u16 = 1024;
 
 #[cfg(test)]
 const SHA256_HEX_LEN: usize = 64;
@@ -106,6 +124,10 @@ pub struct GuestFirewallPolicyV1 {
     pub allow_nat_resolver_dns: bool,
     pub allowed_egress_tcp_ports: Vec<u16>,
     pub blocked_egress_cidrs: Vec<String>,
+    /// TCP port of the host credential relay, reachable ONLY on the NAT
+    /// gateway address. Omitted from canonical JSON when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_relay_tcp_port: Option<u16>,
 }
 
 impl GuestFirewallPolicyV1 {
@@ -127,6 +149,7 @@ impl GuestFirewallPolicyV1 {
                 .iter()
                 .map(|cidr| (*cidr).to_owned())
                 .collect(),
+            host_relay_tcp_port: None,
         }
     }
 
@@ -151,7 +174,20 @@ impl GuestFirewallPolicyV1 {
                 .iter()
                 .map(|cidr| (*cidr).to_owned())
                 .collect(),
+            host_relay_tcp_port: None,
         };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// [`Self::for_apple_nat`] plus one pinned host credential relay port on
+    /// the NAT gateway.
+    pub fn for_apple_nat_with_relay(
+        allowed_egress_tcp_ports: Vec<u16>,
+        host_relay_tcp_port: u16,
+    ) -> Result<Self> {
+        let mut policy = Self::for_apple_nat(&allowed_egress_tcp_ports)?;
+        policy.host_relay_tcp_port = Some(host_relay_tcp_port);
         policy.validate()?;
         Ok(policy)
     }
@@ -193,6 +229,10 @@ impl GuestFirewallPolicyV1 {
                     self.allowed_egress_tcp_ports.is_empty(),
                     "offline network_profile='none' must have empty allowed_egress_tcp_ports"
                 );
+                ensure!(
+                    self.host_relay_tcp_port.is_none(),
+                    "offline network_profile='none' must not set host_relay_tcp_port"
+                );
             }
             DarwinVmNetworkProfile::AppleNat => {
                 ensure!(
@@ -213,6 +253,16 @@ impl GuestFirewallPolicyV1 {
                         "guest firewall refuses forbidden egress TCP port {port}"
                     );
                     prev = port;
+                }
+                if let Some(port) = self.host_relay_tcp_port {
+                    ensure!(
+                        port >= MIN_HOST_RELAY_TCP_PORT,
+                        "host_relay_tcp_port {port} must be an unprivileged port (>= {MIN_HOST_RELAY_TCP_PORT})"
+                    );
+                    ensure!(
+                        !FORBIDDEN_EGRESS_TCP_PORTS.contains(&port),
+                        "guest firewall refuses forbidden host relay TCP port {port}"
+                    );
                 }
             }
         }
@@ -240,7 +290,8 @@ impl GuestFirewallPolicyV1 {
     /// when `allow_nat_resolver_dns == true` and its port-53 allow rule is
     /// emitted strictly BEFORE the `@blocked_ipv4` drop rule so Apple's
     /// `192.168.64.1` NAT DNS resolver works while all other RFC1918/host
-    /// traffic remains dropped.
+    /// traffic remains dropped. A `host_relay_tcp_port` likewise requires the
+    /// gateway address and adds one TCP allow rule for that address and port.
     pub fn render_nftables_ruleset(&self, nat_resolver_ipv4: Option<Ipv4Addr>) -> Result<String> {
         self.validate()?;
         let mut ipv4_cidrs: Vec<&str> = Vec::new();
@@ -292,6 +343,13 @@ impl GuestFirewallPolicyV1 {
                 "    icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept"
                     .to_owned(),
             );
+        }
+        if let Some(relay_port) = self.host_relay_tcp_port {
+            let gateway = nat_resolver_ipv4
+                .context("host relay firewall rule requires the NAT gateway IPv4")?;
+            output_rules.push(format!(
+                "    ip daddr {gateway} tcp dport {relay_port} accept"
+            ));
         }
         output_rules.push("    ip daddr @blocked_ipv4 drop".to_owned());
         output_rules.push("    ip6 daddr @blocked_ipv6 drop".to_owned());
@@ -419,6 +477,17 @@ impl DarwinVmSeedPayloadV1 {
                 !self.credential_disk_expected,
                 "offline seed payload forbids credential_disk_expected=true"
             );
+            ensure!(
+                self.firewall_policy.host_relay_tcp_port.is_none(),
+                "offline seed payload forbids host_relay_tcp_port"
+            );
+        }
+        if self.credential_disk_expected {
+            ensure!(
+                self.network_profile == DarwinVmNetworkProfile::AppleNat
+                    && self.firewall_policy.host_relay_tcp_port.is_some(),
+                "credential_disk_expected=true requires apple_nat with a pinned host_relay_tcp_port"
+            );
         }
         let encoded = canonical_json_bytes(self)?;
         ensure!(
@@ -445,73 +514,25 @@ impl DarwinVmSeedPayloadV1 {
 /// JSON + zero padding) suitable for direct `virtio-blk` attachment.
 pub fn encode_seed_disk_image(payload: &DarwinVmSeedPayloadV1) -> Result<Vec<u8>> {
     let json_bytes = payload.canonical_json()?;
-    let digest_hex = crate::artifacts::state_auth::sha256_hex(&json_bytes);
-    let digest_bytes = decode_sha256_bytes(&digest_hex)?;
-    let raw_len = DARWIN_VM_SEED_HEADER_BYTES
-        .checked_add(json_bytes.len())
-        .context("seed disk image length overflow")?;
-    let aligned_len = raw_len.div_ceil(DARWIN_VM_SEED_BLOCK_ALIGN) * DARWIN_VM_SEED_BLOCK_ALIGN;
-    ensure!(
-        (aligned_len as u64) <= DARWIN_VM_MAX_SEED_DISK_BYTES,
-        "aligned seed disk image size {aligned_len} exceeds {DARWIN_VM_MAX_SEED_DISK_BYTES} bytes"
-    );
-    let payload_len_u32 =
-        u32::try_from(json_bytes.len()).context("seed payload length overflow")?;
-
-    let mut image = vec![0u8; aligned_len];
-    image[0..8].copy_from_slice(DARWIN_VM_SEED_IMAGE_MAGIC);
-    image[8..12].copy_from_slice(&DARWIN_VM_SCHEMA_VERSION.to_be_bytes());
-    image[12..16].copy_from_slice(&payload_len_u32.to_be_bytes());
-    image[16..48].copy_from_slice(&digest_bytes);
-    image[48..48 + json_bytes.len()].copy_from_slice(&json_bytes);
-    Ok(image)
+    frame_disk_image(
+        DARWIN_VM_SEED_IMAGE_MAGIC,
+        &json_bytes,
+        DARWIN_VM_MAX_SEED_DISK_BYTES,
+        "seed",
+    )
 }
 
 /// Decodes and verifies a 4 KiB sector-aligned seed disk image, checking
 /// alignment, magic, schema version, length bounds, SHA-256 integrity,
 /// zero-filled trailing padding, and strict payload schema validation.
 pub fn decode_seed_disk_image(image: &[u8]) -> Result<DarwinVmSeedPayloadV1> {
-    ensure!(
-        !image.is_empty()
-            && image.len().is_multiple_of(DARWIN_VM_SEED_BLOCK_ALIGN)
-            && (image.len() as u64) <= DARWIN_VM_MAX_SEED_DISK_BYTES,
-        "seed disk image size {} must be a positive multiple of {DARWIN_VM_SEED_BLOCK_ALIGN} <= {DARWIN_VM_MAX_SEED_DISK_BYTES}",
-        image.len()
-    );
-    ensure!(
-        &image[0..8] == DARWIN_VM_SEED_IMAGE_MAGIC,
-        "seed disk image magic header mismatch"
-    );
-    let version = u32::from_be_bytes([image[8], image[9], image[10], image[11]]);
-    ensure!(
-        version == DARWIN_VM_SCHEMA_VERSION,
-        "unsupported seed disk image format version {version}"
-    );
-    let payload_len = u32::from_be_bytes([image[12], image[13], image[14], image[15]]) as usize;
-    ensure!(
-        (1..=DARWIN_VM_MAX_SEED_PAYLOAD_BYTES).contains(&payload_len),
-        "seed disk payload length {payload_len} outside bounds (1..={DARWIN_VM_MAX_SEED_PAYLOAD_BYTES})"
-    );
-    let end = DARWIN_VM_SEED_HEADER_BYTES
-        .checked_add(payload_len)
-        .context("seed payload offset overflow")?;
-    ensure!(
-        end <= image.len(),
-        "seed disk payload end {end} exceeds image length {}",
-        image.len()
-    );
-    let expected_padding = &image[end..];
-    ensure!(
-        expected_padding.iter().all(|&b| b == 0),
-        "seed disk trailing sector padding contains non-zero bytes"
-    );
-    let json_bytes = &image[DARWIN_VM_SEED_HEADER_BYTES..end];
-    let expected_digest = &image[16..48];
-    let actual_digest = decode_sha256_bytes(&crate::artifacts::state_auth::sha256_hex(json_bytes))?;
-    ensure!(
-        actual_digest.as_slice() == expected_digest,
-        "seed disk payload SHA-256 does not match framing header digest"
-    );
+    let json_bytes = unframe_disk_image(
+        image,
+        DARWIN_VM_SEED_IMAGE_MAGIC,
+        DARWIN_VM_MAX_SEED_DISK_BYTES,
+        DARWIN_VM_MAX_SEED_PAYLOAD_BYTES,
+        "seed",
+    )?;
     let payload: DarwinVmSeedPayloadV1 =
         serde_json::from_slice(json_bytes).context("seed disk payload JSON failed strict parse")?;
     payload.validate()?;
@@ -521,6 +542,356 @@ pub fn decode_seed_disk_image(image: &[u8]) -> Result<DarwinVmSeedPayloadV1> {
         "seed disk payload JSON must be encoded in canonical form"
     );
     Ok(payload)
+}
+
+/// Frames `json_bytes` behind a 48-byte header into a zero-padded,
+/// sector-aligned disk image.
+fn frame_disk_image(
+    magic: &[u8; 8],
+    json_bytes: &[u8],
+    max_disk_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let digest_hex = crate::artifacts::state_auth::sha256_hex(json_bytes);
+    let digest_bytes = decode_sha256_bytes(&digest_hex)?;
+    let raw_len = DARWIN_VM_SEED_HEADER_BYTES
+        .checked_add(json_bytes.len())
+        .with_context(|| format!("{label} disk image length overflow"))?;
+    let aligned_len = raw_len.div_ceil(DARWIN_VM_SEED_BLOCK_ALIGN) * DARWIN_VM_SEED_BLOCK_ALIGN;
+    ensure!(
+        (aligned_len as u64) <= max_disk_bytes,
+        "aligned {label} disk image size {aligned_len} exceeds {max_disk_bytes} bytes"
+    );
+    let payload_len_u32 = u32::try_from(json_bytes.len())
+        .with_context(|| format!("{label} payload length overflow"))?;
+
+    let mut image = vec![0u8; aligned_len];
+    image[0..8].copy_from_slice(magic);
+    image[8..12].copy_from_slice(&DARWIN_VM_SCHEMA_VERSION.to_be_bytes());
+    image[12..16].copy_from_slice(&payload_len_u32.to_be_bytes());
+    image[16..48].copy_from_slice(&digest_bytes);
+    image[48..48 + json_bytes.len()].copy_from_slice(json_bytes);
+    Ok(image)
+}
+
+/// Verifies alignment, magic, version, length bounds, zero-filled padding and
+/// SHA-256, returning the framed payload bytes.
+fn unframe_disk_image<'a>(
+    image: &'a [u8],
+    magic: &[u8; 8],
+    max_disk_bytes: u64,
+    max_payload_bytes: usize,
+    label: &str,
+) -> Result<&'a [u8]> {
+    ensure!(
+        !image.is_empty()
+            && image.len().is_multiple_of(DARWIN_VM_SEED_BLOCK_ALIGN)
+            && (image.len() as u64) <= max_disk_bytes,
+        "{label} disk image size {} must be a positive multiple of {DARWIN_VM_SEED_BLOCK_ALIGN} <= {max_disk_bytes}",
+        image.len()
+    );
+    ensure!(
+        &image[0..8] == magic,
+        "{label} disk image magic header mismatch"
+    );
+    let version = u32::from_be_bytes([image[8], image[9], image[10], image[11]]);
+    ensure!(
+        version == DARWIN_VM_SCHEMA_VERSION,
+        "unsupported {label} disk image format version {version}"
+    );
+    let payload_len = u32::from_be_bytes([image[12], image[13], image[14], image[15]]) as usize;
+    ensure!(
+        (1..=max_payload_bytes).contains(&payload_len),
+        "{label} disk payload length {payload_len} outside bounds (1..={max_payload_bytes})"
+    );
+    let end = DARWIN_VM_SEED_HEADER_BYTES
+        .checked_add(payload_len)
+        .with_context(|| format!("{label} payload offset overflow"))?;
+    ensure!(
+        end <= image.len(),
+        "{label} disk payload end {end} exceeds image length {}",
+        image.len()
+    );
+    ensure!(
+        image[end..].iter().all(|&b| b == 0),
+        "{label} disk trailing sector padding contains non-zero bytes"
+    );
+    let json_bytes = &image[DARWIN_VM_SEED_HEADER_BYTES..end];
+    let actual_digest = decode_sha256_bytes(&crate::artifacts::state_auth::sha256_hex(json_bytes))?;
+    ensure!(
+        actual_digest.as_slice() == &image[16..48],
+        "{label} disk payload SHA-256 does not match framing header digest"
+    );
+    Ok(json_bytes)
+}
+
+#[cfg(unix)]
+pub(super) fn wipe_bytes(buffer: &mut Vec<u8>) {
+    zeroize::Zeroize::zeroize(buffer);
+}
+
+#[cfg(not(unix))]
+pub(super) fn wipe_bytes(buffer: &mut Vec<u8>) {
+    for byte in buffer.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, exclusively borrowed `u8`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    buffer.clear();
+}
+
+fn wipe_string(value: &mut String) {
+    // `into_bytes` keeps the allocation, so the original buffer is wiped.
+    wipe_bytes(&mut std::mem::take(value).into_bytes());
+}
+
+/// Accepts only a canonical `http://<ipv4>:<port>` origin on an unprivileged
+/// port. The rejected value is never echoed.
+pub(super) fn validate_relay_origin(url: &str) -> Result<()> {
+    let address: SocketAddrV4 = url
+        .strip_prefix("http://")
+        .and_then(|authority| authority.parse().ok())
+        .context("relay_base_url must be a bare http://<ipv4>:<port> origin")?;
+    ensure!(
+        url == format!("http://{address}"),
+        "relay_base_url must be in canonical form"
+    );
+    ensure!(
+        address.port() >= MIN_HOST_RELAY_TCP_PORT,
+        "relay_base_url port must be >= {MIN_HOST_RELAY_TCP_PORT}"
+    );
+    Ok(())
+}
+
+/// Provider whose client environment a relay token is scoped to.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestRelayProvider {
+    OpenAi,
+    Anthropic,
+    Gemini,
+    Xai,
+}
+
+impl GuestRelayProvider {
+    pub fn to_relay_provider_kind(self) -> RelayProviderKind {
+        match self {
+            Self::OpenAi => RelayProviderKind::OpenAi,
+            Self::Anthropic => RelayProviderKind::Anthropic,
+            Self::Gemini => RelayProviderKind::Gemini,
+            Self::Xai => RelayProviderKind::Xai,
+        }
+    }
+}
+
+impl From<RelayProviderKind> for GuestRelayProvider {
+    fn from(kind: RelayProviderKind) -> Self {
+        match kind {
+            RelayProviderKind::OpenAi => Self::OpenAi,
+            RelayProviderKind::Anthropic => Self::Anthropic,
+            RelayProviderKind::Gemini => Self::Gemini,
+            RelayProviderKind::Xai => Self::Xai,
+        }
+    }
+}
+
+/// One credential handle and its ephemeral relay token.
+///
+/// Fields are declared in key order so serialization is canonical JSON.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestCredentialHandleEntryV1 {
+    pub ephemeral_token_hex: String,
+    pub handle_ref: String,
+    pub provider: GuestRelayProvider,
+    pub relay_base_url: String,
+}
+
+impl GuestCredentialHandleEntryV1 {
+    fn validate(&self) -> Result<()> {
+        validate_non_empty_token(&self.handle_ref, "credential.handle_ref")?;
+        ensure!(
+            self.handle_ref.len() <= MAX_CRED_HANDLE_REF_BYTES,
+            "credential.handle_ref exceeds {MAX_CRED_HANDLE_REF_BYTES} bytes"
+        );
+        validate_sha256_hex(&self.ephemeral_token_hex, "credential.ephemeral_token_hex")?;
+        validate_relay_origin(&self.relay_base_url)
+    }
+}
+
+impl fmt::Debug for GuestCredentialHandleEntryV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuestCredentialHandleEntryV1")
+            .field("handle_ref", &self.handle_ref)
+            .field("provider", &self.provider)
+            .field("relay_base_url", &self.relay_base_url)
+            .field("ephemeral_token_hex", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for GuestCredentialHandleEntryV1 {
+    fn drop(&mut self) {
+        wipe_string(&mut self.ephemeral_token_hex);
+    }
+}
+
+/// Sealed credential disk payload for one VM incarnation.
+///
+/// Fields are declared in key order so serialization is canonical JSON.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestCredentialBundleV1 {
+    pub entries: Vec<GuestCredentialHandleEntryV1>,
+    pub incarnation_id: String,
+    pub schema_version: u32,
+    pub session_nonce_hex: String,
+}
+
+impl GuestCredentialBundleV1 {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.schema_version == DARWIN_VM_SCHEMA_VERSION,
+            "unsupported credential bundle schema_version {}",
+            self.schema_version
+        );
+        validate_non_empty_token(&self.incarnation_id, "credential.incarnation_id")?;
+        validate_sha256_hex(&self.session_nonce_hex, "credential.session_nonce_hex")?;
+        ensure!(
+            !self.entries.is_empty() && self.entries.len() <= DARWIN_VM_MAX_CRED_HANDLES,
+            "credential bundle entry count {} outside bounds (1..={DARWIN_VM_MAX_CRED_HANDLES})",
+            self.entries.len()
+        );
+        let mut handles = BTreeSet::new();
+        for entry in &self.entries {
+            entry.validate()?;
+            ensure!(
+                handles.insert(entry.handle_ref.as_str()),
+                "duplicate credential handle_ref"
+            );
+        }
+        Ok(())
+    }
+
+    /// Binds the bundle to one seed and NAT gateway: same incarnation and
+    /// nonce, and every entry pointing exactly at the pinned host relay.
+    pub fn validate_for_seed(
+        &self,
+        seed: &DarwinVmSeedPayloadV1,
+        nat_gateway_ipv4: Ipv4Addr,
+    ) -> Result<()> {
+        self.validate()?;
+        seed.validate()?;
+        ensure!(
+            seed.network_profile == DarwinVmNetworkProfile::AppleNat
+                && seed.credential_disk_expected,
+            "seed does not expect a guest credential disk"
+        );
+        let relay_port = seed
+            .firewall_policy
+            .host_relay_tcp_port
+            .context("seed firewall policy has no host_relay_tcp_port")?;
+        ensure!(
+            !nat_gateway_ipv4.is_unspecified()
+                && !nat_gateway_ipv4.is_broadcast()
+                && !nat_gateway_ipv4.is_multicast()
+                && !nat_gateway_ipv4.is_loopback(),
+            "invalid NAT gateway IPv4 '{nat_gateway_ipv4}'"
+        );
+        ensure!(
+            self.incarnation_id == seed.incarnation_id,
+            "credential bundle incarnation mismatch"
+        );
+        ensure!(
+            constant_time_eq(
+                self.session_nonce_hex.as_bytes(),
+                seed.session_nonce_hex.as_bytes()
+            ),
+            "credential bundle session nonce mismatch"
+        );
+        let relay_base_url = format!("http://{nat_gateway_ipv4}:{relay_port}");
+        ensure!(
+            self.entries
+                .iter()
+                .all(|entry| entry.relay_base_url == relay_base_url),
+            "credential bundle relay_base_url does not match the pinned host relay"
+        );
+        Ok(())
+    }
+}
+
+impl fmt::Debug for GuestCredentialBundleV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuestCredentialBundleV1")
+            .field("schema_version", &self.schema_version)
+            .field("incarnation_id", &self.incarnation_id)
+            .field("session_nonce_hex", &"[REDACTED]")
+            .field("entries", &self.entries)
+            .finish()
+    }
+}
+
+impl Drop for GuestCredentialBundleV1 {
+    fn drop(&mut self) {
+        wipe_string(&mut self.session_nonce_hex);
+    }
+}
+
+/// Serialized secrets that are wiped on every exit path.
+struct WipedBytes(Vec<u8>);
+
+impl Drop for WipedBytes {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.0);
+    }
+}
+
+fn credential_bundle_json(bundle: &GuestCredentialBundleV1) -> Result<WipedBytes> {
+    // Serialize directly: an intermediate value tree would leave unwiped copies
+    // of the secrets, as would reallocation of an undersized buffer.
+    let mut json = WipedBytes(Vec::with_capacity(DARWIN_VM_MAX_CRED_PAYLOAD_BYTES));
+    serde_json::to_writer(&mut json.0, bundle).context("encode credential bundle")?;
+    ensure!(
+        json.0.len() <= DARWIN_VM_MAX_CRED_PAYLOAD_BYTES,
+        "serialized credential bundle exceeds {DARWIN_VM_MAX_CRED_PAYLOAD_BYTES} bytes"
+    );
+    Ok(json)
+}
+
+/// Encodes a validated bundle into a sector-aligned `MARSCRED` disk image.
+/// The returned image holds live tokens; the caller must wipe it after use.
+pub fn encode_credential_disk_image(bundle: &GuestCredentialBundleV1) -> Result<Vec<u8>> {
+    bundle.validate()?;
+    let json = credential_bundle_json(bundle)?;
+    frame_disk_image(
+        &DARWIN_VM_CRED_DISK_MAGIC,
+        &json.0,
+        DARWIN_VM_MAX_CRED_DISK_BYTES,
+        "credential",
+    )
+}
+
+/// Decodes a `MARSCRED` disk image with the same framing checks as the seed
+/// disk. Seed binding is checked separately by
+/// [`GuestCredentialBundleV1::validate_for_seed`].
+pub fn decode_credential_disk_image(image: &[u8]) -> Result<GuestCredentialBundleV1> {
+    let json_bytes = unframe_disk_image(
+        image,
+        &DARWIN_VM_CRED_DISK_MAGIC,
+        DARWIN_VM_MAX_CRED_DISK_BYTES,
+        DARWIN_VM_MAX_CRED_PAYLOAD_BYTES,
+        "credential",
+    )?;
+    // Parser errors can quote input values, so they are deliberately discarded.
+    let bundle: GuestCredentialBundleV1 = serde_json::from_slice(json_bytes)
+        .ok()
+        .context("credential disk payload JSON failed strict parse")?;
+    bundle.validate()?;
+    ensure!(
+        credential_bundle_json(&bundle)?.0 == json_bytes,
+        "credential disk payload JSON must be encoded in canonical form"
+    );
+    Ok(bundle)
 }
 
 fn decode_sha256_bytes(hex_str: &str) -> Result<[u8; 32]> {
@@ -862,6 +1233,23 @@ mod tests {
     use super::*;
     use crate::darwin_vm::vsock_protocol::DARWIN_VM_VSOCK_DEFAULT_PORT;
 
+    const GATEWAY: Ipv4Addr = Ipv4Addr::new(192, 168, 64, 1);
+    const RELAY_PORT: u16 = 48123;
+
+    fn sample_bundle() -> GuestCredentialBundleV1 {
+        GuestCredentialBundleV1 {
+            entries: vec![GuestCredentialHandleEntryV1 {
+                ephemeral_token_hex: "1".repeat(SHA256_HEX_LEN),
+                handle_ref: "primary".to_owned(),
+                provider: GuestRelayProvider::OpenAi,
+                relay_base_url: format!("http://{GATEWAY}:{RELAY_PORT}"),
+            }],
+            incarnation_id: "inc-seed-1".to_owned(),
+            schema_version: DARWIN_VM_SCHEMA_VERSION,
+            session_nonce_hex: "a".repeat(SHA256_HEX_LEN),
+        }
+    }
+
     fn sample_limits() -> GuestCgroupLimits {
         GuestCgroupLimits {
             cpu_quota_percent: 200,
@@ -874,7 +1262,9 @@ mod tests {
     fn sample_seed(network_profile: DarwinVmNetworkProfile) -> Result<DarwinVmSeedPayloadV1> {
         let firewall_policy = match network_profile {
             DarwinVmNetworkProfile::None => GuestFirewallPolicyV1::for_offline_none(),
-            DarwinVmNetworkProfile::AppleNat => GuestFirewallPolicyV1::for_apple_nat(&[443])?,
+            DarwinVmNetworkProfile::AppleNat => {
+                GuestFirewallPolicyV1::for_apple_nat_with_relay(vec![443], RELAY_PORT)?
+            }
         };
         Ok(DarwinVmSeedPayloadV1 {
             schema_version: DARWIN_VM_SCHEMA_VERSION,
@@ -1135,6 +1525,242 @@ mod tests {
             loss_proof.verified_absent_paths(),
             expected_paths.as_slice()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn host_relay_rule_is_narrow_and_precedes_private_drop() -> Result<()> {
+        let plain = GuestFirewallPolicyV1::for_apple_nat(&[443])?;
+        let relay = GuestFirewallPolicyV1::for_apple_nat_with_relay(vec![443], RELAY_PORT)?;
+        let relay_nft = relay.render_nftables_ruleset(Some(GATEWAY))?;
+        let rule = "    ip daddr 192.168.64.1 tcp dport 48123 accept\n";
+        let rule_pos = relay_nft.find(rule).context("relay rule missing")?;
+        let drop_pos = relay_nft
+            .find("ip daddr @blocked_ipv4 drop")
+            .context("private drop rule missing")?;
+        assert!(rule_pos < drop_pos);
+        // The relay adds exactly that line; every other rule and CIDR is unchanged.
+        assert_eq!(
+            relay_nft.replacen(rule, "", 1),
+            plain.render_nftables_ruleset(Some(GATEWAY))?
+        );
+        assert_eq!(relay.blocked_egress_cidrs, MANDATORY_BLOCKED_EGRESS_CIDRS);
+        assert!(relay.render_nftables_ruleset(None).is_err());
+        let mut no_dns = relay.clone();
+        no_dns.allow_nat_resolver_dns = false;
+        assert!(no_dns.render_nftables_ruleset(None).is_err());
+
+        for port in [0, 22, 53, 80, 443, 1023, 2375, 5353, 5900] {
+            assert!(
+                GuestFirewallPolicyV1::for_apple_nat_with_relay(vec![443], port).is_err(),
+                "relay port {port} must be refused"
+            );
+        }
+        GuestFirewallPolicyV1::for_apple_nat_with_relay(vec![443], 1024)?;
+        let mut offline = GuestFirewallPolicyV1::for_offline_none();
+        offline.host_relay_tcp_port = Some(RELAY_PORT);
+        assert!(offline.validate().is_err());
+
+        // Policies without a relay keep their canonical bytes.
+        assert_eq!(
+            String::from_utf8(plain.canonical_json()?)?,
+            concat!(
+                r#"{"allow_established_related":true,"allow_loopback":true,"#,
+                r#""allow_nat_resolver_dns":true,"allowed_egress_tcp_ports":[443],"#,
+                r#""blocked_egress_cidrs":["10.0.0.0/8","100.64.0.0/10","169.254.0.0/16","#,
+                r#""172.16.0.0/12","192.168.0.0/16","224.0.0.0/4","::ffff:0:0/96","#,
+                r#""fc00::/7","fe80::/10","ff00::/8"],"default_forward":"drop","#,
+                r#""default_input":"drop","default_output":"drop","#,
+                r#""network_profile":"apple_nat","schema_version":1}"#,
+            )
+        );
+        assert!(
+            !String::from_utf8(GuestFirewallPolicyV1::for_offline_none().canonical_json()?)?
+                .contains("host_relay_tcp_port")
+        );
+        let decoded: GuestFirewallPolicyV1 = serde_json::from_slice(&relay.canonical_json()?)?;
+        assert_eq!(decoded, relay);
+        Ok(())
+    }
+
+    #[test]
+    fn seed_payload_requires_pinned_relay_for_credential_disk() -> Result<()> {
+        let relay = sample_seed(DarwinVmNetworkProfile::AppleNat)?;
+        relay.validate()?;
+
+        let mut unpinned = relay.clone();
+        unpinned.firewall_policy = GuestFirewallPolicyV1::for_apple_nat(&[443])?;
+        assert!(unpinned.validate().is_err());
+        unpinned.credential_disk_expected = false;
+        unpinned.validate()?;
+
+        let mut offline = sample_seed(DarwinVmNetworkProfile::None)?;
+        offline.firewall_policy.host_relay_tcp_port = Some(RELAY_PORT);
+        assert!(offline.validate().is_err());
+        offline.credential_disk_expected = true;
+        assert!(offline.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn credential_disk_codec_round_trips_and_fails_closed() -> Result<()> {
+        let bundle = sample_bundle();
+        let image = encode_credential_disk_image(&bundle)?;
+        assert_eq!(&image[..8], b"MARSCRED");
+        assert_eq!(image.len() % DARWIN_VM_SEED_BLOCK_ALIGN, 0);
+        assert_eq!(decode_credential_disk_image(&image)?, bundle);
+        assert_eq!(
+            credential_bundle_json(&bundle)?.0,
+            canonical_json_bytes(&bundle)?
+        );
+
+        // Magic, version, length, digest, body and padding corruption.
+        for index in [
+            0,
+            11,
+            15,
+            16,
+            DARWIN_VM_SEED_HEADER_BYTES + 2,
+            image.len() - 1,
+        ] {
+            let mut corrupt = image.clone();
+            corrupt[index] ^= 1;
+            assert!(
+                decode_credential_disk_image(&corrupt).is_err(),
+                "offset {index}"
+            );
+        }
+        assert!(decode_credential_disk_image(&image[..image.len() - 1]).is_err());
+        assert!(decode_credential_disk_image(&[]).is_err());
+        assert!(decode_seed_disk_image(&image).is_err());
+
+        let framed = |json: &[u8]| {
+            frame_disk_image(
+                &DARWIN_VM_CRED_DISK_MAGIC,
+                json,
+                DARWIN_VM_MAX_CRED_DISK_BYTES,
+                "credential",
+            )
+        };
+        let pretty = framed(&serde_json::to_vec_pretty(&bundle)?)?;
+        assert!(decode_credential_disk_image(&pretty).is_err());
+
+        // A strict parse failure must not quote secret input back.
+        let secret = "f".repeat(SHA256_HEX_LEN);
+        let misplaced = framed(format!(r#"{{"schema_version":"{secret}"}}"#).as_bytes())?;
+        let Err(error) = decode_credential_disk_image(&misplaced) else {
+            bail!("misplaced secret must be rejected");
+        };
+        assert!(!format!("{error:?}").contains(&secret));
+        Ok(())
+    }
+
+    #[test]
+    fn credential_bundle_is_bound_to_seed_gateway_and_port() -> Result<()> {
+        let seed = sample_seed(DarwinVmNetworkProfile::AppleNat)?;
+        let bundle = sample_bundle();
+        bundle.validate_for_seed(&seed, GATEWAY)?;
+
+        let rendered = format!("{bundle:?} {bundle:#?}");
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains(&bundle.entries[0].ephemeral_token_hex));
+        assert!(!rendered.contains(&bundle.session_nonce_hex));
+
+        for gateway in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::new(192, 168, 64, 2),
+        ] {
+            assert!(bundle.validate_for_seed(&seed, gateway).is_err());
+        }
+        let mut other_port = seed.clone();
+        other_port.firewall_policy.host_relay_tcp_port = Some(RELAY_PORT + 1);
+        assert!(bundle.validate_for_seed(&other_port, GATEWAY).is_err());
+        let mut no_disk = seed.clone();
+        no_disk.credential_disk_expected = false;
+        assert!(bundle.validate_for_seed(&no_disk, GATEWAY).is_err());
+
+        let mut other = bundle.clone();
+        other.incarnation_id = "inc-seed-2".to_owned();
+        assert!(other.validate_for_seed(&seed, GATEWAY).is_err());
+        let mut other = bundle.clone();
+        other.session_nonce_hex = "b".repeat(SHA256_HEX_LEN);
+        assert!(other.validate_for_seed(&seed, GATEWAY).is_err());
+
+        for url in [
+            "http://192.168.64.2:48123",
+            "http://192.168.64.1:48124",
+            "https://192.168.64.1:48123",
+            "http://192.168.64.1:48123/",
+            "http://192.168.64.1:48123/v1",
+            "http://192.168.64.1:48123?q=1",
+            "http://192.168.64.1:48123#f",
+            "http://user@192.168.64.1:48123",
+            "http://192.168.64.1:048123",
+            "http://192.168.64.1:80",
+            "http://192.168.64.1",
+            "http://relay.example:48123",
+        ] {
+            let mut other = bundle.clone();
+            other.entries[0].relay_base_url = url.to_owned();
+            assert!(other.validate_for_seed(&seed, GATEWAY).is_err(), "{url}");
+        }
+
+        for token in [
+            String::new(),
+            "1".repeat(SHA256_HEX_LEN - 1),
+            "1".repeat(SHA256_HEX_LEN + 1),
+            "A".repeat(SHA256_HEX_LEN),
+            "g".repeat(SHA256_HEX_LEN),
+        ] {
+            let mut other = bundle.clone();
+            other.entries[0].ephemeral_token_hex = token;
+            assert!(other.validate().is_err());
+            assert!(encode_credential_disk_image(&other).is_err());
+        }
+        for handle in [String::new(), " padded".to_owned(), "h".repeat(129)] {
+            let mut other = bundle.clone();
+            other.entries[0].handle_ref = handle;
+            assert!(other.validate().is_err());
+        }
+
+        let mut duplicate = bundle.clone();
+        duplicate.entries.push(bundle.entries[0].clone());
+        assert!(duplicate.validate().is_err());
+        let mut empty = bundle.clone();
+        empty.entries.clear();
+        assert!(empty.validate().is_err());
+
+        let mut full = bundle.clone();
+        full.entries = (0..DARWIN_VM_MAX_CRED_HANDLES)
+            .map(|index| {
+                let mut entry = bundle.entries[0].clone();
+                entry.handle_ref = format!("{index:\\>128}");
+                entry
+            })
+            .collect();
+        assert_eq!(
+            decode_credential_disk_image(&encode_credential_disk_image(&full)?)?,
+            full
+        );
+        let mut extra = bundle.entries[0].clone();
+        extra.handle_ref = "one-too-many".to_owned();
+        full.entries.push(extra);
+        assert!(full.validate().is_err());
+
+        for kind in [
+            RelayProviderKind::OpenAi,
+            RelayProviderKind::Anthropic,
+            RelayProviderKind::Gemini,
+            RelayProviderKind::Xai,
+        ] {
+            assert_eq!(
+                GuestRelayProvider::from(kind).to_relay_provider_kind(),
+                kind
+            );
+        }
         Ok(())
     }
 }
