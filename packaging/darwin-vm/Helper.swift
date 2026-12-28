@@ -3,14 +3,15 @@ import Foundation
 import Security
 import Virtualization
 
-// Dedicated macOS Virtualization.framework helper for MARS (Slice 5-VM Phase 5v-b..5v-d).
+// Dedicated macOS Virtualization.framework helper for MARS (Slice 5-VM Phase 5v-b..5v-e).
 //
 // Authority boundary:
 // - Owns VZVirtualMachine configuration validation (5v-a), headless VM boot,
 //   bounded graceful/destructive stop lifecycle, parent-loss supervision, and
 //   ephemeral seed shredding (5v-b), read-only ephemeral seed disk attachment
 //   and vsock port validation (5v-c), and six-class teardown tagging plus
-//   bounded pause/resume (freeze/thaw) deadline enforcement (5v-d).
+//   bounded pause/resume (freeze/thaw) deadline enforcement (5v-d),
+//   and a host-only Unix socket bridge to guest vsock (5v-e).
 // - Holds zero repository, provider, credential, or publication authority.
 // - Deployment floor: macOS 12.0 (VZGenericPlatformConfiguration + destructive stop).
 // - Strictly excludes VirtioFS/directory sharing, shared clipboard, USB, consoles,
@@ -84,6 +85,7 @@ private struct DeviceGraphConfigInput: Codable {
     let usb_devices: Int?
     let shared_clipboard: Bool?
     let vsock_port: UInt32?
+    let vsock_bridge_socket_path: String?
     let graceful_shutdown_timeout_secs: UInt64?
     let max_runtime_secs: UInt64?
     let max_freeze_secs: UInt64?
@@ -113,6 +115,7 @@ private struct ValidationReport: Codable {
     let vsock_devices: Int
     let entropy_devices: Int
     let vsock_port: UInt32?
+    let vsock_bridge_configured: Bool
     let seed_disk_attached: Bool
 }
 
@@ -733,6 +736,22 @@ private func buildAndValidateConfiguration(
     } else {
         normalizedShredRoot = nil
     }
+    if let path = input.vsock_bridge_socket_path {
+        guard let port = input.vsock_port, port > 0 else {
+            throw HelperError.message("vsock bridge requires a positive vsock_port")
+        }
+        guard let root = normalizedShredRoot, path.utf8.starts(with: (root + "/").utf8),
+              path.utf8.count <= 100,
+              !path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+              !path.components(separatedBy: "/").dropFirst().contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+            throw HelperError.message("vsock bridge requires a canonical path inside ephemeral_shred_root of at most 100 UTF-8 bytes")
+        }
+        guard !attachedPaths.contains(path), path != input.serial_output_path else {
+            throw HelperError.message("vsock bridge must not alias a VM attachment or serial output")
+        }
+        let parent = try openBridgeParent(path)
+        Darwin.close(parent.fd)
+    }
     if !shredPaths.isEmpty, normalizedShredRoot == nil {
         throw HelperError.message("ephemeral_shred_root is required whenever ephemeral_files_to_shred is non-empty")
     }
@@ -969,6 +988,7 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
         vsock_devices: prepared.vzConfig.socketDevices.count,
         entropy_devices: prepared.vzConfig.entropyDevices.count,
         vsock_port: prepared.input.vsock_port,
+        vsock_bridge_configured: prepared.input.vsock_bridge_socket_path != nil,
         seed_disk_attached: prepared.input.seed_disk != nil
     )
 }
@@ -1100,6 +1120,207 @@ private final class HelperVmDelegate: NSObject, VZVirtualMachineDelegate {
     }
 }
 
+/// Both validation and bind require a fresh leaf in a private, pinned directory.
+private func openBridgeParent(_ path: String) throws -> VerifiedParentDir {
+    let parent = try openProtectedParentDirectory(
+        path, label: "vsock_bridge_socket_path", requireRootOwned: false
+    )
+    var st = stat()
+    // Darwin interprets slash as a byte even when Swift groups it with a combining mark.
+    guard !parent.leafName.utf8.contains(0x2f),
+          fstat(parent.fd, &st) == 0, st.st_uid == geteuid(), st.st_mode & 0o7777 == 0o700,
+          lstat(path, &st) == -1, errno == ENOENT,
+          fstatat(parent.fd, parent.leafName, &st, AT_SYMLINK_NOFOLLOW) == -1, errno == ENOENT else {
+        Darwin.close(parent.fd)
+        throw HelperError.message("vsock bridge requires an absent socket in an owner-private 0700 directory")
+    }
+    return parent
+}
+
+/// All mutable bridge state belongs to vzLifecycleQueue. Only the two blocking
+/// byte pumps run elsewhere. shutdown wakes both before their descriptors close.
+private final class VsockUnixBridge {
+    private let parent: VerifiedParentDir
+    private let device: VZVirtioSocketDevice
+    private let port: UInt32
+    private let failed: () -> Void
+    private var listener: DispatchSourceRead?
+    private var bound: stat?
+    private var active: Session?
+
+    private final class Session {
+        let host: Int32
+        var guest: VZVirtioSocketConnection?
+
+        init(_ host: Int32) { self.host = host }
+
+        func interrupt() {
+            Darwin.shutdown(host, SHUT_RDWR)
+            if let guest { Darwin.shutdown(guest.fileDescriptor, SHUT_RDWR) }
+        }
+
+        deinit {
+            Darwin.close(host)
+            guest?.close()
+        }
+    }
+
+    init(path: String, device: VZVirtioSocketDevice, port: UInt32, failed: @escaping () -> Void) throws {
+        self.device = device
+        self.port = port
+        self.failed = failed
+        parent = try openBridgeParent(path)
+        do {
+            try start(path)
+        } catch {
+            stop()
+            throw error
+        }
+    }
+
+    deinit {
+        stop()
+        Darwin.close(parent.fd)
+    }
+
+    private static func configure(_ fd: Int32, nonblocking: Bool = false) -> Bool {
+        var on: Int32 = 1
+        let flags = fcntl(fd, F_GETFL)
+        return flags >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) == 0
+            && fcntl(fd, F_SETFL, nonblocking ? flags | O_NONBLOCK : flags & ~O_NONBLOCK) == 0
+            && setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout.size(ofValue: on))) == 0
+    }
+
+    private func start(_ path: String) throws {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw HelperError.message("vsock bridge socket creation failed") }
+        defer { if listener == nil { Darwin.close(fd) } }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let bytes = Array(path.utf8) + [0]
+        guard bytes.count <= MemoryLayout.size(ofValue: address.sun_path),
+              Self.configure(fd, nonblocking: true) else {
+            throw HelperError.message("vsock bridge socket configuration failed")
+        }
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard result == 0 else { throw HelperError.message("vsock bridge bind failed (errno=\(errno))") }
+        var st = stat()
+        guard fstatat(parent.fd, parent.leafName, &st, AT_SYMLINK_NOFOLLOW) == 0,
+              st.st_mode & S_IFMT == S_IFSOCK, st.st_uid == geteuid() else {
+            throw HelperError.message("vsock bridge socket identity check failed")
+        }
+        bound = st
+        var current = stat()
+        guard fchmodat(parent.fd, parent.leafName, 0o600, AT_SYMLINK_NOFOLLOW) == 0,
+              lstat(path, &current) == 0, current.st_dev == st.st_dev, current.st_ino == st.st_ino,
+              current.st_mode & 0o7777 == 0o600, current.st_uid == geteuid(),
+              listen(fd, 1) == 0 else {
+            throw HelperError.message("vsock bridge permissions or listen failed (errno=\(errno))")
+        }
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: vzLifecycleQueue)
+        source.setCancelHandler { Darwin.close(fd) }
+        source.setEventHandler { [weak self] in self?.acceptClient(fd) }
+        listener = source
+        source.resume()
+    }
+
+    func stop() {
+        listener?.cancel()
+        if let active {
+            active.interrupt()
+            listener?.resume() // balance the suspension during connect/relay
+            self.active = nil
+        }
+        listener = nil
+        var st = stat()
+        if let bound, fstatat(parent.fd, parent.leafName, &st, AT_SYMLINK_NOFOLLOW) == 0,
+           st.st_dev == bound.st_dev, st.st_ino == bound.st_ino, st.st_mode & S_IFMT == S_IFSOCK {
+            _ = unlinkat(parent.fd, parent.leafName, 0)
+        }
+        bound = nil
+    }
+
+    private func acceptClient(_ fd: Int32) {
+        guard let listener, active == nil else { return }
+        let host = Darwin.accept(fd, nil, nil)
+        guard host >= 0 else {
+            if errno != EAGAIN && errno != EINTR && errno != ECONNABORTED {
+                stop()
+                failed()
+            }
+            return
+        }
+        var uid = uid_t.max
+        var gid = gid_t.max
+        guard getpeereid(host, &uid, &gid) == 0, uid == geteuid(), Self.configure(host) else {
+            Darwin.close(host)
+            return
+        }
+        listener.suspend()
+        let session = Session(host)
+        active = session
+        vzLifecycleQueue.asyncAfter(deadline: .now() + .seconds(10)) { [weak self, weak session] in
+            if let session, session.guest == nil { self?.complete(session) }
+        }
+        device.connect(toPort: port) { [weak self, weak session] result in
+            guard let self, let session, self.active === session else { return }
+            guard case .success(let connection) = result, Self.configure(connection.fileDescriptor) else {
+                self.complete(session)
+                return
+            }
+            session.guest = connection
+            let guest = connection.fileDescriptor
+            let pumps = DispatchGroup()
+            for (input, output) in [(host, guest), (guest, host)] {
+                DispatchQueue.global().async(group: pumps) {
+                    Self.relay(input, output)
+                }
+            }
+            // Retain the VZ connection (which owns its FD) and host FD until
+            // both pumps return, including when stop interrupts a blocked write.
+            pumps.notify(queue: vzLifecycleQueue) { [weak self] in self?.complete(session) }
+        }
+    }
+
+    private func complete(_ session: Session) {
+        guard active === session else { return }
+        active = nil
+        listener?.resume()
+    }
+
+    private static func relay(_ input: Int32, _ output: Int32) {
+        var buffer = [UInt8](repeating: 0, count: 32 * 1024)
+        while true {
+            let count = Darwin.read(input, &buffer, buffer.count)
+            if count < 0 && errno == EINTR { continue }
+            if count == 0 {
+                Darwin.shutdown(output, SHUT_WR)
+                return
+            }
+            guard count > 0 else { break }
+            let sent = buffer.withUnsafeBytes { bytes -> Bool in
+                var offset = 0
+                while offset < count {
+                    let n = Darwin.write(output, bytes.baseAddress?.advanced(by: offset), count - offset)
+                    if n < 0 && errno == EINTR { continue }
+                    guard n > 0 else { return false }
+                    offset += n
+                }
+                return true
+            }
+            if !sent { break }
+        }
+        Darwin.shutdown(input, SHUT_RDWR)
+        Darwin.shutdown(output, SHUT_RDWR)
+    }
+}
+
 private func runBootLifecycle(at configPath: String) -> Int32 {
     let prepared: PreparedVmConfiguration
     do {
@@ -1158,9 +1379,17 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
     signal(SIGUSR1, SIG_IGN)
     signal(SIGUSR2, SIG_IGN)
 
+    var bridge: VsockUnixBridge?
+
+    func closeBridge() {
+        bridge?.stop()
+        bridge = nil
+    }
+
     func finishOnce(code: Int32, reason: String, teardownClass: String) {
         if finished { return }
         finished = true
+        closeBridge()
         exitCode = code
         stopFallbackTimer?.cancel()
         stopFallbackTimer = nil
@@ -1353,6 +1582,7 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
         vzLifecycleQueue.async {
             if finished || stopRequested { return }
             stopRequested = true
+            closeBridge()
             pendingThawRequested = false
             pendingStopCode = code
             pendingStopReason = reason
@@ -1378,6 +1608,23 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
         }
     }
 
+    func openBridge() -> Bool {
+        guard let path = prepared.input.vsock_bridge_socket_path,
+              let port = prepared.input.vsock_port else { return true }
+        do {
+            guard let device = vm.socketDevices.first as? VZVirtioSocketDevice else {
+                throw HelperError.message("missing VZVirtioSocketDevice")
+            }
+            bridge = try VsockUnixBridge(path: path, device: device, port: port) {
+                initiateStop(reason: "vsock_bridge_accept_failed", code: 1, teardownClass: "helper_lost")
+            }
+            return true
+        } catch {
+            initiateStop(reason: "vsock_bridge_failed: \(error)", code: 1, teardownClass: "helper_lost")
+            return false
+        }
+    }
+
     func initiateThawOnQueue() {
         if finished || stopRequested { return }
         if vm.state == .pausing {
@@ -1399,6 +1646,7 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
             case .success:
                 freezeDeadlineTimer?.cancel()
                 freezeDeadlineTimer = nil
+                guard openBridge() else { return }
                 let ev = LifecycleEvent(
                     schema_version: 1,
                     event: "thawed",
@@ -1437,6 +1685,7 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
                 return
             }
             pendingThawRequested = false
+            closeBridge()
             vm.pause { result in
                 if finished { return }
                 if stopRequested {
@@ -1471,6 +1720,7 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
                         initiateThawOnQueue()
                     }
                 case .failure(let pauseErr):
+                    guard openBridge() else { return }
                     fputs("mars-darwin-vm failed to pause VM: \(pauseErr)\n", stderr)
                     let ev = LifecycleEvent(
                         schema_version: 1,
@@ -1554,12 +1804,13 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
             if finished { return }
             switch result {
             case .success:
+                if !stopRequested && !openBridge() { return }
                 let ev = LifecycleEvent(
                     schema_version: 1,
                     event: "started",
                     architecture: arch,
                     network_profile: netProfile,
-                    reason: nil,
+                    reason: bridge == nil ? nil : "vsock_bridge_ready",
                     shredded_files: nil,
                     teardown_class: nil
                 )
