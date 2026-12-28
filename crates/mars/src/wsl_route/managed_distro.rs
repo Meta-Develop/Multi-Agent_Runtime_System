@@ -1,0 +1,1121 @@
+//! Offline planning for a dedicated WSL2 runtime.
+//!
+//! A single managed base distro hosts ephemeral tasks. The existing
+//! [guest launcher](super::ROUTE_SCRIPT) runs each task in a uniquely named
+//! `systemd-run --user --scope` unit with `Delegate=yes` and confirms its
+//! cgroup is empty at teardown. Each task needs only a transient scope,
+//! avoiding a VHDX import or export for every run.
+//!
+//! The native caller must resolve the current user's LocalAppData known
+//! folder, verify owner-private ACLs, reject reparse points, and hold the
+//! lifecycle lock while observing and acting on registrations. Read markers
+//! only from private storage and import into a fresh or verified empty
+//! directory. WSL lifecycle commands address names, so recheck live
+//! registration identity immediately before executing a plan.
+
+use super::{
+    distributions::{distributions, Distribution},
+    repo_path, strings, valid_distro, PathKind,
+};
+use crate::darwin_vm::manifest::stream_hash_bounded;
+use serde::{Deserialize, Serialize};
+use std::{fs, path::Path};
+use thiserror::Error;
+
+pub const MARS_MANAGED_WSL_DISTRO_NAME: &str = "mars-runtime";
+pub const MANAGED_DISTRO_MARKER_SCHEMA: u32 = 1;
+pub const MANAGED_DISTRO_MARKER_CREATOR: &str = "mars-managed-wsl-distro";
+pub const MAX_ROOTFS_ARCHIVE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum ManagedDistroError {
+    #[error("use a distro name beginning with an ASCII letter or digit and containing at most 128 ASCII letters, digits, hyphens or underscores")]
+    InvalidDistroName,
+    #[error(r"use %LOCALAPPDATA%\MARS\wsl-runtime\<distro> for the managed distro")]
+    InvalidInstallDir,
+    #[error("use an absolute local Windows drive path naming a rootfs archive file")]
+    InvalidRootfsPath,
+    #[error("the rootfs spec requires an exact version tag, a lowercase SHA-256 digest, and a size between 1 byte and 5 GiB (exclusive)")]
+    InvalidRootfsSpec,
+    #[error("the managed distro marker needs a MARS version and a WSL registration GUID")]
+    InvalidMarker,
+    #[error("the rootfs archive must be a regular file")]
+    RootfsNotRegular,
+    #[error("could not read the rootfs archive: {0}")]
+    RootfsIo(#[source] anyhow::Error),
+    #[error("rootfs archive size differs from the release spec (expected {expected} bytes, observed {observed})")]
+    RootfsSizeMismatch { expected: u64, observed: u64 },
+    #[error("rootfs archive SHA-256 differs from the release spec")]
+    RootfsSha256Mismatch,
+    #[error("could not read the WSL distribution list: {0}")]
+    InvalidDistributionList(String),
+    #[error("the WSL name is already in use and MARS cannot verify ownership")]
+    UnmanagedDistroCollision,
+    #[error("the WSL distribution uses WSL{found}; WSL2 is required")]
+    WslVersionMismatch { found: u8 },
+    #[error("the managed WSL distro is already registered")]
+    AlreadyRegistered,
+    #[error("the managed WSL distro is not registered")]
+    NotRegistered,
+}
+
+type Result<T> = std::result::Result<T, ManagedDistroError>;
+
+pub fn validate_managed_distro_name(name: &str) -> Result<()> {
+    if valid_distro(name) && !name.contains('.') {
+        Ok(())
+    } else {
+        Err(ManagedDistroError::InvalidDistroName)
+    }
+}
+
+/// Lexically validated paths. The native executor is responsible for the
+/// filesystem checks described in the module contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedDistroLayout {
+    distro_name: String,
+    install_dir: String,
+}
+
+impl ManagedDistroLayout {
+    /// `local_app_data` is the trusted current user's LocalAppData path.
+    /// The install directory must be the named distro's exact child path.
+    pub fn new(local_app_data: &str, distro_name: &str, install_dir: &str) -> Result<Self> {
+        validate_managed_distro_name(distro_name)?;
+        let invalid = || ManagedDistroError::InvalidInstallDir;
+        let base = local_drive_path(local_app_data).ok_or_else(invalid)?;
+        let first = base[3..].split('\\').next().unwrap_or_default();
+        if first.is_empty()
+            || [
+                "Windows",
+                "Program Files",
+                "Program Files (x86)",
+                "ProgramData",
+            ]
+            .iter()
+            .any(|system| first.eq_ignore_ascii_case(system))
+        {
+            return Err(invalid());
+        }
+        let expected = format!("{base}\\MARS\\wsl-runtime\\{distro_name}");
+        let install_dir = local_drive_path(install_dir)
+            .filter(|path| path.eq_ignore_ascii_case(&expected))
+            .ok_or_else(invalid)?;
+        Ok(Self {
+            distro_name: distro_name.into(),
+            install_dir,
+        })
+    }
+
+    pub fn distro_name(&self) -> &str {
+        &self.distro_name
+    }
+
+    pub fn install_dir(&self) -> &str {
+        &self.install_dir
+    }
+}
+
+fn local_drive_path(path: &str) -> Option<String> {
+    let (kind, normalized) = repo_path(path).ok()?;
+    if kind != PathKind::Windows {
+        return None;
+    }
+    // Windows also reserves COM¹/²/³, LPT¹/²/³, CONIN$ and CONOUT$.
+    let device_alias = normalized[3..].split('\\').any(|part| {
+        let stem = part.split('.').next().unwrap_or_default().trim_end();
+        let stem = stem.to_ascii_lowercase();
+        super::is_reserved_windows_name(&stem)
+            || matches!(stem.as_str(), "conin$" | "conout$")
+            || ((stem.starts_with("com") || stem.starts_with("lpt"))
+                && matches!(stem.get(3..), Some("¹" | "²" | "³")))
+    });
+    (!device_alias).then_some(normalized)
+}
+
+/// Release-pinned archive identity. The version tag has no range syntax.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedDistroRootfsSpec {
+    pub version_tag: String,
+    pub expected_sha256: String,
+    pub expected_size_bytes: u64,
+}
+
+impl ManagedDistroRootfsSpec {
+    pub fn validate(&self) -> Result<()> {
+        if !self.version_tag.is_empty()
+            && self.version_tag.as_bytes()[0].is_ascii_alphanumeric()
+            && self.version_tag.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+')
+            })
+            && valid_sha256(&self.expected_sha256)
+            && (1..MAX_ROOTFS_ARCHIVE_BYTES).contains(&self.expected_size_bytes)
+        {
+            Ok(())
+        } else {
+            Err(ManagedDistroError::InvalidRootfsSpec)
+        }
+    }
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn verify_size(spec: &ManagedDistroRootfsSpec, observed: u64) -> Result<()> {
+    if observed == spec.expected_size_bytes {
+        Ok(())
+    } else {
+        Err(ManagedDistroError::RootfsSizeMismatch {
+            expected: spec.expected_size_bytes,
+            observed,
+        })
+    }
+}
+
+/// Proof that the archive at this path matched the pinned release spec.
+/// The executor must keep the verified staging path pinned through import.
+#[derive(Debug)]
+pub struct VerifiedRootfsArchive<'a> {
+    path: &'a Path,
+    spec: &'a ManagedDistroRootfsSpec,
+}
+
+impl<'a> VerifiedRootfsArchive<'a> {
+    pub fn spec(&self) -> &'a ManagedDistroRootfsSpec {
+        self.spec
+    }
+}
+
+/// Reads the archive at an absolute path with constant memory and a strict
+/// release size bound.
+pub fn verify_rootfs_archive_sha256<'a>(
+    path: &'a Path,
+    spec: &'a ManagedDistroRootfsSpec,
+) -> Result<VerifiedRootfsArchive<'a>> {
+    spec.validate()?;
+    if !path.is_absolute() {
+        return Err(ManagedDistroError::InvalidRootfsPath);
+    }
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| ManagedDistroError::RootfsIo(error.into()))?;
+    if !metadata.is_file() {
+        return Err(ManagedDistroError::RootfsNotRegular);
+    }
+    verify_size(spec, metadata.len())?;
+    let file = fs::File::open(path).map_err(|error| ManagedDistroError::RootfsIo(error.into()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| ManagedDistroError::RootfsIo(error.into()))?;
+    if !metadata.is_file() {
+        return Err(ManagedDistroError::RootfsNotRegular);
+    }
+    verify_size(spec, metadata.len())?;
+    let (size, sha256) = stream_hash_bounded(file, spec.expected_size_bytes)
+        .map_err(ManagedDistroError::RootfsIo)?;
+    verify_size(spec, size)?;
+    if sha256 != spec.expected_sha256 {
+        return Err(ManagedDistroError::RootfsSha256Mismatch);
+    }
+    Ok(VerifiedRootfsArchive { path, spec })
+}
+
+/// Persist only after a successful import and confirmation of its registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedDistroMetadata {
+    pub schema_version: u32,
+    pub distro_name: String,
+    pub install_dir: String,
+    pub rootfs_sha256: String,
+    pub mars_version: String,
+    pub created_by: String,
+    /// The registered distro's GUID distinguishes successive uses of a name.
+    pub registration_id: String,
+}
+
+impl ManagedDistroMetadata {
+    pub fn new(
+        layout: &ManagedDistroLayout,
+        spec: &ManagedDistroRootfsSpec,
+        mars_version: &str,
+        registration: &ManagedDistroRegistration<'_>,
+    ) -> Result<Self> {
+        spec.validate()?;
+        if !valid_mars_version(mars_version) || !registration_matches(layout, registration) {
+            return Err(ManagedDistroError::InvalidMarker);
+        }
+        Ok(Self {
+            schema_version: MANAGED_DISTRO_MARKER_SCHEMA,
+            distro_name: layout.distro_name.clone(),
+            install_dir: layout.install_dir.clone(),
+            rootfs_sha256: spec.expected_sha256.clone(),
+            mars_version: mars_version.into(),
+            created_by: MANAGED_DISTRO_MARKER_CREATOR.into(),
+            registration_id: registration.id.into(),
+        })
+    }
+}
+
+fn valid_mars_version(value: &str) -> bool {
+    !value.is_empty() && value == value.trim() && !value.chars().any(char::is_control)
+}
+
+/// Independent native observation of the named distro's current registration.
+/// Resolve the registration's actual local base path, including registry
+/// prefix normalization, before passing it to the planner.
+#[derive(Debug, Clone, Copy)]
+pub struct ManagedDistroRegistration<'a> {
+    pub distro_name: &'a str,
+    pub id: &'a str,
+    pub install_dir: &'a str,
+}
+
+fn path_matches(path: &str, expected: &str) -> bool {
+    local_drive_path(path).is_some_and(|normalized| normalized.eq_ignore_ascii_case(expected))
+}
+
+fn guid(id: &str) -> Option<&str> {
+    let id = id
+        .strip_prefix('{')
+        .and_then(|id| id.strip_suffix('}'))
+        .unwrap_or(id);
+    (id.len() == 36
+        && id.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+        && id != "00000000-0000-0000-0000-000000000000")
+        .then_some(id)
+}
+
+fn registration_matches(
+    layout: &ManagedDistroLayout,
+    registration: &ManagedDistroRegistration<'_>,
+) -> bool {
+    guid(registration.id).is_some()
+        && registration
+            .distro_name
+            .eq_ignore_ascii_case(layout.distro_name())
+        && path_matches(registration.install_dir, layout.install_dir())
+}
+
+#[derive(Debug)]
+pub struct ManagedDistroInventory {
+    installed: Vec<Distribution>,
+}
+
+impl ManagedDistroInventory {
+    /// Parse a successful, complete `wsl.exe --list --verbose` observation.
+    pub fn from_wsl_list(output: &str) -> Result<Self> {
+        let installed =
+            distributions(output).map_err(ManagedDistroError::InvalidDistributionList)?;
+        Ok(Self::from_distributions(installed))
+    }
+
+    /// Use an empty list only when a successful probe or a recognized
+    /// no-distributions diagnostic confirms the inventory is empty.
+    pub(crate) fn from_distributions(installed: Vec<Distribution>) -> Self {
+        Self { installed }
+    }
+
+    pub fn verify_ownership<'a>(
+        &'a self,
+        layout: &ManagedDistroLayout,
+        marker: Option<&'a ManagedDistroMetadata>,
+        registration: Option<&ManagedDistroRegistration<'_>>,
+    ) -> Result<VerifiedManagedDistro<'a>> {
+        let mut matching = self
+            .installed
+            .iter()
+            .filter(|distro| distro.name.eq_ignore_ascii_case(layout.distro_name()));
+        let (distro, marker, registration) = match (matching.next(), marker, registration) {
+            (None, _, None) => return Err(ManagedDistroError::NotRegistered),
+            (Some(distro), Some(marker), Some(registration)) if matching.next().is_none() => {
+                (distro, marker, registration)
+            }
+            _ => return Err(ManagedDistroError::UnmanagedDistroCollision),
+        };
+        if marker.schema_version != MANAGED_DISTRO_MARKER_SCHEMA
+            || marker.created_by != MANAGED_DISTRO_MARKER_CREATOR
+            || !marker
+                .distro_name
+                .eq_ignore_ascii_case(layout.distro_name())
+            || !path_matches(&marker.install_dir, layout.install_dir())
+            || !valid_sha256(&marker.rootfs_sha256)
+            || !valid_mars_version(&marker.mars_version)
+            || !registration_matches(layout, registration)
+            || !guid(&marker.registration_id)
+                .zip(guid(registration.id))
+                .is_some_and(|(marker_id, live_id)| marker_id.eq_ignore_ascii_case(live_id))
+        {
+            return Err(ManagedDistroError::UnmanagedDistroCollision);
+        }
+        if distro.version != 2 {
+            return Err(ManagedDistroError::WslVersionMismatch {
+                found: distro.version,
+            });
+        }
+        Ok(VerifiedManagedDistro {
+            name: &distro.name,
+            marker,
+        })
+    }
+}
+
+/// Snapshot of one unambiguous WSL2 registration with a matching marker.
+/// Holding this value does not keep the native registration from changing.
+#[derive(Debug)]
+pub struct VerifiedManagedDistro<'a> {
+    name: &'a str,
+    marker: &'a ManagedDistroMetadata,
+}
+
+impl VerifiedManagedDistro<'_> {
+    /// Readiness probe for an already registered, owned distro.
+    pub fn readiness_probe_argv(&self) -> Vec<String> {
+        readiness_probe_argv(self.name)
+    }
+}
+
+/// Arguments for the resolved system `wsl.exe`, excluding the executable.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ManagedDistroImportPlan {
+    pub argv: Vec<String>,
+    pub readiness_probe_argv: Vec<String>,
+}
+
+/// Only a vacant name can be imported. An existing owned registration also
+/// requires an explicit lifecycle operation before a new import can proceed.
+pub fn plan_managed_distro_import(
+    layout: &ManagedDistroLayout,
+    archive: &VerifiedRootfsArchive<'_>,
+    inventory: &ManagedDistroInventory,
+    marker: Option<&ManagedDistroMetadata>,
+    registration: Option<&ManagedDistroRegistration<'_>>,
+) -> Result<ManagedDistroImportPlan> {
+    let rootfs_path = archive
+        .path
+        .to_str()
+        .and_then(local_drive_path)
+        .filter(|path| path.len() > 3)
+        .ok_or(ManagedDistroError::InvalidRootfsPath)?;
+    match inventory.verify_ownership(layout, marker, registration) {
+        Ok(_) => return Err(ManagedDistroError::AlreadyRegistered),
+        Err(ManagedDistroError::NotRegistered) => {}
+        Err(error) => return Err(error),
+    }
+    Ok(ManagedDistroImportPlan {
+        argv: strings(&[
+            "--import",
+            layout.distro_name(),
+            layout.install_dir(),
+            &rootfs_path,
+            "--version",
+            "2",
+        ]),
+        readiness_probe_argv: readiness_probe_argv(layout.distro_name()),
+    })
+}
+
+pub fn plan_managed_distro_terminate(distro: &VerifiedManagedDistro<'_>) -> Vec<String> {
+    strings(&["--terminate", distro.name])
+}
+
+pub fn plan_managed_distro_unregister(distro: &VerifiedManagedDistro<'_>) -> Vec<String> {
+    strings(&["--unregister", distro.name])
+}
+
+// Set the same user-manager environment as the guest route before entering the
+// scope. Noninteractive WSL invocations can lack the session bus variables.
+const START_READINESS_SCOPE: &str = r#"
+import os
+import sys
+uid = os.getuid()
+if uid == 0:
+    raise SystemExit('Managed WSL requires a non-root default user')
+runtime = f'/run/user/{uid}'
+os.environ['XDG_RUNTIME_DIR'] = runtime
+os.environ['DBUS_SESSION_BUS_ADDRESS'] = f'unix:path={runtime}/bus'
+program = '/usr/bin/systemd-run'
+os.execv(program, [program, '--user', '--scope', '--quiet', '--collect', '-p',
+                   'Delegate=yes', '--', '/usr/bin/python3', '-I', '-c', sys.argv[1]])
+"#;
+
+const CHECK_READINESS_SCOPE: &str = r#"
+import os
+from pathlib import Path
+entries = Path('/proc/self/cgroup').read_text().splitlines()
+if len(entries) != 1 or not entries[0].startswith('0::/'):
+    raise SystemExit('Managed WSL requires unified cgroup v2')
+scope = Path('/sys/fs/cgroup') / entries[0][4:]
+if not scope.name.endswith('.scope') or not os.access(scope / 'cgroup.subtree_control', os.W_OK):
+    raise SystemExit('Managed WSL requires writable cgroup v2 scope delegation')
+"#;
+
+fn readiness_probe_argv(name: &str) -> Vec<String> {
+    strings(&[
+        "--distribution",
+        name,
+        "--cd",
+        "/",
+        "--exec",
+        "/usr/bin/python3",
+        "-I",
+        "-c",
+        START_READINESS_SCOPE,
+        CHECK_READINESS_SCOPE,
+    ])
+}
+
+/// Source of the host result. A missing system executable must be observed
+/// separately from a failed invocation.
+#[derive(Debug, Clone, Copy)]
+pub enum WslPrerequisiteProbe<'a> {
+    Succeeded,
+    MissingExecutable,
+    Failed(&'a str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WslOnboardingStatus {
+    WslInstalled,
+    WslMissing,
+    VirtualizationBlocked,
+    WslUpdateRequired,
+    WslProbeFailed,
+    ManagedDistroReady,
+    ManagedDistroNotProvisioned,
+    ManagedDistroUpgradeNeeded,
+    ManagedDistroReadinessUnverified,
+    UnmanagedDistroCollision,
+    WslVersionMismatch,
+}
+
+impl WslOnboardingStatus {
+    pub fn for_wsl(probe: WslPrerequisiteProbe<'_>) -> Self {
+        let detail = match probe {
+            WslPrerequisiteProbe::Succeeded => return Self::WslInstalled,
+            WslPrerequisiteProbe::MissingExecutable => return Self::WslMissing,
+            WslPrerequisiteProbe::Failed(detail) => detail,
+        };
+        // Preserve the whole retained payload, including codes after the exit-status prefix.
+        let detail: String = detail
+            .chars()
+            .filter(|c| !c.is_control())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let contains = |needles: &[&str]| needles.iter().any(|needle| detail.contains(needle));
+        if contains(&[
+            "0x8007019e",
+            "wsl_e_wsl_optional_component_required",
+            "wsl optional component",
+            "subsystem for linux optional component",
+            "windows subsystem for linux is not installed",
+        ]) {
+            Self::WslMissing
+        } else if contains(&[
+            "0x80370102",
+            "hcs_e_hyperv_not_installed",
+            "virtualization is disabled",
+            "enable virtualization",
+            "virtual machine platform",
+            "required feature is not installed",
+        ]) {
+            Self::VirtualizationBlocked
+        } else if contains(&[
+            "0x800701bc",
+            "wsl_e_kernel_update_required",
+            "kernel component update",
+            "requires an update to its kernel",
+            "wsl --update",
+            "wsl.exe --update",
+            "wsl needs to be updated",
+        ]) {
+            Self::WslUpdateRequired
+        } else if contains(&[
+            "wsl_e_default_distro_not_found",
+            "no installed distributions",
+            "has no installed distribution",
+        ]) {
+            Self::WslInstalled
+        } else {
+            Self::WslProbeFailed
+        }
+    }
+
+    /// Evaluate an ownership observation against the desired release. A
+    /// current marker alone cannot establish guest readiness.
+    pub fn for_managed_distro(
+        ownership: Result<VerifiedManagedDistro<'_>>,
+        spec: &ManagedDistroRootfsSpec,
+        mars_version: &str,
+        readiness_probe_passed: bool,
+    ) -> Result<Self> {
+        spec.validate()?;
+        if !valid_mars_version(mars_version) {
+            return Err(ManagedDistroError::InvalidMarker);
+        }
+        Ok(match ownership {
+            Ok(distro)
+                if distro.marker.rootfs_sha256 != spec.expected_sha256
+                    || distro.marker.mars_version != mars_version =>
+            {
+                Self::ManagedDistroUpgradeNeeded
+            }
+            Ok(_) if readiness_probe_passed => Self::ManagedDistroReady,
+            Ok(_) => Self::ManagedDistroReadinessUnverified,
+            Err(ManagedDistroError::NotRegistered) => Self::ManagedDistroNotProvisioned,
+            Err(ManagedDistroError::UnmanagedDistroCollision) => Self::UnmanagedDistroCollision,
+            Err(ManagedDistroError::WslVersionMismatch { .. }) => Self::WslVersionMismatch,
+            Err(error) => return Err(error),
+        })
+    }
+
+    pub fn remediation(self) -> Option<&'static str> {
+        Some(match self {
+            Self::WslInstalled | Self::ManagedDistroReady => return None,
+            Self::WslMissing => "Run wsl --install --no-distribution in an elevated terminal. Restart Windows when prompted, then check again.",
+            Self::VirtualizationBlocked => "Enable hardware virtualization in UEFI and turn on Virtual Machine Platform in Windows Features. Restart Windows and check again.",
+            Self::WslUpdateRequired => "Run wsl --update, then check again.",
+            Self::WslProbeFailed => "Check the WSL error in Windows and retry setup.",
+            Self::ManagedDistroNotProvisioned => "Provision the dedicated MARS WSL2 distro in setup.",
+            Self::ManagedDistroUpgradeNeeded => "Use MARS setup to upgrade the dedicated distro to the current release.",
+            Self::ManagedDistroReadinessUnverified => "Retry the readiness check for the dedicated MARS distro in setup.",
+            Self::UnmanagedDistroCollision => "Choose a vacant name for the dedicated MARS distro. Keep the existing distribution intact.",
+            Self::WslVersionMismatch => "Use MARS setup to restore the dedicated distro as WSL2.",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WslOnboardingCheck {
+    pub status: WslOnboardingStatus,
+    pub remediation: Option<String>,
+}
+
+impl From<WslOnboardingStatus> for WslOnboardingCheck {
+    fn from(status: WslOnboardingStatus) -> Self {
+        Self {
+            status,
+            remediation: status.remediation().map(str::to_owned),
+        }
+    }
+}
+
+/// Separate checklist rows let setup show the host prerequisite even when
+/// the managed distro cannot yet be assessed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WslOnboardingChecklist {
+    pub wsl: WslOnboardingCheck,
+    pub managed_distro: Option<WslOnboardingCheck>,
+}
+
+impl WslOnboardingChecklist {
+    pub fn new(
+        probe: WslPrerequisiteProbe<'_>,
+        distro_status: Option<WslOnboardingStatus>,
+    ) -> Self {
+        let status = WslOnboardingStatus::for_wsl(probe);
+        Self {
+            wsl: status.into(),
+            managed_distro: distro_status
+                .filter(|_| status == WslOnboardingStatus::WslInstalled)
+                .map(Into::into),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOCAL_APP_DATA: &str = r"C:\Users\Example User\AppData\Local";
+    const INSTALL_DIR: &str = r"C:\Users\Example User\AppData\Local\MARS\wsl-runtime\mars-runtime";
+    const ROOTFS_PATH: &str = r"C:\MARS Downloads\rootfs.tar";
+    const ROOTFS_SHA: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const MARS_VERSION: &str = "0.4.0";
+    const REGISTRATION_ID: &str = "{4ae61eef-23cb-4362-b23d-e3f1cdb5ade1}";
+    const DISTRO: &str = MARS_MANAGED_WSL_DISTRO_NAME;
+
+    fn layout() -> ManagedDistroLayout {
+        ManagedDistroLayout::new(LOCAL_APP_DATA, DISTRO, INSTALL_DIR).unwrap()
+    }
+
+    fn spec() -> ManagedDistroRootfsSpec {
+        ManagedDistroRootfsSpec {
+            version_tag: "v1.0.0+build.1".into(),
+            expected_sha256: ROOTFS_SHA.into(),
+            expected_size_bytes: 3,
+        }
+    }
+
+    fn archive_for_planning<'a>(
+        path: &'a str,
+        spec: &'a ManagedDistroRootfsSpec,
+    ) -> VerifiedRootfsArchive<'a> {
+        // Exercise Windows argv planning on any host. The verifier is tested
+        // separately against real files in the host's native path syntax.
+        VerifiedRootfsArchive {
+            path: Path::new(path),
+            spec,
+        }
+    }
+
+    fn registration() -> ManagedDistroRegistration<'static> {
+        ManagedDistroRegistration {
+            distro_name: DISTRO,
+            id: REGISTRATION_ID,
+            install_dir: INSTALL_DIR,
+        }
+    }
+
+    fn inventory(rows: &str) -> ManagedDistroInventory {
+        ManagedDistroInventory::from_wsl_list(&format!("  NAME   STATE   VERSION\n{rows}")).unwrap()
+    }
+
+    #[test]
+    fn safe_distro_names_are_bounded_and_cannot_be_options() {
+        for name in [DISTRO, "MARS_Runtime-2", &"a".repeat(128)] {
+            assert!(validate_managed_distro_name(name).is_ok(), "{name}");
+        }
+        for name in [
+            "",
+            "--shutdown",
+            "_name",
+            "name with a space",
+            "name\t",
+            "name\0",
+            "name\n",
+            "name.exe",
+            "name/path",
+            "名前",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                matches!(
+                    validate_managed_distro_name(name),
+                    Err(ManagedDistroError::InvalidDistroName)
+                ),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn install_dir_is_the_exact_private_layout() {
+        let layout = ManagedDistroLayout::new(
+            LOCAL_APP_DATA,
+            DISTRO,
+            "c:/users/Example User/AppData/Local/MARS/wsl-runtime/MARS-RUNTIME",
+        )
+        .unwrap();
+        assert_eq!(
+            layout.install_dir(),
+            r"c:\users\Example User\AppData\Local\MARS\wsl-runtime\MARS-RUNTIME"
+        );
+        for path in [
+            r"C:\",
+            r"C:\Windows",
+            r"C:\Program Files",
+            r"C:\Users\Example User",
+            r"\\server\share\MARS\wsl-runtime\mars-runtime",
+            r"\\?\C:\Users\Example User\AppData\Local\MARS\wsl-runtime\mars-runtime",
+            r"C:\Users\Example User\AppData\Local\MARS\wsl-runtime",
+            r"C:\Users\Example User\AppData\Local\MARS\wsl-runtime\..\wsl-runtime\mars-runtime",
+            r"C:\Users\Example User\AppData\Local\MARS\wsl-runtime\mars-runtime.",
+            r"C:\Users\Example User\AppData\Local\MARS\wsl-runtime\mars-runtime:stream",
+            r"C:\Users\Example User\AppData\Local\MARS\wsl-runtime\mars-runtime\nested",
+            r"C:\Users\Example User\AppData\Local2\MARS\wsl-runtime\mars-runtime",
+            r"C:\Users\Example User\AppData\Local\MARS\wsl-runtime\ubuntu",
+        ] {
+            assert!(
+                matches!(
+                    ManagedDistroLayout::new(LOCAL_APP_DATA, DISTRO, path),
+                    Err(ManagedDistroError::InvalidInstallDir)
+                ),
+                "{path}"
+            );
+        }
+        for base in [r"C:\Windows", r"D:\Program Files (x86)", r"\\server\share"] {
+            let candidate = format!(r"{base}\MARS\wsl-runtime\{DISTRO}");
+            assert!(ManagedDistroLayout::new(base, DISTRO, &candidate).is_err());
+        }
+    }
+
+    #[test]
+    fn rootfs_spec_requires_exact_tag_digest_and_strict_size() {
+        assert!(spec().validate().is_ok());
+        for version_tag in ["", ">=1.0", "1.0.*", "version two", "v1\n"] {
+            assert!(ManagedDistroRootfsSpec {
+                version_tag: version_tag.into(),
+                ..spec()
+            }
+            .validate()
+            .is_err());
+        }
+        for expected_sha256 in ["a".repeat(63), "G".repeat(64), ROOTFS_SHA.to_uppercase()] {
+            assert!(ManagedDistroRootfsSpec {
+                expected_sha256,
+                ..spec()
+            }
+            .validate()
+            .is_err());
+        }
+        for expected_size_bytes in [0, MAX_ROOTFS_ARCHIVE_BYTES] {
+            assert!(ManagedDistroRootfsSpec {
+                expected_size_bytes,
+                ..spec()
+            }
+            .validate()
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn archive_verifier_checks_sha256_and_refuses_size_mismatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("rootfs.tar");
+        fs::write(&archive, b"abc").unwrap();
+        let spec = spec();
+        let verified = verify_rootfs_archive_sha256(&archive, &spec).unwrap();
+        assert_eq!(verified.path, archive);
+        assert_eq!(verified.spec(), &spec);
+        fs::write(&archive, b"abd").unwrap();
+        assert!(matches!(
+            verify_rootfs_archive_sha256(&archive, &spec),
+            Err(ManagedDistroError::RootfsSha256Mismatch)
+        ));
+        fs::write(&archive, b"abcd").unwrap();
+        assert!(matches!(
+            verify_rootfs_archive_sha256(&archive, &spec),
+            Err(ManagedDistroError::RootfsSizeMismatch {
+                expected: 3,
+                observed: 4
+            })
+        ));
+        assert!(matches!(
+            verify_rootfs_archive_sha256(temp.path(), &spec),
+            Err(ManagedDistroError::RootfsNotRegular)
+        ));
+    }
+
+    #[test]
+    fn import_only_targets_a_vacant_name_and_preserves_literal_paths() {
+        let install = layout();
+        let inventory = inventory("* Ubuntu 24.04  Running  2\n");
+        let archive_spec = spec();
+        let archive = archive_for_planning(ROOTFS_PATH, &archive_spec);
+        let plan = plan_managed_distro_import(&install, &archive, &inventory, None, None).unwrap();
+        assert_eq!(
+            plan.argv,
+            [
+                "--import",
+                DISTRO,
+                INSTALL_DIR,
+                ROOTFS_PATH,
+                "--version",
+                "2"
+            ]
+        );
+        assert_eq!(
+            &plan.readiness_probe_argv[..5],
+            ["--distribution", DISTRO, "--cd", "/", "--exec"]
+        );
+        assert_eq!(
+            &plan.readiness_probe_argv[5..],
+            [
+                "/usr/bin/python3",
+                "-I",
+                "-c",
+                START_READINESS_SCOPE,
+                CHECK_READINESS_SCOPE,
+            ]
+        );
+        for path in ["--help", r"C:\", "C:/"] {
+            let archive = archive_for_planning(path, &archive_spec);
+            assert!(matches!(
+                plan_managed_distro_import(&install, &archive, &inventory, None, None),
+                Err(ManagedDistroError::InvalidRootfsPath)
+            ));
+        }
+    }
+
+    #[test]
+    fn collision_refuses_unmanaged_replaced_and_ambiguous_registrations() {
+        let install = layout();
+        let list = inventory("* Ubuntu  Running  2\n  MARS-RUNTIME  Stopped  2\n");
+        let registration = registration();
+        let marker =
+            ManagedDistroMetadata::new(&install, &spec(), MARS_VERSION, &registration).unwrap();
+        assert!(matches!(
+            plan_managed_distro_import(
+                &install,
+                &archive_for_planning(ROOTFS_PATH, &spec()),
+                &list,
+                None,
+                Some(&registration)
+            ),
+            Err(ManagedDistroError::UnmanagedDistroCollision)
+        ));
+        assert!(matches!(
+            list.verify_ownership(&install, Some(&marker), None),
+            Err(ManagedDistroError::UnmanagedDistroCollision)
+        ));
+        for observation in [
+            ManagedDistroRegistration {
+                id: "4ae61eef-23cb-4362-b23d-e3f1cdb5ade2",
+                ..registration
+            },
+            ManagedDistroRegistration {
+                install_dir: r"C:\Users\Example User\Ubuntu",
+                ..registration
+            },
+            ManagedDistroRegistration {
+                distro_name: "Ubuntu",
+                ..registration
+            },
+        ] {
+            assert!(matches!(
+                list.verify_ownership(&install, Some(&marker), Some(&observation)),
+                Err(ManagedDistroError::UnmanagedDistroCollision)
+            ));
+        }
+        for unexpected_marker in [
+            ManagedDistroMetadata {
+                schema_version: 2,
+                ..marker.clone()
+            },
+            ManagedDistroMetadata {
+                created_by: "other".into(),
+                ..marker.clone()
+            },
+            ManagedDistroMetadata {
+                distro_name: "Ubuntu".into(),
+                ..marker.clone()
+            },
+            ManagedDistroMetadata {
+                install_dir: r"C:\Windows".into(),
+                ..marker.clone()
+            },
+            ManagedDistroMetadata {
+                rootfs_sha256: "bad".into(),
+                ..marker.clone()
+            },
+        ] {
+            assert!(matches!(
+                list.verify_ownership(&install, Some(&unexpected_marker), Some(&registration)),
+                Err(ManagedDistroError::UnmanagedDistroCollision)
+            ));
+        }
+        let ambiguous = inventory("  mars-runtime  Running  2\n  MARS-runtime  Stopped  2\n");
+        assert!(matches!(
+            ambiguous.verify_ownership(&install, Some(&marker), Some(&registration)),
+            Err(ManagedDistroError::UnmanagedDistroCollision)
+        ));
+        assert!(matches!(
+            inventory("").verify_ownership(&install, Some(&marker), Some(&registration)),
+            Err(ManagedDistroError::UnmanagedDistroCollision)
+        ));
+    }
+
+    #[test]
+    fn matching_marker_allows_exact_lifecycle_argv_but_no_overwrite() {
+        let install = layout();
+        let list = inventory("  MARS-RUNTIME  Stopped  2\n");
+        let registration = registration();
+        let marker =
+            ManagedDistroMetadata::new(&install, &spec(), MARS_VERSION, &registration).unwrap();
+        let json = serde_json::to_string(&marker).unwrap();
+        let marker: ManagedDistroMetadata = serde_json::from_str(&json).unwrap();
+        assert_eq!(marker.created_by, "mars-managed-wsl-distro");
+        let observed = ManagedDistroRegistration {
+            id: "4AE61EEF-23CB-4362-B23D-E3F1CDB5ADE1",
+            ..registration
+        };
+        let owned = list
+            .verify_ownership(&install, Some(&marker), Some(&observed))
+            .unwrap();
+        assert_eq!(
+            plan_managed_distro_terminate(&owned),
+            ["--terminate", "MARS-RUNTIME"]
+        );
+        assert_eq!(
+            plan_managed_distro_unregister(&owned),
+            ["--unregister", "MARS-RUNTIME"]
+        );
+        assert!(matches!(
+            plan_managed_distro_import(
+                &install,
+                &archive_for_planning(ROOTFS_PATH, &spec()),
+                &list,
+                Some(&marker),
+                Some(&observed)
+            ),
+            Err(ManagedDistroError::AlreadyRegistered)
+        ));
+    }
+
+    #[test]
+    fn onboarding_classifies_host_observations() {
+        use WslOnboardingStatus::*;
+        use WslPrerequisiteProbe::*;
+        for (probe, expected) in [
+            (Succeeded, WslInstalled),
+            (MissingExecutable, WslMissing),
+            (
+                Failed("Wsl/WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED"),
+                WslMissing,
+            ),
+            (
+                Failed("The Windows Subsystem for Linux is not installed"),
+                WslMissing,
+            ),
+            (
+                Failed("Wsl/Service/CreateInstance/CreateVm/HCS_E_HYPERV_NOT_INSTALLED"),
+                VirtualizationBlocked,
+            ),
+            (
+                Failed("Enable the Virtual Machine Platform optional component and enable virtualization in the BIOS."),
+                VirtualizationBlocked,
+            ),
+            (
+                Failed("WSL 2 requires an update to its kernel component. 0x800701bc"),
+                WslUpdateRequired,
+            ),
+            (
+                Failed("Windows Subsystem for Linux has no installed distributions."),
+                WslInstalled,
+            ),
+            (Failed("access denied"), WslProbeFailed),
+        ] {
+            assert_eq!(WslOnboardingStatus::for_wsl(probe), expected);
+        }
+        let checklist =
+            WslOnboardingChecklist::new(MissingExecutable, Some(ManagedDistroNotProvisioned));
+        assert!(checklist.managed_distro.is_none());
+        let remediation = checklist.wsl.remediation.as_deref().unwrap();
+        assert!(remediation.contains("wsl --install --no-distribution"));
+        assert!(remediation.contains("Restart Windows"));
+    }
+
+    #[test]
+    fn onboarding_classifies_formatted_missing_component_diagnostics() {
+        use crate::wsl_route::distributions::format_probe_failure_detail;
+
+        let upstream = "This application requires the Windows Subsystem for Linux Optional Component.\n\
+                        To install, please run: wsl.exe --install --no-distribution\n\
+                        For information on key differences with WSL 2 please visit https://aka.ms/wsl2\n\
+                        Error code: Wsl/WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED";
+        let code = "Wsl/WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED";
+        let trailing_code = format!("{}{code}", "x".repeat(256 - code.len()));
+        for message in [upstream, &trailing_code] {
+            let detail = format_probe_failure_detail(1, b"", message.as_bytes());
+            let checklist =
+                WslOnboardingChecklist::new(WslPrerequisiteProbe::Failed(&detail), None);
+            assert_eq!(checklist.wsl.status, WslOnboardingStatus::WslMissing);
+            assert!(checklist
+                .wsl
+                .remediation
+                .as_deref()
+                .unwrap()
+                .contains("wsl --install --no-distribution"));
+        }
+    }
+
+    #[test]
+    fn onboarding_reports_registration_release_and_readiness_separately() {
+        use WslOnboardingStatus::*;
+        let layout = layout();
+        let spec = spec();
+        let registration = registration();
+        let marker =
+            ManagedDistroMetadata::new(&layout, &spec, MARS_VERSION, &registration).unwrap();
+        let absent = inventory("* Ubuntu  Running  2\n");
+        let installed = inventory("  mars-runtime  Stopped  2\n");
+        let wsl1 = inventory("  mars-runtime  Stopped  1\n");
+        for (list, marker, version, probe_passed, expected) in [
+            (
+                &absent,
+                None,
+                MARS_VERSION,
+                false,
+                ManagedDistroNotProvisioned,
+            ),
+            (
+                &installed,
+                None,
+                MARS_VERSION,
+                false,
+                UnmanagedDistroCollision,
+            ),
+            (
+                &installed,
+                Some(&marker),
+                "0.5.0",
+                true,
+                ManagedDistroUpgradeNeeded,
+            ),
+            (
+                &installed,
+                Some(&marker),
+                MARS_VERSION,
+                false,
+                ManagedDistroReadinessUnverified,
+            ),
+            (
+                &installed,
+                Some(&marker),
+                MARS_VERSION,
+                true,
+                ManagedDistroReady,
+            ),
+            (&wsl1, Some(&marker), MARS_VERSION, true, WslVersionMismatch),
+        ] {
+            let registered = (expected != ManagedDistroNotProvisioned).then_some(&registration);
+            let ownership = list.verify_ownership(&layout, marker, registered);
+            let status =
+                WslOnboardingStatus::for_managed_distro(ownership, &spec, version, probe_passed)
+                    .unwrap();
+            assert_eq!(status, expected);
+            let checklist =
+                WslOnboardingChecklist::new(WslPrerequisiteProbe::Succeeded, Some(status));
+            let json = serde_json::to_string(&checklist).unwrap();
+            assert_eq!(
+                serde_json::from_str::<WslOnboardingChecklist>(&json).unwrap(),
+                checklist
+            );
+        }
+        let desired = ManagedDistroRootfsSpec {
+            expected_sha256: "a".repeat(64),
+            ..spec.clone()
+        };
+        assert_eq!(
+            WslOnboardingStatus::for_managed_distro(
+                installed.verify_ownership(&layout, Some(&marker), Some(&registration)),
+                &desired,
+                MARS_VERSION,
+                true
+            )
+            .unwrap(),
+            ManagedDistroUpgradeNeeded
+        );
+        assert!(matches!(
+            plan_managed_distro_import(
+                &layout,
+                &archive_for_planning(ROOTFS_PATH, &spec),
+                &wsl1,
+                Some(&marker),
+                Some(&registration)
+            ),
+            Err(ManagedDistroError::WslVersionMismatch { found: 1 })
+        ));
+    }
+}
