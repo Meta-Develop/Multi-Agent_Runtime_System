@@ -23,7 +23,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
-        Arc,
+        Arc, Mutex, MutexGuard,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -46,6 +46,69 @@ const READER_POLL_MILLIS: libc::c_int = 25;
 /// Most bytes a cancelled reader still consumes. Exceeds what a pipe buffers, and
 /// stops a descendant that keeps writing from holding the reader open.
 const CANCELLED_DRAIN_LIMIT_BYTES: usize = 1024 * 1024;
+/// How long one background reaper polls before leaving the rest to later sweeps.
+const REAPER_POLL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Children that outlived their adapter's bounded reap. Ownership stays here
+/// until a sweep reaps them, whether or not a reaper thread could be started.
+static PENDING_REAPERS: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+/// While set, only the named thread sweeps, so that concurrently running tests
+/// cannot reap the child a test is observing.
+#[cfg(test)]
+static SWEEP_OWNER: Mutex<Option<thread::ThreadId>> = Mutex::new(None);
+
+fn pending_reapers() -> MutexGuard<'static, Vec<Child>> {
+    PENDING_REAPERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Retry `SIGKILL` and reap whatever has exited, without blocking on any child.
+fn sweep_pending_reapers() {
+    let mut pending = pending_reapers();
+    #[cfg(test)]
+    {
+        let owner = *SWEEP_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+        if owner.is_some_and(|owner| owner != thread::current().id()) {
+            return;
+        }
+    }
+    pending.retain_mut(|child| {
+        // `Child` sends no signal once it has been waited on.
+        let _ = child.kill();
+        matches!(child.try_wait(), Ok(None))
+    });
+}
+
+/// Take ownership of an unreaped child. A reaper thread is started only if
+/// `SIGKILL` was delivered; otherwise later sweeps retry.
+fn handoff_unreaped_child(
+    child: Child,
+    killed: bool,
+    spawn_reaper: impl FnOnce() -> io::Result<()>,
+) {
+    // Stored first, so a failed thread spawn cannot lose the child.
+    pending_reapers().push(child);
+    if killed {
+        // On failure the child remains queued for the next sweep.
+        let _ = spawn_reaper();
+    }
+}
+
+/// Sweep until the queue drains or [`REAPER_POLL_TIMEOUT`] passes.
+fn spawn_reaper_thread() -> io::Result<()> {
+    thread::Builder::new()
+        .name("mars-helper-reaper".into())
+        .spawn(|| {
+            let started = Instant::now();
+            loop {
+                sweep_pending_reapers();
+                if pending_reapers().is_empty() || started.elapsed() >= REAPER_POLL_TIMEOUT {
+                    break;
+                }
+                thread::sleep(EXIT_POLL_INTERVAL);
+            }
+        })
+        .map(drop)
+}
 
 /// Bounds on every blocking interaction with the helper process.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -137,7 +200,7 @@ impl EventMessage {
 /// A supervised helper subprocess. The caller remains responsible for launch
 /// authorization; this type only owns the process and its event stream.
 pub struct HelperProcessHypervisor {
-    /// `None` only once `Drop` has handed an unreaped child to a reaper thread.
+    /// `None` only once `Drop` has moved an unreaped child to `PENDING_REAPERS`.
     child: Option<Child>,
     pid: u32,
     events: Receiver<EventMessage>,
@@ -158,6 +221,7 @@ impl HelperProcessHypervisor {
     /// the child is killed and reaped before this returns.
     pub fn spawn_and_wait_started(config: &HelperProcessConfig) -> Result<Self> {
         config.validate()?;
+        sweep_pending_reapers();
         let mut child = Command::new(&config.helper_executable)
             .arg("--boot-config")
             .arg(&config.boot_config_path)
@@ -401,6 +465,7 @@ impl DarwinVmHypervisorControl for HelperProcessHypervisor {
         self.stop_and_join_readers();
         // The sender is gone, so this empties everything still queued.
         self.absorb_queued();
+        sweep_pending_reapers();
         Ok(HelperStopOutcome {
             stopped_event: self.stopped_event.clone(),
             exit_code: self
@@ -415,8 +480,9 @@ impl Drop for HelperProcessHypervisor {
     fn drop(&mut self) {
         // Errors cannot be reported from here; every step stays bounded.
         let _ = self.poll_exit();
+        let mut killed = false;
         if !self.reaped {
-            let _ = self.send_signal(libc::SIGKILL);
+            killed = self.send_signal(libc::SIGKILL).is_ok();
             let now = Instant::now();
             let deadline = now.checked_add(DROP_REAP_TIMEOUT).unwrap_or(now);
             while matches!(self.poll_exit(), Ok(None)) && Instant::now() < deadline {
@@ -424,16 +490,14 @@ impl Drop for HelperProcessHypervisor {
             }
         }
         if !self.reaped {
-            // Slow kernel teardown: keep `Drop` bounded without leaving a zombie.
-            if let Some(mut child) = self.child.take() {
-                let _ = thread::Builder::new()
-                    .name("mars-helper-reaper".into())
-                    .spawn(move || {
-                        let _ = child.wait();
-                    });
+            // Slow kernel teardown or a failed kill: keep `Drop` bounded
+            // without giving up ownership of the child.
+            if let Some(child) = self.child.take() {
+                handoff_unreaped_child(child, killed, spawn_reaper_thread);
             }
         }
         self.stop_and_join_readers();
+        sweep_pending_reapers();
     }
 }
 
@@ -541,11 +605,13 @@ fn read_events(
             oversized = !complete;
             continue;
         }
-        let message = if !complete && line.len() >= MAX_EVENT_LINE_BYTES {
+        let message = if complete {
+            parse_event(&line)
+        } else if line.len() >= MAX_EVENT_LINE_BYTES {
             oversized = true;
             EventMessage::Malformed("event line exceeds size limit".into())
         } else {
-            parse_event(&line)
+            EventMessage::Malformed("unterminated lifecycle event at EOF".into())
         };
         if !send_event(sender, message) {
             return Ok(());
@@ -652,6 +718,9 @@ signal.signal(signal.SIGTERM, terminate)
 
 if mode == "early_exit":
     os._exit(3)
+if mode == "unterminated":
+    os.write(1, b'{"schema_version":1,"event":"started","architecture":"arm64","network_profile":"none"}')
+    os._exit(0)
 if mode == "descendant":
     # Inherits stdout and stderr and outlives the helper until the test removes
     # the hold file, or for about 5s at most. No one needs to signal it.
@@ -891,6 +960,50 @@ while True:
             }
             assert!(mock.spawn().is_err());
             assert_reaped(mock.recorded_pid()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unterminated_event_at_eof_fails_closed() -> Result<()> {
+        let mock = Mock::new("unterminated")?;
+        let Err(error) = mock.spawn() else {
+            bail!("an unterminated 'started' event was accepted");
+        };
+        assert!(format!("{error:#}").contains("unterminated lifecycle event at EOF"));
+        assert_reaped(mock.recorded_pid()?);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_reaper_spawn_keeps_child_ownership() -> Result<()> {
+        struct SweepGuard;
+        impl Drop for SweepGuard {
+            fn drop(&mut self) {
+                *SWEEP_OWNER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        *SWEEP_OWNER.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread::current().id());
+        let _guard = SweepGuard;
+        let is_pending = |pid: u32| pending_reapers().iter().any(|child| child.id() == pid);
+
+        for killed in [true, false] {
+            let child = Command::new("sleep").arg("5").spawn()?;
+            let pid = child.id();
+            let mut spawn_attempted = false;
+            handoff_unreaped_child(child, killed, || {
+                spawn_attempted = true;
+                Err(io::Error::other("injected"))
+            });
+            assert_eq!(spawn_attempted, killed);
+            assert!(is_pending(pid));
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while is_pending(pid) {
+                assert!(Instant::now() < deadline, "the child was not swept");
+                sweep_pending_reapers();
+                thread::sleep(EXIT_POLL_INTERVAL);
+            }
+            assert_reaped(pid);
         }
         Ok(())
     }
