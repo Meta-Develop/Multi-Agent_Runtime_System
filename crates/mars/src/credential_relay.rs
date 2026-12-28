@@ -12,6 +12,7 @@
 
 use crate::darwin_vm::StreamingSha256;
 use anyhow::{bail, ensure, Context, Result};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING};
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -46,19 +47,8 @@ const LINGER_TIMEOUT: Duration = Duration::from_millis(500);
 const LINGER_MAX_BYTES: usize = 1024 * 1024;
 const TOKEN_BYTES: usize = 32;
 
-#[cfg(unix)]
 fn wipe(buffer: &mut Vec<u8>) {
     zeroize::Zeroize::zeroize(buffer);
-}
-
-#[cfg(not(unix))]
-fn wipe(buffer: &mut Vec<u8>) {
-    for byte in buffer.iter_mut() {
-        // SAFETY: `byte` is a valid, aligned, exclusively borrowed `u8`.
-        unsafe { std::ptr::write_volatile(byte, 0) };
-    }
-    std::sync::atomic::compiler_fence(Ordering::SeqCst);
-    buffer.clear();
 }
 
 /// Compare equal-length inputs without stopping at the first mismatch.
@@ -229,6 +219,8 @@ pub enum RelayProviderKind {
 }
 
 impl RelayProviderKind {
+    const ALL: [Self; 4] = [Self::OpenAi, Self::Anthropic, Self::Gemini, Self::Xai];
+
     fn upstream_origin(self) -> &'static str {
         match self {
             Self::OpenAi => "https://api.openai.com",
@@ -320,16 +312,11 @@ impl RelayUpstreamUrl {
         let Some(url::Host::Domain(host)) = url.host() else {
             bail!("upstream URL must name a DNS host");
         };
-        let origin = [
-            RelayProviderKind::OpenAi,
-            RelayProviderKind::Anthropic,
-            RelayProviderKind::Gemini,
-            RelayProviderKind::Xai,
-        ]
-        .into_iter()
-        .map(RelayProviderKind::upstream_origin)
-        .find(|origin| origin.strip_prefix("https://") == Some(host))
-        .context("upstream host is not allowlisted")?;
+        let origin = RelayProviderKind::ALL
+            .into_iter()
+            .map(RelayProviderKind::upstream_origin)
+            .find(|origin| origin.strip_prefix("https://") == Some(host))
+            .context("upstream host is not allowlisted")?;
         // The parser normalizes many spellings; require the input to be canonical.
         let suffix = raw
             .strip_prefix(origin)
@@ -614,13 +601,19 @@ pub trait UpstreamTransport: Send + Sync + 'static {
 }
 
 /// HTTPS transport that never follows redirects and ignores ambient proxies.
-#[cfg(unix)]
 pub struct ReqwestUpstreamTransport {
     client: reqwest::blocking::Client,
     timeout: Duration,
 }
 
-#[cfg(unix)]
+impl fmt::Debug for ReqwestUpstreamTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReqwestUpstreamTransport")
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ReqwestUpstreamTransport {
     /// `timeout` bounds the whole exchange, including reading the response.
     pub fn new(timeout: Duration) -> Result<Self> {
@@ -639,13 +632,75 @@ impl ReqwestUpstreamTransport {
     }
 }
 
-#[cfg(unix)]
+fn upstream_url(raw: &str, auth_header: RelayAuthHeader) -> Result<Url, RelayUpstreamError> {
+    let (provider, suffix) = RelayProviderKind::ALL
+        .into_iter()
+        .find_map(|provider| {
+            raw.strip_prefix(provider.upstream_origin())
+                .map(|suffix| (provider, suffix))
+        })
+        .ok_or(RelayUpstreamError::Transport)?;
+    if auth_header != provider.auth_header() {
+        return Err(RelayUpstreamError::Transport);
+    }
+    // Check the original target before URL parsing can normalize dot segments.
+    let raw_target = suffix.strip_prefix(":443").unwrap_or(suffix);
+    validate_relay_request_target(raw_target, provider.path_prefixes())
+        .map_err(|_| RelayUpstreamError::Transport)?;
+
+    let url = Url::parse(raw).map_err(|_| RelayUpstreamError::Transport)?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.port(), None | Some(443))
+    {
+        return Err(RelayUpstreamError::Transport);
+    }
+    Ok(url)
+}
+
+fn upstream_headers(request: &UpstreamHttpRequest) -> Result<HeaderMap, RelayUpstreamError> {
+    let listed = connection_listed(
+        request
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+            .filter_map(|(_, value)| std::str::from_utf8(value).ok()),
+    );
+    let mut headers = HeaderMap::new();
+    for (name, value) in &request.headers {
+        let name =
+            HeaderName::from_bytes(name.as_bytes()).map_err(|_| RelayUpstreamError::Transport)?;
+        if !forward_request_header(name.as_str(), &listed) {
+            continue;
+        }
+        let value = HeaderValue::from_bytes(value).map_err(|_| RelayUpstreamError::Transport)?;
+        headers
+            .try_append(name, value)
+            .map_err(|_| RelayUpstreamError::Transport)?;
+    }
+    headers
+        .try_insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"))
+        .map_err(|_| RelayUpstreamError::Transport)?;
+    let credential = request
+        .auth_header
+        .value(&request.credential)
+        .map_err(|_| RelayUpstreamError::Transport)?;
+    let mut credential = HeaderValue::from_bytes(credential.expose_secret())
+        .map_err(|_| RelayUpstreamError::Transport)?;
+    credential.set_sensitive(true);
+    headers
+        .try_insert(request.auth_header.name(), credential)
+        .map_err(|_| RelayUpstreamError::Transport)?;
+    Ok(headers)
+}
+
 impl UpstreamTransport for ReqwestUpstreamTransport {
     fn forward(
         &self,
         request: UpstreamHttpRequest,
     ) -> Result<UpstreamHttpResponse, RelayUpstreamError> {
-        use reqwest::header::{HeaderName, HeaderValue};
         // One deadline spans connecting, sending and reading the whole body.
         let deadline = Instant::now()
             .checked_add(self.timeout)
@@ -659,22 +714,11 @@ impl UpstreamTransport for ReqwestUpstreamTransport {
         };
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
             .map_err(|_| RelayUpstreamError::Transport)?;
-        let mut builder = self.client.request(method, &request.url);
-        for (name, value) in &request.headers {
-            let name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| RelayUpstreamError::Transport)?;
-            let value =
-                HeaderValue::from_bytes(value).map_err(|_| RelayUpstreamError::Transport)?;
-            builder = builder.header(name, value);
-        }
-        let credential = request
-            .auth_header
-            .value(&request.credential)
-            .map_err(|_| RelayUpstreamError::Transport)?;
-        let mut credential = HeaderValue::from_bytes(credential.expose_secret())
-            .map_err(|_| RelayUpstreamError::Transport)?;
-        credential.set_sensitive(true);
-        builder = builder.header(request.auth_header.name(), credential);
+        let url = upstream_url(&request.url, request.auth_header)?;
+        let mut builder = self
+            .client
+            .request(method, url)
+            .headers(upstream_headers(&request)?);
         if !request.body.is_empty() {
             builder = builder.body(request.body);
         }
@@ -697,7 +741,6 @@ impl UpstreamTransport for ReqwestUpstreamTransport {
 
 /// Read at most `limit` bytes in bounded chunks, failing once `deadline` passes
 /// so that a trickling upstream cannot extend the exchange.
-#[cfg(any(unix, test))]
 fn read_response_body(
     reader: impl Read,
     deadline: Instant,
@@ -1222,31 +1265,33 @@ fn is_hop_by_hop(name: &str) -> bool {
     )
 }
 
+fn forward_request_header(name: &str, listed: &[String]) -> bool {
+    !is_hop_by_hop(name)
+        && !listed.iter().any(|listed| listed == name)
+        && !name.starts_with("x-forwarded-")
+        && !matches!(
+            name,
+            "authorization"
+                | "x-api-key"
+                | "x-goog-api-key"
+                | "api-key"
+                | "cookie"
+                | "host"
+                | "forwarded"
+                | "via"
+                | "x-real-ip"
+                | "content-length"
+                | "expect"
+                | "accept-encoding"
+        )
+}
+
 fn scrub_request_headers(head: &RequestHead) -> Vec<(String, Vec<u8>)> {
     let listed = connection_listed(head.values("connection"));
     let mut headers: Vec<_> = head
         .headers
         .iter()
-        .filter(|(name, _)| {
-            !is_hop_by_hop(name)
-                && !listed.contains(name)
-                && !name.starts_with("x-forwarded-")
-                && !matches!(
-                    name.as_str(),
-                    "authorization"
-                        | "x-api-key"
-                        | "x-goog-api-key"
-                        | "api-key"
-                        | "cookie"
-                        | "host"
-                        | "forwarded"
-                        | "via"
-                        | "x-real-ip"
-                        | "content-length"
-                        | "expect"
-                        | "accept-encoding"
-                )
-        })
+        .filter(|(name, _)| forward_request_header(name, &listed))
         .map(|(name, value)| (name.clone(), value.clone().into_bytes()))
         .collect();
     // An unencoded response is required to inspect it for reflected secrets.
@@ -2041,18 +2086,164 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn upstream_timeout_is_bounded() {
+    fn reqwest_transport_rejects_invalid_timeouts() {
         for timeout in [
             Duration::ZERO,
             MAX_UPSTREAM_TIMEOUT + Duration::from_nanos(1),
+            MAX_UPSTREAM_TIMEOUT + Duration::from_secs(1),
             Duration::MAX,
         ] {
             assert!(
                 ReqwestUpstreamTransport::new(timeout).is_err(),
                 "{timeout:?}"
             );
+        }
+        for timeout in [Duration::from_secs(1), MAX_UPSTREAM_TIMEOUT] {
+            assert!(
+                ReqwestUpstreamTransport::new(timeout).is_ok(),
+                "{timeout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reqwest_transport_debug_shows_only_timeout() {
+        let transport = ReqwestUpstreamTransport::new(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            format!("{transport:?}"),
+            "ReqwestUpstreamTransport { timeout: 1s, .. }"
+        );
+    }
+
+    #[test]
+    fn reqwest_transport_validates_https_allowlisted_upstream_url() {
+        use RelayAuthHeader::{AuthorizationBearer, XApiKey, XGoogApiKey};
+
+        for (raw, auth) in [
+            (
+                "https://api.openai.com/v1/responses?x=1",
+                AuthorizationBearer,
+            ),
+            ("https://api.anthropic.com/v1/messages", XApiKey),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                XGoogApiKey,
+            ),
+            ("https://api.x.ai/v1/models", AuthorizationBearer),
+        ] {
+            assert_eq!(upstream_url(raw, auth).unwrap().as_str(), raw);
+        }
+        assert_eq!(
+            upstream_url("https://api.openai.com:443/v1/models", AuthorizationBearer)
+                .unwrap()
+                .as_str(),
+            "https://api.openai.com/v1/models"
+        );
+        for raw in [
+            "not a URL",
+            "http://api.openai.com/v1/models",
+            "https://api.openai.com",
+            "https://api.openai.com/admin",
+            "https://api.openai.com/v1beta/models",
+            "https://api.openai.com/v1/../admin",
+            "https://api.openai.com/v1/%2e%2e/admin",
+            "https://api.openai.com:443/v1/a/../models",
+            r"https://api.openai.com/v1\..\admin",
+            "https://api.openai.com/v1/models?key=abc",
+            "https://api.openai.com.example/v1/models",
+            "https://user:pass@api.openai.com/v1/models",
+            "https://@api.openai.com/v1/models",
+            "https://api.openai.com:8443/v1/models",
+            "https://api.openai.com/v1/models#fragment",
+            "https://api.openai.com/v1/\nmodels",
+            "https://127.0.0.1/v1/models",
+            "https://[::1]/v1/models",
+        ] {
+            assert!(
+                matches!(
+                    upstream_url(raw, AuthorizationBearer),
+                    Err(RelayUpstreamError::Transport)
+                ),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn reqwest_transport_rejects_mismatched_auth_headers() {
+        use RelayAuthHeader::{AuthorizationBearer, XApiKey, XGoogApiKey};
+
+        for (raw, auth) in [
+            ("https://api.openai.com/v1/models", XApiKey),
+            ("https://api.anthropic.com/v1/messages", AuthorizationBearer),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                XApiKey,
+            ),
+            ("https://api.x.ai/v1/chat/completions", XGoogApiKey),
+        ] {
+            assert!(
+                matches!(upstream_url(raw, auth), Err(RelayUpstreamError::Transport)),
+                "{raw} {auth:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reqwest_transport_forces_identity_encoding_and_strips_sensitive_headers() {
+        let mut request = UpstreamHttpRequest {
+            method: "GET",
+            url: "https://api.openai.com/v1/models".to_owned(),
+            headers: [
+                "Authorization",
+                "authorization",
+                "X-Api-Key",
+                "X-Goog-Api-Key",
+                "Proxy-Authorization",
+                "Host",
+                "Transfer-Encoding",
+                "Content-Length",
+                "Keep-Alive",
+                "Upgrade",
+                "TE",
+                "Trailer",
+                "Accept-Encoding",
+                "accept-encoding",
+                "X-Custom-Hop",
+            ]
+            .into_iter()
+            .map(|name| (name.to_owned(), b"guest".to_vec()))
+            .collect(),
+            auth_header: RelayAuthHeader::AuthorizationBearer,
+            credential: Arc::new(RedactedSecret::new(REAL).unwrap()),
+            body: Vec::new(),
+        };
+        request.headers.extend([
+            ("Connection".to_owned(), b"close, X-Custom-Hop".to_vec()),
+            ("X-Keep".to_owned(), b"yes".to_vec()),
+        ]);
+        for (auth, name, expected) in [
+            (
+                RelayAuthHeader::AuthorizationBearer,
+                "authorization",
+                format!("Bearer {REAL}"),
+            ),
+            (RelayAuthHeader::XApiKey, "x-api-key", REAL.to_owned()),
+            (
+                RelayAuthHeader::XGoogApiKey,
+                "x-goog-api-key",
+                REAL.to_owned(),
+            ),
+        ] {
+            request.auth_header = auth;
+            let headers = upstream_headers(&request).unwrap();
+            assert_eq!(headers.len(), 3);
+            assert_eq!(headers["x-keep"], "yes");
+            assert_eq!(headers["accept-encoding"], "identity");
+            assert_eq!(headers[name].as_bytes(), expected.as_bytes());
+            assert!(headers[name].is_sensitive());
+            assert!(!format!("{headers:?}").contains(REAL));
         }
     }
 
