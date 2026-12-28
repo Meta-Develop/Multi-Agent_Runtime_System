@@ -217,9 +217,8 @@ Cursor managed writable qualification remains pending (#693).
 ## Roadmap
 
 The product target is an everyday multi-agent environment for coding, research,
-documents, and operations, with Orca's desktop, remote and mobile workflows,
-plus MARS's role selection, path claims and exact-candidate review. Compatibility
-with Orca's protocols is optional.
+documents, and operations, with native desktop, remote and mobile workflows,
+plus MARS's role selection, path claims and exact-candidate review.
 
 For Mac and Windows users, MARS is to be distributed with local execution first:
 writable tasks run isolated in Linux on the user's own machine. Persistent server
@@ -231,7 +230,7 @@ available today.
 | Priority | Deliverable                                                                                                                                                                                                                                                      | Release evidence                                                                                                                                                                                                                                                                                |
 | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | P0       | Local-first isolated execution on Linux, macOS and Windows, driven from the desktop app: provider account selection, prerequisite onboarding, local task submission, progress, questions, stop/retry, exact-candidate diff review, validation and guarded apply. | On each OS, complete a real issue from the desktop app: answer a question, request a revision, and apply the exact reviewed and tested candidate without manual state repair. Show that per-task isolation was torn down and that no long-lived credential entered a macOS or Windows guest.    |
-| P1       | Complete the daily workbench and multi-provider workflows across desktop and mobile: chat, terminal, editor, browser, concurrent worktrees, account usage and switching, GitHub/Linear intake, CI feedback, notifications and reusable bots.                     | Replay representative Orca workflows on the supported clients, including returning failed CI to its worker and reviewing the revision.                                                                                                                                                          |
+| P1       | Complete the daily workbench and multi-provider workflows across desktop and mobile: chat, terminal, editor, browser, concurrent worktrees, account usage and switching, GitHub/Linear intake, CI feedback, notifications and reusable bots.                     | Replay representative daily workflows on the supported clients, including returning failed CI to its worker and reviewing the revision.                                                                                                                                                         |
 | P2       | Future work: offload execution to a persistent remote Linux server or multiple hosts, with server-owned attempts and worktrees and reconnection across devices. Improve allocation and integration on the same work.                                             | Disconnect a client, reconnect from another device to the same run and finish it without manual SSH. Compare matched tasks from identical commits with the same eligible models and budget: human interventions per accepted change, completion rate, quality, elapsed time, cost and failures. |
 
 **P0 isolation by platform.**
@@ -294,5 +293,5 @@ Local read and planning commands run portably across Linux, macOS, and Windows. 
 - **Guides and Runbooks:**
   - [Operator Quickstart](docs/OPERATOR_QUICKSTART.md) · [Interactive Sessions](docs/INTERACTIVE_SESSIONS.md) · [First-Run Setup](docs/FIRST_RUN_SETUP.md) · [Packaging](docs/PACKAGING.md) · [Versioning](docs/VERSIONING.md) · [Testing](docs/TESTING.md) · [State Recovery](docs/STATE_RECOVERY.md)
   - [Qualification Plans](docs/qualification/README.md) · [Run-Scoped Orchestration](docs/RUN_SCOPED_ORCHESTRATION.md) · [Remote Executor Plan](docs/REMOTE_EXECUTOR_PLAN.md) · [Mutation Reversibility](docs/MUTATION_REVERSIBILITY.md)
-  - [Workbench Sessions](docs/WORKBENCH_SESSIONS.md) · [Workbench Operator V1](docs/WORKBENCH_OPERATOR_V1.md) · [Workbench Comparison](docs/WORKBENCH_COMPARISON.md) · [Mobile Scope Operator](docs/mobile-scope-operator.md)
+  - [Workbench Sessions](docs/WORKBENCH_SESSIONS.md) · [Workbench Operator V1](docs/WORKBENCH_OPERATOR_V1.md) · [Mobile Scope Operator](docs/mobile-scope-operator.md)
   - [Contributing](.github/CONTRIBUTING.md) · [Release Notes](RELEASE_NOTES.md) · [Security](.github/SECURITY.md)

@@ -3,22 +3,19 @@
 The MARS Desktop **Sessions** route (`#/sessions`) controls a prepared,
 persistent MARS workbench through an explicitly selected local WSL route on Windows
 or the installed OS SSH client for cross-device reconnection. Existing account,
-provider, relay, router, settings, and Orca Workbench (`#/workbench`) routes remain
-available. Provider account operations stay on **Accounts**; validated local
-project/worktree selection stays on **[Workbench](WORKBENCH.md)**. Each has its
-own native state and does not require a connected Sessions route. Sessions does not
+provider, relay, router, and settings routes remain available. Provider account
+operations stay on **Accounts**. Each has its own native state and does not require a connected Sessions route. Sessions does not
 select an account, handle credentials, install MARS, modify SSH/system settings,
 open a public listener, or publish changes.
 
 ## Choosing and connecting a route
 
-Workbench's **Reusable task templates** link to `#/sessions?template=<shipped ID>`.
-They prepare this same start form and never connect or start automatically. Task
+Reusable task templates (also reachable as `#/sessions?template=<shipped ID>`)
+prepare the start form and never connect or start automatically. Task
 recipes display fixed guidance and require an operator goal; the scoped issue
 recipe uses the normal issue snapshot contract unchanged. **Start session** is
 still the only template start action. Run instances, failed attempts, assigned-path
 planning, candidate acceptance and recovery retain their ordinary Sessions identity.
-See [template preferences and Orca management paths](WORKBENCH.md#reusable-templates-and-existing-workflows).
 
 Open **Sessions**, choose **Session route**, then **Connect route**. **Discover
 routes** refreshes availability without connecting. A fresh install has no route

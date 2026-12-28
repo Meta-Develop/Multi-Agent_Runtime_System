@@ -61,5 +61,5 @@ it('composes only a bounded per-run goal and fixed instructions, never saves the
   expect(() =>
     templateTask(taskTemplate('regression'), 'x'.repeat(65536)),
   ).toThrow()
-  expect(taskTemplate('orca://bot/unknown')).toBeNull()
+  expect(taskTemplate('unknown-template-id')).toBeNull()
 })

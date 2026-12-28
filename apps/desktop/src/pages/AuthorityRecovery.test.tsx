@@ -6,7 +6,6 @@ import { describe, expect, it, vi } from 'vitest'
 import App from '@/App'
 import Dashboard from '@/pages/Dashboard'
 import Settings from '@/pages/Settings'
-import Workbench from '@/pages/Workbench'
 import {
   loginStart,
   type AccountAuthorityState,
@@ -41,8 +40,6 @@ function mount(state: Omit<AccountAuthorityState, 'checkGeneration'>) {
         return []
       case 'list_account_usage':
         return []
-      case 'workbench_runtimes':
-        return []
       case 'cli_install_status':
         return IDLE_CLI_STATUS
       default:
@@ -56,7 +53,6 @@ function mount(state: Omit<AccountAuthorityState, 'checkGeneration'>) {
       children: [
         { index: true, element: <Dashboard /> },
         { path: 'settings', element: <Settings /> },
-        { path: 'workbench', element: <Workbench /> },
         { path: 'providers', element: <h1>Providers</h1> },
       ],
     },
@@ -85,10 +81,6 @@ describe('first-run account authority recovery', () => {
         await screen.findByText(
           /configure the genuine managed authority in Settings/,
         ),
-      ).toBeVisible()
-      await user.click(screen.getByRole('link', { name: 'Workbench' }))
-      expect(
-        await screen.findByRole('heading', { name: 'Workbench' }),
       ).toBeVisible()
       await user.click(screen.getByRole('link', { name: 'Providers' }))
       expect(
@@ -131,10 +123,6 @@ describe('first-run account authority recovery', () => {
       expect(
         await screen.findByText('Account authority is ready.'),
       ).toBeVisible()
-      await user.click(screen.getByRole('link', { name: 'Workbench' }))
-      expect(
-        await screen.findByRole('heading', { name: 'Workbench' }),
-      ).toBeVisible()
       await user.click(screen.getByRole('link', { name: 'Providers' }))
       expect(
         await screen.findByRole('heading', { name: 'Providers' }),
@@ -149,7 +137,6 @@ describe('first-run account authority recovery', () => {
               'list_providers',
               'list_quota',
               'list_account_usage',
-              'workbench_runtimes',
               'cli_install_status',
             ].includes(command),
           ),
