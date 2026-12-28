@@ -354,6 +354,8 @@ impl ManagedDistroInventory {
                 "Installing",
                 "Uninstalling",
                 "Converting",
+                "Exporting",
+                "Compacting",
             ]
         } else if first.starts_with("  ") && first_cols.as_slice() == ["名前", "状態", "バージョン"]
         {
@@ -363,6 +365,8 @@ impl ManagedDistroInventory {
                 "インストール中",
                 "アンインストール中",
                 "変換中",
+                "エクスポート中",
+                "圧縮中",
             ]
         } else {
             return Err(invalid());
@@ -403,8 +407,9 @@ impl ManagedDistroInventory {
     /// no-distributions `wsl.exe` diagnostic so first-time callers can plan an
     /// import without treating arbitrary blank output as vacant.
     pub fn from_no_distributions_diagnostic(detail: &str) -> Result<Self> {
-        let lower = detail.to_ascii_lowercase();
-        if is_no_distributions_diagnostic(&lower) {
+        if WslOnboardingStatus::for_wsl(WslPrerequisiteProbe::Failed(detail))
+            == WslOnboardingStatus::WslInstalled
+        {
             Ok(Self {
                 installed: Vec::new(),
             })
@@ -1368,5 +1373,19 @@ mod tests {
         .unwrap();
         assert!(empty.installed.is_empty());
         assert!(ManagedDistroInventory::from_no_distributions_diagnostic("access denied").is_err());
+        assert!(ManagedDistroInventory::from_no_distributions_diagnostic(
+            "0x8007019e: no installed distributions"
+        )
+        .is_err());
+        for state in ["Exporting", "Compacting"] {
+            let table = format!("  NAME   STATE   VERSION\n  Ubuntu  {state}  2\n");
+            assert_eq!(
+                ManagedDistroInventory::from_wsl_list(&table)
+                    .unwrap()
+                    .installed
+                    .len(),
+                1
+            );
+        }
     }
 }
