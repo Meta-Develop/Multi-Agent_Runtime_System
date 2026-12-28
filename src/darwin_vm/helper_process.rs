@@ -6,10 +6,10 @@
 //! driven by `SIGUSR1` (freeze), `SIGUSR2` (thaw) and `SIGTERM` (stop). Every
 //! wait is bounded and any unexpected event fails a transition closed. The
 //! helper is spawned leading its own process group, and every teardown,
-//! including dropping the adapter, kills the helper and the rest of that group
-//! before reaping it. The pipe
-//! readers are cancellable, so a process that left the group and holds a pipe
-//! open cannot outlive them.
+//! including dropping the adapter, kills the helper, the rest of that group and
+//! the descendants tracked by parent links before reaping it. The pipe readers
+//! are cancellable, so an untracked process that holds a pipe open cannot
+//! outlive them, and such a pipe fails `wait_stopped` closed.
 
 use super::{
     lifecycle::DarwinVmLifecycleEvent,
@@ -64,6 +64,10 @@ const PROC_PGRP_ONLY: u32 = 2;
 const MAX_LISTED_GROUP_MEMBERS: usize = 1024;
 /// Most helpers that may be owned or awaiting cleanup at once.
 const MAX_PENDING_REAPERS: usize = 32;
+/// Most descendants of one helper tracked at once. More fails teardown closed.
+const MAX_TRACKED_DESCENDANTS: usize = 256;
+/// Most walks of the tree while pausing it, in case it grows between walks.
+const MAX_KILL_SNAPSHOT_ROUNDS: usize = 4;
 
 /// Each helper takes a slot before it is spawned and, if handed off, turns it
 /// into its queue entry, so `pending.len() + reserved` never exceeds
@@ -296,8 +300,13 @@ fn wait_without_reap(id_type: libc::idtype_t, id: libc::id_t) -> io::Result<bool
         let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
         // SAFETY: `info` is valid and exclusively borrowed for the call.
         if unsafe { libc::waitid(id_type, id, &mut info, options) } == 0 {
+            // XNU reports a stopped child too, although only exits were asked for.
+            let exited = matches!(
+                info.si_code,
+                libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
+            );
             // SAFETY: `waitid` either described a child or left `info` zeroed.
-            return Ok(unsafe { info.si_pid() } != 0);
+            return Ok(unsafe { info.si_pid() } != 0 && exited);
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -316,9 +325,9 @@ fn esrch_as_ownership_lost(error: io::Error) -> io::Error {
     }
 }
 
-/// `kill` one process by number; the caller must have verified ownership.
+/// `kill` one process by number; the caller must have verified its identity.
 fn kill_pid(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
-    // SAFETY: `kill` takes no pointers, and `pid` is a positive owned child.
+    // SAFETY: `kill` takes no pointers, and `pid` is a positive, verified process.
     if unsafe { libc::kill(pid, signal) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -704,6 +713,348 @@ fn verify_unbound_child(_pid: libc::pid_t) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
+/// A helper descendant, bound by its start time so that a later holder of its
+/// PID is never signalled.
+#[cfg(target_os = "macos")]
+struct TrackedDescendant {
+    pid: libc::pid_t,
+    start_tvsec: u64,
+    start_tvusec: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl TrackedDescendant {
+    /// `Ok(false)` once the process is confirmed to have exited.
+    fn is_alive(&self) -> io::Result<bool> {
+        match read_bsd_info(self.pid) {
+            Ok(info) => Ok(info.pbi_start_tvsec == self.start_tvsec
+                && info.pbi_start_tvusec == self.start_tvusec
+                && info.pbi_status != libc::SZOMB),
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Signal the process, if it is still the one that was tracked.
+    fn signal(&self, signal: libc::c_int) -> io::Result<()> {
+        if !self.is_alive()? {
+            return Ok(());
+        }
+        match kill_pid(self.pid, signal) {
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+            result => result,
+        }
+    }
+}
+
+/// A helper descendant, bound by a `pidfd` so that a later holder of its PID is
+/// never signalled.
+#[cfg(target_os = "linux")]
+struct TrackedDescendant {
+    pid: libc::pid_t,
+    handle: ProcessHandle,
+}
+
+#[cfg(target_os = "linux")]
+impl TrackedDescendant {
+    /// `Ok(false)` once the process is confirmed to have exited.
+    fn is_alive(&self) -> io::Result<bool> {
+        let mut descriptor = libc::pollfd {
+            fd: self.handle.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: `descriptor` is one initialized `pollfd`, exclusively
+            // borrowed for the call.
+            if unsafe { libc::poll(&mut descriptor, 1, 0) } >= 0 {
+                return Ok(descriptor.revents & libc::POLLIN == 0);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    fn signal(&self, signal: libc::c_int) -> io::Result<()> {
+        match self.handle.signal(self.pid, signal) {
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+            result => result,
+        }
+    }
+}
+
+/// Descendants are not discovered on other platforms.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+enum TrackedDescendant {}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl TrackedDescendant {
+    fn is_alive(&self) -> io::Result<bool> {
+        match *self {}
+    }
+
+    fn signal(&self, _signal: libc::c_int) -> io::Result<()> {
+        match *self {}
+    }
+}
+
+/// The parent of `pid`, or `None` if it has vanished.
+#[cfg(target_os = "linux")]
+fn read_proc_parent(pid: libc::pid_t) -> io::Result<Option<libc::pid_t>> {
+    let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    // The parent follows the state, after the parenthesized command name.
+    String::from_utf8_lossy(&stat)
+        .rsplit_once(')')
+        .and_then(|(_, fields)| fields.split_ascii_whitespace().nth(1)?.parse().ok())
+        .map(Some)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed process stat"))
+}
+
+/// The children of every visible process.
+#[cfg(target_os = "linux")]
+fn scan_proc_children() -> io::Result<std::collections::HashMap<libc::pid_t, Vec<libc::pid_t>>> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: `geteuid` has no preconditions.
+    let own_uid = unsafe { libc::geteuid() };
+    let mut children = std::collections::HashMap::<_, Vec<_>>::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|name| name.parse().ok()) else {
+            continue;
+        };
+        match read_proc_parent(pid) {
+            Ok(Some(parent)) => children.entry(parent).or_default().push(pid),
+            Ok(None) => {}
+            // As for group members, another user's hidden process is skipped.
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && own_uid != 0
+                    && entry
+                        .metadata()
+                        .is_ok_and(|metadata| metadata.uid() != own_uid) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(children)
+}
+
+/// Descendants of the helper found through parent links, which `setsid` and
+/// `setpgid` do not change. One whose parent exits before it is found cannot be
+/// tracked.
+#[derive(Default)]
+struct DescendantTree {
+    tracked: Vec<TrackedDescendant>,
+    /// The first reason a descendant may have been missed or left running.
+    /// Never cleared.
+    failure: Option<String>,
+}
+
+impl DescendantTree {
+    fn fail(&mut self, reason: impl std::fmt::Display) {
+        self.failure.get_or_insert_with(|| reason.to_string());
+    }
+
+    /// Forget descendants that are confirmed to have exited.
+    fn prune(&mut self) {
+        self.tracked
+            .retain(|descendant| !matches!(descendant.is_alive(), Ok(false)));
+    }
+
+    /// Track the descendants of `helper`, if given, and of those already
+    /// tracked. With `pause`, each tracked process is stopped before its
+    /// children are listed. Returns whether any were added.
+    fn snapshot(&mut self, helper: Option<libc::pid_t>, pause: bool) -> bool {
+        self.prune();
+        let before = self.tracked.len();
+        self.discover(helper, pause);
+        self.tracked.len() > before
+    }
+
+    fn pause_tracked(&mut self, index: usize) {
+        if let Err(error) = self.tracked[index].signal(libc::SIGSTOP) {
+            self.fail(format_args!("pause descendant: {error}"));
+        }
+    }
+
+    fn kill_all(&mut self) {
+        let mut failed = None;
+        for descendant in &self.tracked {
+            if let Err(error) = descendant.signal(libc::SIGKILL) {
+                failed = Some(error);
+            }
+        }
+        if let Some(error) = failed {
+            self.fail(format_args!("kill descendant: {error}"));
+        }
+    }
+
+    /// Prune exited descendants and kill the rest again.
+    fn has_live(&mut self) -> io::Result<bool> {
+        self.prune();
+        for descendant in &self.tracked {
+            descendant.signal(libc::SIGKILL)?;
+        }
+        Ok(!self.tracked.is_empty())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn adopt(&mut self, descendant: TrackedDescendant) {
+        if self.tracked.len() < MAX_TRACKED_DESCENDANTS {
+            self.tracked.push(descendant);
+        } else {
+            self.fail(format_args!(
+                "more than {MAX_TRACKED_DESCENDANTS} descendants"
+            ));
+        }
+    }
+
+    /// Breadth first, using the tracked list itself as the queue.
+    #[cfg(target_os = "macos")]
+    fn discover(&mut self, helper: Option<libc::pid_t>, pause: bool) {
+        if let Some(helper) = helper {
+            self.adopt_children(helper);
+        }
+        let mut next = 0;
+        while let Some(parent) = self.tracked.get(next).map(|descendant| descendant.pid) {
+            if pause {
+                self.pause_tracked(next);
+            }
+            self.adopt_children(parent);
+            next += 1;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn adopt_children(&mut self, parent: libc::pid_t) {
+        // One spare entry, so that a full listing shows truncation.
+        let mut children: [libc::pid_t; MAX_TRACKED_DESCENDANTS + 1] =
+            [0; MAX_TRACKED_DESCENDANTS + 1];
+        let Ok(size) = libc::c_int::try_from(mem::size_of_val(&children)) else {
+            return self.fail("child listing buffer too large");
+        };
+        // SAFETY: `__error` returns the calling thread's `errno`.
+        unsafe { *libc::__error() = 0 };
+        // SAFETY: `children` is writable for `size` bytes.
+        let count = unsafe { libc::proc_listchildpids(parent, children.as_mut_ptr().cast(), size) };
+        // Unlike `proc_listpids`, this returns a number of entries. Zero also
+        // reports a failure, which sets `errno`.
+        let error = io::Error::last_os_error();
+        let count = match usize::try_from(count) {
+            Ok(count) if count > 0 || error.raw_os_error() == Some(0) => count,
+            _ => return self.fail(format_args!("list child processes: {error}")),
+        };
+        if count >= children.len() {
+            self.fail(format_args!(
+                "more than {MAX_TRACKED_DESCENDANTS} descendants"
+            ));
+        }
+        // SAFETY: `getpid` has no preconditions.
+        let own_pid = unsafe { libc::getpid() };
+        let Ok(expected_parent) = u32::try_from(parent) else {
+            return self.fail("parent PID out of range");
+        };
+        for &pid in children
+            .iter()
+            .take(count)
+            .filter(|&&pid| pid > 1 && pid != own_pid)
+        {
+            match read_bsd_info(pid) {
+                Ok(info) if info.pbi_ppid == expected_parent && info.pbi_status != libc::SZOMB => {
+                    let (start_tvsec, start_tvusec) = (info.pbi_start_tvsec, info.pbi_start_tvusec);
+                    let known = self.tracked.iter().any(|held| {
+                        held.pid == pid
+                            && held.start_tvsec == start_tvsec
+                            && held.start_tvusec == start_tvusec
+                    });
+                    if !known {
+                        self.adopt(TrackedDescendant {
+                            pid,
+                            start_tvsec,
+                            start_tvusec,
+                        });
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(error) => self.fail(format_args!("inspect descendant: {error}")),
+            }
+        }
+    }
+
+    /// Breadth first, using the tracked list itself as the queue.
+    #[cfg(target_os = "linux")]
+    fn discover(&mut self, helper: Option<libc::pid_t>, pause: bool) {
+        if helper.is_none() && self.tracked.is_empty() {
+            return;
+        }
+        let children = match scan_proc_children() {
+            Ok(children) => children,
+            Err(error) => return self.fail(format_args!("scan /proc: {error}")),
+        };
+        if let Some(helper) = helper {
+            self.adopt_children(helper, &children);
+        }
+        let mut next = 0;
+        while let Some(parent) = self.tracked.get(next).map(|descendant| descendant.pid) {
+            if pause {
+                self.pause_tracked(next);
+            }
+            self.adopt_children(parent, &children);
+            next += 1;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn adopt_children(
+        &mut self,
+        parent: libc::pid_t,
+        children: &std::collections::HashMap<libc::pid_t, Vec<libc::pid_t>>,
+    ) {
+        // SAFETY: `getpid` has no preconditions.
+        let own_pid = unsafe { libc::getpid() };
+        for &pid in children.get(&parent).into_iter().flatten() {
+            // Exited entries were pruned, so a known PID is the same process.
+            if pid <= 1 || pid == own_pid || self.tracked.iter().any(|held| held.pid == pid) {
+                continue;
+            }
+            let handle = match open_pidfd(pid) {
+                Ok(fd) => ProcessHandle(fd),
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
+                Err(error) => {
+                    self.fail(format_args!("bind descendant: {error}"));
+                    continue;
+                }
+            };
+            // The PID may have been recycled since the scan.
+            match read_proc_parent(pid) {
+                Ok(Some(current)) if current == parent => {
+                    let descendant = TrackedDescendant { pid, handle };
+                    if !matches!(descendant.is_alive(), Ok(false)) {
+                        self.adopt(descendant);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => self.fail(format_args!("inspect descendant: {error}")),
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn discover(&mut self, _helper: Option<libc::pid_t>, _pause: bool) {}
+}
+
 /// Decide whether the group may be signalled by number after the direct signal.
 /// `Err` forbids it: ownership is lost or cannot be verified. `Ok` carries a
 /// direct failure to report once the group has been signalled.
@@ -783,6 +1134,7 @@ struct OwnedHelperProcess {
     handle: Option<ProcessHandle>,
     /// `None` once handed to the reaper queue.
     reaper_slot: Option<ReaperSlot>,
+    descendants: DescendantTree,
 }
 
 impl OwnedHelperProcess {
@@ -806,6 +1158,7 @@ impl OwnedHelperProcess {
             pid,
             handle: None,
             reaper_slot: Some(reaper_slot),
+            descendants: DescendantTree::default(),
         };
         process.bind_handle(ProcessHandle::bind)
     }
@@ -847,7 +1200,7 @@ impl OwnedHelperProcess {
     fn teardown_step(&mut self) -> bool {
         let step = match self.exited_without_reap() {
             Ok(true) => self.try_reap(),
-            Ok(false) => self.kill_process_group().and_then(|()| self.try_reap()),
+            Ok(false) => self.kill_helper_tree().and_then(|()| self.try_reap()),
             Err(error) if is_ownership_lost(&error) => Err(error),
             Err(_) => self.reap_without_waitid(),
         };
@@ -868,6 +1221,10 @@ impl OwnedHelperProcess {
         // recycled.
         let verify = || handle.verify_owned_without_waitid(pid);
         verify()?;
+        // As in `kill_helper_tree`, pause the helper while its tree is walked.
+        // A zombie accepts both signals and has no children.
+        let _ = handle.signal(pid, libc::SIGSTOP);
+        kill_descendants(&mut self.descendants, Some(pid));
         kill_group_without_waitid(pid, handle.signal(pid, libc::SIGKILL), verify)?;
         self.reap_if_group_empty()
     }
@@ -879,14 +1236,16 @@ impl OwnedHelperProcess {
         let pid = self.pid;
         let verify = || verify_unbound_child(pid);
         verify()?;
+        let _ = kill_pid(pid, libc::SIGSTOP);
+        kill_descendants(&mut self.descendants, Some(pid));
         kill_group_without_waitid(pid, kill_pid(pid, libc::SIGKILL), verify)?;
         self.reap_if_group_empty()
     }
 
     /// Reap without blocking, but only once the group is confirmed to have no
-    /// live member.
+    /// live member and every tracked descendant has exited.
     fn reap_if_group_empty(&mut self) -> io::Result<Option<ExitStatus>> {
-        if has_live_group_members(self.pid)? {
+        if has_live_group_members(self.pid)? || self.descendants.has_live()? {
             return Ok(None);
         }
         self.child.try_wait()
@@ -915,13 +1274,39 @@ impl OwnedHelperProcess {
         }
     }
 
-    /// `SIGKILL` the helper and its whole group, after verifying ownership. The
-    /// unreaped helper keeps the group ID from being recycled.
-    fn kill_process_group(&self) -> io::Result<()> {
+    /// Record the descendants of the helper, if it is verifiably running, and of
+    /// those already tracked.
+    fn snapshot_descendants(&mut self) {
+        let helper = matches!(self.exited_without_reap(), Ok(false)).then_some(self.pid);
+        self.descendants.snapshot(helper, false);
+    }
+
+    /// `kill_helper_tree`, failing if any descendant may have escaped it.
+    fn kill_process_group(&mut self) -> io::Result<()> {
+        self.kill_helper_tree()?;
+        match &self.descendants.failure {
+            Some(reason) => Err(io::Error::other(format!(
+                "helper descendants not fully contained: {reason}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// `SIGKILL` the tracked descendants, the helper and its whole group, after
+    /// verifying ownership. The unreaped helper keeps the group ID from being
+    /// recycled. Reaping uses this directly, as an incomplete descendant record
+    /// is permanent and must not keep the helper unreaped.
+    fn kill_helper_tree(&mut self) -> io::Result<()> {
         // The direct signal also covers a helper that has left its group.
         let direct = if self.exited_without_reap()? {
+            kill_descendants(&mut self.descendants, None);
             Ok(())
         } else {
+            // Paused, the helper can neither fork nor exit and orphan its
+            // children while its tree is walked. A failure to signal it shows
+            // up in the kill below.
+            let _ = self.signal(libc::SIGSTOP);
+            kill_descendants(&mut self.descendants, Some(self.pid));
             self.signal(libc::SIGKILL)
         };
         let direct_failure = gate_group_signal(direct, || self.exited_without_reap())?;
@@ -951,9 +1336,19 @@ impl OwnedHelperProcess {
         if !self.exited_without_reap()? {
             return Ok(None);
         }
-        self.kill_process_group()?;
+        self.kill_helper_tree()?;
         self.reap_if_group_empty()
     }
+}
+
+/// Pause and record the whole tree, then kill it. `helper` must be verified.
+fn kill_descendants(descendants: &mut DescendantTree, helper: Option<libc::pid_t>) {
+    for _ in 0..MAX_KILL_SNAPSHOT_ROUNDS {
+        if !descendants.snapshot(helper, true) {
+            break;
+        }
+    }
+    descendants.kill_all();
 }
 
 /// Bounds on every blocking interaction with the helper process.
@@ -972,7 +1367,9 @@ impl Default for HelperProcessTimeouts {
         Self {
             startup_timeout: Duration::from_secs(30),
             transition_timeout: Duration::from_secs(30),
-            stop_grace_timeout: Duration::from_secs(15),
+            // Outlasts `Helper.swift`: at most 30s of graceful shutdown, a 5s
+            // watchdog margin, and 5s to shred disks and flush `stopped`.
+            stop_grace_timeout: Duration::from_secs(40),
         }
     }
 }
@@ -1058,8 +1455,16 @@ impl EventMessage {
 /// group is signalled by number. The host must therefore not reap this child
 /// elsewhere, for example with `waitpid(-1)`.
 ///
-/// Descendants that leave the group, through `setsid` or `setpgid`, are not
-/// contained. On Linux the helper and its descendants run with `no_new_privs`.
+/// # Descendants
+///
+/// Descendants are also tracked through parent links, so leaving the group with
+/// `setsid` or `setpgid` does not escape teardown. The tree is recorded after
+/// startup, on a stop request, while waiting for exit, and, with the helper
+/// paused, before it is killed. A process whose parent exits before it is
+/// recorded cannot be found this way. `wait_stopped` therefore also requires
+/// both stdio pipes to reach end of stream, and fails if one is still held open;
+/// an escaped process that closed both is not detected. On Linux the helper and
+/// its descendants run with `no_new_privs`.
 pub struct HelperProcessHypervisor {
     /// `None` once the child is reaped, once ownership of it is lost, or once
     /// `Drop` has moved it to the reaper queue.
@@ -1075,6 +1480,11 @@ pub struct HelperProcessHypervisor {
     stop_requested: bool,
     transition_failed: bool,
     readers_stop: Arc<AtomicBool>,
+    /// Set once every write end of the pipe has closed.
+    stdout_eof: Arc<AtomicBool>,
+    stderr_eof: Arc<AtomicBool>,
+    /// Why the reaped helper's descendants may not all have been contained.
+    containment_failure: Option<String>,
     stdout_reader: Option<JoinHandle<()>>,
     stderr_reader: Option<JoinHandle<()>>,
 }
@@ -1110,6 +1520,9 @@ impl HelperProcessHypervisor {
             stop_requested: false,
             transition_failed: false,
             readers_stop: Arc::new(AtomicBool::new(false)),
+            stdout_eof: Arc::new(AtomicBool::new(false)),
+            stderr_eof: Arc::new(AtomicBool::new(false)),
+            containment_failure: None,
             stdout_reader: None,
             stderr_reader: None,
         };
@@ -1117,14 +1530,17 @@ impl HelperProcessHypervisor {
             stdout.context("helper stdout was not piped")?,
             sender,
             Arc::clone(&helper.readers_stop),
+            Arc::clone(&helper.stdout_eof),
         )?);
         helper.stderr_reader = Some(spawn_stderr_drain(
             stderr.context("helper stderr was not piped")?,
             Arc::clone(&helper.readers_stop),
+            Arc::clone(&helper.stderr_eof),
         )?);
         helper
             .await_event("started", config.timeouts.startup_timeout)
             .context("Darwin VM helper did not start")?;
+        helper.snapshot_descendants();
         Ok(helper)
     }
 
@@ -1181,7 +1597,10 @@ impl HelperProcessHypervisor {
 
     fn record_exit(&mut self, status: ExitStatus) {
         self.reaped = true;
-        self.process = None;
+        self.containment_failure = self
+            .process
+            .take()
+            .and_then(|process| process.descendants.failure);
         self.cached_exit_code = Some(
             status
                 .code()
@@ -1196,12 +1615,19 @@ impl HelperProcessHypervisor {
             .context("signal helper")
     }
 
-    /// `SIGKILL` the child and its group, unless there is nothing left to own.
+    fn snapshot_descendants(&mut self) {
+        if let Some(process) = self.process.as_mut() {
+            process.snapshot_descendants();
+        }
+    }
+
+    /// `SIGKILL` the child, its group and its descendants, unless there is nothing
+    /// left to own.
     fn kill_group(&mut self) -> Result<()> {
         if self.reaped {
             return Ok(());
         }
-        self.with_process(|process| process.kill_process_group())
+        self.with_process(OwnedHelperProcess::kill_process_group)
             .context("kill helper process group")
     }
 
@@ -1250,17 +1676,20 @@ impl HelperProcessHypervisor {
         result
     }
 
-    /// Wait for an exited helper's terminal event or end of stream. Bounded
-    /// because a process that left the group could keep the pipe open.
+    fn stdio_at_eof(&self) -> bool {
+        self.stdout_eof.load(Ordering::Acquire) && self.stderr_eof.load(Ordering::Acquire)
+    }
+
+    /// Absorb a reaped helper's buffered events until both pipes reach end of
+    /// stream. Bounded because an untracked process could keep one open.
     fn drain_after_exit(&mut self) -> Result<()> {
         let deadline = deadline_after(POST_EXIT_DRAIN_TIMEOUT)?;
-        while self.stopped_event.is_none() {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            match self.events.recv_timeout(remaining) {
-                Ok(EventMessage::Eof) | Err(_) => break,
+        while !self.stdio_at_eof() && Instant::now() < deadline {
+            match self.events.recv_timeout(EXIT_POLL_INTERVAL) {
                 Ok(message) => self.absorb(message),
+                Err(RecvTimeoutError::Timeout) => {}
+                // The stdout reader is done; stderr may still be closing.
+                Err(RecvTimeoutError::Disconnected) => thread::sleep(EXIT_POLL_INTERVAL),
             }
         }
         Ok(())
@@ -1283,6 +1712,7 @@ impl HelperProcessHypervisor {
             if Instant::now() >= deadline {
                 return Ok(false);
             }
+            self.snapshot_descendants();
             // Keep the bounded queue moving so the helper cannot block on stdout.
             self.absorb_queued();
             thread::sleep(EXIT_POLL_INTERVAL);
@@ -1353,6 +1783,8 @@ impl DarwinVmHypervisorControl for HelperProcessHypervisor {
 
     fn request_stop(&mut self, class: DarwinVmTeardownClass) -> Result<()> {
         self.stop_requested = true;
+        // Before the helper starts exiting and orphans its children.
+        self.snapshot_descendants();
         if class == DarwinVmTeardownClass::NormalExit {
             // The guest is shutting itself down; a signal would turn a clean
             // exit into an operator cancellation.
@@ -1372,14 +1804,21 @@ impl DarwinVmHypervisorControl for HelperProcessHypervisor {
                 bail!("helper did not exit within {KILL_REAP_TIMEOUT:?} of SIGKILL");
             }
         }
-        // Descendants are killed first, releasing the pipes drained next. The
-        // helper is reaped last, so that its group ID stays reserved.
+        // Descendants are killed before the helper is reaped, so that its group
+        // ID stays reserved. Their exit releases the pipes drained next.
         self.kill_group()?;
-        self.drain_after_exit()?;
         self.reap(KILL_REAP_TIMEOUT)?;
+        self.drain_after_exit()?;
         self.stop_and_join_readers();
         // The sender is gone, so this empties everything still queued.
         self.absorb_queued();
+        ensure!(
+            self.stdio_at_eof(),
+            "helper stdio pipe remained open after teardown; an escaped descendant may still be alive"
+        );
+        if let Some(reason) = &self.containment_failure {
+            bail!("helper descendants not fully contained: {reason}");
+        }
         Ok(HelperStopOutcome {
             stopped_event: self.stopped_event.clone(),
             exit_code: self
@@ -1414,6 +1853,8 @@ struct CancellableReader<R> {
     inner: R,
     stop: Arc<AtomicBool>,
     drain_budget: usize,
+    /// Set on a real end of stream, never on cancellation.
+    eof: Arc<AtomicBool>,
 }
 
 impl<R: Read + AsRawFd> Read for CancellableReader<R> {
@@ -1446,6 +1887,9 @@ impl<R: Read + AsRawFd> Read for CancellableReader<R> {
             } else if ready > 0 {
                 // Data, hangup or error is pending, so this cannot block.
                 let read = self.inner.read(&mut buffer[..limit])?;
+                if read == 0 && limit > 0 {
+                    self.eof.store(true, Ordering::Release);
+                }
                 if stopping {
                     self.drain_budget = self.drain_budget.saturating_sub(read);
                 }
@@ -1461,6 +1905,7 @@ fn spawn_event_reader(
     stdout: impl Read + AsRawFd + Send + 'static,
     sender: SyncSender<EventMessage>,
     stop: Arc<AtomicBool>,
+    eof: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>> {
     thread::Builder::new()
         .name("darwin-vm-helper-events".into())
@@ -1469,6 +1914,7 @@ fn spawn_event_reader(
                 inner: stdout,
                 stop: Arc::clone(&stop),
                 drain_budget: CANCELLED_DRAIN_LIMIT_BYTES,
+                eof,
             });
             if let Err(error) = read_events(reader, &sender, &stop) {
                 send_event(&sender, EventMessage::Malformed(error.to_string()));
@@ -1549,6 +1995,7 @@ fn parse_event(line: &[u8]) -> EventMessage {
 fn spawn_stderr_drain(
     stderr: impl Read + AsRawFd + Send + 'static,
     stop: Arc<AtomicBool>,
+    eof: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>> {
     thread::Builder::new()
         .name("darwin-vm-helper-stderr".into())
@@ -1557,6 +2004,7 @@ fn spawn_stderr_drain(
                 inner: stderr,
                 stop,
                 drain_budget: CANCELLED_DRAIN_LIMIT_BYTES,
+                eof,
             };
             let _ = io::copy(&mut reader, &mut io::sink());
         })
@@ -1651,10 +2099,63 @@ if mode in ("descendant", "orphan"):
     assert os.read(ready, 1) == b"x"
 if mode == "orphan":
     os._exit(0)
+
+def escape():
+    # A descendant in its own session, without stdio, holding a lock until it is
+    # killed. The sleep only bounds it if teardown fails to.
+    if os.fork() == 0:
+        try:
+            os.setsid()
+            null = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(null, fd)
+            lock = os.open(config + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with open(config + ".tmp", "w") as handle:
+                handle.write(str(os.getpid()))
+            os.rename(config + ".tmp", config + ".ready")
+            time.sleep(60)
+        finally:
+            os._exit(0)
+    while not os.path.exists(config + ".ready"):
+        time.sleep(0.01)
+
+def detach(kept):
+    # Reparented before the helper can record it, holding the `kept` pipe until
+    # the test removes `<boot config>.hold`.
+    middle = os.fork()
+    if middle == 0:
+        if os.fork() == 0:
+            try:
+                os.setsid()
+                null = os.open(os.devnull, os.O_RDWR)
+                for fd in {0, 1, 2} - {kept}:
+                    os.dup2(null, fd)
+                lock = os.open(config + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                open(config + ".ready", "w").close()
+                deadline = time.monotonic() + 60
+                while os.path.exists(config + ".hold") and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            finally:
+                os._exit(0)
+        os._exit(0)
+    os.waitpid(middle, 0)
+    while not os.path.exists(config + ".ready"):
+        time.sleep(0.01)
+
+if mode == "setsid":
+    escape()
+if mode == "detached_stdout":
+    detach(1)
+if mode == "detached_stderr":
+    detach(2)
 if mode != "silent":
     if mode == "noisy":
         os.write(2, b"x" * (1 << 20))
     emit("started")
+if mode == "setsid_late":
+    escape()
 while True:
     if os.path.exists(config + ".shutdown"):
         stop("normal_exit", 0)
@@ -2036,14 +2537,108 @@ while True:
         Ok(())
     }
 
+    fn wait_until(what: &str, mut done: impl FnMut() -> Result<bool>) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done()? {
+            ensure!(Instant::now() < deadline, "timed out waiting until {what}");
+            thread::sleep(EXIT_POLL_INTERVAL);
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn escaped_setsid_descendant_is_terminated_on_teardown() -> Result<()> {
+        // The late one is forked after `started`, so only later walks find it.
+        for mode in ["setsid", "setsid_late"] {
+            for wait in [true, false] {
+                let mock = Mock::new(mode)?;
+                let mut helper = mock.spawn()?;
+                let pid = helper.pid();
+                let ready = mock.dir.path().join("boot.json.ready");
+                wait_until("the descendant is ready", || Ok(ready.try_exists()?))?;
+                let escaped: libc::pid_t = fs::read_to_string(&ready)?.parse()?;
+                // SAFETY: `getpgid` takes no pointers.
+                let group = unsafe { libc::getpgid(escaped) };
+                assert_eq!(group, escaped, "the descendant did not leave the group");
+                let lock = fs::File::open(mock.dir.path().join("boot.json.lock"))?;
+                assert!(!try_lock_exclusive(&lock)?, "the lock is not held");
+                let stop = Arc::clone(&helper.readers_stop);
+                if wait {
+                    helper.request_stop(DarwinVmTeardownClass::OperatorCancellation)?;
+                    let outcome = helper.wait_stopped()?;
+                    assert_eq!(outcome.exit_code, 143);
+                    assert!(outcome.helper_reaped);
+                    assert!(
+                        try_lock_exclusive(&lock)?,
+                        "{mode}: the descendant survived"
+                    );
+                    assert_reaped(pid);
+                    assert_eq!(Arc::strong_count(&stop), 2);
+                }
+                drop(helper);
+                assert!(
+                    try_lock_exclusive(&lock)?,
+                    "{mode}: the descendant survived"
+                );
+                assert_reaped(pid);
+                assert_eq!(Arc::strong_count(&stop), 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wait_stopped_fails_closed_when_escaped_process_holds_stdio_open() -> Result<()> {
+        for mode in ["detached_stdout", "detached_stderr"] {
+            let mock = Mock::new(mode)?;
+            // Removing the temporary directory also releases the holder, should
+            // an assertion fail.
+            let hold = mock.dir.path().join("boot.json.hold");
+            fs::write(&hold, b"")?;
+            let mut helper = mock.spawn()?;
+            let pid = helper.pid();
+            let lock = fs::File::open(mock.dir.path().join("boot.json.lock"))?;
+            let stop = Arc::clone(&helper.readers_stop);
+            helper.request_stop(DarwinVmTeardownClass::OperatorCancellation)?;
+            let began = Instant::now();
+            // The second call must not forget the failure.
+            for _ in 0..2 {
+                let Err(error) = helper.wait_stopped() else {
+                    bail!("{mode}: an open pipe was accepted");
+                };
+                assert!(
+                    error.to_string().contains("stdio pipe remained open"),
+                    "{mode}: {error:#}"
+                );
+            }
+            assert!(began.elapsed() < Duration::from_secs(10));
+            assert_reaped(pid);
+            // Only the adapter and this test are left, so both readers are joined.
+            assert_eq!(Arc::strong_count(&stop), 2);
+            assert!(
+                !try_lock_exclusive(&lock)?,
+                "{mode}: the holder exited early"
+            );
+
+            fs::remove_file(&hold)?;
+            wait_until("the holder exits", || try_lock_exclusive(&lock))?;
+            drop(helper);
+            assert_eq!(Arc::strong_count(&stop), 1);
+        }
+        Ok(())
+    }
+
     #[test]
     fn cancellable_reader_exits_boundedly_when_pipe_write_end_stays_open() -> Result<()> {
         let (events_pipe, mut events_writer) = io::pipe()?;
         let (diagnostics_pipe, diagnostics_writer) = io::pipe()?;
         let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE_DEPTH);
         let stop = Arc::new(AtomicBool::new(false));
-        let events = spawn_event_reader(events_pipe, sender, Arc::clone(&stop))?;
-        let diagnostics = spawn_stderr_drain(diagnostics_pipe, Arc::clone(&stop))?;
+        let eof = Arc::new(AtomicBool::new(false));
+        let events = spawn_event_reader(events_pipe, sender, Arc::clone(&stop), Arc::clone(&eof))?;
+        let diagnostics =
+            spawn_stderr_drain(diagnostics_pipe, Arc::clone(&stop), Arc::clone(&eof))?;
         io::Write::write_all(
             &mut events_writer,
             b"{\"schema_version\":1,\"event\":\"started\",\
@@ -2062,6 +2657,7 @@ while True:
             thread::sleep(EXIT_POLL_INTERVAL);
         }
         // Both write ends outlived their readers' cancellation.
+        assert!(!eof.load(Ordering::Acquire));
         drop((events_writer, diagnostics_writer));
         Ok(())
     }
@@ -2087,7 +2683,7 @@ while True:
     #[cfg(target_os = "macos")]
     #[test]
     fn darwin_identity_matches_live_and_zombie_children_only() -> Result<()> {
-        let process = OwnedHelperProcess::spawn(Command::new("sleep").arg("5"))?;
+        let mut process = OwnedHelperProcess::spawn(Command::new("sleep").arg("5"))?;
         let live = DarwinProcessIdentity::capture(process.pid)?;
         assert!(!process.exited_without_reap()?);
         let later = DarwinProcessIdentity {
@@ -2121,7 +2717,7 @@ while True:
     #[cfg(target_os = "linux")]
     #[test]
     fn pidfd_handle_detects_a_child_reaped_elsewhere() -> Result<()> {
-        let process = OwnedHelperProcess::spawn(Command::new("sleep").arg("5"))?;
+        let mut process = OwnedHelperProcess::spawn(Command::new("sleep").arg("5"))?;
         assert!(process.handle.is_some());
         assert!(!process.exited_without_reap()?);
         process.signal(libc::SIGKILL)?;
@@ -2316,6 +2912,17 @@ while True:
     }
 
     #[test]
+    fn stopped_helper_is_not_reported_as_exited() -> Result<()> {
+        let process = OwnedHelperProcess::spawn(Command::new("sleep").arg("5"))?;
+        process.signal(libc::SIGSTOP)?;
+        // Delivery is asynchronous.
+        thread::sleep(Duration::from_millis(100));
+        assert!(!process.exited_without_reap()?);
+        process.discard();
+        Ok(())
+    }
+
+    #[test]
     fn signal_rejects_already_exited_unreaped_helper() -> Result<()> {
         let process = OwnedHelperProcess::spawn(&mut Command::new("true"))?;
         wait_until_exited(&process)?;
@@ -2344,6 +2951,7 @@ while True:
                 pid,
                 handle: None,
                 reaper_slot: Some(reserve_reaper_slot()?),
+                descendants: DescendantTree::default(),
             })
         };
         let lost = |error: anyhow::Error| {
@@ -2631,6 +3239,7 @@ while True:
             inner,
             stop: Arc::clone(&stop),
             drain_budget: CANCELLED_DRAIN_LIMIT_BYTES,
+            eof: Arc::new(AtomicBool::new(false)),
         });
         let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE_DEPTH);
         read_events(reader, &sender, &stop)?;
@@ -2651,6 +3260,7 @@ while True:
             timeouts: HelperProcessTimeouts::default(),
         };
         assert!(valid.validate().is_ok());
+        assert!(HelperProcessTimeouts::default().stop_grace_timeout >= Duration::from_secs(35));
         for mutate in [
             (|c| c.helper_executable = "helper".into()) as fn(&mut HelperProcessConfig),
             |c| c.boot_config_path = PathBuf::new(),
