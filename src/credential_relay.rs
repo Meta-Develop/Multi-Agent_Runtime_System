@@ -390,8 +390,8 @@ impl ValidatedTarget {
 
 /// Validate a request target against the allowed path prefixes.
 ///
-/// Encoded dots, separators, percent signs and control bytes are rejected in the
-/// path so no later decoding step can change which resource is addressed. Query
+/// Encoded dots, backslashes, reserved delimiters, percent signs and control
+/// bytes are rejected in the path so no later decoding step can change which resource is addressed. Query
 /// parameters that carry credentials are rejected as well.
 pub fn validate_relay_request_target(
     target: &str,
@@ -420,7 +420,8 @@ pub fn validate_relay_request_target(
     for escape in path.split('%').skip(1) {
         let byte = decode_escape(escape).context("path contains a malformed escape")?;
         ensure!(
-            !matches!(byte, b'.' | b'/' | b'\\' | b'%' | b'#' | b';' | b'?')
+            !is_rfc3986_reserved(byte)
+                && !matches!(byte, b'.' | b'\\' | b'%')
                 && !byte.is_ascii_control(),
             "path contains a forbidden escape"
         );
@@ -461,6 +462,11 @@ pub fn validate_relay_request_target(
         );
     }
     Ok(ValidatedTarget(target.to_owned()))
+}
+
+/// RFC 3986 section 2.2 `gen-delims` and `sub-delims`.
+fn is_rfc3986_reserved(byte: u8) -> bool {
+    b":/?#[]@!$&'()*+,;=".contains(&byte)
 }
 
 /// RFC 3986 `pchar` without the leading `%` of a percent-escape.
@@ -1016,7 +1022,7 @@ fn reject_busy(mut stream: TcpStream) {
 fn serve_connection(mut stream: TcpStream, shared: &Shared) {
     let mut is_head = false;
     let response = handle_request(&mut stream, shared, &mut is_head)
-        .unwrap_or_else(|status| render_error(status, is_head));
+        .unwrap_or_else(|status| render_error(status, is_head, shared.policy.auth_header));
     if write_before(&mut stream, &response, Instant::now() + shared.io_timeout).is_err() {
         return;
     }
@@ -1341,6 +1347,7 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         201 => "Created",
         204 => "No Content",
+        205 => "Reset Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -1361,10 +1368,21 @@ fn reason(status: u16) -> &'static str {
 }
 
 /// `omit_body` answers `HEAD`: same status and headers, no body bytes.
-fn render_error(status: u16, omit_body: bool) -> Vec<u8> {
+fn render_error(status: u16, omit_body: bool, auth_header: RelayAuthHeader) -> Vec<u8> {
     let body = format!("{{\"error\":\"{}\"}}", reason(status));
     let extra = match status {
-        401 => "WWW-Authenticate: Bearer realm=\"mars-credential-relay\"\r\n",
+        // RFC 9110 section 15.5.2: challenge for the mechanism actually accepted.
+        401 => match auth_header {
+            RelayAuthHeader::AuthorizationBearer => {
+                "WWW-Authenticate: Bearer realm=\"mars-credential-relay\"\r\n"
+            }
+            RelayAuthHeader::XApiKey => {
+                "WWW-Authenticate: ApiKey realm=\"mars-credential-relay\", header=\"x-api-key\"\r\n"
+            }
+            RelayAuthHeader::XGoogApiKey => {
+                "WWW-Authenticate: ApiKey realm=\"mars-credential-relay\", header=\"x-goog-api-key\"\r\n"
+            }
+        },
         405 => "Allow: GET, HEAD, POST, PUT, PATCH, DELETE\r\n",
         _ => "",
     };
@@ -1431,11 +1449,14 @@ fn render_response(
         output.extend_from_slice(value);
         output.extend_from_slice(b"\r\n");
     }
-    let bodiless = method == "HEAD" || matches!(status, 204 | 304);
-    // RFC 9110 section 8.6: never on 1xx or 204. Otherwise a HEAD response
-    // describes the length of the corresponding GET body.
+    let bodiless = method == "HEAD" || matches!(status, 204 | 205 | 304);
+    // RFC 9110 section 8.6: never on 1xx or 204. Section 15.3.6: a 205 has no
+    // content. Otherwise a HEAD response describes the length of the
+    // corresponding GET body.
     let length = if matches!(status, 100..=199 | 204) {
         None
+    } else if status == 205 {
+        Some(0)
     } else if method == "HEAD" {
         head_length
     } else {
@@ -1672,6 +1693,20 @@ mod tests {
             "/v1/models%3badmin",
             "/v1/models%23frag",
             "/v1/models%3fkey=1",
+            "/v1/models%3Agenerate",
+            "/v1/user%40host",
+            "/v1/a%2Cb",
+            "/v1/a%21b",
+            "/v1/a%24b",
+            "/v1/a%26b",
+            "/v1/a%27b",
+            "/v1/a%28b",
+            "/v1/a%29b",
+            "/v1/a%2Ab",
+            "/v1/a%2Bb",
+            "/v1/a%3Db",
+            "/v1/a%5Bb",
+            "/v1/a%5Db",
             "/v1/..;/x",
             "/v1//x",
             "/v1/a\\b",
@@ -2081,6 +2116,59 @@ mod tests {
     }
 
     #[test]
+    fn reset_content_responses_carry_no_body() {
+        let mock = Mock {
+            status: Some(205),
+            ..Mock::default()
+        };
+        let server = start(config(RelayProviderKind::OpenAi), &mock);
+        for line in ["HEAD /v1/models", "GET /v1/models"] {
+            let response = get(&server, line, "");
+            assert!(
+                response.starts_with("HTTP/1.1 205 Reset Content\r\n"),
+                "{line} {response}"
+            );
+            assert!(
+                response.contains("\r\ncontent-length: 0\r\n"),
+                "{line} {response}"
+            );
+            assert!(response.ends_with("\r\n\r\n"), "{line} {response}");
+        }
+    }
+
+    #[test]
+    fn unauthorized_challenge_matches_the_provider() {
+        let mock = Mock::default();
+        for (provider, challenge) in [
+            (
+                RelayProviderKind::OpenAi,
+                "Bearer realm=\"mars-credential-relay\"",
+            ),
+            (
+                RelayProviderKind::Xai,
+                "Bearer realm=\"mars-credential-relay\"",
+            ),
+            (
+                RelayProviderKind::Anthropic,
+                "ApiKey realm=\"mars-credential-relay\", header=\"x-api-key\"",
+            ),
+            (
+                RelayProviderKind::Gemini,
+                "ApiKey realm=\"mars-credential-relay\", header=\"x-goog-api-key\"",
+            ),
+        ] {
+            let server = start(config(provider), &mock);
+            let response = send(&server, "GET /v1/models HTTP/1.1\r\nHost: relay\r\n\r\n");
+            assert_eq!(status(&response), 401, "{provider:?}");
+            assert!(
+                response.contains(&format!("\r\nWWW-Authenticate: {challenge}\r\n")),
+                "{provider:?} {response}"
+            );
+        }
+        assert_eq!(mock.calls(), 0);
+    }
+
+    #[test]
     fn concurrency_is_bounded() {
         let (release, gate) = mpsc::channel();
         let mock = Mock {
@@ -2226,10 +2314,11 @@ mod tests {
         let mut server = start(config(RelayProviderKind::OpenAi), &mock);
         // Complete one exchange so the listener is confirmed inside its accept loop.
         assert_eq!(status(&get(&server, "GET /v1/models", "")), 201);
-        assert!(String::from_utf8(render_error(401, false))
+        let bearer = RelayAuthHeader::AuthorizationBearer;
+        assert!(String::from_utf8(render_error(401, false, bearer))
             .unwrap()
             .contains("WWW-Authenticate: Bearer realm=\"mars-credential-relay\"\r\n"));
-        assert!(String::from_utf8(render_error(405, false))
+        assert!(String::from_utf8(render_error(405, false, bearer))
             .unwrap()
             .contains("Allow: GET, HEAD, POST, PUT, PATCH, DELETE\r\n"));
         thread::sleep(Duration::from_millis(30));
