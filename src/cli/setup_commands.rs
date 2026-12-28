@@ -1155,13 +1155,20 @@ fn checklist_from_list(table: &str, distro: &str) -> WslOnboardingChecklist {
     }
 }
 
+#[cfg(any(all(target_os = "windows", not(test)), test))]
+fn checklist_from_system_wsl_error(error: &str) -> WslOnboardingChecklist {
+    let probe = if error.contains("system wsl.exe is unavailable") {
+        WslPrerequisiteProbe::MissingExecutable
+    } else {
+        WslPrerequisiteProbe::Failed(error)
+    };
+    WslOnboardingChecklist::new(probe, None)
+}
+
 #[cfg(all(target_os = "windows", not(test)))]
 fn live_checklist(distro: &str) -> Result<Option<WslOnboardingChecklist>> {
-    if wsl_route::system_wsl().is_err() {
-        return Ok(Some(WslOnboardingChecklist::new(
-            WslPrerequisiteProbe::MissingExecutable,
-            None,
-        )));
+    if let Err(error) = wsl_route::system_wsl() {
+        return Ok(Some(checklist_from_system_wsl_error(&error)));
     }
     let argv = ["wsl.exe", "--list", "--verbose"].map(String::from);
     with_native_wsl_host(|host| {
@@ -1619,6 +1626,13 @@ mod tests {
         assert_eq!(value["error"]["code"], "unsupported_platform");
         assert!(value.get("wsl").is_none());
         assert!(onboard(&[]).render().is_err());
+
+        let missing = checklist_from_system_wsl_error(
+            "system wsl.exe is unavailable; enable WSL2 with OS approval",
+        );
+        assert_eq!(missing.wsl.status, WslOnboardingStatus::WslMissing);
+        let lookup = checklist_from_system_wsl_error("Windows system directory is unavailable");
+        assert_eq!(lookup.wsl.status, WslOnboardingStatus::WslProbeFailed);
     }
 
     #[test]

@@ -331,12 +331,18 @@ impl ManagedDistroInventory {
             )
         };
         let first = lines.next().ok_or_else(invalid)?;
-        let header = first.split_whitespace().eq(["NAME", "STATE", "VERSION"]);
+        let first_cols: Vec<&str> = first.split_whitespace().collect();
+        let first_is_row = first_cols
+            .last()
+            .is_some_and(|col| col.parse::<u8>().is_ok());
+        // Accept a single localized 3-column header (e.g. "NAME STATE VERSION"
+        // or "名前 状態 バージョン") only when non-default and non-numeric.
+        let header = !first.trim_start().starts_with('*') && !first_is_row && first_cols.len() == 3;
         let row_count = lines.count() + usize::from(!header);
         let installed =
             distributions(output).map_err(ManagedDistroError::InvalidDistributionList)?;
         // The shared parser tolerates nonnumeric lines before the first row.
-        // Here only a recognized first-line header may be skipped.
+        // Here only a single first-line 3-column header may be skipped.
         if installed.is_empty() || installed.len() != row_count {
             return Err(invalid());
         }
@@ -1222,5 +1228,23 @@ mod tests {
             ),
             Err(ManagedDistroError::WslVersionMismatch { found: 1 })
         ));
+    }
+
+    #[test]
+    fn localized_japanese_wsl_inventory_header_is_accepted_while_malformed_is_refused() {
+        let jp =
+            "  名前                状態       バージョン\r\n* Ubuntu 日本語       実行中     2\r\n";
+        let inv = ManagedDistroInventory::from_wsl_list(jp).unwrap();
+        assert_eq!(inv.installed.len(), 1);
+        assert_eq!(inv.installed[0].name, "Ubuntu 日本語");
+        assert!(ManagedDistroInventory::from_wsl_list("").is_err());
+        assert!(ManagedDistroInventory::from_wsl_list(
+            "  名前                状態       バージョン\r\n"
+        )
+        .is_err());
+        assert!(ManagedDistroInventory::from_wsl_list(
+            "garbage prefix\n  名前                状態       バージョン\r\n* Ubuntu 日本語       実行中     2\r\n"
+        )
+        .is_err());
     }
 }
