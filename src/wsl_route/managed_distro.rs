@@ -177,27 +177,16 @@ fn verify_size(spec: &ManagedDistroRootfsSpec, observed: u64) -> Result<()> {
 }
 
 /// Proof that the archive at this path matched the pinned release spec.
-/// The executor must keep the verified staging path pinned through import.
+/// The executor must keep the verified file pinned through import.
 #[derive(Debug)]
 pub struct VerifiedRootfsArchive<'a> {
-    path: &'a Path,
+    verified_source_path: &'a Path,
     spec: &'a ManagedDistroRootfsSpec,
 }
 
 impl<'a> VerifiedRootfsArchive<'a> {
     pub fn spec(&self) -> &'a ManagedDistroRootfsSpec {
         self.spec
-    }
-
-    /// Names the Windows path where the verified bytes will be staged, for
-    /// planning on a host that cannot express Windows paths natively. The
-    /// executor must verify the staged copy again before importing it.
-    #[cfg(not(windows))]
-    pub(crate) fn staged_at(self, windows_path: &'a str) -> Self {
-        Self {
-            path: Path::new(windows_path),
-            ..self
-        }
     }
 }
 
@@ -231,7 +220,10 @@ pub fn verify_rootfs_archive_sha256<'a>(
     if sha256 != spec.expected_sha256 {
         return Err(ManagedDistroError::RootfsSha256Mismatch);
     }
-    Ok(VerifiedRootfsArchive { path, spec })
+    Ok(VerifiedRootfsArchive {
+        verified_source_path: path,
+        spec,
+    })
 }
 
 /// Persist only after a successful import and confirmation of its registration.
@@ -322,18 +314,54 @@ pub struct ManagedDistroInventory {
     installed: Vec<Distribution>,
 }
 
+pub(crate) fn valid_inventory_distro_name(name: &str) -> bool {
+    !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control)
+}
+
 impl ManagedDistroInventory {
-    /// Parse a successful, complete `wsl.exe --list --verbose` observation.
+    /// Parse a complete `wsl.exe --list --verbose` table with at least one row.
     pub fn from_wsl_list(output: &str) -> Result<Self> {
+        let mut lines = output
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .filter(|line| !line.trim().is_empty());
+        let invalid = || {
+            ManagedDistroError::InvalidDistributionList(
+                "unrecognized WSL distribution table".into(),
+            )
+        };
+        let first = lines.next().ok_or_else(invalid)?;
+        let header = first.split_whitespace().eq(["NAME", "STATE", "VERSION"]);
+        let row_count = lines.count() + usize::from(!header);
         let installed =
             distributions(output).map_err(ManagedDistroError::InvalidDistributionList)?;
-        Ok(Self::from_distributions(installed))
+        // The shared parser tolerates nonnumeric lines before the first row.
+        // Here only a recognized first-line header may be skipped.
+        if installed.is_empty() || installed.len() != row_count {
+            return Err(invalid());
+        }
+        Self::from_distributions(installed)
     }
 
-    /// Use an empty list only when a successful probe or a recognized
-    /// no-distributions diagnostic confirms the inventory is empty.
-    pub(crate) fn from_distributions(installed: Vec<Distribution>) -> Self {
-        Self { installed }
+    /// For live observations, an empty list requires a recognized
+    /// no-distributions diagnostic.
+    pub(crate) fn from_distributions(installed: Vec<Distribution>) -> Result<Self> {
+        if installed
+            .iter()
+            .any(|distro| !valid_inventory_distro_name(&distro.name))
+        {
+            return Err(ManagedDistroError::InvalidDistributionList(
+                "invalid WSL distribution name".into(),
+            ));
+        }
+        Ok(Self { installed })
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn contains_name(&self, name: &str) -> bool {
+        self.installed
+            .iter()
+            .any(|distro| distro.name.eq_ignore_ascii_case(name))
     }
 
     pub fn verify_ownership<'a>(
@@ -395,26 +423,34 @@ impl VerifiedManagedDistro<'_> {
     }
 }
 
-/// Arguments for the resolved system `wsl.exe`, excluding the executable.
-#[derive(Debug, PartialEq, Eq)]
+/// Planned arguments for the resolved system `wsl.exe`, excluding the executable.
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct ManagedDistroImportPlan {
+    pub verified_source_path: String,
+    pub staged_import_path: String,
+    pub staged_copy_requires_verification: bool,
     pub argv: Vec<String>,
     pub readiness_probe_argv: Vec<String>,
 }
 
 /// Only a vacant name can be imported. An existing owned registration also
 /// requires an explicit lifecycle operation before a new import can proceed.
+/// An optional Windows staging path supplies the import argument only. A
+/// separate destination must be verified on Windows before import.
 pub fn plan_managed_distro_import(
     layout: &ManagedDistroLayout,
     archive: &VerifiedRootfsArchive<'_>,
+    windows_staging_path: Option<&str>,
     inventory: &ManagedDistroInventory,
     marker: Option<&ManagedDistroMetadata>,
     registration: Option<&ManagedDistroRegistration<'_>>,
 ) -> Result<ManagedDistroImportPlan> {
-    let rootfs_path = archive
-        .path
+    let verified_source_path = archive
+        .verified_source_path
         .to_str()
-        .and_then(local_drive_path)
+        .ok_or(ManagedDistroError::InvalidRootfsPath)?;
+    let import_path = windows_staging_path.unwrap_or(verified_source_path);
+    let staged_import_path = local_drive_path(import_path)
         .filter(|path| path.len() > 3)
         .ok_or(ManagedDistroError::InvalidRootfsPath)?;
     match inventory.verify_ownership(layout, marker, registration) {
@@ -427,11 +463,14 @@ pub fn plan_managed_distro_import(
             "--import",
             layout.distro_name(),
             layout.install_dir(),
-            &rootfs_path,
+            &staged_import_path,
             "--version",
             "2",
         ]),
         readiness_probe_argv: readiness_probe_argv(layout.distro_name()),
+        verified_source_path: verified_source_path.to_owned(),
+        staged_import_path,
+        staged_copy_requires_verification: import_path != verified_source_path,
     })
 }
 
@@ -682,7 +721,7 @@ mod tests {
         // Exercise Windows argv planning on any host. The verifier is tested
         // separately against real files in the host's native path syntax.
         VerifiedRootfsArchive {
-            path: Path::new(path),
+            verified_source_path: Path::new(path),
             spec,
         }
     }
@@ -804,7 +843,7 @@ mod tests {
         fs::write(&archive, b"abc").unwrap();
         let spec = spec();
         let verified = verify_rootfs_archive_sha256(&archive, &spec).unwrap();
-        assert_eq!(verified.path, archive);
+        assert_eq!(verified.verified_source_path, archive);
         assert_eq!(verified.spec(), &spec);
         fs::write(&archive, b"abd").unwrap();
         assert!(matches!(
@@ -831,7 +870,11 @@ mod tests {
         let inventory = inventory("* Ubuntu 24.04  Running  2\n");
         let archive_spec = spec();
         let archive = archive_for_planning(ROOTFS_PATH, &archive_spec);
-        let plan = plan_managed_distro_import(&install, &archive, &inventory, None, None).unwrap();
+        let plan =
+            plan_managed_distro_import(&install, &archive, None, &inventory, None, None).unwrap();
+        assert_eq!(plan.verified_source_path, ROOTFS_PATH);
+        assert_eq!(plan.staged_import_path, ROOTFS_PATH);
+        assert!(!plan.staged_copy_requires_verification);
         assert_eq!(
             plan.argv,
             [
@@ -860,8 +903,22 @@ mod tests {
         for path in ["--help", r"C:\", "C:/"] {
             let archive = archive_for_planning(path, &archive_spec);
             assert!(matches!(
-                plan_managed_distro_import(&install, &archive, &inventory, None, None),
+                plan_managed_distro_import(&install, &archive, None, &inventory, None, None),
                 Err(ManagedDistroError::InvalidRootfsPath)
+            ));
+        }
+    }
+
+    #[test]
+    fn inventory_refuses_padded_names_before_matching() {
+        for name in ["mars-runtime ", " mars-runtime", "   "] {
+            assert!(matches!(
+                ManagedDistroInventory::from_distributions(vec![Distribution {
+                    name: name.into(),
+                    version: 2,
+                    default: false,
+                }]),
+                Err(ManagedDistroError::InvalidDistributionList(_))
             ));
         }
     }
@@ -877,6 +934,7 @@ mod tests {
             plan_managed_distro_import(
                 &install,
                 &archive_for_planning(ROOTFS_PATH, &spec()),
+                None,
                 &list,
                 None,
                 Some(&registration)
@@ -939,7 +997,9 @@ mod tests {
             Err(ManagedDistroError::UnmanagedDistroCollision)
         ));
         assert!(matches!(
-            inventory("").verify_ownership(&install, Some(&marker), Some(&registration)),
+            ManagedDistroInventory::from_distributions(vec![])
+                .unwrap()
+                .verify_ownership(&install, Some(&marker), Some(&registration)),
             Err(ManagedDistroError::UnmanagedDistroCollision)
         ));
     }
@@ -973,6 +1033,7 @@ mod tests {
             plan_managed_distro_import(
                 &install,
                 &archive_for_planning(ROOTFS_PATH, &spec()),
+                None,
                 &list,
                 Some(&marker),
                 Some(&observed)
@@ -1154,6 +1215,7 @@ mod tests {
             plan_managed_distro_import(
                 &layout,
                 &archive_for_planning(ROOTFS_PATH, &spec),
+                None,
                 &wsl1,
                 Some(&marker),
                 Some(&registration)
