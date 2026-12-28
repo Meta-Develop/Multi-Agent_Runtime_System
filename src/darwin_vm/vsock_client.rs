@@ -8,8 +8,9 @@ use super::vsock_protocol::{
 use super::DARWIN_VM_PROTOCOL_VERSION;
 use anyhow::{ensure, Context, Result};
 use std::io::{Read, Write};
+use std::time::Duration;
 #[cfg(unix)]
-use std::{os::unix::net::UnixStream, path::Path, time::Duration};
+use std::{os::unix::net::UnixStream, path::Path};
 
 /// The tracker holds the pinned guest and firewall digests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,8 +62,29 @@ pub struct VsockHealthStatus {
     pub firewall_active: bool,
 }
 
+trait ReadTimeoutControl {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()>;
+}
+
+#[cfg(unix)]
+impl ReadTimeoutControl for UnixStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        UnixStream::set_read_timeout(self, timeout)
+    }
+}
+
+struct NoTimeout;
+
+impl ReadTimeoutControl for NoTimeout {
+    fn set_read_timeout(&self, _: Option<Duration>) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub struct VsockClient<S: Read + Write> {
     stream: S,
+    io_timeout: Option<Duration>,
+    timeout_control: fn(&S) -> &dyn ReadTimeoutControl,
     tracker: VsockSessionTracker,
     closed: bool,
 }
@@ -108,7 +130,11 @@ impl VsockClient<UnixStream> {
         let stream = UnixStream::connect(socket_path).context("connect vsock bridge")?;
         stream.set_read_timeout(Some(io_timeout))?;
         stream.set_write_timeout(Some(io_timeout))?;
-        Ok(Self::from_stream(stream, tracker))
+        Ok(Self {
+            io_timeout: Some(io_timeout),
+            timeout_control: |stream| stream,
+            ..Self::from_stream(stream, tracker)
+        })
     }
 }
 
@@ -116,6 +142,8 @@ impl<S: Read + Write> VsockClient<S> {
     pub fn from_stream(stream: S, tracker: VsockSessionTracker) -> Self {
         Self {
             stream,
+            io_timeout: None,
+            timeout_control: |_| &NoTimeout,
             tracker,
             closed: false,
         }
@@ -171,7 +199,13 @@ impl<S: Read + Write> VsockClient<S> {
 
     pub fn exec(&mut self, request: VsockExecRequest) -> Result<VsockExecCompleted> {
         let expected = request.request_id.clone();
-        self.exchange(Command::Exec { request }, |reply| match reply {
+        // The guest replies only after the command finishes or reaches its limit.
+        if let Some(base) = self.io_timeout {
+            let runtime = Duration::from_secs(request.limits.runtime_timeout_secs);
+            (self.timeout_control)(&self.stream)
+                .set_read_timeout(Some(base.saturating_add(runtime)))?;
+        }
+        let result = self.exchange(Command::Exec { request }, |reply| match reply {
             Reply::ExecCompleted {
                 request_id,
                 exit_code,
@@ -188,7 +222,14 @@ impl<S: Read + Write> VsockClient<S> {
                 stderr_utf8,
             }),
             _ => None,
-        })
+        });
+        if let Some(base) = self.io_timeout {
+            if let Err(error) = (self.timeout_control)(&self.stream).set_read_timeout(Some(base)) {
+                self.closed = true;
+                return Err(error).context("restore vsock read timeout");
+            }
+        }
+        result
     }
 
     pub fn freeze(
@@ -365,6 +406,29 @@ mod tests {
     }
 
     #[test]
+    fn failed_timeout_restore_closes_session() -> Result<()> {
+        struct FailRestore;
+        impl ReadTimeoutControl for FailRestore {
+            fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+                if timeout == Some(Duration::from_secs(1)) {
+                    return Err(io::Error::other("restore failed"));
+                }
+                Ok(())
+            }
+        }
+
+        let mut client = VsockClient::from_stream(Script::default(), tracker()?);
+        client.io_timeout = Some(Duration::from_secs(1));
+        client.timeout_control = |_| &FailRestore;
+        // A pre-hello rejection alone would still allow the handshake.
+        let error = client.exec(request()).unwrap_err();
+        assert_eq!(error.to_string(), "restore vsock read timeout");
+        assert!(client.hello(&expected()).is_err());
+        assert!(client.stream.written.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn digest_mismatch_poisons_and_blocks_exec() -> Result<()> {
         let mut script = Script::default();
         script.push(1, "a", hello_ack("c")?)?;
@@ -432,12 +496,17 @@ mod tests {
                 Ok(())
             }
         }
-        impl GuestCommandExecutor for Mock {
+        struct Executor {
+            expected: VsockExecRequest,
+            delay: Duration,
+        }
+        impl GuestCommandExecutor for Executor {
             fn cgroup_v2_delegated(&self) -> bool {
                 true
             }
             fn execute(&mut self, req: &VsockExecRequest) -> Result<GuestCommandOutput> {
-                assert_eq!(req, &request());
+                assert_eq!(req, &self.expected);
+                std::thread::sleep(self.delay);
                 Ok(GuestCommandOutput {
                     stdout: b"done".to_vec(),
                     ..Default::default()
@@ -456,6 +525,17 @@ mod tests {
 
         #[test]
         fn private_bridge_lifecycle() -> Result<()> {
+            bridge_lifecycle(request(), TIMEOUT, Duration::ZERO)
+        }
+
+        #[test]
+        fn exec_outlasts_io_timeout() -> Result<()> {
+            let mut req = request();
+            req.limits.runtime_timeout_secs = 2;
+            bridge_lifecycle(req, Duration::from_millis(120), Duration::from_millis(300))
+        }
+
+        fn bridge_lifecycle(req: VsockExecRequest, base: Duration, delay: Duration) -> Result<()> {
             let (dir, listener) = listener()?;
             let seed = DarwinVmSeedPayloadV1 {
                 schema_version: DARWIN_VM_SCHEMA_VERSION,
@@ -465,21 +545,33 @@ mod tests {
                 vsock_port: DARWIN_VM_VSOCK_DEFAULT_PORT,
                 network_profile: DarwinVmNetworkProfile::None,
                 firewall_policy: GuestFirewallPolicyV1::for_offline_none(),
-                default_cgroup_limits: request().limits,
+                default_cgroup_limits: req.limits.clone(),
                 credential_disk_expected: false,
             };
-            let mut server = GuestAgentServer::new(seed, "b".repeat(64), None, &mut Mock, Mock)?;
+            let executor = Executor {
+                expected: req.clone(),
+                delay,
+            };
+            let mut server =
+                GuestAgentServer::new(seed, "b".repeat(64), None, &mut Mock, executor)?;
             let mut client =
-                VsockClient::connect_unix(&dir.path().join("bridge"), tracker()?, TIMEOUT)?;
-            assert_eq!(client.stream.read_timeout()?, Some(TIMEOUT));
-            assert_eq!(client.stream.write_timeout()?, Some(TIMEOUT));
+                VsockClient::connect_unix(&dir.path().join("bridge"), tracker()?, base)?;
+            assert_eq!(client.stream.read_timeout()?, Some(base));
+            assert_eq!(client.stream.write_timeout()?, Some(base));
+            assert!(client.exec(req.clone()).is_err());
+            assert_eq!(client.stream.read_timeout()?, Some(base));
             let (mut peer, _) = listener.accept()?;
             peer.set_read_timeout(Some(TIMEOUT))?;
             peer.set_write_timeout(Some(TIMEOUT))?;
             std::thread::scope(|scope| -> Result<()> {
                 let worker = scope.spawn(move || server.serve(&mut peer));
                 assert!(client.hello(&expected())?.cgroup_v2_delegated);
-                assert_eq!(client.exec(request())?.stdout_utf8, "done");
+                let completed = client.exec(req)?;
+                assert_eq!(completed.stdout_utf8, "done");
+                assert_eq!(completed.exit_code, 0);
+                assert!(!completed.timed_out);
+                assert_eq!(client.stream.read_timeout()?, Some(base));
+                assert!(client.health()?.firewall_active);
                 let nonce = "c".repeat(64);
                 assert_eq!(client.freeze(&nonce, 30)?.freeze_nonce_hex, nonce);
                 assert_eq!(client.thaw(&nonce)?.freeze_nonce_hex, nonce);
