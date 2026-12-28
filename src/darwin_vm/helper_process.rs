@@ -61,8 +61,8 @@ const PROC_PGRP_ONLY: u32 = 2;
 /// Most group members inspected at once. A fuller group cannot be inspected.
 #[cfg(target_os = "macos")]
 const MAX_LISTED_GROUP_MEMBERS: usize = 1024;
-/// Failed `waitpid` calls in a row after which an abandoned child is given up.
-const MAX_CONSECUTIVE_WAIT_ERRORS: u8 = 100;
+/// Unreaped helpers awaiting cleanup at which no further helper is spawned.
+const MAX_PENDING_REAPERS: usize = 16;
 
 /// Children that outlived their adapter's bounded reap. Ownership stays here
 /// until a sweep reaps them or finds that they were reaped elsewhere.
@@ -100,6 +100,21 @@ fn sweep_pending_reapers() {
         return;
     }
     sweep_children(&mut pending);
+}
+
+fn admit_spawn(pending: usize) -> Result<()> {
+    ensure!(
+        pending < MAX_PENDING_REAPERS,
+        "refusing to spawn Darwin VM helper while {pending} unreaped helpers remain pending cleanup"
+    );
+    Ok(())
+}
+
+/// A queued child is never abandoned, so the queue is bounded by refusing to
+/// spawn while it is full.
+fn ensure_pending_reaper_capacity() -> Result<()> {
+    sweep_pending_reapers();
+    admit_spawn(pending_reapers().len())
 }
 
 /// Reap whatever is ready and `SIGKILL` the rest. Children whose ownership is
@@ -239,6 +254,16 @@ fn wait_without_reap(id_type: libc::idtype_t, id: libc::id_t) -> io::Result<bool
     }
 }
 
+/// For lookups where a vanished process can only mean that it was reaped.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn esrch_as_ownership_lost(error: io::Error) -> io::Error {
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        io::Error::from_raw_os_error(libc::ECHILD)
+    } else {
+        error
+    }
+}
+
 /// `kill` one process by number; the caller must have verified ownership.
 fn kill_pid(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
     // SAFETY: `kill` takes no pointers, and `pid` is a positive owned child.
@@ -268,7 +293,8 @@ fn open_pidfd(pid: libc::pid_t) -> io::Result<std::os::fd::OwnedFd> {
 #[cfg(target_os = "linux")]
 impl ProcessHandle {
     fn bind(pid: libc::pid_t) -> io::Result<Self> {
-        let handle = Self(open_pidfd(pid)?);
+        // `ESRCH` means the child is gone, so `pid` is no longer owned.
+        let handle = Self(open_pidfd(pid).map_err(esrch_as_ownership_lost)?);
         // Fails with `ECHILD` unless the descriptor names an unreaped child.
         handle.exited_without_reap(pid)?;
         Ok(handle)
@@ -277,6 +303,11 @@ impl ProcessHandle {
     fn exited_without_reap(&self, _pid: libc::pid_t) -> io::Result<bool> {
         let id = libc::id_t::try_from(self.0.as_raw_fd()).map_err(io::Error::other)?;
         wait_without_reap(libc::P_PIDFD, id)
+    }
+
+    /// Succeeds while the bound child is running or an unreaped zombie.
+    fn verify_owned_without_waitid(&self, pid: libc::pid_t) -> io::Result<()> {
+        self.signal(pid, 0).map_err(esrch_as_ownership_lost)
     }
 
     fn signal(&self, _pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
@@ -347,34 +378,39 @@ impl DarwinProcessIdentity {
         })
     }
 
-    /// Identify `pid`, which must be an unreaped child leading its own group.
-    fn capture(pid: libc::pid_t) -> io::Result<Self> {
-        let identity = Self::read(pid)?;
+    /// Read `pid`, failing with `ECHILD` unless it names a child of this process
+    /// that leads its own group. Zombies are included.
+    fn read_child(pid: libc::pid_t) -> io::Result<Self> {
+        let identity = Self::read(pid).map_err(esrch_as_ownership_lost)?;
         let expected = u32::try_from(pid).map_err(io::Error::other)?;
         // SAFETY: `getpid` has no preconditions.
         let parent = u32::try_from(unsafe { libc::getpid() }).map_err(io::Error::other)?;
-        if identity.pid != expected
-            || identity.ppid != parent
-            || identity.pgid != expected
-            || identity.start_tvsec == 0
-        {
+        if identity.pid != expected || identity.ppid != parent || identity.pgid != expected {
+            return Err(io::Error::from_raw_os_error(libc::ECHILD));
+        }
+        Ok(identity)
+    }
+
+    /// Identify `pid`, which must be an unreaped child leading its own group.
+    fn capture(pid: libc::pid_t) -> io::Result<Self> {
+        let id = libc::id_t::try_from(pid).map_err(io::Error::other)?;
+        // First, so that an already reaped child is reported as lost.
+        wait_without_reap(libc::P_PID, id)?;
+        let identity = Self::read_child(pid)?;
+        if identity.start_tvsec == 0 {
             return Err(io::Error::other(format!(
                 "unexpected helper identity {identity:?}"
             )));
         }
-        wait_without_reap(libc::P_PID, identity.pid)?;
         Ok(identity)
     }
 
     /// Fails with `ECHILD` once the PID no longer names the captured process.
     fn verify(&self, pid: libc::pid_t) -> io::Result<()> {
-        let lost = || io::Error::from_raw_os_error(libc::ECHILD);
-        match Self::read(pid) {
-            Ok(current) if current == *self => Ok(()),
-            Ok(_) => Err(lost()),
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Err(lost()),
-            Err(error) => Err(error),
+        if Self::read(pid).map_err(esrch_as_ownership_lost)? != *self {
+            return Err(io::Error::from_raw_os_error(libc::ECHILD));
         }
+        Ok(())
     }
 }
 
@@ -395,6 +431,11 @@ impl ProcessHandle {
         Ok(exited)
     }
 
+    /// Succeeds while the captured child is running or an unreaped zombie.
+    fn verify_owned_without_waitid(&self, pid: libc::pid_t) -> io::Result<()> {
+        self.0.verify(pid)
+    }
+
     fn signal(&self, pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
         kill_pid(pid, signal)
     }
@@ -412,6 +453,11 @@ impl ProcessHandle {
     fn exited_without_reap(&self, pid: libc::pid_t) -> io::Result<bool> {
         let id = libc::id_t::try_from(pid).map_err(io::Error::other)?;
         wait_without_reap(libc::P_PID, id)
+    }
+
+    /// Ownership cannot be verified here without `waitid`.
+    fn verify_owned_without_waitid(&self, _pid: libc::pid_t) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
 
     fn signal(&self, pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
@@ -557,6 +603,37 @@ fn gate_group_signal(
     }
 }
 
+/// Kill the group of a leader that the caller has just shown to be unreaped,
+/// given the result of signalling the leader directly. `verify` repeats that
+/// proof without `waitid`.
+fn kill_group_without_waitid(
+    pid: libc::pid_t,
+    direct: io::Result<()>,
+    verify: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    let direct_failure = gate_group_signal(direct, || verify().map(|()| true))?;
+    // SAFETY: `killpg` takes no pointers, and `pid` is greater than 1.
+    if unsafe { libc::killpg(pid, libc::SIGKILL) } != 0 {
+        let error = io::Error::last_os_error();
+        let already_gone = match error.raw_os_error() {
+            Some(libc::ESRCH) => true,
+            // XNU skips zombies, so a zombie-only group reports `EPERM`.
+            Some(libc::EPERM) if cfg!(target_os = "macos") => {
+                verify()?;
+                !has_live_group_members(pid)?
+            }
+            _ => false,
+        };
+        if !already_gone {
+            return Err(error);
+        }
+    }
+    match direct_failure {
+        Some(error) if error.raw_os_error() != Some(libc::ESRCH) => Err(error),
+        _ => Ok(()),
+    }
+}
+
 /// An unreaped helper that leads its own process group. Ownership is verified
 /// before anything is signalled or reaped; `ECHILD` from any method means it is
 /// permanently lost.
@@ -566,14 +643,13 @@ struct OwnedHelperProcess {
     pid: libc::pid_t,
     /// `None` only while discarding a child that could not be bound.
     handle: Option<ProcessHandle>,
-    /// Failed `waitpid` calls since the last successful wait.
-    consecutive_wait_errors: u8,
 }
 
 impl OwnedHelperProcess {
     fn spawn(command: &mut Command) -> Result<Self> {
         ensure_exclusive_reaping_supported()?;
         ensure_process_capabilities_supported()?;
+        ensure_pending_reaper_capacity()?;
         let child = command
             .process_group(0)
             .spawn()
@@ -583,19 +659,29 @@ impl OwnedHelperProcess {
             .ok()
             .filter(|pid| *pid > 1)
             .context("helper PID out of range")?;
-        let mut process = Self {
+        let process = Self {
             child,
             pid,
             handle: None,
-            consecutive_wait_errors: 0,
         };
-        match ProcessHandle::bind(pid) {
+        process.bind_handle(ProcessHandle::bind)
+    }
+
+    /// Bind a freshly spawned child. One whose ownership is already lost is
+    /// never signalled or waited on; any other failure discards it.
+    fn bind_handle(
+        mut self,
+        bind: impl FnOnce(libc::pid_t) -> io::Result<ProcessHandle>,
+    ) -> Result<Self> {
+        match bind(self.pid) {
             Ok(handle) => {
-                process.handle = Some(handle);
-                Ok(process)
+                self.handle = Some(handle);
+                Ok(self)
             }
             Err(error) => {
-                process.discard();
+                if !is_ownership_lost(&error) {
+                    self.discard();
+                }
                 Err(error).context("bind helper process handle")
             }
         }
@@ -613,9 +699,8 @@ impl OwnedHelperProcess {
         }
     }
 
-    /// One non-blocking teardown step for an abandoned child. `true` once there
-    /// is nothing to keep: it was reaped, its ownership is lost, or `waitpid`
-    /// keeps failing.
+    /// One non-blocking teardown step for an abandoned child. `true` only once it
+    /// is confirmed reaped or its ownership is lost.
     fn teardown_step(&mut self) -> bool {
         let step = match self.exited_without_reap() {
             Ok(true) => self.try_reap(),
@@ -625,38 +710,57 @@ impl OwnedHelperProcess {
         };
         match step {
             Ok(status) => status.is_some(),
-            Err(error) => {
-                is_ownership_lost(&error)
-                    || self.consecutive_wait_errors >= MAX_CONSECUTIVE_WAIT_ERRORS
-            }
+            Err(error) => is_ownership_lost(&error),
         }
     }
 
-    /// Recovery for when exit cannot be observed without reaping. A running
-    /// result from `waitpid` proves that `pid` still names the helper.
+    /// Recovery for when exit cannot be observed through `waitid`. Ownership is
+    /// proved first, and the group is killed before the leader may be reaped.
     fn reap_without_waitid(&mut self) -> io::Result<Option<ExitStatus>> {
-        if let Some(status) = self.wait_helper()? {
+        let pid = self.pid;
+        let Some(handle) = &self.handle else {
+            return self.reap_unbound_without_waitid();
+        };
+        // An unreaped leader, running or not, keeps its group ID from being
+        // recycled.
+        let verify = || handle.verify_owned_without_waitid(pid);
+        verify()?;
+        kill_group_without_waitid(pid, handle.signal(pid, libc::SIGKILL), verify)?;
+        self.reap_if_group_empty()
+    }
+
+    /// Recovery for a child that could not be bound, while discarding it.
+    fn reap_unbound_without_waitid(&mut self) -> io::Result<Option<ExitStatus>> {
+        let pid = self.pid;
+        // Process information identifies even an exited leader.
+        #[cfg(target_os = "macos")]
+        match DarwinProcessIdentity::read_child(pid) {
+            Ok(_) => {
+                let verify = || DarwinProcessIdentity::read_child(pid).map(drop);
+                kill_group_without_waitid(pid, kill_pid(pid, libc::SIGKILL), verify)?;
+                return self.reap_if_group_empty();
+            }
+            Err(error) if is_ownership_lost(&error) => return Err(error),
+            Err(_) => {}
+        }
+        // Otherwise only a running result from `waitpid` proves that `pid` still
+        // names the helper.
+        if let Some(status) = self.child.try_wait()? {
             return Ok(Some(status));
         }
-        let direct = match &self.handle {
-            Some(handle) => handle.signal(self.pid, libc::SIGKILL),
-            None => kill_pid(self.pid, libc::SIGKILL),
-        };
-        // SAFETY: `killpg` takes no pointers, and `pid` is greater than 1.
-        let group = unsafe { libc::killpg(self.pid, libc::SIGKILL) };
-        // The next wait shows whether either signal took effect.
-        let _ = (direct, group);
-        self.wait_helper()
+        kill_group_without_waitid(pid, kill_pid(pid, libc::SIGKILL), || Ok(()))?;
+        // An inspection failure is reported; a later step reaps.
+        has_live_group_members(pid)?;
+        Ok(None)
     }
 
-    /// Reap without blocking, counting consecutive failures.
-    fn wait_helper(&mut self) -> io::Result<Option<ExitStatus>> {
-        let waited = self.child.try_wait();
-        self.consecutive_wait_errors = match waited {
-            Ok(_) => 0,
-            Err(_) => self.consecutive_wait_errors.saturating_add(1),
-        };
-        waited
+    /// Reap without blocking, but only once the group is confirmed to have no
+    /// live member.
+    fn reap_if_group_empty(&mut self) -> io::Result<Option<ExitStatus>> {
+        if has_live_group_members(self.pid)? {
+            return Ok(None);
+        }
+        self.child.try_wait()
     }
 
     /// Verify ownership and report whether the helper has exited.
@@ -716,10 +820,7 @@ impl OwnedHelperProcess {
             return Ok(None);
         }
         self.kill_process_group()?;
-        if has_live_group_members(self.pid)? {
-            return Ok(None);
-        }
-        self.wait_helper()
+        self.reap_if_group_empty()
     }
 }
 
@@ -852,7 +953,6 @@ impl HelperProcessHypervisor {
     pub fn spawn_and_wait_started(config: &HelperProcessConfig) -> Result<Self> {
         config.validate()?;
         ensure_reaper_thread_ready()?;
-        sweep_pending_reapers();
         let mut process = OwnedHelperProcess::spawn(
             Command::new(&config.helper_executable)
                 .arg("--boot-config")
@@ -1398,7 +1498,7 @@ if mode == "early_exit":
 if mode == "unterminated":
     os.write(1, b'{"schema_version":1,"event":"started","architecture":"arm64","network_profile":"none"}')
     os._exit(0)
-if mode == "descendant":
+if mode in ("descendant", "orphan"):
     # Stays in the helper's group, holding a lock, stdout and stderr until it is
     # killed. The sleep only bounds it if teardown fails to.
     ready, locked = os.pipe()
@@ -1412,6 +1512,8 @@ if mode == "descendant":
             os._exit(0)
     os.close(locked)
     assert os.read(ready, 1) == b"x"
+if mode == "orphan":
+    os._exit(0)
 if mode != "silent":
     if mode == "noisy":
         os.write(2, b"x" * (1 << 20))
@@ -1662,7 +1764,8 @@ while True:
             }
         }
         ensure_reaper_thread_ready()?;
-        // This test never sweeps and other tests cannot, leaving only the reaper.
+        // Nothing sweeps after a handoff here and other tests cannot, leaving only
+        // the reaper.
         *SWEEP_OWNER.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread::current().id());
         let _guard = SweepGuard;
         // The second round needs the reaper to wake again after draining.
@@ -1935,19 +2038,28 @@ while True:
         assert!(matches!(gate_group_signal(Ok(()), || Ok(false)), Ok(None)));
     }
 
+    /// Drive the recovery path until it reaps, retrying as the reaper would.
+    fn recover_without_waitid(process: &mut OwnedHelperProcess) -> Result<ExitStatus> {
+        // Shorter than the lifetime of any test process, so it must be killed.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            match process.reap_without_waitid() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => {}
+                // An exiting member can briefly refuse the group signal.
+                Err(error) if !is_ownership_lost(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+            ensure!(Instant::now() < deadline, "the child was not reaped");
+            thread::sleep(EXIT_POLL_INTERVAL);
+        }
+    }
+
     #[test]
     fn recovery_without_waitid_kills_and_reaps_only_an_owned_child() -> Result<()> {
         let mut process = OwnedHelperProcess::spawn(Command::new("sleep").arg("5"))?;
         let pid = process.child.id();
-        // Shorter than the child's lifetime, so it must have been killed.
-        let deadline = Instant::now() + Duration::from_secs(4);
-        let status = loop {
-            if let Some(status) = process.reap_without_waitid()? {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "the child was not reaped");
-            thread::sleep(EXIT_POLL_INTERVAL);
-        };
+        let status = recover_without_waitid(&mut process)?;
         assert_eq!(status.signal(), Some(libc::SIGKILL));
         assert_reaped(pid);
 
@@ -1957,6 +2069,80 @@ while True:
             .reap_without_waitid()
             .is_err_and(|error| is_ownership_lost(&error)));
         Ok(())
+    }
+
+    #[test]
+    fn recovery_without_waitid_kills_descendant_before_reaping_exited_leader() -> Result<()> {
+        let mock = Mock::new("orphan")?;
+        // Running the interpreter directly cannot fail with `ETXTBSY`.
+        let mut process = OwnedHelperProcess::spawn(
+            Command::new("python3")
+                .arg(&mock.config.helper_executable)
+                .arg("--boot-config")
+                .arg(&mock.config.boot_config_path)
+                .env_remove("HOME")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !process.exited_without_reap()? {
+            assert!(Instant::now() < deadline, "the leader did not exit");
+            thread::sleep(EXIT_POLL_INTERVAL);
+        }
+        let lock = fs::File::open(mock.dir.path().join("boot.json.lock"))?;
+        assert!(!try_lock_exclusive(&lock)?, "the lock is not held");
+        let status = recover_without_waitid(&mut process)?;
+        assert!(try_lock_exclusive(&lock)?, "the descendant survived");
+        assert_eq!(status.code(), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn binding_time_ownership_loss_skips_discard_and_never_signals() -> Result<()> {
+        let unbound = || -> Result<OwnedHelperProcess> {
+            let child = Command::new("sleep").arg("5").process_group(0).spawn()?;
+            let pid = libc::pid_t::try_from(child.id())?;
+            Ok(OwnedHelperProcess {
+                child,
+                pid,
+                handle: None,
+            })
+        };
+        let lost = |error: anyhow::Error| {
+            error
+                .downcast_ref::<io::Error>()
+                .is_some_and(is_ownership_lost)
+        };
+
+        let process = unbound()?;
+        let pid = process.pid;
+        let result = process.bind_handle(|_| Err(io::Error::from_raw_os_error(libc::ECHILD)));
+        assert!(result.is_err_and(lost));
+        // Discarding would have killed and reaped the child.
+        assert!(!wait_without_reap(libc::P_PID, libc::id_t::try_from(pid)?)?);
+        kill_pid(pid, libc::SIGKILL)?;
+        steal_exit_status(u32::try_from(pid)?)?;
+        // A real binding reports a reaped child as lost ownership too.
+        assert!(ProcessHandle::bind(pid).is_err_and(|error| is_ownership_lost(&error)));
+
+        // Any other failure still discards the child.
+        let process = unbound()?;
+        let pid = process.child.id();
+        assert!(process
+            .bind_handle(|_| Err(io::Error::other("injected")))
+            .is_err());
+        assert_reaped(pid);
+        Ok(())
+    }
+
+    #[test]
+    fn spawn_fails_closed_when_pending_reaper_queue_is_full() {
+        assert!(admit_spawn(MAX_PENDING_REAPERS - 1).is_ok());
+        for pending in [MAX_PENDING_REAPERS, MAX_PENDING_REAPERS + 1] {
+            assert!(admit_spawn(pending)
+                .is_err_and(|error| error.to_string().contains("refusing to spawn")));
+        }
     }
 
     #[test]
