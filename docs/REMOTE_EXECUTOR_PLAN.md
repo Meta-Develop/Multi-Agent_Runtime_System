@@ -34,7 +34,7 @@ The target is an executor abstraction, not a second orchestration system. The co
 
 The following anchors capture the original pre-implementation design snapshot and have since drifted as the codebase evolved. See `src/executor.rs`, `src/executor/ssh.rs`, `src/external_agent/executor/`, and [supervised SSH qualification](qualification/supervised-ssh.md) for current code and qualification status.
 
-| Concern | Current source anchor | Design consequence |
+| Concern | Historical source anchor | Design consequence |
 | --- | --- | --- |
 | External runner variants | `src/external_agent.rs:1137-1158` | Existing variants remain local implementations; remote execution belongs behind a new executor boundary. |
 | Injectable supervise callback | `src/supervise.rs:248-255` | This callback is the narrowest existing injection seam for executor-backed assignment execution. |
@@ -57,11 +57,11 @@ The following anchors capture the original pre-implementation design snapshot an
 | Supervise candidate inspection | `src/supervise/repository.rs:317-410` | Supervise derives the local Git diff and changed-path evidence that remote results must re-enter. |
 | Live heartbeat | `src/live_claim.rs:321-338`, `src/live_claim.rs:735-748`, `src/live_claim.rs:829-869`, and `src/live_claim.rs:2685-2721` | Existing heartbeat persistence can expose remote-run progress without transferring claim authority. |
 
-### Corrections to stale assumptions
+### Historical corrections to earlier assumptions
 
-- Old source line numbers must not be carried into implementation tasks; the table above records the current anchors.
+- Source line numbers in the historical table above must not be carried into implementation tasks; re-verify live code directly.
 - The old claim that `process_is_running` returns true on every unsupported platform is false. Current unsupported identity paths fail closed.
-- The old patch-writer name has been replaced; implementation should follow the writer at the current `src/orchestrator.rs` anchors rather than resurrecting `write_agent_patch`.
+- The old `write_agent_patch` name was superseded in `src/orchestrator.rs`; inspect current orchestrator code rather than relying on the historical line numbers above.
 - There are two checkpoint families: the orchestration checkpoint/journal and the separate supervise checkpoint. A remote schema change must version both.
 
 ## Original local-only assumptions
