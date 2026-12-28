@@ -13843,10 +13843,11 @@ pub(super) mod tests {
             .context("worker decision")?
             .clone();
         let mut input = event.provenance.normalized_input.clone();
-        // `expiring` resets soon, so the second listed account wins.
+        // `zulu-expiring` resets soon and sorts after `alpha-fresh` in normalized
+        // pool order, so a runtime-only lookup would return the wrong pool.
         let pools = managed_pools(&[
-            managed_usage("fresh", 3_000, Some(9_500), false),
-            managed_usage("expiring", 3_000, Some(500), false),
+            managed_usage("alpha-fresh", 3_000, Some(9_500), false),
+            managed_usage("zulu-expiring", 3_000, Some(500), false),
         ])?;
         apply_managed_account_pools(&mut input.pools, "codex", pools)?;
         let decision = selection::select(&input)?;
@@ -13854,7 +13855,14 @@ pub(super) mod tests {
             .choice
             .as_ref()
             .and_then(|choice| choice.candidate.account_id.clone());
-        assert_eq!(winner.as_deref(), Some("expiring"));
+        assert_eq!(winner.as_deref(), Some("zulu-expiring"));
+        let first_codex_pool = decision
+            .normalized_input
+            .pools
+            .iter()
+            .find(|pool| pool.runtime == "codex")
+            .context("first normalized codex pool")?;
+        assert_eq!(first_codex_pool.account_id.as_deref(), Some("alpha-fresh"));
         event.provenance = decision;
         for pool in &mut event.provenance.normalized_input.pools {
             if pool.runtime == "codex" {
@@ -13876,7 +13884,7 @@ pub(super) mod tests {
             &plan,
         );
         let evidence = entry.quota_evidence.context("quota evidence")?;
-        assert_eq!(evidence.account_id.as_deref(), Some("expiring"));
+        assert_eq!(evidence.account_id.as_deref(), Some("zulu-expiring"));
         assert_eq!(evidence.reset_remaining_basis_points, Some(500));
         let instance = serde_json::to_value(&evidence)?;
         let tracked: serde_json::Value = serde_json::from_str(include_str!(
