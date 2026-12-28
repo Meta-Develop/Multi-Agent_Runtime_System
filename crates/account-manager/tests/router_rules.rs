@@ -1,7 +1,7 @@
 //! Public M6 router and relay contract tests. Network tests use loopback fakes;
 //! no vendor endpoint or process is used.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use axum::body::{to_bytes, Body};
@@ -413,15 +413,205 @@ fn missing_or_duplicate_accounts_are_errors_not_fallback() {
         Err(RouteError::MissingRouteAccount { rule_index: 0 })
     );
 
+    // Only an exactly duplicated `(provider, account)` pair is ambiguous.
     let duplicate = [
         account("provider-a", "account-a"),
-        account("provider-a", "account-a-duplicate"),
+        account("provider-a", "account-a"),
         account("provider-b", "account-b"),
     ];
     assert_eq!(
         RouterState::default().select_next(&rules, &duplicate, &[], "model", 0, now()),
         Err(RouteError::DuplicateRouteAccounts { rule_index: 0 })
     );
+
+    let blank = [
+        account("provider-a", "  "),
+        account("provider-b", "account-b"),
+    ];
+    assert_eq!(
+        RouterState::default().select_next(&rules, &blank, &[], "model", 0, now()),
+        Err(RouteError::InvalidRouteAccount { rule_index: 0 })
+    );
+}
+
+fn windowed_snapshot(
+    account: &str,
+    utilization: f32,
+    window_label: &str,
+    resets_at: &str,
+) -> QuotaSnapshot {
+    QuotaSnapshot {
+        window_label: Some(window_label.to_owned()),
+        ..snapshot(account, None, utilization, Some(resets_at))
+    }
+}
+
+#[test]
+fn several_accounts_of_one_provider_are_ranked_by_remaining_quota() {
+    let rules = vec![rule("model", "provider-a", "upstream-a")];
+    let accounts = [
+        account("provider-a", "account-heavy"),
+        account("provider-a", "account-light"),
+    ];
+    let quotas = vec![available(
+        "provider-a",
+        vec![
+            snapshot("account-heavy", None, 0.70, None),
+            snapshot("account-light", None, 0.10, None),
+        ],
+    )];
+    let selected = RouterState::default()
+        .select_next(&rules, &accounts, &quotas, "model", 0, now())
+        .expect("multi-account selection");
+    assert_eq!(selected.account_id, "account-light");
+    assert_eq!(selected.rule_index, 0);
+}
+
+#[test]
+fn imminent_reset_burns_down_surplus_quota_before_a_fresh_window() {
+    let rules = vec![rule("model", "provider-a", "upstream-a")];
+    let accounts = [
+        account("provider-a", "account-fresh"),
+        account("provider-a", "account-expiring"),
+    ];
+    // `account-expiring` has half its 5h window unused but resets in 10 minutes;
+    // `account-fresh` has more headroom but a full window left.
+    let quotas = vec![available(
+        "provider-a",
+        vec![
+            windowed_snapshot("account-fresh", 0.20, "5h", "2030-01-01T04:30:00Z"),
+            windowed_snapshot("account-expiring", 0.50, "5h", "2030-01-01T00:10:00Z"),
+        ],
+    )];
+    let selected = RouterState::default()
+        .select_next(&rules, &accounts, &quotas, "model", 0, now())
+        .expect("burn-down selection");
+    assert_eq!(selected.account_id, "account-expiring");
+}
+
+#[test]
+fn nearly_exhausted_and_unknown_accounts_rank_behind_healthy_ones() {
+    let rules = vec![rule("model", "provider-a", "upstream-a")];
+    let accounts = [
+        account("provider-a", "account-a-unknown"),
+        account("provider-a", "account-b-near"),
+        account("provider-a", "account-c-healthy"),
+    ];
+    let quotas = vec![available(
+        "provider-a",
+        vec![
+            snapshot("account-b-near", None, 0.95, None),
+            snapshot("account-c-healthy", None, 0.60, None),
+        ],
+    )];
+    let mut router = RouterState::default();
+    let mut tried = HashSet::new();
+    let mut order = Vec::new();
+    while let Ok(selection) =
+        router.select_next_excluding(&rules, &accounts, &quotas, "model", 0, now(), &tried)
+    {
+        tried.insert((selection.provider_id.clone(), selection.account_id.clone()));
+        order.push(selection.account_id);
+    }
+    assert_eq!(
+        order,
+        ["account-c-healthy", "account-a-unknown", "account-b-near"]
+    );
+}
+
+#[test]
+fn exhausted_account_is_skipped_but_siblings_remain_selectable() {
+    let rules = vec![rule("model", "provider-a", "upstream-a")];
+    let accounts = [
+        account("provider-a", "account-full"),
+        account("provider-a", "account-open"),
+    ];
+    let quotas = vec![available(
+        "provider-a",
+        vec![
+            snapshot("account-full", None, 1.0, None),
+            snapshot("account-open", None, 0.95, None),
+        ],
+    )];
+    let selected = RouterState::default()
+        .select_next(&rules, &accounts, &quotas, "model", 0, now())
+        .expect("sibling selected");
+    assert_eq!(selected.account_id, "account-open");
+
+    let only_full = [account("provider-a", "account-full")];
+    assert!(RouterState::default()
+        .select_next(&rules, &only_full, &quotas, "model", 0, now())
+        .is_err());
+}
+
+#[test]
+fn rate_limit_selects_a_sibling_account_before_the_next_rule() {
+    let rules = vec![
+        rule("model", "provider-a", "upstream-a"),
+        rule("model", "provider-b", "upstream-b"),
+    ];
+    let accounts = [
+        account("provider-a", "account-a-1"),
+        account("provider-a", "account-a-2"),
+        account("provider-b", "account-b"),
+    ];
+    let mut router = RouterState::default();
+    let mut tried = HashSet::new();
+
+    let first = router
+        .select_next_excluding(&rules, &accounts, &[], "model", 0, now(), &tried)
+        .expect("first account");
+    assert_eq!(
+        (first.rule_index, first.account_id.as_str()),
+        (0, "account-a-1")
+    );
+    router.record_rate_limit(&first, now() + Duration::minutes(5));
+    tried.insert((first.provider_id.clone(), first.account_id.clone()));
+
+    let sibling = router
+        .select_next_excluding(&rules, &accounts, &[], "model", 0, now(), &tried)
+        .expect("sibling account");
+    assert_eq!(
+        (sibling.rule_index, sibling.account_id.as_str()),
+        (0, "account-a-2")
+    );
+    router.record_rate_limit(&sibling, now() + Duration::minutes(5));
+    tried.insert((sibling.provider_id.clone(), sibling.account_id.clone()));
+
+    let next_rule = router
+        .select_next_excluding(&rules, &accounts, &[], "model", 0, now(), &tried)
+        .expect("next rule once every sibling is exhausted");
+    assert_eq!(
+        (next_rule.rule_index, next_rule.account_id.as_str()),
+        (1, "account-b")
+    );
+
+    // The recorded throttles keep both siblings out even without `tried`.
+    let fresh = router
+        .select_next(&rules, &accounts, &[], "model", 0, now())
+        .expect("throttled siblings skipped");
+    assert_eq!(fresh.rule_index, 1);
+}
+
+#[test]
+fn externally_observed_throttle_removes_an_account_from_selection() {
+    let rules = vec![rule("model", "provider-a", "upstream-a")];
+    let accounts = [
+        account("provider-a", "account-a-1"),
+        account("provider-a", "account-a-2"),
+    ];
+    let mut router = RouterState::default();
+    router.record_account_throttle("provider-a", "account-a-1", now() + Duration::minutes(1));
+    // A later, shorter observation never shortens the deadline.
+    router.record_account_throttle("provider-a", "account-a-1", now() + Duration::seconds(5));
+    assert_eq!(
+        router.throttle_until("provider-a", "account-a-1"),
+        Some(now() + Duration::minutes(1))
+    );
+    let selected = router
+        .select_next(&rules, &accounts, &[], "model", 0, now())
+        .expect("unthrottled sibling");
+    assert_eq!(selected.account_id, "account-a-2");
 }
 
 #[test]
@@ -964,7 +1154,177 @@ async fn routed_translation_failure_never_contacts_a_later_rule() {
 }
 
 #[tokio::test]
-async fn routed_missing_or_ambiguous_target_catalog_is_rejected_before_bind() {
+async fn routed_multiple_accounts_of_one_provider_are_accepted() {
+    let order = Arc::new(StdMutex::new(Vec::new()));
+    let one = FakeUpstream::start("one", StatusCode::OK, None, Arc::clone(&order)).await;
+    let two = FakeUpstream::start("two", StatusCode::OK, None, Arc::clone(&order)).await;
+    let server = start_routed_server(
+        vec![rule("client-model", "provider-a", "target-a")],
+        vec![
+            routed_target(
+                "provider-a",
+                "account-a-1",
+                &one,
+                WireFormat::OpenAiChatCompletions,
+                "FAKE-selected-one",
+            ),
+            routed_target(
+                "provider-a",
+                "account-a-2",
+                &two,
+                WireFormat::OpenAiChatCompletions,
+                "FAKE-selected-two",
+            ),
+        ],
+    )
+    .await;
+
+    let response = routed_request(server.status().port, "client-model").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // Both unknown-quota accounts tie, so the account id breaks the tie.
+    assert_eq!(order.lock().expect("request order").as_slice(), ["one"]);
+    assert_eq!(two.count(), 0);
+
+    server.stop().await.expect("stop relay");
+    one.stop().await;
+    two.stop().await;
+}
+
+#[tokio::test]
+async fn routed_429_fails_over_to_a_sibling_account_before_the_next_rule() {
+    let order = Arc::new(StdMutex::new(Vec::new()));
+    let limited = FakeUpstream::start(
+        "limited",
+        StatusCode::TOO_MANY_REQUESTS,
+        Some("120"),
+        Arc::clone(&order),
+    )
+    .await;
+    let sibling = FakeUpstream::start("sibling", StatusCode::OK, None, Arc::clone(&order)).await;
+    let later = FakeUpstream::start("later", StatusCode::OK, None, Arc::clone(&order)).await;
+    let server = start_routed_server(
+        vec![
+            rule("client-model", "provider-a", "target-a"),
+            rule("client-model", "provider-b", "target-b"),
+        ],
+        vec![
+            routed_target(
+                "provider-a",
+                "account-a-1",
+                &limited,
+                WireFormat::OpenAiChatCompletions,
+                "FAKE-selected-limited",
+            ),
+            routed_target(
+                "provider-a",
+                "account-a-2",
+                &sibling,
+                WireFormat::OpenAiChatCompletions,
+                "FAKE-selected-sibling",
+            ),
+            routed_target(
+                "provider-b",
+                "account-b",
+                &later,
+                WireFormat::OpenAiChatCompletions,
+                "FAKE-selected-later",
+            ),
+        ],
+    )
+    .await;
+
+    let first = routed_request(server.status().port, "client-model").await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let second = routed_request(server.status().port, "client-model").await;
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(
+        order.lock().expect("request order").as_slice(),
+        ["limited", "sibling", "sibling"]
+    );
+    assert_eq!(limited.count(), 1);
+    assert_eq!(later.count(), 0);
+
+    {
+        let sibling_requests = sibling.requests.lock().expect("sibling requests");
+        assert_eq!(
+            sibling_requests[0]
+                .headers
+                .get("authorization")
+                .map(String::as_str),
+            Some("Bearer FAKE-selected-sibling")
+        );
+    }
+
+    server.stop().await.expect("stop relay");
+    limited.stop().await;
+    sibling.stop().await;
+    later.stop().await;
+}
+
+#[tokio::test]
+async fn routed_429_on_every_sibling_advances_to_the_next_rule() {
+    let order = Arc::new(StdMutex::new(Vec::new()));
+    let limited_one = FakeUpstream::start(
+        "limited-one",
+        StatusCode::TOO_MANY_REQUESTS,
+        Some("120"),
+        Arc::clone(&order),
+    )
+    .await;
+    let limited_two = FakeUpstream::start(
+        "limited-two",
+        StatusCode::TOO_MANY_REQUESTS,
+        Some("120"),
+        Arc::clone(&order),
+    )
+    .await;
+    let later = FakeUpstream::start("later", StatusCode::OK, None, Arc::clone(&order)).await;
+    let server = start_routed_server(
+        vec![
+            rule("client-model", "provider-a", "target-a"),
+            rule("client-model", "provider-b", "target-b"),
+        ],
+        vec![
+            routed_target(
+                "provider-a",
+                "account-a-1",
+                &limited_one,
+                WireFormat::OpenAiChatCompletions,
+                "FAKE-selected-one",
+            ),
+            routed_target(
+                "provider-a",
+                "account-a-2",
+                &limited_two,
+                WireFormat::OpenAiChatCompletions,
+                "FAKE-selected-two",
+            ),
+            routed_target(
+                "provider-b",
+                "account-b",
+                &later,
+                WireFormat::OpenAiChatCompletions,
+                "FAKE-selected-later",
+            ),
+        ],
+    )
+    .await;
+
+    let response = routed_request(server.status().port, "client-model").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        order.lock().expect("request order").as_slice(),
+        ["limited-one", "limited-two", "later"]
+    );
+
+    server.stop().await.expect("stop relay");
+    limited_one.stop().await;
+    limited_two.stop().await;
+    later.stop().await;
+}
+
+#[tokio::test]
+async fn routed_missing_or_duplicate_target_catalog_is_rejected_before_bind() {
     let order = Arc::new(StdMutex::new(Vec::new()));
     let available =
         FakeUpstream::start("available", StatusCode::OK, None, Arc::clone(&order)).await;
@@ -1002,7 +1362,7 @@ async fn routed_missing_or_ambiguous_target_catalog_is_rejected_before_bind() {
             ),
             routed_target(
                 "provider-b",
-                "account-b-two",
+                "account-b-one",
                 &available,
                 WireFormat::OpenAiChatCompletions,
                 "FAKE-selected-b-two",

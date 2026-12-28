@@ -362,10 +362,44 @@ pub fn discover_codex_live_usage(
     current_dir: &Path,
     observed_at_unix_millis: u64,
 ) -> Result<Option<CodexUsageObservation>> {
+    discover_codex_live_usage_in_home(program, current_dir, None, observed_at_unix_millis)
+}
+
+/// [`discover_codex_live_usage`] for one managed multi-account Codex home.
+///
+/// The probe runs with `CODEX_HOME` pointing at the account's isolated home, so
+/// each registered account reports its own subscription windows and reset
+/// timing and the ambient operator home is never read.
+pub fn discover_codex_live_usage_with_home(
+    program: &Path,
+    current_dir: &Path,
+    codex_home: &Path,
+    observed_at_unix_millis: u64,
+) -> Result<Option<CodexUsageObservation>> {
+    if !codex_home.is_absolute() {
+        bail!("managed Codex home must be an absolute path");
+    }
+    discover_codex_live_usage_in_home(
+        program,
+        current_dir,
+        Some(codex_home),
+        observed_at_unix_millis,
+    )
+}
+
+fn discover_codex_live_usage_in_home(
+    program: &Path,
+    current_dir: &Path,
+    codex_home: Option<&Path>,
+    observed_at_unix_millis: u64,
+) -> Result<Option<CodexUsageObservation>> {
     if observed_at_unix_millis == 0 {
         bail!("Codex usage observation timestamp must be non-zero");
     }
     let mut command = Command::new(program);
+    if let Some(codex_home) = codex_home {
+        command.env("CODEX_HOME", codex_home);
+    }
     command
         .arg("app-server")
         .current_dir(current_dir)
@@ -450,6 +484,50 @@ mod tests {
             source_sha256: "0".repeat(64),
             observed_at_unix_millis: 1,
         }
+    }
+
+    #[test]
+    fn managed_home_probe_requires_absolute_home_and_nonzero_timestamp() {
+        let program = Path::new("/nonexistent/codex");
+        let cwd = Path::new("/");
+        assert!(
+            discover_codex_live_usage_with_home(program, cwd, Path::new("relative/home"), 1)
+                .is_err()
+        );
+        assert!(
+            discover_codex_live_usage_with_home(program, cwd, Path::new("/tmp/acct"), 0).is_err()
+        );
+        // An unspawnable program yields no observation, never an ambient fallback.
+        assert_eq!(
+            discover_codex_live_usage_with_home(program, cwd, Path::new("/tmp/acct"), 1).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn managed_home_probe_runs_with_the_account_codex_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("codex-usage-home-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("fake-codex");
+        let marker = dir.join("seen-home");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$CODEX_HOME\" > '{}'\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let home = dir.join("account-home");
+        let _ = discover_codex_live_usage_with_home(&program, &dir, &home, 1);
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            home.to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -37,34 +37,16 @@ pub fn observe_selected_account_with_deadline(
     credential_store: Option<&dyn CredentialStore>,
     deadline: Option<Instant>,
 ) -> Result<AccountObserveResult> {
-    if request.categories.is_empty() {
-        return Err(Error::ConfigRead {
-            provider: request.binding.provider_id.clone(),
-            reason: "account.observe requires at least one category".to_string(),
-        });
-    }
-    let categories: BTreeSet<ObserveCategory> = request.categories.iter().copied().collect();
-    if categories.len() != request.categories.len() {
-        return Err(Error::ConfigRead {
-            provider: request.binding.provider_id.clone(),
-            reason: "account.observe categories must not contain duplicates".to_string(),
-        });
-    }
+    let categories = validate_categories(&request.binding.provider_id, &request.categories)?;
     if request.binding.provider_id != adapter.id() {
         return Err(Error::UnknownProvider(request.binding.provider_id.clone()));
     }
 
-    const RESPONSE_IO_RESERVE: std::time::Duration = std::time::Duration::from_millis(350);
     let (_lease, account) = match deadline {
-        Some(request_deadline) => {
-            let Some(lock_deadline) = request_deadline.checked_sub(RESPONSE_IO_RESERVE) else {
-                return Err(Error::AccountAuthorityBusy {
-                    reason: "account observation deadline elapsed before lease acquisition"
-                        .to_string(),
-                });
-            };
-            registry.acquire_selected_use_snapshot_with_deadline(&request.binding, lock_deadline)?
-        }
+        Some(request_deadline) => registry.acquire_selected_use_snapshot_with_deadline(
+            &request.binding,
+            lease_deadline(request_deadline)?,
+        )?,
         None => registry.acquire_selected_use_snapshot(&request.binding)?,
     };
 
@@ -76,12 +58,7 @@ pub fn observe_selected_account_with_deadline(
         credential_store,
         deadline,
     )?;
-    let observed_at = OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .map_err(|error| Error::ConfigRead {
-            provider: adapter.id().to_string(),
-            reason: format!("could not format observation time: {error}"),
-        })?;
+    let observed_at = observation_timestamp(adapter.id())?;
 
     Ok(AccountObserveResult {
         binding: request.binding,
@@ -90,6 +67,134 @@ pub fn observe_selected_account_with_deadline(
         models: payload.models,
         quota: payload.quota,
     })
+}
+
+/// Observe Models, Quota and Auth for ANY complete account of `adapter`'s
+/// provider, selected or not, under a shared per-account use lease.
+///
+/// The lease is taken on the exact `(account_id, account_incarnation)`; a
+/// replaced account fails with [`Error::StaleAccount`]. Observing an account
+/// never selects it or changes the provider's selection revision, and leases on
+/// different accounts of one provider can be held concurrently.
+pub fn observe_account_with_deadline(
+    registry: &StoredAccountRegistry,
+    adapter: &dyn ProviderAdapter,
+    account_id: &str,
+    account_incarnation: &str,
+    categories: &[ObserveCategory],
+    credential_store: Option<&dyn CredentialStore>,
+    deadline: Option<Instant>,
+) -> Result<AccountObserveResult> {
+    let provider_id = adapter.id();
+    let categories = validate_categories(provider_id, categories)?;
+    let lock_deadline = deadline.map(lease_deadline).transpose()?;
+    let (_lease, account) = registry.acquire_account_use_snapshot(
+        provider_id,
+        account_id,
+        account_incarnation,
+        lock_deadline,
+    )?;
+    let binding = SelectedAccountBinding {
+        provider_id: provider_id.to_string(),
+        account_id: account.id.clone(),
+        account_incarnation: account.account_incarnation.clone(),
+        selection_revision: registry.selection_revision(provider_id)?,
+    };
+    let payload = observe_bound_account(
+        adapter,
+        &account,
+        &binding,
+        &categories,
+        credential_store,
+        deadline,
+    )?;
+    Ok(AccountObserveResult {
+        binding,
+        observed_at: observation_timestamp(provider_id)?,
+        auth: payload.auth,
+        models: payload.models,
+        quota: payload.quota,
+    })
+}
+
+/// Per-account result of [`observe_all_accounts_with_deadline`]. One account's
+/// failure never hides another account's observation.
+#[derive(Debug)]
+pub struct AccountObservationOutcome {
+    pub account_id: String,
+    pub account_incarnation: String,
+    pub result: Result<AccountObserveResult>,
+}
+
+/// Observe every complete account of `adapter`'s provider (selected or not),
+/// each under its own per-account lease, in registry order. Every account is
+/// attempted against the shared request `deadline`.
+pub fn observe_all_accounts_with_deadline(
+    registry: &StoredAccountRegistry,
+    adapter: &dyn ProviderAdapter,
+    categories: &[ObserveCategory],
+    credential_store: Option<&dyn CredentialStore>,
+    deadline: Option<Instant>,
+) -> Result<Vec<AccountObservationOutcome>> {
+    validate_categories(adapter.id(), categories)?;
+    Ok(registry
+        .list_complete_accounts(adapter.id())?
+        .into_iter()
+        .map(|account| AccountObservationOutcome {
+            result: observe_account_with_deadline(
+                registry,
+                adapter,
+                &account.id,
+                &account.account_incarnation,
+                categories,
+                credential_store,
+                deadline,
+            ),
+            account_id: account.id,
+            account_incarnation: account.account_incarnation,
+        })
+        .collect())
+}
+
+/// Reject empty or duplicated category lists.
+fn validate_categories(
+    provider_id: &str,
+    categories: &[ObserveCategory],
+) -> Result<BTreeSet<ObserveCategory>> {
+    if categories.is_empty() {
+        return Err(Error::ConfigRead {
+            provider: provider_id.to_string(),
+            reason: "account.observe requires at least one category".to_string(),
+        });
+    }
+    let unique: BTreeSet<ObserveCategory> = categories.iter().copied().collect();
+    if unique.len() != categories.len() {
+        return Err(Error::ConfigRead {
+            provider: provider_id.to_string(),
+            reason: "account.observe categories must not contain duplicates".to_string(),
+        });
+    }
+    Ok(unique)
+}
+
+/// Reserve response I/O time so lease acquisition never consumes the whole
+/// caller deadline.
+fn lease_deadline(request_deadline: Instant) -> Result<Instant> {
+    const RESPONSE_IO_RESERVE: std::time::Duration = std::time::Duration::from_millis(350);
+    request_deadline
+        .checked_sub(RESPONSE_IO_RESERVE)
+        .ok_or_else(|| Error::AccountAuthorityBusy {
+            reason: "account observation deadline elapsed before lease acquisition".to_string(),
+        })
+}
+
+fn observation_timestamp(provider_id: &str) -> Result<String> {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .map_err(|error| Error::ConfigRead {
+            provider: provider_id.to_string(),
+            reason: format!("could not format observation time: {error}"),
+        })
 }
 
 /// Observe and validate model source evidence for the exact selected binding.

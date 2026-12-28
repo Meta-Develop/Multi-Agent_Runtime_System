@@ -165,6 +165,10 @@ fn acquire_grok_launch_authority_inner(
         carried.and_then(|frozen| frozen.authority_socket.as_deref()),
     )?;
     let frozen = require_carried_grok_launch_binding(carried, socket_path.is_some())?;
+    // Multi-account `Auto` accepts any complete account of the frozen
+    // incarnation; `Pinned` and single-account providers stay strict.
+    let reconciled = frozen.map(reconcile_frozen_for_launch).transpose()?;
+    let frozen = reconciled.as_ref();
     if let Some(socket_path) = socket_path.as_ref() {
         let frozen = frozen.ok_or_else(|| {
             anyhow!(
@@ -226,6 +230,32 @@ pub(crate) fn acquire_optional_grok_catalog_authority_with_admission(
         &binding,
     );
     acquire_grok_launch_authority_inner(Some(&frozen), admission).map(Some)
+}
+
+fn reconcile_frozen_for_launch(
+    frozen: &FrozenGrokSelectedBinding,
+) -> Result<FrozenGrokSelectedBinding> {
+    let refresh = |registry: &StoredAccountRegistry| -> Result<FrozenGrokSelectedBinding> {
+        let mut refreshed = frozen.clone();
+        refreshed.selection_revision = super::auto_selection::reconciled_selection_revision(
+            registry,
+            &frozen.to_selected_binding(),
+            frozen.authority_id.as_deref(),
+        )?;
+        Ok(refreshed)
+    };
+    #[cfg(test)]
+    if let Some(result) = CAM_GROK_TEST_OVERRIDE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|harness| refresh(&harness.registry))
+    }) {
+        return result;
+    }
+    let Some(data_dir) = project_dirs().map(|dirs| dirs.data_dir().to_path_buf()) else {
+        return Ok(frozen.clone());
+    };
+    refresh(&StoredAccountRegistry::new(stored_accounts_path(&data_dir)))
 }
 
 fn revalidate_frozen_selection_via_socket(
@@ -600,6 +630,7 @@ mod tests {
     use std::io;
     use std::path::Path;
 
+    use coding_agent_manager_lib::account_selection::SelectionPolicyStore;
     use coding_agent_manager_lib::fsx;
     use coding_agent_manager_lib::providers::{
         add_managed_account, delete_managed_account, select_launch_account,
@@ -1508,6 +1539,11 @@ mod tests {
         let frozen = frozen_from_registry(&fixture.registry, true);
         select_launch_account(&fixture.registry, &fixture.adapter, "account-b")
             .map_err(map_cam_error)?;
+        // A manual pin keeps the strict contract: the default `Auto` policy
+        // deliberately accepts any complete account of the frozen incarnation.
+        SelectionPolicyStore::load(&fixture.data_dir)
+            .and_then(|mut store| store.set_pinned(GROK_CLI_PROVIDER_ID, "account-a"))
+            .map_err(|error| anyhow!("{error}"))?;
 
         let listen_registry = StoredAccountRegistry::new(fixture.registry.metadata_path());
         let (_socket_dir, socket_path, _server) = serve_registry_on_socket(listen_registry);

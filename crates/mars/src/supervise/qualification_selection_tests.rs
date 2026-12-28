@@ -301,7 +301,7 @@ fn qualification_selection_with_localized(
 }
 
 fn grok_candidate(effort: SelectorEffort) -> CandidateKey {
-    CandidateKey {
+    CandidateKey { account_id: None,
         runtime: "grok".to_string(),
         model: "grok-4.7".to_string(),
         effort,
@@ -380,7 +380,7 @@ fn public_localized_prior_data_digest_uses_the_tracked_file() -> Result<()> {
     );
     assert_eq!(
         snapshot.reference_lane.as_ref(),
-        Some(&CandidateKey {
+        Some(&CandidateKey { account_id: None,
             runtime: "codex".to_string(),
             model: "gpt-6.1-sol".to_string(),
             effort: SelectorEffort::High,
@@ -402,7 +402,7 @@ fn public_localized_prior_data_digest_uses_the_tracked_file() -> Result<()> {
             && prior.source_id == "owner-policy-gpt-6-1-sol-all-codex-roles-2026-10-22"
     }));
     let worker = super::task_profile_for_role(AgentRole::Worker);
-    let reference = CandidateKey {
+    let reference = CandidateKey { account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-6.1-sol".to_string(),
         effort: SelectorEffort::High,

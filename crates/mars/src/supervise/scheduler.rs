@@ -6289,10 +6289,9 @@ fn cam_provider_id_for_supervisor_runtime(runtime: SupervisorRuntime) -> Option<
         SupervisorRuntime::GeminiCli => Some("gemini-cli"),
         SupervisorRuntime::ClaudeCode => Some("claude-code"),
         SupervisorRuntime::Cursor => Some("cursor"),
-        SupervisorRuntime::DeepSeek
-        | SupervisorRuntime::Vibe
-        | SupervisorRuntime::Antigravity
-        | SupervisorRuntime::Fake => None,
+        SupervisorRuntime::Vibe => Some("vibe-cli"),
+        SupervisorRuntime::Antigravity => Some("antigravity-cli"),
+        SupervisorRuntime::DeepSeek | SupervisorRuntime::Fake => None,
     }
 }
 
@@ -8234,11 +8233,11 @@ pub(super) fn acquire_normal_intake_catalog(
             if options.runtime.as_str() != selected.candidate().runtime {
                 bail!("normal intake runtime differs from the frozen selected account route");
             }
-            let observation = account_observation_for_launch_runtime(
+            let observation = account_observation_for_selected_launch(
                 options.runtime,
-                Some(options.run_id.as_str()),
-            )?
-            .context("normal intake selected account is no longer available")?;
+                options.run_id.as_str(),
+                selected,
+            )?;
             selected.validate_binding(&(&observation.binding).into())?;
             let revalidated = super::selection_bridge::selected_launch_from_account_observation(
                 selected.candidate().clone(),
@@ -8369,7 +8368,7 @@ fn discover_normal_intake_observations_filtered(
         .filter(|runtime| !exclude_secondary_codex || *runtime != SupervisorRuntime::Codex)
         .filter(|runtime| super::runtime_executables::runtime_allowed(*runtime))
         .collect::<Vec<_>>();
-    normal_intake_observations(
+    normal_intake_account_observations(
         runtimes,
         |runtime| {
             qualify_normal_intake_runtime_with_explicit(
@@ -8379,7 +8378,7 @@ fn discover_normal_intake_observations_filtered(
                 explicit_additional_runtime_bins,
             )
         },
-        |runtime| account_observation_for_launch_runtime(runtime, run_id),
+        |runtime| account_observations_for_launch_runtime_all(runtime, run_id),
     )
 }
 
@@ -8388,19 +8387,32 @@ fn discover_normal_intake_observations_filtered(
 #[cfg(target_os = "linux")]
 pub(super) fn normal_intake_observations(
     runtimes: impl IntoIterator<Item = SupervisorRuntime>,
-    mut qualify: impl FnMut(SupervisorRuntime) -> Result<PathBuf>,
+    qualify: impl FnMut(SupervisorRuntime) -> Result<PathBuf>,
     mut observe: impl FnMut(SupervisorRuntime) -> Result<Option<AccountObserveResult>>,
+) -> Result<(Vec<(SupervisorRuntime, AccountObserveResult)>, String)> {
+    normal_intake_account_observations(runtimes, qualify, |runtime| {
+        Ok(observe(runtime)?.into_iter().collect())
+    })
+}
+
+/// [`normal_intake_observations`] where one runtime may contribute several
+/// registered accounts, each of which competes in selection.
+#[cfg(target_os = "linux")]
+pub(super) fn normal_intake_account_observations(
+    runtimes: impl IntoIterator<Item = SupervisorRuntime>,
+    mut qualify: impl FnMut(SupervisorRuntime) -> Result<PathBuf>,
+    mut observe: impl FnMut(SupervisorRuntime) -> Result<Vec<AccountObserveResult>>,
 ) -> Result<(Vec<(SupervisorRuntime, AccountObserveResult)>, String)> {
     let mut observations = Vec::new();
     let mut reasons = Vec::new();
     for runtime in runtimes {
         let (reason, detail) = match qualify(runtime) {
             Ok(_) => match observe(runtime)? {
-                Some(observation) => {
-                    observations.push((runtime, observation));
+                accounts if !accounts.is_empty() => {
+                    observations.extend(accounts.into_iter().map(|account| (runtime, account)));
                     continue;
                 }
-                None => (
+                _ => (
                     "no_selected_account",
                     "no selected complete account".to_string(),
                 ),
@@ -8582,7 +8594,20 @@ pub(crate) fn select_normal_intake(
                 .selected_binding(provider)
                 .map_err(|error| anyhow!("failed to revalidate normal intake selection: {error}"))?
         }
-        .context("normal intake selected account disappeared")?;
+        .context("normal intake selected account disappeared");
+        // A multi-account winner need not be the provider's currently selected
+        // account: re-observe exactly the winning account and freeze it as the
+        // run's launch binding. A legacy single-account route is unchanged.
+        let live = match live {
+            Ok(live)
+                if selected.candidate().account_id.is_none()
+                    && crate::selection::routing_policy::AccountBinding::from(&live)
+                        == *selected.account_binding() =>
+            {
+                live
+            }
+            _ => winning_account_observation(runtime, run_id.as_str(), &selected)?.binding,
+        };
         selected.validate_binding(&(&live).into())?;
         Ok((runtime, selected, decision))
     }
@@ -9100,6 +9125,230 @@ pub(super) fn account_observation_for_launch_runtime(
     }
 }
 
+/// Every account of `runtime`'s provider that may compete for this run.
+///
+/// With the default `Auto` policy and at least two complete accounts each
+/// complete account is observed (selected or not, under its own lease) so the
+/// selector can choose the best `(runtime, account)` from live usage and reset
+/// timing. A `Pinned` policy observes only the pinned account and refuses when
+/// it is absent. With fewer than two complete accounts this is exactly the
+/// legacy selected-account observation, ambient fallback included.
+///
+/// A single resulting observation is frozen for the run immediately (the legacy
+/// contract). With several, nothing is frozen here: the winning account is
+/// frozen by [`freeze_winning_account_selection`] once the selector chose it.
+#[cfg(target_os = "linux")]
+fn account_observations_for_launch_runtime_all(
+    runtime: SupervisorRuntime,
+    run_id: Option<&str>,
+) -> Result<Vec<AccountObserveResult>> {
+    use super::selection_bridge::{accounts_for_selection_policy, AccountPolicyScope};
+    use coding_agent_manager_lib::account_selection::{AccountSelectionMode, SelectionPolicyStore};
+
+    let legacy = || -> Result<Vec<AccountObserveResult>> {
+        Ok(account_observation_for_launch_runtime(runtime, run_id)?
+            .into_iter()
+            .collect())
+    };
+    if vm_cam_catalog_for_selection()?.is_some() {
+        return legacy();
+    }
+    #[cfg(test)]
+    if CAM_OBSERVE_TEST_OVERRIDE.with(|cell| cell.borrow().is_some()) {
+        return legacy();
+    }
+    let Some(provider_id) = cam_provider_id_for_supervisor_runtime(runtime) else {
+        return Ok(Vec::new());
+    };
+    let Some(data_dir) = project_dirs().map(|dirs| dirs.data_dir().to_path_buf()) else {
+        return legacy();
+    };
+    let policy = SelectionPolicyStore::load(&data_dir)
+        .map_err(|error| anyhow!("failed to read account selection policy: {error}"))?
+        .policy_for(provider_id);
+    let scope = match (policy.mode, policy.pinned_account_id.as_deref()) {
+        (AccountSelectionMode::Auto, _) => AccountPolicyScope::Auto,
+        (AccountSelectionMode::Pinned, Some(account)) => AccountPolicyScope::Pinned(account),
+        (AccountSelectionMode::Pinned, None) => {
+            bail!("pinned account policy for `{provider_id}` names no account");
+        }
+    };
+    let socket_path = match run_id {
+        Some(run_id) => {
+            crate::account_authority::cam_socket_for_run_selection(run_id, provider_id)?
+        }
+        None => crate::account_authority::configured_cam_authority_socket(),
+    };
+    let registry = StoredAccountRegistry::new(stored_accounts_path(&data_dir));
+    let (authority_id, complete) = match socket_path.as_deref() {
+        Some(socket) => {
+            crate::account_authority::socket_client::list_complete_accounts_via_authority_socket(
+                socket,
+                provider_id,
+            )?
+        }
+        None => (
+            authority_id_for(registry.metadata_path()),
+            registry
+                .list_complete_accounts(provider_id)
+                .map_err(|error| {
+                    anyhow!("failed to list complete `{provider_id}` accounts: {error}")
+                })?,
+        ),
+    };
+    // Managed Vibe launches require an isolated vendor home; an API-key-only
+    // account could win selection and then fail launch admission.
+    let complete: Vec<_> = if provider_id == "vibe-cli" {
+        complete
+            .into_iter()
+            .filter(|account| {
+                account.material
+                    == coding_agent_manager_lib::model::StoredAccountMaterial::VendorHome
+            })
+            .collect()
+    } else {
+        complete
+    };
+    if complete.len() < 2 && scope == AccountPolicyScope::Auto {
+        return legacy();
+    }
+    let candidates = accounts_for_selection_policy(complete, |account| account.id.as_str(), scope)?;
+    let adapter = coding_agent_manager_lib::providers::find(provider_id).ok_or_else(|| {
+        anyhow!("Coding Agent Manager provider `{provider_id}` is not registered")
+    })?;
+    let categories = [ObserveCategory::Models, ObserveCategory::Quota];
+    let mut observations = Vec::new();
+    let mut failures = Vec::new();
+    for account in &candidates {
+        let observed = match socket_path.as_deref() {
+            Some(socket) => {
+                crate::account_authority::socket_client::observe_account_via_authority_socket(
+                    socket,
+                    &authority_id,
+                    provider_id,
+                    &account.id,
+                    &account.account_incarnation,
+                )
+            }
+            None => coding_agent_manager_lib::providers::observe::observe_account_with_deadline(
+                &registry,
+                adapter.as_ref(),
+                &account.id,
+                &account.account_incarnation,
+                &categories,
+                None,
+                None,
+            )
+            .map_err(|error| anyhow!("{error}")),
+        };
+        // One account's failure never hides a healthy sibling.
+        match observed {
+            Ok(observation) => observations.push(observation),
+            Err(error) => failures.push(format!("{}: {error:#}", account.id)),
+        }
+    }
+    if observations.is_empty() {
+        bail!(
+            "failed to observe any complete `{provider_id}` account: {}",
+            failures.join("; ")
+        );
+    }
+    if let [only] = observations.as_slice() {
+        record_observed_managed_selection(
+            run_id,
+            provider_id,
+            Some(authority_id),
+            Some(&only.binding),
+            socket_path.as_deref(),
+        );
+    }
+    Ok(observations)
+}
+
+/// Freeze the account the selector chose for `run_id` as the run's launch
+/// binding. Observation deliberately froze nothing while several accounts of
+/// the provider competed; the first recorded binding of a run is immutable.
+#[cfg(target_os = "linux")]
+fn freeze_winning_account_selection(
+    run_id: &str,
+    provider_id: &str,
+    observation: &AccountObserveResult,
+) -> Result<()> {
+    if observation.binding.provider_id != provider_id {
+        bail!("winning account observation belongs to a different provider");
+    }
+    let socket_path = crate::account_authority::cam_socket_for_run_selection(run_id, provider_id)?;
+    let authority_id = match socket_path.as_deref() {
+        Some(socket) => {
+            crate::account_authority::socket_client::authority_id_via_authority_socket(socket)?
+        }
+        None => {
+            let data_dir =
+                project_dirs().context("Coding Agent Manager data directory is unavailable")?;
+            authority_id_for(&stored_accounts_path(data_dir.data_dir()))
+        }
+    };
+    record_observed_managed_selection(
+        Some(run_id),
+        provider_id,
+        Some(authority_id),
+        Some(&observation.binding),
+        socket_path.as_deref(),
+    );
+    if crate::account_authority::is_managed_home_provider(provider_id)
+        && crate::account_authority::managed_home_run_account_binding(provider_id, run_id)
+            .is_none_or(|frozen| frozen.managed_home.is_none())
+    {
+        bail!(
+            "winning `{provider_id}` account `{}` has no resolvable managed home; refusing the ambient home",
+            observation.binding.account_id
+        );
+    }
+    Ok(())
+}
+
+/// Re-observe exactly the account the selector chose and freeze it as the run's
+/// launch binding. Used when the winner may differ from the provider's
+/// currently selected account (multi-account `Auto`); a winner that is no longer
+/// a complete, observable account refuses rather than falling back to a sibling.
+#[cfg(target_os = "linux")]
+fn winning_account_observation(
+    runtime: SupervisorRuntime,
+    run_id: &str,
+    selected: &crate::selection::routing_policy::SelectedLaunchRequest,
+) -> Result<AccountObserveResult> {
+    let binding = selected.account_binding();
+    let winner = account_observations_for_launch_runtime_all(runtime, Some(run_id))?
+        .into_iter()
+        .find(|observation| observation.binding.account_id == binding.account_id)
+        .with_context(|| {
+            format!(
+                "winning account `{}` is no longer an observable complete `{}` account",
+                binding.account_id, binding.provider_id
+            )
+        })?;
+    freeze_winning_account_selection(run_id, &binding.provider_id, &winner)?;
+    Ok(winner)
+}
+
+/// Observation backing a frozen selected launch: the provider's selected
+/// account on the legacy single-account route, otherwise the winning account.
+#[cfg(target_os = "linux")]
+fn account_observation_for_selected_launch(
+    runtime: SupervisorRuntime,
+    run_id: &str,
+    selected: &crate::selection::routing_policy::SelectedLaunchRequest,
+) -> Result<AccountObserveResult> {
+    if selected.candidate().account_id.is_none() {
+        if let Some(observation) = account_observation_for_launch_runtime(runtime, Some(run_id))? {
+            if observation.binding.account_id == selected.account_binding().account_id {
+                return Ok(observation);
+            }
+        }
+    }
+    winning_account_observation(runtime, run_id, selected)
+}
+
 #[cfg(target_os = "linux")]
 fn freeze_observed_managed_selection_from_registry(
     run_id: Option<&str>,
@@ -9107,12 +9356,13 @@ fn freeze_observed_managed_selection_from_registry(
     registry: &StoredAccountRegistry,
     observation: Option<&AccountObserveResult>,
 ) {
-    record_observed_managed_selection(
+    record_observed_managed_selection_in(
         run_id,
         provider_id,
         observation.map(|_| authority_id_for(registry.metadata_path())),
         observation.map(|observation| &observation.binding),
         None,
+        registry.metadata_path().parent(),
     );
 }
 
@@ -9260,6 +9510,29 @@ fn record_observed_managed_selection(
     binding: Option<&coding_agent_manager_lib::account_authority::SelectedAccountBinding>,
     authority_socket: Option<&Path>,
 ) {
+    let data_dir = project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
+    record_observed_managed_selection_in(
+        run_id,
+        provider_id,
+        authority_id,
+        binding,
+        authority_socket,
+        data_dir.as_deref(),
+    );
+}
+
+/// [`record_observed_managed_selection`] with the registry data directory the
+/// observation came from; Vibe and Antigravity resolve their isolated managed
+/// home from it.
+#[cfg(target_os = "linux")]
+fn record_observed_managed_selection_in(
+    run_id: Option<&str>,
+    provider_id: &str,
+    authority_id: Option<String>,
+    binding: Option<&coding_agent_manager_lib::account_authority::SelectedAccountBinding>,
+    authority_socket: Option<&Path>,
+    data_dir: Option<&Path>,
+) {
     if provider_id == crate::account_authority::CODEX_CLI_PROVIDER_ID {
         crate::account_authority::record_observed_codex_selection_from_source(
             run_id,
@@ -9299,6 +9572,15 @@ fn record_observed_managed_selection(
             authority_id,
             binding,
             authority_socket,
+        );
+    } else if crate::account_authority::is_managed_home_provider(provider_id) {
+        crate::account_authority::record_observed_managed_home_selection(
+            run_id,
+            provider_id,
+            authority_id,
+            binding,
+            authority_socket,
+            data_dir,
         );
     }
 }
@@ -9640,8 +9922,18 @@ fn initialize_supervisor_selection_with_catalog_discovery(
             #[cfg(target_os = "linux")]
             let account_observation = account_observations
                 .iter()
-                .find(|(observed_runtime, _)| *observed_runtime == runtime)
-                .map(|(_, observation)| observation);
+                .filter(|(observed_runtime, _)| *observed_runtime == runtime)
+                .map(|(_, observation)| observation)
+                // Several accounts of one runtime may be observed; a frozen
+                // normal-intake selection names the winning account.
+                .find(|observation| {
+                    plan_metadata
+                        .normal_intake_selection
+                        .as_ref()
+                        .is_none_or(|selected| {
+                            selected.account_binding().account_id == observation.binding.account_id
+                        })
+                });
             #[cfg(target_os = "linux")]
             if let Some(selected) = &plan_metadata.normal_intake_selection {
                 let observed = account_observation
@@ -16944,6 +17236,70 @@ mod selection_policy_tests {
             )?)
         }
 
+        fn account_observation_fixture(provider: &str, account: &str) -> AccountObserveResult {
+            AccountObserveResult {
+                binding: coding_agent_manager_lib::account_authority::SelectedAccountBinding {
+                    provider_id: provider.into(),
+                    account_id: account.into(),
+                    account_incarnation: format!("incarnation-{account}"),
+                    selection_revision: 3,
+                },
+                observed_at: "2026-12-24T00:00:00Z".into(),
+                auth: None,
+                models: None,
+                quota: None,
+            }
+        }
+
+        #[test]
+        fn normal_intake_keeps_every_registered_account_of_a_runtime_competing() -> Result<()> {
+            let qualify = |_runtime: SupervisorRuntime| Ok(PathBuf::from("/bin/true"));
+            let (observed, reasons) = normal_intake_account_observations(
+                [SupervisorRuntime::Codex, SupervisorRuntime::ClaudeCode],
+                qualify,
+                |runtime| {
+                    Ok(match runtime {
+                        SupervisorRuntime::Codex => vec![
+                            account_observation_fixture("codex-cli", "work"),
+                            account_observation_fixture("codex-cli", "personal"),
+                        ],
+                        _ => Vec::new(),
+                    })
+                },
+            )?;
+            let accounts: Vec<_> = observed
+                .iter()
+                .map(|(runtime, observation)| (*runtime, observation.binding.account_id.as_str()))
+                .collect();
+            assert_eq!(
+                accounts,
+                vec![
+                    (SupervisorRuntime::Codex, "work"),
+                    (SupervisorRuntime::Codex, "personal"),
+                ]
+            );
+            // A runtime with no complete account is still reported, not dropped.
+            assert!(reasons.contains("no_selected_account"));
+            assert!(reasons.contains("claude-code"));
+
+            // The legacy single-observation entry point is unchanged.
+            let (legacy, _) =
+                normal_intake_observations([SupervisorRuntime::Codex], qualify, |_| {
+                    Ok(Some(account_observation_fixture("codex-cli", "only")))
+                })?;
+            assert_eq!(legacy.len(), 1);
+            assert_eq!(legacy[0].1.binding.account_id, "only");
+
+            // Nothing launchable anywhere still refuses before dispatch.
+            assert!(normal_intake_account_observations(
+                [SupervisorRuntime::Codex],
+                qualify,
+                |_| Ok(Vec::new()),
+            )
+            .is_err());
+            Ok(())
+        }
+
         #[test]
         fn vm_cam_intake_preserves_host_metadata_without_guest_authentication() -> Result<()> {
             let catalog = vm_cam_catalog_fixture("claude-code")?;
@@ -17042,6 +17398,7 @@ mod selection_policy_tests {
                 super::super::super::selection_bridge::selected_launch_from_account_observation(
                     crate::selection::CandidateKey {
                         runtime: "claude-code".into(),
+                        account_id: None,
                         model: "claude-sonnet-4-6".into(),
                         effort: crate::selection::ReasoningEffort::High,
                     },
@@ -17998,6 +18355,90 @@ mod selection_policy_tests {
             Ok(())
         }
 
+        #[test]
+        fn vibe_and_antigravity_selection_freezes_the_managed_home_for_the_run() -> Result<()> {
+            use coding_agent_manager_lib::model::{AuthKind, StoredAccountMaterial};
+
+            let data = tempfile::tempdir()?;
+            for (provider, run) in [
+                (
+                    crate::account_authority::VIBE_CLI_PROVIDER_ID,
+                    "managed-home-freeze-vibe",
+                ),
+                (
+                    crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID,
+                    "managed-home-freeze-antigravity",
+                ),
+            ] {
+                let registry = StoredAccountRegistry::new(stored_accounts_path(data.path()));
+                for account in ["work", "play"] {
+                    registry.begin_add(
+                        provider,
+                        account,
+                        account,
+                        AuthKind::OAuth,
+                        StoredAccountMaterial::VendorHome,
+                    )?;
+                    registry.complete_add(provider, account)?;
+                }
+                registry.select_complete(provider, "work")?;
+                let selected = registry
+                    .selected_binding(provider)?
+                    .context("selected account")?;
+                // The selector may choose a sibling of the registry's selected account.
+                let winner = coding_agent_manager_lib::account_authority::SelectedAccountBinding {
+                    account_id: "play".into(),
+                    account_incarnation: registry.account(provider, "play")?.account_incarnation,
+                    ..selected
+                };
+                record_observed_managed_selection_in(
+                    Some(run),
+                    provider,
+                    Some("authority".into()),
+                    Some(&winner),
+                    None,
+                    Some(data.path()),
+                );
+                let frozen =
+                    crate::account_authority::managed_home_run_account_binding(provider, run)
+                        .context("the winning account is frozen for the run")?;
+                assert_eq!(frozen.account_id, "play");
+                assert_eq!(
+                    frozen.managed_home.as_deref(),
+                    Some(
+                        coding_agent_manager_lib::providers::managed_account_dir(
+                            data.path(),
+                            provider,
+                            "play"
+                        )
+                        .as_path()
+                    )
+                );
+                // A stale incarnation or missing data dir freezes no managed home,
+                // which launch (and winning-account freezing) refuses.
+                let mut stale = winner.clone();
+                stale.account_incarnation = "recreated".into();
+                record_observed_managed_selection_in(
+                    Some(run),
+                    provider,
+                    None,
+                    Some(&stale),
+                    None,
+                    Some(data.path()),
+                );
+                assert!(
+                    crate::account_authority::managed_home_run_account_binding(provider, run)
+                        .is_some_and(|frozen| frozen.managed_home.is_none())
+                );
+                record_observed_managed_selection_in(Some(run), provider, None, None, None, None);
+                assert!(
+                    crate::account_authority::managed_home_run_account_binding(provider, run)
+                        .is_none()
+                );
+            }
+            Ok(())
+        }
+
         fn secondary_command(
             runtime: SupervisorRuntime,
             run: &str,
@@ -18611,6 +19052,14 @@ mod selection_policy_tests {
             assert_eq!(
                 cam_provider_id_for_supervisor_runtime(SupervisorRuntime::Cursor),
                 Some("cursor")
+            );
+            assert_eq!(
+                cam_provider_id_for_supervisor_runtime(SupervisorRuntime::Vibe),
+                Some("vibe-cli")
+            );
+            assert_eq!(
+                cam_provider_id_for_supervisor_runtime(SupervisorRuntime::Antigravity),
+                Some("antigravity-cli")
             );
             assert_eq!(
                 cam_provider_id_for_supervisor_runtime(SupervisorRuntime::Fake),

@@ -9,10 +9,12 @@ use coding_agent_manager_lib::model::{
     Account, AuthKind, InstallState, Maturity, ProviderDescriptor, StoredAccountMaterial,
     StoredAccountMetadata, StoredAccountState,
 };
+use coding_agent_manager_lib::providers::antigravity_cli::AntigravityCliAdapter;
+use coding_agent_manager_lib::providers::vibe_cli::VibeCliAdapter;
 use coding_agent_manager_lib::providers::{
-    add_managed_account, delete_managed_account, launch_spec_for, select_launch_account,
-    spawn_launch, ActivationMechanism, LaunchSpec, ManagedAccountPlan, ProviderAdapter,
-    StoredAccountRegistry,
+    add_managed_account, delete_managed_account, launch_spec_for, managed_account_dir,
+    select_launch_account, spawn_launch, ActivationMechanism, LaunchSpec, ManagedAccountPlan,
+    ProviderAdapter, StoredAccountRegistry,
 };
 use coding_agent_manager_lib::storage::{CredentialStore, Secret, SecretRef};
 
@@ -640,4 +642,319 @@ fn newer_metadata_schema_is_refused_without_echoing_document_contents() {
         "{message}"
     );
     assert!(!message.contains("FAKE-"), "error echoed document contents");
+}
+
+// ---------------------------------------------------------------------------
+// Antigravity CLI (`HOME` isolation) and Mistral Vibe (`VIBE_HOME` / API key)
+// ---------------------------------------------------------------------------
+
+const AGY_TOKEN: &str = ".gemini/antigravity-cli/antigravity-oauth-token-unified";
+const VIBE_TOKEN: &str = "oidc_tokens.json";
+
+struct VendorFixture {
+    _root: tempfile::TempDir,
+    user_home: PathBuf,
+    data_dir: PathBuf,
+    workspace: PathBuf,
+}
+
+impl VendorFixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("tempdir");
+        let user_home = root.path().join("user-home");
+        let data_dir = root.path().join("data");
+        let workspace = root.path().join("workspace");
+        for directory in [&user_home, &workspace] {
+            fs::create_dir_all(directory).expect("fixture directory");
+        }
+        Self {
+            _root: root,
+            user_home,
+            data_dir,
+            workspace,
+        }
+    }
+
+    fn antigravity(&self) -> AntigravityCliAdapter {
+        AntigravityCliAdapter::with_home(&self.user_home)
+            .with_data_dir(&self.data_dir)
+            .with_working_directory(&self.workspace)
+            .with_program("/bin/true")
+    }
+
+    fn vibe(&self) -> VibeCliAdapter {
+        VibeCliAdapter::with_home(&self.user_home)
+            .with_data_dir(&self.data_dir)
+            .with_working_directory(&self.workspace)
+            .with_program("/bin/true")
+    }
+
+    fn home(&self, provider_id: &str, account_id: &str) -> PathBuf {
+        managed_account_dir(&self.data_dir, provider_id, account_id)
+    }
+
+    /// Stage an owner-only managed home holding a FAKE token document.
+    fn stage_home(&self, provider_id: &str, account_id: &str, token_relative: &str) -> PathBuf {
+        let home = self.home(provider_id, account_id);
+        let token = home.join(token_relative);
+        fs::create_dir_all(token.parent().expect("token parent")).expect("managed home");
+        fs::write(&token, br#"{"access_token":"FAKE-launch-contract-token"}"#).expect("token");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut directory = token.parent().map(PathBuf::from);
+            while let Some(current) = directory {
+                fs::set_permissions(&current, fs::Permissions::from_mode(0o700))
+                    .expect("private directory");
+                if current == home {
+                    break;
+                }
+                directory = current.parent().map(PathBuf::from);
+            }
+            fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).expect("private token");
+        }
+        home
+    }
+}
+
+fn vendor_metadata(
+    provider_id: &str,
+    auth_kind: AuthKind,
+    material: StoredAccountMaterial,
+) -> StoredAccountMetadata {
+    StoredAccountMetadata {
+        id: "work".to_string(),
+        provider_id: provider_id.to_string(),
+        label: "Work".to_string(),
+        auth_kind,
+        state: StoredAccountState::Complete,
+        material,
+        is_selected: true,
+        account_incarnation: "0123456789abcdef0123456789abcdef".to_string(),
+    }
+}
+
+fn oauth_home_metadata(provider_id: &str) -> StoredAccountMetadata {
+    vendor_metadata(
+        provider_id,
+        AuthKind::OAuth,
+        StoredAccountMaterial::VendorHome,
+    )
+}
+
+#[test]
+fn antigravity_launch_selects_only_the_managed_home_and_keeps_ambient_environment() {
+    let fixture = VendorFixture::new();
+    let home = fixture.stage_home("antigravity-cli", "work", AGY_TOKEN);
+    let account = oauth_home_metadata("antigravity-cli");
+
+    let spec = launch_spec_for(&fixture.antigravity(), &account).expect("antigravity launch spec");
+    assert!(!spec.requires_credential());
+    assert_eq!(
+        spec.plain_environment(),
+        vec![("HOME".to_string(), home.as_os_str().to_os_string())]
+    );
+    assert!(
+        spec.environment_removals().is_empty(),
+        "PATH, TMPDIR and the rest of the environment must stay untouched"
+    );
+}
+
+#[test]
+fn vibe_oauth_launch_selects_vibe_home_and_removes_ambient_api_key() {
+    let fixture = VendorFixture::new();
+    let home = fixture.stage_home("vibe-cli", "work", VIBE_TOKEN);
+    let account = oauth_home_metadata("vibe-cli");
+
+    let spec = launch_spec_for(&fixture.vibe(), &account).expect("vibe oauth launch spec");
+    assert!(!spec.requires_credential());
+    assert_eq!(
+        spec.plain_environment(),
+        vec![("VIBE_HOME".to_string(), home.as_os_str().to_os_string())]
+    );
+    assert_eq!(
+        spec.environment_removals(),
+        vec!["MISTRAL_API_KEY".to_string()],
+        "an ambient API key must not override the selected OIDC account"
+    );
+}
+
+#[test]
+fn vibe_api_key_launch_injects_only_the_stored_credential() {
+    let fixture = VendorFixture::new();
+    let account = vendor_metadata(
+        "vibe-cli",
+        AuthKind::ApiKey,
+        StoredAccountMaterial::CredentialStore,
+    );
+
+    let spec = launch_spec_for(&fixture.vibe(), &account).expect("vibe api-key launch spec");
+    assert!(spec.requires_credential());
+    assert!(
+        spec.plain_environment().is_empty(),
+        "an API-key launch must not select a vendor home or carry key text"
+    );
+    assert!(spec.environment_removals().is_empty());
+    assert!(
+        !fixture.data_dir.exists(),
+        "an API-key launch must not create a managed home"
+    );
+}
+
+#[test]
+fn antigravity_and_vibe_refuse_foreign_incomplete_and_mismatched_metadata() {
+    let fixture = VendorFixture::new();
+    fixture.stage_home("antigravity-cli", "work", AGY_TOKEN);
+    fixture.stage_home("vibe-cli", "work", VIBE_TOKEN);
+
+    let agy = fixture.antigravity();
+    let vibe = fixture.vibe();
+
+    // Metadata belonging to the other provider.
+    let error = launch_spec_for(&agy, &oauth_home_metadata("vibe-cli"))
+        .err()
+        .expect("foreign metadata");
+    assert!(matches!(error, Error::UnknownProvider(ref id) if id == "vibe-cli"));
+    let error = launch_spec_for(&vibe, &oauth_home_metadata("antigravity-cli"))
+        .err()
+        .expect("foreign metadata");
+    assert!(matches!(error, Error::UnknownProvider(ref id) if id == "antigravity-cli"));
+
+    // Incomplete accounts never launch.
+    for (adapter, provider) in [
+        (&agy as &dyn ProviderAdapter, "antigravity-cli"),
+        (&vibe as &dyn ProviderAdapter, "vibe-cli"),
+    ] {
+        for state in [StoredAccountState::Pending, StoredAccountState::Deleting] {
+            let mut account = oauth_home_metadata(provider);
+            account.state = state;
+            assert!(
+                launch_spec_for(adapter, &account).is_err(),
+                "{provider} launched a {state:?} account"
+            );
+        }
+    }
+
+    // Antigravity has no API-key lifecycle; Vibe pairs each kind with one material.
+    assert!(launch_spec_for(
+        &agy,
+        &vendor_metadata(
+            "antigravity-cli",
+            AuthKind::ApiKey,
+            StoredAccountMaterial::CredentialStore
+        )
+    )
+    .is_err());
+    assert!(launch_spec_for(
+        &vibe,
+        &vendor_metadata(
+            "vibe-cli",
+            AuthKind::ApiKey,
+            StoredAccountMaterial::VendorHome
+        )
+    )
+    .is_err());
+    assert!(launch_spec_for(
+        &vibe,
+        &vendor_metadata(
+            "vibe-cli",
+            AuthKind::OAuth,
+            StoredAccountMaterial::CredentialStore
+        )
+    )
+    .is_err());
+
+    // Path-escape ids never reach the filesystem.
+    for provider in ["antigravity-cli", "vibe-cli"] {
+        let mut account = oauth_home_metadata(provider);
+        account.id = "../etc".to_string();
+        let adapter: &dyn ProviderAdapter = if provider == "antigravity-cli" {
+            &agy
+        } else {
+            &vibe
+        };
+        assert!(launch_spec_for(adapter, &account).is_err());
+    }
+}
+
+#[test]
+fn antigravity_and_vibe_selection_requires_a_validated_managed_home() {
+    let fixture = VendorFixture::new();
+    let metadata_dir = tempfile::tempdir().expect("metadata tempdir");
+    let registry = StoredAccountRegistry::new(metadata_path(&metadata_dir));
+    for provider in ["antigravity-cli", "vibe-cli"] {
+        for id in ["personal", "work"] {
+            registry
+                .begin_add(
+                    provider,
+                    id,
+                    id,
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )
+                .expect("begin add");
+            registry.complete_add(provider, id).expect("complete add");
+        }
+    }
+    fixture.stage_home("antigravity-cli", "personal", AGY_TOKEN);
+    fixture.stage_home("vibe-cli", "personal", VIBE_TOKEN);
+
+    for (provider, adapter) in [
+        (
+            "antigravity-cli",
+            Box::new(fixture.antigravity()) as Box<dyn ProviderAdapter>,
+        ),
+        ("vibe-cli", Box::new(fixture.vibe())),
+    ] {
+        select_launch_account(&registry, adapter.as_ref(), "personal")
+            .expect("validated selection");
+        // `work` has registry metadata but no vendor token on disk.
+        let error = select_launch_account(&registry, adapter.as_ref(), "work")
+            .expect_err("token-less home must be refused");
+        assert!(!error.to_string().contains("FAKE-"));
+        assert_eq!(
+            registry
+                .selected(provider)
+                .expect("load selection")
+                .expect("previous selection")
+                .id,
+            "personal",
+            "{provider}: a refused switch must keep the previous selection"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_and_vibe_refuse_loose_permissions_and_symlinked_tokens() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let fixture = VendorFixture::new();
+    for (provider, token_relative) in [("antigravity-cli", AGY_TOKEN), ("vibe-cli", VIBE_TOKEN)] {
+        let adapter: Box<dyn ProviderAdapter> = if provider == "antigravity-cli" {
+            Box::new(fixture.antigravity())
+        } else {
+            Box::new(fixture.vibe())
+        };
+        let account = oauth_home_metadata(provider);
+        let home = fixture.stage_home(provider, "work", token_relative);
+        let token = home.join(token_relative);
+        launch_spec_for(adapter.as_ref(), &account).expect("baseline launch");
+
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o644)).expect("loosen token");
+        let error = launch_spec_for(adapter.as_ref(), &account)
+            .err()
+            .expect("group/world-readable token");
+        assert!(!error.to_string().contains("FAKE-"), "{error}");
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).expect("restore token");
+
+        let target = home.join("elsewhere.json");
+        fs::write(&target, br#"{"access_token":"FAKE-symlink-target"}"#).expect("target");
+        fs::remove_file(&token).expect("remove token");
+        symlink(&target, &token).expect("symlink token");
+        let error = launch_spec_for(adapter.as_ref(), &account)
+            .err()
+            .expect("symlinked token");
+        assert!(!error.to_string().contains("FAKE-"), "{error}");
+    }
 }

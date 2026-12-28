@@ -32,6 +32,9 @@ vi.mock('@/lib/tauri', () => ({
   listAccounts: vi.fn(),
   listProviders: vi.fn(),
   listQuota: vi.fn(),
+  listAccountUsage: vi.fn(async () => []),
+  refreshAccountUsage: vi.fn(async () => []),
+  setSelectionPolicy: vi.fn(),
 }))
 
 describe('Dashboard quota visibility', () => {

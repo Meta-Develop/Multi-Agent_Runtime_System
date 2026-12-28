@@ -4,23 +4,32 @@
 //! Security boundaries (`apps/desktop/docs/SECURITY_MODEL.md`, `apps/desktop/docs/ARCHITECTURE.md`):
 //! - Strictly opt-in: headless `cam-relay` and `routed_targets_from_environment`
 //!   never invoke this module and never read `CredentialStore` or vendor homes.
-//! - Only `Complete`, selected `CredentialStore`-backed `ApiKey` accounts with
-//!   a verified wire profile (currently `gemini-cli` and `claude-code`) are
-//!   resolved here.
+//! - Only `Complete`, `CredentialStore`-backed `ApiKey` accounts with a verified
+//!   wire profile (currently `gemini-cli` and `claude-code`) are resolved here.
+//!   [`resolve_managed_account_relay_targets`] resolves the provider's selected
+//!   account only; [`resolve_all_managed_account_relay_targets`] resolves every
+//!   complete account (owner-policy `Auto`), and
+//!   [`resolve_managed_account_relay_targets_with_policy`] picks per provider
+//!   between the two (`Auto` vs. an explicitly `Pinned` account).
 //! - Vendor-written OAuth homes (`StoredAccountMaterial::VendorHome`, e.g.
 //!   Grok CLI, Codex CLI, Claude Code) are explicitly refused without ever
 //!   reading, parsing, or extracting files from those directories.
-//! - Resolution acquires a [`SelectedUseLease`] bound to the exact
-//!   `account_incarnation` and `selection_revision`, attaches both the
-//!   incarnation and lease to the resulting [`RoutedRelayTarget`], and never
-//!   copies secret bytes into logs, diagnostics, or error strings.
+//! - Resolution acquires a [`SelectedUseLease`] per resolved account, bound to
+//!   its exact `account_incarnation` and the provider's `selection_revision`,
+//!   attaches both the incarnation and lease to the resulting
+//!   [`RoutedRelayTarget`], and never copies secret bytes into logs,
+//!   diagnostics, or error strings. Leases of different accounts of one
+//!   provider are independent and held concurrently.
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
-use crate::account_authority::StoredAccountRegistry;
+use crate::account_authority::{SelectedUseLease, StoredAccountRegistry};
+use crate::account_selection::{AccountSelectionMode, SelectionPolicyStore};
 use crate::error::{Error, Result};
-use crate::model::{AuthKind, RouteRule, StoredAccountMaterial, StoredAccountState};
+use crate::model::{
+    AuthKind, RouteRule, StoredAccountMaterial, StoredAccountMetadata, StoredAccountState,
+};
 use crate::router::validate_rules;
 use crate::storage::{CredentialStore, SecretRef};
 
@@ -172,6 +181,101 @@ pub fn resolve_managed_account_relay_targets(
     Ok(targets)
 }
 
+/// Resolve one incarnation-bound, lease-backed [`RoutedRelayTarget`] for EVERY
+/// complete `CredentialStore`-backed API-key account of each unique provider
+/// named by `rules` (owner-policy `Auto`), each holding its own per-account
+/// [`SelectedUseLease`] acquired via
+/// [`StoredAccountRegistry::acquire_account_use`]'s bounded variant.
+///
+/// Accounts that cannot be relayed (vendor-written OAuth homes, non-API-key
+/// auth, missing or malformed stored credentials, or an account replaced
+/// while resolving) are skipped so one unusable account never blocks the
+/// others. The call fails closed, returning the first refusal, only when a
+/// rule provider ends up with no usable account at all.
+///
+/// Like [`resolve_managed_account_relay_targets`], this acquires synchronous
+/// cross-process locks; async callers must use `tokio::task::spawn_blocking`.
+pub fn resolve_all_managed_account_relay_targets(
+    rules: &[RouteRule],
+    registry: &StoredAccountRegistry,
+    credential_store: &dyn CredentialStore,
+    endpoints: &ManagedRelayEndpointPolicy,
+) -> Result<Vec<RoutedRelayTarget>> {
+    validate_rules(rules)
+        .map_err(|err| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, err)))?;
+
+    let deadline = Instant::now() + MANAGED_TARGET_LEASE_TIMEOUT;
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for rule in rules {
+        if !seen.insert(rule.provider_id.as_str()) {
+            continue;
+        }
+        targets.extend(resolve_all_accounts_of_provider(
+            &rule.provider_id,
+            registry,
+            credential_store,
+            endpoints,
+            deadline,
+        )?);
+    }
+    Ok(targets)
+}
+
+/// Resolve managed targets honoring the per-provider [`SelectionPolicyStore`]:
+/// `Auto` (the default) resolves every complete account like
+/// [`resolve_all_managed_account_relay_targets`]; `Pinned` resolves only the
+/// pinned account (selected or not) and fails closed when it is absent,
+/// incomplete or unusable.
+pub fn resolve_managed_account_relay_targets_with_policy(
+    rules: &[RouteRule],
+    registry: &StoredAccountRegistry,
+    credential_store: &dyn CredentialStore,
+    endpoints: &ManagedRelayEndpointPolicy,
+    policies: &SelectionPolicyStore,
+) -> Result<Vec<RoutedRelayTarget>> {
+    validate_rules(rules)
+        .map_err(|err| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, err)))?;
+
+    let deadline = Instant::now() + MANAGED_TARGET_LEASE_TIMEOUT;
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for rule in rules {
+        let provider_id = rule.provider_id.as_str();
+        if !seen.insert(provider_id) {
+            continue;
+        }
+        let policy = policies.policy_for(provider_id);
+        match (policy.mode, policy.pinned_account_id) {
+            (AccountSelectionMode::Pinned, Some(account_id)) => {
+                let account = registry.complete(provider_id, &account_id)?;
+                targets.push(resolve_one_account(
+                    &account,
+                    registry,
+                    credential_store,
+                    endpoints,
+                    deadline,
+                )?);
+            }
+            (AccountSelectionMode::Pinned, None) => {
+                return Err(managed_relay_error(format!(
+                    "pinned selection policy for `{provider_id}` names no account"
+                )));
+            }
+            (AccountSelectionMode::Auto, _) => {
+                targets.extend(resolve_all_accounts_of_provider(
+                    provider_id,
+                    registry,
+                    credential_store,
+                    endpoints,
+                    deadline,
+                )?);
+            }
+        }
+    }
+    Ok(targets)
+}
+
 /// Resolve routed relay targets preferring explicit
 /// `CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*` environment groups when
 /// configured for a provider, and resolving any remaining rule providers via
@@ -210,6 +314,55 @@ pub fn resolve_routed_targets_preferring_environment(
     Ok(targets)
 }
 
+fn resolve_all_accounts_of_provider(
+    provider_id: &str,
+    registry: &StoredAccountRegistry,
+    credential_store: &dyn CredentialStore,
+    endpoints: &ManagedRelayEndpointPolicy,
+    deadline: Instant,
+) -> Result<Vec<RoutedRelayTarget>> {
+    // Unsupported providers are refused up front, before any lease is taken.
+    managed_api_key_profile(provider_id)?;
+    let accounts = registry.list_complete_accounts(provider_id)?;
+    let mut targets = Vec::with_capacity(accounts.len());
+    let mut first_error = None;
+    for account in &accounts {
+        match resolve_one_account(account, registry, credential_store, endpoints, deadline) {
+            Ok(target) => targets.push(target),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Err(first_error.unwrap_or_else(|| {
+            managed_relay_error(format!(
+                "no complete managed account is registered for `{provider_id}`"
+            ))
+        }));
+    }
+    Ok(targets)
+}
+
+/// Lease and bind one exact complete account incarnation.
+fn resolve_one_account(
+    account: &StoredAccountMetadata,
+    registry: &StoredAccountRegistry,
+    credential_store: &dyn CredentialStore,
+    endpoints: &ManagedRelayEndpointPolicy,
+    deadline: Instant,
+) -> Result<RoutedRelayTarget> {
+    // Refuse before leasing so unsupported accounts never hold a lease.
+    managed_api_key_profile(&account.provider_id)?;
+    let (lease, account) = registry.acquire_account_use_snapshot(
+        &account.provider_id,
+        &account.id,
+        &account.account_incarnation,
+        Some(deadline),
+    )?;
+    bind_managed_account(account, lease, credential_store, endpoints)
+}
+
 fn resolve_single_managed_provider(
     provider_id: &str,
     registry: &StoredAccountRegistry,
@@ -217,11 +370,23 @@ fn resolve_single_managed_provider(
     endpoints: &ManagedRelayEndpointPolicy,
     deadline: Instant,
 ) -> Result<RoutedRelayTarget> {
-    let profile = managed_api_key_profile(provider_id)?;
+    managed_api_key_profile(provider_id)?;
     let (lease, account) =
         registry.acquire_current_selected_use_snapshot_with_deadline(provider_id, deadline)?;
+    bind_managed_account(account, lease, credential_store, endpoints)
+}
 
-    if account.state != StoredAccountState::Complete || account.provider_id != provider_id {
+fn bind_managed_account(
+    account: StoredAccountMetadata,
+    lease: SelectedUseLease,
+    credential_store: &dyn CredentialStore,
+    endpoints: &ManagedRelayEndpointPolicy,
+) -> Result<RoutedRelayTarget> {
+    let provider_id = account.provider_id.clone();
+    let provider_id = provider_id.as_str();
+    let profile = managed_api_key_profile(provider_id)?;
+
+    if account.state != StoredAccountState::Complete {
         return Err(Error::StaleAccount {
             account_id: account.id,
         });
@@ -229,12 +394,12 @@ fn resolve_single_managed_provider(
 
     if account.material != StoredAccountMaterial::CredentialStore {
         return Err(managed_relay_error(format!(
-            "selected account for `{provider_id}` is backed by a vendor home, which the relay refuses to extract; select a CredentialStore API-key account or configure an explicit runtime target environment group"
+            "account for `{provider_id}` is backed by a vendor home, which the relay refuses to extract; use a CredentialStore API-key account or configure an explicit runtime target environment group"
         )));
     }
     if account.auth_kind != AuthKind::ApiKey {
         return Err(managed_relay_error(format!(
-            "selected account for `{provider_id}` does not use API-key credentials supported by direct relay binding"
+            "account for `{provider_id}` does not use API-key credentials supported by direct relay binding"
         )));
     }
 
@@ -242,7 +407,7 @@ fn resolve_single_managed_provider(
         .get(&SecretRef::for_account(&account.provider_id, &account.id))?
         .ok_or_else(|| {
             Error::CredentialStoreUnavailable(format!(
-                "stored credential for selected `{provider_id}` account is missing"
+                "stored credential for a `{provider_id}` account is missing"
             ))
         })?;
     let raw = secret.expose();
@@ -251,7 +416,7 @@ fn resolve_single_managed_provider(
         || raw.last().is_some_and(u8::is_ascii_whitespace)
     {
         return Err(managed_relay_error(format!(
-            "stored credential for selected `{provider_id}` account is empty or has surrounding whitespace"
+            "stored credential for a `{provider_id}` account is empty or has surrounding whitespace"
         )));
     }
 

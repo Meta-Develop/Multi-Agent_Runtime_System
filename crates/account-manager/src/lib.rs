@@ -14,6 +14,7 @@
 //! testable without a webview and reusable from a future headless binary.
 
 pub mod account_authority;
+pub mod account_selection;
 pub mod backup;
 pub mod error;
 pub mod fsx;
@@ -25,6 +26,7 @@ pub mod quota_cache;
 pub mod relay;
 pub mod router;
 pub mod storage;
+pub mod usage_ledger;
 
 #[cfg(test)]
 mod tests {
@@ -45,6 +47,8 @@ mod tests {
                 "grok-cli",
                 "gemini-cli",
                 "github-copilot",
+                "antigravity-cli",
+                "vibe-cli",
             ]
         );
     }

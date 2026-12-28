@@ -723,7 +723,7 @@ def _open_regular_nofollow(base_dir: pathlib.Path, parts: tuple[str, ...]) -> in
     st = os.lstat(cursor)
     if not stat.S_ISREG(st.st_mode):
         raise VerificationError(f"artifact path {'/'.join(parts)!r} is not a regular file")
-    return os.open(os.fspath(cursor), os.O_RDONLY)
+    return os.open(os.fspath(cursor), os.O_RDONLY | getattr(os, "O_BINARY", 0))
 
 
 def _sha256_fd(fd: int, *, max_bytes: int | None = None) -> tuple[str, int]:

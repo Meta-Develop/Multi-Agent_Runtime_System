@@ -13,11 +13,13 @@ vi.mock('@/lib/tauri', () => ({
   listProviders: vi.fn(),
   listRouteRules: vi.fn(),
   replaceRouteRules: vi.fn(),
+  getSelectionPolicy: vi.fn(),
 }))
 
 const mockListProviders = vi.mocked(tauri.listProviders)
 const mockListRouteRules = vi.mocked(tauri.listRouteRules)
 const mockReplaceRouteRules = vi.mocked(tauri.replaceRouteRules)
+const mockGetSelectionPolicy = vi.mocked(tauri.getSelectionPolicy)
 
 describe('RouterRules page FR-9 per-route reasoning override', () => {
   beforeEach(() => {
@@ -48,6 +50,7 @@ describe('RouterRules page FR-9 per-route reasoning override', () => {
       },
     ])
     mockReplaceRouteRules.mockResolvedValue()
+    mockGetSelectionPolicy.mockResolvedValue([])
   })
 
   afterEach(() => {
@@ -81,5 +84,41 @@ describe('RouterRules page FR-9 per-route reasoning override', () => {
         },
       ])
     })
+  })
+  it('explains usage-ranked account routing with 429 sibling failover by default', async () => {
+    render(<RouterRules />)
+
+    const note = await screen.findByText(
+      /ranks all registered Claude Code accounts by usage and reset timing, with automatic 429 failover/,
+    )
+    expect(note).toHaveTextContent('Auto:')
+    expect(
+      screen.getByText(/A rule selects a provider, not a single account/),
+    ).toBeInTheDocument()
+  })
+
+  it("respects a provider's manual pin in the routing note", async () => {
+    mockGetSelectionPolicy.mockResolvedValue([
+      {
+        providerId: 'claude-code',
+        mode: 'pinned',
+        pinnedAccountId: 'work',
+      },
+    ])
+    render(<RouterRules />)
+
+    const note = await screen.findByText(/only account "work" serves this rule/)
+    expect(note).toHaveTextContent('Pinned:')
+    expect(note).toHaveTextContent('no sibling failover')
+  })
+
+  it('keeps editing rules when the policy cannot be read', async () => {
+    mockGetSelectionPolicy.mockRejectedValue(new Error('policy unreadable'))
+    render(<RouterRules />)
+
+    expect(await screen.findByLabelText('Reasoning override')).toBeVisible()
+    expect(
+      await screen.findByText(/ranks all registered Claude Code accounts/),
+    ).toBeVisible()
   })
 })

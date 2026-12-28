@@ -716,6 +716,7 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
     let override_codex = DebugOverride {
         candidate: selection::CandidateKey {
             runtime: "codex".to_string(),
+            account_id: None,
             model: FRONTIER_PROFILE_MODEL.to_string(),
             effort: SelectorEffort::High,
         },

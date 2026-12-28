@@ -743,6 +743,7 @@ fn weekly_selector_excludes_shared_unfunded_and_already_closed_routes() {
         now,
     );
     let pool = |runtime: &str, account: &str, kind, open| RuntimePoolState {
+        account_id: None,
         runtime: runtime.to_owned(),
         admission_open: open,
         pool_reference: Some(PoolReference {

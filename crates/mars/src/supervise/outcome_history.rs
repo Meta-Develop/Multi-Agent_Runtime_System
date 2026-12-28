@@ -683,6 +683,7 @@ fn candidate_key_from_admitted_catalogs(
         for listed in &catalog.models {
             if listed.model == model && listed.supported_efforts.contains(&effort) {
                 return Some(CandidateKey {
+                    account_id: None,
                     runtime: catalog.runtime.clone(),
                     model: model.to_string(),
                     effort,
@@ -1801,6 +1802,7 @@ mod tests {
 
     fn fixture() -> AttemptOutcomeEvidence {
         let candidate = CandidateKey {
+            account_id: None,
             runtime: "codex".to_string(),
             model: "fixture-model".to_string(),
             effort: ReasoningEffort::High,
@@ -2230,6 +2232,7 @@ mod tests {
         // numeric calibration projection.
         let mut legacy_row = fixture();
         let legacy_candidate = CandidateKey {
+            account_id: None,
             runtime: "antigravity".to_string(),
             model: "gemini-4-carbon-medium".to_string(),
             effort: ReasoningEffort::Medium,
@@ -3592,6 +3595,7 @@ mod tests {
         let decision = crate::selection::select(&crate::selection::selection_test_base_input())
             .expect("fixture selector decision");
         let grok_candidate = CandidateKey {
+            account_id: None,
             runtime: "grok".to_string(),
             model: "grok-code-fast-1".to_string(),
             effort: ReasoningEffort::High,
@@ -3614,6 +3618,7 @@ mod tests {
         let decision = crate::selection::select(&crate::selection::selection_test_base_input())
             .expect("fixture selector decision");
         let codex_candidate = CandidateKey {
+            account_id: None,
             runtime: "codex".to_string(),
             model: "gpt-5.6-sol".to_string(),
             effort: ReasoningEffort::High,

@@ -1333,6 +1333,7 @@ fn finalized_artifacts_round_trip_typed_context_switch_selection_evidence() {
         .expect("worker selection event");
     let mut input = initial.provenance.normalized_input.clone();
     let previous_choice = crate::selection::CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "retired-same-run-model".to_string(),
         effort: crate::selection::ReasoningEffort::High,
@@ -1600,6 +1601,7 @@ fn finalized_artifacts_round_trip_live_four_arm_router_and_oscillation_alarm() {
         .expect("worker selection event");
     let mut input = initial.provenance.normalized_input.clone();
     input.signals.previous_choice = Some(crate::selection::CandidateKey {
+        account_id: None,
         runtime: "codex".to_string(),
         model: "gpt-6.1-sol".to_string(),
         effort: crate::selection::ReasoningEffort::High,

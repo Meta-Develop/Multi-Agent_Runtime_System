@@ -490,6 +490,7 @@ impl Cli {
             Command::Setup(command) => command.run(),
             Command::Wsl(command) => command.run(state_dir),
             Command::Session(command) => command.run(),
+            Command::Account(command) => command.run(),
         }
     }
 }
@@ -1947,6 +1948,8 @@ enum Command {
     Wsl(WslCommand),
     /// Run and operate interactive agent sessions through an execution backend (default: tmux).
     Session(SessionCommand),
+    /// Register, pin, auto-select and inspect usage of multiple provider accounts.
+    Account(AccountCommand),
 }
 
 #[derive(Debug, Args)]
@@ -8635,10 +8638,13 @@ mod peer_capacity_cli_tests {
 
 include!("cli/part2.rs");
 
+#[path = "cli_account.rs"]
+mod account_commands;
 mod darwin_vm_guest;
 mod session_commands;
 mod setup_commands;
 mod steering_commands;
+use account_commands::AccountCommand;
 use darwin_vm_guest::DarwinVmGuestArgs;
 use session_commands::SessionCommand;
 use setup_commands::{SetupCommand, WslCommand};

@@ -9,11 +9,18 @@ import type { AuthKind, ProviderDescriptor } from '@/types'
 const ACCOUNT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
 const ACCOUNT_ID_MAX_LENGTH = 128
 
+/** Providers that can import an API key from a native parent-process variable. */
+const PARENT_API_KEY_ENV: Readonly<Record<string, string>> = {
+  'gemini-cli': 'GEMINI_API_KEY',
+  'vibe-cli': 'MISTRAL_API_KEY',
+}
+
 /**
  * Adds a stored account for one adapter. The nickname is the account id.
- * OAuth adapters use the core login lifecycle. Gemini can also import
- * GEMINI_API_KEY from the native parent process. This webview never accepts
- * a secret.
+ * OAuth adapters use the core login lifecycle. Gemini and Mistral Vibe can
+ * also import GEMINI_API_KEY / MISTRAL_API_KEY from the native parent process.
+ * Every added account joins the provider's multi-account usage ranking. This
+ * webview never accepts a secret.
  */
 export default function AddAccountForm({
   provider,
@@ -33,7 +40,9 @@ export default function AddAccountForm({
   const [name, setName] = useState('')
   const [validation, setValidation] = useState<string | null>(null)
   const flow = addFlow(provider)
-  const isGemini = provider.id === 'gemini-cli'
+  const apiKeyEnv = Object.hasOwn(PARENT_API_KEY_ENV, provider.id)
+    ? (PARENT_API_KEY_ENV[provider.id] ?? null)
+    : null
   const cliLoginCommand =
     providerOnboardingGuide(provider.id)?.cliLoginCommand ?? null
 
@@ -117,7 +126,7 @@ export default function AddAccountForm({
           </p>
         </li>
       </ol>
-      {isGemini && (
+      {apiKeyEnv !== null && (
         <div className="mt-6">
           <h3 className="text-sm font-semibold tracking-tight">
             Import API key
@@ -128,9 +137,9 @@ export default function AddAccountForm({
           >
             <li className="text-ink-muted">
               Start or restart this application with{' '}
-              <code className="font-mono">GEMINI_API_KEY</code> set in the
-              native parent process. Restart again with a different source key
-              before importing another account.
+              <code className="font-mono">{apiKeyEnv}</code> set in the native
+              parent process. Restart again with a different source key before
+              importing another account.
             </li>
             <li>
               <button
@@ -192,6 +201,37 @@ function addFlow(provider: ProviderDescriptor): {
       submitLabel: `Sign in to ${provider.displayName}`,
       submitHint:
         'The browser completes Google sign-in. This window never takes a password.',
+    }
+  }
+
+  if (provider.id === 'antigravity-cli') {
+    return {
+      heading: `Sign in to ${provider.displayName}`,
+      steps: [
+        <>
+          Complete <code className="font-mono">agy login</code> in the browser
+          or terminal that opens. Each nickname gets its own isolated
+          Antigravity home, so you can register several Google accounts.
+        </>,
+      ],
+      submitLabel: `Sign in to ${provider.displayName}`,
+      submitHint:
+        'Registered accounts are ranked by verified usage and reset timing. This window never takes a password or token.',
+    }
+  }
+  if (provider.id === 'vibe-cli') {
+    return {
+      heading: `Sign in to ${provider.displayName}`,
+      steps: [
+        <>
+          Finish <code className="font-mono">vibe --setup</code> in the browser
+          or terminal that opens. Each nickname gets its own isolated Vibe home,
+          so you can register several Mistral accounts.
+        </>,
+      ],
+      submitLabel: `Sign in to ${provider.displayName}`,
+      submitHint:
+        'Registered accounts are ranked by verified usage and reset timing. This window never takes a password or token.',
     }
   }
 

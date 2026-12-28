@@ -1668,6 +1668,7 @@ fn runtime_pool_state_schema_value() -> serde_json::Value {
         ],
         "properties": {
             "runtime": {"type": "string", "minLength": 1},
+            "account_id": {"type": ["string", "null"], "minLength": 1},
             "admission_open": {"type": "boolean"},
             "pool_reference": pool_reference.clone(),
             "pool_kind": {"enum": ["subscription_included", "metered", "prepaid_credits"]},
@@ -5300,7 +5301,7 @@ pub(super) fn write_private_prompt(
 }
 
 #[cfg(test)]
-mod selection_schema_tests {
+pub(super) mod selection_schema_tests {
     use super::*;
 
     #[test]
@@ -5678,7 +5679,10 @@ mod selection_schema_tests {
                 .is_some_and(|variants| variants.iter().any(schema_accepts_null))
     }
 
-    fn schema_accepts_instance(schema: &serde_json::Value, instance: &serde_json::Value) -> bool {
+    pub(in crate::supervise) fn schema_accepts_instance(
+        schema: &serde_json::Value,
+        instance: &serde_json::Value,
+    ) -> bool {
         let Some(schema) = schema.as_object() else {
             return true;
         };
