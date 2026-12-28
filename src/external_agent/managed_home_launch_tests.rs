@@ -175,6 +175,70 @@ fn selected_non_ambient_vibe_account_stages_exactly_its_managed_home() -> Result
 }
 
 #[test]
+fn managed_vibe_home_ignores_the_operator_credential_file() -> Result<()> {
+    struct RestoreEnv(Option<std::ffi::OsString>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var(vibe::CREDENTIAL_FILE_ENV, value),
+                None => std::env::remove_var(vibe::CREDENTIAL_FILE_ENV),
+            }
+        }
+    }
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let binding = register_accounts(&data_dir, VIBE_CLI_PROVIDER_ID)?;
+    let run_id = "managed-home-vibe-credential-file-run";
+    frozen_for_run(run_id, VIBE_CLI_PROVIDER_ID, &binding, &data_dir);
+
+    let credential_file = temp.path().join("operator.env");
+    write_private(
+        &credential_file,
+        b"MISTRAL_API_KEY=synthetic-operator-api-key-0123456789\n",
+    )?;
+    let _restore = RestoreEnv(std::env::var_os(vibe::CREDENTIAL_FILE_ENV));
+    std::env::set_var(vibe::CREDENTIAL_FILE_ENV, &credential_file);
+
+    let spec = command(ExternalAgentInvocation::Vibe, temp.path())
+        .with_runtime_adapter(
+            RuntimeId::Vibe,
+            RuntimeAdapterConfig::defaults(RuntimeId::Vibe),
+        )
+        .with_agent_lifecycle(temp.path(), "worker", run_id, "task");
+    let mut root = staging_root(&temp.path().join("staging"))?;
+    let staged_output = temp.path().join("staging").join("last-message.raw");
+    let _assigned = assign_managed_launch_home_from(&spec, Some(&data_dir))?;
+    let staging = vibe::stage(&spec, &mut root, &staged_output)?;
+    assert!(staging.oidc_staged, "the managed session must win");
+    let staged = fs::read_to_string(staging.home.path().join("oidc_tokens.json"))?;
+    assert!(
+        staged.contains("token-play-"),
+        "must be the managed account"
+    );
+
+    let mut environment = BTreeMap::new();
+    environment.insert(
+        vibe::CREDENTIAL_ENV.to_string(),
+        "inherited-key".to_string(),
+    );
+    vibe::apply_environment(&staging, &mut environment)?;
+    assert!(
+        !environment.contains_key(vibe::CREDENTIAL_ENV),
+        "the operator API key must never reach a managed launch"
+    );
+    assert!(!environment.contains_key("VIBE_TEST_DISABLE_KEYRING"));
+    assert_eq!(
+        environment.get("VIBE_HOME").map(String::as_str),
+        staging.home.path().to_str()
+    );
+    staging.cleanup()?;
+    Ok(())
+}
+
+#[test]
 fn selected_non_ambient_antigravity_account_stages_exactly_its_managed_home() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let data_dir = temp.path().join("data");

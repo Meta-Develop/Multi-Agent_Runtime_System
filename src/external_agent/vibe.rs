@@ -490,6 +490,11 @@ pub(super) fn load_credential() -> Result<Option<String>> {
     if super::vibe_tests::loopback_fixture_active() {
         return Ok(Some(super::vibe_tests::LOOPBACK_FIXTURE_KEY.to_owned()));
     }
+    // A managed account home always wins: never fall back to the operator key.
+    #[cfg(unix)]
+    if assigned_account_home().is_some() {
+        return Ok(None);
+    }
     let source = match std::env::var_os(CREDENTIAL_FILE_ENV) {
         Some(source) => source,
         None => return Ok(None),
@@ -1364,15 +1369,15 @@ fn assigned_account_home() -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn load_oidc_session() -> Result<Option<VibeOidcSession>> {
-    if std::env::var_os(CREDENTIAL_FILE_ENV).is_some() {
-        return Ok(None);
-    }
     if let Some(home) = assigned_account_home() {
         // A managed account never falls back to the ambient operator session.
         #[cfg(test)]
         return load_oidc_session_from_dir(&home);
         #[cfg(not(test))]
         return oidc_refresh::load(&home);
+    }
+    if std::env::var_os(CREDENTIAL_FILE_ENV).is_some() {
+        return Ok(None);
     }
     #[cfg(test)]
     {
@@ -1802,7 +1807,13 @@ pub(super) fn apply_environment(
     staging: &VibeStaging,
     environment: &mut BTreeMap<String, String>,
 ) -> Result<()> {
-    let credential = load_credential()?;
+    // A staged OIDC session (always the managed home when one is assigned)
+    // is authoritative: the operator credential file is never consulted.
+    let credential = if staging.oidc_staged {
+        None
+    } else {
+        load_credential()?
+    };
     apply_environment_with_optional_credential(staging, environment, credential.as_deref())
 }
 
@@ -1817,6 +1828,7 @@ pub(super) fn apply_environment_with_optional_credential(
         return apply_environment_with_credential(staging, environment, credential);
     }
     if staging.oidc_staged {
+        environment.remove(CREDENTIAL_ENV);
         return apply_base_environment(staging, environment);
     }
     bail!(

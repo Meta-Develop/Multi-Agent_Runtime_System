@@ -9196,6 +9196,19 @@ fn account_observations_for_launch_runtime_all(
                 })?,
         ),
     };
+    // Managed Vibe launches require an isolated vendor home; an API-key-only
+    // account could win selection and then fail launch admission.
+    let complete: Vec<_> = if provider_id == "vibe-cli" {
+        complete
+            .into_iter()
+            .filter(|account| {
+                account.material
+                    == coding_agent_manager_lib::model::StoredAccountMaterial::VendorHome
+            })
+            .collect()
+    } else {
+        complete
+    };
     if complete.len() < 2 && scope == AccountPolicyScope::Auto {
         return legacy();
     }
