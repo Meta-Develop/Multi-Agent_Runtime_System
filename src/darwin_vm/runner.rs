@@ -326,6 +326,25 @@ impl<S: Read + Write, H: DarwinVmHypervisorControl> DarwinVmEphemeralSession<S, 
         })
     }
 
+    fn effective_freeze_now_ms(&self, caller_now_ms: Option<u64>) -> u64 {
+        let caller = caller_now_ms.unwrap_or_default();
+        let State::Frozen {
+            frozen_at_unix_secs,
+            ..
+        } = self.machine.state()
+        else {
+            return caller;
+        };
+        let Some(since) = self.frozen_since else {
+            return u64::MAX; // Fail closed if the freeze clock is missing.
+        };
+        let frozen_at_ms = frozen_at_unix_secs
+            .saturating_mul(1000)
+            .saturating_add(self.freeze_offset_ms);
+        let elapsed_ms = since.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        frozen_at_ms.saturating_add(elapsed_ms).max(caller)
+    }
+
     pub fn thaw(&mut self, freeze_nonce_hex: &str, now_ms: u64) -> Result<()> {
         ensure!(
             matches!(self.machine.state(), State::Frozen { .. }),
@@ -333,6 +352,7 @@ impl<S: Read + Write, H: DarwinVmHypervisorControl> DarwinVmEphemeralSession<S, 
         );
         self.transition(|session| {
             let start = Instant::now();
+            let now_ms = session.effective_freeze_now_ms(Some(now_ms));
             let now = now_ms.saturating_sub(session.freeze_offset_ms) / 1000;
             session.machine.request_thaw(freeze_nonce_hex, now)?;
             session.resources.helper.resume_vm()?;
@@ -352,6 +372,7 @@ impl<S: Read + Write, H: DarwinVmHypervisorControl> DarwinVmEphemeralSession<S, 
     }
 
     pub fn check_freeze_deadline(&mut self, now_ms: u64) -> Option<Class> {
+        let now_ms = self.effective_freeze_now_ms(Some(now_ms));
         if self
             .machine
             .enforce_freeze_deadline(now_ms.saturating_sub(self.freeze_offset_ms) / 1000)
@@ -376,16 +397,10 @@ impl<S: Read + Write, H: DarwinVmHypervisorControl> DarwinVmEphemeralSession<S, 
         requested_class: Class,
         now_ms: u64,
     ) -> Result<DarwinVmTeardownReceipt> {
-        if let State::Frozen {
-            frozen_at_unix_secs,
-            ..
-        } = self.machine.state()
-        {
-            let elapsed = self.frozen_since.context("missing freeze clock")?.elapsed();
+        if matches!(self.machine.state(), State::Frozen { .. }) {
+            let now_ms = self.effective_freeze_now_ms(Some(now_ms));
             let now = now_ms.saturating_sub(self.freeze_offset_ms) / 1000;
-            self.machine.enforce_freeze_deadline(
-                now.max(frozen_at_unix_secs.saturating_add(elapsed.as_secs())),
-            )?;
+            self.machine.enforce_freeze_deadline(now)?;
         }
         let mut shutdown_failed = false;
         let class = match self.machine.state() {
@@ -412,33 +427,32 @@ impl<S: Read + Write, H: DarwinVmHypervisorControl> DarwinVmEphemeralSession<S, 
         resources.reaped = true;
         let event = outcome.stopped_event.as_ref();
         let observed = Class::classify_helper_outcome(event, outcome.exit_code)?;
-        // A failed shutdown only suggests a crash. Prefer a definitive helper
-        // failure before committing the one-shot teardown class.
+        // Independent helper deadlines can race even a successful shutdown.
+        let abandoned = matches!(
+            self.machine.state(),
+            State::TearingDown {
+                class: Class::FreezeAbandoned
+            }
+        );
         if !matches!(self.machine.state(), State::TearingDown { .. }) {
             let requested = match observed {
-                Class::RuntimeTimeout
-                | Class::FreezeAbandoned
-                | Class::HelperLost
-                | Class::GuestCrash
-                    if shutdown_failed =>
-                {
-                    observed
-                }
+                Class::RuntimeTimeout | Class::FreezeAbandoned => observed,
+                Class::HelperLost | Class::GuestCrash if shutdown_failed => observed,
                 _ => class,
             };
             self.machine.begin_teardown(requested)?;
         }
-        // A successful crash stop generates SIGTERM, which the helper reports
-        // as cancellation. Normalize only for the machine's reconciliation,
-        // retaining the original event for the proof and receipt.
+        // A live helper reports SIGTERM as cancellation. A later runtime
+        // timeout also cannot supersede an already committed abandonment.
+        // Keep the original event for the proof and receipt.
         let normalized;
-        let machine_event = if class == Class::GuestCrash
+        let signalled = matches!(class, Class::GuestCrash | Class::HelperLost)
             && stop.is_ok()
-            && observed == Class::OperatorCancellation
-        {
+            && observed == Class::OperatorCancellation;
+        let machine_event = if signalled || (abandoned && observed == Class::RuntimeTimeout) {
             normalized = DarwinVmLifecycleEvent {
-                teardown_class: Some(Class::GuestCrash.as_str().into()),
-                ..event.context("missing cancellation event")?.clone()
+                teardown_class: Some(class.as_str().into()),
+                ..event.context("missing helper stop event")?.clone()
             };
             Some(&normalized)
         } else {
@@ -470,6 +484,11 @@ impl<S: Read + Write, H: DarwinVmHypervisorControl> DarwinVmEphemeralSession<S, 
             .machine
             .seal_teardown_receipt(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
         Ok(DarwinVmTeardownReceipt {
+            teardown_class: if abandoned {
+                Class::FreezeAbandoned
+            } else {
+                receipt.teardown_class
+            },
             observed_helper_class: observed,
             ..receipt
         })
@@ -631,9 +650,9 @@ mod tests {
                     event: "stopped".into(),
                     architecture: "arm64".into(),
                     network_profile: "none".into(),
-                    reason: None,
+                    reason: (class == Class::RuntimeTimeout).then(|| "max_runtime_exceeded".into()),
                     shredded_files: Some(self.shredded),
-                    teardown_class: Some(class.as_str().into()),
+                    teardown_class: (class != Class::RuntimeTimeout).then(|| class.as_str().into()),
                 }),
             })
         }
@@ -946,6 +965,62 @@ mod tests {
         assert!(session.teardown(Class::NormalExit).is_err());
         assert!(dir.path().join("seed.img").is_symlink());
         assert!(dir.path().join("seed.original").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_clock_cannot_extend_a_freeze() -> Result<()> {
+        for thaw in [true, false] {
+            let dir = directory()?;
+            let log = Log::default();
+            let helper = Helper::new(&log, Some(Class::RuntimeTimeout));
+            let mut session = establish(dir.path(), helper, true, &"b".repeat(64))?;
+            let nonce = "d".repeat(64);
+            session.freeze(nonce.clone(), 1_000)?;
+            session.frozen_since = Instant::now().checked_sub(std::time::Duration::from_secs(6));
+            if thaw {
+                assert!(session.thaw(&nonce, 2_000).is_err());
+            }
+            assert_eq!(
+                session.check_freeze_deadline(2_000),
+                Some(Class::FreezeAbandoned)
+            );
+            assert_eq!(*log.borrow(), [Action::Pause]);
+            let receipt = session.teardown(Class::OperatorCancellation)?;
+            assert_eq!(receipt.teardown_class, Class::FreezeAbandoned);
+            assert_eq!(receipt.observed_helper_class, Class::RuntimeTimeout);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn independent_helper_deadlines_win_teardown_races() -> Result<()> {
+        for requested in [Class::OperatorCancellation, Class::NormalExit] {
+            for observed in [Class::RuntimeTimeout, Class::FreezeAbandoned] {
+                let dir = directory()?;
+                let helper = Helper::new(&Log::default(), Some(observed));
+                let session = establish(dir.path(), helper, true, &"b".repeat(64))?;
+                let receipt = session.teardown(requested)?;
+                assert_eq!(receipt.teardown_class, observed);
+                assert_eq!(receipt.observed_helper_class, observed);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn helper_lost_stop_preserves_sigterm_observation() -> Result<()> {
+        let dir = directory()?;
+        let log = Log::default();
+        let helper = Helper::new(&log, Some(Class::OperatorCancellation));
+        let session = establish(dir.path(), helper, true, &"b".repeat(64))?;
+        let receipt = session.teardown(Class::HelperLost)?;
+        assert_eq!(
+            *log.borrow(),
+            [Action::Stop(Class::HelperLost), Action::Wait]
+        );
+        assert_eq!(receipt.teardown_class, Class::HelperLost);
+        assert_eq!(receipt.observed_helper_class, Class::OperatorCancellation);
         Ok(())
     }
 
