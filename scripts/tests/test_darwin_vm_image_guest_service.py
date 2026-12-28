@@ -23,21 +23,6 @@ SYSTEMD_CREDENTIAL_LIMIT = 1024 * 1024
 STAGED_SEED_LIMIT = 255 * 4096
 
 
-def _find_gnu_dd() -> "str | None":
-    """The shipped script needs GNU dd (`iflag=nofollow`); BSD dd lacks it."""
-    for name in ("dd", "gdd"):
-        path = shutil.which(name)
-        if path is None:
-            continue
-        version = subprocess.run([path, "--version"], capture_output=True, text=True)
-        if version.returncode == 0 and "coreutils" in version.stdout:
-            return path
-    return None
-
-
-GNU_DD = _find_gnu_dd() if os.name == "posix" else None
-
-
 class DarwinVmImageGuestServiceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.text = IMAGE_NIX.read_text(encoding="utf-8")
@@ -110,25 +95,29 @@ class DarwinVmImageGuestServiceTests(unittest.TestCase):
     def test_seed_script_verifies_device_and_never_follows_links(self) -> None:
         script = self._heredoc(SEED_SCRIPT)
         for check in (
-            '[ ! -L "$node" ]',
-            '[ -b "$node" ]',
-            "stat -c '%t:%T' \"$node\"",
+            '[ ! -L "$dev" ]',
+            '[ -b "$dev" ]',
+            "[ -b /proc/self/fd/3 ]",
+            "stat -c '%d:%i' \"$dev\"",
+            "stat -L -c '%d:%i' /proc/self/fd/3",
+            "stat -L -c '%t:%T' /proc/self/fd/3",
+            '[ "$node_id" = "$fd_id" ]',
             '[ "$actual_dev" = "$(cat "$sys_dev/dev")" ]',
             '[ "$(cat "$sys_dev/ro")" = 1 ]',
             '[ "$(cat "$sys_dev_block/$actual_dev/ro")" = 1 ]',
         ):
             self.assertIn(check, script)
-        # Every open of the device node is atomic O_NOFOLLOW.
-        opens = [line for line in script.splitlines() if 'if="$node"' in line]
-        self.assertEqual(len(opens), 2)
-        for line in opens:
-            self.assertIn("iflag=nofollow", line)
-        self.assertNotIn('< "$node"', script)
-        # Identity is verified before the first read and again after the copy.
-        calls = [m.start() for m in re.finditer(r"^\s*verify_node$", script, re.MULTILINE)]
-        self.assertEqual(len(calls), 2)
-        self.assertLess(calls[0], script.index('if="$node"'))
-        self.assertGreater(calls[1], script.index('of="$partial"'))
+        # The node is opened exactly once; every read comes from that fd.
+        self.assertEqual(script.count('< "$dev"'), 1)
+        self.assertEqual(script.count('exec 3< "$dev"'), 1)
+        self.assertNotIn('if="$dev"', script)
+        probe = script.index("dd bs=1 count=8 <&3")
+        copy = script.index('head -c 1044473 <&3 >> "$partial"')
+        verify = re.search(r"^\s*verify_fd$", script, re.MULTILINE)
+        self.assertIsNotNone(verify)
+        self.assertLess(script.index('exec 3< "$dev"'), verify.start())
+        self.assertLess(verify.start(), probe)
+        self.assertLess(probe, copy)
         self.assertIn("MARS_SEED_SYS_DEV_BLOCK:-/sys/dev/block}", script)
         # The test-only waiver must never be set by any shipped unit.
         self.assertNotIn("MARS_SEED_", "\n".join(self._unit("mars-guest-seed.service")))
@@ -166,7 +155,6 @@ class DarwinVmImageGuestServiceTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "posix", "POSIX shell behavioral tests require a POSIX host")
 @unittest.skipIf(shutil.which("bash") is None, "bash not available")
-@unittest.skipIf(os.name == "posix" and GNU_DD is None, "GNU dd not available")
 class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
     """Execute the exact stage-seed-disk script against fixture directories."""
 
@@ -185,32 +173,53 @@ class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
         for directory in (self.sys_block, self.dev, self.run_dir, self.sys_dev_block, stub_bin):
             directory.mkdir()
 
-        (stub_bin / "dd").symlink_to(GNU_DD)
-
-        # Unprivileged fixtures have no device numbers, so stub `stat`: it
-        # identifies the node by inode (without following links) and reports
-        # that file's fixture major:minor. If the swap marker exists, it then
-        # replaces the node with a symlink to simulate a check/open race.
-        self.swap = root / "swap-to-symlink"
+        # Unprivileged fixtures have no device numbers, so stub `stat`. A path
+        # is inspected without following links; /proc/self/fd/3 is answered by
+        # fstat on the descriptor the stub really inherited, with that inode's
+        # fixture major:minor. Optional hooks replace the node on disk before
+        # the lstat (open-time race) or once fd 3 is being verified.
+        self.swap_before_lstat = root / "swap-before-lstat"
+        self.swap_after_verify = root / "swap-after-verify"
         self.numbers = root / "dev-numbers"
         self.numbers.write_text("")
         stub = stub_bin / "stat"
         stub.write_text(
             f"#!{sys.executable}\n"
-            "import os, sys\n"
-            "assert sys.argv[1:3] == ['-c', '%t:%T'] and len(sys.argv) == 4, sys.argv\n"
-            "node = sys.argv[3]\n"
-            "inode = str(os.lstat(node).st_ino)\n"
-            f"for line in open({str(self.numbers)!r}):\n"
-            "    key, value = line.split()\n"
-            "    if key == inode:\n"
-            "        print(value)\n"
-            "        break\n"
-            "else:\n"
-            "    sys.exit('unknown inode')\n"
-            f"if os.path.exists({str(self.swap)!r}):\n"
-            "    os.rename(node, node + '.moved')\n"
-            "    os.symlink(node + '.moved', node)\n",
+            + textwrap.dedent(
+                f"""\
+                import os, sys
+
+                def swap(marker):
+                    if not os.path.exists(marker):
+                        return
+                    with open(marker) as handle:
+                        node, replacement = handle.read().split()
+                    os.rename(node, node + ".moved")
+                    os.rename(replacement, node)
+                    os.remove(marker)
+
+                args = sys.argv[1:]
+                if args[:2] == ["-c", "%d:%i"] and len(args) == 3:
+                    swap({str(self.swap_before_lstat)!r})
+                    info = os.lstat(args[2])
+                    print(f"{{info.st_dev}}:{{info.st_ino}}")
+                    sys.exit(0)
+                assert args[:2] == ["-L", "-c"] and args[3:] == ["/proc/self/fd/3"], args
+                info = os.fstat(3)
+                if args[2] == "%d:%i":
+                    print(f"{{info.st_dev}}:{{info.st_ino}}")
+                    sys.exit(0)
+                assert args[2] == "%t:%T", args
+                swap({str(self.swap_after_verify)!r})
+                with open({str(self.numbers)!r}) as handle:
+                    for line in handle:
+                        key, value = line.split()
+                        if key == str(info.st_ino):
+                            print(value)
+                            sys.exit(0)
+                sys.exit("unknown inode")
+                """
+            ),
             encoding="utf-8",
         )
         stub.chmod(0o755)
@@ -318,10 +327,37 @@ class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
                 (self.dev / "vdb").write_bytes(self._seed(size))
                 self._assert_nothing_published("exceeds 1020 KiB")
 
-    def test_symlink_swapped_in_after_checks_is_not_followed(self) -> None:
+    def _arm_swap(self, marker: pathlib.Path, symlink: bool) -> None:
+        """Make the stat stub replace vdb with different seed bytes."""
+        other = self.dev / "other"
+        other.write_bytes(self.MAGIC + b"\x11" * 100)
+        replacement = other
+        if symlink:
+            replacement = self.dev / "link"
+            replacement.symlink_to(other)
+        marker.write_text(f"{self.dev / 'vdb'} {replacement}\n")
+
+    def test_descriptor_and_node_identity_mismatch_fails_closed(self) -> None:
         self._disk("vdb", self._seed())
-        self.swap.touch()
-        self._assert_nothing_published("without following links")
+        self._arm_swap(self.swap_before_lstat, symlink=False)
+        self._assert_nothing_published("does not match device node")
+        self.assertFalse(self.swap_before_lstat.exists())
+
+    def test_symlink_race_at_open_time_fails_closed(self) -> None:
+        self._disk("vdb", self._seed())
+        self._arm_swap(self.swap_before_lstat, symlink=True)
+        self._assert_nothing_published("does not match device node")
+        self.assertFalse(self.swap_before_lstat.exists())
+
+    def test_staged_bytes_come_from_the_verified_descriptor(self) -> None:
+        for symlink in (False, True):
+            with self.subTest(symlink=symlink):
+                self.setUp()
+                self._disk("vdb", self._seed())
+                self._arm_swap(self.swap_after_verify, symlink)
+                self._assert_published(self._seed())
+                self.assertFalse(self.swap_after_verify.exists())
+                self.assertNotEqual((self.dev / "vdb").read_bytes(), self._seed())
 
     def test_symlinked_device_node_fails_closed(self) -> None:
         self._disk("vdb", self._seed())
