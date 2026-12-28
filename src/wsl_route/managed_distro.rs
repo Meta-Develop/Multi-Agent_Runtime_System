@@ -343,23 +343,31 @@ impl ManagedDistroInventory {
         } else {
             std::iter::once(first).chain(lines).collect()
         };
-        // Reject noncanonical version tokens (such as `02`), which would
-        // misalign column slicing in the shared parser.
-        let valid_version_tokens = data_lines.iter().all(|row| {
-            row.split_whitespace().next_back().is_some_and(|token| {
+        // Reject noncanonical version tokens (such as `02`) and malformed state
+        // columns (such as extra numeric columns in `mars-runtime  Stopped  2  2`).
+        let valid_rows = data_lines.iter().all(|row| {
+            let mut tokens = row.split_whitespace().rev();
+            let valid_version = tokens.next().is_some_and(|token| {
                 token
                     .parse::<u8>()
                     .ok()
                     .is_some_and(|version| version > 0 && version.to_string() == token)
-            })
+            });
+            let valid_state = tokens
+                .next()
+                .is_some_and(|state| !state.is_empty() && state.chars().all(char::is_alphabetic));
+            valid_version && valid_state
         });
-        if !valid_version_tokens {
+        if !valid_rows {
             return Err(invalid());
         }
         let row_count = data_lines.len();
         let installed =
             distributions(output).map_err(ManagedDistroError::InvalidDistributionList)?;
-        if installed.is_empty() || installed.len() != row_count {
+        if installed.is_empty()
+            || installed.len() != row_count
+            || installed.iter().any(|distro| distro.name.contains("  "))
+        {
             return Err(invalid());
         }
         Self::from_distributions(installed)
@@ -1276,6 +1284,10 @@ mod tests {
         .is_err());
         assert!(ManagedDistroInventory::from_wsl_list(
             "  NAME   STATE   VERSION\n  mars-runtime  Stopped  02\n"
+        )
+        .is_err());
+        assert!(ManagedDistroInventory::from_wsl_list(
+            "  NAME   STATE   VERSION\n  mars-runtime  Stopped  2  2\n"
         )
         .is_err());
     }
