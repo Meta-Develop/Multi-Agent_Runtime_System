@@ -28,6 +28,17 @@ pub static HOST_PROVIDER_SECRET_ENV_VARS: &[&str] = &[
     "AZURE_OPENAI_API_KEY",
     "OPENROUTER_API_KEY",
     "GOOGLE_APPLICATION_CREDENTIALS",
+    "MARS_VIBE_CREDENTIAL_FILE",
+    "GROK_AUTH_PATH",
+    "MARS_GROK_AUTH_PATH",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    "GROK_HOME",
+    "GEMINI_CLI_HOME",
+    "CURSOR_CONFIG_DIR",
+    "DSH_HOME",
+    "VIBE_HOME",
 ];
 
 const BASE_URL_VARS: &[&str] = &[
@@ -56,6 +67,9 @@ pub fn scrub_wslenv_value(raw_wslenv: &str) -> String {
         .join(":")
 }
 
+/// Pass only a minimal guest-scoped base map, never the raw host process environment.
+/// Install the returned pairs inside the guest scope (e.g. `systemd-run --user --scope`).
+/// Setting Windows `WSLENV` alone is insufficient.
 /// The returned values include a live ephemeral token. Never log the map.
 pub fn merge_guest_relay_env(
     base_env: &BTreeMap<String, String>,
@@ -147,6 +161,7 @@ impl Binding {
         let provider = config.provider;
         let server = CredentialRelayServer::start_loopback(config, transport)?;
         let guest_base_url = format!("http://{ip}:{}", server.local_addr().port());
+        validate_guest_relay_base_url(&guest_base_url)?;
         let env = server.guest_env(&guest_base_url)?;
         Ok(Self {
             provider,
@@ -185,6 +200,9 @@ impl WslRelaySession {
         &self.0.env
     }
 
+    /// Pass only a minimal guest-scoped base map, never the raw host process environment.
+    /// Install the returned pairs inside the guest scope (e.g. `systemd-run --user --scope`).
+    /// Setting Windows `WSLENV` alone is insufficient.
     pub fn sanitized_scope_env(
         &self,
         base_env: &BTreeMap<String, String>,
@@ -341,7 +359,7 @@ mod tests {
             Mock,
         )
         .unwrap();
-        let base = BTreeMap::from([
+        let mut base = BTreeMap::from([
             ("CODEX_ACCESS_TOKEN".into(), "host-codex-secret".into()),
             ("DEEPSEEK_API_KEY".into(), "host-deepseek-secret".into()),
             ("MISTRAL_API_KEY".into(), "host-mistral-secret".into()),
@@ -357,6 +375,27 @@ mod tests {
                 "CODEX_ACCESS_TOKEN/u:GOOGLE_APPLICATION_CREDENTIALS/p:KEEP/l".into(),
             ),
         ]);
+        let host_paths = [
+            "MARS_VIBE_CREDENTIAL_FILE",
+            "GROK_AUTH_PATH",
+            "MARS_GROK_AUTH_PATH",
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+            "GROK_HOME",
+            "GEMINI_CLI_HOME",
+            "CURSOR_CONFIG_DIR",
+            "DSH_HOME",
+            "VIBE_HOME",
+        ];
+        for key in host_paths {
+            assert_eq!(
+                scrub_wslenv_value(&format!("KEEP/l:{key}/p:{key}/u")),
+                "KEEP/l",
+                "leaked {key} through WSLENV"
+            );
+            base.insert(key.into(), "host-path".into());
+        }
         let merged = session.sanitized_scope_env(&base);
         session.shutdown();
         for key in [
@@ -367,7 +406,10 @@ mod tests {
             "AZURE_OPENAI_API_KEY",
             "OPENROUTER_API_KEY",
             "GOOGLE_APPLICATION_CREDENTIALS",
-        ] {
+        ]
+        .into_iter()
+        .chain(host_paths)
+        {
             assert!(!merged.contains_key(key), "leaked {key}");
         }
         assert_eq!(merged.get("WSLENV").map(String::as_str), Some("KEEP/l"));
