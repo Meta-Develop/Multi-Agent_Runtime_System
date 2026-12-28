@@ -1086,4 +1086,9 @@ The implementation landed via `--no-ff` merge `77de3ec2` (tip `99296343`).
 - Cursor lane of #693 — Live managed writable qualification remains pending.
   Legacy Gemini CLI remains discontinued and frozen per `0505c683`.
 - Native Darwin writable containment — Refused (`MacOsHasNoReviewedProfile`); no change in this pass.
-- Embedded Darwin VM Phase 5v-e — Guest `AF_VSOCK` agent, seed-disk reader, cgroup/firewall runtime enforcement, host vsock bridge, production Developer ID signing/notarization, and live signed guest VM qualification remain open.
+- Embedded Darwin VM Phase 5v-e — Deferred as optional future work outside P0
+  delivery and release gates. The macOS P0 plan uses Lima with automated desktop
+  onboarding, VM provisioning and a host credential and proxy relay. The embedded
+  guest `AF_VSOCK` agent, seed-disk reader, cgroup/firewall runtime enforcement,
+  host vsock bridge, production Developer ID signing/notarization and live signed
+  guest VM qualification remain open.
