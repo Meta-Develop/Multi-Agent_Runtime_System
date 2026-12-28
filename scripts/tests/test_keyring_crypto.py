@@ -89,7 +89,7 @@ class KeyringCryptoTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(CHECK.main(), 0)
         self.assertEqual([call.args[1] for call in check.call_args_list],
-                         [Path("Cargo.toml"), Path("account-manager/src-tauri/Cargo.toml")])
+                         [Path("Cargo.toml"), Path("apps/desktop/src-tauri/Cargo.toml")])
 
     def test_policy_failure_blocks_the_shared_gate(self):
         with patch.object(CHECK, "check_policies", side_effect=ValueError("no ignores")):
@@ -107,7 +107,7 @@ class KeyringCryptoTests(unittest.TestCase):
     def test_cargo_graph_includes_all_targets_and_default_features(self):
         with patch.object(CHECK.subprocess, "run") as run:
             run.return_value.stdout = ENCRYPTED
-            CHECK.check_workspace(ROOT, Path("account-manager/src-tauri/Cargo.toml"))
+            CHECK.check_workspace(ROOT, Path("apps/desktop/src-tauri/Cargo.toml"))
         command = run.call_args.args[0]
         self.assertEqual(command[command.index("--target") + 1], "all")
         self.assertEqual(command[command.index("--edges") + 1], "normal,build,dev")

@@ -3,7 +3,7 @@
 Status: prepared; `grok-4.6` / `low` eligibility and live acceptance are unknown.
 Follow the [shared preparation and evidence contract](README.md) and the
 [managed Grok prerequisites](../OPERATOR_QUICKSTART.md#grok-runtime).
-The [fixture](../../examples/supervise/qualification-grok-lower-effort.json)
+The [fixture](../examples/supervise/qualification-grok-lower-effort.json)
 assigns one substantive ledger repair to a terminal Worker and keeps
 supervision, all independent review, acceptance and publication on qualified
 control roles. It requests canonical `low`, standard headless streaming JSON,
@@ -30,7 +30,7 @@ The retained Grok CLI 1.0.60 streaming-json terminal exposes model labels as
 The protocol exposes no served-effort field. Native usage evidence therefore records
 `served_identity.observed_effort: null` explicitly. Model suffixes, the requested
 `--reasoning-effort`, configuration and text/tool content cannot fill that gap.
-The field-name-only [receipt projection](../../tests/fixtures/runtime_adapter/grok/headless-cli-1.0.60-identity.json)
+The field-name-only [receipt projection](../../crates/mars/tests/fixtures/runtime_adapter/grok/headless-cli-1.0.60-identity.json)
 pins this observation without retaining conversation content.
 
 Model matching uses only two explicit label pairs: `grok-4.6` / `grok-4.6-build`
@@ -77,7 +77,7 @@ snapshot adds no eligible rows; both documented prior refusals remain.
 Offline validation (does not evaluate those account/prior gates):
 
 ```bash
-fixture=examples/supervise/qualification-grok-lower-effort.json
+fixture=docs/examples/supervise/qualification-grok-lower-effort.json
 sha256sum "$fixture" > "$OUT/fixture-sha256.txt"
 "$mars" run --dry-run "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
 ```
@@ -117,7 +117,7 @@ the opaque proof bound to exact executable, account, cwd, output/schema,
 permissions, headless protocol and native-delegation denial; complete native
 whole-invocation usage; genuine command/read/edit/check observations; and a
 valid terminal WorkerReport. Only
-`examples/supervise/qualification-data/test_grok_ledger.py` may change. Independent
+`docs/examples/supervise/qualification-data/test_grok_ledger.py` may change. Independent
 reviewers must check admission, cumulative usage, replay and unknown-usage
 behavior, inspect the candidate manifest/diff, and independently accept or reject. All default
 lenses, final control authority and exact owned-process quiescence remain required.
@@ -126,7 +126,7 @@ The independent reviewer runs the recognized test target against the actual
 candidate and checks that existing test bodies and signatures are preserved:
 
 ```bash
-python3 -B -m unittest discover -s examples/supervise/qualification-data -p test_grok_ledger.py -v
+python3 -B -m unittest discover -s docs/examples/supervise/qualification-data -p test_grok_ledger.py -v
 git diff --check
 ```
 

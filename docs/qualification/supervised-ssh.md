@@ -251,7 +251,7 @@ An authority operator can use the local observer executable to stage
 independently verified final allowance units for a claimed SSH attempt.
 
 ```sh
-cargo install --locked --path . --bin peer-quota-observer
+cargo install --locked --path crates/mars --bin peer-quota-observer
 peer-quota-observer "$authority_directory" "$authority_id" "$generation" \
   "$account_id" "$requesting_host_id" "$attempt_sha256" \
   --verified-final-actual-units "$actual_units"

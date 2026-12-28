@@ -569,7 +569,7 @@ def strict_json(path):
 
 
 # Each validator returns a copy in the field order of the Rust structs in
-# src/machine_global.rs, so that the payload checksum can be recomputed.
+# crates/mars/src/machine_global.rs, so that the payload checksum can be recomputed.
 def record(value, fields):
     require(type(value) is dict and set(value) == set(fields), "schema-fields")
     return {name: check(value[name]) for name, check in fields.items()}
@@ -650,7 +650,7 @@ def operation(value):
         "purge_after_epoch_seconds": number,
         "targets": lambda v: sequence(v, target)})
     # The resumable prefixes of validate_retention_phases in
-    # src/machine_global.rs; an interrupted "planned" target is also refused.
+    # crates/mars/src/machine_global.rs; an interrupted "planned" target is also refused.
     codes = {"quarantined": "q", "restored": "r", "purged": "p", "planned": "-"}
     phases = "".join(codes[item["state"]] for item in checked["targets"])
     require(re.fullmatch(r"(?:r*|p*)q*", phases), "target-state-order")
@@ -673,7 +673,7 @@ def payload(value):
 
 
 def stable_checksum(data):
-    """Same digest as stable_checksum in src/safe_state.rs."""
+    """Same digest as stable_checksum in crates/mars/src/safe_state.rs."""
     first, second, mask = 0xcbf29ce484222325, 0x84222325cbf29ce4, 2 ** 64 - 1
     for byte in data:
         first = ((first ^ byte) * 0x100000001b3) & mask
@@ -1684,7 +1684,7 @@ Executed on `2026-12-26` against MARS `0.4.0` at commit `ba441f1a56aa022f1a34ef9
 ### Embedded Linux micro-VM offline preflight and qualification boundary (Phase 5v-a)
 
 - Native (unbridged) `mars doctor` on macOS — reached when no Option A Lima
-  `mars-linux` bridge (`src/macos_vm_bridge.rs`) is active or when
+  `mars-linux` bridge (`crates/mars/src/macos_vm_bridge.rs`) is active or when
   `MARS_MACOS_NO_VM_BRIDGE=1` is set — stays strictly offline and read-only. It
   adds only the optional `storage.observations.macos_route.embedded_vm`
   observation via in-process `sysctlbyname`, root-to-target ancestry-checked
@@ -1696,7 +1696,7 @@ Executed on `2026-12-26` against MARS `0.4.0` at commit `ba441f1a56aa022f1a34ef9
   storage checks, the 24-line text layout, native `platform=FAIL`, and the
   failing exit status remain unchanged. (When `limactl` and a configured
   `mars-linux` VM exist and `MARS_MACOS_NO_VM_BRIDGE` is unset, `mars doctor`
-  routes through `src/macos_vm_bridge.rs` to execute the guest Linux
+  routes through `crates/mars/src/macos_vm_bridge.rs` to execute the guest Linux
   `mars doctor` inside Lima instead of emitting the native macOS report.)
 - Qualification and production authorities stay cryptographically separated:
   qualification permits and receipts use the `Qualification` Ed25519 trust root

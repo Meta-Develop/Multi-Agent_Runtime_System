@@ -1,4 +1,6 @@
 import re
+import shutil
+import subprocess
 import tomllib
 import unittest
 from pathlib import Path
@@ -14,7 +16,9 @@ HELPER_VERSION_RE = re.compile(r'^\s*private\s+let\s+helperVersion\s*=\s*"([^"]+
 
 
 def read_root_package_version() -> str:
-    with (REPOSITORY_ROOT / "Cargo.toml").open("rb") as manifest_file:
+    with (REPOSITORY_ROOT / "crates" / "mars" / "Cargo.toml").open(
+        "rb"
+    ) as manifest_file:
         manifest = tomllib.load(manifest_file)
     return manifest["package"]["version"]
 
@@ -89,6 +93,41 @@ class VersionConsistencyTests(unittest.TestCase):
             bool(headings & accepted),
             f"RELEASE_NOTES.md must contain a `## {version}` section (found headings: {sorted(headings)})",
         )
+
+    def test_crate_license_and_notice_match_root(self) -> None:
+        for name in ("LICENSE", "NOTICE"):
+            crate_file = REPOSITORY_ROOT / "crates" / "mars" / name
+            self.assertTrue(crate_file.is_file() and not crate_file.is_symlink(), name)
+            self.assertEqual(
+                crate_file.read_bytes(),
+                (REPOSITORY_ROOT / name).read_bytes(),
+                f"crates/mars/{name} must be byte-identical to root {name}",
+            )
+        with (REPOSITORY_ROOT / "crates" / "mars" / "Cargo.toml").open("rb") as f:
+            pkg = tomllib.load(f)["package"]
+        self.assertEqual(pkg.get("readme"), "../../README.md")
+        excludes = set(pkg.get("exclude", []))
+        self.assertTrue(excludes.isdisjoint({"LICENSE", "NOTICE", "README.md"}))
+
+    @unittest.skipIf(shutil.which("cargo") is None, "cargo is not installed")
+    def test_cargo_package_lists_license_and_notice(self) -> None:
+        result = subprocess.run(
+            [
+                "cargo", "package", "--list", "--locked", "--offline",
+                "-p", "multi-agent-runtime-system",
+                "--no-default-features", "--allow-dirty",
+            ],
+            cwd=REPOSITORY_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0 and "you're using offline mode (--offline)" in result.stderr:
+            self.skipTest("cargo registry cache is unavailable offline")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        listed = set(result.stdout.split())
+        for name in ("LICENSE", "NOTICE", "README.md"):
+            self.assertIn(name, listed)
 
 
 if __name__ == "__main__":

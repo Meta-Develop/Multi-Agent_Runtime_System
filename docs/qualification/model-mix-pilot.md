@@ -19,9 +19,9 @@ fixture covers the ordinary-task stratum.
 The substantive task repairs the committed ledger fixture's admission,
 monotonic observation and idempotent settlement behavior while preserving its
 tests. The caller plan is
-[`model-mix-pilot-plan.json`](../../examples/supervise/model-mix-pilot-plan.json);
+[`model-mix-pilot-plan.json`](../examples/supervise/model-mix-pilot-plan.json);
 the comparison declaration is
-[`model-mix-pilot-manifest.json`](../../examples/supervise/model-mix-pilot-manifest.json).
+[`model-mix-pilot-manifest.json`](../examples/supervise/model-mix-pilot-manifest.json).
 The manifest's `worker_runtime` sets the runtime of the single direct Worker.
 When every arm omits `worker_runtime`, the effective caller plan supplies the
 assignment runtime, with the parent runtime as the default. An inherited
@@ -38,8 +38,8 @@ can differ between arms.
 With the accepted executable and this checkout, validate offline:
 
 ```bash
-"$mars" evaluation experiment examples/supervise/model-mix-pilot-manifest.json \
-  --validate-only --provider-plan examples/supervise/model-mix-pilot-plan.json --json
+"$mars" evaluation experiment docs/examples/supervise/model-mix-pilot-manifest.json \
+  --validate-only --provider-plan docs/examples/supervise/model-mix-pilot-plan.json --json
 ```
 
 This command calls no provider, needs no account, creates no run and establishes
@@ -78,7 +78,7 @@ for the frozen executables, including standard Grok 4.6 and 4.7 at `xhigh` over
 `headless_streaming_json`, and verify account and capacity admission under the
 applicable provider contract. Copy the caller plan
 outside the evaluated repository. Complete the existing
-[`operator-pricing.template.json`](../../examples/supervise/operator-pricing.template.json)
+[`operator-pricing.template.json`](../examples/supervise/operator-pricing.template.json)
 mechanism in that operator-owned plan. Supply `pricing_plan_id`, exact account,
 model and plan scopes for both runtimes, contract ID, revision, effective and
 expiry dates, source and the normalized price-map digest. Use contract rates

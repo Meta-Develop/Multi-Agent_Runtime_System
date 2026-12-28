@@ -23,7 +23,7 @@
       forEachSystem = lib.genAttrs systems;
       supplyChainPins =
         builtins.fromTOML (builtins.readFile ./scripts/ci/supply_chain_pins.toml);
-      cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+      cargoToml = builtins.fromTOML (builtins.readFile ./crates/mars/Cargo.toml);
 
       # The package fileset has no `.git`, so identity comes from the flake.
       marsSourceIdentity =
@@ -53,20 +53,21 @@
 
       # Headless CAM crate (`coding-agent-manager`). Omit the desktop
       # shell, Node tree, and desktop-only lockfile.
-      camHeadlessLibSrc = ./account-manager/core;
+      camHeadlessLibSrc = ./crates/account-manager;
 
       marsSrc = lib.fileset.toSource {
         root = ./.;
         fileset = lib.fileset.unions [
           ./.cargo
-          ./benches
-          ./build.rs
           ./Cargo.lock
           ./Cargo.toml
           ./flake.nix
           ./flake.lock
           ./rust-toolchain.toml
-          ./src
+          ./crates/mars/Cargo.toml
+          ./crates/mars/benches
+          ./crates/mars/build.rs
+          ./crates/mars/src
           camHeadlessLibSrc
         ];
       };
@@ -213,7 +214,7 @@
             test ! -L "$out/source-manifest.json"
             cmp "${sourceManifest}" "$out/source-manifest.json"
             cmp "$out/source-manifest.json" "$out/share/mars/source-manifest.json"
-            ${pkgs.python3}/bin/python3 - "$out" "${marsSrc}/src/bin/mars.rs" "${marsSrc}/account-manager/core/src/bin/grok_setup.rs" "${marsSrc}/account-manager/core/src/bin/codex_setup.rs" <<'PY'
+            ${pkgs.python3}/bin/python3 - "$out" "${marsSrc}/crates/mars/src/bin/mars.rs" "${marsSrc}/crates/account-manager/src/bin/grok_setup.rs" "${marsSrc}/crates/account-manager/src/bin/codex_setup.rs" <<'PY'
             import hashlib
             import json
             import pathlib
@@ -286,7 +287,7 @@
 
           # Strip/patchelf must finish before binding the installed native image.
           postFixup = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-            ${pkgs.python3}/bin/python3 - "$out" "${marsSrc}/src/bin/mars.rs" "${marsSrc}/account-manager/core/src/bin/grok_setup.rs" "${marsSrc}/account-manager/core/src/bin/codex_setup.rs" <<'PY'
+            ${pkgs.python3}/bin/python3 - "$out" "${marsSrc}/crates/mars/src/bin/mars.rs" "${marsSrc}/crates/account-manager/src/bin/grok_setup.rs" "${marsSrc}/crates/account-manager/src/bin/codex_setup.rs" <<'PY'
             import hashlib
             import json
             import pathlib
