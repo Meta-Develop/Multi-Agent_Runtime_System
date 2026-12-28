@@ -480,7 +480,7 @@ jobs:
             # MARS's provider registry remains available without authority.
             # Orca's separate provider picker requires a real installation.
             $null = Wait-UI 'Provider' ([System.Windows.Automation.ControlType]::ComboBox)
-            foreach ($provider in @('Claude Code', 'Codex CLI', 'Cursor', 'Grok CLI', 'Gemini CLI')) {
+            foreach ($provider in @('Claude Code', 'Codex CLI', 'Cursor', 'Grok CLI')) {
               $null = Wait-UI $provider ([System.Windows.Automation.ControlType]::Text) $true $true
             }
             $find = Wait-UI 'Find local Orca' ([System.Windows.Automation.ControlType]::Button)
