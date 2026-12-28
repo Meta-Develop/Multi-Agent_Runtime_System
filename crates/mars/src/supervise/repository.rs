@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::ensure;
 
 pub(super) fn planned_claim_releases(
     store: &SyncStore,
@@ -437,4 +438,48 @@ pub(super) fn union_paths(left: &[PathBuf], right: &[PathBuf]) -> Vec<PathBuf> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+/// Materialize a reviewed tree as the parent of the implementation worktrees.
+pub(super) fn materialize_contract_base(
+    repo: &Path,
+    primary_head: Oid,
+    parent: Oid,
+    expected_tree: Oid,
+    patch: &[u8],
+) -> Result<Oid> {
+    let repo = crate::git_repository::open(repo)?;
+    ensure!(
+        repo.head()?.peel_to_commit()?.id() == primary_head,
+        "primary HEAD moved before the contract freeze"
+    );
+    let parent = repo.find_commit(parent)?;
+    let base = parent.tree()?;
+    let tree_id = if patch.is_empty() {
+        base.id()
+    } else {
+        let diff = git2::Diff::from_buffer(patch)?;
+        repo.apply_to_tree(&base, &diff, None)?
+            .write_tree_to(&repo)?
+    };
+    ensure!(
+        tree_id == expected_tree,
+        "frozen contract patch does not reconstruct the accepted tree"
+    );
+    let tree = repo.find_tree(tree_id)?;
+    let signature = git2::Signature::new(
+        "Contract Freeze",
+        "contract-freeze@localhost",
+        &parent.time(),
+    )?;
+    // Managed lane branches retain this commit. There is no separate ref to
+    // coordinate with run-lane retirement or to leak if the supervisor stops.
+    Ok(repo.commit(
+        None,
+        &signature,
+        &signature,
+        "Freeze accepted contract wave",
+        &tree,
+        &[&parent],
+    )?)
 }

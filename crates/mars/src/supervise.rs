@@ -308,6 +308,7 @@ pub(crate) use follow_up_lease::{
     FollowUpLeaseClaimTimingOverride,
 };
 
+pub(crate) mod contract_first;
 mod repository;
 pub(crate) use repository::repository_dirty_paths;
 use repository::*;
@@ -2336,6 +2337,7 @@ struct LoadedSupervisorPlan {
 struct AssignmentMetadata {
     /// Constructed only by the parent experiment entrypoint, never parsed from a plan.
     parent_validation: Option<held_out::ParentValidationAuthority>,
+    contract_check_assignments: BTreeSet<String>,
     workers: BTreeMap<(String, String), WorkerAssignmentMetadata>,
     reasoning_efforts: BTreeMap<String, ReasoningEffort>,
     source_inputs:
@@ -2423,6 +2425,7 @@ impl From<BTreeMap<(String, String), WorkerAssignmentMetadata>> for AssignmentMe
         Self {
             workers,
             parent_validation: None,
+            contract_check_assignments: BTreeSet::new(),
             reasoning_efforts: BTreeMap::new(),
             source_inputs: BTreeMap::new(),
             authored_independent_checks: BTreeMap::new(),
@@ -2435,6 +2438,8 @@ impl From<BTreeMap<(String, String), WorkerAssignmentMetadata>> for AssignmentMe
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct SupervisorPlanMetadata {
+    contract_first: Option<Box<contract_first::ContractFirst>>,
+    contract_semantic_hints: Vec<crate::merge_semantic::ContractDependencyHint>,
     shard_manifest: Option<Box<crate::sharding::ShardManifest>>,
     bounded_code_change: Option<bounded_change::Contract>,
     operator_pricing: Option<operator_pricing::FrozenOperatorPricing>,
@@ -4944,6 +4949,10 @@ enum ChildAttemptCorrection {
 enum SupervisorWorktreeCreation<'a> {
     Bound(&'a RepositoryCleanlinessCapability),
     BoundSourceHead(&'a RepositoryCleanlinessCapability, Oid),
+    ContractWave(
+        &'a RepositoryCleanlinessCapability,
+        &'a contract_first::WaveExecution<'a>,
+    ),
     Snapshot(&'a crate::worktree::PrimaryBaseSnapshotRecord, Oid),
     ExistingOnly,
     PrimaryWorktree,
@@ -4996,7 +5005,15 @@ impl<'a> SupervisorWorktreeCreation<'a> {
     fn expected_source_head(self) -> Option<Oid> {
         match self {
             Self::Snapshot(_, base) => Some(base),
+            Self::ContractWave(_, wave) => Some(wave.base),
             _ => self.expected_inbox_pr_source_head(),
+        }
+    }
+
+    fn contract_wave(self) -> Option<&'a contract_first::WaveExecution<'a>> {
+        match self {
+            Self::ContractWave(_, wave) => Some(wave),
+            _ => None,
         }
     }
 

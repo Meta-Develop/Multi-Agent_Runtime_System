@@ -1,5 +1,6 @@
 use super::depth_record::GoalSpecRoleRouting;
 use super::*;
+use anyhow::ensure;
 
 /// Opt into a snapshot for one fresh, verified managed supervisor or Autopilot
 /// launch. The request is scoped to the named repository and run.
@@ -796,6 +797,13 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec(
             return Ok(loaded);
         }
     }
+    if let Some(mut document) = planning::contract_first_goal_document(spec)? {
+        document["task"] = json!(combined_goal_spec(goal, spec));
+        if let Some(task_file) = task_file {
+            document["task_file"] = serde_json::to_value(task_file)?;
+        }
+        return parse_supervisor_plan_with_consultant_in_repo(&document.to_string(), Some(repo));
+    }
     let mut proposal = planning::propose_task_decomposition(repo, goal, spec)
         .context("failed to decompose goal/spec into repository workstreams")?;
     narrow_proposal_assignments_for_goal(&mut proposal, goal, spec);
@@ -1353,6 +1361,8 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
         assignments,
     };
     let metadata = SupervisorPlanMetadata {
+        contract_first: None,
+        contract_semantic_hints: Vec::new(),
         shard_manifest: None,
         bounded_code_change: None,
         operator_pricing: None,
@@ -4865,6 +4875,8 @@ pub(super) fn supervisor_plan_and_consultant_from_provider_session(
         assignments,
     };
     let metadata = SupervisorPlanMetadata {
+        contract_first: None,
+        contract_semantic_hints: Vec::new(),
         shard_manifest: None,
         bounded_code_change: None,
         operator_pricing: None,
@@ -5813,7 +5825,28 @@ fn parse_supervisor_plan_with_effective_transform(
     let (mut plan, plan_metadata) = validate_supervisor_plan_in_repo(plan, plan_metadata, repo)?;
     bind_assignment_role_categories(&mut plan);
     validate_task_routing_assessment_binding(&plan, &plan_metadata)?;
-    let assignment_metadata = assignment_metadata_from_plan_value(&value, &plan)?;
+    let mut assignment_metadata = assignment_metadata_from_plan_value(&value, &plan)?;
+    if let Some(contract) = &plan_metadata.contract_first {
+        ensure!(
+            plan.assignments.iter().all(|assignment| {
+                assignment_metadata
+                    .executor(&assignment.id, None)
+                    .ssh_target()
+                    .is_none()
+                    && assignment_metadata
+                        .direct_mechanical_duty(&assignment.id)
+                        .is_none()
+            }),
+            "contract_first requires local, non-mechanical assignments"
+        );
+        assignment_metadata.contract_check_assignments.extend(
+            contract
+                .parallel_impl_wave
+                .keys()
+                .cloned()
+                .chain(std::iter::once(contract.contract_wave.clone())),
+        );
+    }
     validate_authored_check_metadata(&plan, &assignment_metadata)?;
     super::sharded_exploration::validate_assignment_metadata(&assignment_metadata, &plan_metadata)?;
     bounded_change::validate_plan(repo, &plan, plan_metadata.bounded_code_change.as_ref())?;
@@ -6074,6 +6107,11 @@ fn supervisor_plan_metadata_from_value(
         .and_then(Value::as_array)
         .context("supervisor plan assignments must be an array")?;
     let mut metadata = SupervisorPlanMetadata {
+        contract_first: value
+            .get("contract_first")
+            .map(|wave| serde_json::from_value(wave.clone()))
+            .transpose()
+            .context("invalid contract_first plan")?,
         shard_manifest: super::sharded_exploration::parse_manifest(value.get("shard_manifest"))?,
         bounded_code_change: value
             .get("bounded_code_change")
@@ -6097,6 +6135,10 @@ fn supervisor_plan_metadata_from_value(
         normal_intake_decision,
         ..SupervisorPlanMetadata::default()
     };
+    ensure!(
+        metadata.contract_first.is_none() || metadata.shard_manifest.is_none(),
+        "contract_first and shard_manifest are mutually exclusive"
+    );
     bind_live_router_config(metadata.router.clone());
     collect_assignment_plan_metadata(
         raw_assignments,
@@ -6122,6 +6164,36 @@ fn supervisor_plan_metadata_from_value(
         metadata.assignment_schedule = supplied_schedule;
     }
     Ok(metadata)
+}
+
+#[cfg(test)]
+#[test]
+fn sharded_plan_rejects_contract_first_waves() -> Result<()> {
+    let (repo, _) = crate::sharding::tests::fixture(&[("a.txt", "a")])?;
+    let goal = json!({
+        "kind": "sharded_exploration",
+        "task": "Inventory public interfaces",
+        "role": "researcher",
+    });
+    let (_, document) =
+        supervisor_plan_and_document_from_goal_spec(repo.path(), "", &goal.to_string())?;
+    let mut document = document.into_value();
+    document["contract_first"] = json!({
+        "contract_wave": "freeze",
+        "frozen_contract_paths": ["contract.txt"],
+        "contract_checks": [["/usr/bin/true"]],
+        "parallel_impl_wave": {
+            "producer": [["/usr/bin/true"]],
+            "consumer": [["/usr/bin/true"]],
+        },
+    });
+    let error = parse_supervisor_plan_with_consultant(&document.to_string())
+        .err()
+        .context("mixed-mode plan must fail validation")?;
+    assert!(error
+        .to_string()
+        .contains("contract_first and shard_manifest are mutually exclusive"));
+    Ok(())
 }
 
 fn validate_frozen_routing_policy(
@@ -6773,6 +6845,13 @@ fn supervisor_plan_value_with_depth_evidence(
     let mut value =
         serde_json::to_value(plan).context("failed to serialize normalized supervisor plan")?;
     operator_pricing::write_plan_value(&mut value, plan, plan_metadata)?;
+    if let Some(contract) = &plan_metadata.contract_first {
+        value["contract_first"] = serde_json::to_value(contract)?;
+        if contract.discover_semantic_contracts {
+            value["contract_semantic_hints"] =
+                serde_json::to_value(&plan_metadata.contract_semantic_hints)?;
+        }
+    }
     let assignments = value
         .get_mut("assignments")
         .and_then(Value::as_array_mut)
@@ -8588,6 +8667,8 @@ pub(super) fn evidence_only_reaudit_plan_from_source(
     let mut fragments_by_assignment = BTreeMap::new();
     fragments_by_assignment.insert(assignment_id.clone(), fragments.clone());
     let plan_metadata = SupervisorPlanMetadata {
+        contract_first: None,
+        contract_semantic_hints: Vec::new(),
         shard_manifest: None,
         bounded_code_change: source_loaded.plan_metadata.bounded_code_change.clone(),
         operator_pricing: source_loaded.plan_metadata.operator_pricing.clone(),

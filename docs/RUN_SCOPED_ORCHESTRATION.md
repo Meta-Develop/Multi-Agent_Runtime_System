@@ -82,9 +82,121 @@ Relying on prompt-level rules to tidy up temporary branches leaves stale worktre
 | **Phase 3.5** | `AwaitingHuman` operator inspection, authenticated decision recording (`mars supervise resolve-escalation`), same-run continuation (`mars supervise resume --continue-approved`), and selector-linked conservative cost headroom projection for dynamic O1 waves. | Implemented and validated on Linux (delegated systemd user scope on `mars-linux`) plus cross-platform unit tests on macOS. Preserves frozen executable allowlist, archived operator prior data, cumulative run-budget ledger, and non-publishable simulation boundaries across pause/resume waves. |
 | **Phase 4** | Authenticated write-once `assignments/plan-revision-<N>.json` artifacts (`PlanRevisionArtifact`) written at every live dynamic O1 admission site and verified post-run indexing of dynamic O1 assignment IDs in `merge --source-run-id` and `evidence_only_reaudit`. | Implemented and validated: pure-logic path/shape/artifact validation runs on macOS and Linux; authenticated `ArtifactRunWriter`/`ArtifactRunReader` persistence, `merge --source-run-id`, `evidence_only_reaudit`, and live multi-wave / `AwaitingHuman` resume E2E tests are verified on Linux (including delegated systemd user scope on `mars-linux`), as `safe_state` temp scavenging for authenticated artifact writes is Linux-only. Preserves initial `assignments/supervisor-plan.json` digest immutability and fails closed run-wide on missing, out-of-order, colliding, non-canonical, out-of-shape, or unindexed revision artifacts. |
 
+## Contract-first parallel implementation
+
+Use a contract-first plan when disjoint implementation lanes depend on a
+shared interface, schema, or behavior. Independent tasks keep ordinary
+single-wave scheduling. A contract-first plan uses a clean primary checkout,
+one writable terminal Worker to freeze the contract, and at least two local
+terminal Workers with disjoint implementation scopes. The freeze assignment
+appears first and its assigned paths equal the frozen paths.
+
+Add the following section and corresponding assignments to a supervisor
+plan. For `mars supervise plan --from-goal <FILE>`, place the JSON plan object
+inside a fenced `mars-contract-first` block in the goal document. Prose outside
+that block remains part of the goal.
+
+```json
+{
+  "max_depth": 2,
+  "max_child_assignments": 4,
+  "assignments": [
+    {
+      "id": "freeze",
+      "role": "worker",
+      "role_category": "non_delegating_terminal_worker",
+      "phase": "execution",
+      "task": "Define the wire schema and its executable contract.",
+      "assigned_paths": ["schema/wire.json", "tests/check-wire.py"]
+    },
+    {
+      "id": "producer",
+      "role": "worker",
+      "role_category": "non_delegating_terminal_worker",
+      "phase": "execution",
+      "task": "Implement the producer against the frozen wire schema.",
+      "assigned_paths": ["src/producer.py"]
+    },
+    {
+      "id": "consumer",
+      "role": "worker",
+      "role_category": "non_delegating_terminal_worker",
+      "phase": "execution",
+      "task": "Implement the consumer against the frozen wire schema.",
+      "assigned_paths": ["src/consumer.py"]
+    }
+  ],
+  "contract_first": {
+    "contract_wave": "freeze",
+    "frozen_contract_paths": ["schema/wire.json", "tests/check-wire.py"],
+    "contract_checks": [["/usr/bin/python3", "tests/check-wire.py", "schema"]],
+    "parallel_impl_wave": {
+      "producer": [["/usr/bin/python3", "tests/check-wire.py", "producer"]],
+      "consumer": [["/usr/bin/python3", "tests/check-wire.py", "consumer"]]
+    }
+  }
+}
+```
+
+Checks are argv lists run by the supervisor in each lane's isolated checkout.
+Use commands that can run offline, with the worktree read-only and temporary
+build output directed to the supplied private scratch environment. The command
+must exit successfully and the candidate must stay identical across the checks.
+The executable gate requires the Linux isolated workspace profile.
+An implementation check may invoke a frozen workspace executable or one of
+`true`, `false`, `test`, `cmp`, `grep`, `cat`, or `wc` from the system.
+When using `sh`, `bash`, or `python3`, pass the frozen script as the first
+operand. The supervisor checks both the declared path and its resolved target
+before running the command.
+
+Once the freeze assignment passes its checks and independent review, the
+supervisor builds an exact commit from its authenticated patch and tree receipt.
+Each implementation worktree starts at that commit and runs within the
+configured concurrency limit. A fresh run uses fresh assignment IDs or
+retired worktree names. The scheduler rejects
+overlapping claims on frozen paths, including claims on a containing directory.
+Candidate verification checks the actual diff against the same base and
+rejects changes to frozen paths before acceptance.
+
+Optional `discover_semantic_contracts: true` adds `contract_semantic_hints`
+to the rendered plan. Resolved Rust imports can suggest a shared file or a
+direct dependency from one lane to another. Hints require review before any
+change to the declared plan. Unsupported languages continue with the declared
+paths and checks.
+
+A lane may request a revision by emitting a blocking `architecture_conflict`
+or `scope_expansion` escalation naming the affected frozen paths. The review
+of these requests uses the existing `resolve-escalation` and `resume
+--continue-approved` workflow. Leave one assignment slot for the resulting O2
+revision. The approved revision runs in isolation against the original frozen
+base and reruns the freeze checks. A reviewed revision writes a refreeze
+receipt and supersedes the earlier implementation lanes. The resumed run
+reports that implementation remains incomplete.
+
+If there is an accepted revision, preview its worktree directly and integrate
+its candidate through the ordinary reviewed merge workflow. Use
+`frozen_contract_paths` as the preview scope
+because the diff against the original primary includes both the initial
+freeze and the revision. Start a fresh contract-first run from the updated
+primary with fresh assignment IDs or retired worktree names.
+Refreeze receipts record evidence and are not inputs to subsequent runs.
+
+For a run without a revision, integrate the accepted freeze assignment first
+using the ordinary reviewed merge workflow. Then preview each implementation
+lane with its own claimed paths. Preview checks the integrated contract and lane scope
+against the frozen tree and projects only that lane's changes onto the current
+primary HEAD. If the contract or a lane's touched paths have drifted, preview
+requires fresh work against the changed base.
+
+Freeze and refreeze receipts record commit IDs without creating Git refs.
+The original freeze remains reachable while worktree branches point to it.
+Once it is unreachable, Git garbage collection may remove it. Resume verifies
+that the original freeze is still present and fails closed if it is missing.
+
 ## Repository-wide read-only exploration
 
-Use a typed goal file to select deterministic sharding.
+Use a typed goal file to select deterministic sharding. A supervisor plan
+can declare either a shard manifest or contract-first waves.
 
 ```json
 {

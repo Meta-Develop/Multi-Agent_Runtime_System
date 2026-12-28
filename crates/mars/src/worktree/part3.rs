@@ -7043,6 +7043,7 @@ fn capture_managed_worktree_binding(
         branch_created_by_mars,
         base_oid: base_oid.to_string(),
         created_branch_oid: created_branch_oid.to_string(),
+        frozen_contract: None,
         created_branch_ref_stamp,
         created_branch_reflog_first_line,
         created_at_unix_nanos: None,

@@ -1667,7 +1667,8 @@ fn initialize_supervisor_selection_with_task_binding(
     let automatic = plan.role_models.is_empty();
     // Resolve reachable execution roles and mandatory control gates. An unused
     // role preference cannot veto a bounded direct Worker assignment.
-    let roles = required_selector_roles(plan);
+    let contract_revision = assignment_shapes.contract_revision;
+    let roles = required_selector_roles_with_contract_revision(plan, contract_revision);
     if runtime == SupervisorRuntime::Cursor
         && advertised.cursor.is_none()
         && account_observation.is_none()
@@ -1686,6 +1687,7 @@ fn initialize_supervisor_selection_with_task_binding(
             selection_preflight::FrozenSupervisorSelectionInputs {
                 schema_version: 1,
                 plan_sha256: selection_preflight::plan_digest(plan)?,
+                contract_revision,
                 roles: BTreeMap::new(),
                 unavailable: roles
                     .iter()
@@ -1715,6 +1717,7 @@ fn initialize_supervisor_selection_with_task_binding(
     let mut frozen_inputs = selection_preflight::FrozenSupervisorSelectionInputs {
         schema_version: 1,
         plan_sha256: selection_preflight::plan_digest(plan)?,
+        contract_revision,
         roles: BTreeMap::new(),
         unavailable: BTreeMap::new(),
     };
@@ -1840,6 +1843,12 @@ fn initialize_supervisor_selection_with_task_binding(
                 &mut input,
                 quota_context.is_some(),
             );
+            if contract_revision && role == AgentRole::ChildOrchestrator {
+                enforce_unmanaged_child_orchestrator_launch_selection(
+                    &mut input,
+                    quota_context.is_some(),
+                );
+            }
             if role == AgentRole::Researcher && assignment_shapes.has_any_researcher_source_inputs()
             {
                 enforce_source_input_capable_researcher_selection(
@@ -3120,6 +3129,18 @@ fn required_selector_roles(plan: &SupervisorPlan) -> Vec<AgentRole> {
         }
     }
     roles.into_iter().collect()
+}
+
+fn required_selector_roles_with_contract_revision(
+    plan: &SupervisorPlan,
+    contract_revision: bool,
+) -> Vec<AgentRole> {
+    let mut roles = required_selector_roles(plan);
+    if contract_revision && !roles.contains(&AgentRole::ChildOrchestrator) {
+        roles.push(AgentRole::ChildOrchestrator);
+        roles.sort_unstable();
+    }
+    roles
 }
 
 #[cfg(test)]
@@ -9914,6 +9935,7 @@ pub(super) mod tests {
         Ok(selection_preflight::FrozenSupervisorSelectionInputs {
             schema_version: 1,
             plan_sha256: selection_preflight::plan_digest(plan)?,
+            contract_revision: false,
             roles,
             unavailable: BTreeMap::new(),
         })
@@ -17627,6 +17649,7 @@ pub(super) mod tests {
         let snapshot = selection_preflight::FrozenSupervisorSelectionInputs {
             schema_version: 1,
             plan_sha256: selection_preflight::plan_digest(&plan)?,
+            contract_revision: false,
             roles,
             unavailable: BTreeMap::new(),
         };

@@ -1,0 +1,102 @@
+{
+  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/contract-freeze-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "assignment_id": {
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._-]+$",
+      "type": "string"
+    },
+    "candidate_binding": {
+      "additionalProperties": false,
+      "properties": {
+        "agent_head": {
+          "pattern": "^[0-9a-f]{40}$",
+          "type": "string"
+        },
+        "agent_id": {
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._-]+$",
+          "type": "string"
+        },
+        "diff_oid": {
+          "pattern": "^[0-9a-f]{40}$",
+          "type": "string"
+        },
+        "merge_base": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{40}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "primary_head": {
+          "pattern": "^[0-9a-f]{40}$",
+          "type": "string"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "version",
+        "agent_id",
+        "primary_head",
+        "agent_head",
+        "merge_base",
+        "diff_oid"
+      ],
+      "type": "object"
+    },
+    "candidate_tree": {
+      "pattern": "^[0-9a-f]{40}$",
+      "type": "string"
+    },
+    "frozen_base": {
+      "pattern": "^[0-9a-f]{40}$",
+      "type": "string"
+    },
+    "frozen_contract_paths": {
+      "items": {
+        "maxLength": 4096,
+        "minLength": 1,
+        "not": {
+          "pattern": "(^|[\\\\/])\\.\\.([\\\\/]|$)"
+        },
+        "pattern": "^([A-Za-z]($|[^:\\u0000-\\u001F])|[^A-Za-z\\\\/\\u0000-\\u001F])[^\\u0000-\\u001F]*$",
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+    },
+    "primary_head": {
+      "pattern": "^[0-9a-f]{40}$",
+      "type": "string"
+    },
+    "source_base": {
+      "pattern": "^[0-9a-f]{40}$",
+      "type": "string"
+    },
+    "version": {
+      "const": 1
+    }
+  },
+  "required": [
+    "version",
+    "assignment_id",
+    "primary_head",
+    "source_base",
+    "frozen_base",
+    "candidate_tree",
+    "candidate_binding",
+    "frozen_contract_paths"
+  ],
+  "title": "Authenticated contract freeze receipt",
+  "type": "object"
+}

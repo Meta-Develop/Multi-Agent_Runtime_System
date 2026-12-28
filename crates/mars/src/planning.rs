@@ -5768,6 +5768,33 @@ fn collapse_covered_paths(paths: BTreeSet<PathBuf>) -> Vec<PathBuf> {
     collapsed
 }
 
+/// Read an explicitly authored two-wave plan from a goal document. Ordinary
+/// prose follows repository decomposition without introducing a serial wave.
+pub(crate) fn contract_first_goal_document(spec: &str) -> Result<Option<serde_json::Value>> {
+    const START: &str = "```mars-contract-first";
+    let mut lines = spec.lines();
+    if lines.by_ref().all(|line| line.trim() != START) {
+        return Ok(None);
+    }
+    let mut block = String::new();
+    for line in lines.by_ref() {
+        if line.trim() == "```" {
+            let value: serde_json::Value = serde_json::from_str(&block)
+                .context("invalid JSON in mars-contract-first goal section")?;
+            if !value.is_object() || value.get("contract_first").is_none() {
+                bail!("mars-contract-first goal section requires a contract_first plan object");
+            }
+            if lines.any(|line| line.trim() == START) {
+                bail!("goal document contains multiple mars-contract-first sections");
+            }
+            return Ok(Some(value));
+        }
+        block.push_str(line);
+        block.push('\n');
+    }
+    bail!("mars-contract-first goal section is missing its closing fence")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

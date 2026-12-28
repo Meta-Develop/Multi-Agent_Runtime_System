@@ -11,6 +11,7 @@ pub(in crate::supervise) struct AssignmentSelectionShapes {
     nested_worker_parents: BTreeSet<String>,
     nested_workers_by_parent: BTreeMap<String, BTreeSet<String>>,
     researcher_source_input_assignments: BTreeSet<String>,
+    pub(in crate::supervise) contract_revision: bool,
     schedule: Vec<AssignmentScheduleEntry>,
 }
 
@@ -91,6 +92,7 @@ impl AssignmentSelectionShapes {
             nested_worker_parents,
             nested_workers_by_parent,
             researcher_source_input_assignments: BTreeSet::new(),
+            contract_revision: false,
             schedule: schedule.to_vec(),
         })
     }

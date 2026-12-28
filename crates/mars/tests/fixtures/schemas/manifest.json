@@ -199,6 +199,30 @@
       ]
     },
     {
+      "schema": "contract-first-v1.schema.json",
+      "valid": [
+        "contract-first-v1.valid.json"
+      ],
+      "invalid": [
+        {
+          "path": "contract-first-v1.invalid.json",
+          "expected_error": "$.parallel_impl_wave: minProperties"
+        }
+      ]
+    },
+    {
+      "schema": "contract-freeze-v1.schema.json",
+      "valid": [
+        "contract-freeze-v1.valid.json"
+      ],
+      "invalid": [
+        {
+          "path": "contract-freeze-v1.invalid.json",
+          "expected_error": "$.frozen_base: pattern"
+        }
+      ]
+    },
+    {
       "schema": "operator-pricing-plan-v1.schema.json",
       "valid": [
         "operator-pricing-plan-v1.valid.json",

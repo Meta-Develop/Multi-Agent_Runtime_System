@@ -543,6 +543,22 @@ pub(super) fn validate_supervisor_plan_in_repo(
         }
     }
     validate_generated_follow_up_plan(&plan, &mut metadata)?;
+    contract_first::validate(&plan, &mut metadata)?;
+    if let Some((contract, repo)) = metadata
+        .contract_first
+        .as_ref()
+        .filter(|config| config.discover_semantic_contracts)
+        .zip(repo)
+    {
+        let lanes = plan
+            .assignments
+            .iter()
+            .filter(|assignment| contract.parallel_impl_wave.contains_key(&assignment.id))
+            .map(|assignment| (assignment.id.clone(), assignment.assigned_paths.clone()))
+            .collect();
+        metadata.contract_semantic_hints =
+            crate::semantic_coord::suggest_contract_paths(repo, &lanes);
+    }
     validate_orchestrator_assignment_collisions(
         &plan.assignments,
         &metadata.assignment_schedule,
