@@ -1,5 +1,9 @@
 mod normalize;
 mod server;
+mod topology;
+
+pub use topology::Projection;
+use topology::{RunTopologySnapshot, RunsResponse};
 
 use std::{
     collections::BTreeMap,
@@ -25,10 +29,13 @@ pub struct ScopeServeOptions {
     pub repositories: Vec<PathBuf>,
     pub workspace: Option<PathBuf>,
     pub bind: String,
+    pub include_task_previews: bool,
 }
 
 #[derive(Debug)]
 struct ScanningDataSource {
+    repositories: Vec<RepositoryTarget>,
+    projection: Projection,
     state: Mutex<ScanningDataSourceState>,
 }
 
@@ -37,16 +44,20 @@ struct ScanningDataSourceState {
     cache: CachedScope,
     projects: Option<Value>,
     projects_dirty: bool,
+    projects_refresh_after: Option<Instant>,
     refresh_after: Option<Instant>,
 }
 
 impl ScanningDataSource {
-    fn new(repositories: Vec<RepositoryTarget>) -> Self {
+    fn new(repositories: Vec<RepositoryTarget>, projection: Projection) -> Self {
         Self {
+            repositories: repositories.clone(),
+            projection,
             state: Mutex::new(ScanningDataSourceState {
                 cache: CachedScope::new(repositories),
                 projects: None,
                 projects_dirty: false,
+                projects_refresh_after: None,
                 refresh_after: None,
             }),
         }
@@ -83,11 +94,19 @@ impl ScopeDataSource for ScanningDataSource {
     fn projects(&self) -> Result<Value> {
         let mut state = self.state()?;
         state.refresh_if_due()?;
-        if state.projects_dirty || state.projects.is_none() {
+        if state.projects_dirty
+            || state
+                .projects_refresh_after
+                .is_none_or(|after| Instant::now() >= after)
+        {
+            // Lifecycle also depends on sidecars and process state that do not
+            // invalidate the event cache.
+            state.cache.refresh_lifecycles()?;
             let projects = serde_json::to_value(state.cache.snapshot()?)
                 .context("failed to serialize Scope projects")?;
             state.projects = Some(projects);
             state.projects_dirty = false;
+            state.projects_refresh_after = Some(Instant::now() + CACHE_REFRESH_INTERVAL);
         }
         state
             .projects
@@ -110,6 +129,13 @@ impl ScopeDataSource for ScanningDataSource {
             .map(<[NormalizedEvent]>::to_vec))
     }
 
+    fn topology(&self, repo: &str, family: &str, run: &str) -> Result<Option<RunTopologySnapshot>> {
+        let Some(target) = self.repositories.iter().find(|target| target.id == repo) else {
+            return Ok(None);
+        };
+        topology::topology(target, Some(family), run, self.projection, None)
+    }
+
     fn stream_events(
         &self,
         filter: &StreamFilter,
@@ -125,8 +151,41 @@ impl ScopeDataSource for ScanningDataSource {
 pub fn serve(options: ScopeServeOptions) -> Result<()> {
     server::validate_loopback_bind(&options.bind)?;
     let repositories = resolve_repositories(&options)?;
-    let source: Arc<dyn ScopeDataSource> = Arc::new(ScanningDataSource::new(repositories));
+    let projection = if options.include_task_previews {
+        Projection::Local
+    } else {
+        Projection::Workbench
+    };
+    let source: Arc<dyn ScopeDataSource> =
+        Arc::new(ScanningDataSource::new(repositories, projection));
     server::bind_and_serve(&options.bind, source)
+}
+
+pub(crate) fn runs(repo: &Path) -> Result<RunsResponse> {
+    Ok(topology::list_runs(&explicit_repository(repo)?))
+}
+
+pub(crate) fn run_topology(
+    repo: &Path,
+    family: Option<&str>,
+    run: &str,
+    projection: Projection,
+    max_nodes: Option<usize>,
+) -> Result<RunTopologySnapshot> {
+    topology::topology(
+        &explicit_repository(repo)?,
+        family,
+        run,
+        projection,
+        max_nodes,
+    )?
+    .with_context(|| format!("Scope run '{run}' not found"))
+}
+
+fn explicit_repository(path: &Path) -> Result<RepositoryTarget> {
+    let path = canonical_repository_path(path)?;
+    let id = explicit_repository_id(&path);
+    Ok(RepositoryTarget { id, path })
 }
 
 fn resolve_repositories(options: &ScopeServeOptions) -> Result<Vec<RepositoryTarget>> {
@@ -159,13 +218,11 @@ fn resolve_repositories(options: &ScopeServeOptions) -> Result<Vec<RepositoryTar
     }
 
     for path in explicit_paths {
-        let path = canonical_repository_path(&path)?;
-        let id = explicit_repository_id(&path);
         insert_repository_target(
             &mut targets,
             &mut ids,
             &mut paths,
-            RepositoryTarget { id, path },
+            explicit_repository(&path)?,
         )?;
     }
 
@@ -253,7 +310,7 @@ fn insert_repository_target(
 mod tests {
     use std::{
         fs,
-        io::{Read, Write},
+        io::{BufRead, BufReader, Read, Write},
         net::{SocketAddr, TcpListener, TcpStream},
         sync::{
             atomic::{AtomicBool, Ordering},
@@ -273,6 +330,7 @@ mod tests {
             repositories,
             workspace,
             bind: "127.0.0.1:0".to_string(),
+            include_task_previews: false,
         }
     }
 
@@ -392,7 +450,7 @@ mod tests {
         fs::write(&journal, first_event).expect("fixture journal");
 
         let targets = resolve_repositories(&options(vec![repo], None)).expect("fixture target");
-        let source = ScanningDataSource::new(targets);
+        let source = ScanningDataSource::new(targets, Projection::Workbench);
         let mut state = source.state().expect("source state");
         assert!(state.refresh_if_due().expect("initial refresh"));
 
@@ -431,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn events_refresh_preserves_projects_invalidation() {
+    fn projects_refresh_tracks_event_invalidation_and_sidecar_lifecycle() {
         let temp = TempDir::new().expect("tempdir");
         let repo = temp.path().join("fixture-repo");
         let first_journal = repo.join(".mars/o2/runs/run-1/events/orchestration.jsonl");
@@ -448,7 +506,7 @@ mod tests {
 
         let targets =
             resolve_repositories(&options(vec![repo.clone()], None)).expect("fixture target");
-        let source = ScanningDataSource::new(targets);
+        let source = ScanningDataSource::new(targets, Projection::Workbench);
         let initial_projects = source.projects().expect("initial projects");
         assert_eq!(
             initial_projects["projects"][0]["runs"]
@@ -483,6 +541,31 @@ mod tests {
                 .map(Vec::len),
             Some(2)
         );
+
+        let pause = first_journal
+            .parent()
+            .and_then(Path::parent)
+            .expect("run directory")
+            .join("pause");
+        fs::create_dir(&pause).expect("pause directory");
+        fs::write(
+            pause.join("awaiting-human-state-r0.json"),
+            r#"{"run_id":"run-1"}"#,
+        )
+        .expect("pause sidecar");
+        source.state().expect("source state").projects_refresh_after = None;
+        let projects = source.projects().expect("projects after sidecar change");
+        let http_run = projects["projects"][0]["runs"]
+            .as_array()
+            .and_then(|runs| runs.iter().find(|run| run["run"] == "run-1"))
+            .expect("HTTP run");
+        let cli_runs = serde_json::to_value(runs(&repo).expect("CLI runs")).expect("CLI runs JSON");
+        let cli_run = cli_runs["runs"]
+            .as_array()
+            .and_then(|runs| runs.iter().find(|run| run["run"] == "run-1"))
+            .expect("CLI run");
+        assert_eq!(http_run["lifecycle"], "awaiting_human");
+        assert_eq!(http_run["lifecycle"], cli_run["lifecycle"]);
     }
 
     #[test]
@@ -507,7 +590,8 @@ mod tests {
 
         let scope_options = options(vec![repo], None);
         let targets = resolve_repositories(&scope_options).expect("fixture target");
-        let source: Arc<dyn ScopeDataSource> = Arc::new(ScanningDataSource::new(targets));
+        let source: Arc<dyn ScopeDataSource> =
+            Arc::new(ScanningDataSource::new(targets, Projection::Workbench));
         let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral listener");
         let address = listener.local_addr().expect("listener address");
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -523,6 +607,7 @@ mod tests {
         assert_eq!(project["id"], "fixture-repo");
         assert_eq!(project["runs"][0]["family"], "o2");
         assert_eq!(project["runs"][0]["run"], "run-1");
+        assert_eq!(project["runs"][0]["lifecycle"], "running");
         assert_eq!(project["runs"][0]["final_report_exists"], false);
         assert_eq!(project["runs"][0]["observed_coordination_depth"], 2);
         assert!(project["runs"][0].get("events").is_none());
@@ -581,6 +666,149 @@ mod tests {
             .join()
             .expect("join fixture server")
             .expect("serve fixture repository");
+    }
+
+    #[test]
+    fn serves_redacted_topology_and_streams_sidecars_without_advancing_event_cursor() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo = temp.path().join("topology-fixture");
+        let run = repo.join(".mars/o2/runs/run-1");
+        let journal = run.join("events/orchestration.jsonl");
+        let plan = run.join("assignments/supervisor-plan.json");
+        for file in [&journal, &plan] {
+            fs::create_dir_all(file.parent().expect("fixture directory"))
+                .expect("create directory");
+        }
+        let first_event = json!({"ts":"2026-12-29T12:00:00Z","repo":"topology-fixture",
+            "run":"run-1","node":"run-1","parent":null,"role":"supervisor","kind":"spawn","payload":{}});
+        fs::write(&journal, format!("{first_event}\n")).expect("journal");
+        fs::write(&plan, r#"{"task":"private fixture task","assignments":[]}"#).expect("plan");
+
+        let targets = resolve_repositories(&options(vec![repo], None)).expect("target");
+        let local = ScanningDataSource::new(targets.clone(), Projection::Local);
+        let local_topology = local
+            .topology("topology-fixture", "o2", "run-1")
+            .expect("local")
+            .expect("snapshot");
+        assert_eq!(
+            serde_json::to_value(local_topology).expect("JSON")["root_task_summary"],
+            "private fixture task"
+        );
+        let source: Arc<dyn ScopeDataSource> =
+            Arc::new(ScanningDataSource::new(targets, Projection::Workbench));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral listener");
+        let address = listener.local_addr().expect("listener address");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_shutdown = Arc::clone(&shutdown);
+        let server =
+            thread::spawn(move || server::serve_listener(listener, source, server_shutdown));
+
+        let response = http_get(address, "/api/runs/topology-fixture/o2/run-1/topology");
+        assert!(response.starts_with("HTTP/1.1 200"));
+        let topology: Value = serde_json::from_str(http_body(&response)).expect("topology JSON");
+        assert_eq!(topology["projection"], "workbench");
+        assert!(topology["root_task_summary"].is_null());
+        assert!(
+            http_get(address, "/api/runs/topology-fixture/o2/missing/topology")
+                .starts_with("HTTP/1.1 404")
+        );
+        assert!(
+            http_get(address, "/api/stream?repo=topology-fixture&topology=1")
+                .starts_with("HTTP/1.1 400")
+        );
+
+        let mut stream = TcpStream::connect(address).expect("connect SSE");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("SSE timeout");
+        stream.write_all(b"GET /api/stream?repo=topology-fixture&family=o2&run=run-1&topology=1&since=0 HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 1\r\n\r\n").expect("SSE request");
+        let mut stream = BufReader::new(stream);
+        loop {
+            let mut line = String::new();
+            assert_ne!(stream.read_line(&mut line).expect("SSE header"), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (initial_header, initial) = read_sse_frame(&mut stream, deadline);
+        assert_eq!(initial_header, ["event: topology"]);
+        assert_eq!(initial["revision"], topology["revision"]);
+
+        // Native sidecars are atomically published. Exercise the replacement
+        // while the existing orchestration journal remains untouched.
+        let update_plan = plan.with_extension("tmp");
+        fs::write(
+            &update_plan,
+            r#"{"task":"private fixture task","assignments":[{"id":"worker","role":"worker"}]}"#,
+        )
+        .expect("write replacement sidecar");
+        fs::rename(update_plan, plan).expect("publish replacement sidecar");
+        let (update_header, update) = read_sse_frame(&mut stream, deadline);
+        assert_eq!(update_header, ["event: topology"]);
+        assert_ne!(update["revision"], initial["revision"]);
+        assert_eq!(update["nodes"][1]["id"], "worker");
+
+        let second_event = json!({"ts":"2026-12-29T12:00:01Z","repo":"topology-fixture",
+            "run":"run-1","node":"worker","parent":"run-1","role":"worker","kind":"spawn","payload":{}});
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&journal)
+                .expect("open journal"),
+            "{second_event}"
+        )
+        .expect("append event");
+        // An append can land between the two polls. Find both the
+        // sequenced event and the topology containing the new worker status.
+        let mut received_event = false;
+        let mut received_topology = false;
+        while !received_event || !received_topology {
+            let (header, value) = read_sse_frame(&mut stream, deadline);
+            if header == ["event: topology"] {
+                if value["nodes"][1]["status"] == "running" {
+                    assert_ne!(value["revision"], update["revision"]);
+                    received_topology = true;
+                }
+            } else {
+                assert_eq!(header, ["id: 2"]);
+                assert_eq!(value["node"], "worker");
+                assert!(!received_event, "numeric event was sent twice");
+                received_event = true;
+            }
+        }
+
+        shutdown.store(true, Ordering::Release);
+        wake_server(address);
+        drop(stream);
+        server
+            .join()
+            .expect("join HTTP server")
+            .expect("serve topology");
+    }
+
+    fn read_sse_frame(stream: &mut impl BufRead, deadline: Instant) -> (Vec<String>, Value) {
+        let mut headers = Vec::new();
+        let mut data = None;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "SSE frames exceeded the test deadline"
+            );
+            let mut line = String::new();
+            assert_ne!(stream.read_line(&mut line).expect("SSE frame line"), 0);
+            let line = line.trim_end();
+            if line.is_empty() {
+                if let Some(data) = data {
+                    return (headers, data);
+                }
+                headers.clear();
+            } else if let Some(payload) = line.strip_prefix("data: ") {
+                data = Some(serde_json::from_str(payload).expect("SSE JSON"));
+            } else if !line.starts_with(':') {
+                headers.push(line.to_owned());
+            }
+        }
     }
 
     fn http_get(address: SocketAddr, path: &str) -> String {

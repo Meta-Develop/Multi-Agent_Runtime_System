@@ -16,29 +16,31 @@ use crate::hierarchy_ledger::{
 };
 use crate::orchestration_event::{OrchestrationEvent, OrchestrationEventKind, OrchestrationRole};
 
-const RUN_FAMILIES: [(&str, &str); 5] = [
+use super::topology::{self, Status};
+
+pub(super) const RUN_FAMILIES: [(&str, &str); 5] = [
     ("o2", "o2"),
     ("autopilot", "autopilot"),
     ("inbox", "inbox"),
     ("consult", "consult"),
     ("o2-autopilot", "o2-autopilot"),
 ];
-const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_ARTIFACT_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_ARTIFACT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LOG_TAIL_BYTES: u64 = 128 * 1024;
 const MAX_DISCOVERY_DEPTH: usize = 5;
 const MAX_REPOSITORIES: usize = 64;
-const MAX_RUNS_PER_REPOSITORY: usize = 4_096;
-const MAX_DIRECTORY_ENTRIES: usize = 4_096;
-const MAX_DISCOVERY_ENTRIES: usize = 16_384;
+pub(super) const MAX_RUNS_PER_REPOSITORY: usize = 4_096;
+pub(super) const MAX_DIRECTORY_ENTRIES: usize = 4_096;
+pub(super) const MAX_DISCOVERY_ENTRIES: usize = 16_384;
 const MAX_NAMED_FILES: usize = 4_096;
-const MAX_JOURNAL_RECORDS: usize = 32_768;
+pub(super) const MAX_JOURNAL_RECORDS: usize = 32_768;
 const MAX_EVENTS_PER_RUN: usize = MAX_JOURNAL_RECORDS;
-const MAX_ASSIGNMENTS_PER_RUN: usize = 4_096;
-const MAX_ASSIGNMENT_DEPTH: usize = 16;
+pub(super) const MAX_ASSIGNMENTS_PER_RUN: usize = 4_096;
+pub(super) const MAX_ASSIGNMENT_DEPTH: usize = 16;
 const MAX_EMBEDDED_REPORTS: usize = 4_096;
 const MAX_REPORT_DEPTH: usize = 16;
-const MAX_JOURNAL_LINE_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_JOURNAL_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RepositoryTarget {
@@ -95,6 +97,7 @@ pub struct RunSummary {
     pub family: String,
     pub run: String,
     pub run_dir: PathBuf,
+    lifecycle: Status,
     pub final_report_exists: bool,
     pub modified_unix_seconds: u64,
     pub event_count: usize,
@@ -358,6 +361,24 @@ impl CachedScope {
         self.snapshot
             .as_ref()
             .ok_or_else(|| invalid_data("Scope cache has not been initialized"))
+    }
+
+    pub(super) fn refresh_lifecycles(&mut self) -> io::Result<()> {
+        let snapshot = self
+            .snapshot
+            .as_mut()
+            .ok_or_else(|| invalid_data("Scope cache has not been initialized"))?;
+        for project in &mut snapshot.projects {
+            let target = RepositoryTarget {
+                id: project.id.clone(),
+                path: project.path.clone(),
+            };
+            for run in &mut project.runs {
+                run.lifecycle =
+                    topology::run_lifecycle(&target, &run.family, &run.run, &run.run_dir);
+            }
+        }
+        Ok(())
     }
 
     pub fn stream_events(
@@ -1013,6 +1034,7 @@ fn scan_repository(target: &RepositoryTarget) -> io::Result<ProjectSnapshot> {
                     family: family.to_string(),
                     run: run_name.to_string(),
                     run_dir: run_dir.clone(),
+                    lifecycle: Status::Unknown,
                     final_report_exists,
                     modified_unix_seconds: unix_seconds(modified),
                     event_count: events.len(),
@@ -2103,7 +2125,7 @@ fn scope_role(role: Option<&str>) -> OrchestrationRole {
     }
 }
 
-fn final_report_exists(family: &str, run_dir: &Path) -> io::Result<bool> {
+pub(super) fn final_report_exists(family: &str, run_dir: &Path) -> io::Result<bool> {
     let candidates = match family {
         "o2" => validate_directory_chain(run_dir, &["reports"])?
             .map(|directory| vec![directory.join("supervisor-final.json")])
@@ -2360,7 +2382,10 @@ fn open_regular_file(path: &Path) -> io::Result<Option<File>> {
     Ok(Some(file))
 }
 
-fn validate_directory_chain(root: &Path, components: &[&str]) -> io::Result<Option<PathBuf>> {
+pub(super) fn validate_directory_chain(
+    root: &Path,
+    components: &[&str],
+) -> io::Result<Option<PathBuf>> {
     let canonical_root = fs::canonicalize(root)?;
     if canonical_root != root {
         return Err(invalid_data(format!(
@@ -2501,14 +2526,14 @@ fn file_timestamp(path: &Path) -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
-fn unix_seconds(timestamp: SystemTime) -> u64 {
+pub(super) fn unix_seconds(timestamp: SystemTime) -> u64 {
     timestamp
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or_default()
 }
 
-fn format_rfc3339_utc(timestamp: SystemTime) -> String {
+pub(super) fn format_rfc3339_utc(timestamp: SystemTime) -> String {
     let total_seconds = unix_seconds(timestamp);
     let days = i64::try_from(total_seconds / 86_400).unwrap_or(i64::MAX);
     let seconds_in_day = total_seconds % 86_400;
