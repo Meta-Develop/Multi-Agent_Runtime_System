@@ -1179,6 +1179,21 @@ fn checklist_from_list(table: &str, distro: &str) -> WslOnboardingChecklist {
     }
 }
 
+/// `wsl.exe` can skip an unreadable registration, warn on stderr and still
+/// exit 0 with a partial table, so any warning leaves the inventory unassessed.
+#[cfg(any(windows, test))]
+fn checklist_from_list_streams(stdout: &str, stderr: &str, distro: &str) -> WslOnboardingChecklist {
+    if !stderr.trim_start_matches('\u{feff}').trim().is_empty() {
+        return WslOnboardingChecklist::new(
+            WslPrerequisiteProbe::Failed(
+                "WSL distribution listing emitted warnings on stderr; inventory may be incomplete",
+            ),
+            None,
+        );
+    }
+    checklist_from_list(stdout, distro)
+}
+
 #[cfg(any(all(target_os = "windows", not(test)), test))]
 fn checklist_from_system_wsl_error(error: &str) -> WslOnboardingChecklist {
     let probe = if error.contains("system wsl.exe is unavailable") {
@@ -1195,10 +1210,11 @@ fn live_checklist(distro: &str) -> Result<Option<WslOnboardingChecklist>> {
         return Ok(Some(checklist_from_system_wsl_error(&error)));
     }
     let argv = ["wsl.exe", "--list", "--verbose"].map(String::from);
-    with_native_wsl_host(|host| {
+    // The host keeps console cancellation registered while the probe runs.
+    with_native_wsl_host(|_host| {
         let until = std::time::Instant::now() + wsl_route::STARTUP_PROBE_LIMIT;
-        match host.probe(&argv, until) {
-            Ok(table) => Ok(Some(checklist_from_list(&table, distro))),
+        match wsl_route::probe_with_stderr(&argv, until) {
+            Ok((table, stderr)) => Ok(Some(checklist_from_list_streams(&table, &stderr, distro))),
             // A recognized no-distributions failure confirms an empty list.
             Err(wsl_route::ProbeFailure::Failed(detail)) => Ok(Some(WslOnboardingChecklist::new(
                 WslPrerequisiteProbe::Failed(&detail),
@@ -1821,6 +1837,26 @@ mod tests {
             );
             assert!(checklist.managed_distro.is_none(), "{table:?}");
         }
+    }
+
+    #[test]
+    fn wsl_list_warnings_on_stderr_leave_the_inventory_unassessed() {
+        let table = "  NAME      STATE           VERSION\n  Ubuntu    Running         2\n";
+        for stderr in ["", "\r\n  \t"] {
+            let checklist = checklist_from_list_streams(table, stderr, "mars-runtime");
+            assert_eq!(checklist.wsl.status, WslOnboardingStatus::WslInstalled);
+            assert_eq!(
+                checklist.managed_distro.unwrap().status,
+                WslOnboardingStatus::ManagedDistroNotProvisioned
+            );
+        }
+        let checklist = checklist_from_list_streams(
+            table,
+            "Warning: failed to enumerate one distribution\r\n",
+            "mars-runtime",
+        );
+        assert_eq!(checklist.wsl.status, WslOnboardingStatus::WslProbeFailed);
+        assert!(checklist.managed_distro.is_none());
     }
 
     #[test]
