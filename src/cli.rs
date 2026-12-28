@@ -437,6 +437,7 @@ impl Cli {
             |command| run_supervise_command(command, state_dir, plan_selection.as_ref());
 
         match self.command {
+            Command::DarwinVmGuest(args) => args.run(),
             Command::Doctor(args) => {
                 #[cfg(target_os = "linux")]
                 if args.lima_cam_observation_stdin {
@@ -509,7 +510,8 @@ fn gate_repository_state_selection(
     // before admission; retired autopilot commands retain their own diagnostic.
     if matches!(
         command.as_slice(),
-        ["doctor"]
+        ["darwin-vm-guest"]
+            | ["doctor"]
             | ["repo", "map"]
             | ["repo", "query", "symbol" | "path"]
             | ["llm", ..]
@@ -1858,6 +1860,8 @@ mod repository_state_admission_tests {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    #[command(name = "darwin-vm-guest", hide = true)]
+    DarwinVmGuest(DarwinVmGuestArgs),
     /// Report read-only host prerequisites and managed catalog metadata.
     Doctor(DoctorArgs),
     /// Explicit catalog-only refresh for a complete managed account; no model turn.
@@ -8631,9 +8635,11 @@ mod peer_capacity_cli_tests {
 
 include!("cli/part2.rs");
 
+mod darwin_vm_guest;
 mod session_commands;
 mod setup_commands;
 mod steering_commands;
+use darwin_vm_guest::DarwinVmGuestArgs;
 use session_commands::SessionCommand;
 use setup_commands::{SetupCommand, WslCommand};
 use steering_commands::SteerCommand;
