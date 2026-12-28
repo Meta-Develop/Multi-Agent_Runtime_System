@@ -1234,20 +1234,21 @@ impl HelperProcessHypervisor {
         self.pid
     }
 
-    /// Run `operation` on the owned child, giving up ownership on `ECHILD`.
+    /// Run `operation` on the owned child. On `ECHILD`, give up ownership and
+    /// join the pipe readers before returning.
     fn with_process<T>(
         &mut self,
         operation: impl FnOnce(&mut OwnedHelperProcess) -> io::Result<T>,
     ) -> Result<T> {
         let process = self.process.as_mut().context("helper child was released")?;
-        operation(process)
-            .inspect_err(|error| {
-                if is_ownership_lost(error) {
-                    self.reaped = true;
-                    self.process = None;
-                }
-            })
-            .context("supervise helper process")
+        let result = operation(process);
+        if result.as_ref().is_err_and(is_ownership_lost) {
+            self.reaped = true;
+            self.process = None;
+            self.stop_and_join_readers();
+            self.absorb_queued();
+        }
+        result.context("supervise helper process")
     }
 
     /// Take one non-blocking step towards reaping the child, killing what is left
@@ -1787,6 +1788,7 @@ def detach(kept):
                 deadline = time.monotonic() + 60
                 while os.path.exists(config + ".hold") and time.monotonic() < deadline:
                     time.sleep(0.01)
+                open(config + ".released", "w").close()
             finally:
                 os._exit(0)
         os._exit(0)
@@ -2234,6 +2236,42 @@ while True:
     }
 
     #[test]
+    fn ownership_loss_joins_readers_even_when_detached_process_holds_pipe() -> Result<()> {
+        for mode in ["detached_stdout", "detached_stderr"] {
+            let mock = Mock::new(mode)?;
+            // Removing the temporary directory also releases the holder, should
+            // an assertion fail.
+            let hold = mock.dir.path().join("boot.json.hold");
+            fs::write(&hold, b"")?;
+            let mut helper = mock.spawn()?;
+            let lock = fs::File::open(mock.dir.path().join("boot.json.lock"))?;
+            let stop = Arc::clone(&helper.readers_stop);
+            assert_eq!(Arc::strong_count(&stop), 5);
+
+            fs::write(mock.dir.path().join("boot.json.shutdown"), b"")?;
+            steal_exit_status(helper.pid())?;
+            assert!(
+                helper.wait_stopped().is_err(),
+                "{mode}: a stolen exit status was accepted"
+            );
+            assert!(helper.stdout_reader.is_none() && helper.stderr_reader.is_none());
+            // Only the adapter and this test are left, so both readers are joined.
+            assert_eq!(Arc::strong_count(&stop), 2);
+            assert!(
+                !try_lock_exclusive(&lock)?,
+                "{mode}: the holder exited early"
+            );
+
+            fs::remove_file(&hold)?;
+            let released = mock.dir.path().join("boot.json.released");
+            wait_until("the holder is released", || Ok(released.try_exists()?))?;
+            // The lock is free only once the holder has exited.
+            wait_until("the holder exits", || try_lock_exclusive(&lock))?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cancellable_reader_exits_boundedly_when_pipe_write_end_stays_open() -> Result<()> {
         let (events_pipe, mut events_writer) = io::pipe()?;
         let (diagnostics_pipe, diagnostics_writer) = io::pipe()?;
@@ -2380,6 +2418,7 @@ while True:
     }
 
     /// Drive the recovery path until it reaps, retrying as the reaper would.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn recover_without_waitid(process: &mut OwnedHelperProcess) -> Result<ExitStatus> {
         // Shorter than the lifetime of any test process, so it must be killed.
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -2396,6 +2435,7 @@ while True:
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn recovery_without_waitid_kills_and_reaps_only_an_owned_child() -> Result<()> {
         let mut process = OwnedHelperProcess::spawn(Command::new("sleep").arg("5"))?;
@@ -2422,6 +2462,7 @@ while True:
     }
 
     /// An exited, unreaped leader whose descendant still holds the returned lock.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn spawn_orphaning_leader(mock: &Mock) -> Result<(OwnedHelperProcess, fs::File)> {
         // Running the interpreter directly cannot fail with `ETXTBSY`.
         let process = OwnedHelperProcess::spawn(
@@ -2440,6 +2481,7 @@ while True:
         Ok((process, lock))
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn recovery_without_waitid_kills_descendant_before_reaping_exited_leader() -> Result<()> {
         let mock = Mock::new("orphan")?;
