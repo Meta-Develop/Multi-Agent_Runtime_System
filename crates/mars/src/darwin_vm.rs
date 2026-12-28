@@ -16,6 +16,8 @@
 //! `MacOsHasNoReviewedProfile` until Phase 5v-e signed physical qualification.
 
 pub mod guest_agent;
+#[cfg(unix)]
+pub mod helper_process;
 pub mod lifecycle;
 pub mod manifest;
 pub mod permit;
