@@ -110,13 +110,28 @@ pub trait GuestCommandExecutor {
     fn execute(&mut self, request: &GuestExecRequest) -> Result<GuestCommandOutput>;
 }
 
+// Reserve space for the envelope and request metadata even with two full streams.
+const DARWIN_VM_VSOCK_MAX_ENCODED_OUTPUT_BYTES: usize = 450 * 1024;
+
 fn bounded_utf8(bytes: &[u8]) -> String {
     let mut text =
         String::from_utf8_lossy(&bytes[..bytes.len().min(DARWIN_VM_VSOCK_MAX_OUTPUT_BYTES)])
             .into_owned();
-    let mut end = text.len().min(DARWIN_VM_VSOCK_MAX_OUTPUT_BYTES);
-    while !text.is_char_boundary(end) {
-        end -= 1;
+    let mut encoded = 2; // JSON string delimiters.
+    let mut end = 0;
+    for ch in text.chars() {
+        let escaped = match ch {
+            '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => ch.len_utf8(),
+        };
+        if end + ch.len_utf8() > DARWIN_VM_VSOCK_MAX_OUTPUT_BYTES
+            || encoded + escaped > DARWIN_VM_VSOCK_MAX_ENCODED_OUTPUT_BYTES
+        {
+            break;
+        }
+        end += ch.len_utf8();
+        encoded += escaped;
     }
     text.truncate(end);
     text
@@ -130,6 +145,8 @@ enum State {
     Poisoned,
 }
 
+/// Requires Hello first, except that Shutdown may terminate the session
+/// before the handshake, matching VsockSessionTracker.
 pub struct GuestAgentServer<E> {
     seed: DarwinVmSeedPayloadV1,
     guest_mars_sha256: String,
@@ -364,6 +381,11 @@ pub mod linux {
     }
 
     /// Invoke as the image's unprivileged mars user with its user bus available.
+    /// `systemd-run --user --scope` limits cooperative workloads only. The
+    /// same UID can still access the user bus and delegated cgroup filesystem.
+    /// Before Phase 5v-e live qualification, isolate uncooperative workloads
+    /// in a hardened transient service with a distinct security boundary,
+    /// masking /run/user and D-Bus and restricting cgroup filesystem access.
     pub struct SystemdExecutor;
 
     impl GuestCommandExecutor for SystemdExecutor {
@@ -407,39 +429,39 @@ pub mod linux {
                 .spawn()?;
             let stdout = child.stdout.take().context("missing scope stdout")?;
             let stderr = child.stderr.take().context("missing scope stderr")?;
-            std::thread::scope(|scope| {
-                let out = scope.spawn(move || capture(stdout));
-                let err = scope.spawn(move || capture(stderr));
-                let status = child.wait();
-                let elapsed = started.elapsed();
-                // A scope leader can exit before its descendants. Stop any
-                // remaining members before joining readers or replying.
-                let stopped = Process::new("/usr/bin/systemctl")
-                    .args(["--user", "stop", &unit])
-                    .stderr(Stdio::null())
-                    .status()?;
-                if !stopped.success() {
-                    // Collected scopes may have disappeared before stop.
-                    let state = Process::new("/usr/bin/systemctl")
-                        .args(["--user", "show", "--property=LoadState", "--value", &unit])
-                        .output()?;
-                    ensure!(
-                        state.status.success() && state.stdout == b"not-found\n",
-                        "guest scope cleanup failed"
-                    );
-                }
-                let status = status?;
-                Ok(GuestCommandOutput {
-                    exit_code: status.code().unwrap_or(-1),
-                    timed_out: !status.success()
-                        && elapsed >= Duration::from_secs(request.limits.runtime_timeout_secs),
-                    stdout: out
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("stdout reader failed"))??,
-                    stderr: err
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("stderr reader failed"))??,
-                })
+            // On wait or cleanup failure, drop the handles without waiting
+            // for EOF from descendants that may still hold the pipes open.
+            let out = std::thread::spawn(move || capture(stdout));
+            let err = std::thread::spawn(move || capture(stderr));
+            let status = child.wait();
+            let elapsed = started.elapsed();
+            // A scope leader can exit before its descendants. Stop any
+            // remaining members before joining readers or replying.
+            let stopped = Process::new("/usr/bin/systemctl")
+                .args(["--user", "stop", &unit])
+                .stderr(Stdio::null())
+                .status()?;
+            if !stopped.success() {
+                // Collected scopes may have disappeared before stop.
+                let state = Process::new("/usr/bin/systemctl")
+                    .args(["--user", "show", "--property=LoadState", "--value", &unit])
+                    .output()?;
+                ensure!(
+                    state.status.success() && state.stdout == b"not-found\n",
+                    "guest scope cleanup failed"
+                );
+            }
+            let status = status?;
+            Ok(GuestCommandOutput {
+                exit_code: status.code().unwrap_or(-1),
+                timed_out: !status.success()
+                    && elapsed >= Duration::from_secs(request.limits.runtime_timeout_secs),
+                stdout: out
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("stdout reader failed"))??,
+                stderr: err
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("stderr reader failed"))??,
             })
         }
     }
@@ -504,7 +526,10 @@ pub mod linux {
 mod tests {
     use super::super::{
         seed::{encode_seed_disk_image, DARWIN_VM_MAX_SEED_PAYLOAD_BYTES},
-        vsock_protocol::{GuestCgroupLimits, VsockSessionTracker, DARWIN_VM_VSOCK_DEFAULT_PORT},
+        vsock_protocol::{
+            GuestCgroupLimits, VsockSessionTracker, DARWIN_VM_VSOCK_DEFAULT_PORT,
+            DARWIN_VM_VSOCK_MAX_FRAME_BYTES,
+        },
         DARWIN_VM_PROTOCOL_VERSION, DARWIN_VM_SCHEMA_VERSION,
     };
     use super::*;
@@ -663,6 +688,7 @@ mod tests {
     struct Mock {
         calls: usize,
         undelegated: bool,
+        output_byte: Option<u8>,
     }
     impl GuestCommandExecutor for Mock {
         fn cgroup_v2_delegated(&self) -> bool {
@@ -671,6 +697,13 @@ mod tests {
         fn execute(&mut self, req: &GuestExecRequest) -> Result<GuestCommandOutput> {
             assert_eq!(req, &request());
             self.calls += 1;
+            if let Some(byte) = self.output_byte {
+                return Ok(GuestCommandOutput {
+                    stdout: vec![byte; DARWIN_VM_VSOCK_MAX_OUTPUT_BYTES],
+                    stderr: vec![byte; DARWIN_VM_VSOCK_MAX_OUTPUT_BYTES],
+                    ..Default::default()
+                });
+            }
             Ok(GuestCommandOutput {
                 exit_code: 7,
                 timed_out: false,
@@ -728,7 +761,36 @@ mod tests {
             },
         )?;
         server.serve_one(&mut io)?;
+        assert!(io.output.len() < DARWIN_VM_VSOCK_MAX_FRAME_BYTES);
         Ok(read_vsock_frame(&mut io.output.as_slice())?.payload)
+    }
+
+    #[test]
+    fn escaped_output_fits_frame_and_keeps_session_ready() -> Result<()> {
+        let mut guest = server()?;
+        send(&mut guest, 1, hello())?;
+        for (seq, byte, width) in [(2, b'\0', 6), (3, b'\n', 2)] {
+            guest.executor.output_byte = Some(byte);
+            let Reply::ExecCompleted {
+                stdout_utf8,
+                stderr_utf8,
+                ..
+            } = send(&mut guest, seq, Command::Exec { request: request() })?
+            else {
+                bail!("missing ExecCompleted");
+            };
+            let expected = (DARWIN_VM_VSOCK_MAX_ENCODED_OUTPUT_BYTES - 2) / width;
+            for stream in [stdout_utf8, stderr_utf8] {
+                assert_eq!(stream.len(), expected);
+                assert!(stream.bytes().all(|b| b == byte));
+            }
+            assert!(!guest.is_poisoned());
+        }
+        assert!(matches!(
+            send(&mut guest, 4, Command::Health)?,
+            Reply::HealthStatus { .. }
+        ));
+        Ok(())
     }
 
     #[test]
@@ -892,16 +954,49 @@ mod tests {
     }
 
     #[test]
+    fn exec_rejects_each_seed_ceiling_violation() -> Result<()> {
+        let ceiling = seed().default_cgroup_limits;
+        for limits in [
+            GuestCgroupLimits {
+                memory_max_bytes: ceiling.memory_max_bytes + 1,
+                ..ceiling
+            },
+            GuestCgroupLimits {
+                pids_max: ceiling.pids_max + 1,
+                ..ceiling
+            },
+            GuestCgroupLimits {
+                cpu_quota_percent: ceiling.cpu_quota_percent + 1,
+                ..ceiling
+            },
+            GuestCgroupLimits {
+                runtime_timeout_secs: ceiling.runtime_timeout_secs + 1,
+                ..ceiling
+            },
+        ] {
+            let mut guest = server()?;
+            send(&mut guest, 1, hello())?;
+            let request = GuestExecRequest {
+                limits,
+                ..request()
+            };
+            request.validate()?;
+            let error = send(&mut guest, 2, Command::Exec { request }).unwrap_err();
+            assert_eq!(error.to_string(), "exec exceeds seeded cgroup limits");
+            assert!(guest.is_poisoned());
+            assert_eq!(guest.executor.calls, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ready_session_rejects_replay_drift_and_invalid_thaw() -> Result<()> {
-        let mut excessive = request();
-        excessive.limits.pids_max += 1;
         let mut network = request();
         network.network_profile = DarwinVmNetworkProfile::AppleNat;
         for (seq, command) in [
             (1, Command::Health),
             (3, Command::Health),
             (2, hello()),
-            (2, Command::Exec { request: excessive }),
             (2, Command::Exec { request: network }),
         ] {
             let mut guest = server()?;
