@@ -614,6 +614,14 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     sys_block="''${MARS_SEED_SYS_BLOCK:-/sys/block}"
     dev_root="''${MARS_SEED_DEV_ROOT:-/dev}"
     run_dir="''${MARS_SEED_RUN_DIR:-/run/mars}"
+    sys_dev_block="''${MARS_SEED_SYS_DEV_BLOCK:-/sys/dev/block}"
+    # Test-only: waives the block-device requirement for unprivileged fixtures.
+    allow_regular="''${MARS_SEED_ALLOW_REGULAR_FILES:-0}"
+
+    refuse() {
+      echo "mars-guest-seed: $1; refusing" >&2
+      exit 1
+    }
 
     partial=""
     staged=""
@@ -627,8 +635,27 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
       read_only="$(cat "$sys_dev/ro")"
       [ "$read_only" = 1 ] || continue
 
+      node="$dev_root/$name"
+      [ ! -L "$node" ] || refuse "device node $node is a symlink"
+      if [ "$allow_regular" != 1 ]; then
+        [ -b "$node" ] || refuse "$node is not a block device"
+      fi
+
       partial="$(mktemp "$run_dir/seed.img.partial.XXXXXX")"
-      exec 3< "$dev_root/$name"
+      exec 3< "$node"
+      # Verify what was actually opened, not the name: /sys/dev/block/M:m is
+      # the kernel's view of the exact device backing fd 3.
+      if [ "$allow_regular" != 1 ]; then
+        [ -b /proc/self/fd/3 ] || refuse "opened $node is not a block device"
+      fi
+      dev_numbers="$(stat -L -c '%t:%T' /proc/self/fd/3)"
+      actual_dev="$(printf '%d:%d' "0x''${dev_numbers%:*}" "0x''${dev_numbers#*:}")"
+      [ "$actual_dev" = "$(cat "$sys_dev/dev")" ] \
+        || refuse "opened $node ($actual_dev) does not match $sys_dev/dev"
+      [ "$(cat "$sys_dev/ro")" = 1 ] || refuse "$name is no longer read-only"
+      [ "$(cat "$sys_dev_block/$actual_dev/ro")" = 1 ] \
+        || refuse "opened device $actual_dev is not read-only"
+
       # bs=1 leaves the descriptor at offset 8 for the bounded read below.
       dd bs=1 count=8 <&3 > "$partial" 2>/dev/null
       magic="$(od -An -tx1 "$partial" | tr -d ' \n')"

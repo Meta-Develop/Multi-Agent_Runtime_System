@@ -7,6 +7,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -85,6 +86,25 @@ class DarwinVmImageGuestServiceTests(unittest.TestCase):
         self.assertIn('[ "$read_only" = 1 ] || continue', script)
         self.assertNotIn("/dev/vdb", script)
 
+    def test_seed_script_verifies_the_opened_device(self) -> None:
+        script = self._heredoc(SEED_SCRIPT)
+        opened = script.index('exec 3< "$node"')
+        self.assertLess(script.index('[ ! -L "$node" ]'), opened)
+        self.assertLess(script.index('[ -b "$node" ]'), opened)
+        first_read = script.index("<&3")
+        for check in (
+            "[ -b /proc/self/fd/3 ]",
+            "stat -L -c '%t:%T' /proc/self/fd/3",
+            '[ "$actual_dev" = "$(cat "$sys_dev/dev")" ]',
+            '[ "$(cat "$sys_dev/ro")" = 1 ]',
+            '[ "$(cat "$sys_dev_block/$actual_dev/ro")" = 1 ]',
+        ):
+            self.assertIn(check, script)
+            self.assertTrue(opened < script.index(check) < first_read, check)
+        self.assertIn("MARS_SEED_SYS_DEV_BLOCK:-/sys/dev/block}", script)
+        # The test-only waiver must never be set by any shipped unit.
+        self.assertNotIn("MARS_SEED_", "\n".join(self._unit("mars-guest-seed.service")))
+
     @unittest.skipIf(shutil.which("bash") is None, "bash not available")
     def test_seed_script_is_valid_shell(self) -> None:
         subprocess.run(
@@ -130,8 +150,32 @@ class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
         self.sys_block = root / "sys-block"
         self.dev = root / "dev"
         self.run_dir = root / "run-mars"
-        for directory in (self.sys_block, self.dev, self.run_dir):
+        self.sys_dev_block = root / "sys-dev-block"
+        stub_bin = root / "bin"
+        for directory in (self.sys_block, self.dev, self.run_dir, self.sys_dev_block, stub_bin):
             directory.mkdir()
+
+        # Unprivileged fixtures have no device numbers (and macOS has neither
+        # /proc nor GNU stat), so stub `stat`: it identifies the file actually
+        # open on fd 3 by inode and reports that file's fixture major:minor.
+        self.numbers = root / "dev-numbers"
+        self.numbers.write_text("")
+        stub = stub_bin / "stat"
+        stub.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "assert sys.argv[1:] == ['-L', '-c', '%t:%T', '/proc/self/fd/3'], sys.argv\n"
+            "inode = str(os.fstat(3).st_ino)\n"
+            f"for line in open({str(self.numbers)!r}):\n"
+            "    key, value = line.split()\n"
+            "    if key == inode:\n"
+            "        print(value)\n"
+            "        break\n"
+            "else:\n"
+            "    sys.exit('unknown inode')\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
 
         match = re.search(
             rf'cat > "{re.escape(SEED_SCRIPT)}" <<\'EOF\'\n(.*?\n)\s*EOF\n',
@@ -144,7 +188,8 @@ class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
         script = textwrap.dedent(match.group(1)).replace("''${", "${")
         pinned = "export PATH=${pkgs.coreutils}/bin\n"
         self.assertIn(pinned, script)
-        script = script.replace(pinned, f"export PATH={shlex.quote(os.environ['PATH'])}\n")
+        path = f"{stub_bin}{os.pathsep}{os.environ['PATH']}"
+        script = script.replace(pinned, f"export PATH={shlex.quote(path)}\n")
         self.assertNotIn("pkgs.", script)
         self.script = root / "stage-seed-disk"
         self.script.write_text(script, encoding="utf-8")
@@ -153,17 +198,28 @@ class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
         (self.sys_block / name).mkdir()
         (self.sys_block / name / "ro").write_text("1\n" if read_only else "0\n")
         (self.dev / name).write_bytes(content)
+        # virtio-blk style numbers: major 254 (0xfe), minor 16 per disk letter.
+        minor = 16 * (ord(name[-1]) - ord("a"))
+        (self.sys_block / name / "dev").write_text(f"254:{minor}\n")
+        (self.sys_dev_block / f"254:{minor}").mkdir()
+        (self.sys_dev_block / f"254:{minor}" / "ro").write_text("1\n" if read_only else "0\n")
+        with self.numbers.open("a") as numbers:
+            numbers.write(f"{(self.dev / name).stat().st_ino} fe:{minor:x}\n")
 
     def _seed(self, size: int = 4096) -> bytes:
         return self.MAGIC + b"\x5a" * (size - len(self.MAGIC))
 
-    def _run(self) -> subprocess.CompletedProcess:
+    def _run(self, allow_regular: bool = True) -> subprocess.CompletedProcess:
         env = dict(
             os.environ,
+            MARS_SEED_SYS_DEV_BLOCK=str(self.sys_dev_block),
             MARS_SEED_SYS_BLOCK=str(self.sys_block),
             MARS_SEED_DEV_ROOT=str(self.dev),
             MARS_SEED_RUN_DIR=str(self.run_dir),
         )
+        env.pop("MARS_SEED_ALLOW_REGULAR_FILES", None)
+        if allow_regular:
+            env["MARS_SEED_ALLOW_REGULAR_FILES"] = "1"
         return subprocess.run(
             ["bash", "--posix", str(self.script)],
             env=env,
@@ -180,8 +236,8 @@ class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
         self.assertEqual(seed.read_bytes(), expected)
         self.assertEqual(stat.S_IMODE(seed.stat().st_mode), 0o400)
 
-    def _assert_nothing_published(self, error: str = "") -> None:
-        result = self._run()
+    def _assert_nothing_published(self, error: str = "", allow_regular: bool = True) -> None:
+        result = self._run(allow_regular)
         if error:
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn(error, result.stderr)
@@ -222,6 +278,34 @@ class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
                     self._disk("vdb", self._seed(size))
                 (self.dev / "vdb").write_bytes(self._seed(size))
                 self._assert_nothing_published("exceeds 1 MiB")
+
+    def test_symlinked_device_node_fails_closed(self) -> None:
+        self._disk("vdb", self._seed())
+        target = self.dev / "elsewhere"
+        (self.dev / "vdb").rename(target)
+        (self.dev / "vdb").symlink_to(target)
+        for allow_regular in (True, False):
+            with self.subTest(allow_regular=allow_regular):
+                self._assert_nothing_published("is a symlink", allow_regular)
+
+    def test_regular_file_is_rejected_by_default(self) -> None:
+        self._disk("vdb", self._seed())
+        self._assert_nothing_published("is not a block device", allow_regular=False)
+
+    def test_opened_device_number_mismatch_fails_closed(self) -> None:
+        self._disk("vdb", self._seed())
+        (self.sys_block / "vdb" / "dev").write_text("254:32\n")
+        self._assert_nothing_published("does not match")
+
+    def test_opened_device_writable_in_sys_dev_block_fails_closed(self) -> None:
+        self._disk("vdb", self._seed())
+        (self.sys_dev_block / "254:16" / "ro").write_text("0\n")
+        self._assert_nothing_published("is not read-only")
+
+    def test_missing_sys_dev_block_entry_fails_closed(self) -> None:
+        self._disk("vdb", self._seed())
+        (self.sys_dev_block / "254:16" / "ro").unlink()
+        self._assert_nothing_published("is not read-only")
 
 
 if __name__ == "__main__":
