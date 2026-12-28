@@ -244,22 +244,24 @@ function SnapshotUsage({ snapshot }: { snapshot: QuotaSnapshot }) {
 
   return (
     <div className="text-[13px] tabular-nums">
-      <p className="text-lg leading-7 font-semibold tracking-[-0.02em]">
-        {formatPercentage(remaining)} remaining
-      </p>
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+        <p className="text-2xl leading-8 font-semibold tracking-[-0.03em] tabular-nums">
+          {formatPercentage(remaining)} remaining
+        </p>
+        <p className="rounded-full bg-ink/[0.06] px-2 py-0.5 text-xs text-ink-muted">
+          {snapshot.resetsAt !== null && snapshot.resetsAt !== '' ? (
+            <>
+              Resets <Timestamp value={snapshot.resetsAt} />
+            </>
+          ) : (
+            'Reset unknown'
+          )}
+        </p>
+      </div>
       <RemainingBar remaining={remaining} />
       {windowLabel !== '' && (
         <p className="mt-1.5 text-ink-muted">{windowLabel}</p>
       )}
-      <p className="mt-1 text-xs text-ink-muted">
-        {snapshot.resetsAt !== null && snapshot.resetsAt !== '' ? (
-          <>
-            Resets <Timestamp value={snapshot.resetsAt} />
-          </>
-        ) : (
-          'Reset unknown'
-        )}
-      </p>
       {snapshot.model && (
         <p className="mt-1 font-mono text-xs break-words text-ink-muted">
           Model: {snapshot.model}
@@ -280,7 +282,7 @@ function RemainingBar({ remaining }: { remaining: number }) {
   const width = Math.min(100, Math.max(0, remaining))
   return (
     <div
-      className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-surface-sunken"
+      className="mt-2 h-2 overflow-hidden rounded-full bg-surface-well ring-1 ring-border-subtle ring-inset"
       role="progressbar"
       aria-label="Remaining quota"
       aria-valuemin={0}
@@ -289,7 +291,7 @@ function RemainingBar({ remaining }: { remaining: number }) {
     >
       <div
         className={cn(
-          'h-full rounded-full transition-[width] duration-300 ease-out',
+          'h-full rounded-full shadow-[inset_0_1px_0_oklch(1_0_0/0.25)] transition-[width] duration-300 ease-out',
           barTone(remaining),
         )}
         style={{ width: `${width}%` }}

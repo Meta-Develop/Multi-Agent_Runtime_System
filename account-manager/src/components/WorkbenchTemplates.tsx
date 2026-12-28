@@ -33,11 +33,11 @@ export default function WorkbenchTemplates() {
         </CardDescription>
       </CardHeader>
       <CardContent>
-        <ul className="-mx-4 divide-y divide-border-subtle border-t border-border-subtle">
+        <ul className="surface-well space-y-1.5">
           {taskTemplates.map((template) => (
             <li
               key={template.id}
-              className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3"
+              className="surface-well-item flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3.5 py-3 transition-shadow duration-120 hover:shadow-sm"
             >
               <div className="min-w-0 flex-1 basis-56">
                 <h3 className="text-[13px] leading-5 font-semibold">

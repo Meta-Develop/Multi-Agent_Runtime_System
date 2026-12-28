@@ -83,6 +83,7 @@
 
   body:has(.workbench-page) nav[aria-label='Primary'] .sidebar-utility {
     justify-content: center;
+    margin-inline: 0.5rem;
     padding-inline: 0;
     border-top: 1px solid var(--color-border-subtle);
     padding-block: 0.5rem;

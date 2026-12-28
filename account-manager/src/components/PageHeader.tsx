@@ -30,12 +30,12 @@ export default function PageHeader({
     >
       <div className="min-w-0">
         {eyebrow && (
-          <p className="mb-1 text-[11px] leading-4 font-medium tracking-[0.06em] text-ink-subtle uppercase">
+          <p className="mb-1 text-xs leading-4 font-medium text-ink-subtle">
             {eyebrow}
           </p>
         )}
         <div className="flex flex-wrap items-center gap-2.5">
-          <h1 className="text-xl leading-7 font-semibold tracking-[-0.02em]">
+          <h1 className="text-[22px] leading-7 font-semibold tracking-[-0.025em]">
             {title}
           </h1>
           {badge}

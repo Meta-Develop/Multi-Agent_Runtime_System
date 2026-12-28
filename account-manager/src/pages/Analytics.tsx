@@ -195,7 +195,7 @@ export default function Analytics() {
           aria-labelledby="analytics-runtime-heading"
           className="panel p-4"
         >
-          <div className="flex items-start justify-between gap-2 border-b border-border-subtle bg-surface-sunken/40 px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[7px]">
+          <div className="flex items-start justify-between gap-2 border-b border-border-subtle bg-surface-well px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[12px]">
             <div>
               <h2
                 id="analytics-runtime-heading"
@@ -208,7 +208,7 @@ export default function Analytics() {
               </p>
             </div>
             {hasObservedRuns && (
-              <span className="rounded-full border border-border-subtle bg-surface-raised px-2 py-px text-xs text-ink-muted tabular-nums">
+              <span className="rounded-full bg-ink/[0.06] px-2 py-px text-xs text-ink-muted tabular-nums">
                 {runtimeShare.totalRuns} runs
               </span>
             )}
@@ -288,7 +288,7 @@ export default function Analytics() {
           aria-labelledby="analytics-outcomes-heading"
           className="panel p-4"
         >
-          <div className="border-b border-border-subtle bg-surface-sunken/40 px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[7px]">
+          <div className="border-b border-border-subtle bg-surface-well px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[12px]">
             <h2
               id="analytics-outcomes-heading"
               className="text-[13px] font-semibold text-ink"
@@ -389,7 +389,7 @@ export default function Analytics() {
           aria-labelledby="analytics-model-heading"
           className="panel p-4"
         >
-          <div className="flex items-start justify-between gap-2 border-b border-border-subtle bg-surface-sunken/40 px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[7px]">
+          <div className="flex items-start justify-between gap-2 border-b border-border-subtle bg-surface-well px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[12px]">
             <div>
               <h2
                 id="analytics-model-heading"
@@ -404,7 +404,7 @@ export default function Analytics() {
               </p>
             </div>
             {hasObservedRuns && modelShare.observedRuns > 0 && (
-              <span className="rounded-full border border-border-subtle bg-surface-raised px-2 py-px text-xs text-ink-muted tabular-nums">
+              <span className="rounded-full bg-ink/[0.06] px-2 py-px text-xs text-ink-muted tabular-nums">
                 {modelShare.totalOccurrences} role-model{' '}
                 {modelShare.totalOccurrences === 1
                   ? 'occurrence'
@@ -493,7 +493,7 @@ export default function Analytics() {
         </section>
 
         <section aria-labelledby="analytics-cost-heading" className="panel p-4">
-          <div className="border-b border-border-subtle bg-surface-sunken/40 px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[7px]">
+          <div className="border-b border-border-subtle bg-surface-well px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[12px]">
             <h2
               id="analytics-cost-heading"
               className="text-[13px] font-semibold text-ink"
@@ -526,7 +526,7 @@ export default function Analytics() {
           ) : (
             <div className="mt-4 space-y-4">
               <dl className="grid gap-2 text-xs sm:grid-cols-2">
-                <div className="min-w-0 rounded-control border border-border-subtle bg-surface-raised px-3 py-2">
+                <div className="min-w-0 rounded-inner bg-surface-well px-3 py-2 ring-1 ring-border-subtle ring-inset">
                   <dt className="text-ink-muted">Observed Cost (USD)</dt>
                   <dd className="mt-0.5 break-all font-mono text-lg font-semibold tracking-[-0.02em] text-ink tabular-nums">
                     {costSummary.totalCostUsd !== null
@@ -538,7 +538,7 @@ export default function Analytics() {
                     run(s) observed
                   </p>
                 </div>
-                <div className="min-w-0 rounded-control border border-border-subtle bg-surface-raised px-3 py-2">
+                <div className="min-w-0 rounded-inner bg-surface-well px-3 py-2 ring-1 ring-border-subtle ring-inset">
                   <dt className="text-ink-muted">Observed Tokens</dt>
                   <dd className="mt-0.5 break-all font-mono text-lg font-semibold tracking-[-0.02em] text-ink tabular-nums">
                     {costSummary.totalTokens !== null
@@ -567,7 +567,7 @@ export default function Analytics() {
                     {costSummary.roleBreakdown.map((role) => (
                       <li
                         key={role.role}
-                        className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-control bg-surface-raised px-2.5 py-1.5"
+                        className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-inner bg-surface-well px-2.5 py-1.5"
                       >
                         <span className="font-mono font-medium text-ink">
                           {role.role}
@@ -593,7 +593,7 @@ export default function Analytics() {
 
       {/* Contract Quota Utilization & Reset Timing */}
       <section aria-labelledby="analytics-quota-heading" className="panel p-4">
-        <div className="flex items-start justify-between gap-2 border-b border-border-subtle bg-surface-sunken/40 px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[7px]">
+        <div className="flex items-start justify-between gap-2 border-b border-border-subtle bg-surface-well px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[12px]">
           <div>
             <h2
               id="analytics-quota-heading"
@@ -659,7 +659,7 @@ export default function Analytics() {
                       aria-valuenow={entry.usedPercent}
                       aria-valuemin={0}
                       aria-valuemax={100}
-                      className="h-1.5 w-full overflow-hidden rounded-full bg-surface-sunken"
+                      className="h-1.5 w-full overflow-hidden rounded-full bg-surface-well ring-1 ring-border-subtle ring-inset"
                     >
                       <div
                         className={
@@ -696,7 +696,7 @@ export default function Analytics() {
 
 function MetricTile({ label, value }: { label: string; value: number }) {
   return (
-    <div className="rounded-control border border-border-subtle bg-surface-raised px-3 py-2">
+    <div className="rounded-inner bg-surface-well px-3 py-2 ring-1 ring-border-subtle ring-inset">
       <dt className="text-ink-muted">{label}</dt>
       <dd className="mt-0.5 font-mono text-lg font-semibold tracking-[-0.02em] text-ink tabular-nums">
         {value}

@@ -12,7 +12,7 @@ export const buttonVariants = cva(
         primary:
           'border border-accent bg-accent text-accent-foreground shadow-xs hover:bg-accent/85',
         secondary:
-          'border border-transparent bg-surface-sunken text-ink hover:bg-border-subtle',
+          'border border-transparent bg-ink/[0.06] text-ink hover:bg-ink/[0.1]',
         ghost:
           'border border-transparent text-ink-muted hover:bg-ink/5 hover:text-ink',
         outline:

@@ -45,7 +45,7 @@ function StepPill({ index }: { index: number }) {
   return (
     <span
       aria-hidden="true"
-      className="mt-px inline-flex size-5 shrink-0 items-center justify-center rounded-full border border-border-subtle bg-surface-sunken font-mono text-[11px] leading-none text-ink-muted tabular-nums"
+      className="mt-px inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-ink/[0.07] font-mono text-[11px] leading-none text-ink-muted tabular-nums"
     >
       {index}
     </span>
@@ -64,7 +64,7 @@ function CommandBar({
 }) {
   return (
     <div className="space-y-1">
-      <div className="flex items-center justify-between gap-3 rounded-control border border-border-subtle bg-surface-sunken px-3 py-2">
+      <div className="flex items-center justify-between gap-3 rounded-inner bg-surface-well px-3 py-2 ring-1 ring-border-subtle ring-inset">
         <div className="flex min-w-0 flex-1 items-baseline gap-2">
           <span
             aria-hidden="true"
@@ -210,7 +210,7 @@ function InstallReport({
                 <pre
                   tabIndex={0}
                   aria-label={`${item.displayName} installer output`}
-                  className="max-h-40 overflow-auto rounded-control border border-border-subtle bg-surface-sunken px-3 py-2 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap text-ink"
+                  className="max-h-40 overflow-auto rounded-inner bg-surface-well px-3 py-2 font-mono text-xs leading-relaxed ring-1 ring-border-subtle ring-inset break-words whitespace-pre-wrap text-ink"
                 >
                   {item.outputSummary}
                 </pre>
@@ -564,12 +564,12 @@ export default function Providers() {
           >
             Host Prerequisites
           </h2>
-          <ul className="mt-3 divide-y divide-border-subtle">
+          <ul className="surface-well mt-3 space-y-1.5">
             {hostPrerequisites.map((item) => (
               <li
                 key={item.id}
                 data-dependency={item.id}
-                className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2.5 first:pt-0 last:pb-0"
+                className="surface-well-item flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3 py-2.5"
               >
                 <div className="min-w-0 space-y-1">
                   <p className="inline-flex items-center gap-2 text-[13px] font-medium text-ink">
@@ -618,7 +618,7 @@ export default function Providers() {
         >
           Additional Supported CLI Runtimes
         </h2>
-        <div className="mt-3 divide-y divide-border-subtle text-ink-muted">
+        <div className="surface-well mt-3 space-y-1.5 text-ink-muted">
           {ADDITIONAL_CLI_RUNTIMES.map((runtime) => {
             const guide = providerOnboardingGuide(runtime.id)
             if (!guide) return null
@@ -626,13 +626,13 @@ export default function Providers() {
             return (
               <div
                 key={runtime.id}
-                className="space-y-3 py-3 first:pt-0 last:pb-0"
+                className="surface-well-item space-y-3 px-3 py-3"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="inline-flex items-center gap-2 font-medium text-ink">
                     <span>
                       {runtime.label} (
-                      <code className="rounded-[4px] border border-border-subtle bg-surface-sunken px-1 py-px font-mono">
+                      <code className="rounded-[4px] bg-ink/[0.06] px-1 py-px font-mono">
                         {runtime.binary}
                       </code>
                       )
@@ -717,7 +717,7 @@ export default function Providers() {
           <div
             role="tablist"
             aria-label="Target operating system"
-            className="inline-flex rounded-control border border-border-subtle bg-surface-sunken p-px text-xs"
+            className="inline-flex rounded-control bg-ink/[0.05] p-0.5 text-xs"
           >
             {PLATFORMS.map((item) => {
               const selected = platform === item
@@ -732,8 +732,8 @@ export default function Providers() {
                   onClick={() => setPlatform(item)}
                   className={
                     selected
-                      ? 'rounded-[calc(var(--radius-control)-1px)] border border-border-subtle bg-surface-card px-2.5 py-1 font-medium text-ink shadow-xs'
-                      : 'rounded-[calc(var(--radius-control)-1px)] border border-transparent px-2.5 py-1 text-ink-muted hover:text-ink'
+                      ? 'rounded-[5px] bg-surface-card px-2.5 py-1 font-medium text-ink shadow-card'
+                      : 'rounded-[5px] px-2.5 py-1 text-ink-muted hover:text-ink'
                   }
                 >
                   {HOST_SETUP_GUIDES[item].label}

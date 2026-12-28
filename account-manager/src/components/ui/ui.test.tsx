@@ -4,6 +4,7 @@ import { Inbox } from 'lucide-react'
 import { useState } from 'react'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { beforeEach, describe, expect, it } from 'vitest'
+import Sidebar from '@/components/Sidebar'
 import {
   Alert,
   AlertDescription,
@@ -301,5 +302,71 @@ describe('CommandPalette', () => {
     ).toHaveFocus()
     await user.click(screen.getByRole('dialog').parentElement!)
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+})
+
+describe('Sidebar collapse toggle', () => {
+  beforeEach(() => {
+    window.localStorage.clear()
+  })
+
+  function renderSidebar() {
+    return render(
+      <MemoryRouter initialEntries={['/']}>
+        <Sidebar />
+      </MemoryRouter>,
+    )
+  }
+
+  it('collapses and expands, persisting the state and keeping link names', async () => {
+    const user = userEvent.setup()
+    renderSidebar()
+    const nav = screen.getByRole('navigation', { name: 'Primary' })
+    const toggle = screen.getByRole('button', { name: 'Collapse sidebar' })
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(nav).toHaveAttribute('data-collapsed', 'false')
+
+    await user.click(toggle)
+    const expand = screen.getByRole('button', { name: 'Expand sidebar' })
+    expect(expand).toHaveAttribute('aria-expanded', 'false')
+    expect(nav).toHaveAttribute('data-collapsed', 'true')
+    expect(window.localStorage.getItem('mars-desktop-sidebar-collapsed')).toBe(
+      'true',
+    )
+    // Labels stay in the accessible name while the rail is collapsed.
+    for (const name of ['Overview', 'Workbench', 'Settings']) {
+      expect(within(nav).getByRole('link', { name })).toBeInTheDocument()
+    }
+
+    await user.click(expand)
+    expect(nav).toHaveAttribute('data-collapsed', 'false')
+    expect(window.localStorage.getItem('mars-desktop-sidebar-collapsed')).toBe(
+      'false',
+    )
+  })
+
+  it('restores the persisted collapsed state and keeps link Tab order', async () => {
+    window.localStorage.setItem('mars-desktop-sidebar-collapsed', 'true')
+    const user = userEvent.setup()
+    renderSidebar()
+    expect(
+      screen.getByRole('button', { name: 'Expand sidebar' }),
+    ).toHaveAttribute('aria-expanded', 'false')
+    const nav = screen.getByRole('navigation', { name: 'Primary' })
+    const links = within(nav).getAllByRole('link')
+    expect(links.map((link) => link.textContent)).toEqual([
+      'Overview',
+      'Workbench',
+      'Sessions',
+      'Analytics',
+      'Accounts',
+      'Providers',
+      'Relay',
+      'Router',
+      'Settings',
+    ])
+    links[0]!.focus()
+    await user.tab()
+    expect(links[1]).toHaveFocus()
   })
 })

@@ -377,7 +377,7 @@ export default function Dashboard() {
             </p>
           </div>
           <div
-            className="inline-flex items-center gap-0.5 rounded-[7px] border border-border-subtle bg-surface-sunken p-0.5"
+            className="inline-flex items-center gap-0.5 rounded-[7px] bg-ink/[0.05] p-0.5"
             role="group"
             aria-label="Quota view"
           >
@@ -568,7 +568,7 @@ function WorkOverview() {
         </CardContent>
         <div className="border-t border-border-subtle pt-3">
           <Link
-            className="inline-flex items-center gap-1 rounded-sm text-[13px] font-medium text-ink-muted transition-colors hover:text-ink"
+            className="-ml-2 inline-flex items-center gap-1 rounded-[7px] px-2 py-1 text-[13px] font-medium text-ink-muted transition-colors hover:bg-ink/[0.05] hover:text-ink"
             to="/workbench"
           >
             Choose workspace in Workbench
@@ -639,8 +639,8 @@ function WorkOverview() {
                 : 'No session observed in this window. Open Sessions and connect a prepared route to inspect or start work.'}
             </p>
           )}
-          <div className="mt-3 border-t border-border-subtle pt-3 text-[13px]">
-            <h3 className="text-[11px] font-medium tracking-[0.05em] text-ink-muted uppercase">
+          <div className="mt-3 rounded-[8px] bg-surface-well/80 p-3 text-[13px] ring-1 ring-border-subtle ring-inset">
+            <h3 className="text-xs font-medium text-ink-muted">
               Outstanding questions
             </h3>
             {eligible && eligible.length > 0 ? (
@@ -661,7 +661,7 @@ function WorkOverview() {
                   : 'Unknown — load planning questions in this run’s Sessions view.'}
               </p>
             )}
-            <h3 className="mt-4 text-[11px] font-medium tracking-[0.05em] text-ink-muted uppercase">
+            <h3 className="mt-4 text-xs font-medium text-ink-muted">
               Validation
             </h3>
             {boundEvidence?.preview ? (
@@ -697,7 +697,7 @@ function WorkOverview() {
         </CardContent>
         <div className="border-t border-border-subtle pt-3">
           <Link
-            className="inline-flex items-center gap-1 rounded-sm text-[13px] font-medium break-all text-ink-muted transition-colors hover:text-ink"
+            className="-ml-2 inline-flex items-center gap-1 rounded-[7px] px-2 py-1 text-[13px] font-medium break-all text-ink-muted transition-colors hover:bg-ink/[0.05] hover:text-ink"
             to={
               offeredRun
                 ? `/sessions?run=${encodeURIComponent(offeredRun)}`
@@ -728,10 +728,10 @@ function ViewButton({
     <button
       type="button"
       className={cn(
-        'inline-flex h-6 items-center gap-1.5 rounded-[5px] border px-2.5 text-[13px] transition-[background-color,color,box-shadow] duration-120 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus',
+        'inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2.5 text-[13px] transition-[background-color,color,box-shadow] duration-120 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus',
         selected
-          ? 'border-border-subtle bg-surface-card font-medium text-ink shadow-xs'
-          : 'border-transparent text-ink-muted hover:text-ink',
+          ? 'bg-surface-card font-medium text-ink shadow-card'
+          : 'text-ink-muted hover:text-ink',
       )}
       aria-pressed={selected}
       onClick={onClick}
