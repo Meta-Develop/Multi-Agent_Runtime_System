@@ -7389,6 +7389,54 @@ fn pool_for_candidate_matches_exact_account_and_rejects_ambiguity() -> anyhow::R
 }
 
 #[test]
+fn legacy_outcomes_still_count_for_multi_account_candidates() -> anyhow::Result<()> {
+    let mut input = base_input();
+    let legacy = select(&input)?.choice.expect("candidate").candidate;
+    let outcome = |candidate: CandidateKey, attempt: &str| OutcomeRecord {
+        pricing: Vec::new(),
+        attempt_id: attempt.into(),
+        task: input.task.clone(),
+        assignment_shape_identity: None,
+        candidate,
+        result: OutcomeResult::Accepted,
+        failure_class: None,
+        quality_failure_mode: None,
+        execution_cost_microunits: 10,
+        review_cost_microunits: 0,
+        rework_cost_microunits: 0,
+        rereview_cost_microunits: 0,
+        environment_cost_microunits: 0,
+        environment_failures: Vec::new(),
+        fixed_cause_relaunch: None,
+    };
+    let account = |id: &str| CandidateKey {
+        account_id: Some(id.to_string()),
+        ..legacy.clone()
+    };
+    let mut other_model = account("work");
+    other_model.model = format!("{}-other", legacy.model);
+    input.outcomes = vec![
+        // Recorded before account-level routing: counts for every account.
+        outcome(legacy.clone(), "legacy"),
+        // Exact account match.
+        outcome(account("work"), "work"),
+        // A different account's history never leaks across accounts.
+        outcome(account("play"), "play"),
+        // A different model never matches the legacy fallback.
+        outcome(other_model, "other-model"),
+    ];
+    let attempts = |candidate: &CandidateKey| -> anyhow::Result<u32> {
+        Ok(super::selector::ledger_summary(&input, candidate)?.matching_attempts)
+    };
+    assert_eq!(attempts(&account("work"))?, 2);
+    assert_eq!(attempts(&account("play"))?, 2);
+    assert_eq!(attempts(&account("idle"))?, 1);
+    // The legacy candidate keeps its exact-only behavior.
+    assert_eq!(attempts(&legacy)?, 1);
+    Ok(())
+}
+
+#[test]
 fn legacy_single_account_wire_form_omits_account_id() -> anyhow::Result<()> {
     let candidate = CandidateKey {
         runtime: "codex".to_string(),

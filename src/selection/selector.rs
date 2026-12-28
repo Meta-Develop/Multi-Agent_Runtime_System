@@ -2935,7 +2935,19 @@ fn strong_gate_burndown_tier(input: &SelectionInput, candidate: &CandidateEvalua
     }
 }
 
-fn ledger_summary(
+/// Whether a recorded outcome counts as evidence for `candidate`. A past outcome
+/// recorded before account-level routing (`account_id: None`) still counts for
+/// every account of the same runtime, model and effort.
+fn outcome_matches_candidate(outcome: &CandidateKey, candidate: &CandidateKey) -> bool {
+    outcome == candidate
+        || (candidate.account_id.is_some()
+            && outcome.account_id.is_none()
+            && outcome.runtime == candidate.runtime
+            && outcome.model == candidate.model
+            && outcome.effort == candidate.effort)
+}
+
+pub(super) fn ledger_summary(
     input: &SelectionInput,
     candidate: &CandidateKey,
 ) -> Result<LedgerSummary, SelectionError> {
@@ -2945,7 +2957,7 @@ fn ledger_summary(
         .filter(|record| {
             record.task == input.task
                 && record.assignment_shape_identity == input.assignment_shape_identity
-                && record.candidate == *candidate
+                && outcome_matches_candidate(&record.candidate, candidate)
         })
         .collect::<Vec<_>>();
     let accepted = matching

@@ -1,8 +1,8 @@
 //! Multi-account selection policy persistence and pure usage-aware ranking.
 
 use coding_agent_manager_lib::account_selection::{
-    best_eligible, rank_accounts, window_duration_from_label, AccountCandidateUsage,
-    AccountEligibility, AccountSelectionMode, SelectionPolicyStore,
+    best_eligible, parse_window_duration_seconds, rank_accounts, window_duration_from_label,
+    AccountCandidateUsage, AccountEligibility, AccountSelectionMode, SelectionPolicyStore,
 };
 use coding_agent_manager_lib::paths::selection_policy_path;
 use time::{Duration, OffsetDateTime};
@@ -117,7 +117,12 @@ fn window_labels_map_to_durations_with_a_safe_default() {
     assert_eq!(window_duration_from_label(Some("5h")), Duration::hours(5));
     assert_eq!(window_duration_from_label(Some("7d")), Duration::days(7));
     assert_eq!(window_duration_from_label(Some("30d")), Duration::days(30));
-    assert_eq!(window_duration_from_label(Some("1m")), Duration::days(30));
+    assert_eq!(window_duration_from_label(Some("1m")), Duration::minutes(1));
+    assert_eq!(
+        window_duration_from_label(Some("90m")),
+        Duration::minutes(90)
+    );
+    assert_eq!(window_duration_from_label(Some("3mo")), Duration::days(90));
     assert_eq!(
         window_duration_from_label(Some("2 hours")),
         Duration::hours(2)
@@ -127,6 +132,69 @@ fn window_labels_map_to_durations_with_a_safe_default() {
         Duration::hours(1)
     );
     assert_eq!(window_duration_from_label(None), Duration::hours(1));
+}
+
+#[test]
+fn named_prefixed_and_unit_window_labels_parse_exactly() {
+    for (label, seconds) in [
+        ("5h", 18_000),
+        ("7d", 604_800),
+        ("90m", 5_400),
+        ("3mo", 3 * 2_592_000),
+        ("30d", 2_592_000),
+        ("hourly", 3_600),
+        ("daily", 86_400),
+        ("day", 86_400),
+        ("24h", 86_400),
+        ("weekly", 604_800),
+        ("week", 604_800),
+        ("monthly", 2_592_000),
+        ("month", 2_592_000),
+        ("Monthly", 2_592_000),
+        ("codex:5h", 18_000),
+        ("claude:7d", 604_800),
+        ("primary:weekly", 604_800),
+        ("45 secs", 45),
+        ("2wks", 1_209_600),
+        ("2 months", 2 * 2_592_000),
+    ] {
+        assert_eq!(
+            parse_window_duration_seconds(label),
+            Some(seconds),
+            "{label}"
+        );
+    }
+    for bad in ["", "weird", ":5h", "codex:abc", "0h", "5", "h", "5x"] {
+        assert_eq!(parse_window_duration_seconds(bad), None, "{bad}");
+    }
+    assert_eq!(
+        window_duration_from_label(Some("monthly")),
+        Duration::days(30)
+    );
+    assert_eq!(
+        window_duration_from_label(Some("codex:5h")),
+        Duration::hours(5)
+    );
+    assert_eq!(window_duration_from_label(Some("daily")), Duration::days(1));
+}
+
+#[test]
+fn burn_down_activates_on_named_and_prefixed_windows() {
+    for (label, window) in [
+        ("monthly", Duration::days(30)),
+        ("weekly", Duration::days(7)),
+        ("codex:5h", Duration::hours(5)),
+        ("90m", Duration::minutes(90)),
+    ] {
+        // `expiring` has 70% left but its window resets in a sliver of the
+        // window; `fresh` has more left but a full window.
+        let expiring = windowed("expiring", 0.30, label, window / 100);
+        let fresh = windowed("fresh", 0.05, label, window);
+        let ranked = rank_accounts(&[fresh, expiring], now());
+        assert_eq!(order(&ranked), ["expiring", "fresh"], "{label}");
+        assert!(ranked[0].burn_down_boost > 0.0, "{label}");
+        assert_eq!(ranked[1].burn_down_boost, 0.0, "{label}");
+    }
 }
 
 #[test]
@@ -284,4 +352,64 @@ fn non_finite_utilization_is_treated_as_unknown() {
     let ranked = rank_accounts(&[candidate("nan", f32::NAN), candidate("ok", 0.5)], now());
     assert_eq!(order(&ranked), ["ok", "nan"]);
     assert_eq!(ranked[1].utilization, None);
+}
+
+#[test]
+fn clear_pin_if_matches_only_clears_the_exact_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SelectionPolicyStore::load(dir.path()).unwrap();
+    store.set_pinned("claude-code", "work").unwrap();
+    store.set_pinned("codex-cli", "play").unwrap();
+
+    assert!(!store.clear_pin_if_matches("claude-code", "other").unwrap());
+    assert!(!store.clear_pin_if_matches("gemini-cli", "work").unwrap());
+    assert_eq!(
+        store.policy_for("claude-code").mode,
+        AccountSelectionMode::Pinned
+    );
+
+    assert!(store.clear_pin_if_matches("claude-code", "work").unwrap());
+    let reloaded = SelectionPolicyStore::load(dir.path()).unwrap();
+    assert_eq!(
+        reloaded.policy_for("claude-code").mode,
+        AccountSelectionMode::Auto
+    );
+    assert_eq!(
+        reloaded
+            .policy_for("codex-cli")
+            .pinned_account_id
+            .as_deref(),
+        Some("play")
+    );
+}
+
+#[test]
+fn concurrent_policy_writers_do_not_lose_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let handles: Vec<_> = (0..8)
+        .map(|index| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let mut store = SelectionPolicyStore::load(&path).unwrap();
+                store
+                    .set_pinned(&format!("provider-{index}"), "account")
+                    .unwrap();
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let store = SelectionPolicyStore::load(&path).unwrap();
+    for index in 0..8 {
+        assert_eq!(
+            store
+                .policy_for(&format!("provider-{index}"))
+                .pinned_account_id
+                .as_deref(),
+            Some("account"),
+            "provider-{index} update was lost"
+        );
+    }
 }

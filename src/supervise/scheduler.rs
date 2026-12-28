@@ -9282,6 +9282,15 @@ fn freeze_winning_account_selection(
         Some(&observation.binding),
         socket_path.as_deref(),
     );
+    if crate::account_authority::is_managed_home_provider(provider_id)
+        && crate::account_authority::managed_home_run_account_binding(provider_id, run_id)
+            .is_none_or(|frozen| frozen.managed_home.is_none())
+    {
+        bail!(
+            "winning `{provider_id}` account `{}` has no resolvable managed home; refusing the ambient home",
+            observation.binding.account_id
+        );
+    }
     Ok(())
 }
 
@@ -9334,12 +9343,13 @@ fn freeze_observed_managed_selection_from_registry(
     registry: &StoredAccountRegistry,
     observation: Option<&AccountObserveResult>,
 ) {
-    record_observed_managed_selection(
+    record_observed_managed_selection_in(
         run_id,
         provider_id,
         observation.map(|_| authority_id_for(registry.metadata_path())),
         observation.map(|observation| &observation.binding),
         None,
+        registry.metadata_path().parent(),
     );
 }
 
@@ -9487,6 +9497,29 @@ fn record_observed_managed_selection(
     binding: Option<&coding_agent_manager_lib::account_authority::SelectedAccountBinding>,
     authority_socket: Option<&Path>,
 ) {
+    let data_dir = project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
+    record_observed_managed_selection_in(
+        run_id,
+        provider_id,
+        authority_id,
+        binding,
+        authority_socket,
+        data_dir.as_deref(),
+    );
+}
+
+/// [`record_observed_managed_selection`] with the registry data directory the
+/// observation came from; Vibe and Antigravity resolve their isolated managed
+/// home from it.
+#[cfg(target_os = "linux")]
+fn record_observed_managed_selection_in(
+    run_id: Option<&str>,
+    provider_id: &str,
+    authority_id: Option<String>,
+    binding: Option<&coding_agent_manager_lib::account_authority::SelectedAccountBinding>,
+    authority_socket: Option<&Path>,
+    data_dir: Option<&Path>,
+) {
     if provider_id == crate::account_authority::CODEX_CLI_PROVIDER_ID {
         crate::account_authority::record_observed_codex_selection_from_source(
             run_id,
@@ -9526,6 +9559,15 @@ fn record_observed_managed_selection(
             authority_id,
             binding,
             authority_socket,
+        );
+    } else if crate::account_authority::is_managed_home_provider(provider_id) {
+        crate::account_authority::record_observed_managed_home_selection(
+            run_id,
+            provider_id,
+            authority_id,
+            binding,
+            authority_socket,
+            data_dir,
         );
     }
 }
@@ -18295,6 +18337,90 @@ mod selection_policy_tests {
                 assert!(format!("{error:#}").contains("refusing local fallback"));
                 assert!(
                     crate::account_authority::cam_socket_for_run_selection(&run, provider).is_err()
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn vibe_and_antigravity_selection_freezes_the_managed_home_for_the_run() -> Result<()> {
+            use coding_agent_manager_lib::model::{AuthKind, StoredAccountMaterial};
+
+            let data = tempfile::tempdir()?;
+            for (provider, run) in [
+                (
+                    crate::account_authority::VIBE_CLI_PROVIDER_ID,
+                    "managed-home-freeze-vibe",
+                ),
+                (
+                    crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID,
+                    "managed-home-freeze-antigravity",
+                ),
+            ] {
+                let registry = StoredAccountRegistry::new(stored_accounts_path(data.path()));
+                for account in ["work", "play"] {
+                    registry.begin_add(
+                        provider,
+                        account,
+                        account,
+                        AuthKind::OAuth,
+                        StoredAccountMaterial::VendorHome,
+                    )?;
+                    registry.complete_add(provider, account)?;
+                }
+                registry.select_complete(provider, "work")?;
+                let selected = registry
+                    .selected_binding(provider)?
+                    .context("selected account")?;
+                // The selector may choose a sibling of the registry's selected account.
+                let winner = coding_agent_manager_lib::account_authority::SelectedAccountBinding {
+                    account_id: "play".into(),
+                    account_incarnation: registry.account(provider, "play")?.account_incarnation,
+                    ..selected
+                };
+                record_observed_managed_selection_in(
+                    Some(run),
+                    provider,
+                    Some("authority".into()),
+                    Some(&winner),
+                    None,
+                    Some(data.path()),
+                );
+                let frozen =
+                    crate::account_authority::managed_home_run_account_binding(provider, run)
+                        .context("the winning account is frozen for the run")?;
+                assert_eq!(frozen.account_id, "play");
+                assert_eq!(
+                    frozen.managed_home.as_deref(),
+                    Some(
+                        coding_agent_manager_lib::providers::managed_account_dir(
+                            data.path(),
+                            provider,
+                            "play"
+                        )
+                        .as_path()
+                    )
+                );
+                // A stale incarnation or missing data dir freezes no managed home,
+                // which launch (and winning-account freezing) refuses.
+                let mut stale = winner.clone();
+                stale.account_incarnation = "recreated".into();
+                record_observed_managed_selection_in(
+                    Some(run),
+                    provider,
+                    None,
+                    Some(&stale),
+                    None,
+                    Some(data.path()),
+                );
+                assert!(
+                    crate::account_authority::managed_home_run_account_binding(provider, run)
+                        .is_some_and(|frozen| frozen.managed_home.is_none())
+                );
+                record_observed_managed_selection_in(Some(run), provider, None, None, None, None);
+                assert!(
+                    crate::account_authority::managed_home_run_account_binding(provider, run)
+                        .is_none()
                 );
             }
             Ok(())

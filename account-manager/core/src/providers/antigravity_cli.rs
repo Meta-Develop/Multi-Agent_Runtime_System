@@ -476,6 +476,10 @@ fn run_usage_command(program: &Path, home: &Path, timeout: Duration) -> Option<V
         .arg("--json")
         .current_dir(home)
         .env("HOME", home)
+        // Ambient XDG overrides must not redirect the isolated-HOME probe.
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_STATE_HOME")
         .env("NO_COLOR", "1")
         .env("TERM", "dumb")
         .stdin(Stdio::null())

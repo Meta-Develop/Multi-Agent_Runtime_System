@@ -629,6 +629,34 @@ fn delete_account_with_authority(
     adapter: &dyn ProviderAdapter,
     authority: &AccountAuthority,
 ) -> Result<()> {
+    delete_account_inner(
+        provider_id,
+        account_id,
+        expected_incarnation,
+        adapter,
+        authority,
+    )?;
+    // A deleted account must not stay pinned, or the provider would be stuck on
+    // a pin that can never resolve (`mars account remove` does the same).
+    if let AccountAuthority::InProcess(registry) = authority {
+        if let Some(data_dir) = registry
+            .metadata_path()
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            SelectionPolicyStore::load(data_dir)?.clear_pin_if_matches(provider_id, account_id)?;
+        }
+    }
+    Ok(())
+}
+
+fn delete_account_inner(
+    provider_id: &str,
+    account_id: &str,
+    expected_incarnation: Option<&str>,
+    adapter: &dyn ProviderAdapter,
+    authority: &AccountAuthority,
+) -> Result<()> {
     if matches!(authority, AccountAuthority::Remote(_)) {
         return Err(Error::NotImplemented("remote delete_account"));
     }
@@ -2371,6 +2399,76 @@ mod tests {
             auth_err,
             Error::AccountAuthorityUnavailable { .. }
         ));
+    }
+
+    #[test]
+    fn delete_account_clears_only_the_matching_pin() {
+        use coding_agent_manager_core::account_selection::AccountSelectionMode;
+
+        let temp = tempfile::tempdir().expect("isolated pin clear");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let metadata_path = crate::paths::stored_accounts_path(&data);
+        let registry = crate::account_authority::StoredAccountRegistry::new(metadata_path.clone());
+        for id in ["work", "play"] {
+            registry
+                .begin_add(
+                    "codex-cli",
+                    id,
+                    id,
+                    AuthKind::OAuth,
+                    crate::model::StoredAccountMaterial::VendorHome,
+                )
+                .expect("begin codex");
+            let dir = data.join("accounts/codex-cli").join(id);
+            fs::create_dir_all(&dir).expect("mkdir managed");
+            fs::write(
+                dir.join("auth.json"),
+                br#"{"tokens":{"access_token":"tok"}}"#,
+            )
+            .expect("write auth");
+            registry.complete_add("codex-cli", id).expect("complete");
+        }
+        let incarnation = |id: &str| {
+            registry
+                .account("codex-cli", id)
+                .expect("account")
+                .account_incarnation
+        };
+        let adapter = providers::codex_cli::CodexCliAdapter::with_home(&home).with_data_dir(&data);
+        let authority = AccountAuthority::InProcess(
+            crate::account_authority::StoredAccountRegistry::new(metadata_path),
+        );
+
+        let mut policies = SelectionPolicyStore::load(&data).expect("policies");
+        policies.set_pinned("codex-cli", "work").expect("pin work");
+        // Deleting a different account keeps the pin.
+        delete_account_with_authority(
+            "codex-cli",
+            "play",
+            Some(&incarnation("play")),
+            &adapter,
+            &authority,
+        )
+        .expect("delete play");
+        let kept = SelectionPolicyStore::load(&data).expect("reload");
+        assert_eq!(
+            kept.policy_for("codex-cli").mode,
+            AccountSelectionMode::Pinned
+        );
+        // Deleting the pinned account reverts the provider to auto.
+        delete_account_with_authority(
+            "codex-cli",
+            "work",
+            Some(&incarnation("work")),
+            &adapter,
+            &authority,
+        )
+        .expect("delete work");
+        let cleared = SelectionPolicyStore::load(&data).expect("reload");
+        let policy = cleared.policy_for("codex-cli");
+        assert_eq!(policy.mode, AccountSelectionMode::Auto);
+        assert_eq!(policy.pinned_account_id, None);
     }
 
     #[test]

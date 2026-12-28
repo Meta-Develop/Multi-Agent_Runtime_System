@@ -24,6 +24,8 @@ pub(crate) mod cursor;
 pub(crate) mod gemini;
 #[cfg(target_os = "linux")]
 pub(crate) mod grok;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod managed_home;
 #[cfg(target_os = "linux")]
 pub(crate) mod selected_launch;
 #[cfg(target_os = "linux")]
@@ -37,6 +39,10 @@ pub(crate) const CLAUDE_CODE_PROVIDER_ID: &str = "claude-code";
 pub(crate) const GEMINI_CLI_PROVIDER_ID: &str = "gemini-cli";
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const CURSOR_PROVIDER_ID: &str = "cursor";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const VIBE_CLI_PROVIDER_ID: &str = "vibe-cli";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const ANTIGRAVITY_CLI_PROVIDER_ID: &str = "antigravity-cli";
 
 #[cfg(target_os = "linux")]
 pub(crate) const CODEX_CLI_PROVIDER_ID: &str = "codex-cli";
@@ -189,6 +195,10 @@ pub(crate) fn cam_socket_for_run_selection(
         }
         CURSOR_PROVIDER_ID => {
             cursor_run_account_binding(run_id).and_then(|frozen| frozen.authority_socket)
+        }
+        VIBE_CLI_PROVIDER_ID | ANTIGRAVITY_CLI_PROVIDER_ID => {
+            managed_home_run_account_binding(provider_id, run_id)
+                .and_then(|frozen| frozen.authority_socket)
         }
         _ => None,
     };
@@ -506,6 +516,125 @@ static CLAUDE_RUN_ACCOUNT_BINDINGS: Mutex<BTreeMap<String, FrozenClaudeSelectedB
     Mutex::new(BTreeMap::new());
 static CURSOR_RUN_ACCOUNT_BINDINGS: Mutex<BTreeMap<String, FrozenCursorSelectedBinding>> =
     Mutex::new(BTreeMap::new());
+
+/// Frozen selected binding for a provider whose managed account is an isolated
+/// vendor home (Vibe, Antigravity). Launch stages the session from exactly
+/// [`Self::managed_home`] and never falls back to the ambient operator home.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct FrozenManagedHomeSelectedBinding {
+    pub authority_socket: Option<std::path::PathBuf>,
+    pub authority_id: Option<String>,
+    pub provider_id: String,
+    pub account_id: String,
+    pub account_incarnation: String,
+    pub selection_revision: u64,
+    /// Isolated managed home resolved from the registry at selection time;
+    /// `None` when it could not be resolved, which launch refuses.
+    pub managed_home: Option<std::path::PathBuf>,
+}
+
+impl FrozenManagedHomeSelectedBinding {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn from_selected_binding(
+        authority_id: Option<String>,
+        binding: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+        managed_home: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            authority_socket: None,
+            authority_id,
+            provider_id: binding.provider_id.clone(),
+            account_id: binding.account_id.clone(),
+            account_incarnation: binding.account_incarnation.clone(),
+            selection_revision: binding.selection_revision,
+            managed_home,
+        }
+    }
+}
+
+/// Whether `provider_id` binds its managed account as an isolated vendor home.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn is_managed_home_provider(provider_id: &str) -> bool {
+    matches!(
+        provider_id,
+        VIBE_CLI_PROVIDER_ID | ANTIGRAVITY_CLI_PROVIDER_ID
+    )
+}
+
+/// Production-contract stores of admitted managed-home bindings keyed by
+/// `(provider id, supervisor run id)`.
+static MANAGED_HOME_RUN_ACCOUNT_BINDINGS: Mutex<
+    BTreeMap<(String, String), FrozenManagedHomeSelectedBinding>,
+> = Mutex::new(BTreeMap::new());
+
+/// Admit or clear the immutable managed-home binding of one provider for a run.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn admit_managed_home_run_account_binding(
+    provider_id: &str,
+    run_id: &str,
+    frozen: Option<FrozenManagedHomeSelectedBinding>,
+) -> Option<FrozenManagedHomeSelectedBinding> {
+    let mut slots = MANAGED_HOME_RUN_ACCOUNT_BINDINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (provider_id.to_string(), run_id.to_string());
+    match frozen {
+        Some(frozen) => {
+            slots.insert(key, frozen.clone());
+            Some(frozen)
+        }
+        None => {
+            slots.remove(&key);
+            None
+        }
+    }
+}
+
+/// Clone the admitted managed-home binding of `provider_id` for one run.
+pub(crate) fn managed_home_run_account_binding(
+    provider_id: &str,
+    run_id: &str,
+) -> Option<FrozenManagedHomeSelectedBinding> {
+    MANAGED_HOME_RUN_ACCOUNT_BINDINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(provider_id.to_string(), run_id.to_string()))
+        .cloned()
+}
+
+/// Record or clear the Vibe / Antigravity binding admitted from selector
+/// observation for one run, resolving the account's isolated managed home from
+/// the registry under `data_dir` (matching incarnation, `Complete` only).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn record_observed_managed_home_selection(
+    run_id: Option<&str>,
+    provider_id: &str,
+    authority_id: Option<String>,
+    binding: Option<&coding_agent_manager_lib::account_authority::SelectedAccountBinding>,
+    authority_socket: Option<&std::path::Path>,
+    data_dir: Option<&std::path::Path>,
+) -> Option<FrozenManagedHomeSelectedBinding> {
+    if !is_managed_home_provider(provider_id) {
+        return None;
+    }
+    let frozen = binding.map(|binding| {
+        let managed_home = data_dir
+            .and_then(|data_dir| managed_home::resolve_managed_home(data_dir, binding).ok());
+        let mut frozen = FrozenManagedHomeSelectedBinding::from_selected_binding(
+            authority_id,
+            binding,
+            managed_home,
+        );
+        frozen.authority_socket = authority_socket.map(Into::into);
+        frozen
+    });
+    if let Some(run_id) = run_id {
+        admit_managed_home_run_account_binding(provider_id, run_id, frozen.clone());
+    }
+    frozen
+}
 
 /// Record or clear the Grok binding admitted from selector observation for one run.
 #[cfg(target_os = "linux")]

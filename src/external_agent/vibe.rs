@@ -1345,7 +1345,10 @@ impl Drop for AssignedVibeAccountHome {
 /// The override is scoped to the calling thread, so concurrent assignments
 /// bound to different accounts never observe each other's home.
 #[cfg(unix)]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
 pub(crate) fn assign_managed_account_home(home: &Path) -> Result<AssignedVibeAccountHome> {
     if !home.is_absolute() {
         bail!("managed Vibe account home must be an absolute path");

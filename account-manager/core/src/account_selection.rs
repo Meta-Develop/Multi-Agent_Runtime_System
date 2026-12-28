@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
+use crate::account_authority::lock::RegistryFileLock;
 use crate::error::{Error, Result};
 use crate::{fsx, paths};
 
@@ -157,9 +158,33 @@ impl SelectionPolicyStore {
         })
     }
 
+    /// Remove a pin to `account_id` (reverting the provider to automatic
+    /// selection) only when that exact pin is currently stored; returns whether
+    /// a pin was cleared. The check and the write happen under one lock, so a
+    /// concurrent re-pin to another account is never clobbered.
+    pub fn clear_pin_if_matches(&mut self, provider_id: &str, account_id: &str) -> Result<bool> {
+        let _lock = RegistryFileLock::acquire(&self.path)?;
+        let mut latest = read_policies(&self.path)?;
+        let matches = latest.get(provider_id).is_some_and(|policy| {
+            policy.mode == AccountSelectionMode::Pinned
+                && policy.pinned_account_id.as_deref() == Some(account_id)
+        });
+        if matches {
+            latest.insert(
+                provider_id.to_owned(),
+                ProviderSelectionPolicy::auto(provider_id),
+            );
+            write_policies(&self.path, &latest)?;
+        }
+        self.policies = latest;
+        Ok(matches)
+    }
+
     fn set(&mut self, policy: ProviderSelectionPolicy) -> Result<ProviderSelectionPolicy> {
         policy.validate()?;
-        // Re-read so a concurrent writer's other providers are not lost.
+        // Serialize against other processes (CLI, Desktop), then re-read so a
+        // concurrent writer's other providers are not lost.
+        let _lock = RegistryFileLock::acquire(&self.path)?;
         let mut latest = read_policies(&self.path)?;
         latest.insert(policy.provider_id.clone(), policy.clone());
         write_policies(&self.path, &latest)?;
@@ -274,27 +299,63 @@ impl RankedAccount {
     }
 }
 
-/// Window length encoded in a label such as `5h`, `7d`, `1m` (one month),
-/// `30d` or `5 hours`; falls back to a one-hour window for unrecognized labels.
+/// Window length encoded in a provider label such as `5h`, `7d`, `90m`, `3mo`,
+/// `monthly`, `weekly`, `codex:5h` or `5 hours`; falls back to a one-hour window
+/// only when the label is absent or unrecognized.
 pub fn window_duration_from_label(label: Option<&str>) -> Duration {
-    parse_window_label(label).unwrap_or(DEFAULT_WINDOW)
+    label
+        .and_then(parse_window_duration_seconds)
+        .map(Duration::seconds)
+        .unwrap_or(DEFAULT_WINDOW)
 }
 
-fn parse_window_label(label: Option<&str>) -> Option<Duration> {
-    let text = label?.trim().to_ascii_lowercase();
-    let split = text.find(|c: char| !c.is_ascii_digit())?;
-    let (digits, unit) = text.split_at(split);
+/// Pure parser shared by every selection path: the length in seconds of a
+/// quota-window label, or `None` when the label is not recognized.
+///
+/// Accepts an optional non-empty `<id>:` prefix (`codex:5h`, `primary:weekly`),
+/// named windows (`hourly`, `daily`, `weekly`, `monthly` and their singular
+/// spellings) and `<N><unit>` forms where `m` means minutes and `mo` months
+/// (30 days).
+pub fn parse_window_duration_seconds(label: &str) -> Option<i64> {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 3_600;
+    const DAY: i64 = 86_400;
+    const WEEK: i64 = 7 * DAY;
+    const MONTH: i64 = 30 * DAY;
+
+    let lowered = label.trim().to_ascii_lowercase();
+    let body = match lowered.rsplit_once(':') {
+        Some((prefix, suffix)) => {
+            if prefix.trim().is_empty() {
+                return None;
+            }
+            suffix.trim()
+        }
+        None => lowered.as_str(),
+    };
+    let named = match body {
+        "hourly" | "hour" => Some(HOUR),
+        "daily" | "day" => Some(DAY),
+        "weekly" | "week" => Some(WEEK),
+        "monthly" | "month" => Some(MONTH),
+        _ => None,
+    };
+    if named.is_some() {
+        return named;
+    }
+    let split = body.find(|c: char| !c.is_ascii_digit())?;
+    let (digits, unit) = body.split_at(split);
     let count: i64 = digits.parse().ok().filter(|count| *count > 0)?;
-    let unit_seconds: i64 = match unit.trim() {
+    let unit_seconds = match unit.trim() {
         "s" | "sec" | "secs" | "second" | "seconds" => 1,
-        "min" | "mins" | "minute" | "minutes" => 60,
-        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
-        "d" | "day" | "days" => 86_400,
-        "w" | "wk" | "week" | "weeks" => 7 * 86_400,
-        "m" | "mo" | "month" | "months" => 30 * 86_400,
+        "m" | "min" | "mins" | "minute" | "minutes" => MINUTE,
+        "h" | "hr" | "hrs" | "hour" | "hours" => HOUR,
+        "d" | "day" | "days" => DAY,
+        "w" | "wk" | "wks" | "week" | "weeks" => WEEK,
+        "mo" | "mon" | "month" | "months" => MONTH,
         _ => return None,
     };
-    count.checked_mul(unit_seconds).map(Duration::seconds)
+    count.checked_mul(unit_seconds)
 }
 
 /// Fraction of the window that remains until `resets_at`, clamped to

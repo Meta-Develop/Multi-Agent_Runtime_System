@@ -1,8 +1,8 @@
 use crate::account_authority::{
     CodexRunAccountBinding, FrozenClaudeSelectedBinding, FrozenCodexSelectedBinding,
     FrozenCursorSelectedBinding, FrozenGeminiSelectedBinding, FrozenGrokSelectedBinding,
-    ManagedCursorAccountSelectionEvidence, ManagedGeminiAccountSelectionEvidence,
-    ManagedGrokAccountSelectionEvidence,
+    FrozenManagedHomeSelectedBinding, ManagedCursorAccountSelectionEvidence,
+    ManagedGeminiAccountSelectionEvidence, ManagedGrokAccountSelectionEvidence,
 };
 use crate::agent_lifecycle::{AgentLaunchMetadata, MARS_RUN_ID_ENV, MARS_TASK_ID_ENV};
 use crate::artifacts::state_auth::sha256_hex;
@@ -438,6 +438,11 @@ pub struct ExternalAgentCommand {
     /// Immutable Gemini account binding admitted for this run.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     gemini_run_account_binding: Option<FrozenGeminiSelectedBinding>,
+    /// Immutable managed-home account binding (Vibe, Antigravity) admitted for this
+    /// run. Launch stages the session from exactly this home and never falls back
+    /// to the ambient operator home.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    managed_home_run_account_binding: Option<FrozenManagedHomeSelectedBinding>,
     /// Immutable Claude account binding admitted for this run.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     claude_run_account_binding: Option<FrozenClaudeSelectedBinding>,
@@ -4873,6 +4878,7 @@ impl ExternalAgentCommand {
             selected_merge_arbiter: None,
             claude_run_account_binding: None,
             gemini_run_account_binding: None,
+            managed_home_run_account_binding: None,
             cursor_run_account_binding: None,
         }
     }
@@ -4948,6 +4954,7 @@ impl ExternalAgentCommand {
             selected_merge_arbiter: None,
             claude_run_account_binding: None,
             gemini_run_account_binding: None,
+            managed_home_run_account_binding: None,
             cursor_run_account_binding: None,
         }
     }
@@ -5021,6 +5028,7 @@ impl ExternalAgentCommand {
             selected_merge_arbiter: None,
             claude_run_account_binding: None,
             gemini_run_account_binding: None,
+            managed_home_run_account_binding: None,
             cursor_run_account_binding: None,
         }
     }
@@ -5943,6 +5951,21 @@ impl ExternalAgentCommand {
             self.cursor_run_account_binding =
                 crate::account_authority::cursor_run_account_binding(&run_id);
         }
+        if self.managed_home_run_account_binding.is_none() {
+            let provider = match self.invocation {
+                ExternalAgentInvocation::Vibe => {
+                    Some(crate::account_authority::VIBE_CLI_PROVIDER_ID)
+                }
+                ExternalAgentInvocation::Antigravity => {
+                    Some(crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID)
+                }
+                _ => None,
+            };
+            if let Some(provider) = provider {
+                self.managed_home_run_account_binding =
+                    crate::account_authority::managed_home_run_account_binding(provider, &run_id);
+            }
+        }
         self.agent_lifecycle = Some(ExternalAgentLifecycleIdentity {
             registry_repo: registry_repo.into(),
             role: role.into(),
@@ -6276,6 +6299,16 @@ impl ExternalAgentCommand {
         binding: Option<FrozenGrokSelectedBinding>,
     ) -> Self {
         self.grok_run_account_binding = binding;
+        self
+    }
+
+    /// Bind the managed-home account (Vibe, Antigravity) admitted for this run.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_managed_home_run_account_binding(
+        mut self,
+        binding: Option<FrozenManagedHomeSelectedBinding>,
+    ) -> Self {
+        self.managed_home_run_account_binding = binding;
         self
     }
 
@@ -9614,6 +9647,64 @@ fn run_external_agent_runtime(
     run
 }
 
+/// Keeps a managed account home assigned to the launch staging on this thread.
+type ManagedHomeAssignment = Option<Box<dyn std::any::Any>>;
+
+fn assign_managed_launch_home(spec: &ExternalAgentCommand) -> Result<ManagedHomeAssignment> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let data_dir = coding_agent_manager_lib::paths::project_dirs()
+            .map(|dirs| dirs.data_dir().to_path_buf());
+        assign_managed_launch_home_from(spec, data_dir.as_deref())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        if spec.managed_home_run_account_binding.is_some() {
+            bail!("managed multi-account launch requires a Linux or macOS host");
+        }
+        Ok(None)
+    }
+}
+
+/// Revalidate the run's frozen managed-home binding against the registry under
+/// `data_dir` and assign that exact home to the launch staging on this thread.
+/// No binding means no managed account was selected (legacy ambient launch).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assign_managed_launch_home_from(
+    spec: &ExternalAgentCommand,
+    data_dir: Option<&Path>,
+) -> Result<ManagedHomeAssignment> {
+    let provider = match spec.invocation {
+        ExternalAgentInvocation::Vibe => crate::account_authority::VIBE_CLI_PROVIDER_ID,
+        ExternalAgentInvocation::Antigravity => {
+            crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID
+        }
+        _ => return Ok(None),
+    };
+    let Some(frozen) = spec.managed_home_run_account_binding.as_ref() else {
+        return Ok(None);
+    };
+    let data_dir = data_dir.with_context(|| {
+        format!("Coding Agent Manager data directory is unavailable; refusing the ambient `{provider}` home")
+    })?;
+    let home = crate::account_authority::managed_home::verify_frozen_managed_home(
+        data_dir, provider, frozen,
+    )?;
+    if spec.invocation == ExternalAgentInvocation::Antigravity {
+        return Ok(Some(Box::new(antigravity::assign_managed_account_home(
+            &home,
+        )?)));
+    }
+    #[cfg(unix)]
+    {
+        Ok(Some(Box::new(vibe::assign_managed_account_home(&home)?)))
+    }
+    #[cfg(not(unix))]
+    {
+        bail!("Vibe managed-account staging requires a Unix host")
+    }
+}
+
 fn run_external_agent_runtime_inner(
     spec: &ExternalAgentCommand,
     runtime: ExternalExecutionRuntime,
@@ -11027,6 +11118,21 @@ fn run_external_agent_runtime_inner(
             }
         }
     }
+    // A frozen managed Vibe / Antigravity account stages its session from exactly
+    // its isolated home; a stale or unresolved binding refuses, never the ambient home.
+    let managed_home_assignment = match assign_managed_launch_home(spec) {
+        Ok(assignment) => assignment,
+        Err(error) => {
+            report.duration_ms = duration_millis(started.elapsed());
+            record_environment_failure(
+                &mut report,
+                EnvironmentFailureCategory::MissingCredential,
+                None,
+                format!("managed account home refused: {error:#}"),
+            );
+            return report;
+        }
+    };
     if spec.invocation == ExternalAgentInvocation::Vibe {
         let staged_vibe = match output_staging.stage_vibe_launch(spec) {
             Ok(staged) => staged,
@@ -11081,6 +11187,7 @@ fn run_external_agent_runtime_inner(
             return report;
         }
     }
+    drop(managed_home_assignment);
     #[cfg(target_os = "linux")]
     if let Some(session) = grok_session.as_ref() {
         if let Err(error) =
@@ -17722,6 +17829,8 @@ pub(crate) mod deepseek_tests;
 #[cfg(test)]
 #[path = "runtime_adapter/managed_confinement_tests.rs"]
 mod managed_confinement_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod managed_home_launch_tests;
 #[cfg(test)]
 mod managed_readonly_route_tests;
 #[cfg(test)]

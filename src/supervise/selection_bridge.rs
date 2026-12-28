@@ -7126,31 +7126,54 @@ fn snapshot_reset_remaining_basis_points_at(
 
 #[cfg(any(target_os = "linux", test))]
 fn parse_quota_window_seconds(label: &str) -> Option<i64> {
-    let trimmed = label.trim().to_ascii_lowercase();
-    // Accept optional `<limit_id>:` prefixes emitted by multi-bucket providers
-    // such as Codex (`codex:5h`, `codex_mini:7d`) while rejecting empty prefixes.
-    let duration_part = match trimmed.rsplit_once(':') {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        coding_agent_manager_lib::account_selection::parse_window_duration_seconds(label)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        parse_quota_window_seconds_fallback(label)
+    }
+}
+
+/// Portable twin of `parse_window_duration_seconds` for targets that do not
+/// link the account-manager library; keep both in lockstep.
+#[cfg(all(
+    any(target_os = "linux", test),
+    not(any(target_os = "linux", target_os = "macos"))
+))]
+fn parse_quota_window_seconds_fallback(label: &str) -> Option<i64> {
+    const DAY: i64 = 86_400;
+    let lowered = label.trim().to_ascii_lowercase();
+    let body = match lowered.rsplit_once(':') {
         Some((prefix, suffix)) => {
             if prefix.trim().is_empty() {
                 return None;
             }
             suffix.trim()
         }
-        None => trimmed.as_str(),
+        None => lowered.as_str(),
     };
-    let (digits, multiplier) = if let Some(v) = duration_part.strip_suffix('m') {
-        (v, 60_i64)
-    } else if let Some(v) = duration_part.strip_suffix('h') {
-        (v, 3_600_i64)
-    } else if let Some(v) = duration_part.strip_suffix('d') {
-        (v, 86_400_i64)
-    } else if let Some(v) = duration_part.strip_suffix('w') {
-        (v, 7 * 86_400_i64)
-    } else {
-        return None;
+    match body {
+        "hourly" | "hour" => return Some(3_600),
+        "daily" | "day" => return Some(DAY),
+        "weekly" | "week" => return Some(7 * DAY),
+        "monthly" | "month" => return Some(30 * DAY),
+        _ => {}
+    }
+    let split = body.find(|c: char| !c.is_ascii_digit())?;
+    let (digits, unit) = body.split_at(split);
+    let count: i64 = digits.parse().ok().filter(|count| *count > 0)?;
+    let unit_seconds = match unit.trim() {
+        "s" | "sec" | "secs" | "second" | "seconds" => 1,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
+        "d" | "day" | "days" => DAY,
+        "w" | "wk" | "wks" | "week" | "weeks" => 7 * DAY,
+        "mo" | "mon" | "month" | "months" => 30 * DAY,
+        _ => return None,
     };
-    let count = digits.parse::<i64>().ok()?;
-    (count > 0).then(|| count.checked_mul(multiplier)).flatten()
+    count.checked_mul(unit_seconds)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -18535,11 +18558,80 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn named_quota_windows_yield_exact_reset_remaining_and_activate_burn_down() {
+        for (label, window_secs) in [
+            ("monthly", 30 * 86_400_i64),
+            ("weekly", 7 * 86_400),
+            ("daily", 86_400),
+            ("codex:5h", 5 * 3_600),
+            ("90m", 90 * 60),
+        ] {
+            // Half the window remains at capture time.
+            let captured = parse_quota_rfc3339_seconds("2026-12-19T00:00:00Z").expect("captured");
+            let resets = captured + window_secs / 2;
+            let resets_at = format_test_rfc3339(resets);
+            assert_eq!(
+                snapshot_reset_remaining_basis_points(
+                    Some(&resets_at),
+                    "2026-12-19T00:00:00Z",
+                    Some(label),
+                ),
+                Some(5_000),
+                "{label}"
+            );
+            // A sliver of the window remaining must surface as a small
+            // reset-remaining ratio so burn-down can activate.
+            let sliver = format_test_rfc3339(captured + window_secs / 100);
+            let reset_bp = snapshot_reset_remaining_basis_points(
+                Some(&sliver),
+                "2026-12-19T00:00:00Z",
+                Some(label),
+            );
+            assert_eq!(reset_bp, Some(100), "{label}");
+            let mut pool =
+                primary_pool_for_selection("codex", &test_admission(), None).expect("primary pool");
+            pool.pool_pressure_basis_points = 3_000;
+            pool.reset_remaining_basis_points = reset_bp;
+            assert!(
+                crate::selection::expiring_quota_burndown_bp(&pool).expect("burn-down") > 0,
+                "burn-down must activate on {label}"
+            );
+        }
+    }
+
+    fn format_test_rfc3339(unix_secs: i64) -> String {
+        let days = unix_secs.div_euclid(86_400);
+        let rem = unix_secs.rem_euclid(86_400);
+        // Civil-from-days (Howard Hinnant) for the proleptic Gregorian calendar.
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        format!(
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+            rem / 3_600,
+            rem % 3_600 / 60,
+            rem % 60
+        )
+    }
+
+    #[test]
     fn quota_window_and_rfc3339_parsers_project_reset_remaining_ratio() {
         assert_eq!(parse_quota_window_seconds("5h"), Some(18_000));
         assert_eq!(parse_quota_window_seconds("7d"), Some(604_800));
         assert_eq!(parse_quota_window_seconds("30m"), Some(1_800));
         assert_eq!(parse_quota_window_seconds("invalid"), None);
+        assert_eq!(parse_quota_window_seconds("90m"), Some(5_400));
+        assert_eq!(parse_quota_window_seconds("3mo"), Some(3 * 2_592_000));
+        assert_eq!(parse_quota_window_seconds("monthly"), Some(2_592_000));
+        assert_eq!(parse_quota_window_seconds("weekly"), Some(604_800));
+        assert_eq!(parse_quota_window_seconds("daily"), Some(86_400));
+        assert_eq!(parse_quota_window_seconds("primary:weekly"), Some(604_800));
         let captured = parse_quota_rfc3339_seconds("2026-12-19T00:00:00Z").expect("captured");
         let resets = parse_quota_rfc3339_seconds("2026-12-19T02:30:00Z").expect("resets");
         assert_eq!(resets - captured, 9_000);

@@ -746,13 +746,9 @@ mod imp {
         .with_context(|| format!("cannot remove account `{}`", account.id))?;
 
         let mut policies = context.policy_store()?;
-        let was_pinned =
-            policies.policy_for(provider).pinned_account_id.as_deref() == Some(account.id.as_str());
-        if was_pinned {
-            policies
-                .set_auto(provider)
-                .context("the account was removed but clearing its pin failed")?;
-        }
+        let was_pinned = policies
+            .clear_pin_if_matches(provider, &account.id)
+            .context("the account was removed but clearing its pin failed")?;
         let ledger = paths::usage_ledger_path(&context.data_dir);
         if ledger.exists() {
             ObservedQuotaCache::with_persistence(ledger).invalidate_account_incarnation(

@@ -9,7 +9,7 @@ pub mod claude_credential;
 mod document;
 mod incarnation;
 mod launch_operation;
-mod lock;
+pub(crate) mod lock;
 mod observe;
 mod operation;
 mod protocol;

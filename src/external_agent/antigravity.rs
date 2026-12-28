@@ -314,7 +314,10 @@ impl Drop for AssignedAntigravityAccountHome {
 ///
 /// The override is scoped to the calling thread, so concurrent assignments
 /// bound to different accounts never observe each other's home.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
 pub(crate) fn assign_managed_account_home(home: &Path) -> Result<AssignedAntigravityAccountHome> {
     if !home.is_absolute() {
         bail!("managed Antigravity account home must be an absolute path");
