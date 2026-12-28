@@ -335,9 +335,16 @@ impl ManagedDistroInventory {
         let first_is_row = first_cols
             .last()
             .is_some_and(|col| col.parse::<u8>().is_ok());
-        // Accept a single localized 3-column header (e.g. "NAME STATE VERSION"
-        // or "名前 状態 バージョン") only when non-default and non-numeric.
-        let header = !first.trim_start().starts_with('*') && !first_is_row && first_cols.len() == 3;
+        // Accept a single localized 3-column header (e.g. "  NAME  STATE  VERSION"
+        // or "  名前 状態 バージョン"): real `wsl --list --verbose` headers carry
+        // the two-space default-marker indent and three purely alphabetic labels.
+        let header = first.starts_with("  ")
+            && !first.trim_start().starts_with('*')
+            && !first_is_row
+            && first_cols.len() == 3
+            && first_cols
+                .iter()
+                .all(|col| col.chars().all(char::is_alphabetic));
         let row_count = lines.count() + usize::from(!header);
         let installed =
             distributions(output).map_err(ManagedDistroError::InvalidDistributionList)?;
@@ -1244,6 +1251,14 @@ mod tests {
         .is_err());
         assert!(ManagedDistroInventory::from_wsl_list(
             "garbage prefix\n  名前                状態       バージョン\r\n* Ubuntu 日本語       実行中     2\r\n"
+        )
+        .is_err());
+        assert!(ManagedDistroInventory::from_wsl_list(
+            "mars-runtime Stopped unknown\n  Ubuntu  Running  2\n"
+        )
+        .is_err());
+        assert!(ManagedDistroInventory::from_wsl_list(
+            "  mars-runtime  Stopped  unknown\n  Ubuntu  Running  2\n"
         )
         .is_err());
     }

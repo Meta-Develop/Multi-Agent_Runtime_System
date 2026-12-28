@@ -1026,8 +1026,8 @@ struct WslOnboardArgs {
 
 fn parse_existing_distro(value: &str) -> std::result::Result<Distribution, String> {
     value
-        .rsplit_once(':')
-        .filter(|(name, _)| valid_inventory_distro_name(name))
+        .split_once(':')
+        .filter(|(name, version)| !version.contains(':') && valid_inventory_distro_name(name))
         .and_then(|(name, version)| {
             let version = version.parse().ok().filter(|version| *version > 0)?;
             Some(Distribution {
@@ -1569,6 +1569,7 @@ mod tests {
         }
         for existing in [
             "mars-runtime",
+            "mars-runtime:2:2",
             ":2",
             "mars-runtime :2",
             " mars-runtime:2",
