@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-MANIFEST = ROOT / "Cargo.toml"
+MANIFEST = ROOT / "crates" / "mars" / "Cargo.toml"
 WORKFLOW = ROOT / ".github" / "workflows" / "issue-118-msrv.yml"
 
 

@@ -84,7 +84,7 @@ def main() -> int:
     parser.add_argument("--check-only", action="store_true", help="validate exception scope without running audit tools")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
-    desktop = root / "account-manager/src-tauri"
+    desktop = root / "apps/desktop/src-tauri"
     try:
         def read(path: Path) -> dict:
             return tomllib.loads(path.read_text(encoding="utf-8"))

@@ -114,7 +114,7 @@ class DesktopSupplyChainTests(unittest.TestCase):
     def test_last_exception_can_be_removed_after_upstream_fix(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            desktop = root / "account-manager/src-tauri"
+            desktop = root / "apps/desktop/src-tauri"
             desktop.mkdir(parents=True)
             (root / ".cargo").mkdir()
             (desktop / "Cargo.toml").write_text('[package]\nname = "desktop"\n')

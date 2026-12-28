@@ -75,7 +75,7 @@ def main() -> int:
         return 1
     # Keep desktop defaults and every target enabled when validating stores.
     failed = False
-    for manifest in (Path("Cargo.toml"), Path("account-manager/src-tauri/Cargo.toml")):
+    for manifest in (Path("Cargo.toml"), Path("apps/desktop/src-tauri/Cargo.toml")):
         try:
             check_workspace(root, manifest)
         except (ValueError, subprocess.CalledProcessError) as error:

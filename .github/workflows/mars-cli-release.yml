@@ -44,7 +44,7 @@ jobs:
           import os
           import tomllib
 
-          with open("Cargo.toml", "rb") as manifest:
+          with open("crates/mars/Cargo.toml", "rb") as manifest:
               expected = "v" + tomllib.load(manifest)["package"]["version"]
           if os.environ["RELEASE_TAG"] not in ("", expected):
               raise SystemExit(f"Expected release tag {expected}")
@@ -106,7 +106,7 @@ jobs:
           target = os.environ["TARGET"]
           commit = os.environ["GITHUB_SHA"]
           binary = Path("target", target, "release", "mars.exe" if os.name == "nt" else "mars")
-          with open("Cargo.toml", "rb") as manifest:
+          with open("crates/mars/Cargo.toml", "rb") as manifest:
               version = tomllib.load(manifest)["package"]["version"]
           lines = subprocess.check_output([binary, "--version"], text=True).splitlines()
           if not re.fullmatch(r"[0-9a-f]{40}", commit) or lines != [

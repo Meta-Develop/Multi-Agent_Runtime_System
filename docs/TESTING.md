@@ -37,7 +37,7 @@ nix develop . -c cargo test --locked --lib supervise::tests::budget::
 | Other `external_agent` | `lib external-agent` |
 | `worktree`, `repository_state`, `state_migration` | `lib worktree` |
 | Other library modules | `lib rest` |
-| `tests/merge_cli.rs`, `tests/pr_issue_cli.rs` | `non-lib merge` |
+| `crates/mars/tests/merge_cli.rs`, `crates/mars/tests/pr_issue_cli.rs` | `non-lib merge` |
 | Other integration tests, binaries, examples and benchmarks | `non-lib other` |
 | Rust documentation examples, including `compile_fail` | `doc` |
 

@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Build and stage the unified MARS Suite: MARS Desktop plus the bundled `mars` CLI.
 
-The suite is the Tauri desktop app (`account-manager/`) built with the
+The suite is the Tauri desktop app (`apps/desktop/`) built with the
 `src-tauri/tauri.suite.conf.json` overlay, which declares the `mars` CLI as an
 external binary (sidecar). Tauri looks the sidecar up as
-`account-manager/src-tauri/binaries/mars-<target-triple>[.exe]`, so every build
+`apps/desktop/src-tauri/binaries/mars-<target-triple>[.exe]`, so every build
 first stages the freshly built and version-checked CLI there.
 
 Subcommands (stdlib only, Python 3.9+, macOS/Linux/Windows):
 
   stage-cli      build or accept a `mars` binary, verify `--version`, stage sidecar
   build          stage the sidecar, run `tauri build`, verify the bundle artifacts
-  print-version  print the root Cargo.toml package version (used for release asset names)
+  print-version  print the crates/mars/Cargo.toml package version (used for release asset names)
   install-macos  build the .app, install it atomically and link `mars` into a bin dir
 
 Every step fails closed with a non-zero exit status and an `error:` line on
@@ -35,7 +35,8 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-APP_DIR_NAME = "account-manager"
+APP_DIR_NAME = "apps/desktop"
+MARS_MANIFEST_RELATIVE = "crates/mars/Cargo.toml"
 SUITE_CONFIG_RELATIVE = "src-tauri/tauri.suite.conf.json"
 APP_BUNDLE_NAME = "MARS Desktop.app"
 LEGACY_APP_BUNDLE_NAME = "MARS Workbench.app"
@@ -443,7 +444,7 @@ def stage_cli(
     validate_target_triple(triple)
     if build == (mars_bin is not None):
         raise SuiteError("pass exactly one of --build or --mars-bin")
-    version = read_package_version(repo_root / "Cargo.toml")
+    version = read_package_version(repo_root / MARS_MANIFEST_RELATIVE)
     source = build_cli(repo_root, triple) if build else mars_bin
     assert source is not None
     version_lines: Optional[List[str]] = None
@@ -472,7 +473,7 @@ def run_tauri_build(repo_root: Path, triple: str, bundles: Sequence[str], *, no_
     if npx is None:
         raise SuiteError("npx not found on PATH")
     command = tauri_build_command(npx, triple, bundles, no_sign=no_sign)
-    log("+ (cd account-manager) " + " ".join(command))
+    log(f"+ (cd {APP_DIR_NAME}) " + " ".join(command))
     result = subprocess.run(command, cwd=app_dir, check=False)
     if result.returncode != 0:
         raise SuiteError(f"tauri build failed with exit status {result.returncode}")
@@ -531,7 +532,7 @@ def install_macos(
         raise SuiteError(f"install-macos needs an *-apple-darwin target, got {triple}")
     if triple != host_macos_triple():
         raise SuiteError(f"install-macos only supports the host architecture ({host_macos_triple()}), got {triple}")
-    version = read_package_version(repo_root / "Cargo.toml")
+    version = read_package_version(repo_root / MARS_MANIFEST_RELATIVE)
     built_app = bundle_root(repo_root, triple) / "macos" / APP_BUNDLE_NAME
     if skip_build:
         if not built_app.is_dir():
@@ -617,7 +618,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not execute the binary (cross-architecture targets that the host cannot run).",
     )
 
-    sub.add_parser("print-version", help="Print the root Cargo.toml package version.")
+    sub.add_parser("print-version", help="Print the crates/mars/Cargo.toml package version.")
 
     build = sub.add_parser("build", help="Build suite installers with tauri build.")
     build.add_argument("--target", required=True)
@@ -680,7 +681,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "print-version":
         try:
-            print(read_package_version(REPO_ROOT / "Cargo.toml"))
+            print(read_package_version(REPO_ROOT / MARS_MANIFEST_RELATIVE))
         except SuiteError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1

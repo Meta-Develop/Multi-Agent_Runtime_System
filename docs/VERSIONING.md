@@ -52,11 +52,11 @@ Optional pre-release suffixes (`-alpha.N`, `-beta.N`, `-rc.N`) may be used when 
 
 ## Synchronized Files
 
-`Cargo.toml` (`[package].version`) is the single source of truth for the `mars` crate version. `src/build_identity.rs` (`CARGO_PKG_VERSION`) and `flake.nix` read it automatically.
+`crates/mars/Cargo.toml` (`[package].version`) is the single source of truth for the `mars` crate version. `crates/mars/src/build_identity.rs` (`CARGO_PKG_VERSION`) and `flake.nix` read it automatically.
 
 When bumping `multi-agent-runtime-system`, update all of the following files in the same change:
 
-1. `Cargo.toml` — `[package].version`
+1. `crates/mars/Cargo.toml` — `[package].version`
 2. `Cargo.lock` — `[[package]]` entry for `multi-agent-runtime-system`
 3. `deny.toml` — license exception `multi-agent-runtime-system@<version>`
 4. `packaging/darwin-vm/Helper.swift` — `helperVersion`
@@ -66,7 +66,7 @@ When bumping `multi-agent-runtime-system`, update all of the following files in 
 
 ## Independent Components and Schemas
 
-- **Account Manager / MARS Desktop (`account-manager/`):** `coding-agent-manager` (`account-manager/core`) and the desktop application (`account-manager/src-tauri`, `account-manager/package.json`) maintain their own version stream independently of `multi-agent-runtime-system`. When bumping `coding-agent-manager`, update its manifests, lockfiles, `account-manager/src-tauri/deny.toml`, `account-manager/src-tauri/tauri.conf.json`, `account-manager/package.json`, `account-manager/package-lock.json`, and `account-manager/nix/package.nix` together.
+- **Account Manager / MARS Desktop (`apps/desktop/`):** `coding-agent-manager` (`crates/account-manager`) and the desktop application (`apps/desktop/src-tauri`, `apps/desktop/package.json`) maintain their own version stream independently of `multi-agent-runtime-system`. When bumping `coding-agent-manager`, update its manifests, lockfiles, `apps/desktop/src-tauri/deny.toml`, `apps/desktop/src-tauri/tauri.conf.json`, `apps/desktop/package.json`, `apps/desktop/package-lock.json`, and `apps/desktop/nix/package.nix` together.
 - **JSON Schemas (`schemas/`):** Structured report and plan schemas carry explicit `schema_version` integers and evolve only when their wire contract changes, not on every crate bump.
 
 ## When and How to Bump

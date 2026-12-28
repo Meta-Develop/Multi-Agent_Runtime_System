@@ -43,10 +43,10 @@ cargo run -- repo map --repo . --json
 cargo run -- repo map --semantic --repo . --json
 cargo run -- repo megafile query --repo . --json
 cargo run -- repo megafile seed --repo . --json
-cargo run -- repo megafile query src/lib.rs --repo . --json
+cargo run -- repo megafile query crates/mars/src/lib.rs --repo . --json
 cargo run -- repo query symbol WorktreeManager --repo . --json
-cargo run -- repo query path src/worktree.rs --repo . --json
-cargo run -- repo query risk --path src/worktree.rs --repo . --json
+cargo run -- repo query path crates/mars/src/worktree.rs --repo . --json
+cargo run -- repo query risk --path crates/mars/src/worktree.rs --repo . --json
 ```
 
 `repo map` and `repo megafile query` are read-only. In particular, querying an
@@ -373,7 +373,7 @@ not a megafile authority.
 Check the current owner for a path:
 
 ```bash
-cargo run -- sync owner src/lib.rs --repo .
+cargo run -- sync owner crates/mars/src/lib.rs --repo .
 ```
 
 List active claims:
@@ -1285,7 +1285,7 @@ Preview the local LLM boundary without credentials or network access:
 
 ```bash
 cargo run -- llm providers --json
-cargo run -- llm prompt-preview task.md --agent-id agent-a --path src/lib.rs --repo . --json
+cargo run -- llm prompt-preview task.md --agent-id agent-a --path crates/mars/src/lib.rs --repo . --json
 ```
 
 Run a deterministic local fake-provider proposal in an isolated worktree:
@@ -1333,8 +1333,8 @@ Run an opt-in supervisor-of-orchestrators plan:
 # goal.md
 
 - Update the README examples.
-- Update `src/cli.rs` and the `PlanSuperviseArgs` contract.
-- Add focused coverage in `tests/supervise_cli.rs`.
+- Update `crates/mars/src/cli.rs` and the `PlanSuperviseArgs` contract.
+- Add focused coverage in `crates/mars/tests/supervise_cli.rs`.
 ```
 
 ```json
@@ -1360,12 +1360,12 @@ Run an opt-in supervisor-of-orchestrators plan:
     {
       "id": "rust-child",
       "phase": "execution",
-      "assigned_paths": ["src/lib.rs"],
+      "assigned_paths": ["crates/mars/src/lib.rs"],
       "semantic_symbols": ["WorktreeManager"],
       "worker_assignments": [
         {
           "id": "rust-worker",
-          "assigned_paths": ["src/lib.rs"],
+          "assigned_paths": ["crates/mars/src/lib.rs"],
           "semantic_symbols": ["WorktreeManager"]
         }
       ]

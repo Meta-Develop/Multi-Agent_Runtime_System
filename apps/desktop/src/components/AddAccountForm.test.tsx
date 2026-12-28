@@ -1,0 +1,150 @@
+import { render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { describe, expect, it, vi } from 'vitest'
+import AddAccountForm from '@/components/AddAccountForm'
+import type { ProviderDescriptor } from '@/types'
+
+function provider(overrides: Partial<ProviderDescriptor>): ProviderDescriptor {
+  return {
+    id: 'codex-cli',
+    displayName: 'Codex CLI',
+    vendor: 'OpenAI',
+    authKinds: ['oauth'],
+    maturity: 'experimental',
+    installState: 'installed',
+    capabilities: ['add-account', 'switch-account', 'delete-account'],
+    ...overrides,
+  }
+}
+
+const ANTIGRAVITY = provider({
+  id: 'antigravity-cli',
+  displayName: 'Antigravity CLI',
+  vendor: 'Google',
+})
+const VIBE = provider({
+  id: 'vibe-cli',
+  displayName: 'Mistral Vibe',
+  vendor: 'Mistral AI',
+  authKinds: ['oauth', 'api-key'],
+})
+
+const COPILOT = provider({
+  id: 'github-copilot',
+  displayName: 'GitHub Copilot',
+  vendor: 'GitHub',
+  authKinds: ['oauth', 'api-key'],
+  capabilities: [
+    'add-account',
+    'switch-account',
+    'delete-account',
+    'launch-tool',
+  ],
+})
+
+describe('AddAccountForm multi-account providers', () => {
+  it('signs in Antigravity CLI accounts through the OAuth lifecycle', async () => {
+    const user = userEvent.setup()
+    const onAdd = vi.fn().mockResolvedValue(true)
+    render(
+      <AddAccountForm provider={ANTIGRAVITY} disabled={false} onAdd={onAdd} />,
+    )
+
+    expect(
+      screen.getByRole('heading', { name: 'Sign in to Antigravity CLI' }),
+    ).toBeVisible()
+    expect(screen.getByText(/isolated Antigravity home/)).toBeVisible()
+    expect(screen.queryByText(/Import API key/)).toBeNull()
+    expect(screen.getByText('agy login --no-browser')).toBeVisible()
+
+    await user.type(screen.getByLabelText('Nickname'), 'personal-two')
+    await user.click(
+      screen.getByRole('button', { name: 'Sign in to Antigravity CLI' }),
+    )
+    expect(onAdd).toHaveBeenCalledWith('personal-two', 'oauth')
+  })
+
+  it('offers OAuth and a parent-process MISTRAL_API_KEY import for Mistral Vibe', async () => {
+    const user = userEvent.setup()
+    const onAdd = vi.fn().mockResolvedValue(true)
+    render(<AddAccountForm provider={VIBE} disabled={false} onAdd={onAdd} />)
+
+    expect(screen.getByText(/isolated Vibe home/)).toBeVisible()
+    expect(screen.getByText('MISTRAL_API_KEY')).toBeVisible()
+    expect(screen.queryByText('GEMINI_API_KEY')).toBeNull()
+    expect(screen.getAllByText('vibe --setup')).toHaveLength(2)
+
+    await user.type(screen.getByLabelText('Nickname'), 'team')
+    await user.click(
+      screen.getByRole('button', { name: 'Import API key for Mistral Vibe' }),
+    )
+    expect(onAdd).toHaveBeenLastCalledWith('team', 'api-key')
+
+    // A successful add clears the nickname, so enter it again.
+    await user.type(screen.getByLabelText('Nickname'), 'team')
+    await user.click(
+      screen.getByRole('button', { name: 'Sign in to Mistral Vibe' }),
+    )
+    expect(onAdd).toHaveBeenLastCalledWith('team', 'oauth')
+  })
+
+  it('keeps the Gemini import wording on GEMINI_API_KEY', () => {
+    render(
+      <AddAccountForm
+        provider={provider({
+          id: 'gemini-cli',
+          displayName: 'Gemini CLI',
+          authKinds: ['oauth', 'api-key'],
+        })}
+        disabled={false}
+        onAdd={vi.fn()}
+      />,
+    )
+    expect(screen.getByText('GEMINI_API_KEY')).toBeVisible()
+  })
+
+  it('does not offer an API key import for providers that cannot import one', () => {
+    render(
+      <AddAccountForm
+        provider={provider({})}
+        disabled={false}
+        onAdd={vi.fn()}
+      />,
+    )
+    expect(screen.queryByText(/Import API key/)).toBeNull()
+  })
+
+  it('imports a GitHub token from the parent process for GitHub Copilot and never runs OAuth in the window', async () => {
+    const user = userEvent.setup()
+    const onAdd = vi.fn().mockResolvedValue(true)
+    render(<AddAccountForm provider={COPILOT} disabled={false} onAdd={onAdd} />)
+
+    expect(
+      screen.getByRole('heading', { name: 'Add a GitHub Copilot account' }),
+    ).toBeVisible()
+    expect(screen.getByText('COPILOT_GITHUB_TOKEN')).toBeVisible()
+    expect(screen.getByText('GH_TOKEN')).toBeVisible()
+    expect(screen.getByText('GITHUB_TOKEN')).toBeVisible()
+    expect(screen.getByText('mars account add copilot')).toBeVisible()
+    expect(screen.queryByText(/Import API key/)).toBeNull()
+    expect(screen.queryByRole('button', { name: /Sign in/ })).toBeNull()
+    expect(screen.getByText('copilot login')).toBeVisible()
+
+    await user.type(screen.getByLabelText('Nickname'), 'personal')
+    await user.click(
+      screen.getByRole('button', {
+        name: 'Import GitHub token for GitHub Copilot',
+      }),
+    )
+    expect(onAdd).toHaveBeenCalledTimes(1)
+    expect(onAdd).toHaveBeenCalledWith('personal', 'api-key')
+  })
+
+  it('submits the GitHub Copilot form with Enter as a token import', async () => {
+    const user = userEvent.setup()
+    const onAdd = vi.fn().mockResolvedValue(true)
+    render(<AddAccountForm provider={COPILOT} disabled={false} onAdd={onAdd} />)
+    await user.type(screen.getByLabelText('Nickname'), 'work{Enter}')
+    expect(onAdd).toHaveBeenCalledWith('work', 'api-key')
+  })
+})

@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Optional release tag (vX.Y.Z); must match the Cargo.toml package version
+        description: Optional release tag (vX.Y.Z); must match the crates/mars/Cargo.toml package version
         type: string
         required: false
         default: ""
@@ -54,7 +54,7 @@ jobs:
         run: python3 -I -B scripts/ci/check_repository_portability.py
       - name: Verify workbench release invariants
         run: python3 -I -B scripts/ci/verify_workbench_release.py check-all
-      - name: Check release tag matches Cargo.toml version
+      - name: Check release tag matches crates/mars/Cargo.toml version
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
         run: |
@@ -63,10 +63,10 @@ jobs:
           import tomllib
 
           tag = os.environ["RELEASE_TAG"]
-          with open("Cargo.toml", "rb") as manifest:
+          with open("crates/mars/Cargo.toml", "rb") as manifest:
               expected = "v" + tomllib.load(manifest)["package"]["version"]
           if tag and tag != expected:
-              raise SystemExit(f"Release tag {tag!r} does not match Cargo.toml version tag {expected!r}")
+              raise SystemExit(f"Release tag {tag!r} does not match crates/mars/Cargo.toml version tag {expected!r}")
           print(f"release tag check ok (tag={tag or '<none>'}, expected={expected})")
           PY
       - name: Run suite packaging and workflow unit tests
@@ -95,21 +95,21 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version-file: account-manager/.nvmrc
+          node-version-file: apps/desktop/.nvmrc
           cache: npm
-          cache-dependency-path: account-manager/package-lock.json
+          cache-dependency-path: apps/desktop/package-lock.json
       - name: Install pinned Rust toolchains and target
         env:
           TARGET: ${{ matrix.target }}
         run: |
           rustup toolchain install
           rustup target add "${TARGET}"
-          (cd account-manager && rustup toolchain install && rustup target add "${TARGET}")
+          (cd apps/desktop && rustup toolchain install && rustup target add "${TARGET}")
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             . -> target
-            account-manager/src-tauri -> target
+            apps/desktop/src-tauri -> target
           cache-workspace-crates: "false"
           cache-bin: "false"
           shared-key: suite-macos-${{ matrix.target }}
@@ -126,10 +126,10 @@ jobs:
           fi
           python3 -I -B scripts/package-mars-suite.py "${args[@]}"
       - name: Install locked frontend dependencies
-        working-directory: account-manager
+        working-directory: apps/desktop
         run: npm ci
       - name: Build MARS Desktop DMG (signed and notarized only when secrets exist)
-        working-directory: account-manager
+        working-directory: apps/desktop
         env:
           TARGET: ${{ matrix.target }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -159,7 +159,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          images=(account-manager/src-tauri/target/"${TARGET}"/release/bundle/dmg/*.dmg)
+          images=(apps/desktop/src-tauri/target/"${TARGET}"/release/bundle/dmg/*.dmg)
           if [[ ${#images[@]} -ne 1 ]]; then
             echo "Expected exactly one disk image, found ${#images[@]}" >&2
             exit 1
@@ -169,7 +169,7 @@ jobs:
           stage="${RUNNER_TEMP}/suite-stage-macos-${ARCH}"
           mkdir -p "${stage}"
           cp "${images[0]}" "${stage}/mars-suite-${version}-${TARGET}.dmg"
-          cp LICENSE account-manager/NOTICE "${stage}/"
+          cp LICENSE apps/desktop/NOTICE "${stage}/"
           python3 -I -B scripts/ci/verify_workbench_release.py generate-checksums --dir "${stage}"
           python3 -I -B scripts/ci/verify_workbench_release.py verify-checksums --dir "${stage}"
       - name: Upload macOS suite installer
@@ -194,19 +194,19 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version-file: account-manager/.nvmrc
+          node-version-file: apps/desktop/.nvmrc
           cache: npm
-          cache-dependency-path: account-manager/package-lock.json
+          cache-dependency-path: apps/desktop/package-lock.json
       - name: Install pinned Rust toolchains
         run: |
           rustup toolchain install
           rustup target add "${TARGET}"
-          (cd account-manager && rustup toolchain install && rustup target add "${TARGET}")
+          (cd apps/desktop && rustup toolchain install && rustup target add "${TARGET}")
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             . -> target
-            account-manager/src-tauri -> target
+            apps/desktop/src-tauri -> target
           cache-workspace-crates: "false"
           cache-bin: "false"
           shared-key: suite-windows-x86_64
@@ -214,10 +214,10 @@ jobs:
       - name: Build and stage the mars.exe CLI sidecar
         run: python -I -B scripts/package-mars-suite.py stage-cli --target "${TARGET}" --build
       - name: Install locked frontend dependencies
-        working-directory: account-manager
+        working-directory: apps/desktop
         run: npm ci
       - name: Build MARS Desktop NSIS installer (always unsigned)
-        working-directory: account-manager
+        working-directory: apps/desktop
         # Windows code signing needs a certificate import step and Tauri signing config,
         # which this workflow does not have yet; never imply otherwise.
         run: npx tauri build --ci --config src-tauri/tauri.suite.conf.json --no-sign --bundles nsis --target x86_64-pc-windows-msvc --features desktop -- --locked
@@ -225,7 +225,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          installers=(account-manager/src-tauri/target/"${TARGET}"/release/bundle/nsis/*-setup.exe)
+          installers=(apps/desktop/src-tauri/target/"${TARGET}"/release/bundle/nsis/*-setup.exe)
           if [[ ${#installers[@]} -ne 1 ]]; then
             echo "Expected exactly one NSIS installer, found ${#installers[@]}" >&2
             exit 1
@@ -234,7 +234,7 @@ jobs:
           stage="${RUNNER_TEMP}/suite-stage-windows-x86_64"
           mkdir -p "${stage}"
           cp "${installers[0]}" "${stage}/mars-suite-${version}-${TARGET}-setup.exe"
-          cp LICENSE account-manager/NOTICE "${stage}/"
+          cp LICENSE apps/desktop/NOTICE "${stage}/"
           python -I -B scripts/ci/verify_workbench_release.py generate-checksums --dir "${stage}"
           python -I -B scripts/ci/verify_workbench_release.py verify-checksums --dir "${stage}"
       - name: Upload Windows suite installer
@@ -259,9 +259,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version-file: account-manager/.nvmrc
+          node-version-file: apps/desktop/.nvmrc
           cache: npm
-          cache-dependency-path: account-manager/package-lock.json
+          cache-dependency-path: apps/desktop/package-lock.json
       - name: Install Linux desktop prerequisites
         run: |
           sudo apt-get update
@@ -270,12 +270,12 @@ jobs:
       - name: Install pinned Rust toolchains
         run: |
           rustup toolchain install
-          (cd account-manager && rustup toolchain install)
+          (cd apps/desktop && rustup toolchain install)
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             . -> target
-            account-manager/src-tauri -> target
+            apps/desktop/src-tauri -> target
           cache-workspace-crates: "false"
           cache-bin: "false"
           shared-key: suite-linux-x86_64
@@ -283,17 +283,17 @@ jobs:
       - name: Build and stage the mars CLI sidecar
         run: python3 -I -B scripts/package-mars-suite.py stage-cli --target "${TARGET}" --build
       - name: Install locked frontend dependencies
-        working-directory: account-manager
+        working-directory: apps/desktop
         run: npm ci
       - name: Build MARS Desktop deb and rpm bundles
-        working-directory: account-manager
+        working-directory: apps/desktop
         run: npx tauri build --ci --config src-tauri/tauri.suite.conf.json --no-sign --bundles deb,rpm --features desktop -- --locked
       - name: Verify bundled mars, rename and checksum Linux bundles
         run: |
           set -euo pipefail
           shopt -s nullglob
-          debs=(account-manager/src-tauri/target/release/bundle/deb/*.deb)
-          rpms=(account-manager/src-tauri/target/release/bundle/rpm/*.rpm)
+          debs=(apps/desktop/src-tauri/target/release/bundle/deb/*.deb)
+          rpms=(apps/desktop/src-tauri/target/release/bundle/rpm/*.rpm)
           if [[ ${#debs[@]} -ne 1 || ${#rpms[@]} -ne 1 ]]; then
             echo "Expected one .deb and one .rpm bundle, found deb=${#debs[@]} rpm=${#rpms[@]}" >&2
             exit 1
@@ -305,7 +305,7 @@ jobs:
           mkdir -p "${stage}"
           cp "${debs[0]}" "${stage}/mars-suite-${version}-${TARGET}.deb"
           cp "${rpms[0]}" "${stage}/mars-suite-${version}-${TARGET}.rpm"
-          cp LICENSE account-manager/NOTICE "${stage}/"
+          cp LICENSE apps/desktop/NOTICE "${stage}/"
           python3 -I -B scripts/ci/verify_workbench_release.py generate-checksums --dir "${stage}"
           python3 -I -B scripts/ci/verify_workbench_release.py verify-checksums --dir "${stage}"
       - name: Upload Linux suite installers
@@ -418,7 +418,7 @@ jobs:
           version="$(python3 -I -B scripts/package-mars-suite.py print-version)"
           tag="${RELEASE_TAG:-v${version}}"
           if [[ "${tag}" != "v${version}" ]]; then
-            echo "Release tag ${tag} does not match Cargo.toml version v${version}" >&2
+            echo "Release tag ${tag} does not match crates/mars/Cargo.toml version v${version}" >&2
             exit 1
           fi
           notes="${RUNNER_TEMP}/release-notes.md"

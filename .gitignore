@@ -10,7 +10,7 @@ __pycache__/
 /.maco-cache
 /.worktrees/
 # Staged `mars` sidecar binaries for suite installers (built, never committed).
-/account-manager/src-tauri/binaries/
+/apps/desktop/src-tauri/binaries/
 /.worktrees-quarantine-*/
 /.agents
 /.agents/

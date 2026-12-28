@@ -26,7 +26,8 @@ VERSION = "9.8.7"
 
 
 def write_cargo(root: Path, version: str = VERSION) -> None:
-    (root / "Cargo.toml").write_text(
+    (root / "crates" / "mars").mkdir(parents=True, exist_ok=True)
+    (root / "crates" / "mars" / "Cargo.toml").write_text(
         '[workspace]\nmembers = ["."]\n\n[package]\nname = "x"\n'
         f'version = "{version}" # release\nedition = "2021"\n\n'
         '[dependencies]\nfoo = { version = "1.0.0" }\n',
@@ -71,7 +72,7 @@ class PureHelperTests(unittest.TestCase):
     def test_read_package_version_ignores_other_tables(self):
         with tempfile.TemporaryDirectory() as tmp:
             write_cargo(Path(tmp))
-            self.assertEqual(suite.read_package_version(Path(tmp) / "Cargo.toml"), VERSION)
+            self.assertEqual(suite.read_package_version(Path(tmp) / "crates" / "mars" / "Cargo.toml"), VERSION)
 
     def test_read_package_version_missing_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -83,7 +84,7 @@ class PureHelperTests(unittest.TestCase):
                 suite.read_package_version(Path(tmp) / "missing.toml")
 
     def test_reads_real_repo_version(self):
-        version = suite.read_package_version(ROOT / "Cargo.toml")
+        version = suite.read_package_version(ROOT / "crates" / "mars" / "Cargo.toml")
         self.assertRegex(version, r"^\d+\.\d+\.\d+")
 
     def test_version_output_validation(self):
@@ -148,8 +149,8 @@ class StagingTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
         write_cargo(self.root)
-        (self.root / "account-manager" / "src-tauri").mkdir(parents=True)
-        self.binaries = self.root / "account-manager" / "src-tauri" / "binaries"
+        (self.root / "apps" / "desktop" / "src-tauri").mkdir(parents=True)
+        self.binaries = self.root / "apps" / "desktop" / "src-tauri" / "binaries"
 
     def test_stage_sidecar_copies_with_mode_and_replaces(self):
         src = self.root / "mars-src"
@@ -590,7 +591,7 @@ class CliRealRepoSmoke(unittest.TestCase):
             [sys.executable, "-I", "-B", str(SCRIPT), "print-version"], capture_output=True, text=True, check=False
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), suite.read_package_version(ROOT / "Cargo.toml"))
+        self.assertEqual(result.stdout.strip(), suite.read_package_version(ROOT / "crates" / "mars" / "Cargo.toml"))
 
     @unittest.skipUnless(POSIX, "executable bit is POSIX-only")
     def test_script_is_executable(self):

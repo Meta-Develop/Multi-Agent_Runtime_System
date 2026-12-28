@@ -4,8 +4,8 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
-PROBE = ROOT / "src" / "containment_probe.rs"
-HELPER = ROOT / "src" / "test_containment.rs"
+PROBE = ROOT / "crates" / "mars" / "src" / "containment_probe.rs"
+HELPER = ROOT / "crates" / "mars" / "src" / "test_containment.rs"
 
 
 class Issue116CiSelfSkipContract(unittest.TestCase):
