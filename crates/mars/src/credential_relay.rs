@@ -219,6 +219,8 @@ pub enum RelayProviderKind {
 }
 
 impl RelayProviderKind {
+    const ALL: [Self; 4] = [Self::OpenAi, Self::Anthropic, Self::Gemini, Self::Xai];
+
     fn upstream_origin(self) -> &'static str {
         match self {
             Self::OpenAi => "https://api.openai.com",
@@ -310,16 +312,11 @@ impl RelayUpstreamUrl {
         let Some(url::Host::Domain(host)) = url.host() else {
             bail!("upstream URL must name a DNS host");
         };
-        let origin = [
-            RelayProviderKind::OpenAi,
-            RelayProviderKind::Anthropic,
-            RelayProviderKind::Gemini,
-            RelayProviderKind::Xai,
-        ]
-        .into_iter()
-        .map(RelayProviderKind::upstream_origin)
-        .find(|origin| origin.strip_prefix("https://") == Some(host))
-        .context("upstream host is not allowlisted")?;
+        let origin = RelayProviderKind::ALL
+            .into_iter()
+            .map(RelayProviderKind::upstream_origin)
+            .find(|origin| origin.strip_prefix("https://") == Some(host))
+            .context("upstream host is not allowlisted")?;
         // The parser normalizes many spellings; require the input to be canonical.
         let suffix = raw
             .strip_prefix(origin)
@@ -609,6 +606,14 @@ pub struct ReqwestUpstreamTransport {
     timeout: Duration,
 }
 
+impl fmt::Debug for ReqwestUpstreamTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReqwestUpstreamTransport")
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ReqwestUpstreamTransport {
     /// `timeout` bounds the whole exchange, including reading the response.
     pub fn new(timeout: Duration) -> Result<Self> {
@@ -627,18 +632,31 @@ impl ReqwestUpstreamTransport {
     }
 }
 
-fn upstream_url(raw: &str) -> Result<Url, RelayUpstreamError> {
-    let url = Url::parse(raw).map_err(|_| RelayUpstreamError::Transport)?;
-    if url.fragment().is_some() || raw.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+fn upstream_url(raw: &str, auth_header: RelayAuthHeader) -> Result<Url, RelayUpstreamError> {
+    let (provider, suffix) = RelayProviderKind::ALL
+        .into_iter()
+        .find_map(|provider| {
+            raw.strip_prefix(provider.upstream_origin())
+                .map(|suffix| (provider, suffix))
+        })
+        .ok_or(RelayUpstreamError::Transport)?;
+    if auth_header != provider.auth_header() {
         return Err(RelayUpstreamError::Transport);
     }
-    // Check the original authority before URL normalization can hide empty userinfo.
-    let authority = raw
-        .strip_prefix("https://")
-        .and_then(|rest| rest.split(['/', '?']).next())
-        .ok_or(RelayUpstreamError::Transport)?;
-    RelayUpstreamUrl::parse_https(&format!("https://{authority}"))
+    // Check the original target before URL parsing can normalize dot segments.
+    let raw_target = suffix.strip_prefix(":443").unwrap_or(suffix);
+    validate_relay_request_target(raw_target, provider.path_prefixes())
         .map_err(|_| RelayUpstreamError::Transport)?;
+
+    let url = Url::parse(raw).map_err(|_| RelayUpstreamError::Transport)?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.port(), None | Some(443))
+    {
+        return Err(RelayUpstreamError::Transport);
+    }
     Ok(url)
 }
 
@@ -696,7 +714,7 @@ impl UpstreamTransport for ReqwestUpstreamTransport {
         };
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
             .map_err(|_| RelayUpstreamError::Transport)?;
-        let url = upstream_url(&request.url)?;
+        let url = upstream_url(&request.url, request.auth_header)?;
         let mut builder = self
             .client
             .request(method, url)
@@ -2090,17 +2108,34 @@ mod tests {
     }
 
     #[test]
+    fn reqwest_transport_debug_shows_only_timeout() {
+        let transport = ReqwestUpstreamTransport::new(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            format!("{transport:?}"),
+            "ReqwestUpstreamTransport { timeout: 1s, .. }"
+        );
+    }
+
+    #[test]
     fn reqwest_transport_validates_https_allowlisted_upstream_url() {
-        for raw in [
-            "https://api.openai.com/v1/responses?x=1",
-            "https://api.anthropic.com/v1/messages",
-            "https://generativelanguage.googleapis.com/v1beta/models",
-            "https://api.x.ai/v1/models",
+        use RelayAuthHeader::{AuthorizationBearer, XApiKey, XGoogApiKey};
+
+        for (raw, auth) in [
+            (
+                "https://api.openai.com/v1/responses?x=1",
+                AuthorizationBearer,
+            ),
+            ("https://api.anthropic.com/v1/messages", XApiKey),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                XGoogApiKey,
+            ),
+            ("https://api.x.ai/v1/models", AuthorizationBearer),
         ] {
-            assert_eq!(upstream_url(raw).unwrap().as_str(), raw);
+            assert_eq!(upstream_url(raw, auth).unwrap().as_str(), raw);
         }
         assert_eq!(
-            upstream_url("https://api.openai.com:443/v1/models")
+            upstream_url("https://api.openai.com:443/v1/models", AuthorizationBearer)
                 .unwrap()
                 .as_str(),
             "https://api.openai.com/v1/models"
@@ -2108,6 +2143,14 @@ mod tests {
         for raw in [
             "not a URL",
             "http://api.openai.com/v1/models",
+            "https://api.openai.com",
+            "https://api.openai.com/admin",
+            "https://api.openai.com/v1beta/models",
+            "https://api.openai.com/v1/../admin",
+            "https://api.openai.com/v1/%2e%2e/admin",
+            "https://api.openai.com:443/v1/a/../models",
+            r"https://api.openai.com/v1\..\admin",
+            "https://api.openai.com/v1/models?key=abc",
             "https://api.openai.com.example/v1/models",
             "https://user:pass@api.openai.com/v1/models",
             "https://@api.openai.com/v1/models",
@@ -2118,8 +2161,31 @@ mod tests {
             "https://[::1]/v1/models",
         ] {
             assert!(
-                matches!(upstream_url(raw), Err(RelayUpstreamError::Transport)),
+                matches!(
+                    upstream_url(raw, AuthorizationBearer),
+                    Err(RelayUpstreamError::Transport)
+                ),
                 "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn reqwest_transport_rejects_mismatched_auth_headers() {
+        use RelayAuthHeader::{AuthorizationBearer, XApiKey, XGoogApiKey};
+
+        for (raw, auth) in [
+            ("https://api.openai.com/v1/models", XApiKey),
+            ("https://api.anthropic.com/v1/messages", AuthorizationBearer),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                XApiKey,
+            ),
+            ("https://api.x.ai/v1/chat/completions", XGoogApiKey),
+        ] {
+            assert!(
+                matches!(upstream_url(raw, auth), Err(RelayUpstreamError::Transport)),
+                "{raw} {auth:?}"
             );
         }
     }
