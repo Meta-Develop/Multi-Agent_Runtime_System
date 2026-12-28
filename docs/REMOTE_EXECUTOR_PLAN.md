@@ -1,6 +1,6 @@
 # Remote Agent Executor Plan
 
-**Status:** Linux supports an explicitly selected SSH candidate route, including owner-paired peer placement. Local execution remains the default. See [supervised SSH qualification](qualification/supervised-ssh.md) for current behavior, validation and open gates. The phases below describe the design and its acceptance criteria.
+**Status:** Persistent server compute offload and distributed remote execution are P2 future work on the [product roadmap](../README.md#roadmap), following local-first execution on Linux, in a macOS Linux micro-VM and in Windows WSL2. Linux already has an opt-in SSH candidate route (`SupervisedSshExecutor` under `src/external_agent/executor/`), including owner-paired peer placement, whose live qualification is still open, alongside the separate atomic command executor (`src/executor.rs`, `src/executor/ssh.rs`). Local execution remains the default. See [supervised SSH qualification](qualification/supervised-ssh.md) for current behavior, validation and open gates. The design sections, source anchor table, and phase sequence below are preserved as historical design context.
 
 ## Motivation
 
@@ -30,11 +30,11 @@ The target is an executor abstraction, not a second orchestration system. The co
                                human preview / merge / apply
 ```
 
-## Verified current anchors
+## Historical design anchors
 
-The following anchors describe the current tree and supersede older design notes whose line references or symbol names have drifted.
+The following anchors capture the original pre-implementation design snapshot and have since drifted as the codebase evolved. See `src/executor.rs`, `src/executor/ssh.rs`, `src/external_agent/executor/`, and [supervised SSH qualification](qualification/supervised-ssh.md) for current code and qualification status.
 
-| Concern | Current source anchor | Design consequence |
+| Concern | Historical source anchor | Design consequence |
 | --- | --- | --- |
 | External runner variants | `crates/mars/src/external_agent.rs:1137-1158` | Existing variants remain local implementations; remote execution belongs behind a new executor boundary. |
 | Injectable supervise callback | `crates/mars/src/supervise.rs:248-255` | This callback is the narrowest existing injection seam for executor-backed assignment execution. |
@@ -57,14 +57,14 @@ The following anchors describe the current tree and supersede older design notes
 | Supervise candidate inspection | `crates/mars/src/supervise/repository.rs:317-410` | Supervise derives the local Git diff and changed-path evidence that remote results must re-enter. |
 | Live heartbeat | `crates/mars/src/live_claim.rs:321-338`, `crates/mars/src/live_claim.rs:735-748`, `crates/mars/src/live_claim.rs:829-869`, and `crates/mars/src/live_claim.rs:2685-2721` | Existing heartbeat persistence can expose remote-run progress without transferring claim authority. |
 
-### Corrections to stale assumptions
+### Historical corrections to earlier assumptions
 
-- Old source line numbers must not be carried into implementation tasks; the table above records the current anchors.
+- Source line numbers in the historical table above must not be carried into implementation tasks; re-verify live code directly.
 - The old claim that `process_is_running` returns true on every unsupported platform is false. Current unsupported identity paths fail closed.
-- The old patch-writer name has been replaced; implementation should follow the writer at the current `crates/mars/src/orchestrator.rs` anchors rather than resurrecting `write_agent_patch`.
+- The old `write_agent_patch` name was superseded in `crates/mars/src/orchestrator.rs`; inspect current orchestrator code rather than relying on the historical line numbers above.
 - There are two checkpoint families: the orchestration checkpoint/journal and the separate supervise checkpoint. A remote schema change must version both.
 
-## Current local-only assumptions
+## Original local-only assumptions
 
 Remote support requires exactly three categories of local assumptions to be made explicit:
 
@@ -215,6 +215,8 @@ Remote execution adds external effects whose result can become uncertain even wh
 - No sibling repository is edited by this plan.
 
 ## Implementation sequence and dependencies
+
+> **Historical sequence note:** The numbered sequence below (steps 1–9) records the original pre-implementation design order. The atomic executor traits and implementations (`AgentExecutor`, `LocalExecutor`, `SshExecutor`) now exist in `src/executor.rs` and `src/executor/ssh.rs`, while the opt-in Linux supervised SSH candidate route uses the separate `SupervisedSshExecutor` protocol under `src/external_agent/executor/`. For the current live qualification gate (a verified two-host SSH run on a trusted, admitted target), see [supervised SSH qualification](qualification/supervised-ssh.md); remaining qualification, multi-host fabric work, and persistent server offload are tracked as P2 future work.
 
 1. **Preflight the pilot host.** Confirm the designated pilot host is healthy before effectful pilot work. This is a release dependency, not a reason to weaken tests or simulate production evidence.
 2. **Freeze the Phase A protocol.** Define the manifest, launch/status/termination receipts, identity tuple, checksums, bounds, and uncertain-state vocabulary. Run only the manual/out-of-band or nonpublishable protocol spike.

@@ -221,18 +221,48 @@ documents, and operations, with Orca's desktop, remote and mobile workflows,
 plus MARS's role selection, path claims and exact-candidate review. Compatibility
 with Orca's protocols is optional.
 
-| Priority | Deliverable                                                                                                                                                                                                     | Release evidence                                                                                                                                                                                                                       |
-| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| P0       | Submit one issue from Windows to a persistent server run. Show progress, questions, account selection, stop/retry, diff feedback, validation and guarded apply.                                                 | Disconnect the client, reconnect from another device to the same run, answer a question, request a revision, and apply the exact reviewed and tested candidate. Record the outcome on a real issue without manual SSH or state repair. |
-| P1       | Complete the daily workbench across desktop and mobile: chat, terminal, editor, browser, concurrent worktrees, account usage and switching, GitHub/Linear intake, CI feedback, notifications and reusable bots. | Replay representative Orca workflows on the supported clients, including returning failed CI to its worker and reviewing the revision.                                                                                                 |
-| P2       | Improve allocation and integration on the same work.                                                                                                                                                            | Compare matched tasks from identical commits with the same eligible models and budget. Report human interventions per accepted change, completion rate, quality, elapsed time, cost and failures.                                      |
+For Mac and Windows users, MARS is to be distributed with local execution first:
+writable tasks run isolated in Linux on the user's own machine. Persistent server
+compute offload and distributed remote execution are
+[future work](docs/REMOTE_EXECUTOR_PLAN.md). This section states targets, not
+shipped behavior; [Current Status](#current-status) describes the routes
+available today.
 
-**P0 delivery order.** Start with provider accounts, selection and quota in
-the existing desktop app. Connect task submission and resumable run status
-next, followed by questions, stop/retry and exact-candidate review. The server
-owns attempts and worktrees across disconnects. The first supported route
-needs one qualified runtime on one server. The account screen is one slice of
-P0; the real-issue exercise above is the release gate.
+| Priority | Deliverable                                                                                                                                                                                                                                                      | Release evidence                                                                                                                                                                                                                                                                                |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P0       | Local-first isolated execution on Linux, macOS and Windows, driven from the desktop app: provider account selection, prerequisite onboarding, local task submission, progress, questions, stop/retry, exact-candidate diff review, validation and guarded apply. | On each OS, complete a real issue from the desktop app: answer a question, request a revision, and apply the exact reviewed and tested candidate without manual state repair. Show that per-task isolation was torn down and that no long-lived credential entered a macOS or Windows guest.    |
+| P1       | Complete the daily workbench and multi-provider workflows across desktop and mobile: chat, terminal, editor, browser, concurrent worktrees, account usage and switching, GitHub/Linear intake, CI feedback, notifications and reusable bots.                     | Replay representative Orca workflows on the supported clients, including returning failed CI to its worker and reviewing the revision.                                                                                                                                                          |
+| P2       | Future work: offload execution to a persistent remote Linux server or multiple hosts, with server-owned attempts and worktrees and reconnection across devices. Improve allocation and integration on the same work.                                             | Disconnect a client, reconnect from another device to the same run and finish it without manual SSH. Compare matched tasks from identical commits with the same eligible models and budget: human interventions per accepted change, completion rate, quality, elapsed time, cost and failures. |
+
+**P0 isolation by platform.**
+
+- **Linux:** native delegated systemd user manager on unified cgroup v2, the
+  existing qualified baseline.
+- **macOS:** an embedded Linux micro-VM on Apple `Virtualization.framework`
+  ([Swift helper](packaging/darwin-vm/Helper.swift), [host
+  contracts](src/darwin_vm/)), created and torn down for each task, with no
+  separate VM software for end users to install. A host-to-VM relay provides
+  provider credentials and proxied access; long-lived credentials stay on the
+  host. Guest runtime work and Phase 5v-e signed live qualification
+  [remain open](docs/qualification/macos.md), and the scripted Lima route above
+  is the current Mac route.
+- **Windows:** WSL2 as a documented prerequisite, set up with guidance in the
+  desktop app alongside agent CLI installation. MARS is to import its own minimal
+  distro (`wsl --import`), never modify user distros, and run each task in
+  ephemeral systemd/cgroup v2 isolation with a host-to-WSL credential and proxy
+  relay. The current WSL2 route above instead uses a distro the user has
+  installed.
+
+The initial workload boundary is projects that build and test on Linux.
+Isolated validation of builds that need native macOS or Windows toolchains
+(Xcode, or MSVC/Win32) is out of scope.
+
+**P0 delivery order.** Start with provider accounts, selection and quota, and
+CLI and WSL2 prerequisite onboarding, in the existing desktop app. Connect local
+task submission and resumable run status next, followed by questions, stop/retry
+and exact-candidate review. Each platform needs one qualified runtime on its
+local isolation route. The account screen is one slice of P0; the real-issue
+exercise above is the release gate.
 
 Reuse compatible upstream components where they fit, pin the source revision
 and retain its notices. MARS owns run lifecycle, account authority, worktrees
