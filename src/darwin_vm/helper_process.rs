@@ -18,6 +18,8 @@ use super::{
     DARWIN_VM_SCHEMA_VERSION,
 };
 use anyhow::{bail, ensure, Context, Result};
+#[cfg(any(target_os = "linux", test))]
+use std::collections::{HashMap, HashSet};
 use std::{
     io::{self, BufRead, BufReader, Read},
     mem,
@@ -275,12 +277,39 @@ fn probe_waitpid_self(pid: libc::pid_t) -> io::Result<bool> {
     }
 }
 
-/// Fail before spawning if a helper could not be waited on or inspected.
+/// Signal 0 sends nothing, but shows whether `killpg`, which can be restricted
+/// apart from `kill`, is permitted on a group this process belongs to.
+fn probe_killpg_self() -> io::Result<()> {
+    // SAFETY: `getpgrp` takes no arguments.
+    let pgid = unsafe { libc::getpgrp() };
+    if pgid <= 0 {
+        return Err(io::Error::other("own process group ID is not positive"));
+    }
+    // SAFETY: `killpg` takes no pointers, and signal 0 is never delivered.
+    if unsafe { libc::killpg(pgid, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Every failure to probe `killpg` leaves a helper's group impossible to kill.
+fn classify_group_signal_probe(result: io::Result<()>) -> io::Result<()> {
+    result.map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("process group signalling is unavailable: {error}"),
+        )
+    })
+}
+
+/// Fail before spawning if a helper could not be waited on, inspected, or
+/// killed along with its group.
 fn ensure_process_capabilities_supported() -> Result<()> {
     let pid = libc::pid_t::try_from(std::process::id()).context("own PID out of range")?;
     let id = libc::id_t::try_from(pid).context("own PID out of range")?;
     classify_self_wait_probe(wait_without_reap(libc::P_PID, id)).context("probe waitid")?;
     classify_self_wait_probe(probe_waitpid_self(pid)).context("probe waitpid")?;
+    classify_group_signal_probe(probe_killpg_self()).context("probe killpg")?;
     ensure_platform_capabilities_supported(pid)
 }
 
@@ -685,27 +714,77 @@ fn verify_proc_visibility_mount() -> io::Result<()> {
     verify_proc_mount_options(&String::from_utf8_lossy(&mountinfo))
 }
 
-/// Require the topmost `/proc` entry of a `mountinfo` listing to be an
+/// Require the visible `/proc` mount of a `mountinfo` listing to be an
 /// unfiltered procfs. Any `hidepid` mode other than off, or a `subset`, can hide
 /// a live group member, such as a non-dumpable one, while the leader stays
-/// visible.
+/// visible. Stacked mounts are ordered by parent ID, not by listing order, and
+/// anything but a single chain of them is rejected.
 #[cfg(any(target_os = "linux", test))]
 fn verify_proc_mount_options(mountinfo: &str) -> io::Result<()> {
+    struct ProcMount<'a> {
+        parent_id: u64,
+        mount_options: &'a str,
+        filesystem: &'a str,
+    }
+
     let not_procfs = || io::Error::other("/proc is not mounted as procfs");
-    // A later entry for the same mount point is stacked above an earlier one.
-    let (mount, filesystem) = mountinfo
+    let malformed = || io::Error::other("malformed /proc mountinfo entry");
+    let ambiguous = || io::Error::other("ambiguous stacked /proc mounts");
+
+    let mut mounts = HashMap::new();
+    for line in mountinfo
         .lines()
-        .filter_map(|line| line.split_once(" - "))
-        .rfind(|(mount, _)| mount.split(' ').nth(4) == Some("/proc"))
-        .ok_or_else(not_procfs)?;
+        .filter(|line| line.split(' ').nth(4) == Some("/proc"))
+    {
+        let (mount, filesystem) = line.split_once(" - ").ok_or_else(malformed)?;
+        let mut fields = mount.split(' ');
+        let mut id = || {
+            fields
+                .next()
+                .and_then(|field| field.parse::<u64>().ok())
+                .ok_or_else(malformed)
+        };
+        let (mount_id, parent_id) = (id()?, id()?);
+        let entry = ProcMount {
+            parent_id,
+            mount_options: mount.split(' ').nth(5).ok_or_else(malformed)?,
+            filesystem,
+        };
+        if mounts.insert(mount_id, entry).is_some() {
+            return Err(io::Error::other("duplicate /proc mount ID"));
+        }
+    }
+    if mounts.is_empty() {
+        return Err(not_procfs());
+    }
+
+    // The visible mount is the only one with no other `/proc` mount on top.
+    let parents: HashSet<u64> = mounts.values().map(|mount| mount.parent_id).collect();
+    let mut leaves = mounts.iter().filter(|(id, _)| !parents.contains(id));
+    let (Some((_, top)), None) = (leaves.next(), leaves.next()) else {
+        return Err(ambiguous());
+    };
+    // Every other entry must lie beneath it. The bound stops a parent cycle.
+    let mut depth = 1;
+    let mut below = mounts.get(&top.parent_id);
+    while let Some(mount) = below {
+        depth += 1;
+        if depth > mounts.len() {
+            break;
+        }
+        below = mounts.get(&mount.parent_id);
+    }
+    if depth != mounts.len() {
+        return Err(ambiguous());
+    }
+
     // Split on single spaces, as the mount source may be empty.
-    let mut filesystem = filesystem.split(' ');
+    let mut filesystem = top.filesystem.split(' ');
     if filesystem.next() != Some("proc") {
         return Err(not_procfs());
     }
     let super_options = filesystem.nth(1).ok_or_else(not_procfs)?;
-    let mount_options = mount.split(' ').nth(5).ok_or_else(not_procfs)?;
-    for option in mount_options.split(',').chain(super_options.split(',')) {
+    for option in top.mount_options.split(',').chain(super_options.split(',')) {
         let hides = match option.split_once('=') {
             Some(("hidepid", mode)) => !matches!(mode, "0" | "off"),
             Some(("subset", _)) => true,
@@ -1271,8 +1350,8 @@ pub struct HelperProcessHypervisor {
     reaped: bool,
     cached_exit_code: Option<i32>,
     stopped_event: Option<DarwinVmLifecycleEvent>,
-    /// The first malformed record or repeated terminal event seen, which fails
-    /// `wait_stopped`.
+    /// The first malformed record or event following the terminal one seen,
+    /// which fails `wait_stopped`.
     malformed_event: Option<String>,
     stop_requested: bool,
     transition_failed: bool,
@@ -1416,27 +1495,34 @@ impl HelperProcessHypervisor {
             .context("kill helper process group")
     }
 
-    /// Retain the first terminal event and the first stream error, which a
-    /// repeated terminal event is; everything else is irrelevant to teardown.
+    /// Retain the first terminal event and the first stream error, which any
+    /// event after the terminal one is; earlier events are irrelevant to teardown.
     fn absorb(&mut self, message: EventMessage) {
         match message {
-            EventMessage::Event(event) if event.event == "stopped" => {
-                if self.stopped_event.is_none() {
-                    self.stopped_event = Some(event);
-                } else {
+            EventMessage::Event(event) => {
+                if self.stopped_event.is_some() {
                     self.malformed_event.get_or_insert_with(|| {
-                        let class = event.teardown_class.as_deref().unwrap_or("none");
-                        format!(
-                            "duplicate terminal 'stopped' event (teardown_class: {})",
-                            class.escape_debug()
-                        )
+                        if event.event == "stopped" {
+                            let class = event.teardown_class.as_deref().unwrap_or("none");
+                            format!(
+                                "duplicate terminal 'stopped' event (teardown_class: {})",
+                                class.escape_debug()
+                            )
+                        } else {
+                            format!(
+                                "'{}' event after the terminal 'stopped' event",
+                                event.event.escape_debug()
+                            )
+                        }
                     });
+                } else if event.event == "stopped" {
+                    self.stopped_event = Some(event);
                 }
             }
             EventMessage::Malformed(error) => {
                 self.malformed_event.get_or_insert(error);
             }
-            EventMessage::Event(_) | EventMessage::Eof => {}
+            EventMessage::Eof => {}
         }
     }
 
@@ -1869,6 +1955,8 @@ def stop(teardown_class, code):
         emit("stopped", teardown_class=teardown_class, reason="mock", shredded_files=1)
     if mode == "conflicting_stopped":
         emit("stopped", teardown_class="runtime_timeout", reason="mock", shredded_files=2)
+    if mode == "thawed_after_stopped":
+        emit("thawed")
     if mode == "trailing_unterminated":
         os.write(1, b'{"schema_version":1')
     if mode == "trailing_foreign":
@@ -2915,6 +3003,16 @@ while True:
     }
 
     #[test]
+    fn group_signal_probe_rejects_denied_signalling() -> Result<()> {
+        classify_group_signal_probe(Ok(()))?;
+        for errno in [libc::EPERM, libc::ENOSYS, libc::EACCES] {
+            let denied = Err(io::Error::from_raw_os_error(errno));
+            assert!(classify_group_signal_probe(denied).is_err(), "{errno}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn proc_group_scan_requires_a_visible_leader() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -3155,24 +3253,32 @@ while True:
     }
 
     #[test]
-    fn duplicate_or_conflicting_stopped_events_fail_wait_stopped() -> Result<()> {
-        for (mode, repeated_class) in [
-            ("duplicate_stopped", "normal_exit"),
-            ("conflicting_stopped", "runtime_timeout"),
+    fn events_after_the_terminal_event_fail_wait_stopped() -> Result<()> {
+        for (mode, expected) in [
+            (
+                "duplicate_stopped",
+                "duplicate terminal 'stopped' event (teardown_class: normal_exit)",
+            ),
+            (
+                "conflicting_stopped",
+                "duplicate terminal 'stopped' event (teardown_class: runtime_timeout)",
+            ),
+            (
+                "thawed_after_stopped",
+                "'thawed' event after the terminal 'stopped' event",
+            ),
         ] {
             let mock = Mock::new(mode)?;
             let mut helper = mock.spawn()?;
             let pid = helper.pid();
             fs::write(mock.dir.path().join("boot.json.shutdown"), "")?;
             helper.request_stop(DarwinVmTeardownClass::NormalExit)?;
-            let expected =
-                format!("duplicate terminal 'stopped' event (teardown_class: {repeated_class})");
             // The second call must not forget the failure.
             for _ in 0..2 {
                 let Err(error) = helper.wait_stopped() else {
-                    bail!("{mode}: a repeated terminal event was accepted");
+                    bail!("{mode}: an event after the terminal one was accepted");
                 };
-                assert!(error.to_string().contains(&expected), "{mode}: {error:#}");
+                assert!(error.to_string().contains(expected), "{mode}: {error:#}");
             }
             let first = helper.stopped_event.as_ref().context("first event")?;
             assert_eq!(first.teardown_class.as_deref(), Some("normal_exit"));
@@ -3215,11 +3321,12 @@ while True:
         }
 
         let other_type = "23 28 0:22 / /proc rw - tmpfs tmpfs rw\n";
+        let other_type_on_top = "99 23 0:40 / /proc rw - tmpfs tmpfs rw\n";
         for mountinfo in [
             String::new(),
             root.into(),
             other_type.into(),
-            format!("{unfiltered}{other_type}"),
+            format!("{unfiltered}{other_type_on_top}"),
         ] {
             assert!(
                 verify_proc_mount_options(&mountinfo).is_err(),
@@ -3227,10 +3334,49 @@ while True:
             );
         }
 
-        // The topmost of stacked mounts decides.
-        let filtered = proc_mount("rw", "rw,hidepid=4");
-        assert!(verify_proc_mount_options(&format!("{unfiltered}{filtered}")).is_err());
-        verify_proc_mount_options(&format!("{filtered}{unfiltered}"))?;
+        // The topmost of stacked mounts decides, in either listing order.
+        let entry = |id: u64, parent: u64, super_options: &str| {
+            format!("{id} {parent} 0:22 / /proc rw shared:5 - proc proc {super_options}\n")
+        };
+        for (lower, upper, accepted) in
+            [("rw", "rw,hidepid=4", false), ("rw,hidepid=4", "rw", true)]
+        {
+            let lower = entry(24, 1, lower);
+            let upper = entry(99, 24, upper);
+            for mountinfo in [format!("{lower}{upper}"), format!("{upper}{lower}")] {
+                assert_eq!(
+                    verify_proc_mount_options(&mountinfo).is_ok(),
+                    accepted,
+                    "{mountinfo}"
+                );
+            }
+        }
+
+        let base = entry(24, 1, "rw");
+        for mountinfo in [
+            // Two tops.
+            format!("{base}{}", entry(99, 2, "rw")),
+            format!("{base}{}{}", entry(98, 24, "rw"), entry(99, 24, "rw")),
+            // A parent cycle, alone, beside a top, and under one.
+            format!("{}{}", entry(24, 99, "rw"), entry(99, 24, "rw")),
+            format!("{base}{}{}", entry(30, 31, "rw"), entry(31, 30, "rw")),
+            format!(
+                "{}{}{}",
+                entry(30, 31, "rw"),
+                entry(31, 30, "rw"),
+                entry(99, 30, "rw")
+            ),
+            // A repeated mount ID and unreadable entries.
+            format!("{base}{base}"),
+            format!("{base}x 24 0:22 / /proc rw - proc proc rw\n"),
+            format!("{base}99 x 0:22 / /proc rw - proc proc rw\n"),
+            format!("{base}99 24 0:22 / /proc rw proc proc rw\n"),
+        ] {
+            assert!(
+                verify_proc_mount_options(&mountinfo).is_err(),
+                "{mountinfo}"
+            );
+        }
         Ok(())
     }
 
