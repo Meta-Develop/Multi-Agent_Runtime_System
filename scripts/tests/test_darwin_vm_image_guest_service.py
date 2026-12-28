@@ -109,7 +109,13 @@ class DarwinVmImageGuestServiceTests(unittest.TestCase):
         self.assertIn('receipt_path = out / "image-receipt.json"', self.text)
         self.assertIn('sort_keys=True, separators=(",", ":")', self.text)
 
+    def test_guest_agent_unit_fails_closed_until_cli_entrypoint_exists(self) -> None:
+        unit = self._unit("mars-guest-agent.service")
+        self.assertIn("RefuseManualStart=yes", unit)
+        self.assertIn("AssertPathExists=/etc/mars/darwin-vm-guest-entrypoint-enabled", unit)
 
+
+@unittest.skipUnless(os.name == "posix", "POSIX shell behavioral tests require a POSIX host")
 @unittest.skipIf(shutil.which("bash") is None, "bash not available")
 class DarwinVmSeedDiscoveryBehaviorTests(unittest.TestCase):
     """Execute the exact stage-seed-disk script against fixture directories."""

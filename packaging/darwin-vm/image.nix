@@ -710,6 +710,8 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     Requires=mars-guest-firewall.service mars-guest-preflight.service mars-guest-seed.service
     Wants=user@1000.service
     ConditionPathExists=/run/mars/seed.img
+    RefuseManualStart=yes
+    AssertPathExists=/etc/mars/darwin-vm-guest-entrypoint-enabled
 
     [Service]
     Type=exec
