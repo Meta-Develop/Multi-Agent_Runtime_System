@@ -685,3 +685,183 @@ fn normal_intake_qualifies_explicit_cam_secondary_outside_path() -> Result<()> {
     assert!(!canonical_claude.with_extension("executed").exists());
     Ok(())
 }
+
+#[test]
+fn normal_intake_qualifies_antigravity_and_vibe_and_fails_closed_on_unsafe_paths() -> Result<()> {
+    let device = DeviceFixture::new()?;
+    let bin_dir = fs::canonicalize(device.root.path())?.join("qualified-bins");
+    fs::create_dir_all(&bin_dir)?;
+
+    for (runtime, name) in [
+        (SupervisorRuntime::Antigravity, "agy"),
+        (SupervisorRuntime::Vibe, "vibe"),
+    ] {
+        let safe_bin = bin_dir.join(name);
+        fs::copy(&device.codex, &safe_bin)?;
+        fs::set_permissions(&safe_bin, fs::Permissions::from_mode(0o755))?;
+        let canonical = fs::canonicalize(&safe_bin)?;
+
+        assert_eq!(
+            crate::external_agent::qualify_runtime_executable_for_selection(
+                runtime,
+                &canonical,
+                device.root.path(),
+            )?,
+            canonical
+        );
+        assert_eq!(
+            qualify_normal_intake_runtime_with_explicit(
+                device.root.path(),
+                runtime,
+                Some(&device.codex),
+                &[(runtime, canonical.clone())],
+            )?,
+            canonical
+        );
+
+        let link = bin_dir.join(format!("{name}-link"));
+        std::os::unix::fs::symlink(&canonical, &link)?;
+        assert!(
+            crate::external_agent::qualify_runtime_executable_for_selection(
+                runtime,
+                &link,
+                device.root.path(),
+            )
+            .is_err(),
+            "symlink must fail closed for {name}"
+        );
+
+        let writable = bin_dir.join(format!("{name}-writable"));
+        fs::copy(&device.codex, &writable)?;
+        fs::set_permissions(&writable, fs::Permissions::from_mode(0o777))?;
+        assert!(
+            crate::external_agent::qualify_runtime_executable_for_selection(
+                runtime,
+                &writable,
+                device.root.path(),
+            )
+            .is_err(),
+            "group/world-writable binary must fail closed for {name}"
+        );
+
+        let missing = bin_dir.join(format!("{name}-missing"));
+        let missing_err = crate::external_agent::qualify_runtime_executable_for_selection(
+            runtime,
+            &missing,
+            device.root.path(),
+        )
+        .expect_err("missing binary must fail closed");
+        assert!(missing_err.chain().any(|cause| cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)));
+    }
+    Ok(())
+}
+
+#[test]
+fn normal_intake_selects_antigravity_when_codex_exhausted_and_claude_unobserved() -> Result<()> {
+    use coding_agent_manager_lib::account_authority::{CategoryObservation, QuotaObservation};
+    use coding_agent_manager_lib::model::{QuotaSnapshot, QuotaSource};
+
+    let now_rfc3339 =
+        crate::orchestration_event::format_rfc3339_utc(std::time::SystemTime::now())?;
+    let future_reset = crate::orchestration_event::format_rfc3339_utc(
+        std::time::SystemTime::now() + std::time::Duration::from_secs(7_200),
+    )?;
+
+    // Codex account is 100% exhausted (utilization 1.0, future reset).
+    let mut codex_obs = qualified_codex_judgment_fixture();
+    codex_obs.binding.account_id = "codex-primary".to_string();
+    codex_obs.quota = Some(CategoryObservation::observed(QuotaObservation {
+        snapshots: vec![QuotaSnapshot {
+            account_id: "codex-primary".to_string(),
+            model: None,
+            utilization: 1.0,
+            window_label: Some("5h".to_string()),
+            resets_at: Some(future_reset.clone()),
+            captured_at: now_rfc3339.clone(),
+            source: QuotaSource::Api,
+            account_incarnation: Some(codex_obs.binding.account_incarnation.clone()),
+        }],
+        plan_label: Some("pro".to_string()),
+    }));
+
+    // Claude account (`claude-melt`) has unobserved catalog and unknown quota.
+    let mut claude_obs = qualified_account_fixture("claude-code", "claude-opus-5-6", "high");
+    claude_obs.binding.account_id = "claude-melt".to_string();
+    claude_obs.models = Some(CategoryObservation::unknown());
+    claude_obs.quota = Some(CategoryObservation::unknown());
+
+    // Antigravity account has observed Gemini models, healthy Gemini quota (36.3% remaining),
+    // and an exhausted third-party group ("Claude and GPT models" at 1.0) which must NOT
+    // poison Antigravity's Gemini pool.
+    let mut agy_obs = qualified_account_fixture("antigravity-cli", "gemini-4-neon-high", "high");
+    agy_obs.binding.account_id = "agy-primary".to_string();
+    agy_obs
+        .models
+        .as_mut()
+        .unwrap()
+        .content
+        .as_mut()
+        .unwrap()
+        .models[0]
+        .supported_efforts = Some(vec!["high".into(), "xhigh".into()]);
+    agy_obs.quota = Some(CategoryObservation::observed(QuotaObservation {
+        snapshots: vec![
+            QuotaSnapshot {
+                account_id: "agy-primary".to_string(),
+                model: Some("Gemini Models".to_string()),
+                utilization: 0.637,
+                window_label: Some("weekly".to_string()),
+                resets_at: Some(future_reset.clone()),
+                captured_at: now_rfc3339.clone(),
+                source: QuotaSource::Api,
+                account_incarnation: Some(agy_obs.binding.account_incarnation.clone()),
+            },
+            QuotaSnapshot {
+                account_id: "agy-primary".to_string(),
+                model: Some("Claude and GPT models".to_string()),
+                utilization: 1.0,
+                window_label: Some("weekly".to_string()),
+                resets_at: Some(future_reset),
+                captured_at: now_rfc3339,
+                source: QuotaSource::Api,
+                account_incarnation: Some(agy_obs.binding.account_incarnation.clone()),
+            },
+        ],
+        plan_label: None,
+    }));
+
+    let observations = vec![
+        (SupervisorRuntime::Codex, codex_obs),
+        (SupervisorRuntime::ClaudeCode, claude_obs),
+        (SupervisorRuntime::Antigravity, agy_obs),
+    ];
+    let (selected, decision) = select(&observations)?;
+    let selected = selected
+        .context("healthy Antigravity must win normal intake when Codex is exhausted and Claude catalog is unobserved")?;
+    assert_eq!(selected.candidate().runtime, "antigravity");
+    assert_eq!(selected.candidate().model, "gemini-4-neon-high");
+    assert_eq!(selected.account_binding().provider_id, "antigravity-cli");
+    assert_eq!(selected.account_binding().account_id, "agy-primary");
+    assert_eq!(decision.status, DecisionStatus::Selected);
+    assert!(
+        decision
+            .normalized_input
+            .pools
+            .iter()
+            .find(|pool| pool.runtime == "codex")
+            .is_some_and(|pool| !pool.admission_open),
+        "exhausted codex-primary pool must have admission closed"
+    );
+    assert!(
+        decision
+            .normalized_input
+            .pools
+            .iter()
+            .find(|pool| pool.runtime == "antigravity")
+            .is_some_and(|pool| pool.admission_open && pool.pool_pressure_basis_points < 10_000),
+        "Antigravity Gemini pool must remain open despite exhausted third-party group"
+    );
+    Ok(())
+}

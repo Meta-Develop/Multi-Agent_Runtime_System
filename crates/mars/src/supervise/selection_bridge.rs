@@ -4948,6 +4948,211 @@ pub(super) fn select_normal_account_intake_with_assessment(
     )
 }
 
+/// Discover ONLY the requested ambient runtime's live model catalog and live
+/// usage (`agy models` + `agy usage --json` for Antigravity, or `$VIBE_HOME`
+/// cache + billing probe for Vibe) for gated ambient normal-intake fallback.
+/// Never probes unrelated runtimes and returns empty in unit tests.
+#[cfg(target_os = "linux")]
+pub(super) fn discover_ambient_intake_advertised_catalog(
+    repo: &Path,
+    runtime: SupervisorRuntime,
+    program: &Path,
+) -> Result<AdvertisedCatalogSet> {
+    #[cfg(test)]
+    {
+        let _ = (repo, runtime, program);
+        Ok(AdvertisedCatalogSet::empty())
+    }
+    #[cfg(not(test))]
+    {
+        let observed_at_unix_millis = cursor_catalog_observation_time()?;
+        let mut advertised = AdvertisedCatalogSet::empty();
+        match runtime {
+            SupervisorRuntime::Antigravity => {
+                advertised.antigravity = observe_optional_live_antigravity_catalog(
+                    repo,
+                    observed_at_unix_millis,
+                    Some(program),
+                );
+                advertised.antigravity_usage = observe_optional_live_antigravity_usage(
+                    repo,
+                    observed_at_unix_millis,
+                    Some(program),
+                );
+            }
+            SupervisorRuntime::Vibe => {
+                advertised.vibe = observe_optional_live_vibe_catalog(observed_at_unix_millis);
+                advertised.vibe_usage = observe_optional_live_vibe_usage(observed_at_unix_millis);
+            }
+            _ => {}
+        }
+        Ok(advertised)
+    }
+}
+
+/// Evaluate strictly gated ambient local-auth primary candidates (`Antigravity`
+/// / `Vibe`) when CAM account-bound intake has no selectable primary. Every
+/// candidate MUST carry an observed live catalog (never fabricated from priors
+/// alone), satisfy plan launch compatibility and any attached operator quota
+/// scope, and pass every required selector role (`Supervisor`, `GateClassifier`,
+/// `Auditor`, and plan assignment roles) with non-exhausted live usage.
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_ambient_normal_intake_candidate(
+    plan: &SupervisorPlan,
+    frozen: &crate::selection::routing_policy::FrozenRoutingPolicy,
+    candidates: &[(SupervisorRuntime, AdvertisedCatalogSet)],
+    admission: &SupervisorAdmissionPolicyInput,
+    objective: &ResolvedObjectiveProfile,
+    history: Option<&FrozenOutcomeHistory>,
+    assessment: Option<&TaskRoutingAssessment>,
+    quota_context: Option<&LiveQuotaSelectionContext>,
+) -> Result<Option<(SupervisorRuntime, SelectionProvenance)>> {
+    use crate::selection::routing_policy::RoutingPolicyReceipt;
+
+    let _policy = crate::selection::routing_policy::bind_routing_policy(Some(frozen.clone()))?;
+    let primary_role = plan
+        .assignments
+        .first()
+        .context("normal intake has no assignment")?
+        .role;
+    let mut required_roles = vec![primary_role];
+    for role in required_selector_roles(plan) {
+        if !required_roles.contains(&role) {
+            required_roles.push(role);
+        }
+    }
+    let quota_runtimes = quota_context.map(|context| {
+        context
+            .config
+            .pools
+            .iter()
+            .map(|pool| pool.runtime.as_str().to_string())
+            .collect::<BTreeSet<_>>()
+    });
+
+    let mut best: Option<(u64, SupervisorRuntime, SelectionProvenance)> = None;
+    for (candidate, advertised) in candidates {
+        if !matches!(
+            candidate,
+            SupervisorRuntime::Antigravity | SupervisorRuntime::Vibe
+        ) {
+            continue;
+        }
+        let has_observed_catalog = match candidate {
+            SupervisorRuntime::Antigravity => advertised.antigravity.is_some(),
+            SupervisorRuntime::Vibe => advertised.vibe.is_some(),
+            _ => false,
+        };
+        if !has_observed_catalog || !plan_launch_compatible_with_runtimes(plan, &[*candidate]) {
+            continue;
+        }
+        let candidate_name = runtime_name(*candidate);
+        if let Some(allowed) = quota_runtimes.as_ref() {
+            if !allowed.contains(candidate_name) {
+                continue;
+            }
+            let covers_required_cam_quota =
+                allowed
+                    .iter()
+                    .all(|quota_runtime| match runtime_from_name(quota_runtime) {
+                        Ok(runtime) if is_non_cam_operator_declared_runtime(runtime) => true,
+                        Ok(runtime) => runtime == *candidate,
+                        Err(_) => false,
+                    });
+            if !covers_required_cam_quota {
+                continue;
+            }
+        }
+
+        let mut primary_decision: Option<SelectionProvenance> = None;
+        let mut all_roles_selected = true;
+        for &req_role in &required_roles {
+            let receipt = RoutingPolicyReceipt {
+                frozen: frozen.clone(),
+                role: req_role.as_str().to_string(),
+                features: routing_features_with_assessment(plan, assessment, Some(frozen))?,
+            };
+            let mut input = selection_input_for_role_with_assessment(
+                SelectionInputForRoleArgs {
+                    role: req_role,
+                    runtime: *candidate,
+                    catalog: &RuntimeModelCatalog::OperatorDeclared,
+                    advertised,
+                    admission,
+                    resolved_objective_profile: objective,
+                    quota_context: None,
+                    quota_ledger: None,
+                    account_observation: None,
+                    signals: DynamicSignals {
+                        retry_count: 0,
+                        budget_signal: BudgetSignal::Continue,
+                        previous_choice: None,
+                        prior_failed_choices: Vec::new(),
+                        previous_catalog_digest: None,
+                        environment_rejections: vec![],
+                        review_author_runtime: None,
+                        accepted_task_cost_context: None,
+                        accepted_task_cost_observations: Vec::new(),
+                    },
+                    debug_override: None,
+                    history,
+                },
+                assessment,
+                Some(&receipt.features),
+                Some(frozen),
+            )?;
+            input
+                .catalogs
+                .retain(|catalog| catalog.runtime == candidate_name);
+            input.pools.retain(|pool| pool.runtime == candidate_name);
+            input.constraints.allowed_runtimes = BTreeSet::from([candidate_name.to_string()]);
+            if input.catalogs.is_empty()
+                || input
+                    .catalogs
+                    .iter()
+                    .all(|catalog| catalog.models.is_empty())
+            {
+                all_roles_selected = false;
+                break;
+            }
+            apply_plan_launch_compatibility_for_role(plan, req_role, &mut input, true);
+            selection::runtime_model_policy::constrain(&mut input);
+            let mut decision =
+                selection::select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+            decision.outcome_history = history.map(|snapshot| snapshot.provenance.clone());
+            decision.operator_prior_data = super::prior_input::current_provenance();
+            if decision.status != DecisionStatus::Selected {
+                all_roles_selected = false;
+                break;
+            }
+            if req_role == primary_role {
+                primary_decision = Some(decision);
+            }
+        }
+        if !all_roles_selected {
+            continue;
+        }
+        let Some(decision) = primary_decision else {
+            continue;
+        };
+        let Some(choice) = decision.choice.as_ref() else {
+            continue;
+        };
+        let cost = choice.total_score_microunits;
+        let replace = match &best {
+            None => true,
+            Some((best_cost, best_runtime, _)) => {
+                (cost, candidate_name) < (*best_cost, runtime_name(*best_runtime))
+            }
+        };
+        if replace {
+            best = Some((cost, *candidate, decision));
+        }
+    }
+    Ok(best.map(|(_, runtime, decision)| (runtime, decision)))
+}
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn select_normal_account_intake_with_assessment_and_context(
@@ -5522,6 +5727,7 @@ fn build_account_intake_selection_input(
             }
             combined.constraints.forbidden_candidates.extend(forbidden);
         }
+        close_exhausted_account_pools(&mut combined.pools);
     }
     combined.context(
         "normal intake requires a selected account with observed supported model/effort metadata",
@@ -7468,6 +7674,13 @@ fn catalogs_from_account_observation(
                 task,
                 priors,
             )?;
+            if observation.binding.provider_id == "antigravity-cli"
+                && observed_antigravity_third_party_exhausted(observation)
+            {
+                catalog
+                    .models
+                    .retain(|model| model.model.starts_with("gemini-"));
+            }
             catalog.revision.push_str(&vm_metadata);
             Ok(vec![catalog])
         }
@@ -8394,6 +8607,106 @@ fn primary_pool_for_selection(
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn account_observation_has_paid_overage(plan_label: Option<&str>) -> bool {
+    plan_label.is_some_and(|label| label.contains("(extra usage)") || label.contains("(PAYG)"))
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+fn antigravity_snapshot_is_gemini(snapshot: &QuotaSnapshot) -> bool {
+    snapshot
+        .model
+        .as_deref()
+        .is_some_and(|model| model.to_ascii_lowercase().contains("gemini"))
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+fn antigravity_snapshot_is_third_party(snapshot: &QuotaSnapshot) -> bool {
+    snapshot.model.as_deref().is_some_and(|model| {
+        let lower = model.to_ascii_lowercase();
+        !lower.contains("gemini")
+            && (lower.contains("claude")
+                || lower.contains("gpt")
+                || lower.contains("openai")
+                || lower.contains("anthropic")
+                || lower.contains("third"))
+    })
+}
+
+/// Filter snapshots used to project an account's pool pressure and utilization.
+/// Antigravity reports separate quota groups (`Gemini Models` vs `Claude and
+/// GPT models`): an exhausted third-party group must never falsely mark
+/// Antigravity's primary Gemini pool as exhausted (third-party models are
+/// filtered out of the catalog separately).
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+fn quota_snapshots_for_account_pool(
+    provider_id: &str,
+    snapshots: &[QuotaSnapshot],
+) -> Vec<QuotaSnapshot> {
+    if provider_id == "antigravity-cli" && snapshots.iter().any(antigravity_snapshot_is_gemini) {
+        return snapshots
+            .iter()
+            .filter(|snapshot| antigravity_snapshot_is_gemini(snapshot))
+            .cloned()
+            .collect();
+    }
+    snapshots.to_vec()
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+fn antigravity_third_party_quota_exhausted_at(
+    snapshots: &[QuotaSnapshot],
+    now_unix_secs: i64,
+    passed_manual_reset_secs: Option<i64>,
+) -> bool {
+    snapshots
+        .iter()
+        .filter(|snapshot| antigravity_snapshot_is_third_party(snapshot))
+        .filter(|snapshot| {
+            quota_snapshot_is_fresh_at(
+                snapshot.resets_at.as_deref(),
+                &snapshot.captured_at,
+                now_unix_secs,
+                passed_manual_reset_secs,
+            )
+        })
+        .any(|snapshot| snapshot.utilization.is_finite() && snapshot.utilization >= 1.0)
+}
+
+#[cfg(target_os = "linux")]
+fn observed_antigravity_third_party_exhausted(observation: &AccountObserveResult) -> bool {
+    use coding_agent_manager_lib::reset_override::ResetOverrideStore;
+
+    let Some(quota) = observation
+        .quota
+        .as_ref()
+        .filter(|category| matches!(category.outcome, ObservationOutcome::Observed))
+        .and_then(|category| category.content.as_ref())
+    else {
+        return false;
+    };
+    let wall_time = SystemTime::now();
+    let now_unix_secs = wall_time
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |age| age.as_secs() as i64);
+    let binding = &observation.binding;
+    let passed_manual_reset_secs = coding_agent_manager_lib::paths::project_dirs()
+        .and_then(|dirs| ResetOverrideStore::load(dirs.data_dir()).ok())
+        .and_then(|store| {
+            store.latest_passed_reset_at(
+                &binding.provider_id,
+                &binding.account_id,
+                wall_time.into(),
+            )
+        })
+        .map(|at| at.unix_timestamp());
+    antigravity_third_party_quota_exhausted_at(
+        &quota.snapshots,
+        now_unix_secs,
+        passed_manual_reset_secs,
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn account_observation_primary_pool(
     runtime_name: &str,
@@ -8434,12 +8747,23 @@ fn account_observation_primary_pool(
         gate,
         Ok(crate::account_usage_sink::AccountLimitGate::Open { soft_reached: true })
     );
+    let has_paid_overage = account_observation_has_paid_overage(
+        observation
+            .quota
+            .as_ref()
+            .and_then(|category| category.content.as_ref())
+            .and_then(|quota| quota.plan_label.as_deref()),
+    );
+    let quota_exhausted = observed_quota
+        .as_ref()
+        .is_some_and(|quota| quota.pressure_bp >= 10_000)
+        && !has_paid_overage;
     let quota = observed_quota.unwrap_or_default();
     Ok(RuntimePoolState {
         // Named by the multi-account merge when several accounts compete.
         account_id: None,
         runtime: runtime_name.to_string(),
-        admission_open: admission.resolved_bound > 0 && !limit_closed,
+        admission_open: admission.resolved_bound > 0 && !limit_closed && !quota_exhausted,
         pool_reference: None,
         pool_kind: None,
         entitlement_bounded: false,
@@ -8457,6 +8781,8 @@ fn account_observation_primary_pool(
         observation_source: None,
         admission_provenance: if limit_closed {
             format!("{provenance}; admission is closed by an operator account limit")
+        } else if quota_exhausted {
+            format!("{provenance}; admission is closed because observed account quota is exhausted")
         } else {
             provenance.to_string()
         },
@@ -8524,8 +8850,8 @@ fn observed_quota_max_utilization(observation: &AccountObserveResult) -> Option<
             )
         })
         .map(|at| at.unix_timestamp());
-    quota
-        .snapshots
+    let snapshots = quota_snapshots_for_account_pool(&binding.provider_id, &quota.snapshots);
+    snapshots
         .iter()
         .filter(|snapshot| {
             quota_snapshot_is_fresh_at(
@@ -8570,8 +8896,9 @@ fn observed_account_quota(observation: &AccountObserveResult) -> Option<Observed
         .as_ref()?;
     let dirs = coding_agent_manager_lib::paths::project_dirs();
     let binding = &observation.binding;
+    let snapshots = quota_snapshots_for_account_pool(&binding.provider_id, &quota.snapshots);
     project_persisted_quota(
-        &quota.snapshots,
+        &snapshots,
         &binding.provider_id,
         &binding.account_id,
         dirs.as_ref().map(|dirs| dirs.data_dir()),
@@ -27897,6 +28224,171 @@ pub(super) mod tests {
         assert_eq!(telemetry.oscillation_count, 2);
         assert_eq!(telemetry.fitted_model_change_microunits, Some(3_000));
         reset_live_switch_cost_session();
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn antigravity_account_quota_projection_ignores_exhausted_third_party_group() -> Result<()> {
+        use coding_agent_manager_lib::model::{QuotaSnapshot, QuotaSource};
+
+        let now = SystemTime::now();
+        let now_rfc3339 = crate::orchestration_event::format_rfc3339_utc(now)?;
+        let future_reset = crate::orchestration_event::format_rfc3339_utc(
+            now + std::time::Duration::from_secs(7_200),
+        )?;
+        let snapshots = vec![
+            QuotaSnapshot {
+                account_id: "agy-primary".to_string(),
+                model: Some("Gemini Models".to_string()),
+                utilization: 0.637,
+                window_label: Some("weekly".to_string()),
+                resets_at: Some(future_reset.clone()),
+                captured_at: now_rfc3339.clone(),
+                source: QuotaSource::Api,
+                account_incarnation: Some("inc-1".to_string()),
+            },
+            QuotaSnapshot {
+                account_id: "agy-primary".to_string(),
+                model: Some("Claude and GPT models".to_string()),
+                utilization: 1.0,
+                window_label: Some("weekly".to_string()),
+                resets_at: Some(future_reset),
+                captured_at: now_rfc3339,
+                source: QuotaSource::Api,
+                account_incarnation: Some("inc-1".to_string()),
+            },
+        ];
+
+        let filtered = quota_snapshots_for_account_pool("antigravity-cli", &snapshots);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].model.as_deref(), Some("Gemini Models"));
+
+        let projected =
+            project_persisted_quota(&filtered, "antigravity-cli", "agy-primary", None, now)
+                .context("projected Antigravity Gemini quota")?;
+        assert_eq!(projected.pressure_bp, 6_370);
+        assert!(
+            projected.pressure_bp < 10_000,
+            "exhausted Claude/GPT bucket must not exhaust Gemini pool"
+        );
+
+        let now_secs = now
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |dur| dur.as_secs() as i64);
+        assert!(antigravity_third_party_quota_exhausted_at(
+            &snapshots, now_secs, None
+        ));
+
+        assert!(account_observation_has_paid_overage(Some(
+            "pro (extra usage)"
+        )));
+        assert!(account_observation_has_paid_overage(Some("Pro (PAYG)")));
+        assert!(!account_observation_has_paid_overage(Some("pro")));
+        assert!(!account_observation_has_paid_overage(None));
+        Ok(())
+    }
+
+    #[test]
+    fn ambient_normal_intake_selects_healthy_antigravity_and_refuses_exhausted_or_unobserved(
+    ) -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let mut plan = test_plan();
+        plan.task = "Create marker.txt with one line: ready".into();
+        plan.assignments = vec![serde_json::from_value(serde_json::json!({
+            "id": "first-task",
+            "phase": "execution",
+            "role": "worker",
+            "assigned_paths": ["marker.txt"]
+        }))?];
+        plan.role_models.clear();
+        let (assessment, _, frozen) = fixture_task_assessment(&plan)?;
+
+        let now_unix_secs =
+            parse_quota_rfc3339_seconds("2026-12-27T13:22:00Z").context("valid timestamp")?;
+        let now_ms = (now_unix_secs as u64) * 1_000;
+        let agy_catalog = crate::runtime_adapter::antigravity::parse_antigravity_model_catalog(
+            b"Available models:\n  * gemini-4-neon-high\n  - gemini-4-carbon-medium\n",
+            now_ms,
+        )?;
+        let healthy_usage = crate::runtime_adapter::antigravity::parse_antigravity_usage(
+            br#"{"status":"SUCCESS","command":{"data":{"groups":[
+              {"name":"Gemini Models","buckets":[
+                {"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.363,"reset_time":"2026-12-27T14:54:52Z"}
+              ]},
+              {"name":"Claude and GPT models","buckets":[
+                {"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0,"reset_time":"2026-12-27T14:55:25Z"}
+              ]}
+            ]}}}"#,
+            now_ms,
+        )?;
+        let exhausted_usage = crate::runtime_adapter::antigravity::parse_antigravity_usage(
+            br#"{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0,"reset_time":"2026-12-27T14:54:52Z"}]}]}"#,
+            now_ms,
+        )?;
+
+        // Unobserved ambient catalog must refuse fail-closed (never fabricate from priors).
+        let unobserved = select_ambient_normal_intake_candidate(
+            &plan,
+            &frozen,
+            &[(
+                SupervisorRuntime::Antigravity,
+                AdvertisedCatalogSet::empty(),
+            )],
+            &test_admission(),
+            &default_resolved_profile(),
+            None,
+            Some(&assessment),
+            None,
+        )?;
+        assert!(unobserved.is_none());
+
+        // Exhausted ambient Antigravity must refuse fail-closed.
+        let exhausted_advertised = AdvertisedCatalogSet {
+            antigravity: Some(agy_catalog.clone()),
+            antigravity_usage: Some(exhausted_usage),
+            ..AdvertisedCatalogSet::default()
+        };
+        let exhausted = select_ambient_normal_intake_candidate(
+            &plan,
+            &frozen,
+            &[(SupervisorRuntime::Antigravity, exhausted_advertised)],
+            &test_admission(),
+            &default_resolved_profile(),
+            None,
+            Some(&assessment),
+            None,
+        )?;
+        assert!(exhausted.is_none());
+
+        // Healthy ambient Antigravity (even with exhausted third-party group) is selected cleanly.
+        let healthy_advertised = AdvertisedCatalogSet {
+            antigravity: Some(agy_catalog),
+            antigravity_usage: Some(healthy_usage),
+            ..AdvertisedCatalogSet::default()
+        };
+        let (selected_runtime, decision) = select_ambient_normal_intake_candidate(
+            &plan,
+            &frozen,
+            &[(SupervisorRuntime::Antigravity, healthy_advertised)],
+            &test_admission(),
+            &default_resolved_profile(),
+            None,
+            Some(&assessment),
+            None,
+        )?
+        .context("healthy ambient Antigravity must be selected")?;
+        assert_eq!(selected_runtime, SupervisorRuntime::Antigravity);
+        assert_eq!(decision.status, DecisionStatus::Selected);
+        assert_eq!(
+            decision
+                .choice
+                .as_ref()
+                .context("choice")?
+                .candidate
+                .runtime,
+            "antigravity"
+        );
         Ok(())
     }
 }

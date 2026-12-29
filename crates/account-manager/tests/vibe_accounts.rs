@@ -13,12 +13,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use coding_agent_manager_lib::account_authority::{
+    ModelAccessOutcome, ModelCatalogSourceKind, ObservationOutcome, ObserveCategory,
+};
 use coding_agent_manager_lib::error::{Error, Result};
 use coding_agent_manager_lib::model::{
     Account, AuthKind, QuotaSource, StoredAccountMaterial, StoredAccountMetadata,
     StoredAccountState,
 };
 use coding_agent_manager_lib::paths::stored_accounts_path;
+use coding_agent_manager_lib::providers::observe::observe_account_with_deadline;
 use coding_agent_manager_lib::providers::vibe_cli::{
     parse_vibe_billing_budget, validate_api_base, BillingBodies, BillingProbe, VibeCliAdapter,
 };
@@ -1201,4 +1205,106 @@ fn no_token_or_key_material_reaches_snapshots_accounts_debug_or_errors() {
     for surface in rendered {
         assert!(!surface.contains("FAKE-"), "secret surfaced: {surface}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn observe_models_for_account_reads_managed_cache_and_refuses_symlinks() {
+    let quota = QuotaFixture::new(budget_answer("billing-budget.json"));
+    let store = FakeStore::default();
+    let adapter = quota.adapter().with_test_api_key(FAKE_KEY_WORK);
+    quota.fixture.add_oauth(&adapter, "work");
+    quota.fixture.add_api_key(FAKE_KEY_PERSONAL, &store, "key");
+
+    let oauth_account = quota.fixture.account("work");
+    let api_account = quota.fixture.account("key");
+
+    // Absent cache file -> Unknown (never fabricated).
+    assert_eq!(
+        adapter
+            .observe_models_for_account(&oauth_account)
+            .expect("absent cache")
+            .outcome,
+        ObservationOutcome::Unknown
+    );
+    // API-key accounts have no managed vendor home -> Unknown.
+    assert_eq!(
+        adapter
+            .observe_models_for_account(&api_account)
+            .expect("api key account")
+            .outcome,
+        ObservationOutcome::Unknown
+    );
+
+    // Valid managed `model_catalog_cache.json` -> Observed with efforts.
+    let cache_path = quota.fixture.home("work").join("model_catalog_cache.json");
+    fs::write(
+        &cache_path,
+        serde_json::to_vec(&serde_json::json!({
+            "oidc:v1:acc": {
+                "stored_at_timestamp": 1_797_809_898i64,
+                "payload": {
+                    "models": [
+                        {
+                            "id": "mistral-5-0-flash",
+                            "parameters": {"reasoning": ["low", "high", "max"]}
+                        }
+                    ]
+                }
+            }
+        }))
+        .expect("serialize cache"),
+    )
+    .expect("write cache");
+
+    let observed = adapter
+        .observe_models_for_account(&oauth_account)
+        .expect("observe models");
+    assert_eq!(observed.outcome, ObservationOutcome::Observed);
+    let content = observed.content.expect("content");
+    assert_eq!(content.models.len(), 1);
+    assert_eq!(content.models[0].model_id, "mistral-5-0-flash");
+    assert_eq!(
+        content.models[0].supported_efforts.as_deref(),
+        Some(&["low".to_string(), "high".to_string(), "max".to_string()][..])
+    );
+    assert_eq!(content.models[0].access, ModelAccessOutcome::UnknownAccess);
+    assert_eq!(
+        content.provenance.as_ref().map(|p| p.source_kind),
+        Some(ModelCatalogSourceKind::ManagedHomeCache)
+    );
+
+    // Combined observation collects Models + Quota cleanly.
+    let registry = StoredAccountRegistry::new(stored_accounts_path(&quota.fixture.data_dir));
+    let combined = observe_account_with_deadline(
+        &registry,
+        &adapter,
+        &oauth_account.id,
+        &oauth_account.account_incarnation,
+        &[ObserveCategory::Models, ObserveCategory::Quota],
+        None,
+        None,
+    )
+    .expect("combined observation");
+    assert_eq!(
+        combined.models.as_ref().map(|c| &c.outcome),
+        Some(&ObservationOutcome::Observed)
+    );
+    assert_eq!(
+        combined.quota.as_ref().map(|c| &c.outcome),
+        Some(&ObservationOutcome::Observed)
+    );
+
+    // Symlinked cache file must fail closed (O_NOFOLLOW).
+    let outside = quota.fixture.root.join("outside-cache.json");
+    fs::write(&outside, fs::read(&cache_path).expect("copy")).expect("write outside");
+    fs::remove_file(&cache_path).expect("remove regular");
+    std::os::unix::fs::symlink(&outside, &cache_path).expect("symlink cache");
+    assert!(matches!(
+        adapter
+            .observe_models_for_account(&oauth_account)
+            .expect("symlink observation")
+            .outcome,
+        ObservationOutcome::Failed { .. }
+    ));
 }

@@ -40,7 +40,11 @@ use super::{
     account_id_is_safe, binary_on_path, home_dir, managed_account_dir, ActivationMechanism,
     LaunchSpec, ManagedAccountPlan, ProviderAdapter, StoredAccountRegistry,
 };
-use crate::account_authority::{AuthObservation, CategoryObservation};
+use crate::account_authority::{
+    validate_observed_models, AuthObservation, CategoryObservation, ModelAccessOutcome,
+    ModelCatalogProvenance, ModelCatalogSourceKind, ModelsObservation, ObservationError,
+    ObservationErrorKind, ObservedModel,
+};
 use crate::error::{Error, Result};
 use crate::model::{
     Account, AuthKind, InstallState, Maturity, ProviderCapability, ProviderDescriptor,
@@ -56,10 +60,14 @@ const API_KEY_ENV: &str = "MISTRAL_API_KEY";
 const HOME_ENV: &str = "VIBE_HOME";
 const TOKENS_FILE: &str = "oidc_tokens.json";
 const WHOAMI_FILE: &str = "whoami_cache.json";
+const MODELS_CACHE_FILE: &str = "model_catalog_cache.json";
 /// Bound for local auth files and live billing responses.
 const MAX_PROBE_BYTES: usize = 64 * 1024;
 /// Bound for structural validation of the token file (never sent anywhere).
 const MAX_TOKEN_FILE_BYTES: usize = 1024 * 1024;
+/// Bound for Vibe's managed `model_catalog_cache.json`.
+const MAX_MODEL_CATALOG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MODEL_CATALOG_MODELS: usize = 512;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_API_BASE: &str = "https://api.mistral.ai";
 /// Canonical Mistral API origins the billing probe may contact.
@@ -856,6 +864,116 @@ fn budget_snapshot(account: &StoredAccountMetadata, budget: &VibeBudget) -> Opti
     })
 }
 
+fn is_known_vibe_effort(value: &str) -> bool {
+    matches!(
+        value,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+    )
+}
+
+fn validate_vibe_model_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.contains("..")
+        || !trimmed.as_bytes()[0].is_ascii_alphanumeric()
+        || !trimmed.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'/' | b':')
+        })
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Parse a bounded managed `model_catalog_cache.json` into a validated
+/// [`ModelsObservation`]. Returns `None` on malformed, empty, or duplicate
+/// payloads without exposing opaque account cache keys.
+pub fn parse_vibe_model_catalog_observation(bytes: &[u8]) -> Option<ModelsObservation> {
+    if bytes.is_empty() || bytes.len() > MAX_MODEL_CATALOG_BYTES {
+        return None;
+    }
+    let root: Value = serde_json::from_slice(bytes).ok()?;
+    let map = root.as_object()?;
+    let mut selected_entry: Option<(Option<i64>, &str, &Vec<Value>)> = None;
+    for (key, value) in map {
+        let Some(entry) = value.as_object() else {
+            continue;
+        };
+        let Some(raw_models) = entry
+            .get("payload")
+            .and_then(Value::as_object)
+            .and_then(|payload| payload.get("models"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let stored_at = entry.get("stored_at_timestamp").and_then(Value::as_i64);
+        let replace = match &selected_entry {
+            None => true,
+            Some((best_ts, best_key, _)) => {
+                (stored_at.unwrap_or(i64::MIN), key.as_str())
+                    > (best_ts.unwrap_or(i64::MIN), *best_key)
+            }
+        };
+        if replace {
+            selected_entry = Some((stored_at, key.as_str(), raw_models));
+        }
+    }
+    let (stored_at_timestamp, _, raw_models) = selected_entry?;
+    if raw_models.is_empty() || raw_models.len() > MAX_MODEL_CATALOG_MODELS {
+        return None;
+    }
+    let mut seen_ids = HashSet::new();
+    let mut models = Vec::with_capacity(raw_models.len());
+    for raw_model in raw_models {
+        let object = raw_model.as_object()?;
+        let id = validate_vibe_model_id(object.get("id")?.as_str()?)?.to_string();
+        if !seen_ids.insert(id.clone()) {
+            return None;
+        }
+        let mut efforts = Vec::new();
+        if let Some(raw_efforts) = object
+            .get("parameters")
+            .and_then(Value::as_object)
+            .and_then(|params| params.get("reasoning"))
+            .and_then(Value::as_array)
+        {
+            for item in raw_efforts {
+                if let Some(raw_effort) = item.as_str() {
+                    let normalized = raw_effort.trim().to_ascii_lowercase();
+                    if is_known_vibe_effort(&normalized) && !efforts.contains(&normalized) {
+                        efforts.push(normalized);
+                    }
+                }
+            }
+        }
+        models.push(ObservedModel {
+            model_id: id,
+            supported_efforts: (!efforts.is_empty()).then_some(efforts),
+            default_effort: None,
+            access: ModelAccessOutcome::UnknownAccess,
+        });
+    }
+    models.sort_by(|left, right| left.model_id.cmp(&right.model_id));
+    let fetched_at = stored_at_timestamp
+        .and_then(|ts| OffsetDateTime::from_unix_timestamp(ts).ok())
+        .and_then(|dt| dt.format(&Rfc3339).ok());
+    let observed = ModelsObservation {
+        models,
+        provenance: Some(ModelCatalogProvenance {
+            source_kind: ModelCatalogSourceKind::ManagedHomeCache,
+            fetched_at,
+            client_version: None,
+            stale: false,
+            principal_binding: None,
+            access_basis: None,
+        }),
+    };
+    validate_observed_models(&observed).ok()?;
+    Some(observed)
+}
+
 impl ProviderAdapter for VibeCliAdapter {
     fn id(&self) -> &'static str {
         PROVIDER_ID
@@ -1108,6 +1226,50 @@ impl ProviderAdapter for VibeCliAdapter {
             plan_label(&budget)
         };
         Ok((snapshots, label))
+    }
+
+    fn observe_models_for_account(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<CategoryObservation<ModelsObservation>> {
+        validate_metadata(account)?;
+        if account.state != StoredAccountState::Complete {
+            return Err(config_write(
+                "model metadata requires a complete managed Vibe account",
+            ));
+        }
+        if account.material != StoredAccountMaterial::VendorHome {
+            return Ok(CategoryObservation::unknown());
+        }
+        let home = self.managed_home(account)?;
+        match fs::symlink_metadata(&home) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(CategoryObservation::unknown());
+            }
+            _ => {}
+        }
+        if let Err(error) = validate_directory(&home, "managed Vibe home") {
+            return Ok(CategoryObservation::failed(
+                super::observe::observation_error_from_core(&error),
+            ));
+        }
+        let path = home.join(MODELS_CACHE_FILE);
+        match read_bounded_regular_file(&path, MAX_MODEL_CATALOG_BYTES) {
+            Ok(None) => Ok(CategoryObservation::unknown()),
+            Ok(Some(bytes)) => match parse_vibe_model_catalog_observation(&bytes) {
+                Some(models) => Ok(CategoryObservation::observed(models)),
+                None => Ok(CategoryObservation::failed(ObservationError {
+                    kind: ObservationErrorKind::ConfigRead,
+                    message: "managed Vibe model_catalog_cache.json has invalid catalog metadata"
+                        .to_string(),
+                })),
+            },
+            Err(_) => Ok(CategoryObservation::failed(ObservationError {
+                kind: ObservationErrorKind::ConfigRead,
+                message: "managed Vibe model_catalog_cache.json failed bounded no-follow read"
+                    .to_string(),
+            })),
+        }
     }
 
     fn observe_auth_for_account(
