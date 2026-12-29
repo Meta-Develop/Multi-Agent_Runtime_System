@@ -108,8 +108,29 @@ mod tests {
             .expect("list_dependencies")
             .deserialize()
             .expect("dependency list");
-        for id in ["vibe-cli", "antigravity-cli"] {
-            assert!(dependencies.iter().any(|dependency| dependency["id"] == id));
+        for id in [
+            "git",
+            "mars",
+            "vibe-cli",
+            "antigravity-cli",
+            "github-cli",
+            "gitlab-cli",
+        ] {
+            assert!(
+                dependencies.iter().any(|dependency| dependency["id"] == id),
+                "missing dependency {id} in list_dependencies"
+            );
+        }
+        assert_eq!(
+            dependencies.first().and_then(|dep| dep["id"].as_str()),
+            Some("git")
+        );
+        for id in ["github-cli", "gitlab-cli"] {
+            let entry = dependencies
+                .iter()
+                .find(|dependency| dependency["id"] == id)
+                .expect("optional integration entry");
+            assert_eq!(entry["category"], "optionalIntegration");
         }
         let providers: Vec<Value> = call("list_providers", json!({}))
             .expect("list_providers")
