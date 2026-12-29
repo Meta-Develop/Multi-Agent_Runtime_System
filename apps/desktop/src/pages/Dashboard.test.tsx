@@ -11,13 +11,17 @@ import {
 import { invoke } from '@tauri-apps/api/core'
 import {
   accountAuthorityState,
+  installMissingDependencies,
   listAccounts,
+  listDependencies,
   listProviders,
   listQuota,
   type AccountAuthorityState,
 } from '@/lib/tauri'
 import type {
   Account,
+  DependencyStatus,
+  InstallItemResult,
   ProviderAccountList,
   ProviderDescriptor,
   ProviderQuotaList,
@@ -29,7 +33,10 @@ vi.mock('@/lib/tauri', () => ({
     message: 'Account authority is ready.',
     checkGeneration: 1,
   })),
+  installBundledCliToPath: vi.fn(),
+  installMissingDependencies: vi.fn(async () => []),
   listAccounts: vi.fn(),
+  listDependencies: vi.fn(async () => []),
   listProviders: vi.fn(),
   listQuota: vi.fn(),
   listAccountUsage: vi.fn(async () => []),
@@ -46,6 +53,7 @@ describe('Dashboard quota visibility', () => {
       checkGeneration: 1,
     })
     localStorage.clear()
+    vi.mocked(listDependencies).mockResolvedValue([])
     vi.mocked(listProviders).mockResolvedValue(PROVIDERS)
     vi.mocked(listAccounts).mockResolvedValue(
       PROVIDERS.map((item) => listing(item)),
@@ -1203,6 +1211,166 @@ describe('Dashboard quota visibility', () => {
     ).not.toBeInTheDocument()
     expect(screen.queryByText(/candidate pending/)).not.toBeInTheDocument()
     await screen.findByRole('list', { name: 'Quota grid' })
+  })
+
+  it('shows Required environment setup banner when host prerequisites are missing, installs in one click, and hides once ready', async () => {
+    const user = userEvent.setup()
+    const missingDeps: DependencyStatus[] = [
+      {
+        id: 'git',
+        displayName: 'Git',
+        category: 'hostPrerequisite',
+        installed: false,
+        canAutoInstall: true,
+        installCommandDisplay: 'brew install git',
+        manualNote: null,
+        resolvedPath: null,
+      },
+      {
+        id: 'mars',
+        displayName: 'MARS CLI',
+        category: 'hostPrerequisite',
+        installed: false,
+        canAutoInstall: true,
+        installCommandDisplay: 'Link bundled mars CLI to user PATH',
+        manualNote: null,
+        resolvedPath: null,
+        requiresReplaceConfirmation: false,
+      },
+      {
+        id: 'node',
+        displayName: 'Node.js & npm',
+        category: 'hostPrerequisite',
+        installed: false,
+        canAutoInstall: true,
+        installCommandDisplay: 'brew install node',
+        manualNote: null,
+        resolvedPath: null,
+      },
+      {
+        id: 'codex-cli',
+        displayName: 'Codex CLI',
+        category: 'providerCli',
+        installed: false,
+        canAutoInstall: true,
+        installCommandDisplay: 'npm install -g @openai/codex',
+        manualNote: null,
+        resolvedPath: null,
+      },
+    ]
+    vi.mocked(listDependencies)
+      .mockResolvedValueOnce(missingDeps)
+      .mockResolvedValueOnce(
+        missingDeps.map((dep) =>
+          dep.category === 'hostPrerequisite'
+            ? { ...dep, installed: true, resolvedPath: `/usr/bin/${dep.id}` }
+            : dep,
+        ),
+      )
+    vi.mocked(installMissingDependencies).mockResolvedValue([
+      {
+        id: 'git',
+        displayName: 'Git',
+        commandDisplay: 'brew install git',
+        succeeded: true,
+        installedAfter: true,
+        exitCode: 0,
+        outputSummary: '',
+        error: null,
+      },
+      {
+        id: 'mars',
+        displayName: 'MARS CLI',
+        commandDisplay: 'Link bundled mars CLI to user PATH',
+        succeeded: true,
+        installedAfter: true,
+        exitCode: 0,
+        outputSummary: '',
+        error: null,
+      },
+      {
+        id: 'node',
+        displayName: 'Node.js & npm',
+        commandDisplay: 'brew install node',
+        succeeded: true,
+        installedAfter: true,
+        exitCode: 0,
+        outputSummary: '',
+        error: null,
+      },
+    ] satisfies InstallItemResult[])
+
+    render(<Dashboard />, { wrapper: MemoryRouter })
+
+    const banner = await screen.findByRole('region', {
+      name: 'Required environment setup',
+    })
+    expect(
+      within(banner).getByRole('link', { name: 'Open Providers' }),
+    ).toHaveAttribute('href', '/providers')
+    expect(within(banner).queryByText('Codex CLI')).not.toBeInTheDocument()
+    const setupButton = within(banner).getByRole('button', {
+      name: 'Set up environment (3)',
+    })
+    await user.click(setupButton)
+
+    expect(installMissingDependencies).toHaveBeenCalledExactlyOnceWith([
+      'git',
+      'mars',
+      'node',
+    ])
+    expect(
+      await screen.findByRole('status', { name: 'Install result' }),
+    ).toHaveTextContent('Installed 3 of 3')
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('region', { name: 'Required environment setup' }),
+      ).not.toBeInTheDocument()
+    })
+    await user.click(screen.getByRole('button', { name: 'Dismiss' }))
+    expect(
+      screen.queryByRole('status', { name: 'Install result' }),
+    ).not.toBeInTheDocument()
+  })
+
+  it('renders no setup banner when all required prerequisites are installed or listDependencies rejects', async () => {
+    vi.mocked(listDependencies).mockResolvedValueOnce([
+      {
+        id: 'git',
+        displayName: 'Git',
+        category: 'hostPrerequisite',
+        installed: true,
+        canAutoInstall: false,
+        installCommandDisplay: null,
+        manualNote: null,
+        resolvedPath: '/usr/bin/git',
+      },
+      {
+        id: 'github-cli',
+        displayName: 'GitHub CLI (gh)',
+        category: 'optionalIntegration',
+        installed: false,
+        canAutoInstall: true,
+        installCommandDisplay: 'brew install gh',
+        manualNote: null,
+        resolvedPath: null,
+      },
+    ])
+
+    const { unmount } = render(<Dashboard />, { wrapper: MemoryRouter })
+    await screen.findByRole('list', { name: 'Quota grid' })
+    expect(
+      screen.queryByRole('region', { name: 'Required environment setup' }),
+    ).not.toBeInTheDocument()
+    unmount()
+
+    vi.mocked(listDependencies).mockRejectedValueOnce(new Error('no tauri'))
+    render(<Dashboard />, { wrapper: MemoryRouter })
+    await screen.findByRole('list', { name: 'Quota grid' })
+    expect(
+      screen.queryByRole('region', { name: 'Required environment setup' }),
+    ).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 })
 

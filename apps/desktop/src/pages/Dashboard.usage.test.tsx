@@ -13,6 +13,7 @@ import type {
 vi.mock('@/lib/tauri', () => ({
   accountAuthorityState: vi.fn(),
   listAccounts: vi.fn(),
+  listDependencies: vi.fn(async () => []),
   listProviders: vi.fn(),
   listQuota: vi.fn(),
   listAccountUsage: vi.fn(),
@@ -87,6 +88,7 @@ describe('Dashboard multi-account usage', () => {
       message: 'Account authority is ready.',
       checkGeneration: 1,
     })
+    vi.mocked(tauri.listDependencies).mockResolvedValue([])
     vi.mocked(tauri.listProviders).mockResolvedValue([PROVIDER])
     vi.mocked(tauri.listAccounts).mockResolvedValue([LISTING])
     vi.mocked(tauri.listQuota).mockResolvedValue([

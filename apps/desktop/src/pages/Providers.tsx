@@ -1,14 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import {
-  CircleCheck,
-  Download,
-  LoaderCircle,
-  RefreshCw,
-  TriangleAlert,
-} from 'lucide-react'
+import { LoaderCircle, RefreshCw, TriangleAlert } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import InitialMark from '@/components/InitialMark'
 import PageHeader from '@/components/PageHeader'
+import RequiredEnvironmentBanner, {
+  InstallReport,
+  type InstallReportState,
+  type InstallRequest,
+} from '@/components/RequiredEnvironmentBanner'
 import {
   Alert,
   AlertDescription,
@@ -25,23 +24,13 @@ import {
   MANUAL_INSTALL_DISCLOSURE,
   detectHostPlatform,
   findDependency,
-  missingAutoInstallable,
+  missingHostPrerequisites,
   providerOnboardingGuide,
   supportsGuiOAuth,
   type HostPlatform,
 } from '@/lib/onboarding'
-import {
-  installBundledCliToPath,
-  installDependency,
-  installMissingDependencies,
-  listDependencies,
-  listProviders,
-} from '@/lib/tauri'
-import type {
-  DependencyStatus,
-  InstallItemResult,
-  ProviderDescriptor,
-} from '@/types'
+import { installDependency, listDependencies, listProviders } from '@/lib/tauri'
+import type { DependencyStatus, ProviderDescriptor } from '@/types'
 
 type CopyFeedback = 'copied' | 'failed' | undefined
 
@@ -95,17 +84,6 @@ function CommandBar({
 
 const PLATFORMS: readonly HostPlatform[] = ['macos', 'windows', 'linux']
 
-interface InstallRequest {
-  mode: 'single' | 'bulk'
-  items: readonly DependencyStatus[]
-}
-
-interface InstallReportState {
-  results: InstallItemResult[]
-  failure: string | null
-  request: InstallRequest
-}
-
 /** Install button with a live spinner while its own target is running. */
 function InstallButton({
   name,
@@ -141,106 +119,6 @@ function InstallButton({
   )
 }
 
-function InstallReport({
-  report,
-  disabled,
-  onRetry,
-  onDismiss,
-}: {
-  report: InstallReportState
-  disabled: boolean
-  onRetry: (request: InstallRequest) => void
-  onDismiss: () => void
-}) {
-  const failed = report.results.filter((item) => !item.succeeded)
-  const retryItems =
-    report.failure === null
-      ? report.request.items.filter((item) =>
-          failed.some((result) => result.id === item.id),
-        )
-      : report.request.items
-  const ok = report.failure === null && failed.length === 0
-  const title =
-    report.failure !== null
-      ? 'Installation failed'
-      : report.results.length === 0
-        ? 'Nothing to install'
-        : `Installed ${report.results.length - failed.length} of ${report.results.length}`
-  return (
-    <Alert
-      variant={ok ? 'ok' : 'danger'}
-      role={ok ? 'status' : 'alert'}
-      aria-label="Install result"
-    >
-      {ok ? (
-        <CircleCheck aria-hidden="true" />
-      ) : (
-        <TriangleAlert aria-hidden="true" />
-      )}
-      <AlertTitle>{title}</AlertTitle>
-      <AlertDescription>
-        {report.failure !== null && <p>{report.failure}</p>}
-        <ul className="w-full space-y-2">
-          {report.results.map((item) => (
-            <li key={item.id} className="space-y-1">
-              <p className="text-ink">
-                <span className="font-medium">{item.displayName}</span>{' '}
-                <span className="text-ink-muted">
-                  {item.succeeded ? 'installed' : 'failed'}
-                </span>
-                {item.error !== null && (
-                  <span className="text-ink-muted"> — {item.error}</span>
-                )}
-              </p>
-              {!item.succeeded && item.commandDisplay !== '' && (
-                <p className="text-xs text-ink-muted">
-                  Command:{' '}
-                  <code className="font-mono text-ink">
-                    {item.commandDisplay}
-                  </code>
-                </p>
-              )}
-              {!item.succeeded && item.outputSummary !== '' && (
-                <pre
-                  tabIndex={0}
-                  aria-label={`${item.displayName} installer output`}
-                  className="max-h-40 overflow-auto rounded-inner bg-surface-well px-3 py-2 font-mono text-xs leading-relaxed ring-1 ring-border-subtle ring-inset break-words whitespace-pre-wrap text-ink"
-                >
-                  {item.outputSummary}
-                </pre>
-              )}
-            </li>
-          ))}
-        </ul>
-        <div className="mt-1 flex items-center gap-2">
-          {retryItems.length > 0 && (
-            <Button
-              size="xs"
-              disabled={disabled}
-              onClick={() =>
-                onRetry({
-                  mode:
-                    report.failure !== null
-                      ? report.request.mode
-                      : retryItems.length === 1
-                        ? 'single'
-                        : 'bulk',
-                  items: retryItems,
-                })
-              }
-            >
-              {report.failure === null ? 'Retry failed' : 'Retry installation'}
-            </Button>
-          )}
-          <Button size="xs" variant="ghost" onClick={onDismiss}>
-            Dismiss
-          </Button>
-        </div>
-      </AlertDescription>
-    </Alert>
-  )
-}
-
 /**
  * Lists managed agent providers, their detection status, OS-specific MARS
  * prerequisite setup commands, and dual GUI-OAuth / CLI sign-in entry points.
@@ -252,9 +130,7 @@ export default function Providers() {
   )
   const [refreshing, setRefreshing] = useState(true)
   const [installing, setInstalling] = useState<InstallRequest | null>(null)
-  const [confirmingMarsReplace, setConfirmingMarsReplace] = useState(false)
-  const [replacingMars, setReplacingMars] = useState(false)
-  const [marsReplaceError, setMarsReplaceError] = useState<string | null>(null)
+  const [bannerBusy, setBannerBusy] = useState(false)
   const [report, setReport] = useState<InstallReportState | null>(null)
   const [error, setError] = useState<string | null>(null)
   const mounted = useRef(true)
@@ -300,16 +176,13 @@ export default function Providers() {
     }
   }, [refresh])
 
-  async function runInstall(request: InstallRequest) {
-    if (installing !== null || replacingMars || refreshing) return
+  async function runSingleInstall(item: DependencyStatus) {
+    if (installing !== null || bannerBusy || refreshing) return
+    const request: InstallRequest = { mode: 'single', items: [item] }
     setInstalling(request)
     setReport(null)
     try {
-      const ids = request.items.map((item) => item.id)
-      const results =
-        request.mode === 'single' && ids[0] !== undefined
-          ? [await installDependency(ids[0])]
-          : await installMissingDependencies(ids)
+      const results = [await installDependency(item.id)]
       if (mounted.current) setReport({ results, failure: null, request })
     } catch (cause) {
       if (mounted.current) {
@@ -319,45 +192,6 @@ export default function Providers() {
     if (!mounted.current) return
     await refresh()
     if (mounted.current) setInstalling(null)
-  }
-
-  async function runMarsReplace(item: DependencyStatus) {
-    if (installing !== null || replacingMars || refreshing) return
-    setReplacingMars(true)
-    setMarsReplaceError(null)
-    setReport(null)
-    try {
-      const cliStatus = await installBundledCliToPath(true)
-      if (!mounted.current) return
-      setConfirmingMarsReplace(false)
-      setReport({
-        results: [
-          {
-            id: item.id,
-            displayName: item.displayName,
-            commandDisplay: 'Link bundled mars CLI to user PATH',
-            succeeded: cliStatus.installedViaBundle,
-            installedAfter: cliStatus.onPath,
-            exitCode: 0,
-            outputSummary: cliStatus.detail,
-            error: cliStatus.installedViaBundle ? null : cliStatus.detail,
-          },
-        ],
-        failure: null,
-        request: { mode: 'single', items: [item] },
-      })
-      await refresh()
-    } catch (cause) {
-      if (mounted.current) {
-        setMarsReplaceError(
-          cause instanceof Error && cause.message !== ''
-            ? cause.message
-            : String(cause),
-        )
-      }
-    } finally {
-      if (mounted.current) setReplacingMars(false)
-    }
   }
 
   async function handleCopy(stepId: string, command: string) {
@@ -373,11 +207,7 @@ export default function Providers() {
   }
 
   const guide = HOST_SETUP_GUIDES[platform]
-  const installable = missingAutoInstallable(dependencies ?? [])
-  const missingCount = dependencies?.filter(
-    (item) => item.category !== 'optionalIntegration' && !item.installed,
-  ).length
-  const busy = installing !== null || replacingMars
+  const busy = installing !== null || bannerBusy
   const controlsDisabled = busy || refreshing
   const isInstalling = (id: string) =>
     installing?.mode === 'single' &&
@@ -385,6 +215,7 @@ export default function Providers() {
   const hostPrerequisites = (dependencies ?? []).filter(
     (dependency) => dependency.category === 'hostPrerequisite',
   )
+  const missingPrereqs = missingHostPrerequisites(dependencies ?? [])
   const optionalIntegrations = (dependencies ?? []).filter(
     (dependency) => dependency.category === 'optionalIntegration',
   )
@@ -401,9 +232,12 @@ export default function Providers() {
         title="Providers"
         description="Agent tools this application knows how to manage, whether each was detected on this machine, and OS-specific setup and sign-in guidance."
         badge={
-          missingCount !== undefined && (
-            <Badge variant={missingCount === 0 ? 'ok' : 'secondary'}>
-              {missingCount === 0 ? 'All installed' : `${missingCount} missing`}
+          dependencies !== null &&
+          hostPrerequisites.length > 0 && (
+            <Badge variant={missingPrereqs.length === 0 ? 'ok' : 'warn'}>
+              {missingPrereqs.length === 0
+                ? 'Environment ready'
+                : `${missingPrereqs.length} required missing`}
             </Badge>
           )
         }
@@ -427,6 +261,12 @@ export default function Providers() {
           <AlertDescription>Failed to load providers: {error}</AlertDescription>
         </Alert>
       )}
+      <RequiredEnvironmentBanner
+        dependencies={dependencies}
+        disabled={installing !== null || refreshing}
+        onRefresh={refresh}
+        onBusyChange={setBannerBusy}
+      />
       {installing !== null && (
         <Alert role="status" aria-label="Installation progress">
           <LoaderCircle className="animate-spin" aria-hidden="true" />
@@ -446,42 +286,12 @@ export default function Providers() {
         <InstallReport
           report={report}
           disabled={controlsDisabled}
-          onRetry={(request) => void runInstall(request)}
+          onRetry={(request) => {
+            const first = request.items[0]
+            if (first !== undefined) void runSingleInstall(first)
+          }}
           onDismiss={() => setReport(null)}
         />
-      )}
-      {installable.length > 0 && (
-        <Card role="region" aria-labelledby="install-preview-heading">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <CardTitle id="install-preview-heading">
-              Dependency install preview
-            </CardTitle>
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={controlsDisabled}
-              onClick={() =>
-                void runInstall({ mode: 'bulk', items: installable })
-              }
-            >
-              <Download aria-hidden="true" />
-              Install missing ({installable.length})
-            </Button>
-          </div>
-          <ol className="space-y-2 text-xs">
-            {installable.map((item) => (
-              <li
-                key={item.id}
-                className="flex flex-wrap items-baseline gap-x-2 gap-y-1"
-              >
-                <span className="font-medium">{item.displayName}</span>
-                <code className="break-all text-ink-muted">
-                  {item.installCommandDisplay}
-                </code>
-              </li>
-            ))}
-          </ol>
-        </Card>
       )}
       {providers.length === 0 && !refreshing && !error && (
         <EmptyState title="No providers detected" />
@@ -551,12 +361,7 @@ export default function Providers() {
                             command={dependency.installCommandDisplay}
                             busy={isInstalling(provider.id)}
                             disabled={controlsDisabled}
-                            onInstall={() =>
-                              void runInstall({
-                                mode: 'single',
-                                items: [dependency],
-                              })
-                            }
+                            onInstall={() => void runSingleInstall(dependency)}
                           />
                         )}
                       </span>
@@ -619,146 +424,6 @@ export default function Providers() {
         </Link>
         .
       </p>
-
-      {hostPrerequisites.length > 0 && (
-        <Card
-          role="region"
-          aria-labelledby="host-prerequisites-heading"
-          className="text-xs"
-        >
-          <CardTitle id="host-prerequisites-heading">
-            Host Prerequisites
-          </CardTitle>
-          <ul className="surface-well space-y-1.5">
-            {hostPrerequisites.map((item) => {
-              const needsMarsReplace =
-                item.id === 'mars' &&
-                !item.installed &&
-                item.requiresReplaceConfirmation === true
-              return (
-                <li
-                  key={item.id}
-                  data-dependency={item.id}
-                  className="surface-well-item space-y-2 px-3 py-2.5"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-                    <div className="min-w-0 space-y-1">
-                      <p className="inline-flex items-center gap-2 text-[13px] font-medium text-ink">
-                        {item.displayName}
-                        <Badge variant={item.installed ? 'ok' : 'secondary'}>
-                          {item.installed ? 'installed' : 'not-installed'}
-                        </Badge>
-                      </p>
-                      {!item.installed && item.canAutoInstall && (
-                        <p className="text-ink-muted">
-                          Runs{' '}
-                          <code className="font-mono text-ink">
-                            {item.installCommandDisplay}
-                          </code>
-                        </p>
-                      )}
-                      {!item.installed &&
-                        !item.canAutoInstall &&
-                        item.manualNote && (
-                          <p className="text-ink-muted">{item.manualNote}</p>
-                        )}
-                      {item.installed && item.resolvedPath !== null && (
-                        <p className="font-mono break-all text-ink-subtle">
-                          {item.resolvedPath}
-                        </p>
-                      )}
-                    </div>
-                    {!item.installed && item.canAutoInstall && (
-                      <InstallButton
-                        name={item.displayName}
-                        command={item.installCommandDisplay}
-                        busy={isInstalling(item.id)}
-                        disabled={controlsDisabled}
-                        onInstall={() =>
-                          void runInstall({ mode: 'single', items: [item] })
-                        }
-                      />
-                    )}
-                    {needsMarsReplace && !confirmingMarsReplace && (
-                      <Button
-                        size="xs"
-                        variant="primary"
-                        disabled={controlsDisabled}
-                        onClick={() => {
-                          setMarsReplaceError(null)
-                          setConfirmingMarsReplace(true)
-                        }}
-                      >
-                        Replace existing mars CLI
-                      </Button>
-                    )}
-                  </div>
-                  {needsMarsReplace && confirmingMarsReplace && (
-                    <Alert
-                      variant="warn"
-                      role="alertdialog"
-                      aria-label="Confirm MARS CLI replacement"
-                    >
-                      <div className="col-start-2 grid gap-2 text-xs leading-5">
-                        <p>
-                          A different <code className="font-mono">mars</code>{' '}
-                          binary already exists
-                          {item.resolvedPath !== null && (
-                            <>
-                              {' '}
-                              at{' '}
-                              <code className="font-mono break-all">
-                                {item.resolvedPath}
-                              </code>
-                            </>
-                          )}
-                          . Replace it with the bundled MARS CLI?
-                        </p>
-                        <div className="flex flex-wrap gap-2">
-                          <Button
-                            size="xs"
-                            variant="destructive"
-                            disabled={controlsDisabled}
-                            onClick={() => void runMarsReplace(item)}
-                          >
-                            {replacingMars ? (
-                              <>
-                                <LoaderCircle
-                                  className="size-3 animate-spin"
-                                  aria-hidden="true"
-                                />
-                                Replacing…
-                              </>
-                            ) : (
-                              'Confirm replacement'
-                            )}
-                          </Button>
-                          <Button
-                            size="xs"
-                            disabled={controlsDisabled}
-                            onClick={() => {
-                              setConfirmingMarsReplace(false)
-                              setMarsReplaceError(null)
-                            }}
-                          >
-                            Cancel
-                          </Button>
-                        </div>
-                      </div>
-                    </Alert>
-                  )}
-                  {needsMarsReplace && marsReplaceError !== null && (
-                    <Alert variant="danger" role="alert">
-                      <TriangleAlert aria-hidden="true" />
-                      <AlertDescription>{marsReplaceError}</AlertDescription>
-                    </Alert>
-                  )}
-                </li>
-              )
-            })}
-          </ul>
-        </Card>
-      )}
 
       {optionalIntegrations.length > 0 && (
         <Card
@@ -829,9 +494,7 @@ export default function Providers() {
                     command={item.installCommandDisplay}
                     busy={isInstalling(item.id)}
                     disabled={controlsDisabled}
-                    onInstall={() =>
-                      void runInstall({ mode: 'single', items: [item] })
-                    }
+                    onInstall={() => void runSingleInstall(item)}
                   />
                 )}
               </li>
@@ -863,76 +526,131 @@ export default function Providers() {
         </Card>
       )}
 
-      <Card role="region" aria-labelledby="environment-setup-heading">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <CardTitle id="environment-setup-heading">
-              Environment Setup &amp; Prerequisites
-            </CardTitle>
-            <p className="mt-1 text-xs text-ink-muted">
-              {MANUAL_INSTALL_DISCLOSURE}
-            </p>
-          </div>
-          <div
-            role="tablist"
-            aria-label="Target operating system"
-            className="inline-flex rounded-control bg-ink/[0.05] p-0.5 text-xs"
-          >
-            {PLATFORMS.map((item) => {
-              const selected = platform === item
-              return (
-                <button
-                  key={item}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  aria-controls={`setup-panel-${item}`}
-                  id={`setup-tab-${item}`}
-                  onClick={() => setPlatform(item)}
-                  className={
-                    selected
-                      ? 'rounded-[5px] bg-surface-card px-2.5 py-1 font-medium text-ink shadow-card'
-                      : 'rounded-[5px] px-2.5 py-1 text-ink-muted hover:text-ink'
-                  }
-                >
-                  {HOST_SETUP_GUIDES[item].label}
-                </button>
-              )
-            })}
-          </div>
-        </div>
+      <details className="rounded-panel bg-surface-card p-4 text-ink shadow-card">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 text-[13px] leading-6 font-semibold select-none">
+          <span>Environment details &amp; OS setup guide</span>
+          {dependencies !== null && hostPrerequisites.length > 0 && (
+            <Badge variant={missingPrereqs.length === 0 ? 'ok' : 'warn'}>
+              {missingPrereqs.length === 0
+                ? 'Ready'
+                : `${missingPrereqs.length} required missing`}
+            </Badge>
+          )}
+        </summary>
+        <div className="mt-4 space-y-5">
+          {hostPrerequisites.length > 0 && (
+            <section
+              aria-labelledby="host-prerequisites-heading"
+              className="space-y-2 text-xs"
+            >
+              <h3
+                id="host-prerequisites-heading"
+                className="text-[13px] leading-6 font-semibold text-ink"
+              >
+                Host Prerequisites
+              </h3>
+              <ul className="surface-well space-y-1.5">
+                {hostPrerequisites.map((item) => (
+                  <li
+                    key={item.id}
+                    data-dependency={item.id}
+                    className="surface-well-item space-y-1 px-3 py-2.5"
+                  >
+                    <p className="inline-flex items-center gap-2 text-[13px] font-medium text-ink">
+                      {item.displayName}
+                      <Badge variant={item.installed ? 'ok' : 'secondary'}>
+                        {item.installed ? 'installed' : 'not-installed'}
+                      </Badge>
+                    </p>
+                    {item.resolvedPath !== null && (
+                      <p className="font-mono break-all text-ink-subtle">
+                        {item.resolvedPath}
+                      </p>
+                    )}
+                    {!item.installed && item.manualNote && (
+                      <p className="text-ink-muted">{item.manualNote}</p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
 
-        <div
-          role="tabpanel"
-          id={`setup-panel-${guide.platform}`}
-          aria-labelledby={`setup-tab-${guide.platform}`}
-          className="mt-4 space-y-3"
-        >
-          <p className="text-xs text-ink-muted">{guide.summary}</p>
-          <ol className="space-y-4 text-[13px]">
-            {guide.steps.map((step, index) => (
-              <li key={step.id} className="flex items-start gap-3">
-                <StepPill index={index + 1} />
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  <p className="font-medium text-ink">{step.title}</p>
-                  {step.command !== null && (
-                    <CommandBar
-                      command={step.command}
-                      feedback={copyFeedback[step.id]}
-                      onCopy={() => {
-                        void handleCopy(step.id, step.command!)
-                      }}
-                    />
-                  )}
-                  <p className="text-xs leading-relaxed text-ink-muted">
-                    {step.detail}
-                  </p>
-                </div>
-              </li>
-            ))}
-          </ol>
+          <section aria-labelledby="environment-setup-heading">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3
+                  id="environment-setup-heading"
+                  className="text-[13px] leading-6 font-semibold text-ink"
+                >
+                  Environment Setup &amp; Prerequisites
+                </h3>
+                <p className="mt-1 text-xs text-ink-muted">
+                  {MANUAL_INSTALL_DISCLOSURE}
+                </p>
+              </div>
+              <div
+                role="tablist"
+                aria-label="Target operating system"
+                className="inline-flex rounded-control bg-ink/[0.05] p-0.5 text-xs"
+              >
+                {PLATFORMS.map((item) => {
+                  const selected = platform === item
+                  return (
+                    <button
+                      key={item}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      aria-controls={`setup-panel-${item}`}
+                      id={`setup-tab-${item}`}
+                      onClick={() => setPlatform(item)}
+                      className={
+                        selected
+                          ? 'rounded-[5px] bg-surface-card px-2.5 py-1 font-medium text-ink shadow-card'
+                          : 'rounded-[5px] px-2.5 py-1 text-ink-muted hover:text-ink'
+                      }
+                    >
+                      {HOST_SETUP_GUIDES[item].label}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
+            <div
+              role="tabpanel"
+              id={`setup-panel-${guide.platform}`}
+              aria-labelledby={`setup-tab-${guide.platform}`}
+              className="mt-4 space-y-3"
+            >
+              <p className="text-xs text-ink-muted">{guide.summary}</p>
+              <ol className="space-y-4 text-[13px]">
+                {guide.steps.map((step, index) => (
+                  <li key={step.id} className="flex items-start gap-3">
+                    <StepPill index={index + 1} />
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <p className="font-medium text-ink">{step.title}</p>
+                      {step.command !== null && (
+                        <CommandBar
+                          command={step.command}
+                          feedback={copyFeedback[step.id]}
+                          onCopy={() => {
+                            void handleCopy(step.id, step.command!)
+                          }}
+                        />
+                      )}
+                      <p className="text-xs leading-relaxed text-ink-muted">
+                        {step.detail}
+                      </p>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          </section>
         </div>
-      </Card>
+      </details>
     </div>
   )
 }

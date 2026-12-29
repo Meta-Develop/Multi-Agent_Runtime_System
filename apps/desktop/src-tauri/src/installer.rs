@@ -1526,7 +1526,7 @@ fn select_specs_with(
             let current = statuses_with(os, path, probe);
             Ok(catalog(os)
                 .filter(|spec| {
-                    spec.category != DependencyCategory::OptionalIntegration
+                    spec.category == DependencyCategory::HostPrerequisite
                         && current.iter().any(|status| {
                             status.id == spec.id && !status.installed && status.can_auto_install
                         })
@@ -1537,8 +1537,8 @@ fn select_specs_with(
 }
 
 /// Install the selected dependencies sequentially, in catalog order.
-/// `None` selects every required dependency that is missing and auto-installable
-/// (excluding optional integrations).
+/// `None` selects every missing, auto-installable required host prerequisite
+/// (excluding provider CLIs and optional integrations).
 pub fn install_missing_dependencies(
     ids: Option<Vec<String>>,
 ) -> Result<Vec<InstallItemResult>, String> {
@@ -2011,14 +2011,84 @@ mod tests {
             selected.iter().map(|spec| spec.id).collect::<Vec<_>>(),
             ["node", "codex-cli"]
         );
+        let single_provider =
+            select_specs(Os::Linux, Some(&["codex-cli".to_string()]), &path).expect("valid id");
+        assert_eq!(
+            single_provider
+                .iter()
+                .map(|spec| spec.id)
+                .collect::<Vec<_>>(),
+            ["codex-cli"]
+        );
         assert!(install_missing_dependencies(Some(vec![]))
             .expect("explicit empty selection")
             .is_empty());
 
-        let automatic = select_specs(Os::Linux, None, &path).expect("automatic selection");
+        // Missing auto-installable provider CLIs must never be selected by default bulk install.
+        let linux_automatic = select_specs(Os::Linux, None, &path).expect("automatic selection");
+        assert!(linux_automatic.is_empty());
+
+        // On macOS with Homebrew, npm, uv, and a bundled mars CLI available, default bulk
+        // selection includes only missing auto-installable host prerequisites in catalog order,
+        // excluding missing auto-installable provider CLIs and optional integrations.
+        let mac_binaries = fake_bin_dir(&["brew", "npm", "uv"]);
+        let mac_path = path_of(&mac_binaries);
+        let bundled_probe = FakeHostProbe {
+            mars_status: CliInstallStatus {
+                platform: "macos".to_string(),
+                bundled_binary_path: Some("/Applications/MARS.app/Contents/MacOS/mars".to_string()),
+                bundled_available: true,
+                install_target_path: Some("/home/example/.local/bin/mars".to_string()),
+                installed_via_bundle: false,
+                existing_non_bundle_binary: false,
+                on_path: false,
+                needs_shell_path_hint: false,
+                shell_path_snippet: None,
+                detail: "The bundled `mars` CLI is available.".to_string(),
+            },
+            ..FakeHostProbe::default()
+        };
+
+        let mac_statuses = statuses_with(Os::Mac, &mac_path, &bundled_probe);
+        for excluded_id in [
+            "vibe-cli",
+            "claude-code",
+            "codex-cli",
+            "github-copilot",
+            "github-cli",
+            "gitlab-cli",
+        ] {
+            let status = mac_statuses
+                .iter()
+                .find(|status| status.id == excluded_id)
+                .expect(excluded_id);
+            assert!(!status.installed, "{excluded_id} should be missing");
+            assert!(
+                status.can_auto_install,
+                "{excluded_id} should be auto-installable"
+            );
+        }
+
+        let mac_automatic = select_specs_with(Os::Mac, None, &mac_path, &bundled_probe)
+            .expect("mac automatic selection");
         assert_eq!(
-            automatic.iter().map(|spec| spec.id).collect::<Vec<_>>(),
-            ["vibe-cli", "claude-code", "github-copilot"]
+            mac_automatic.iter().map(|spec| spec.id).collect::<Vec<_>>(),
+            ["git", "mars", "node", "lima"]
+        );
+
+        let explicit_provider = select_specs_with(
+            Os::Mac,
+            Some(&["codex-cli".to_string()]),
+            &mac_path,
+            &bundled_probe,
+        )
+        .expect("explicit provider selection");
+        assert_eq!(
+            explicit_provider
+                .iter()
+                .map(|spec| spec.id)
+                .collect::<Vec<_>>(),
+            ["codex-cli"]
         );
     }
 
