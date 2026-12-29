@@ -236,7 +236,7 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
       ),
     ).toBeInTheDocument()
     expect(
-      screen.getByText('limactl shell --workdir / mars-linux -- codex login'),
+      screen.getByText('limactl shell --workdir / mars-runtime -- codex login'),
     ).toBeInTheDocument()
     expect(
       screen.getByText(
@@ -310,7 +310,7 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
     expect(screen.getByText('Prefer CLI sign-in?')).toBeInTheDocument()
     expect(screen.getByText('codex login')).toBeInTheDocument()
     expect(
-      screen.getByText('limactl shell --workdir / mars-linux -- codex login'),
+      screen.getByText('limactl shell --workdir / mars-runtime -- codex login'),
     ).toBeInTheDocument()
     expect(
       screen.getByText(

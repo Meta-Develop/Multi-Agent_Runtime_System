@@ -73,14 +73,14 @@ with your own. Writable tasks run on Linux, including inside Lima and WSL2.
 
 #### macOS ([Lima Linux VM](docs/qualification/macos.md#scripted-lima-helpers))
 
-1. Install Lima and provision the isolated `mars-linux` VM.
+1. Install Lima and provision the isolated `mars-runtime` VM (existing `mars-linux` VMs remain automatically detected and selectable with `--vm mars-linux` or `MARS_LIMA_VM=mars-linux`).
 
    ```bash
    brew install lima
    python3 scripts/macos/mars-macos-setup.py --apply
    ```
 
-2. Enter the VM with `limactl shell mars-linux`. Sign in to your provider CLI,
+2. Enter the VM with `limactl shell mars-runtime` (or `limactl shell mars-linux` for an existing legacy VM). Sign in to your provider CLI,
    prepare the repository and goal file inside the guest, then run `exit`.
 3. Submit from macOS using absolute guest paths. Replace `/home/example` with
    the guest user's home directory.
@@ -250,10 +250,10 @@ On both platforms, MARS will manage the Linux guest and give each task ephemeral
 systemd/cgroup v2 isolation. A host-to-guest relay will provide credential and
 proxy access while long-lived credentials stay on the host.
 
-The planned default name for both the Lima VM and WSL2 distro is `mars-runtime`.
-The scripted Lima setup and run helpers still default to `mars-linux`. After the
-rename, MARS will continue to detect existing `mars-linux` VMs and support
-explicit selection with `--vm mars-linux`.
+The default name for both the macOS Lima VM and Windows WSL2 distro is
+`mars-runtime`. Existing macOS `mars-linux` VMs remain automatically detected
+when `mars-runtime` is absent, and explicit selection via `--vm mars-linux` or
+`MARS_LIMA_VM=mars-linux` continues to work without data loss.
 
 **Deferred embedded VM work.** The embedded `Virtualization.framework` micro-VM
 [Swift helper](packaging/darwin-vm/Helper.swift) and [host

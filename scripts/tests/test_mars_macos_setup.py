@@ -1560,5 +1560,106 @@ class GuestRustPublicationTests(unittest.TestCase):
         self.assertEqual(list(self.rust_bin.iterdir()), [])
 
 
+class VmNameSelectionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home_dir = self.temp.name
+
+    def _run_cli(self, argv, runner=None, which=None, env=None):
+        out = io.StringIO()
+        err = io.StringIO()
+        rc = MOD.main(
+            argv,
+            run=runner or (lambda *a, **kw: FakeResult(0, '')),
+            which=which or (lambda name: f'/opt/homebrew/bin/{name}'),
+            lock_manager=lambda *_a, **_kw: contextlib.nullcontext(),
+            env={} if env is None else env,
+            stdout=out,
+            stderr=err,
+        )
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_plan_defaults_to_mars_runtime_and_honors_env_and_flag(self):
+        rc, out, err = self._run_cli(['--home-dir', self.home_dir, '--plan'])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)['vm'], 'mars-runtime')
+
+        rc, out, err = self._run_cli(
+            ['--home-dir', self.home_dir, '--plan'],
+            env={'MARS_LIMA_VM': 'mars-linux'},
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)['vm'], 'mars-linux')
+
+        # Explicit --vm takes precedence over MARS_LIMA_VM.
+        rc, out, err = self._run_cli(
+            ['--vm', 'custom-vm', '--home-dir', self.home_dir, '--plan'],
+            env={'MARS_LIMA_VM': 'mars-linux'},
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)['vm'], 'custom-vm')
+
+        # Invalid MARS_LIMA_VM fails closed.
+        rc, _out, err = self._run_cli(
+            ['--home-dir', self.home_dir, '--plan'],
+            env={'MARS_LIMA_VM': 'bad vm!'},
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn('Lima VM name', err)
+
+    def test_check_falls_back_to_existing_mars_linux_unless_mars_runtime_or_explicit(self):
+        # Neither exists -> mars-runtime
+        rc, out, err = self._run_cli(
+            ['--home-dir', self.home_dir, '--check'],
+            runner=lambda argv, **kw: FakeResult(0, ''),
+        )
+        self.assertEqual(rc, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report['vm'], 'mars-runtime')
+        self.assertFalse(report['vm_exists'])
+
+        # Only mars-linux exists -> falls back to mars-linux
+        rc, out, err = self._run_cli(
+            ['--home-dir', self.home_dir, '--check'],
+            runner=lambda argv, **kw: FakeResult(0, 'mars-linux\n'),
+        )
+        self.assertEqual(rc, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report['vm'], 'mars-linux')
+        self.assertTrue(report['vm_exists'])
+
+        # Both exist -> prefers mars-runtime
+        rc, out, err = self._run_cli(
+            ['--home-dir', self.home_dir, '--check'],
+            runner=lambda argv, **kw: FakeResult(0, 'mars-linux\nmars-runtime\n'),
+        )
+        self.assertEqual(rc, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report['vm'], 'mars-runtime')
+        self.assertTrue(report['vm_exists'])
+
+        # Explicit --vm mars-runtime never falls back to mars-linux
+        rc, out, err = self._run_cli(
+            ['--vm', 'mars-runtime', '--home-dir', self.home_dir, '--check'],
+            runner=lambda argv, **kw: FakeResult(0, 'mars-linux\n'),
+        )
+        self.assertEqual(rc, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report['vm'], 'mars-runtime')
+        self.assertFalse(report['vm_exists'])
+
+        # Explicit MARS_LIMA_VM=mars-linux selects mars-linux even when both exist
+        rc, out, err = self._run_cli(
+            ['--home-dir', self.home_dir, '--check'],
+            runner=lambda argv, **kw: FakeResult(0, 'mars-linux\nmars-runtime\n'),
+            env={'MARS_LIMA_VM': 'mars-linux'},
+        )
+        self.assertEqual(rc, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report['vm'], 'mars-linux')
+        self.assertTrue(report['vm_exists'])
+
+
 if __name__ == '__main__':
     unittest.main()
