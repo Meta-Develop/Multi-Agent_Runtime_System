@@ -971,8 +971,9 @@ every shell step by hand, this repository provides two stdlib-only Python 3.9+
 helpers mirroring the Windows WSL2 scripts (`scripts/wsl/mars-wsl-bootstrap.py` and
 `scripts/wsl/mars-wsl-run.py`):
 
-- `python3 scripts/macos/mars-macos-setup.py --plan|--check|--apply --vm mars-linux`
+- `python3 scripts/macos/mars-macos-setup.py --plan|--check|--apply [--vm mars-runtime]`
   generates an isolated Lima VM config (`mounts: []`, `ssh.forwardAgent: false`),
+  defaulting to `mars-runtime` (and automatically reusing an existing `mars-linux` VM when `mars-runtime` is absent, unless `--vm` or `MARS_LIMA_VM` is set),
   records ownership in `$HOME/<vm>.vm-record` with `created_by=mars-macos-setup`,
   enables non-root systemd user lingering, installs Linux prerequisites, verifies
   guest-local persistent filesystems (`ext4`/`xfs`/`btrfs`), builds a
@@ -988,7 +989,7 @@ helpers mirroring the Windows WSL2 scripts (`scripts/wsl/mars-wsl-bootstrap.py` 
   `rustup toolchain install` when guest MARS matches the source revision. This
   can require network access if the pinned toolchain or the `clippy` or
   `rustfmt` components are missing from the guest cache.
-- `python3 scripts/macos/mars-macos-run.py --plan|--execute --vm mars-linux --repo <guest-repo> -- <mars-args...>`
+- `python3 scripts/macos/mars-macos-run.py --plan|--execute [--vm mars-runtime] --repo <guest-repo> -- <mars-args...>`
   validates guest isolation, resolved mount boundaries and path separation,
   symmetric two-manager unit clearance, and guest `mars` build identity before
   launching `mars` inside a delegated `systemd-run --user --scope` unit. When
@@ -1023,8 +1024,8 @@ Run setup from a clean, committed MARS source checkout. Build or install the
 macOS binary from the same revision.
 
 ```sh
-python3 scripts/macos/mars-macos-setup.py --plan --vm mars-linux
-python3 scripts/macos/mars-macos-setup.py --apply --vm mars-linux --mars-source .
+python3 scripts/macos/mars-macos-setup.py --plan
+python3 scripts/macos/mars-macos-setup.py --apply --mars-source .
 mars doctor --repo /path/to/project --json
 ```
 
@@ -1686,15 +1687,17 @@ Executed on `2026-12-26` against MARS `0.4.0` at commit `ba441f1a56aa022f1a34ef9
 
 ### Embedded Linux micro-VM offline preflight and qualification boundary (Phase 5v-a)
 
-**P0 scope.** macOS standardizes on [Lima](#scripted-lima-helpers). Until
-automatic provisioning adopts the shared `mars-runtime` default, both
-`mars-macos-setup.py` and `mars-macos-run.py` default to `mars-linux`.
+**P0 scope.** macOS standardizes on [Lima](#scripted-lima-helpers). Both
+`mars-macos-setup.py` and `mars-macos-run.py` default to the unified
+`mars-runtime` name (matching Windows WSL2) while automatically detecting
+existing `mars-linux` VMs and honoring explicit `--vm mars-linux` or
+`MARS_LIMA_VM=mars-linux`.
 The embedded `Virtualization.framework` VM remains dormant. Phase 5v-e
 signing, notarization and live signed guest qualification are optional future
 work and do not gate P0.
 
 - Native (unbridged) `mars doctor` on macOS — reached when no Option A Lima
-  `mars-linux` bridge (`crates/mars/src/macos_vm_bridge.rs`) is active or when
+  `mars-runtime` (or legacy `mars-linux`) bridge (`crates/mars/src/macos_vm_bridge.rs`) is active or when
   `MARS_MACOS_NO_VM_BRIDGE=1` is set — stays strictly offline and read-only. It
   adds only the optional `storage.observations.macos_route.embedded_vm`
   observation via in-process `sysctlbyname`, root-to-target ancestry-checked
@@ -1705,7 +1708,7 @@ work and do not gate P0.
   no network or trust-server lookup; Schema v2, all 11 host checks, all 10
   storage checks, the 24-line text layout, native `platform=FAIL`, and the
   failing exit status remain unchanged. (When `limactl` and a configured
-  `mars-linux` VM exist and `MARS_MACOS_NO_VM_BRIDGE` is unset, `mars doctor`
+  `mars-runtime` or legacy `mars-linux` VM exist and `MARS_MACOS_NO_VM_BRIDGE` is unset, `mars doctor`
   routes through `crates/mars/src/macos_vm_bridge.rs` to execute the guest Linux
   `mars doctor` inside Lima instead of emitting the native macOS report.)
 - Qualification and production authorities stay cryptographically separated:

@@ -1320,7 +1320,7 @@ mod connection {
             fn SetInformationJobObject(
                 job: Handle,
                 class: u32,
-                information: Handle,
+                information: *const c_void,
                 length: u32,
             ) -> i32;
             fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
@@ -1342,7 +1342,7 @@ mod connection {
                     if SetInformationJobObject(
                         job,
                         9,
-                        (&mut limits as *mut ExtendedJobLimits).cast(),
+                        (&limits as *const ExtendedJobLimits).cast(),
                         std::mem::size_of_val(&limits) as u32,
                     ) == 0
                         || AssignProcessToJobObject(job, child.as_raw_handle()) == 0

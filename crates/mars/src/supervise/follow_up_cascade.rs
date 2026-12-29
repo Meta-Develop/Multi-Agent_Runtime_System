@@ -426,7 +426,7 @@ pub(super) fn run_generated_follow_up_cascade(
             })
         })();
         let (plan_file, reloaded) = match preparation {
-            Ok(FollowUpPreparation::Ready { plan_file, loaded }) => (plan_file, *loaded),
+            Ok(FollowUpPreparation::Ready { plan_file, loaded }) => (plan_file, loaded),
             Ok(FollowUpPreparation::Refused(denial)) => {
                 if graph_mode {
                     record_graph_preparation_diagnostics(
@@ -954,7 +954,7 @@ pub(crate) fn normalized_supervisor_plan_file_sha256(path: &Path, repo: &Path) -
 
 fn run_follow_up_supervisor_loaded_plan(
     options: SupervisorRunOptions,
-    loaded: LoadedSupervisorPlan,
+    loaded: Box<LoadedSupervisorPlan>,
     concurrency_policy: SupervisorConcurrencyPolicy,
     runtime_catalog: FollowUpRuntimeCatalog,
     external_runner: &CancellableExternalRunner<'_>,
@@ -976,7 +976,7 @@ fn run_follow_up_supervisor_loaded_plan(
         }
     };
     run_supervisor_plan_with_runner_and_creation(
-        loaded,
+        *loaded,
         options,
         max_concurrent_children,
         SupervisorExecutionRuntime::Verified,

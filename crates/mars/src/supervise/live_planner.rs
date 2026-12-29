@@ -1330,6 +1330,44 @@ impl LlmProvider for RuntimeLivePlanner<'_> {
     }
 }
 
+#[cfg(test)]
+type TestLivePlannerDefaultProgramResolver = Box<dyn Fn(SupervisorRuntime) -> Result<PathBuf>>;
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LIVE_PLANNER_DEFAULT_PROGRAM_OVERRIDE: std::cell::RefCell<
+        Option<TestLivePlannerDefaultProgramResolver>,
+    > = std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn with_test_live_planner_default_program_override<T>(
+    resolver: impl Fn(SupervisorRuntime) -> Result<PathBuf> + 'static,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<TestLivePlannerDefaultProgramResolver>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LIVE_PLANNER_DEFAULT_PROGRAM_OVERRIDE
+                .with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = TEST_LIVE_PLANNER_DEFAULT_PROGRAM_OVERRIDE
+        .with(|slot| slot.borrow_mut().replace(Box::new(resolver)));
+    let _reset = Reset(previous);
+    f()
+}
+
+fn resolve_default_live_planner_program(runtime: SupervisorRuntime) -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(result) = TEST_LIVE_PLANNER_DEFAULT_PROGRAM_OVERRIDE
+        .with(|slot| slot.borrow().as_ref().map(|resolver| resolver(runtime)))
+    {
+        return result;
+    }
+    configured_runtime_program(runtime, None)
+}
+
 /// Build a runtime-appropriate read-only `ExternalAgentCommand` for one live
 /// planner turn on `Codex`, `ClaudeCode`, `GeminiCli`, or `Antigravity`.
 #[allow(clippy::too_many_arguments)]
@@ -1355,7 +1393,7 @@ fn build_live_planner_command(
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::Antigravity => match launch.runtime_bin {
             Some(bin) => bin.to_path_buf(),
-            None => configured_runtime_program(runtime, None)?,
+            None => resolve_default_live_planner_program(runtime)?,
         },
         other => bail!(
             "live planner runtime '{}' is unsupported",
@@ -2714,20 +2752,25 @@ mod recursive_planning_tests {
                 model: model.to_string(),
                 effort: effort.to_string(),
             };
-            let command = build_live_planner_command(
-                runtime,
-                &launch,
-                &selection,
-                &prompt,
-                scratch
-                    .path()
-                    .join(format!("{}-events.jsonl", runtime_name(runtime))),
-                scratch
-                    .path()
-                    .join(format!("{}-plan.json", runtime_name(runtime))),
-                "recursive-run-planner",
-                1,
-                MAX_PLANNING_DURATION,
+            let command = with_test_live_planner_default_program_override(
+                |rt| Ok(PathBuf::from(rt.default_binary())),
+                || {
+                    build_live_planner_command(
+                        runtime,
+                        &launch,
+                        &selection,
+                        &prompt,
+                        scratch
+                            .path()
+                            .join(format!("{}-events.jsonl", runtime_name(runtime))),
+                        scratch
+                            .path()
+                            .join(format!("{}-plan.json", runtime_name(runtime))),
+                        "recursive-run-planner",
+                        1,
+                        MAX_PLANNING_DURATION,
+                    )
+                },
             )?;
             if runtime == SupervisorRuntime::Codex {
                 assert_eq!(
@@ -2920,48 +2963,53 @@ pub(crate) fn plan_and_bind_with_fake_runner_for_cli_test(
     };
     let mut provider =
         RuntimeLivePlanner::new(runtime, launch, &policy, &ledger, &model_selector, &runner);
-    #[cfg(target_os = "linux")]
-    {
-        let planned = crate::planning::with_index_inventory_for_test(|| {
-            bind_with_provider_and_refinement(
-                launch.repo,
-                launch.run_id,
-                "",
-                launch.goal,
-                &policy,
-                &mut provider,
-                &ledger,
-                launch.max_refinement_rounds,
-            )
-        });
-        planner_outcome(planned)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let (loaded, _new_files, _dependencies) =
-            crate::planning::with_index_inventory_for_test(|| {
-                lower_provider_plan_for_live_planner_with_refinement(
-                    launch.repo,
-                    launch.run_id,
-                    "",
-                    launch.goal,
-                    &policy,
-                    &mut provider,
-                    launch.max_refinement_rounds,
-                )
-            })?;
-        let plan = plan_text(&loaded)?;
-        let budget = ledger.report()?;
-        let guard = install(BoundPlan {
-            repo: discover_repo_root(launch.repo)?,
-            run_id: launch.run_id.as_str().to_string(),
-            goal_sha256: goal_sha256("", launch.goal),
-            plan,
-            budget,
-            unsigned_test_plan: true,
-        });
-        Ok(LivePlannerOutcome::Planned(guard))
-    }
+    with_test_live_planner_default_program_override(
+        |rt| Ok(PathBuf::from(rt.default_binary())),
+        || {
+            #[cfg(target_os = "linux")]
+            {
+                let planned = crate::planning::with_index_inventory_for_test(|| {
+                    bind_with_provider_and_refinement(
+                        launch.repo,
+                        launch.run_id,
+                        "",
+                        launch.goal,
+                        &policy,
+                        &mut provider,
+                        &ledger,
+                        launch.max_refinement_rounds,
+                    )
+                });
+                planner_outcome(planned)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let (loaded, _new_files, _dependencies) =
+                    crate::planning::with_index_inventory_for_test(|| {
+                        lower_provider_plan_for_live_planner_with_refinement(
+                            launch.repo,
+                            launch.run_id,
+                            "",
+                            launch.goal,
+                            &policy,
+                            &mut provider,
+                            launch.max_refinement_rounds,
+                        )
+                    })?;
+                let plan = plan_text(&loaded)?;
+                let budget = ledger.report()?;
+                let guard = install(BoundPlan {
+                    repo: discover_repo_root(launch.repo)?,
+                    run_id: launch.run_id.as_str().to_string(),
+                    goal_sha256: goal_sha256("", launch.goal),
+                    plan,
+                    budget,
+                    unsigned_test_plan: true,
+                });
+                Ok(LivePlannerOutcome::Planned(guard))
+            }
+        },
+    )
 }
 
 #[cfg(test)]

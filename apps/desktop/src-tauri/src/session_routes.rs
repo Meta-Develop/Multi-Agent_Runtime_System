@@ -328,6 +328,11 @@ pub(crate) fn parse_lima_instances(bytes: &[u8]) -> Result<Vec<String>, SessionE
             running.push(name.to_owned());
         }
     }
+    running.sort_by_key(|name| match name.as_str() {
+        "mars-runtime" => 0u8,
+        "mars-linux" => 1u8,
+        _ => 2u8,
+    });
     Ok(running)
 }
 
@@ -1294,6 +1299,20 @@ print(json.dumps(body))
         assert_eq!(
             parse_lima_instances(valid.as_bytes()).unwrap(),
             vec!["mars-linux".to_string()]
+        );
+        let both = [
+            r#"{"name":"other-vm","status":"Running","config":{"mounts":[],"ssh":{"forwardAgent":false}}}"#,
+            r#"{"name":"mars-linux","status":"Running","config":{"mounts":[],"ssh":{"forwardAgent":false}}}"#,
+            r#"{"name":"mars-runtime","status":"Running","config":{"mounts":[],"ssh":{"forwardAgent":false}}}"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            parse_lima_instances(both.as_bytes()).unwrap(),
+            vec![
+                "mars-runtime".to_string(),
+                "mars-linux".to_string(),
+                "other-vm".to_string(),
+            ]
         );
         // Duplicate names must be rejected even if one is stopped.
         let dup = concat!(

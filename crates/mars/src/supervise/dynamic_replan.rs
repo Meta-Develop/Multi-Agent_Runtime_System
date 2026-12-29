@@ -2164,18 +2164,12 @@ fn parse_nul_delimited_git_status_paths(raw: &[u8]) -> Result<BTreeSet<PathBuf>>
     Ok(paths)
 }
 
-fn parse_nul_delimited_path_list(raw: &[u8]) -> Result<BTreeSet<PathBuf>> {
-    let mut paths = BTreeSet::new();
-    for entry in raw.split(|&b| b == 0) {
-        if entry.is_empty() {
-            continue;
-        }
-        let text = std::str::from_utf8(entry).context(
-            "non-UTF-8 path reported by git diff --cached in isolated breaking-change worktree",
-        )?;
-        paths.insert(normalize_repo_relative_path(Path::new(text))?);
-    }
-    Ok(paths)
+pub(super) fn closed_loop_primary_snapshot_sha256(repo: &Path) -> Result<String> {
+    #[cfg(target_os = "linux")]
+    let runtime = super::SupervisorExecutionRuntime::Verified;
+    #[cfg(not(target_os = "linux"))]
+    let runtime = super::SupervisorExecutionRuntime::NonpublishableSimulation;
+    super::primary_integrity::primary_worktree_snapshot_sha256(repo, runtime)
 }
 
 fn output_contains_structured_compiler_diagnostics(text: &str) -> bool {
@@ -2207,6 +2201,7 @@ fn output_contains_structured_compiler_diagnostics(text: &str) -> bool {
 fn commit_staged_isolated_worktree_changes(
     worktree_path: &Path,
     expected_parent_oid: git2::Oid,
+    touched_paths: &BTreeSet<PathBuf>,
     commit_message: &str,
 ) -> Result<(git2::Oid, Vec<u8>)> {
     let wt_repo = crate::git_repository::open(worktree_path).with_context(|| {
@@ -2224,6 +2219,44 @@ fn commit_staged_isolated_worktree_changes(
     let mut index = wt_repo
         .index()
         .context("failed to open index in isolated worktree")?;
+    for rel_path in touched_paths {
+        let full_path = worktree_path.join(rel_path);
+        match std::fs::symlink_metadata(&full_path) {
+            Ok(_) => {
+                index.add_path(rel_path).with_context(|| {
+                    format!(
+                        "failed to stage validated breaking-change path '{}' in isolated worktree",
+                        rel_path.display()
+                    )
+                })?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match index.remove_path(rel_path) {
+                    Ok(()) => {}
+                    Err(err) if err.code() == git2::ErrorCode::NotFound => {}
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "failed to remove deleted breaking-change path '{}' from isolated worktree index",
+                                rel_path.display()
+                            )
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to inspect validated breaking-change path '{}' in isolated worktree",
+                        rel_path.display()
+                    )
+                });
+            }
+        }
+    }
+    index
+        .write()
+        .context("failed to write index for isolated worktree commit")?;
     let tree_id = index
         .write_tree()
         .context("failed to write tree for isolated worktree commit")?;
@@ -2326,7 +2359,7 @@ pub(super) fn apply_breaking_change_in_isolated_worktree_and_detect_dependents_w
         .acquire_repository_cleanliness()
         .context("isolated breaking-change integration requires a clean primary repository")?;
     let primary_head = super::current_head_oid(repo)?;
-    let primary_before = crate::merge::primary_state_sha256_for_repo(repo)?;
+    let primary_before = closed_loop_primary_snapshot_sha256(repo)?;
 
     let integration_agent_id = scoped_breaking_integration_worktree_id(run_id, proposal_id)?;
     let neutral = manager
@@ -2343,55 +2376,85 @@ pub(super) fn apply_breaking_change_in_isolated_worktree_and_detect_dependents_w
 
     let apply_commit_and_detect =
         (|| -> Result<(git2::Oid, Vec<u8>, Vec<DetectedBreakingDependent>)> {
-            let build_git_spec =
-                |label: &str, args: Vec<&str>, stdin: StdinMode, read_write: bool| -> ProcessSpec {
-                    let _ = read_write;
-                    let spec = ProcessSpec::direct(
-                        label,
-                        "git",
-                        args,
-                        &neutral.path,
-                        RUNTIME_BREAKING_DIAGNOSTIC_CAPTURE_BYTES,
+            let build_git_spec = |label: &str,
+                                  args: Vec<&str>,
+                                  stdin: StdinMode,
+                                  read_write: bool|
+             -> Result<ProcessSpec> {
+                let _ = read_write;
+                let spec = ProcessSpec::direct(
+                    label,
+                    "git",
+                    args,
+                    &neutral.path,
+                    RUNTIME_BREAKING_DIAGNOSTIC_CAPTURE_BYTES,
+                )
+                .with_environment(EnvironmentMode::ClearAndSet(
+                    scrubbed_local_git_environment(),
+                ))
+                .with_stdin(stdin)
+                .with_timeout(Some(RUNTIME_BREAKING_DIAGNOSTIC_TIMEOUT));
+                #[cfg(target_os = "linux")]
+                let spec = {
+                    let wt_repo = crate::git_repository::open(&neutral.path).with_context(
+                        || {
+                            format!(
+                                "failed to resolve Git administration roots for isolated breaking-change worktree {}",
+                                neutral.path.display()
+                            )
+                        },
+                    )?;
+                    let common_dir =
+                        std::fs::canonicalize(wt_repo.commondir()).with_context(|| {
+                            format!(
+                                "failed to resolve Git common directory {}",
+                                wt_repo.commondir().display()
+                            )
+                        })?;
+                    let git_dir = std::fs::canonicalize(wt_repo.path()).with_context(|| {
+                        format!(
+                            "failed to resolve Git directory {}",
+                            wt_repo.path().display()
+                        )
+                    })?;
+                    let mut profile = if read_write {
+                        StrictOfflineWorkspaceProfile::read_write(&neutral.path)
+                    } else {
+                        StrictOfflineWorkspaceProfile::read_only(&neutral.path)
+                    }
+                    .with_visible_read_only_root(&common_dir);
+                    if git_dir != common_dir {
+                        profile = profile.with_visible_read_only_root(&git_dir);
+                    }
+                    let profile = crate::repository_state::hide_control_state(profile, &wt_repo)?;
+                    spec.with_side_effect_confinement(
+                        SideEffectConfinementProfile::StrictOfflineWorkspace(profile),
                     )
-                    .with_environment(EnvironmentMode::ClearAndSet(
-                        scrubbed_local_git_environment(),
-                    ))
-                    .with_stdin(stdin)
-                    .with_timeout(Some(RUNTIME_BREAKING_DIAGNOSTIC_TIMEOUT));
-                    #[cfg(target_os = "linux")]
-                    let spec = spec.with_side_effect_confinement(
-                        SideEffectConfinementProfile::StrictOfflineWorkspace(if read_write {
-                            StrictOfflineWorkspaceProfile::read_write(&neutral.path)
-                        } else {
-                            StrictOfflineWorkspaceProfile::read_only(&neutral.path)
-                        }),
-                    );
-                    spec
                 };
+                Ok(spec)
+            };
 
-            // 1. Validate & apply the targeted patch into BOTH working tree and index
-            //    strictly inside the isolated worktree so newly created files are tracked.
+            // 1. Validate & apply the targeted patch strictly inside the
+            //    isolated worktree without granting write access to `.git`.
             let check_out = run_process(build_git_spec(
-                "isolated breaking-change git apply --check --index",
-                vec!["apply", "--check", "--index", "--whitespace=nowarn", "-"],
+                "isolated breaking-change git apply --check",
+                vec!["apply", "--check", "--whitespace=nowarn", "-"],
                 StdinMode::Bytes(patch.as_bytes().to_vec()),
                 false,
-            ))
-            .context(
-                "failed to verify targeted breaking-change patch with git apply --check --index",
-            )?;
+            )?)
+            .context("failed to verify targeted breaking-change patch with git apply --check")?;
             if !check_out.status.is_some_and(|s| s.success()) || check_out.timed_out {
                 bail!(
-                    "targeted breaking-change patch failed git apply --check --index in isolated worktree: {}",
+                    "targeted breaking-change patch failed git apply --check in isolated worktree: {}",
                     String::from_utf8_lossy(check_out.stderr.as_bytes()).trim()
                 );
             }
             let apply_out = run_process(build_git_spec(
-                "isolated breaking-change git apply --index",
-                vec!["apply", "--index", "--whitespace=nowarn", "-"],
+                "isolated breaking-change git apply",
+                vec!["apply", "--whitespace=nowarn", "-"],
                 StdinMode::Bytes(patch.as_bytes().to_vec()),
                 true,
-            ))
+            )?)
             .context("failed to apply targeted breaking-change patch in isolated worktree")?;
             if !apply_out.status.is_some_and(|s| s.success()) || apply_out.timed_out {
                 bail!(
@@ -2400,14 +2463,15 @@ pub(super) fn apply_breaking_change_in_isolated_worktree_and_detect_dependents_w
                 );
             }
 
-            // 2. Inspect BOTH git status (including untracked files) and git diff --cached
-            //    to verify ONLY declared, non-protected target_files were touched/created.
+            // 2. Inspect git status (including all untracked files) to verify
+            //    ONLY declared, non-protected target_files were touched/created
+            //    before staging or committing anything to the repository ODB.
             let status_out = run_process(build_git_spec(
                 "isolated breaking-change git status --porcelain --untracked-files=all -z",
                 vec!["status", "--porcelain=v1", "--untracked-files=all", "-z"],
                 StdinMode::Null,
                 false,
-            ))
+            )?)
             .context("failed to inspect status in isolated breaking-change worktree")?;
             if !status_out.status.is_some_and(|s| s.success())
                 || status_out.timed_out
@@ -2417,25 +2481,8 @@ pub(super) fn apply_breaking_change_in_isolated_worktree_and_detect_dependents_w
                     "git status --porcelain --untracked-files=all failed or truncated in isolated breaking-change worktree"
                 );
             }
-            let cached_out = run_process(build_git_spec(
-                "isolated breaking-change git diff --cached --name-only -z",
-                vec!["diff", "--cached", "--name-only", "-z"],
-                StdinMode::Null,
-                false,
-            ))
-            .context("failed to inspect staged paths in isolated breaking-change worktree")?;
-            if !cached_out.status.is_some_and(|s| s.success())
-                || cached_out.timed_out
-                || cached_out.stdout.is_truncated()
-            {
-                bail!(
-                    "git diff --cached --name-only failed or truncated in isolated breaking-change worktree"
-                );
-            }
 
-            let mut touched_paths =
-                parse_nul_delimited_git_status_paths(status_out.stdout.as_bytes())?;
-            touched_paths.extend(parse_nul_delimited_path_list(cached_out.stdout.as_bytes())?);
+            let touched_paths = parse_nul_delimited_git_status_paths(status_out.stdout.as_bytes())?;
             if touched_paths.is_empty() {
                 bail!(
                     "targeted breaking-change patch produced no file changes in isolated worktree"
@@ -2473,14 +2520,19 @@ pub(super) fn apply_breaking_change_in_isolated_worktree_and_detect_dependents_w
                 }
             }
 
-            // 3. Create a real isolated base commit inside the isolated integration worktree
-            //    so spawned follow-up workers start on the patched core commit (never primary).
+            // 3. Stage validated paths and create a real isolated base commit
+            //    inside the isolated integration worktree so spawned follow-up
+            //    workers start on the patched core commit (never primary).
             let commit_msg = format!(
                 "Isolated breaking-change base for run '{}' proposal '{}'",
                 run_id, proposal_id
             );
-            let (isolated_commit_oid, core_patch) =
-                commit_staged_isolated_worktree_changes(&neutral.path, primary_head, &commit_msg)?;
+            let (isolated_commit_oid, core_patch) = commit_staged_isolated_worktree_changes(
+                &neutral.path,
+                primary_head,
+                &touched_paths,
+                &commit_msg,
+            )?;
 
             // 4. Run configured offline diagnostic commands strictly under verified confinement
             //    and fail closed on timeout, truncation, execution error, or non-diagnostic failure.
@@ -2560,7 +2612,7 @@ pub(super) fn apply_breaking_change_in_isolated_worktree_and_detect_dependents_w
     };
 
     // Verify primary worktree was NEVER mutated regardless of detection/cleanup outcome.
-    let primary_after = crate::merge::primary_state_sha256_for_repo(repo)?;
+    let primary_after = closed_loop_primary_snapshot_sha256(repo)?;
     if primary_after != primary_before {
         bail!(
             "primary worktree state changed during isolated breaking-change detection; aborting fail-closed"
@@ -4217,6 +4269,72 @@ mod tests {
                 .expect_err("production diagnostic runner must fail closed on unconfined host");
             assert!(format!("{err:#}").contains("verified Linux side-effect confinement"));
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_staged_isolated_worktree_changes_preserves_dangling_symlinks_and_handles_removals(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main")?;
+        let repo = crate::git_repository::open(&repo_path)?;
+        std::fs::write(repo_path.join("keep.txt"), "keep\n")?;
+        std::fs::write(repo_path.join("delete-me.txt"), "bye\n")?;
+        {
+            let mut index = repo.index()?;
+            index.add_path(Path::new("keep.txt"))?;
+            index.add_path(Path::new("delete-me.txt"))?;
+            index.write()?;
+            let tree_id = index.write_tree()?;
+            let tree = repo.find_tree(tree_id)?;
+            let sig = git2::Signature::now("Test", "test@example.invalid")?;
+            repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])?;
+        }
+        let base_oid = repo.head()?.peel_to_commit()?.id();
+
+        // Create a dangling symlink, delete a tracked file, and include an absent untracked path.
+        std::os::unix::fs::symlink("nonexistent-target.txt", repo_path.join("dangling-link"))?;
+        std::fs::remove_file(repo_path.join("delete-me.txt"))?;
+        let touched = BTreeSet::from([
+            PathBuf::from("dangling-link"),
+            PathBuf::from("delete-me.txt"),
+            PathBuf::from("never-tracked-absent.txt"),
+        ]);
+
+        let (commit_oid, patch_bytes) = commit_staged_isolated_worktree_changes(
+            &repo_path,
+            base_oid,
+            &touched,
+            "stage dangling symlink and deletion",
+        )?;
+        assert_ne!(commit_oid, base_oid);
+        let committed = repo.find_commit(commit_oid)?;
+        let tree = committed.tree()?;
+        let link_entry = tree
+            .get_name("dangling-link")
+            .context("dangling symlink must be staged in commit tree")?;
+        assert_eq!(link_entry.filemode(), 0o120000);
+        assert!(
+            tree.get_name("delete-me.txt").is_none(),
+            "deleted tracked file must be removed from commit tree"
+        );
+        assert!(
+            String::from_utf8_lossy(&patch_bytes).contains("nonexistent-target.txt"),
+            "canonical patch must record the dangling symlink target"
+        );
+
+        // Non-NotFound metadata error (e.g. path traversing through a regular file -> ENOTDIR) must fail closed.
+        let invalid_touched = BTreeSet::from([PathBuf::from("keep.txt/child")]);
+        let err = commit_staged_isolated_worktree_changes(
+            &repo_path,
+            commit_oid,
+            &invalid_touched,
+            "must fail closed on metadata error",
+        )
+        .expect_err("non-NotFound symlink_metadata error must fail closed");
+        assert!(format!("{err:#}").contains("failed to inspect validated breaking-change path"));
         Ok(())
     }
 }
