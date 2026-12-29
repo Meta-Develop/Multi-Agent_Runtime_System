@@ -956,3 +956,244 @@ fn copilot_credential_store_accounts_list_and_never_fabricate_usage() {
     assert_eq!(personal["eligibility"], "unknown_quota");
     assert_eq!(personal["utilization"], Value::Null);
 }
+
+fn seed_local_usage(
+    sandbox: &Sandbox,
+    account: &str,
+    incarnation: &str,
+    unit: coding_agent_manager_lib::account_usage::UsageUnit,
+    total: f64,
+) {
+    use coding_agent_manager_lib::account_usage::{UsageRecorder, WindowRef};
+    let window = WindowRef {
+        provider_id: "codex-cli",
+        account_id: account,
+        account_incarnation: incarnation,
+        window_label: "rolling-5h",
+        resets_at_unix: Some(now_unix() + 3_600),
+    };
+    UsageRecorder::new(&sandbox.data_dir())
+        .record_attributed(
+            &window,
+            unit,
+            "ws-seed",
+            total,
+            1,
+            coding_agent_manager_lib::account_usage::Measurement::Observed,
+            now_unix(),
+        )
+        .expect("seed local usage");
+}
+
+#[test]
+fn limits_enforce_reserve_floor_in_usage_and_never_select_a_capped_account() {
+    let sandbox = Sandbox::new();
+    let capped = sandbox.seed("codex-cli", "capped", "Capped");
+    let open = sandbox.seed("codex-cli", "open", "Open");
+    sandbox.write_ledger(
+        vec![
+            snapshot_entry("codex-cli", "capped", &capped, 0.92, 120 * 60),
+            snapshot_entry("codex-cli", "open", &open, 0.60, 120 * 60),
+        ],
+        vec![],
+    );
+
+    let set = sandbox.json(&[
+        "limits",
+        "codex",
+        "capped",
+        "--soft",
+        "0.5",
+        "--reserve",
+        "0.1",
+    ]);
+    assert!((set["effective_hard_ceiling"].as_f64().expect("ceiling") - 0.9).abs() < 1e-6);
+    let invalid = sandbox.mars(&[
+        "limits", "codex", "capped", "--soft", "0.9", "--hard", "0.8",
+    ]);
+    assert!(!invalid.ok, "soft above hard must be rejected");
+    let empty = sandbox.mars(&["limits", "codex", "capped"]);
+    assert!(!empty.ok, "an empty limits request must be rejected");
+
+    let document = sandbox.json(&["usage", "codex"]);
+    let codex = provider(&document, "codex-cli");
+    assert_eq!(codex["auto_selected_account_id"], "open");
+    let capped_row = account(codex, "capped");
+    assert_eq!(capped_row["eligibility"], "limit_reached");
+    assert_eq!(capped_row["detail"]["limitState"], "reserve_floor_reached");
+    let warning = &capped_row["detail"]["warnings"][0];
+    assert_eq!(warning["level"], "reserve_floor");
+    assert_eq!(warning["accountId"], "capped");
+    assert_eq!(warning["providerId"], "codex-cli");
+    assert_eq!(warning["windowLabel"], "5h");
+    assert!(warning["resetsAt"].is_string());
+    assert_eq!(account(codex, "open")["detail"]["limits"], Value::Null);
+
+    let text = sandbox.mars(&["usage", "codex"]);
+    assert!(text.stdout.contains("limit_reached"), "{}", text.stdout);
+    assert!(
+        text.stdout.contains("warning: codex-cli account `capped`"),
+        "{}",
+        text.stdout
+    );
+    assert!(
+        text.stdout.contains("reserve floor reached"),
+        "{}",
+        text.stdout
+    );
+
+    // Clearing the limits lifts the cap.
+    sandbox.json(&["limits", "codex", "capped", "--clear"]);
+    let cleared = sandbox.json(&["usage", "codex"]);
+    assert_eq!(
+        account(provider(&cleared, "codex-cli"), "capped")["eligibility"],
+        "near_exhaustion"
+    );
+}
+
+#[test]
+fn limits_update_preserves_omitted_fields_and_clears_only_what_is_named() {
+    let sandbox = Sandbox::new();
+    sandbox.seed("codex-cli", "acct", "Acct");
+    let full = sandbox.json(&[
+        "limits",
+        "codex",
+        "acct",
+        "--soft",
+        "0.5",
+        "--hard",
+        "0.9",
+        "--reserve",
+        "0.05",
+    ]);
+    assert!((full["limits"]["hardThreshold"].as_f64().expect("hard") - 0.9).abs() < 1e-6);
+
+    // A subset update never drops the limits it does not mention.
+    let soft_only = sandbox.json(&["limits", "codex", "acct", "--soft", "0.4"]);
+    assert!((soft_only["limits"]["softThreshold"].as_f64().expect("soft") - 0.4).abs() < 1e-6);
+    assert!((soft_only["limits"]["hardThreshold"].as_f64().expect("hard") - 0.9).abs() < 1e-6);
+    assert!(
+        (soft_only["limits"]["reserveFloor"]
+            .as_f64()
+            .expect("reserve")
+            - 0.05)
+            .abs()
+            < 1e-6
+    );
+
+    // The merged result is validated: a soft threshold above the stored hard one fails.
+    let invalid = sandbox.mars(&["limits", "codex", "acct", "--soft", "0.95"]);
+    assert!(
+        !invalid.ok,
+        "merged soft above stored hard must be rejected"
+    );
+    let unchanged = sandbox.json(&["limits", "codex", "acct", "--reserve", "0.05"]);
+    assert!((unchanged["limits"]["softThreshold"].as_f64().expect("soft") - 0.4).abs() < 1e-6);
+
+    // Field-specific clears remove only the named limit.
+    let cleared = sandbox.json(&["limits", "codex", "acct", "--clear-hard"]);
+    assert_eq!(cleared["limits"]["hardThreshold"], Value::Null);
+    assert!((cleared["limits"]["softThreshold"].as_f64().expect("soft") - 0.4).abs() < 1e-6);
+    assert!((cleared["limits"]["reserveFloor"].as_f64().expect("reserve") - 0.05).abs() < 1e-6);
+
+    // A set and a clear of the same field conflict.
+    let conflict = sandbox.mars(&["limits", "codex", "acct", "--soft", "0.3", "--clear-soft"]);
+    assert!(!conflict.ok);
+
+    let none = sandbox.json(&["limits", "codex", "acct", "--clear"]);
+    assert_eq!(none["limits"], serde_json::json!({}));
+}
+
+#[test]
+fn usage_reports_local_consumption_with_provenance_and_unit_grouped_totals() {
+    use coding_agent_manager_lib::account_usage::UsageUnit;
+    let sandbox = Sandbox::new();
+    let first = sandbox.seed("codex-cli", "first", "First");
+    let second = sandbox.seed("codex-cli", "second", "Second");
+    sandbox.seed("codex-cli", "silent", "Silent");
+    seed_local_usage(&sandbox, "first", &first, UsageUnit::Tokens, 1_000.0);
+    seed_local_usage(&sandbox, "second", &second, UsageUnit::Tokens, 250.0);
+    seed_local_usage(&sandbox, "second", &second, UsageUnit::Usd, 1.25);
+    sandbox.write_ledger(
+        vec![snapshot_entry("codex-cli", "first", &first, 0.40, 120 * 60)],
+        vec![],
+    );
+
+    let document = sandbox.json(&["usage", "codex"]);
+    let codex = provider(&document, "codex-cli");
+    let totals = codex["totals_by_unit"].as_array().expect("totals");
+    let total = |unit: &str| {
+        totals
+            .iter()
+            .find(|entry| entry["unit"] == unit)
+            .unwrap_or_else(|| panic!("unit {unit} missing from {totals:?}"))
+    };
+    assert_eq!(total("tokens")["consumed"], 1_250.0);
+    assert_eq!(total("tokens")["accounts"], 2);
+    assert_eq!(total("usd")["consumed"], 1.25);
+    assert_eq!(total("basis_points")["consumed"], 4_000.0);
+    // The account with no usage rows at all is counted explicitly as unknown,
+    // never silently omitted and never folded into a numeric bucket.
+    assert_eq!(total("unknown")["accounts"], 1);
+    assert_eq!(total("unknown")["consumed"], Value::Null);
+    assert_eq!(totals.len(), 4, "units are never merged: {totals:?}");
+
+    let first_windows = account(codex, "first")["detail"]["windows"]
+        .as_array()
+        .expect("windows")
+        .clone();
+    let provenance: Vec<&str> = first_windows
+        .iter()
+        .map(|window| window["provenance"].as_str().expect("provenance"))
+        .collect();
+    assert!(provenance.contains(&"local_observed"), "{provenance:?}");
+    assert!(provenance.contains(&"provider_probe"), "{provenance:?}");
+    // The account with no signal at all shows no windows and no invented number.
+    assert_eq!(account(codex, "silent")["detail"]["windows"], json!([]));
+
+    let text = sandbox.mars(&["usage", "codex"]);
+    assert!(text.stdout.contains("totals by unit"), "{}", text.stdout);
+    assert!(
+        text.stdout.contains("Tokens: consumed=1250"),
+        "{}",
+        text.stdout
+    );
+    assert!(
+        text.stdout.contains("source=LocalObserved"),
+        "{}",
+        text.stdout
+    );
+
+    // The persisted usage document is secret-free.
+    let raw = std::fs::read_to_string(paths::account_usage_path(&sandbox.data_dir()))
+        .expect("usage document");
+    assert!(!raw.contains(SECRET) && !raw.contains("sk-"), "{raw}");
+}
+
+#[test]
+fn removing_an_account_clears_its_limits_and_local_usage() {
+    use coding_agent_manager_lib::account_usage::UsageUnit;
+    let sandbox = Sandbox::new();
+    let gone = sandbox.seed("codex-cli", "gone", "Gone");
+    let kept = sandbox.seed("codex-cli", "kept", "Kept");
+    seed_local_usage(&sandbox, "gone", &gone, UsageUnit::Tokens, 10.0);
+    seed_local_usage(&sandbox, "kept", &kept, UsageUnit::Tokens, 20.0);
+    sandbox.json(&["limits", "codex", "gone", "--hard", "0.9"]);
+    sandbox.json(&["limits", "codex", "kept", "--hard", "0.9"]);
+
+    let removed = sandbox.mars(&["remove", "codex", "gone", "--yes"]);
+    assert!(removed.ok, "{}", removed.stderr);
+
+    let limits = std::fs::read_to_string(paths::account_limits_path(&sandbox.data_dir()))
+        .expect("limits document");
+    assert!(
+        !limits.contains("\"gone\"") && limits.contains("\"kept\""),
+        "{limits}"
+    );
+    let usage = std::fs::read_to_string(paths::account_usage_path(&sandbox.data_dir()))
+        .expect("usage document");
+    assert!(
+        !usage.contains("\"gone\"") && usage.contains("\"kept\""),
+        "{usage}"
+    );
+}

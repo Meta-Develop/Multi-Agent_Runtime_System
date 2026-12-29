@@ -73,7 +73,7 @@ impl LaunchLifecycle {
             view.phase = LaunchPhase::Constructing;
             view.binding.clone()
         };
-        let (lease, account) = registry.acquire_selected_use_snapshot(&binding)?;
+        let (lease, account) = registry.acquire_launch_use_snapshot(&binding)?;
         let (material, environment) = construct(&account)?;
         {
             let mut view = self.handle.0.lock().expect("launch lifecycle lock");
@@ -107,7 +107,7 @@ impl LaunchLifecycle {
         if binding.provider_id != adapter.id() {
             return Err(Error::UnknownProvider(binding.provider_id).into());
         }
-        let (lease, account) = registry.acquire_selected_use_snapshot(&binding)?;
+        let (lease, account) = registry.acquire_launch_use_snapshot(&binding)?;
         let spec = launch_spec_for(adapter, &account)?;
         if spec.requires_credential() {
             return Err(refused("external runner requires a vendor-home declaration").into());

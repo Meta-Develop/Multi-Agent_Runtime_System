@@ -208,11 +208,24 @@ enum BudgetLedgerEvent {
         cost_usd: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pool: Option<PoolKey>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_incarnation: Option<String>,
         unix_seconds: u64,
     },
     ReservationFloor {
         reservation_id: String,
         tokens: usize,
+        unix_seconds: u64,
+    },
+    /// The quota pool (and registered account incarnation) a pending reservation
+    /// was bound to once its runtime and launch account were known. A reservation
+    /// admitted before that carries no pool; this record makes crash recovery
+    /// charge the exact pool and incarnation instead of an unattributed total.
+    ReservationPoolBound {
+        reservation_id: String,
+        pool: PoolKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_incarnation: Option<String>,
         unix_seconds: u64,
     },
     ReservationReconciled {
@@ -226,6 +239,8 @@ enum BudgetLedgerEvent {
         cost_usd: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pool: Option<PoolKey>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_incarnation: Option<String>,
         unix_seconds: u64,
         #[serde(default, skip_serializing_if = "is_false")]
         recovered_after_process_death: bool,
@@ -244,6 +259,8 @@ enum BudgetLedgerEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pricing: Option<ChargePricing>,
         pool: PoolKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_incarnation: Option<String>,
         tokens: u64,
         requests: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,6 +281,7 @@ impl BudgetLedgerEvent {
         match self {
             Self::Reservation { .. } => "reservation",
             Self::ReservationFloor { .. } => "reservation_floor",
+            Self::ReservationPoolBound { .. } => "reservation_pool_bound",
             Self::ReservationReconciled { .. } => "reservation_reconciled",
             Self::Consume { .. } => "consume",
             Self::PoolConsume { .. } => "pool_consume",
@@ -275,6 +293,7 @@ impl BudgetLedgerEvent {
         match self {
             Self::Reservation { reservation_id, .. }
             | Self::ReservationFloor { reservation_id, .. }
+            | Self::ReservationPoolBound { reservation_id, .. }
             | Self::ReservationReconciled { reservation_id, .. }
                 if journal_subject_ok(reservation_id) =>
             {
@@ -293,6 +312,7 @@ impl BudgetLedgerEvent {
         match self {
             Self::Reservation { unix_seconds, .. }
             | Self::ReservationFloor { unix_seconds, .. }
+            | Self::ReservationPoolBound { unix_seconds, .. }
             | Self::ReservationReconciled { unix_seconds, .. }
             | Self::Consume { unix_seconds, .. }
             | Self::PoolConsume { unix_seconds, .. }
@@ -321,6 +341,10 @@ pub struct RateLimitLatch {
 pub struct CompletedPoolConsumption {
     pub completion_id: String,
     pub pool: PoolKey,
+    /// Registered account incarnation the pool was bound to when the charge was
+    /// journaled; `None` for history written before incarnations were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_incarnation: Option<String>,
     pub tokens: u64,
     pub requests: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,8 +364,73 @@ pub struct PoolConsumptionUsage {
     pub tokens: u64,
     pub requests: u64,
     pub cost_usd: Option<f64>,
+    /// Portion of `tokens` charged as a conservative estimate or reservation
+    /// amount rather than a measured actual (always `<= tokens`).
+    pub estimated_tokens: u64,
+    /// Portion of `requests` belonging to estimated charges.
+    pub estimated_requests: u64,
+    /// Portion of `cost_usd` that is not a provider-reported actual cost
+    /// (contract estimates, conservative reservation amounts).
+    pub estimated_cost_usd: f64,
     pub observation_revision: String,
     pub earliest_event_unix_seconds: Option<u64>,
+    /// The same usage split by event time (oldest first, at most
+    /// [`MAX_POOL_USAGE_SLICES`]), so a rolling window can expire event by event.
+    pub slices: Vec<PoolUsageSlice>,
+}
+
+/// Most slices one pool projection reports; closer-together events merge.
+pub const MAX_POOL_USAGE_SLICES: usize = 16;
+
+/// Usage of the journal events of one pool that share one expiry time.
+///
+/// A rolling window drops an event exactly `window` after the event happened,
+/// not when the workspace's earliest event does. When events are merged to stay
+/// within [`MAX_POOL_USAGE_SLICES`] the merged slice takes the LATER event time,
+/// so the merge can only keep consumption counted slightly longer (never drop
+/// it early).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PoolUsageSlice {
+    /// Unix second of the newest event in the slice.
+    pub event_unix_seconds: u64,
+    pub tokens: u64,
+    pub requests: u64,
+    /// Sum of the provider/contract costs of the slice's events that have one.
+    pub cost_usd: f64,
+    pub estimated_tokens: u64,
+    pub estimated_requests: u64,
+    pub estimated_cost_usd: f64,
+}
+
+impl PoolUsageSlice {
+    fn absorb(&mut self, other: &Self) {
+        self.event_unix_seconds = self.event_unix_seconds.max(other.event_unix_seconds);
+        self.tokens = self.tokens.saturating_add(other.tokens);
+        self.requests = self.requests.saturating_add(other.requests);
+        self.cost_usd += other.cost_usd;
+        self.estimated_tokens = self.estimated_tokens.saturating_add(other.estimated_tokens);
+        self.estimated_requests = self
+            .estimated_requests
+            .saturating_add(other.estimated_requests);
+        self.estimated_cost_usd += other.estimated_cost_usd;
+    }
+}
+
+/// Merge the closest neighbouring slices until at most `limit` remain.
+fn bound_usage_slices(mut slices: Vec<PoolUsageSlice>, limit: usize) -> Vec<PoolUsageSlice> {
+    slices.sort_by_key(|slice| slice.event_unix_seconds);
+    while slices.len() > limit.max(1) {
+        let Some(index) = (1..slices.len()).min_by_key(|index| {
+            slices[*index]
+                .event_unix_seconds
+                .saturating_sub(slices[index - 1].event_unix_seconds)
+        }) else {
+            break;
+        };
+        let later = slices.remove(index);
+        slices[index - 1].absorb(&later);
+    }
+    slices
 }
 
 /// One aggregate admission persisted before the caller may invoke a provider.
@@ -352,6 +441,8 @@ pub struct DurableBudgetReservation {
     pub requests: u64,
     pub cost_usd: Option<f64>,
     pub pool: Option<PoolKey>,
+    /// Registered account incarnation frozen for `pool` at admission.
+    pub account_incarnation: Option<String>,
     pub unix_seconds: u64,
 }
 
@@ -364,6 +455,8 @@ pub struct DurableBudgetReconciliation {
     pub requests: u64,
     pub cost_usd: Option<f64>,
     pub pool: Option<PoolKey>,
+    /// Registered account incarnation frozen for `pool` at launch.
+    pub account_incarnation: Option<String>,
     pub unix_seconds: u64,
 }
 
@@ -488,6 +581,7 @@ impl WorkspaceBudgetLedger {
             requests: reservation.requests,
             cost_usd: reservation.cost_usd,
             pool: reservation.pool,
+            account_incarnation: reservation.account_incarnation,
             unix_seconds: reservation.unix_seconds,
         })?;
         Ok(DurableReservationRecordOutcome::Recorded)
@@ -551,6 +645,67 @@ impl WorkspaceBudgetLedger {
         })
     }
 
+    /// Persist the quota pool (and registered account incarnation) a pending
+    /// reservation is bound to, so crash recovery of a multi-pool run charges the
+    /// exact pool and incarnation. Recording the same binding again is a no-op; a
+    /// different pool for the same reservation is refused.
+    pub(crate) fn record_reservation_pool_binding(
+        &mut self,
+        reservation_id: String,
+        pool: PoolKey,
+        account_incarnation: Option<String>,
+        unix_seconds: u64,
+    ) -> Result<()> {
+        self.resync_after_failed_publish()?;
+        validate_account_incarnation(account_incarnation.as_deref())?;
+        pool.validate().map_err(|error| {
+            anyhow::anyhow!("workspace budget pool binding pool is invalid: {error}")
+        })?;
+        let pending = self.unsettled_reservations();
+        let reservation = pending.get(&reservation_id).with_context(|| {
+            format!(
+                "workspace budget pool binding references non-pending reservation '{reservation_id}'"
+            )
+        })?;
+        match &reservation.pool {
+            Some(bound)
+                if *bound == pool && reservation.account_incarnation == account_incarnation =>
+            {
+                return Ok(());
+            }
+            Some(_) => bail!(
+                "workspace budget reservation '{reservation_id}' is already bound to another pool"
+            ),
+            None => {}
+        }
+        self.ensure_non_stop_append_capacity(pending.len())?;
+        self.publish(BudgetLedgerEvent::ReservationPoolBound {
+            reservation_id,
+            pool,
+            account_incarnation,
+            unix_seconds: unix_seconds.max(reservation.unix_seconds),
+        })
+    }
+
+    /// Whether `reservation_id` was ever recorded, settled or not.
+    pub(crate) fn has_reservation(&self, reservation_id: &str) -> bool {
+        self.reservation(reservation_id).is_some()
+    }
+
+    /// Whether `reservation_id` is recorded and not yet settled.
+    pub(crate) fn has_pending_reservation(&self, reservation_id: &str) -> bool {
+        self.unsettled_reservations().contains_key(reservation_id)
+    }
+
+    /// The pool and account incarnation a pending reservation is durably bound to.
+    pub(crate) fn pending_reservation_pool(
+        &self,
+        reservation_id: &str,
+    ) -> Option<(PoolKey, Option<String>)> {
+        let reservation = self.unsettled_reservations().remove(reservation_id)?;
+        Some((reservation.pool?, reservation.account_incarnation))
+    }
+
     /// Atomically replace one durable reservation with conservative aggregate
     /// consumption and, when known, the exact quota-pool consumption.
     pub fn reconcile_reservation(
@@ -603,12 +758,14 @@ impl WorkspaceBudgetLedger {
                     requests,
                     cost_usd,
                     pool,
+                    account_incarnation,
                     ..
                 } if *held_pricing == pricing
                     && *tokens == reconciliation.tokens
                     && *requests == reconciliation.requests
                     && *cost_usd == reconciliation.cost_usd
                     && *pool == reconciliation.pool
+                    && *account_incarnation == reconciliation.account_incarnation
             ) {
                 return Ok(DurableReservationRecordOutcome::AlreadyRecorded);
             }
@@ -641,6 +798,7 @@ impl WorkspaceBudgetLedger {
             requests: reconciliation.requests,
             cost_usd: reconciliation.cost_usd,
             pool: reconciliation.pool,
+            account_incarnation: reconciliation.account_incarnation,
             unix_seconds: reconciliation.unix_seconds.max(reservation.unix_seconds),
             recovered_after_process_death,
         })?;
@@ -675,6 +833,7 @@ impl WorkspaceBudgetLedger {
                     requests: reservation.requests,
                     cost_usd: reservation.cost_usd,
                     pool: reservation.pool,
+                    account_incarnation: reservation.account_incarnation,
                     unix_seconds: recovered_at.max(reservation.unix_seconds),
                 },
                 true,
@@ -692,6 +851,7 @@ impl WorkspaceBudgetLedger {
                 requests,
                 cost_usd,
                 pool,
+                account_incarnation,
                 unix_seconds,
                 ..
             } if event_id == reservation_id => Some(DurableBudgetReservation {
@@ -700,6 +860,7 @@ impl WorkspaceBudgetLedger {
                 requests: *requests,
                 cost_usd: *cost_usd,
                 pool: pool.clone(),
+                account_incarnation: account_incarnation.clone(),
                 unix_seconds: *unix_seconds,
             }),
             _ => None,
@@ -763,6 +924,7 @@ impl WorkspaceBudgetLedger {
                     requests,
                     cost_usd,
                     pool,
+                    account_incarnation,
                     unix_seconds,
                     ..
                 } => {
@@ -774,6 +936,7 @@ impl WorkspaceBudgetLedger {
                             requests: *requests,
                             cost_usd: *cost_usd,
                             pool: pool.clone(),
+                            account_incarnation: account_incarnation.clone(),
                             unix_seconds: *unix_seconds,
                         },
                     );
@@ -785,6 +948,16 @@ impl WorkspaceBudgetLedger {
                 } => {
                     if let Some(reservation) = pending.get_mut(reservation_id) {
                         reservation.tokens = reservation.tokens.max(*tokens);
+                    }
+                }
+                BudgetLedgerEvent::ReservationPoolBound {
+                    reservation_id,
+                    pool,
+                    account_incarnation,
+                    ..
+                } => {
+                    if let Some(reservation) = pending.get_mut(reservation_id) {
+                        bind_reservation_pool(reservation, pool, account_incarnation);
                     }
                 }
                 BudgetLedgerEvent::ReservationReconciled { reservation_id, .. } => {
@@ -901,6 +1074,7 @@ impl WorkspaceBudgetLedger {
                 pricing: held_pricing,
                 completion_id,
                 pool,
+                account_incarnation,
                 tokens,
                 requests,
                 cost_usd,
@@ -913,6 +1087,7 @@ impl WorkspaceBudgetLedger {
                 continue;
             }
             if pool == &completion.pool
+                && account_incarnation == &completion.account_incarnation
                 && held_pricing == &pricing
                 && *tokens == completion.tokens
                 && *requests == completion.requests
@@ -931,6 +1106,7 @@ impl WorkspaceBudgetLedger {
             pricing,
             completion_id: completion.completion_id,
             pool: completion.pool,
+            account_incarnation: completion.account_incarnation,
             tokens: completion.tokens,
             requests: completion.requests,
             cost_usd: completion.cost_usd,
@@ -1018,7 +1194,8 @@ impl WorkspaceBudgetLedger {
                         None => {}
                     }
                 }
-                BudgetLedgerEvent::ReservationFloor { .. } => {}
+                BudgetLedgerEvent::ReservationFloor { .. }
+                | BudgetLedgerEvent::ReservationPoolBound { .. } => {}
                 BudgetLedgerEvent::ReservationReconciled {
                     tokens: consumed,
                     cost_usd: observed,
@@ -1086,11 +1263,34 @@ impl WorkspaceBudgetLedger {
         })
     }
 
-    /// Project authenticated completed usage for one exact quota-pool window.
+    /// Project authenticated completed usage for one exact quota-pool window,
+    /// across every account incarnation that ever used the pool key.
     pub fn pool_usage(
         &self,
         pool: &PoolKey,
         now_unix_seconds: u64,
+    ) -> Result<PoolConsumptionUsage> {
+        self.pool_usage_filtered(pool, now_unix_seconds, None)
+    }
+
+    /// Like [`Self::pool_usage`], restricted to journal entries recorded under
+    /// exactly `account_incarnation`. History without a recorded incarnation, or
+    /// recorded under a predecessor account that was replaced, is excluded, so it
+    /// is never replayed into the replacement account.
+    pub fn pool_usage_for_incarnation(
+        &self,
+        pool: &PoolKey,
+        now_unix_seconds: u64,
+        account_incarnation: &str,
+    ) -> Result<PoolConsumptionUsage> {
+        self.pool_usage_filtered(pool, now_unix_seconds, Some(account_incarnation))
+    }
+
+    fn pool_usage_filtered(
+        &self,
+        pool: &PoolKey,
+        now_unix_seconds: u64,
+        incarnation: Option<&str>,
     ) -> Result<PoolConsumptionUsage> {
         if self.append_needs_recovery {
             bail!("workspace rolling budget journal must recover its partially published record");
@@ -1100,46 +1300,69 @@ impl WorkspaceBudgetLedger {
         let mut requests = 0_u64;
         let mut cost_usd = 0.0_f64;
         let mut cost_complete = true;
+        let mut estimated_tokens = 0_u64;
+        let mut estimated_requests = 0_u64;
+        let mut estimated_cost_usd = 0.0_f64;
         let mut observation_revision = "authenticated-workspace-ledger-empty".to_string();
         let mut earliest_event_unix_seconds: Option<u64> = None;
+        let mut by_second: BTreeMap<u64, PoolUsageSlice> = BTreeMap::new();
         for event in &self.events {
-            let (completion_id, event_pool, event_tokens, event_requests, event_cost, unix_seconds) =
-                match event {
-                    BudgetLedgerEvent::PoolConsume {
-                        completion_id,
-                        pool,
-                        tokens,
-                        requests,
-                        cost_usd,
-                        unix_seconds,
-                        ..
-                    } => (
-                        completion_id.as_str(),
-                        pool,
-                        *tokens,
-                        *requests,
-                        *cost_usd,
-                        *unix_seconds,
-                    ),
-                    BudgetLedgerEvent::ReservationReconciled {
-                        reservation_id,
-                        tokens,
-                        requests,
-                        cost_usd,
-                        pool: Some(pool),
-                        unix_seconds,
-                        ..
-                    } => (
-                        reservation_id.as_str(),
-                        pool,
-                        u64::try_from(*tokens).context("reconciled pool tokens do not fit u64")?,
-                        *requests,
-                        *cost_usd,
-                        *unix_seconds,
-                    ),
-                    _ => continue,
-                };
-            if event_pool != pool || window_start.is_some_and(|start| unix_seconds < start) {
+            let (
+                completion_id,
+                event_pool,
+                event_tokens,
+                event_requests,
+                event_cost,
+                unix_seconds,
+                event_pricing,
+                event_incarnation,
+            ) = match event {
+                BudgetLedgerEvent::PoolConsume {
+                    completion_id,
+                    pool,
+                    tokens,
+                    requests,
+                    cost_usd,
+                    unix_seconds,
+                    pricing,
+                    account_incarnation,
+                    ..
+                } => (
+                    completion_id.as_str(),
+                    pool,
+                    *tokens,
+                    *requests,
+                    *cost_usd,
+                    *unix_seconds,
+                    pricing.as_ref(),
+                    account_incarnation.as_deref(),
+                ),
+                BudgetLedgerEvent::ReservationReconciled {
+                    reservation_id,
+                    tokens,
+                    requests,
+                    cost_usd,
+                    pool: Some(pool),
+                    unix_seconds,
+                    pricing,
+                    account_incarnation,
+                    ..
+                } => (
+                    reservation_id.as_str(),
+                    pool,
+                    u64::try_from(*tokens).context("reconciled pool tokens do not fit u64")?,
+                    *requests,
+                    *cost_usd,
+                    *unix_seconds,
+                    pricing.as_ref(),
+                    account_incarnation.as_deref(),
+                ),
+                _ => continue,
+            };
+            if event_pool != pool
+                || window_start.is_some_and(|start| unix_seconds < start)
+                || incarnation.is_some_and(|wanted| event_incarnation != Some(wanted))
+            {
                 continue;
             }
             tokens = tokens
@@ -1148,8 +1371,40 @@ impl WorkspaceBudgetLedger {
             requests = requests
                 .checked_add(event_requests)
                 .context("quota pool request consumption overflowed")?;
+            let slice = by_second
+                .entry(unix_seconds)
+                .or_insert_with(|| PoolUsageSlice {
+                    event_unix_seconds: unix_seconds,
+                    ..PoolUsageSlice::default()
+                });
+            slice.tokens = slice.tokens.saturating_add(event_tokens);
+            slice.requests = slice.requests.saturating_add(event_requests);
+            // A charge whose pricing basis is a conservative reservation or is
+            // unpriced cannot be proven to be a measured provider actual.
+            if event_pricing.is_some_and(|pricing| {
+                matches!(
+                    pricing.basis,
+                    ChargePricingBasis::ConservativeReservation | ChargePricingBasis::Unpriced
+                )
+            }) {
+                estimated_tokens = estimated_tokens.saturating_add(event_tokens);
+                estimated_requests = estimated_requests.saturating_add(event_requests);
+                slice.estimated_tokens = slice.estimated_tokens.saturating_add(event_tokens);
+                slice.estimated_requests = slice.estimated_requests.saturating_add(event_requests);
+            }
             match event_cost {
-                Some(cost) => cost_usd = checked_cost_add(cost_usd, cost)?,
+                Some(cost) => {
+                    cost_usd = checked_cost_add(cost_usd, cost)?;
+                    slice.cost_usd += cost;
+                    // Only a cost attested as unattributed provider data stays
+                    // "observed"; contract estimates and reservations do not.
+                    if event_pricing
+                        .is_some_and(|pricing| pricing.basis != ChargePricingBasis::Unattributed)
+                    {
+                        estimated_cost_usd += cost;
+                        slice.estimated_cost_usd += cost;
+                    }
+                }
                 None if event_tokens > 0 || event_requests > 0 => cost_complete = false,
                 None => {}
             }
@@ -1164,16 +1419,68 @@ impl WorkspaceBudgetLedger {
             tokens,
             requests,
             cost_usd: cost_complete.then_some(cost_usd),
+            estimated_tokens,
+            estimated_requests,
+            estimated_cost_usd,
             observation_revision,
             earliest_event_unix_seconds,
+            slices: bound_usage_slices(by_second.into_values().collect(), MAX_POOL_USAGE_SLICES),
         })
+    }
+
+    /// Unix second at which a pool window next resets, when the window has a
+    /// discrete or computable boundary: the end of the calendar month, or the
+    /// moment the earliest still-counted event leaves a rolling window.
+    pub fn pool_reset_at(
+        &self,
+        window: ResetWindow,
+        now_unix_seconds: u64,
+        earliest_active_event_unix_seconds: Option<u64>,
+    ) -> Result<Option<u64>> {
+        match window {
+            ResetWindow::None => Ok(None),
+            ResetWindow::RollingHours { hours: 0 } => {
+                bail!("rolling quota window hours must be greater than zero")
+            }
+            ResetWindow::RollingHours { hours } => {
+                let duration = u64::from(hours)
+                    .checked_mul(60 * 60)
+                    .context("rolling quota window overflowed")?;
+                Ok(earliest_active_event_unix_seconds
+                    .map(|earliest| earliest.saturating_add(duration)))
+            }
+            ResetWindow::CalendarMonth => calendar_month_end(now_unix_seconds).map(Some),
+        }
+    }
+
+    /// [`Self::quota_consumption_ledger`] bound to the registered account
+    /// incarnation each pool is bound to right now (a pool bound to none counts
+    /// its whole journal). For callers that project before a run ledger froze its
+    /// own bindings.
+    pub fn quota_consumption_ledger_for_current_accounts(
+        &self,
+        config: &QuotaConfig,
+        now_unix_seconds: u64,
+    ) -> Result<ConsumptionLedger> {
+        let incarnations = current_pool_incarnations(config);
+        self.quota_consumption_ledger(
+            config,
+            &|pool| incarnations.get(pool).cloned(),
+            now_unix_seconds,
+        )
     }
 
     /// Build the selector's local observation snapshot directly from this
     /// authenticated journal. No provider data or network operation is used.
+    ///
+    /// `incarnation_of` names the registered account incarnation frozen for a
+    /// pool. A pool bound to one counts only the journal entries recorded under
+    /// exactly that incarnation, so a predecessor account's history never counts
+    /// toward its replacement; a pool bound to none counts its whole journal.
     pub fn quota_consumption_ledger(
         &self,
         config: &QuotaConfig,
+        incarnation_of: &dyn Fn(&PoolKey) -> Option<String>,
         now_unix_seconds: u64,
     ) -> Result<ConsumptionLedger> {
         config
@@ -1181,7 +1488,13 @@ impl WorkspaceBudgetLedger {
             .map_err(|error| anyhow::anyhow!("operator quota config is invalid: {error}"))?;
         let mut projection = ConsumptionLedger::new();
         for entitlement in &config.pools {
-            let usage = self.pool_usage(&entitlement.key(), now_unix_seconds)?;
+            let key = entitlement.key();
+            let usage = match incarnation_of(&key) {
+                Some(incarnation) => {
+                    self.pool_usage_for_incarnation(&key, now_unix_seconds, &incarnation)?
+                }
+                None => self.pool_usage(&key, now_unix_seconds)?,
+            };
             let reset_remaining_basis_points = pool_reset_remaining_basis_points(
                 entitlement.window,
                 now_unix_seconds,
@@ -1296,6 +1609,7 @@ fn replay_events(records: &[JournalRecord]) -> Result<Vec<BudgetLedgerEvent>> {
                 requests,
                 cost_usd,
                 pool,
+                account_incarnation,
                 unix_seconds,
                 ..
             } => {
@@ -1308,6 +1622,7 @@ fn replay_events(records: &[JournalRecord]) -> Result<Vec<BudgetLedgerEvent>> {
                     requests: *requests,
                     cost_usd: *cost_usd,
                     pool: pool.clone(),
+                    account_incarnation: account_incarnation.clone(),
                     unix_seconds: *unix_seconds,
                 };
                 validate_durable_reservation(&reservation)?;
@@ -1352,6 +1667,32 @@ fn replay_events(records: &[JournalRecord]) -> Result<Vec<BudgetLedgerEvent>> {
                     .or_insert(0);
                 *floor = (*floor).max(*tokens);
             }
+            BudgetLedgerEvent::ReservationPoolBound {
+                reservation_id,
+                pool,
+                account_incarnation,
+                unix_seconds,
+            } => {
+                let reservation = reservations
+                    .get_mut(reservation_id)
+                    .filter(|_| !reservation_terminals.contains(reservation_id))
+                    .with_context(|| {
+                        format!(
+                            "workspace budget pool binding references non-pending reservation '{reservation_id}'"
+                        )
+                    })?;
+                if *unix_seconds < reservation.unix_seconds {
+                    bail!("workspace budget pool binding predates reservation '{reservation_id}'");
+                }
+                pool.validate().map_err(|error| {
+                    anyhow::anyhow!("workspace budget pool binding pool is invalid: {error}")
+                })?;
+                validate_account_incarnation(account_incarnation.as_deref())?;
+                if reservation.pool.as_ref().is_some_and(|bound| bound != pool) {
+                    bail!("workspace budget reservation '{reservation_id}' is bound to two pools");
+                }
+                bind_reservation_pool(reservation, pool, account_incarnation);
+            }
             BudgetLedgerEvent::ReservationReconciled {
                 version,
                 reservation_id,
@@ -1360,6 +1701,7 @@ fn replay_events(records: &[JournalRecord]) -> Result<Vec<BudgetLedgerEvent>> {
                 requests,
                 cost_usd,
                 pool,
+                account_incarnation,
                 unix_seconds,
                 recovered_after_process_death,
                 ..
@@ -1373,6 +1715,7 @@ fn replay_events(records: &[JournalRecord]) -> Result<Vec<BudgetLedgerEvent>> {
                     requests: *requests,
                     cost_usd: *cost_usd,
                     pool: pool.clone(),
+                    account_incarnation: account_incarnation.clone(),
                     unix_seconds: *unix_seconds,
                 })?;
                 let reservation = reservations.get(reservation_id).with_context(|| {
@@ -1443,6 +1786,7 @@ fn replay_events(records: &[JournalRecord]) -> Result<Vec<BudgetLedgerEvent>> {
                 version,
                 completion_id,
                 pool,
+                account_incarnation,
                 tokens,
                 requests,
                 cost_usd,
@@ -1452,6 +1796,7 @@ fn replay_events(records: &[JournalRecord]) -> Result<Vec<BudgetLedgerEvent>> {
                 let completion = CompletedPoolConsumption {
                     completion_id: completion_id.clone(),
                     pool: pool.clone(),
+                    account_incarnation: account_incarnation.clone(),
                     tokens: *tokens,
                     requests: *requests,
                     cost_usd: *cost_usd,
@@ -1528,6 +1873,22 @@ fn replay_events(records: &[JournalRecord]) -> Result<Vec<BudgetLedgerEvent>> {
     Ok(events)
 }
 
+/// Registered account incarnation each configured pool is bound to right now;
+/// empty where the account manager is not built (a pool bound to none is
+/// projected unfiltered).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn current_pool_incarnations(config: &QuotaConfig) -> BTreeMap<PoolKey, String> {
+    crate::account_usage_sink::freeze_pool_bindings(config)
+        .into_iter()
+        .map(|(pool, binding)| (pool, binding.account_incarnation))
+        .collect()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn current_pool_incarnations(_config: &QuotaConfig) -> BTreeMap<PoolKey, String> {
+    BTreeMap::new()
+}
+
 fn validate_reservation_id(reservation_id: &str) -> Result<()> {
     if reservation_id.is_empty()
         || reservation_id.len() > 512
@@ -1538,8 +1899,46 @@ fn validate_reservation_id(reservation_id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_account_incarnation(value: &str) -> bool {
+    coding_agent_manager_lib::usage_redaction::is_account_incarnation(value)
+}
+
+/// `coding_agent_manager_lib` is only built on Linux and macOS; other targets
+/// mirror its grammar (exactly 32 lowercase hex digits) so the journal format
+/// validates identically everywhere.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn is_account_incarnation(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn validate_account_incarnation(incarnation: Option<&str>) -> Result<()> {
+    if incarnation.is_some_and(|value| !is_account_incarnation(value)) {
+        bail!("workspace budget journal account incarnation is malformed");
+    }
+    Ok(())
+}
+
+/// Attach the pool (and account incarnation) a pending reservation was bound to
+/// after admission. A pool reservation records its request.
+fn bind_reservation_pool(
+    reservation: &mut DurableBudgetReservation,
+    pool: &PoolKey,
+    account_incarnation: &Option<String>,
+) {
+    reservation.pool = Some(pool.clone());
+    reservation
+        .account_incarnation
+        .clone_from(account_incarnation);
+    reservation.requests = reservation.requests.max(1);
+}
+
 fn validate_durable_reservation(reservation: &DurableBudgetReservation) -> Result<()> {
     validate_reservation_id(&reservation.reservation_id)?;
+    validate_account_incarnation(reservation.account_incarnation.as_deref())?;
     if reservation.tokens == 0 {
         bail!("workspace budget reservation must reserve at least one token");
     }
@@ -1568,6 +1967,7 @@ fn validate_durable_reservation(reservation: &DurableBudgetReservation) -> Resul
 
 fn validate_durable_reconciliation(reconciliation: &DurableBudgetReconciliation) -> Result<()> {
     validate_reservation_id(&reconciliation.reservation_id)?;
+    validate_account_incarnation(reconciliation.account_incarnation.as_deref())?;
     if reconciliation
         .cost_usd
         .is_some_and(|cost| !cost.is_finite() || cost < 0.0)
@@ -1596,6 +1996,7 @@ fn is_false(value: &bool) -> bool {
 }
 
 fn validate_completed_pool_consumption(completion: &CompletedPoolConsumption) -> Result<()> {
+    validate_account_incarnation(completion.account_incarnation.as_deref())?;
     if completion.completion_id.is_empty()
         || completion.completion_id.len() > 512
         || completion.completion_id.chars().any(char::is_control)
@@ -1831,6 +2232,7 @@ mod tests {
                 tokens: 10,
                 requests: 0,
                 cost_usd: Some(0.000023),
+                account_incarnation: None,
                 pool: None,
                 unix_seconds: 2,
             };
@@ -1874,6 +2276,7 @@ mod tests {
         };
         let completion = CompletedPoolConsumption {
             completion_id: "unpriced/pool/1".into(),
+            account_incarnation: None,
             pool: pool("codex", ResetWindow::None),
             tokens: 7,
             requests: 1,
@@ -1950,6 +2353,7 @@ mod tests {
     fn completion(id: &str, pool: PoolKey, tokens: u64, now: u64) -> CompletedPoolConsumption {
         CompletedPoolConsumption {
             completion_id: id.to_string(),
+            account_incarnation: None,
             pool,
             tokens,
             requests: 1,
@@ -1999,6 +2403,7 @@ mod tests {
             tokens,
             requests: 0,
             cost_usd: Some(tokens as f64 / 100.0),
+            account_incarnation: None,
             pool: None,
             unix_seconds: now,
         }
@@ -2015,6 +2420,7 @@ mod tests {
             tokens,
             requests: 1,
             cost_usd: Some(tokens as f64 / 100.0),
+            account_incarnation: None,
             pool: Some(pool),
             unix_seconds: now,
         }
@@ -2031,6 +2437,7 @@ mod tests {
             tokens,
             requests: if pool.is_some() { 1 } else { 0 },
             cost_usd: Some(tokens as f64 / 100.0),
+            account_incarnation: None,
             pool,
             unix_seconds: now,
         }
@@ -2134,6 +2541,7 @@ mod tests {
             tokens: 80,
             requests: 0,
             cost_usd: Some(0.2),
+            account_incarnation: None,
             pool: None,
             unix_seconds: 102,
         };
@@ -2360,6 +2768,7 @@ mod tests {
                     tokens: 12,
                     requests: 0,
                     cost_usd: Some(0.12),
+                    account_incarnation: None,
                     pool: None,
                     unix_seconds: 102,
                     recovered_after_process_death: false,
@@ -2459,6 +2868,73 @@ mod tests {
     }
 
     #[test]
+    fn crash_recovery_charges_the_pool_and_incarnation_bound_after_admission() {
+        let (_temp, repo) = repository();
+        let reservation_id = "run-crashed/session-a/reservation/bound";
+        let first = pool("codex", ResetWindow::None);
+        let second = pool("claude-code", ResetWindow::None);
+        let incarnation = "0123456789abcdef0123456789abcdef";
+        {
+            let mut ledger = WorkspaceBudgetLedger::open_or_create(&repo).expect("create");
+            // A multi-pool admission records no pool: the runtime is not known yet.
+            ledger
+                .record_reservation(reservation(reservation_id, 40, 100))
+                .expect("reserve");
+            ledger
+                .record_reservation_pool_binding(
+                    reservation_id.to_string(),
+                    first.clone(),
+                    Some(incarnation.to_string()),
+                    101,
+                )
+                .expect("bind");
+            // Binding the same pool again is a no-op; another pool is refused.
+            ledger
+                .record_reservation_pool_binding(
+                    reservation_id.to_string(),
+                    first.clone(),
+                    Some(incarnation.to_string()),
+                    102,
+                )
+                .expect("idempotent");
+            assert!(ledger
+                .record_reservation_pool_binding(
+                    reservation_id.to_string(),
+                    second.clone(),
+                    Some(incarnation.to_string()),
+                    103,
+                )
+                .is_err());
+            assert_eq!(
+                ledger.pending_reservation_pool(reservation_id),
+                Some((first.clone(), Some(incarnation.to_string())))
+            );
+        }
+
+        // The crash left the reservation unsettled: recovery charges exactly the
+        // bound pool, under exactly the bound incarnation.
+        let reopened = WorkspaceBudgetLedger::open_or_create(&repo).expect("recover");
+        let now = unix_now().expect("now");
+        let usage = reopened
+            .pool_usage_for_incarnation(&first, now, incarnation)
+            .expect("bound pool");
+        assert_eq!((usage.tokens, usage.requests), (40, 1));
+        assert_eq!(reopened.pool_usage(&second, now).expect("other").tokens, 0);
+        assert_eq!(
+            reopened
+                .pool_usage_for_incarnation(&first, now, "fedcba9876543210fedcba9876543210")
+                .expect("predecessor")
+                .tokens,
+            0,
+            "a replaced incarnation does not inherit the charge"
+        );
+        // The binding is replayable: reopening again changes nothing.
+        drop(reopened);
+        let again = WorkspaceBudgetLedger::open_or_create(&repo).expect("reopen");
+        assert_eq!(again.pool_usage(&first, now).expect("pool").tokens, 40);
+    }
+
+    #[test]
     fn replay_rejects_duplicate_unknown_and_conflicting_reservation_events() {
         let (_duplicate_temp, duplicate_repo) = repository();
         {
@@ -2470,6 +2946,7 @@ mod tests {
                 tokens: 10,
                 requests: 0,
                 cost_usd: None,
+                account_incarnation: None,
                 pool: None,
                 unix_seconds: 100,
             };
@@ -2495,6 +2972,7 @@ mod tests {
                 tokens: 10,
                 requests: 0,
                 cost_usd: None,
+                account_incarnation: None,
                 pool: None,
                 unix_seconds: 100,
                 recovered_after_process_death: false,
@@ -2518,6 +2996,7 @@ mod tests {
                 tokens: 10,
                 requests: 0,
                 cost_usd: None,
+                account_incarnation: None,
                 pool: None,
                 unix_seconds: 100,
             };
@@ -2528,6 +3007,7 @@ mod tests {
                 tokens: 4,
                 requests: 0,
                 cost_usd: None,
+                account_incarnation: None,
                 pool: None,
                 unix_seconds: 101,
                 recovered_after_process_death: false,
@@ -2539,6 +3019,7 @@ mod tests {
                 tokens: 5,
                 requests: 0,
                 cost_usd: None,
+                account_incarnation: None,
                 pool: None,
                 unix_seconds: 102,
                 recovered_after_process_death: false,
@@ -2745,7 +3226,7 @@ mod tests {
             }],
         };
         let projection = ledger
-            .quota_consumption_ledger(&config, 10_000)
+            .quota_consumption_ledger(&config, &|_| None, 10_000)
             .expect("authenticated projection");
         let entry = projection.entries.get(&rolling).expect("rolling entry");
         assert_eq!(entry.tokens, 12);
@@ -2760,6 +3241,97 @@ mod tests {
         assert_eq!(
             entry.source,
             crate::optimizer::quota_pools::ConsumptionSource::LocalObserved
+        );
+    }
+
+    #[test]
+    fn selector_projection_never_counts_a_predecessor_incarnation() {
+        let (_temp, repo) = repository();
+        let key = pool("rolling", ResetWindow::RollingHours { hours: 5 });
+        let predecessor = "00000000000000000000000000000001";
+        let current = "00000000000000000000000000000002";
+        let mut ledger = WorkspaceBudgetLedger::open_or_create(&repo).expect("create");
+        for (id, incarnation, tokens) in [
+            ("run/reservation/1", Some(predecessor), 700),
+            ("run/reservation/2", Some(current), 30),
+            ("run/reservation/3", None, 5),
+        ] {
+            let mut charge = completion(id, key.clone(), tokens, 10_000);
+            charge.account_incarnation = incarnation.map(str::to_owned);
+            ledger
+                .record_completed_pool_consumption(charge)
+                .expect("record");
+        }
+        let config = QuotaConfig {
+            version: crate::optimizer::quota_pools::QUOTA_CONFIG_VERSION,
+            pools: vec![crate::optimizer::quota_pools::EntitlementDescriptor {
+                runtime: key.runtime.clone(),
+                account: key.account.clone(),
+                pool_kind: crate::optimizer::quota_pools::PoolKind::Metered,
+                window: key.window,
+                nominal_capacity: crate::optimizer::quota_pools::NominalCapacity::Unknown,
+                rate_limits: crate::optimizer::quota_pools::RateLimits::default(),
+                priority_tier: None,
+                exhaustion_behavior: crate::optimizer::quota_pools::ExhaustionBehavior::FailClosed,
+                authorized_alternatives: Vec::new(),
+                declared_list_price_microunits: Some(1),
+            }],
+        };
+        let counted = |incarnation: Option<&str>| {
+            let projection = ledger
+                .quota_consumption_ledger(&config, &|_| incarnation.map(str::to_owned), 10_100)
+                .expect("projection");
+            projection.entries.get(&key).expect("entry").tokens
+        };
+        // A pool bound to the replacement account counts only its own journal.
+        assert_eq!(counted(Some(current)), 30);
+        assert_eq!(counted(Some(predecessor)), 700);
+        // A pool bound to no registered account keeps its whole journal.
+        assert_eq!(counted(None), 735);
+    }
+
+    #[test]
+    fn rolling_usage_is_sliced_per_event_time() {
+        let (_temp, repo) = repository();
+        let key = pool("rolling", ResetWindow::RollingHours { hours: 5 });
+        let mut ledger = WorkspaceBudgetLedger::open_or_create(&repo).expect("create");
+        for (id, tokens, at) in [
+            ("run/reservation/1", 100, 36_000),
+            ("run/reservation/2", 40, 36_000),
+            ("run/reservation/3", 50, 43_200),
+        ] {
+            ledger
+                .record_completed_pool_consumption(completion(id, key.clone(), tokens, at))
+                .expect("record");
+        }
+        let usage = ledger.pool_usage(&key, 44_000).expect("usage");
+        assert_eq!(usage.tokens, 190);
+        assert_eq!(usage.slices.len(), 2, "one slice per distinct event time");
+        assert_eq!(usage.slices[0].event_unix_seconds, 36_000);
+        assert_eq!(usage.slices[0].tokens, 140);
+        assert_eq!(usage.slices[1].event_unix_seconds, 43_200);
+        assert_eq!(usage.slices[1].tokens, 50);
+        // Many distinct events stay bounded; merging keeps the later time so
+        // consumption is never dropped early and the total is preserved.
+        for index in 0..40_u64 {
+            ledger
+                .record_completed_pool_consumption(completion(
+                    &format!("burst/reservation/{index}"),
+                    key.clone(),
+                    1,
+                    43_300 + index * 7,
+                ))
+                .expect("burst");
+        }
+        let usage = ledger.pool_usage(&key, 44_000).expect("usage");
+        assert!(usage.slices.len() <= MAX_POOL_USAGE_SLICES);
+        assert_eq!(
+            usage.slices.iter().map(|slice| slice.tokens).sum::<u64>(),
+            usage.tokens
+        );
+        assert_eq!(
+            usage.slices.last().map(|slice| slice.event_unix_seconds),
+            Some(43_300 + 39 * 7)
         );
     }
 

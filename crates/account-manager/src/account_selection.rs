@@ -10,6 +10,13 @@
 //! account without a verified observation is ranked as unknown, behind healthy
 //! known accounts. [`SelectionPolicyStore`] persists only non-secret provider
 //! and account identifiers in `selection-policy.json`.
+//!
+//! Lock order (strict, deadlock-free): in-process registry guard → registry
+//! file lock → selection-policy file lock. A launch lease holds the policy
+//! lock (see [`locked_policy_for`]) across its policy check and the lease
+//! acquisition, so a policy write is serialized with every launch lease.
+//! Policy writers take only the policy lock and never acquire the registry
+//! lock while holding it.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -193,6 +200,22 @@ impl SelectionPolicyStore {
     }
 }
 
+/// Read `provider_id`'s effective policy while holding the selection-policy
+/// lock; no policy write lands until the returned guard is dropped. Callers
+/// may already hold the registry lock (registry → policy is the only allowed
+/// order) and must not acquire it while holding the returned guard.
+pub(crate) fn locked_policy_for(
+    data_dir: &Path,
+    provider_id: &str,
+) -> Result<(RegistryFileLock, ProviderSelectionPolicy)> {
+    let path = paths::selection_policy_path(data_dir);
+    let lock = RegistryFileLock::acquire(&path)?;
+    let policy = read_policies(&path)?
+        .remove(provider_id)
+        .unwrap_or_else(|| ProviderSelectionPolicy::auto(provider_id));
+    Ok((lock, policy))
+}
+
 fn read_policies(path: &Path) -> Result<BTreeMap<String, ProviderSelectionPolicy>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -242,6 +265,14 @@ pub enum AccountEligibility {
     Throttled,
     /// Verified utilization is at or above 100% and no overage is available.
     Exhausted,
+    /// Verified utilization reached the operator-configured hard threshold or
+    /// reserve floor. Paid overage never overrides it, and the account is never
+    /// auto-selected.
+    LimitReached,
+    /// A hard threshold or reserve floor is configured but the account has no
+    /// verified, unexpired utilization to check it against. The ceiling cannot
+    /// be enforced, so the account is never auto-selected.
+    LimitUnverifiable,
 }
 
 /// Verified, secret-free usage input for one candidate account.
@@ -262,6 +293,11 @@ pub struct AccountCandidateUsage {
     pub throttled_until: Option<OffsetDateTime>,
     /// Whether usage beyond 100% remains available (paid overage).
     pub has_overage: bool,
+    /// Operator soft threshold: at or above it the account is deprioritized.
+    pub soft_threshold: Option<f64>,
+    /// Effective operator hard ceiling (hard threshold or `1 - reserve floor`):
+    /// at or above it the account is never auto-selected.
+    pub hard_ceiling: Option<f64>,
 }
 
 impl AccountCandidateUsage {
@@ -278,7 +314,16 @@ impl AccountCandidateUsage {
             burn_rate_samples: 0,
             throttled_until: None,
             has_overage: false,
+            soft_threshold: None,
+            hard_ceiling: None,
         }
+    }
+
+    /// Attach operator limits (verified-utilization thresholds only).
+    pub fn with_limits(mut self, limits: &crate::account_limits::AccountLimits) -> Self {
+        self.soft_threshold = limits.soft_threshold;
+        self.hard_ceiling = limits.hard_ceiling();
+        self
     }
 }
 
@@ -459,10 +504,36 @@ pub fn rank_accounts(
             continue;
         }
 
+        if let Some(ceiling) = candidate.hard_ceiling {
+            match utilization {
+                Some(value) if crate::account_limits::widen_utilization(value) >= ceiling => {
+                    ranked.eligibility = AccountEligibility::LimitReached;
+                    blocked.push(ranked);
+                    continue;
+                }
+                // Missing or expired evidence must not leave a hard-limited
+                // account eligible: with a hard ceiling or reserve floor
+                // configured and no verified, unexpired signal, selection fails
+                // closed (`LimitUnverifiable`), never "unenforced".
+                None => {
+                    ranked.eligibility = AccountEligibility::LimitUnverifiable;
+                    blocked.push(ranked);
+                    continue;
+                }
+                Some(_) => {}
+            }
+        }
+        let near_threshold = candidate
+            .soft_threshold
+            .map_or(f64::from(NEAR_EXHAUSTION_UTILIZATION), |soft| {
+                soft.min(f64::from(NEAR_EXHAUSTION_UTILIZATION))
+            });
         ranked.resets_at = effective_reset;
         let tier = match utilization {
             None => Tier::Unknown,
-            Some(value) if value >= NEAR_EXHAUSTION_UTILIZATION => Tier::NearExhaustion,
+            Some(value) if crate::account_limits::widen_utilization(value) >= near_threshold => {
+                Tier::NearExhaustion
+            }
             Some(_) => Tier::Healthy,
         };
         ranked.near_exhaustion = tier == Tier::NearExhaustion;

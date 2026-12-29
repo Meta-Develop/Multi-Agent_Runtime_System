@@ -1240,3 +1240,110 @@ fn antigravity_parent_auditor_review_lens_selection_and_bind_follow_frozen_execu
 
     Ok(())
 }
+
+#[test]
+fn live_review_lens_override_binds_the_resolved_account_across_two_pools() -> Result<()> {
+    live_review_lens_two_pool_binding(true)
+}
+
+#[test]
+fn first_live_review_lens_launch_without_previous_choice_binds_frozen_quota_source() -> Result<()> {
+    live_review_lens_two_pool_binding(false)
+}
+
+fn live_review_lens_two_pool_binding(with_previous_choice: bool) -> Result<()> {
+    use crate::optimizer::ids::RuntimeSlug;
+    use crate::optimizer::quota_pools::{
+        AccountId, EntitlementDescriptor, ExhaustionBehavior, NominalCapacity, PoolKind,
+        PoolReference, QuotaConfig, RateLimits, ResetWindow, QUOTA_CONFIG_VERSION,
+    };
+
+    let _policy = bind_fixture_routing_policy()?;
+    let (_temporary, repo) = crate::supervise::tests::injected_repository();
+    let _binding = bind_multi_runtime_programs(&repo, &[SupervisorRuntime::Antigravity])?;
+
+    let mut plan = bounded_worker_plan()?;
+    let resolution = resolve_for_plan(&mut plan)?;
+    let mut baseline = decision_for(&resolution, AgentRole::Auditor)?.clone();
+
+    let pool = |runtime: &str, account: &str| -> Result<EntitlementDescriptor> {
+        Ok(EntitlementDescriptor {
+            runtime: RuntimeSlug::new(runtime)?,
+            account: AccountId::new(account)?,
+            pool_kind: PoolKind::SubscriptionIncluded,
+            window: ResetWindow::None,
+            nominal_capacity: NominalCapacity::Units(1_000),
+            rate_limits: RateLimits::default(),
+            priority_tier: None,
+            exhaustion_behavior: ExhaustionBehavior::FailClosed,
+            authorized_alternatives: Vec::new(),
+            declared_list_price_microunits: None,
+        })
+    };
+    let config = QuotaConfig {
+        version: QUOTA_CONFIG_VERSION,
+        pools: vec![
+            pool("codex", "primary")?,
+            pool("antigravity", "acct-a")?,
+            pool("antigravity", "acct-b")?,
+        ],
+    };
+    config.validate()?;
+    let mut quota_ledger = RunBudgetLedger::new(RunBudgetLimits::default())?;
+    quota_ledger.attach_quota_config(&repo, "two-pool-lens", &config)?;
+    let context = LiveQuotaSelectionContext {
+        repo: repo.clone(),
+        relative_path: PathBuf::from("config/operator-quota.json"),
+        config,
+    };
+
+    // The launch already resolved (pinned) `acct-a`; `acct-b` is merely
+    // configured, so the lens override must follow the resolved account.
+    let source = PoolReference {
+        runtime: RuntimeSlug::new("antigravity")?,
+        account: AccountId::new("acct-a")?,
+        window: ResetWindow::None,
+    };
+    baseline.normalized_input.quota_source = Some(source);
+    baseline.normalized_input.signals.previous_choice = with_previous_choice.then(|| CandidateKey {
+        runtime: "antigravity".to_string(),
+        account_id: Some("acct-a".to_string()),
+        model: "gemini-4-neon-high".to_string(),
+        effort: SelectorEffort::Xhigh,
+    });
+
+    let lens = crate::review::ReviewLensConfig {
+        id: "two-pool-lens".to_string(),
+        backend: crate::review::ReviewLensBackendConfig::Model {
+            backend_id: "antigravity".to_string(),
+            model: "gemini-4-neon-high".to_string(),
+            model_provider: None,
+            reasoning_effort: Some("xhigh".to_string()),
+        },
+        information_scope: crate::review::ReviewInformationScope::DiffOnly,
+    };
+    let launch_catalog = super::super::assignment_execution::runtime_model_catalog_for_launch(
+        &codex_catalog()?,
+        SupervisorRuntime::Codex,
+        SupervisorRuntime::Antigravity,
+    )?;
+    let selected = super::super::select_authored_review_lens(
+        &lens,
+        "xhigh",
+        SupervisorRuntime::Antigravity,
+        &launch_catalog,
+        &baseline,
+        super::super::ReviewLensAccount::LocalAuth {
+            run_id: "run-two-pool-lens",
+        },
+        SupervisorQuotaSelectionInput {
+            context: Some(&context),
+            ledger: Some(&quota_ledger),
+        },
+    )?;
+    let (_guard, decision) = selected.bind()?;
+    let choice = decision.choice.as_ref().context("bound lens choice")?;
+    assert_eq!(choice.candidate.runtime, "antigravity");
+    assert_eq!(choice.candidate.account_id.as_deref(), Some("acct-a"));
+    Ok(())
+}

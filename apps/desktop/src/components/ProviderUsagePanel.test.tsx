@@ -5,10 +5,12 @@ import ProviderUsagePanel, {
   MultiAccountUsage,
   formatCountdown,
   governingSnapshot,
+  liveWarnings,
   usageBadge,
 } from '@/components/ProviderUsagePanel'
 import * as tauri from '@/lib/tauri'
 import type {
+  AccountUsageDetail,
   ManualResetOverride,
   ProviderAccountUsage,
   QuotaSnapshot,
@@ -125,6 +127,487 @@ describe('usage helpers', () => {
     )
     expect(usageBadge(row('a', 1, { eligibility: 'exhausted' }), true)).toBe(
       'Exhausted',
+    )
+  })
+
+  it('recomputes the badge once the dashboard clock passes a reset boundary', () => {
+    const resets = new Date(Date.now() + HOUR).toISOString()
+    const later = Date.now() + 3 * HOUR
+    const spent = row('spent', 1, {
+      eligibility: 'exhausted',
+      quota: [snapshot('spent', 1, { resetsAt: resets })],
+    })
+    expect(usageBadge(spent, true, Date.now())).toBe('Exhausted')
+    // Every verified window reset: the verdict no longer has a signal behind it.
+    expect(usageBadge(spent, false, later)).toBe('No signal')
+    const gated = row('gated', 1, {
+      eligibility: 'limit-reached',
+      quota: [snapshot('gated', 0.95, { resetsAt: resets })],
+      detail: {
+        windows: [],
+        reservations: [],
+        limits: { hardThreshold: 0.9 },
+        limitState: 'hard_reached',
+        warnings: [],
+      },
+    })
+    // A configured hard ceiling without an unexpired signal fails closed.
+    expect(usageBadge(gated, false, later)).toBe('Limit unverifiable')
+    const cooled = row('cooled', 1, {
+      eligibility: 'throttled',
+      throttledUntil: new Date(Date.now() + HOUR).toISOString(),
+    })
+    expect(usageBadge(cooled, false, Date.now())).toBe('Throttled')
+    expect(usageBadge(cooled, false, later)).toBe('No signal')
+  })
+
+  it('re-derives Limit reached from the windows that are still fresh', () => {
+    const shortReset = new Date(Date.now() + HOUR).toISOString()
+    const weeklyReset = new Date(Date.now() + 72 * HOUR).toISOString()
+    const gatedDetail: AccountUsageDetail = {
+      windows: [],
+      reservations: [],
+      limits: { hardThreshold: 0.9 },
+      limitState: 'hard_reached',
+      warnings: [],
+    }
+    const limited = row('limited', 1, {
+      eligibility: 'limit-reached',
+      nearExhaustion: true,
+      quota: [
+        snapshot('limited', 0.95, { windowLabel: '5h', resetsAt: shortReset }),
+        snapshot('limited', 0.4, {
+          windowLabel: 'weekly',
+          resetsAt: weeklyReset,
+        }),
+      ],
+      detail: gatedDetail,
+    })
+    // While the 5h window that reached the ceiling is live the verdict stands.
+    expect(usageBadge(limited, true, Date.now())).toBe('Limit reached')
+    // After it resets only the 40% weekly window remains: not limited any more.
+    const later = Date.now() + 2 * HOUR
+    expect(usageBadge(limited, true, later)).toBe('Eligible')
+    // A still-fresh window above the ceiling keeps the label.
+    const weeklyHigh = row('weekly-high', 1, {
+      eligibility: 'limit-reached',
+      nearExhaustion: true,
+      quota: [
+        snapshot('weekly-high', 0.95, {
+          windowLabel: '5h',
+          resetsAt: shortReset,
+        }),
+        snapshot('weekly-high', 0.92, {
+          windowLabel: 'weekly',
+          resetsAt: weeklyReset,
+        }),
+      ],
+      detail: gatedDetail,
+    })
+    expect(usageBadge(weeklyHigh, true, later)).toBe('Limit reached')
+  })
+
+  it('evaluates fresh usage against the hard ceiling once a cooldown expired', () => {
+    const detail: AccountUsageDetail = {
+      windows: [],
+      reservations: [],
+      limits: { hardThreshold: 0.9 },
+      limitState: 'hard_reached',
+      warnings: [],
+    }
+    const cooled = (utilization: number, limits = detail) =>
+      row('cooled', 1, {
+        eligibility: 'throttled',
+        throttledUntil: new Date(Date.now() + HOUR).toISOString(),
+        quota: [snapshot('cooled', utilization)],
+        detail: limits,
+      })
+    const later = Date.now() + HOUR + 60_000
+    // Still cooling down: the cooldown wins whatever the usage.
+    expect(usageBadge(cooled(0.95), true, Date.now())).toBe('Throttled')
+    // The cooldown expired but the window (resets in 2h14m) is still fresh at
+    // 95% over a 90% hard ceiling: Limit reached, never Eligible.
+    expect(usageBadge(cooled(0.95), true, later)).toBe('Limit reached')
+    // A fully spent fresh window is Exhausted, a comfortable one Eligible.
+    expect(usageBadge(cooled(1), true, later)).toBe('Exhausted')
+    expect(usageBadge(cooled(0.3), true, later)).toBe('Eligible')
+    // The reserve floor lowers the ceiling the same way (1 - 0.2 = 0.8).
+    const reserved = { ...detail, limits: { reserveFloor: 0.2 } }
+    expect(usageBadge(cooled(0.85, reserved), true, later)).toBe(
+      'Limit reached',
+    )
+    // A ceiling with no fresh signal at all fails closed.
+    const unsignalled = row('cooled', 1, {
+      eligibility: 'throttled',
+      throttledUntil: new Date(Date.now() + HOUR).toISOString(),
+      detail,
+    })
+    expect(usageBadge(unsignalled, false, later)).toBe('Limit unverifiable')
+  })
+
+  it('adds holds to each fresh window before choosing the governing one', () => {
+    const dailyReset = new Date(Date.now() + 20 * HOUR).toISOString()
+    const weeklyReset = new Date(Date.now() + 72 * HOUR).toISOString()
+    const detail: AccountUsageDetail = {
+      windows: [],
+      // A 15-point hold (1,500 basis points) against the weekly window only.
+      reservations: [
+        {
+          reservationId: 'run-1',
+          windowLabel: 'weekly',
+          resetsAt: weeklyReset,
+          unit: 'basis_points',
+          amount: 1_500,
+          reservedAt: new Date(Date.now() - 60_000).toISOString(),
+          expiresAt: new Date(Date.now() + 2 * HOUR).toISOString(),
+        },
+      ],
+      limits: { hardThreshold: 0.9 },
+      limitState: 'within',
+      warnings: [],
+    }
+    const cooled = row('cooled', 1, {
+      eligibility: 'throttled',
+      throttledUntil: new Date(Date.now() + HOUR).toISOString(),
+      quota: [
+        snapshot('cooled', 0.83, {
+          windowLabel: 'daily',
+          resetsAt: dailyReset,
+        }),
+        snapshot('cooled', 0.8, {
+          windowLabel: 'weekly',
+          resetsAt: weeklyReset,
+        }),
+      ],
+      detail,
+    })
+    const later = Date.now() + HOUR + 60_000
+    // Consumption alone says daily (83%) governs and is under the 90% ceiling,
+    // but 80% + the 15-point hold = 95% makes the weekly window the binding one.
+    expect(usageBadge(cooled, true, later)).toBe('Limit reached')
+    // Without the hold the same account is still comfortably eligible.
+    const unheld = {
+      ...cooled,
+      detail: { ...detail, reservations: [] },
+    }
+    expect(usageBadge(unheld, true, later)).toBe('Eligible')
+  })
+
+  it('shows Limit reached for a hold-adjusted window even when the backend says eligible and no cooldown is active', () => {
+    const dailyReset = new Date(Date.now() + 20 * HOUR).toISOString()
+    const weeklyReset = new Date(Date.now() + 72 * HOUR).toISOString()
+    const detail: AccountUsageDetail = {
+      windows: [],
+      // A 15-point hold against the weekly window only.
+      reservations: [
+        {
+          reservationId: 'run-1',
+          windowLabel: 'weekly',
+          resetsAt: weeklyReset,
+          unit: 'basis_points',
+          amount: 1_500,
+          reservedAt: new Date(Date.now() - 60_000).toISOString(),
+          expiresAt: new Date(Date.now() + 2 * HOUR).toISOString(),
+        },
+      ],
+      limits: { hardThreshold: 0.9 },
+      limitState: 'within',
+      warnings: [],
+    }
+    // 83% daily + 80% weekly, 90% hard ceiling, NO cooldown, and a stale
+    // unadjusted backend `eligible` verdict (all windows still fresh).
+    const eligible = row('eligible', 1, {
+      eligibility: 'eligible',
+      throttledUntil: null,
+      quota: [
+        snapshot('eligible', 0.83, {
+          windowLabel: 'daily',
+          resetsAt: dailyReset,
+        }),
+        snapshot('eligible', 0.8, {
+          windowLabel: 'weekly',
+          resetsAt: weeklyReset,
+        }),
+      ],
+      detail,
+    })
+    expect(usageBadge(eligible, true, Date.now())).toBe('Limit reached')
+    // Without the hold the same account stays Eligible.
+    const unheld = { ...eligible, detail: { ...detail, reservations: [] } }
+    expect(usageBadge(unheld, true, Date.now())).toBe('Eligible')
+    // An expired hold no longer counts.
+    const expired = {
+      ...eligible,
+      detail: {
+        ...detail,
+        reservations: [
+          {
+            ...(detail.reservations[0] as (typeof detail.reservations)[number]),
+            expiresAt: new Date(Date.now() - 1_000).toISOString(),
+          },
+        ],
+      },
+    }
+    expect(usageBadge(expired, true, Date.now())).toBe('Eligible')
+  })
+
+  it('returns from Limit reached to Eligible once the only hold has expired', () => {
+    const dailyReset = new Date(Date.now() + 20 * HOUR).toISOString()
+    const weeklyReset = new Date(Date.now() + 72 * HOUR).toISOString()
+    const detail: AccountUsageDetail = {
+      windows: [],
+      // The 15-point weekly hold that pushed 80% to 95% has now expired.
+      reservations: [
+        {
+          reservationId: 'run-1',
+          windowLabel: 'weekly',
+          resetsAt: weeklyReset,
+          unit: 'basis_points',
+          amount: 1_500,
+          reservedAt: new Date(Date.now() - 2 * HOUR).toISOString(),
+          expiresAt: new Date(Date.now() - 1_000).toISOString(),
+        },
+      ],
+      limits: { hardThreshold: 0.9 },
+      limitState: 'within',
+      // The backend's hard-limit warning was derived at 95% while the hold was
+      // active; it must not outlive the hold.
+      warnings: [
+        {
+          providerId: 'codex-cli',
+          accountId: 'stale',
+          level: 'hard',
+          windowLabel: 'weekly',
+          resetsAt: weeklyReset,
+          utilization: 0.95,
+          threshold: 0.9,
+          message: 'weekly hard threshold reached at 95%',
+        },
+      ],
+    }
+    // The backend verdict was computed while the hold was active; both windows
+    // are still fresh (83% daily / 80% weekly, 90% ceiling), no cooldown.
+    const stale = row('stale', 1, {
+      eligibility: 'limit-reached',
+      throttledUntil: null,
+      quota: [
+        snapshot('stale', 0.83, { windowLabel: 'daily', resetsAt: dailyReset }),
+        snapshot('stale', 0.8, {
+          windowLabel: 'weekly',
+          resetsAt: weeklyReset,
+        }),
+      ],
+      detail,
+    })
+    expect(usageBadge(stale, true, Date.now())).toBe('Eligible')
+    // The hard-limit warning disappears together with the badge change.
+    expect(liveWarnings(stale, Date.now())).toEqual([])
+    const { unmount } = render(
+      <ProviderUsagePanel
+        usage={usage([stale])}
+        providerName="Codex CLI"
+        busy={false}
+        onPolicyChange={vi.fn()}
+      />,
+    )
+    expect(
+      screen.queryByRole('list', { name: 'Exhaustion warnings' }),
+    ).toBeNull()
+    expect(screen.queryByText(/hard threshold reached/)).toBeNull()
+    unmount()
+    // While the hold is still active the badge stays Limit reached.
+    const active = {
+      ...stale,
+      detail: {
+        ...detail,
+        reservations: [
+          {
+            ...(detail.reservations[0] as (typeof detail.reservations)[number]),
+            expiresAt: new Date(Date.now() + HOUR).toISOString(),
+          },
+        ],
+      },
+    }
+    expect(usageBadge(active, true, Date.now())).toBe('Limit reached')
+    // ...and so does its warning (95% against the 90% ceiling).
+    expect(
+      liveWarnings(active, Date.now()).map((entry) => entry.level),
+    ).toEqual(['hard'])
+  })
+
+  it('drops the rate limited warning once its cooldown has expired', () => {
+    const throttledUntil = new Date(Date.now() - 1_000).toISOString()
+    const detail: AccountUsageDetail = {
+      windows: [],
+      reservations: [],
+      limits: null,
+      limitState: 'unconfigured',
+      warnings: [
+        {
+          providerId: 'codex-cli',
+          accountId: 'cooled',
+          level: 'throttled',
+          windowLabel: null,
+          resetsAt: null,
+          utilization: null,
+          threshold: null,
+          message: `codex-cli account \`cooled\`: rate limited, retry after ${throttledUntil}`,
+        },
+      ],
+    }
+    const cooled = row('cooled', 1, {
+      eligibility: 'throttled',
+      throttledUntil,
+      quota: [snapshot('cooled', 0.2)],
+      detail,
+    })
+    expect(usageBadge(cooled, true, Date.now())).toBe('Eligible')
+    expect(liveWarnings(cooled, Date.now())).toEqual([])
+    const { unmount } = render(
+      <ProviderUsagePanel
+        usage={usage([cooled])}
+        providerName="Codex CLI"
+        busy={false}
+        onPolicyChange={vi.fn()}
+      />,
+    )
+    expect(screen.queryByText(/rate limited/)).toBeNull()
+    unmount()
+    // While the cooldown is still running the warning stays.
+    const active = {
+      ...cooled,
+      throttledUntil: new Date(Date.now() + HOUR).toISOString(),
+    }
+    expect(usageBadge(active, true, Date.now())).toBe('Throttled')
+    expect(
+      liveWarnings(active, Date.now()).map((entry) => entry.level),
+    ).toEqual(['throttled'])
+  })
+
+  it('drops an unlabeled hard warning when only a labeled window is still fresh', () => {
+    const detail: AccountUsageDetail = {
+      windows: [],
+      reservations: [],
+      limits: { hardThreshold: 0.9 },
+      limitState: 'hard_reached',
+      warnings: [
+        {
+          providerId: 'codex-cli',
+          accountId: 'mixed',
+          level: 'hard',
+          windowLabel: null,
+          resetsAt: null,
+          utilization: 0.95,
+          threshold: 0.9,
+          message: 'hard threshold reached at 95%',
+        },
+      ],
+    }
+    const mixed = row('mixed', 1, {
+      eligibility: 'limit-reached',
+      quota: [
+        // Expired, unlabeled 95% snapshot.
+        snapshot('mixed', 0.95, {
+          windowLabel: null,
+          resetsAt: null,
+          capturedAt: new Date(Date.now() - 20 * 60_000).toISOString(),
+        }),
+        // Fresh, labeled 20% snapshot far below the 90% ceiling.
+        snapshot('mixed', 0.2, { windowLabel: '5h', resetsAt: null }),
+      ],
+      detail,
+    })
+    expect(usageBadge(mixed, true, Date.now())).toBe('Eligible')
+    expect(liveWarnings(mixed, Date.now())).toEqual([])
+  })
+
+  it('drops an unlabeled hard warning when a fresh unlabeled window is below the ceiling', () => {
+    const detail: AccountUsageDetail = {
+      windows: [],
+      reservations: [],
+      limits: { hardThreshold: 0.9 },
+      limitState: 'hard_reached',
+      warnings: [
+        {
+          providerId: 'codex-cli',
+          accountId: 'unlabeled',
+          level: 'hard',
+          windowLabel: null,
+          resetsAt: null,
+          utilization: 0.95,
+          threshold: 0.9,
+          message: 'hard threshold reached at 95%',
+        },
+      ],
+    }
+    const unlabeled = row('unlabeled', 1, {
+      eligibility: 'limit-reached',
+      quota: [
+        // Expired, unlabeled 95% snapshot.
+        snapshot('unlabeled', 0.95, {
+          windowLabel: null,
+          resetsAt: null,
+          capturedAt: new Date(Date.now() - 20 * 60_000).toISOString(),
+        }),
+        // Fresh, unlabeled 20% snapshot far below the 90% ceiling.
+        snapshot('unlabeled', 0.2, { windowLabel: null, resetsAt: null }),
+      ],
+      detail,
+    })
+    expect(usageBadge(unlabeled, true, Date.now())).toBe('Eligible')
+    expect(liveWarnings(unlabeled, Date.now())).toEqual([])
+  })
+
+  it('drops a hard-limit warning whose reset-less snapshot has expired', () => {
+    const detail: AccountUsageDetail = {
+      windows: [],
+      reservations: [],
+      limits: { hardThreshold: 0.9 },
+      limitState: 'hard_reached',
+      warnings: [
+        {
+          providerId: 'codex-cli',
+          accountId: 'aged',
+          level: 'hard',
+          windowLabel: '5h',
+          resetsAt: null,
+          utilization: 0.95,
+          threshold: 0.9,
+          message: '5h hard threshold reached at 95%',
+        },
+      ],
+    }
+    // No reset time and captured 20 minutes ago: past the 15-minute freshness
+    // window, so the verified signal has expired.
+    const aged = row('aged', 1, {
+      eligibility: 'limit-reached',
+      quota: [
+        snapshot('aged', 0.95, {
+          resetsAt: null,
+          capturedAt: new Date(Date.now() - 20 * 60_000).toISOString(),
+        }),
+      ],
+      detail,
+    })
+    expect(usageBadge(aged, true, Date.now())).toBe('Limit unverifiable')
+    expect(liveWarnings(aged, Date.now())).toEqual([])
+    const { unmount } = render(
+      <ProviderUsagePanel
+        usage={usage([aged])}
+        providerName="Codex CLI"
+        busy={false}
+        onPolicyChange={vi.fn()}
+      />,
+    )
+    expect(screen.queryByText(/hard threshold reached/)).toBeNull()
+    unmount()
+    // A still-fresh snapshot keeps the warning.
+    const fresh = {
+      ...aged,
+      quota: [snapshot('aged', 0.95, { resetsAt: null })],
+    }
+    expect(liveWarnings(fresh, Date.now()).map((entry) => entry.level)).toEqual(
+      ['hard'],
     )
   })
 

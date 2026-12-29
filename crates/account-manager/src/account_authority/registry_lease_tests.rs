@@ -234,3 +234,154 @@ fn unknown_lease_state_refuses_selection_and_material_mutations() {
         assert_eq!(fs::read(registry.metadata_path()).unwrap(), before);
     }
 }
+
+fn launch_binding(
+    registry: &StoredAccountRegistry,
+    account_id: &str,
+    selection_revision: u64,
+) -> SelectedAccountBinding {
+    let account = registry.complete(PROVIDER, account_id).unwrap();
+    SelectedAccountBinding {
+        provider_id: PROVIDER.to_owned(),
+        account_id: account.id,
+        account_incarnation: account.account_incarnation,
+        selection_revision,
+    }
+}
+
+#[test]
+fn launch_lease_admits_a_multi_account_auto_winner_with_no_default_selected() {
+    let directory = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(directory.path().join("accounts.json"));
+    let store = Store::default();
+    add(&registry, &store, "work");
+    add(&registry, &store, "other");
+    assert!(registry.selected_binding(PROVIDER).unwrap().is_none());
+    let revision = registry.selection_revision(PROVIDER).unwrap();
+    let frozen = launch_binding(&registry, "other", revision);
+    let (lease, account) = registry.acquire_launch_use_snapshot(&frozen).unwrap();
+    assert_eq!(account.id, "other");
+    assert!(
+        registry.selected_binding(PROVIDER).unwrap().is_none(),
+        "the launch must not promote the frozen winner"
+    );
+    assert_eq!(registry.selection_revision(PROVIDER).unwrap(), revision);
+    drop(lease);
+    // The strict selected-account route still refuses a registry with no default.
+    assert!(matches!(
+        registry.acquire_selected_use(&frozen),
+        Err(Error::NoSelectedAccount(_))
+    ));
+}
+
+#[test]
+fn launch_lease_refuses_a_revision_that_changed_before_the_lease_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(directory.path().join("accounts.json"));
+    let store = Store::default();
+    add(&registry, &store, "work");
+    add(&registry, &store, "other");
+    let selected = registry
+        .select_complete_revision(PROVIDER, "work", None)
+        .unwrap();
+    let frozen = launch_binding(&registry, "other", selected.selection_revision);
+    // A concurrent selection change between freeze and launch bumps the
+    // revision; the same lock acquisition that would take the lease refuses.
+    registry
+        .select_complete_revision(PROVIDER, "work", Some(selected.selection_revision))
+        .unwrap();
+    assert!(matches!(
+        registry.acquire_launch_use(&frozen),
+        Err(Error::StaleSelection { .. })
+    ));
+    // A replaced incarnation is refused even at the current revision.
+    let mut replaced = launch_binding(
+        &registry,
+        "other",
+        registry.selection_revision(PROVIDER).unwrap(),
+    );
+    replaced.account_incarnation.push_str("-replaced");
+    assert!(matches!(
+        registry.acquire_launch_use(&replaced),
+        Err(Error::StaleAccount { .. })
+    ));
+}
+
+#[test]
+fn launch_lease_keeps_pinned_and_single_account_routes_strict() {
+    let directory = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(directory.path().join("accounts.json"));
+    let store = Store::default();
+    add(&registry, &store, "work");
+    let only = registry
+        .select_complete_revision(PROVIDER, "work", None)
+        .unwrap();
+    drop(registry.acquire_launch_use(&only).unwrap());
+    add(&registry, &store, "other");
+    let revision = registry.selection_revision(PROVIDER).unwrap();
+    let sibling = launch_binding(&registry, "other", revision);
+    assert!(registry.acquire_launch_use(&sibling).is_ok());
+    crate::account_selection::SelectionPolicyStore::load(directory.path())
+        .unwrap()
+        .set_pinned(PROVIDER, "work")
+        .unwrap();
+    assert!(
+        registry.acquire_launch_use(&sibling).is_err(),
+        "a Pinned provider never leases an unselected sibling"
+    );
+    assert!(registry.acquire_launch_use(&only).is_ok());
+}
+
+#[test]
+fn launch_lease_refuses_the_exact_selected_account_when_a_pin_names_another() {
+    let directory = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(directory.path().join("accounts.json"));
+    let store = Store::default();
+    add(&registry, &store, "work");
+    add(&registry, &store, "other");
+    let selected = registry
+        .select_complete_revision(PROVIDER, "work", None)
+        .unwrap();
+    crate::account_selection::SelectionPolicyStore::load(directory.path())
+        .unwrap()
+        .set_pinned(PROVIDER, "other")
+        .unwrap();
+    assert!(
+        registry.acquire_launch_use(&selected).is_err(),
+        "the exact-selected fast path still honors an active pin"
+    );
+    crate::account_selection::SelectionPolicyStore::load(directory.path())
+        .unwrap()
+        .set_pinned(PROVIDER, "work")
+        .unwrap();
+    assert!(registry.acquire_launch_use(&selected).is_ok());
+}
+
+#[test]
+fn policy_writes_wait_for_the_launch_policy_lock() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir().unwrap();
+    // A launch lease holds this guard from its policy check through the lease.
+    let (guard, policy) =
+        crate::account_selection::locked_policy_for(directory.path(), PROVIDER).unwrap();
+    assert_eq!(
+        policy.mode,
+        crate::account_selection::AccountSelectionMode::Auto
+    );
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let pinned = crate::account_selection::SelectionPolicyStore::load(directory.path())
+                .and_then(|mut store| store.set_pinned(PROVIDER, "work"));
+            done_tx.send(pinned.is_ok()).unwrap();
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a pin must not land while a launch holds the policy lock"
+        );
+        drop(guard);
+        assert!(done_rx.recv_timeout(Duration::from_secs(10)).unwrap());
+    });
+}

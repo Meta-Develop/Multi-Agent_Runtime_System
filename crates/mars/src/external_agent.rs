@@ -624,6 +624,44 @@ fn selected_merge_account_matches(
     }
 }
 
+impl ExternalAgentCommand {
+    /// Account id of the CAM credential binding this command launches with,
+    /// including the managed-home binding Vibe and Antigravity launch from.
+    /// `None` for local-auth, unmanaged and non-CAM runtimes, which carry no
+    /// account claim for a selected candidate to contradict.
+    pub(crate) fn credential_account_id(&self) -> Option<&str> {
+        match self.invocation {
+            ExternalAgentInvocation::CodexSupervisor | ExternalAgentInvocation::CodexConsultant => {
+                match &self.codex_run_account_binding {
+                    Some(CodexRunAccountBinding::Selected(binding)) => Some(&binding.account_id),
+                    _ => None,
+                }
+            }
+            ExternalAgentInvocation::Grok => self
+                .grok_run_account_binding
+                .as_ref()
+                .map(|binding| binding.account_id.as_str()),
+            ExternalAgentInvocation::Cursor => self
+                .cursor_run_account_binding
+                .as_ref()
+                .map(|binding| binding.account_id.as_str()),
+            ExternalAgentInvocation::ClaudeCode => self
+                .claude_run_account_binding
+                .as_ref()
+                .map(|binding| binding.account_id.as_str()),
+            ExternalAgentInvocation::GeminiCli => self
+                .gemini_run_account_binding
+                .as_ref()
+                .map(|binding| binding.account_id.as_str()),
+            ExternalAgentInvocation::Vibe | ExternalAgentInvocation::Antigravity => self
+                .managed_home_run_account_binding
+                .as_ref()
+                .map(|binding| binding.account_id.as_str()),
+            _ => None,
+        }
+    }
+}
+
 fn selected_merge_live_account_matches(command: &ExternalAgentCommand) -> bool {
     let Some(identity) = command.agent_lifecycle.as_ref() else {
         return false;
@@ -2408,6 +2446,104 @@ impl ExternalAgentCommand {
             return Err("live token grant launch binding changed".to_string());
         }
         Ok(Some(&bound.grant))
+    }
+
+    /// The managed account this launch runs under, whatever its runtime: the
+    /// account the launch itself froze, never an account inferred from a quota
+    /// pool. A launch without a selected managed account is `LocalAuth`
+    /// (explicitly unmanaged) or `Unspecified`.
+    pub(crate) fn budget_account_identity(&self) -> crate::supervise_budget::BudgetAccountIdentity {
+        use crate::supervise_budget::BudgetAccountIdentity as Identity;
+        let selected = |authority: Option<&str>,
+                        provider: &str,
+                        account: &str,
+                        incarnation: &str,
+                        revision: u64| Identity::Selected {
+            authority_id: authority.unwrap_or_default().to_owned(),
+            provider_id: provider.to_owned(),
+            account_id: account.to_owned(),
+            account_incarnation: incarnation.to_owned(),
+            selection_revision: revision,
+        };
+        match self.invocation {
+            ExternalAgentInvocation::CodexSupervisor | ExternalAgentInvocation::CodexConsultant => {
+                match &self.codex_run_account_binding {
+                    Some(CodexRunAccountBinding::Selected(binding)) => selected(
+                        Some(&binding.authority_id),
+                        &binding.provider_id,
+                        &binding.account_id,
+                        &binding.account_incarnation,
+                        binding.selection_revision,
+                    ),
+                    Some(CodexRunAccountBinding::LocalAuth) => Identity::LocalAuth,
+                    Some(CodexRunAccountBinding::Missing) | None => Identity::Unspecified,
+                }
+            }
+            ExternalAgentInvocation::Grok => {
+                self.grok_run_account_binding
+                    .as_ref()
+                    .map_or(Identity::Unspecified, |binding| {
+                        selected(
+                            binding.authority_id.as_deref(),
+                            &binding.provider_id,
+                            &binding.account_id,
+                            &binding.account_incarnation,
+                            binding.selection_revision,
+                        )
+                    })
+            }
+            ExternalAgentInvocation::Cursor => {
+                self.cursor_run_account_binding
+                    .as_ref()
+                    .map_or(Identity::Unspecified, |binding| {
+                        selected(
+                            binding.authority_id.as_deref(),
+                            &binding.provider_id,
+                            &binding.account_id,
+                            &binding.account_incarnation,
+                            binding.selection_revision,
+                        )
+                    })
+            }
+            ExternalAgentInvocation::ClaudeCode | ExternalAgentInvocation::ClaudeConsultant => self
+                .claude_run_account_binding
+                .as_ref()
+                .map_or(Identity::Unspecified, |binding| {
+                    selected(
+                        binding.authority_id.as_deref(),
+                        &binding.provider_id,
+                        &binding.account_id,
+                        &binding.account_incarnation,
+                        binding.selection_revision,
+                    )
+                }),
+            ExternalAgentInvocation::GeminiCli => {
+                self.gemini_run_account_binding
+                    .as_ref()
+                    .map_or(Identity::Unspecified, |binding| {
+                        selected(
+                            binding.authority_id.as_deref(),
+                            &binding.provider_id,
+                            &binding.account_id,
+                            &binding.account_incarnation,
+                            binding.selection_revision,
+                        )
+                    })
+            }
+            ExternalAgentInvocation::Vibe | ExternalAgentInvocation::Antigravity => self
+                .managed_home_run_account_binding
+                .as_ref()
+                .map_or(Identity::Unspecified, |binding| {
+                    selected(
+                        binding.authority_id.as_deref(),
+                        &binding.provider_id,
+                        &binding.account_id,
+                        &binding.account_incarnation,
+                        binding.selection_revision,
+                    )
+                }),
+            ExternalAgentInvocation::DeepSeek => Identity::Unspecified,
+        }
     }
 
     pub(crate) fn live_budget_invocation(

@@ -295,7 +295,31 @@ pub struct RuntimePoolState {
     #[serde(default)]
     pub observation_source: Option<ConsumptionSource>,
     pub admission_provenance: String,
+    /// Admission is closed by an operator hard threshold or reserve floor (not
+    /// by entitlement exhaustion). A limit-closed configured source pool is
+    /// unavailable for routing exactly like an exhausted one: it may only fall
+    /// back to its own authorized alternatives and never lets ordinary
+    /// selection move spend to an unauthorized pool. Omitted when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub limit_closed: bool,
+    /// The pool crossed its operator soft threshold but remains open: among
+    /// otherwise equal pools it ranks below one that is still within limits.
+    /// Omitted when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub soft_reached: bool,
     pub failover_provenance: Option<String>,
+}
+
+impl RuntimePoolState {
+    /// The configured source can no longer take new work, either because its
+    /// entitlement is exhausted or because an operator limit closed it.
+    pub fn source_unavailable(&self) -> bool {
+        self.exhausted || self.limit_closed
+    }
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 const fn default_true() -> bool {

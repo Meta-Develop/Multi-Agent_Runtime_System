@@ -347,3 +347,30 @@ fn managed_home_bindings_are_isolated_per_run_and_provider() {
     );
     assert!(managed_home_run_account_binding(VIBE_CLI_PROVIDER_ID, run_a).is_some());
 }
+
+#[test]
+fn credential_account_id_reports_the_managed_home_account() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let binding = |provider: &str| FrozenManagedHomeSelectedBinding {
+        authority_socket: None,
+        authority_id: Some("authority".to_string()),
+        provider_id: provider.to_string(),
+        account_id: "play".to_string(),
+        account_incarnation: "incarnation".to_string(),
+        selection_revision: 1,
+        managed_home: None,
+    };
+    for (invocation, provider) in [
+        (ExternalAgentInvocation::Vibe, VIBE_CLI_PROVIDER_ID),
+        (
+            ExternalAgentInvocation::Antigravity,
+            ANTIGRAVITY_CLI_PROVIDER_ID,
+        ),
+    ] {
+        let unbound = command(invocation, temp.path());
+        assert_eq!(unbound.credential_account_id(), None);
+        let bound = unbound.with_managed_home_run_account_binding(Some(binding(provider)));
+        assert_eq!(bound.credential_account_id(), Some("play"));
+    }
+    Ok(())
+}

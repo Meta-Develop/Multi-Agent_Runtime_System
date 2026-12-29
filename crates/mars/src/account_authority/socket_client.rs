@@ -142,6 +142,52 @@ pub(crate) fn authority_id_via_authority_socket(configured: &Path) -> Result<Str
     required_string_field(&wire_result(response, "authority.describe")?, "authorityId")
 }
 
+/// Pre-lease revalidation of a frozen launch against a configured authority
+/// socket: the socket authority must be the one the run froze, and a present
+/// default selection must still admit the frozen account (the selected binding
+/// exactly, or a sibling leased in place at the unchanged selection revision).
+/// A provider with no default is left to the atomic registry launch lease,
+/// which validates the revision, policy, complete-account count and exact
+/// incarnation under the lock that takes the lease.
+#[cfg(target_os = "linux")]
+pub(crate) fn revalidate_frozen_launch_via_socket(
+    configured: &Path,
+    frozen: &SelectedAccountBinding,
+    frozen_authority_id: Option<&str>,
+) -> Result<()> {
+    let provider = frozen.provider_id.as_str();
+    let expected = frozen_authority_id.ok_or_else(|| {
+        anyhow!("frozen `{provider}` selection is missing authority identity for the configured CAM socket")
+    })?;
+    let authority_id = authority_id_via_authority_socket(configured).with_context(|| {
+        format!("failed to revalidate Coding Agent Manager `{provider}` authority socket")
+    })?;
+    if authority_id != expected {
+        return Err(anyhow!(
+            "Coding Agent Manager `{provider}` authority identity does not match the frozen authority"
+        ));
+    }
+    let current = selected_binding_via_authority_socket(configured, provider).with_context(|| {
+        format!("failed to revalidate Coding Agent Manager `{provider}` selection via authority socket")
+    })?;
+    if let Some((authority_id, _)) = &current {
+        if authority_id != expected {
+            return Err(anyhow!(
+                "Coding Agent Manager `{provider}` authority identity does not match the frozen authority"
+            ));
+        }
+    }
+    if !super::auto_selection::launch_admits_current_selection(
+        current.as_ref().map(|(_, binding)| binding),
+        frozen,
+    ) {
+        return Err(anyhow!(
+            "Coding Agent Manager `{provider}` selection changed after observation"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn connect_authority_socket(configured: &Path) -> Result<AuthoritySocketClient> {
     let path = resolve_socket_path(configured).with_context(|| {
@@ -241,15 +287,47 @@ impl AuthoritySocketClient {
 #[cfg(target_os = "linux")]
 fn wire_result(response: AuthorityResponse, operation: &str) -> Result<Value> {
     if let Some(error) = response.error {
-        return Err(anyhow!(
-            "CAM authority `{operation}` failed with {}: {}",
-            error_code_label(error.code),
-            error.message
-        ));
+        return Err(anyhow::Error::new(AuthorityWireError {
+            code: error.code,
+            message: format!(
+                "CAM authority `{operation}` failed with {}: {}",
+                error_code_label(error.code),
+                error.message
+            ),
+        }));
     }
     response
         .result
         .ok_or_else(|| anyhow!("CAM authority `{operation}` response missing result"))
+}
+
+/// A protocol error the authority itself returned, keeping its closed code so
+/// callers classify it without parsing the message.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct AuthorityWireError {
+    code: ErrorCode,
+    message: String,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for AuthorityWireError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::error::Error for AuthorityWireError {}
+
+/// The closed protocol error code an authority socket returned anywhere in
+/// `error`'s chain; `None` for transport, decoding or local failures.
+#[cfg(target_os = "linux")]
+pub(crate) fn authority_error_code(error: &anyhow::Error) -> Option<ErrorCode> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<AuthorityWireError>())
+        .map(|wire| wire.code)
 }
 
 #[cfg(target_os = "linux")]

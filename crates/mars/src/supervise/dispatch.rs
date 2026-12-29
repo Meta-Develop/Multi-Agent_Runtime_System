@@ -41,6 +41,10 @@ pub(super) fn reserve_dispatch_budget_cancellable<'a>(
     cancellation: &ProcessCancellation,
 ) -> Result<DispatchBudgetAdmission<'a>> {
     let (role, runtime) = role_runtime;
+    // The ONE authoritative launch-account check, ahead of any reservation, for
+    // every policy-bound real launch that reaches the shared dispatch boundary:
+    // direct assignments, nested Workers and parent review lenses alike.
+    validate_policy_bound_launch_account(role, runtime, command)?;
     if ledger.has_depth_budget()?
         && runtime != SupervisorRuntime::Fake
         && (!super::selection_bridge::depth_budget_runtime_supported(role, Some(runtime))
@@ -136,6 +140,20 @@ pub(super) fn reserve_dispatch_budget_cancellable<'a>(
                     return Err(error.into());
                 }
             }
+            // The runtime and the launch's own managed account are known here for
+            // every dispatch (not only the Codex Workers that bind an account
+            // later): the launch account must be the one the runtime's pool is
+            // bound to, and the proposed spend is held against that pool's
+            // durable ceiling before launch.
+            if let Err(error) = ledger.hold_runtime_pool_at_admission(
+                reservation.id,
+                runtime_name(runtime),
+                reservation.tokens,
+                &command.budget_account_identity(),
+            ) {
+                ledger.release(reservation.id)?;
+                return Err(error).context("account ceiling refused the dispatch before launch");
+            }
             // SSH admits shared allowance only at a new launch, after recovery.
             if executor.ssh_target().is_none() {
                 if let Err(error) = ledger
@@ -158,6 +176,48 @@ pub(super) fn reserve_dispatch_budget_cancellable<'a>(
         }
         BudgetAdmission::Refused { refusal, .. } => Ok(DispatchBudgetAdmission::Refused(refusal)),
     }
+}
+
+/// A selected candidate that names an account must launch on exactly that
+/// account: the command's credential binding (`Option<&str>`) is compared with
+/// the role's sealed selector authorization before any budget reservation. An
+/// unnamed (sole-account or local-auth) candidate admits any binding, and
+/// launches with no frozen routing policy or on the `Fake` runtime are not
+/// policy-bound.
+pub(super) fn validate_policy_bound_launch_account(
+    role: AgentRole,
+    runtime: SupervisorRuntime,
+    command: &ExternalAgentCommand,
+) -> Result<()> {
+    validate_launch_account_when_bound(
+        role,
+        runtime,
+        command,
+        crate::selection::routing_policy::current_routing_policy().is_some(),
+    )
+}
+
+fn validate_launch_account_when_bound(
+    role: AgentRole,
+    runtime: SupervisorRuntime,
+    command: &ExternalAgentCommand,
+    policy_bound: bool,
+) -> Result<()> {
+    if runtime == SupervisorRuntime::Fake || !policy_bound {
+        return Ok(());
+    }
+    crate::selection::routing_policy::validate_selected_launch_account(
+        role.as_str(),
+        runtime.as_str(),
+        command.credential_account_id(),
+    )
+    .with_context(|| {
+        format!(
+            "launch account refused at the dispatch boundary for role '{}' on '{}'",
+            role.as_str(),
+            runtime.as_str()
+        )
+    })
 }
 
 pub(super) fn external_dispatch_may_have_started(
@@ -290,5 +350,88 @@ pub(super) fn semantic_resolution_finding(
             assignment.id
         ),
         paths: assignment.assigned_paths.clone(),
+    }
+}
+
+#[cfg(test)]
+mod launch_account_boundary_tests {
+    use super::*;
+    use crate::account_authority::FrozenGrokSelectedBinding;
+    use crate::external_agent::ExternalAgentInvocation;
+    use crate::selection::routing_policy::{
+        captured_selected_authorizations, install_selected_authorizations,
+    };
+    use crate::selection::{CandidateKey, ReasoningEffort};
+
+    fn grok_command(account: Option<&str>) -> ExternalAgentCommand {
+        let mut command = ExternalAgentCommand::codex(
+            "/usr/local/bin/agent",
+            "/tmp",
+            "/tmp/prompt.md",
+            "/tmp/events.jsonl",
+            "/tmp/last-message.raw",
+            Duration::from_secs(10),
+        );
+        command.invocation = ExternalAgentInvocation::Grok;
+        command.with_grok_run_account_binding(account.map(|account| FrozenGrokSelectedBinding {
+            authority_socket: None,
+            authority_id: Some("authority".to_string()),
+            provider_id: "grok-cli".to_string(),
+            account_id: account.to_string(),
+            account_incarnation: "incarnation".to_string(),
+            selection_revision: 1,
+        }))
+    }
+
+    fn authorize(role: AgentRole, account: Option<&str>) {
+        install_selected_authorizations(BTreeMap::from([(
+            role.as_str().to_string(),
+            CandidateKey {
+                runtime: SupervisorRuntime::Grok.as_str().to_string(),
+                account_id: account.map(str::to_string),
+                model: "model".to_string(),
+                effort: ReasoningEffort::High,
+            },
+        )]));
+    }
+
+    #[test]
+    fn nested_worker_and_parent_lens_launch_accounts_are_checked_at_the_shared_boundary(
+    ) -> Result<()> {
+        let previous = captured_selected_authorizations();
+        // Nested Workers reserve as `worker`, parent review lenses as `auditor`:
+        // both reach this one boundary with the credential binding they took.
+        for role in [AgentRole::Worker, AgentRole::Auditor] {
+            authorize(role, Some("acct-b"));
+            let sibling = grok_command(Some("acct-a"));
+            let error =
+                validate_launch_account_when_bound(role, SupervisorRuntime::Grok, &sibling, true)
+                    .expect_err("a sibling's credentials must be refused before reservation");
+            assert!(format!("{error:#}").contains("differs from the launch credential binding"));
+            let unbound = grok_command(None);
+            assert!(validate_launch_account_when_bound(
+                role,
+                SupervisorRuntime::Grok,
+                &unbound,
+                true
+            )
+            .is_err());
+            validate_launch_account_when_bound(
+                role,
+                SupervisorRuntime::Grok,
+                &grok_command(Some("acct-b")),
+                true,
+            )?;
+            // An unnamed candidate keeps admitting any binding.
+            authorize(role, None);
+            validate_launch_account_when_bound(role, SupervisorRuntime::Grok, &sibling, true)?;
+            validate_launch_account_when_bound(role, SupervisorRuntime::Grok, &unbound, true)?;
+            // Unbound policies and the fake runtime are not policy-bound launches.
+            authorize(role, Some("acct-b"));
+            validate_launch_account_when_bound(role, SupervisorRuntime::Grok, &sibling, false)?;
+            validate_launch_account_when_bound(role, SupervisorRuntime::Fake, &sibling, true)?;
+        }
+        install_selected_authorizations(previous);
+        Ok(())
     }
 }

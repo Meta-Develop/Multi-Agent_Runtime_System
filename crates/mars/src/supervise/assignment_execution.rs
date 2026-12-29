@@ -4130,6 +4130,10 @@ fn prepare_child_attempt_with_purpose<'a>(
         options.run_id.as_str(),
         &assignment.id,
     );
+    // The selector authorizes an account together with runtime/model/effort;
+    // the credential binding the command just took from the run is checked
+    // against that account by the shared dispatch boundary
+    // (`validate_policy_bound_launch_account`) before any reservation or spawn.
     command = command.with_agent_parent(journal_parent_id);
     command = bind_supervisor_machine_global_staging_cleanup(command, options)?;
     command =
@@ -9015,11 +9019,16 @@ fn prepare_parent_auditor<'a>(
             )?;
             // Observe without rewriting the run's frozen identity. Selection below
             // rejects removal, incarnation/revision drift, stale models and access loss.
+            // Re-observe the run's exact frozen account, never the provider's
+            // current default, which may be a sibling of the frozen winner.
             let observation = expected_binding
                 .as_ref()
-                .map(|_| {
-                    super::scheduler::account_observation_for_launch_runtime(launch_runtime, None)?
-                        .context("parent review selected account observation disappeared")
+                .map(|binding| {
+                    super::scheduler::account_observation_for_frozen_binding(
+                        launch_runtime,
+                        options.run_id.as_str(),
+                        binding,
+                    )
                 })
                 .transpose()?;
             let account_binding = expected_binding.as_ref().map(Into::into);
@@ -24197,6 +24206,8 @@ done
                 observation_revision: "weekly-handoff-fixture".to_owned(),
                 observation_source: Some(ConsumptionSource::LocalObserved),
                 admission_provenance: "weekly-handoff-fixture".to_owned(),
+                limit_closed: false,
+                soft_reached: false,
                 failover_provenance: None,
             };
 

@@ -10,6 +10,8 @@ mod test_support;
 
 pub mod account_admission;
 pub(crate) mod account_authority;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod account_usage_sink;
 pub mod active_session_gate;
 pub mod agent;
 pub mod agent_lifecycle;
