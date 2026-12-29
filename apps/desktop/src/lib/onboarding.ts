@@ -1,4 +1,4 @@
-import type { ProviderDescriptor } from '@/types'
+import type { DependencyStatus, ProviderDescriptor } from '@/types'
 
 export type HostPlatform = 'macos' | 'windows' | 'linux'
 
@@ -185,13 +185,6 @@ const PROVIDER_GUIDES: Record<string, ProviderOnboardingGuide> = {
     cliLoginCommand: 'gemini',
     note: 'Personal Google Account OAuth for Gemini CLI is deprecated; use Antigravity CLI (`agy`) for personal plans, or GEMINI_API_KEY / Google Cloud Enterprise with Gemini CLI.',
   },
-  antigravity: {
-    providerId: 'antigravity',
-    cliInstallCommand:
-      'curl -fsSL https://antigravity.google/cli/install.sh | bash',
-    cliLoginCommand: 'agy login --no-browser',
-    note: 'Recommended Google CLI for personal Google AI Pro/Ultra and Workspace plans. In-app GUI OAuth is not yet registered for Antigravity.',
-  },
   'antigravity-cli': {
     providerId: 'antigravity-cli',
     cliInstallCommand:
@@ -248,4 +241,19 @@ export function supportsGuiOAuth(
 
 export function macosGuestCliCommand(cliLoginCommand: string): string {
   return `limactl shell --workdir / mars-linux -- ${cliLoginCommand}`
+}
+
+export function missingAutoInstallable(
+  dependencies: readonly DependencyStatus[],
+): DependencyStatus[] {
+  return dependencies.filter(
+    (dependency) => !dependency.installed && dependency.canAutoInstall,
+  )
+}
+
+export function findDependency(
+  dependencies: readonly DependencyStatus[],
+  id: string,
+): DependencyStatus | undefined {
+  return dependencies.find((dependency) => dependency.id === id)
 }
