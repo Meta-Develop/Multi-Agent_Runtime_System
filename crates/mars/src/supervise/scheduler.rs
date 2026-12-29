@@ -360,6 +360,8 @@ pub(super) fn release_assignment_resources_after_completion(
         || schedule
             .iter()
             .any(|entry| entry.parent_assignment_id.is_some())
+        || plan_validation::plan_dependency_edges(&plan.assignments)
+            .is_ok_and(|edges| !edges.is_empty())
 }
 
 pub(super) fn semantic_preview_intents_for_assignment(
@@ -670,8 +672,33 @@ fn protect_concurrent_coordinator_dispatches(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn protect_concurrent_coordinator_dispatches_with_revisions(
+    ledger: &RunBudgetLedger,
+    plan: &SupervisorPlan,
+    schedule: &[AssignmentScheduleEntry],
+    outcomes: &[Option<AssignmentExecutionOutcome>],
+    pending: BTreeSet<usize>,
+    selected: Vec<usize>,
+    width: usize,
+    plan_revisions: &[super::dynamic_replan::PlanRevision],
+) -> Result<()> {
+    protect_concurrent_coordinator_dispatches_with_revisions_and_edges(
+        ledger,
+        plan,
+        schedule,
+        outcomes,
+        pending,
+        selected,
+        width,
+        plan_revisions,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn protect_concurrent_coordinator_dispatches_with_revisions_and_edges(
     ledger: &RunBudgetLedger,
     plan: &SupervisorPlan,
     schedule: &[AssignmentScheduleEntry],
@@ -680,18 +707,20 @@ fn protect_concurrent_coordinator_dispatches_with_revisions(
     mut selected: Vec<usize>,
     width: usize,
     plan_revisions: &[super::dynamic_replan::PlanRevision],
+    extra_dependency_edges: &[(String, String)],
 ) -> Result<()> {
-    // Follow the actual admission order, revision dependency edges, and
-    // path-conflict check. Only owners that can fill the current slots should
-    // hold headroom against live grants.
+    // Follow the actual admission order, explicit depends_on edges, revision
+    // dependency edges, and path-conflict check. Only owners that can fill the
+    // current slots should hold headroom against live grants.
     while selected.len() < width {
-        let Some(index) = select_ready_nonoverlapping_assignment_with_revisions(
+        let Some(index) = select_ready_nonoverlapping_assignment_with_revisions_and_edges(
             &pending,
             schedule,
             outcomes,
             plan,
             selected.iter().copied(),
             plan_revisions,
+            extra_dependency_edges,
         )?
         else {
             break;
@@ -726,7 +755,7 @@ fn refresh_coordinator_dispatch_budget(
                 .is_none_or(|decisions| decisions[*index].allows_path_claim())
         })
         .collect();
-    protect_concurrent_coordinator_dispatches_with_revisions(
+    protect_concurrent_coordinator_dispatches_with_revisions_and_edges(
         context.budget_ledger,
         context.plan,
         context.assignment_schedule,
@@ -735,12 +764,14 @@ fn refresh_coordinator_dispatch_budget(
         selected.collect(),
         progress.budget_degradation.effective_fan_out,
         &progress.plan_revisions,
+        &progress.plan_dependency_edges,
     )
 }
 
 struct SchedulerProgress<'contract> {
     indexed_outcomes: Vec<Option<AssignmentExecutionOutcome>>,
     plan_revisions: Vec<super::dynamic_replan::PlanRevision>,
+    plan_dependency_edges: Vec<(String, String)>,
     prepared_preclaim_decisions: Option<Vec<PreclaimDecision>>,
     prepared_preclaim_evidence: Option<PreclaimRunEvidence>,
     contract_first: Option<&'contract contract_first::ContractFirst>,
@@ -774,6 +805,7 @@ impl SchedulerProgress<'_> {
         Ok(Self {
             indexed_outcomes: (0..assignment_count).map(|_| None).collect(),
             plan_revisions: Vec::new(),
+            plan_dependency_edges: Vec::new(),
             prepared_preclaim_decisions: None,
             prepared_preclaim_evidence: None,
             contract_first: None,
@@ -2823,9 +2855,11 @@ where
     )
 }
 
-/// Selects the next ready, non-overlapping assignment while also enforcing
-/// explicit `(dependent_id, prerequisite_id)` serialization edges recorded in
+/// Selects the next ready, non-overlapping assignment while enforcing
+/// assignment `depends_on` prerequisites and explicit
+/// `(dependent_id, prerequisite_id)` serialization edges recorded in
 /// O2-authorized [`super::dynamic_replan::PlanRevision`]s.
+#[cfg(test)]
 pub(super) fn select_ready_nonoverlapping_assignment_with_revisions<I>(
     pending: &BTreeSet<usize>,
     assignment_schedule: &[AssignmentScheduleEntry],
@@ -2837,12 +2871,37 @@ pub(super) fn select_ready_nonoverlapping_assignment_with_revisions<I>(
 where
     I: Iterator<Item = usize> + Clone,
 {
+    select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+        pending,
+        assignment_schedule,
+        indexed_outcomes,
+        plan,
+        active_indices,
+        plan_revisions,
+        &[],
+    )
+}
+
+pub(super) fn select_ready_nonoverlapping_assignment_with_revisions_and_edges<I>(
+    pending: &BTreeSet<usize>,
+    assignment_schedule: &[AssignmentScheduleEntry],
+    indexed_outcomes: &[Option<AssignmentExecutionOutcome>],
+    plan: &SupervisorPlan,
+    active_indices: I,
+    plan_revisions: &[super::dynamic_replan::PlanRevision],
+    extra_dependency_edges: &[(String, String)],
+) -> Result<Option<usize>>
+where
+    I: Iterator<Item = usize> + Clone,
+{
     for candidate in pending.iter().copied() {
-        if assignment_admission_state_with_revisions(
+        if assignment_admission_state_with_plan(
             candidate,
+            Some(plan),
             assignment_schedule,
             indexed_outcomes,
             plan_revisions,
+            extra_dependency_edges,
         )? != AssignmentAdmissionState::Ready
         {
             continue;
@@ -2955,12 +3014,13 @@ fn suppress_failed_schedule_descendants(
     progress: &mut SchedulerProgress,
     pending: &mut BTreeSet<usize>,
 ) -> Result<()> {
-    suppress_failed_descendants_and_retire_dispatch_owners(
+    suppress_failed_descendants_and_retire_dispatch_owners_with_edges(
         pending,
         &mut progress.indexed_outcomes,
         context.plan,
         context.assignment_schedule,
         &progress.plan_revisions,
+        &progress.plan_dependency_edges,
         context.budget_ledger,
         |assignment, parent_assignment_id| {
             record_shared_orchestration_event(
@@ -2979,6 +3039,7 @@ fn suppress_failed_schedule_descendants(
     )
 }
 
+#[cfg(test)]
 fn suppress_failed_descendants_and_retire_dispatch_owners(
     pending: &mut BTreeSet<usize>,
     outcomes: &mut [Option<AssignmentExecutionOutcome>],
@@ -2988,13 +3049,37 @@ fn suppress_failed_descendants_and_retire_dispatch_owners(
     ledger: &RunBudgetLedger,
     record_suppression: impl FnMut(&OrchestratorAssignment, &str) -> Result<()>,
 ) -> Result<()> {
-    let pending_before_suppress = pending.clone();
-    let mut result = suppress_failed_descendants_with_revisions(
+    suppress_failed_descendants_and_retire_dispatch_owners_with_edges(
         pending,
         outcomes,
         plan,
         schedule,
         plan_revisions,
+        &[],
+        ledger,
+        record_suppression,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn suppress_failed_descendants_and_retire_dispatch_owners_with_edges(
+    pending: &mut BTreeSet<usize>,
+    outcomes: &mut [Option<AssignmentExecutionOutcome>],
+    plan: &SupervisorPlan,
+    schedule: &[AssignmentScheduleEntry],
+    plan_revisions: &[super::dynamic_replan::PlanRevision],
+    extra_dependency_edges: &[(String, String)],
+    ledger: &RunBudgetLedger,
+    record_suppression: impl FnMut(&OrchestratorAssignment, &str) -> Result<()>,
+) -> Result<()> {
+    let pending_before_suppress = pending.clone();
+    let mut result = suppress_failed_descendants_with_revisions_and_edges(
+        pending,
+        outcomes,
+        plan,
+        schedule,
+        plan_revisions,
+        extra_dependency_edges,
         record_suppression,
     );
     for &suppressed_index in pending_before_suppress.difference(pending) {
@@ -3091,13 +3176,14 @@ fn run_serial_assignment_schedule_with_gate(
             }
             break;
         }
-        let next = select_ready_nonoverlapping_assignment_with_revisions(
+        let next = select_ready_nonoverlapping_assignment_with_revisions_and_edges(
             &pending,
             context.assignment_schedule,
             &progress.indexed_outcomes,
             context.plan,
             std::iter::empty(),
             &progress.plan_revisions,
+            &progress.plan_dependency_edges,
         )?;
         let Some(index) = next else {
             bail!("supervisor scheduler could not select a hierarchy-ready pending assignment");
@@ -3684,13 +3770,14 @@ fn run_concurrent_assignment_schedule_for_pending(
                         stop_scheduling = true;
                         break;
                     }
-                    let next = select_ready_nonoverlapping_assignment_with_revisions(
+                    let next = select_ready_nonoverlapping_assignment_with_revisions_and_edges(
                         &pending,
                         context.assignment_schedule,
                         &progress.indexed_outcomes,
                         context.plan,
                         active.keys().copied(),
                         &progress.plan_revisions,
+                        &progress.plan_dependency_edges,
                     )?;
                     let Some(index) = next else {
                         break;
@@ -12479,6 +12566,8 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             .with_assignment_metadata(&assignment_metadata),
     );
     progress.contract_first = contract.as_deref();
+    progress.plan_dependency_edges =
+        plan_validation::collect_plan_value_dependency_edges(&archived_plan)?;
     // Mark prior completed Wave 0 assignments as already completed so dependency
     // edges referencing Wave 0 prerequisites evaluate as Ready without re-running them.
     let prior_reports_by_id: BTreeMap<&str, &OrchestratorReviewReport> = paused_state
@@ -20456,6 +20545,157 @@ mod run_scoped_replan_scheduler_tests {
         )
         .expect_err("missing plan-revision prerequisite must fail closed");
         assert!(format!("{err:#}").contains("missing plan-revision prerequisite"));
+        Ok(())
+    }
+
+    #[test]
+    fn scheduler_admission_enforces_depends_on_order_and_resume() -> Result<()> {
+        let planner_note = |id: &str, path: &str, deps: &[&str]| -> String {
+            let contract = serde_json::json!({
+                "verification_contract": {
+                    "kind": "post_work_verification",
+                    "contract": {
+                        "paths": [path],
+                        "execution_assignment": {
+                            "id": id,
+                            "phase": "execution",
+                            "role": "worker",
+                            "role_category": "non_delegating_terminal_worker",
+                            "task_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                        },
+                        "planner": {
+                            "run_id": "wave-run",
+                            "new_files": [path],
+                            "depends_on": deps,
+                            "assignment_set_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                            "tag": ""
+                        }
+                    }
+                }
+            });
+            format!("mars-preclaim-v1:{contract}")
+        };
+        let plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+            "task": "Wave admission test",
+            "assignments": [
+                {
+                    "id": "schema",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/schema.py"],
+                    "notes": planner_note("schema", "src/schema.py", &[])
+                },
+                {
+                    "id": "impl",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/impl.py"],
+                    "notes": planner_note("impl", "src/impl.py", &["schema"])
+                },
+                {
+                    "id": "tests",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["tests/test_impl.py"],
+                    "notes": planner_note("tests", "tests/test_impl.py", &["impl"])
+                }
+            ]
+        }))?;
+        let schedule = vec![
+            AssignmentScheduleEntry {
+                assignment_id: "schema".to_string(),
+                parent_assignment_id: None,
+                depth: 2,
+                flattened_index: 0,
+            },
+            AssignmentScheduleEntry {
+                assignment_id: "impl".to_string(),
+                parent_assignment_id: None,
+                depth: 2,
+                flattened_index: 1,
+            },
+            AssignmentScheduleEntry {
+                assignment_id: "tests".to_string(),
+                parent_assignment_id: None,
+                depth: 2,
+                flattened_index: 2,
+            },
+        ];
+
+        // Fresh run: `impl` and `tests` cannot be admitted before `schema` completes, even when
+        // their paths are completely disjoint and concurrency > 1.
+        let progress = SchedulerProgress::new(3, 4);
+        let mut pending: BTreeSet<usize> = [0, 1, 2].into_iter().collect();
+        let first = select_ready_nonoverlapping_assignment_with_revisions(
+            &pending,
+            &schedule,
+            &progress.indexed_outcomes,
+            &plan,
+            std::iter::empty(),
+            &progress.plan_revisions,
+        )?;
+        assert_eq!(first, Some(0), "only schema may be admitted in wave 0");
+        pending.remove(&0);
+        // While `schema` is active/incomplete, neither `impl` nor `tests` may be admitted.
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions(
+                &pending,
+                &schedule,
+                &progress.indexed_outcomes,
+                &plan,
+                [0].into_iter(),
+                &progress.plan_revisions,
+            )?,
+            None,
+            "impl and tests must remain blocked while schema is active"
+        );
+
+        // Simulate resume after `schema` completed in Wave 0 and run paused before `impl` / `tests`.
+        let mut resumed_progress = SchedulerProgress::new(3, 4);
+        resumed_progress.indexed_outcomes[0] = Some(succeeded_outcome("schema"));
+        let resumed_pending: BTreeSet<usize> = [1, 2].into_iter().collect();
+        let next = select_ready_nonoverlapping_assignment_with_revisions(
+            &resumed_pending,
+            &schedule,
+            &resumed_progress.indexed_outcomes,
+            &plan,
+            std::iter::empty(),
+            &resumed_progress.plan_revisions,
+        )?;
+        assert_eq!(
+            next,
+            Some(1),
+            "impl becomes ready after schema completes on resume"
+        );
+        let only_tests: BTreeSet<usize> = [2].into_iter().collect();
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions(
+                &only_tests,
+                &schedule,
+                &resumed_progress.indexed_outcomes,
+                &plan,
+                [1].into_iter(),
+                &resumed_progress.plan_revisions,
+            )?,
+            None,
+            "tests must remain blocked until impl completes"
+        );
+        resumed_progress.indexed_outcomes[1] = Some(succeeded_outcome("impl"));
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions(
+                &only_tests,
+                &schedule,
+                &resumed_progress.indexed_outcomes,
+                &plan,
+                std::iter::empty(),
+                &resumed_progress.plan_revisions,
+            )?,
+            Some(2),
+            "tests becomes ready once impl completes"
+        );
         Ok(())
     }
 

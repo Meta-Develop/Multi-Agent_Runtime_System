@@ -514,34 +514,88 @@ pub(super) fn assignment_admission_state(
     assignment_admission_state_with_revisions(index, schedule, indexed_outcomes, &[])
 }
 
+#[cfg(test)]
 pub(super) fn assignment_admission_state_with_revisions(
     index: usize,
     schedule: &[AssignmentScheduleEntry],
     indexed_outcomes: &[Option<AssignmentExecutionOutcome>],
     plan_revisions: &[super::dynamic_replan::PlanRevision],
 ) -> Result<AssignmentAdmissionState> {
+    assignment_admission_state_with_plan(
+        index,
+        None,
+        schedule,
+        indexed_outcomes,
+        plan_revisions,
+        &[],
+    )
+}
+
+pub(super) fn assignment_admission_state_with_plan(
+    index: usize,
+    plan: Option<&SupervisorPlan>,
+    schedule: &[AssignmentScheduleEntry],
+    indexed_outcomes: &[Option<AssignmentExecutionOutcome>],
+    plan_revisions: &[super::dynamic_replan::PlanRevision],
+    extra_dependency_edges: &[(String, String)],
+) -> Result<AssignmentAdmissionState> {
     let entry = schedule
         .get(index)
         .context("assignment admission referenced an index outside the validated schedule")?;
     let mut waiting = false;
-    if let Some(parent_assignment_id) = entry.parent_assignment_id.as_deref() {
-        let parent_index = schedule
-            .iter()
-            .position(|candidate| candidate.assignment_id == parent_assignment_id)
-            .with_context(|| {
-                format!(
-                    "assignment '{}' references missing parent '{}'",
-                    entry.assignment_id, parent_assignment_id
-                )
-            })?;
-        match indexed_outcomes.get(parent_index).and_then(Option::as_ref) {
-            None => waiting = true,
-            Some(outcome) if assignment_outcome_succeeded(outcome) => {}
-            Some(_) => {
-                return Ok(AssignmentAdmissionState::Suppressed {
-                    parent_assignment_id: parent_assignment_id.to_string(),
-                });
+    let mut check_prerequisite =
+        |prereq_id: &str, kind: &str| -> Result<Option<AssignmentAdmissionState>> {
+            let prereq_index = schedule
+                .iter()
+                .position(|candidate| candidate.assignment_id == prereq_id)
+                .with_context(|| {
+                    format!(
+                        "assignment '{}' references missing {kind} '{}'",
+                        entry.assignment_id, prereq_id
+                    )
+                })?;
+            match indexed_outcomes.get(prereq_index).and_then(Option::as_ref) {
+                None => {
+                    waiting = true;
+                    Ok(None)
+                }
+                Some(outcome) if assignment_outcome_succeeded(outcome) => Ok(None),
+                Some(_) => Ok(Some(AssignmentAdmissionState::Suppressed {
+                    parent_assignment_id: prereq_id.to_string(),
+                })),
             }
+        };
+
+    if let Some(parent_assignment_id) = entry.parent_assignment_id.as_deref() {
+        if let Some(suppressed) = check_prerequisite(parent_assignment_id, "parent")? {
+            return Ok(suppressed);
+        }
+    }
+    if let Some(plan) = plan {
+        if let Some(assignment) = plan
+            .assignments
+            .get(index)
+            .filter(|assignment| assignment.id == entry.assignment_id)
+            .or_else(|| {
+                plan.assignments
+                    .iter()
+                    .find(|assignment| assignment.id == entry.assignment_id)
+            })
+        {
+            for prereq_id in plan_validation::assignment_depends_on(assignment)? {
+                if let Some(suppressed) = check_prerequisite(&prereq_id, "depends_on prerequisite")?
+                {
+                    return Ok(suppressed);
+                }
+            }
+        }
+    }
+    for (_, prereq_id) in extra_dependency_edges
+        .iter()
+        .filter(|(dep, _)| dep == &entry.assignment_id)
+    {
+        if let Some(suppressed) = check_prerequisite(prereq_id, "depends_on prerequisite")? {
+            return Ok(suppressed);
         }
     }
     for (_, prereq_id) in plan_revisions
@@ -549,23 +603,8 @@ pub(super) fn assignment_admission_state_with_revisions(
         .flat_map(|rev| rev.added_dependency_edges.iter())
         .filter(|(dep, _)| dep == &entry.assignment_id)
     {
-        let prereq_index = schedule
-            .iter()
-            .position(|candidate| candidate.assignment_id == *prereq_id)
-            .with_context(|| {
-                format!(
-                    "assignment '{}' references missing plan-revision prerequisite '{}'",
-                    entry.assignment_id, prereq_id
-                )
-            })?;
-        match indexed_outcomes.get(prereq_index).and_then(Option::as_ref) {
-            None => waiting = true,
-            Some(outcome) if assignment_outcome_succeeded(outcome) => {}
-            Some(_) => {
-                return Ok(AssignmentAdmissionState::Suppressed {
-                    parent_assignment_id: prereq_id.clone(),
-                });
-            }
+        if let Some(suppressed) = check_prerequisite(prereq_id, "plan-revision prerequisite")? {
+            return Ok(suppressed);
         }
     }
     if waiting {
@@ -593,12 +632,33 @@ pub(super) fn suppressed_descendant_outcome(
     }
 }
 
+#[cfg(test)]
 pub(super) fn suppress_failed_descendants_with_revisions(
     pending: &mut BTreeSet<usize>,
     indexed_outcomes: &mut [Option<AssignmentExecutionOutcome>],
     plan: &SupervisorPlan,
     schedule: &[AssignmentScheduleEntry],
     plan_revisions: &[super::dynamic_replan::PlanRevision],
+    record_suppression: impl FnMut(&OrchestratorAssignment, &str) -> Result<()>,
+) -> Result<()> {
+    suppress_failed_descendants_with_revisions_and_edges(
+        pending,
+        indexed_outcomes,
+        plan,
+        schedule,
+        plan_revisions,
+        &[],
+        record_suppression,
+    )
+}
+
+pub(super) fn suppress_failed_descendants_with_revisions_and_edges(
+    pending: &mut BTreeSet<usize>,
+    indexed_outcomes: &mut [Option<AssignmentExecutionOutcome>],
+    plan: &SupervisorPlan,
+    schedule: &[AssignmentScheduleEntry],
+    plan_revisions: &[super::dynamic_replan::PlanRevision],
+    extra_dependency_edges: &[(String, String)],
     mut record_suppression: impl FnMut(&OrchestratorAssignment, &str) -> Result<()>,
 ) -> Result<()> {
     loop {
@@ -606,11 +666,13 @@ pub(super) fn suppress_failed_descendants_with_revisions(
         for index in pending.iter().copied() {
             if let AssignmentAdmissionState::Suppressed {
                 parent_assignment_id,
-            } = assignment_admission_state_with_revisions(
+            } = assignment_admission_state_with_plan(
                 index,
+                Some(plan),
                 schedule,
                 indexed_outcomes,
                 plan_revisions,
+                extra_dependency_edges,
             )? {
                 suppressed = Some((index, parent_assignment_id));
                 break;
@@ -719,4 +781,258 @@ pub(super) fn record_assignment_spawn_failure(
         "failed to spawn supervisor assignment '{assignment_id}' thread: {error}"
     )));
     Ok(())
+}
+
+#[cfg(test)]
+mod depends_on_admission_tests {
+    use super::*;
+
+    fn planner_depends_on_note(id: &str, path: &str, depends_on: &[&str]) -> String {
+        let contract = serde_json::json!({
+            "verification_contract": {
+                "kind": "post_work_verification",
+                "contract": {
+                    "paths": [path],
+                    "execution_assignment": {
+                        "id": id,
+                        "phase": "execution",
+                        "role": "worker",
+                        "role_category": "non_delegating_terminal_worker",
+                        "task_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                    },
+                    "planner": {
+                        "run_id": "dep-wave-run",
+                        "new_files": [path],
+                        "depends_on": depends_on,
+                        "assignment_set_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                        "tag": ""
+                    }
+                }
+            }
+        });
+        format!("mars-preclaim-v1:{contract}")
+    }
+
+    fn wave_plan_and_schedule() -> Result<(SupervisorPlan, Vec<AssignmentScheduleEntry>)> {
+        let plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+            "task": "Dependency wave admission test",
+            "assignments": [
+                {
+                    "id": "schema",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/schema.py"],
+                    "notes": planner_depends_on_note("schema", "src/schema.py", &[])
+                },
+                {
+                    "id": "impl",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/impl.py"],
+                    "notes": planner_depends_on_note("impl", "src/impl.py", &["schema"])
+                },
+                {
+                    "id": "tests",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["tests/test_impl.py"],
+                    "notes": planner_depends_on_note("tests", "tests/test_impl.py", &["impl"])
+                }
+            ]
+        }))?;
+        let schedule = vec![
+            AssignmentScheduleEntry {
+                assignment_id: "schema".to_string(),
+                parent_assignment_id: None,
+                depth: 2,
+                flattened_index: 0,
+            },
+            AssignmentScheduleEntry {
+                assignment_id: "impl".to_string(),
+                parent_assignment_id: None,
+                depth: 2,
+                flattened_index: 1,
+            },
+            AssignmentScheduleEntry {
+                assignment_id: "tests".to_string(),
+                parent_assignment_id: None,
+                depth: 2,
+                flattened_index: 2,
+            },
+        ];
+        Ok((plan, schedule))
+    }
+
+    fn accepted_outcome(id: &str) -> AssignmentExecutionOutcome {
+        AssignmentExecutionOutcome {
+            report: Some(OrchestratorReviewReport {
+                id: id.to_string(),
+                role: AgentRole::Worker,
+                assigned_paths: Vec::new(),
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                claim_token: None,
+                semantic_intent_token: None,
+                commands_run: Vec::new(),
+                environment_failures: Vec::new(),
+                files_changed: Vec::new(),
+                validation_results: Vec::new(),
+                findings: Vec::new(),
+                escalation_proposals: Vec::new(),
+                field_guide_entries: Vec::new(),
+                worker_reports: Vec::new(),
+                audit_reports: Vec::new(),
+                review_lens_aggregate: None,
+                decomposition_completions: Vec::new(),
+                licensed_breakage_review: None,
+                generated_follow_up_tasks: Vec::new(),
+                gate_denials: Vec::new(),
+                gate_correction_outcomes: Vec::new(),
+                accepted: true,
+                rejected: false,
+                status: ReviewStatus::Succeeded,
+                remaining_risk: String::new(),
+                next_safe_action: String::new(),
+            }),
+            ..AssignmentExecutionOutcome::default()
+        }
+    }
+
+    #[test]
+    fn depends_on_wave_admission_orders_schema_impl_tests_and_suppresses_on_failure() -> Result<()>
+    {
+        let (plan, schedule) = wave_plan_and_schedule()?;
+        let mut outcomes: Vec<Option<AssignmentExecutionOutcome>> = vec![None, None, None];
+
+        // Wave 0: only `schema` is Ready; `impl` and `tests` must wait.
+        assert_eq!(
+            assignment_admission_state_with_plan(0, Some(&plan), &schedule, &outcomes, &[], &[])?,
+            AssignmentAdmissionState::Ready
+        );
+        assert_eq!(
+            assignment_admission_state_with_plan(1, Some(&plan), &schedule, &outcomes, &[], &[])?,
+            AssignmentAdmissionState::Waiting
+        );
+        assert_eq!(
+            assignment_admission_state_with_plan(2, Some(&plan), &schedule, &outcomes, &[], &[])?,
+            AssignmentAdmissionState::Waiting
+        );
+
+        // Once `schema` succeeds (including restored across resume), `impl` becomes Ready while `tests` stays Waiting.
+        outcomes[0] = Some(accepted_outcome("schema"));
+        assert_eq!(
+            assignment_admission_state_with_plan(1, Some(&plan), &schedule, &outcomes, &[], &[])?,
+            AssignmentAdmissionState::Ready
+        );
+        assert_eq!(
+            assignment_admission_state_with_plan(2, Some(&plan), &schedule, &outcomes, &[], &[])?,
+            AssignmentAdmissionState::Waiting
+        );
+
+        // Once `impl` succeeds, `tests` becomes Ready.
+        outcomes[1] = Some(accepted_outcome("impl"));
+        assert_eq!(
+            assignment_admission_state_with_plan(2, Some(&plan), &schedule, &outcomes, &[], &[])?,
+            AssignmentAdmissionState::Ready
+        );
+
+        // If `schema` fails/rejects, `impl` and `tests` are transitively suppressed without deadlock.
+        let mut failed_outcomes: Vec<Option<AssignmentExecutionOutcome>> = vec![None, None, None];
+        let mut rejected_schema = accepted_outcome("schema");
+        if let Some(report) = rejected_schema.report.as_mut() {
+            report.accepted = false;
+            report.rejected = true;
+            report.status = ReviewStatus::Rejected;
+        }
+        failed_outcomes[0] = Some(rejected_schema);
+        let mut pending: BTreeSet<usize> = [1, 2].into_iter().collect();
+        let mut suppressed_pairs = Vec::new();
+        suppress_failed_descendants_with_revisions(
+            &mut pending,
+            &mut failed_outcomes,
+            &plan,
+            &schedule,
+            &[],
+            |assignment, prereq| {
+                suppressed_pairs.push((assignment.id.clone(), prereq.to_string()));
+                Ok(())
+            },
+        )?;
+        assert!(pending.is_empty());
+        assert_eq!(
+            suppressed_pairs,
+            vec![
+                ("impl".to_string(), "schema".to_string()),
+                ("tests".to_string(), "impl".to_string()),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn depends_on_extra_edges_enforce_resumed_order_and_fail_closed_on_missing_prereq() -> Result<()>
+    {
+        let (mut plan, schedule) = wave_plan_and_schedule()?;
+        // Strip planner notes to simulate hand-written/archived depends_on edges restored on resume.
+        for assignment in &mut plan.assignments {
+            assignment.notes = None;
+        }
+        let archived_edges = vec![
+            ("impl".to_string(), "schema".to_string()),
+            ("tests".to_string(), "impl".to_string()),
+        ];
+        // Resume snapshot where `schema` already succeeded in Wave 0.
+        let mut outcomes: Vec<Option<AssignmentExecutionOutcome>> =
+            vec![Some(accepted_outcome("schema")), None, None];
+        assert_eq!(
+            assignment_admission_state_with_plan(
+                1,
+                Some(&plan),
+                &schedule,
+                &outcomes,
+                &[],
+                &archived_edges,
+            )?,
+            AssignmentAdmissionState::Ready
+        );
+        assert_eq!(
+            assignment_admission_state_with_plan(
+                2,
+                Some(&plan),
+                &schedule,
+                &outcomes,
+                &[],
+                &archived_edges,
+            )?,
+            AssignmentAdmissionState::Waiting
+        );
+        outcomes[1] = Some(accepted_outcome("impl"));
+        assert_eq!(
+            assignment_admission_state_with_plan(
+                2,
+                Some(&plan),
+                &schedule,
+                &outcomes,
+                &[],
+                &archived_edges,
+            )?,
+            AssignmentAdmissionState::Ready
+        );
+
+        let dangling = vec![("impl".to_string(), "nonexistent".to_string())];
+        let err = assignment_admission_state_with_plan(
+            1,
+            Some(&plan),
+            &schedule,
+            &outcomes,
+            &[],
+            &dangling,
+        )
+        .expect_err("missing depends_on prerequisite must fail closed");
+        assert!(format!("{err:#}").contains("missing depends_on prerequisite"));
+        Ok(())
+    }
 }

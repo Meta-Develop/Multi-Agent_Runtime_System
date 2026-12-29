@@ -300,8 +300,14 @@ deterministic planning fail-closed.
   `schema` -> `implementation` -> `tests`). MARS topologically orders sibling
   stages, validates global acyclicity (rejecting cycles, self-dependencies,
   ancestor/descendant edges, and unknown IDs fail-closed), signs `depends_on`
-  into `post_work_verification` planner contracts, and emits `dependency_waves`
-  in the normalized plan document.
+  into `post_work_verification` planner contracts, enforces prerequisite
+  completion at scheduler admission (including across resume), and emits
+  `dependency_waves` in the normalized plan document. Dependency waves control
+  **admission order across isolated primary-HEAD worktrees** (each admitted
+  assignment still executes in its own isolated worktree branched from the
+  run's primary `HEAD`, not as chained unmerged worktree overlays; use
+  `contract_first` when downstream implementation lanes need a frozen upstream
+  tree commit as their base).
 - **Depth-3 Python `semantic_modules` restoration**: Python-containing non-Rust
   scopes (`.py`/`.pyi`, including companion docs/config such as `.md`/`.toml`)
   preserve explicit `py::`/`python::` language tags and tag unprefixed Python

@@ -362,6 +362,61 @@ fn resolve_supervise_machine_global_binding(
     }
 }
 
+fn resolve_plan_live_planner_machine_global_binding(
+    default_machine_global: bool,
+    config: Option<PathBuf>,
+    runtime_root_id: Option<String>,
+) -> Result<(PathBuf, String)> {
+    if default_machine_global {
+        return resolve_literal_machine_global_defaults().context(
+            "cannot resolve --default-machine-global. Run mars machine-global init on Linux to create a missing config",
+        );
+    }
+    match (config, runtime_root_id) {
+        (Some(config), Some(runtime_root_id)) => Ok((config, runtime_root_id)),
+        (None, None) => bail!(
+            "mars plan --from-goal --live-planner requires --machine-global-config and \
+             --machine-global-runtime-root-id, or use --default-machine-global after \
+             mars machine-global init"
+        ),
+        (None, Some(_)) => bail!(
+            "missing --machine-global-config; supply --machine-global-config and \
+             --machine-global-runtime-root-id together, or use --default-machine-global"
+        ),
+        (Some(_), None) => bail!(
+            "missing --machine-global-runtime-root-id; supply --machine-global-config and \
+             --machine-global-runtime-root-id together, or use --default-machine-global"
+        ),
+    }
+}
+
+fn resolve_live_planner_runtime_bin<'a>(
+    planner_runtime: Option<supervise::SupervisorRuntime>,
+    primary_runtime: Option<supervise::SupervisorRuntime>,
+    runtime_bin: Option<&'a Path>,
+    additional_runtime_bins: &'a [(supervise::SupervisorRuntime, PathBuf)],
+) -> Option<&'a Path> {
+    let effective = planner_runtime.unwrap_or(supervise::SupervisorRuntime::Codex);
+    if effective == supervise::SupervisorRuntime::Codex {
+        if primary_runtime.is_none() || primary_runtime == Some(supervise::SupervisorRuntime::Codex)
+        {
+            runtime_bin
+        } else {
+            additional_runtime_bins
+                .iter()
+                .find(|(runtime, _)| *runtime == supervise::SupervisorRuntime::Codex)
+                .map(|(_, path)| path.as_path())
+        }
+    } else if primary_runtime == Some(effective) {
+        runtime_bin
+    } else {
+        additional_runtime_bins
+            .iter()
+            .find(|(runtime, _)| *runtime == effective)
+            .map(|(_, path)| path.as_path())
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn physical_xdg_machine_global_config_path() -> Result<PathBuf> {
     crate::machine_global::repository_state_config_path()
@@ -2711,171 +2766,11 @@ fn run_supervise_command(
             )
         }
         SuperviseSubcommand::Plan(args) => {
-            let PlanSuperviseArgs {
-                task_file,
-                from_goal,
-                shard_preview,
-                live_planner,
-                live_planner_runtime,
-                live_planner_max_refinement_rounds,
-                runtime_bin,
-                repo,
-                objective_profile,
-                machine_global_config,
-                machine_global_runtime_root_id,
-                worktree_root,
-                json,
-            } = args;
-            if shard_preview && from_goal.is_none() {
-                bail!("--shard-preview requires --from-goal");
+            let json = args.json;
+            match execute_supervise_plan(args, plan_selection)? {
+                SupervisePlanOutput::Rendered(plan) => print_query_report(&*plan, json),
+                SupervisePlanOutput::AlreadyPrinted => Ok(()),
             }
-            let max_refinement_rounds = live_planner_max_refinement_rounds
-                .unwrap_or(supervise::live_planner::DEFAULT_MAX_REFINEMENT_ROUNDS);
-            if max_refinement_rounds > supervise::live_planner::MAX_REFINEMENT_ROUNDS {
-                return emit_supervisor_plan_error(
-                    anyhow::anyhow!(
-                        "--live-planner-max-refinement-rounds {} exceeds maximum {}",
-                        max_refinement_rounds,
-                        supervise::live_planner::MAX_REFINEMENT_ROUNDS
-                    ),
-                    json,
-                );
-            }
-            if let Some(runtime) = live_planner_runtime {
-                if !supervise::live_planner::is_supported_live_planner_runtime(runtime) {
-                    return emit_supervisor_plan_error(
-                        anyhow::anyhow!(
-                            "--live-planner-runtime '{}' is unsupported; use codex, claude-code, gemini-cli, or antigravity",
-                            runtime.as_str()
-                        ),
-                        json,
-                    );
-                }
-            }
-            let mut _live_planner_guard = None;
-            let (checked_plan, mut plan) = match (task_file, from_goal) {
-                (Some(task_file), None) => {
-                    match supervise::supervisor_plan_and_document_from_task_file(&repo, task_file) {
-                        Ok(loaded) => loaded,
-                        Err(error) => return emit_supervisor_plan_error(error, json),
-                    }
-                }
-                (None, Some(goal_file)) => {
-                    let goal_spec = read_supervise_goal_file(&goal_file)?;
-                    if shard_preview {
-                        return match crate::sharding::preview(&repo, &goal_spec) {
-                            Ok(preview) => print_query_report(&preview, json),
-                            Err(error) => emit_supervisor_plan_error(error, json),
-                        };
-                    }
-                    if live_planner {
-                        let discovered_repo = match artifacts::discover_repo_root(&repo) {
-                            Ok(root) => root,
-                            Err(error) => return emit_supervisor_plan_error(error, json),
-                        };
-                        let plan_run_id = match supervise::live_planner::generated_plan_run_id() {
-                            Ok(id) => id,
-                            Err(error) => return emit_supervisor_plan_error(error, json),
-                        };
-                        let codex_bin = runtime_bin.unwrap_or_else(|| PathBuf::from("codex"));
-                        let retention_config = machine_global_config
-                            .clone()
-                            .unwrap_or_else(|| discovered_repo.join("mars-machine-global.json"));
-                        let retention_root_id = machine_global_runtime_root_id
-                            .clone()
-                            .unwrap_or_else(|| "runtime".to_string());
-                        use supervise::live_planner::LivePlannerOutcome;
-                        match supervise::live_planner::plan_and_bind(
-                            &supervise::live_planner::LivePlannerLaunch {
-                                repo: &discovered_repo,
-                                run_id: &plan_run_id,
-                                goal: &goal_spec,
-                                runtime: live_planner_runtime,
-                                codex_bin: &codex_bin,
-                                budget_overrides: supervise::RunBudgetLimits::default(),
-                                budget_max_duration_seconds: None,
-                                rolling_quota: None,
-                                machine_global_retention: MachineGlobalRetentionBinding {
-                                    config: retention_config,
-                                    root_id: retention_root_id,
-                                    owner: "mars-plan".to_string(),
-                                    correction_correlation_id: plan_run_id.as_str().to_string(),
-                                },
-                                max_refinement_rounds,
-                            },
-                        ) {
-                            Ok(LivePlannerOutcome::Deterministic) => {}
-                            Ok(LivePlannerOutcome::Planned(guard)) => {
-                                _live_planner_guard = Some(guard);
-                            }
-                            Ok(LivePlannerOutcome::NeedsOwner(question)) => {
-                                return report_needs_owner(&plan_run_id, &question, json);
-                            }
-                            Err(error) => return emit_supervisor_plan_error(error, json),
-                        }
-                    }
-                    match supervise::supervisor_plan_and_document_from_goal_spec(
-                        &repo, "", &goal_spec,
-                    ) {
-                        Ok(loaded) => loaded,
-                        Err(error) => return emit_supervisor_plan_error(error, json),
-                    }
-                }
-                _ => bail!(
-                    "supervise plan requires exactly one positional TASK_FILE or --from-goal <FILE>"
-                ),
-            };
-            // Command entry only. Parse and validate stay independent of these
-            // conditions so sniff, queue reopen, and other loaders do not.
-            let discovered = match artifacts::discover_repo_root(&repo) {
-                Ok(root) => root,
-                Err(error) => return emit_supervisor_plan_error(error, json),
-            };
-            let check_worktree_root = || -> Result<()> {
-                let repository = crate::git_repository::open(&discovered)?;
-                let worktree_root = WorktreeManager::resolve_supervisor_root(
-                    &repository,
-                    plan_selection,
-                    worktree_root.as_deref(),
-                )?;
-                if let Some(selection) =
-                    plan_selection.filter(|selection| selection.root().is_some())
-                {
-                    let writable = supervise::supervisor_plan_has_writable_roles(&checked_plan);
-                    crate::repository_state::inspect_supervisor_plan_selection(
-                        &repository,
-                        Some(selection),
-                        writable,
-                        worktree_root.as_ref(),
-                    )?;
-                    if let Some(worktree_root) = worktree_root.as_ref().filter(|_| writable) {
-                        inspect_supervisor_plan_worktree_separation(
-                            selection,
-                            machine_global_runtime_root_id.as_deref(),
-                            worktree_root,
-                        )?;
-                    }
-                }
-                Ok(())
-            };
-            if let Err(error) = check_worktree_root() {
-                return emit_supervisor_plan_error(error, json);
-            }
-            if let Err(error) = supervise::refuse_writable_plan_static_repository_conditions(
-                &checked_plan,
-                &discovered,
-            ) {
-                return emit_supervisor_plan_error(error, json);
-            }
-            if let Some(objective_profile) = objective_profile {
-                plan.as_object_mut()
-                    .context("normalized supervisor plan must be a JSON object")?
-                    .insert(
-                        "objective_profile".to_string(),
-                        serde_json::Value::String(objective_profile),
-                    );
-            }
-            print_query_report(&plan, json)
         }
         SuperviseSubcommand::Run(args) => {
             #[cfg(target_os = "linux")]
@@ -3130,6 +3025,13 @@ fn run_supervise_command(
             }
             // Both launch routes below lower the goal to this bound plan.
             use supervise::live_planner::LivePlannerOutcome;
+            let planner_runtime = args.live_planner_runtime.or(args.runtime);
+            let planner_runtime_bin = resolve_live_planner_runtime_bin(
+                planner_runtime,
+                args.runtime,
+                args.runtime_bin.as_deref(),
+                &additional_runtime_bins,
+            );
             let live_planner = match goal_spec
                 .as_deref()
                 .filter(|_| args.live_planner && !resume_existing)
@@ -3139,8 +3041,9 @@ fn run_supervise_command(
                         repo: &resolved_repo,
                         run_id: &resolved_run_id,
                         goal,
-                        runtime: args.live_planner_runtime.or(args.runtime),
-                        codex_bin: args.runtime_bin.as_deref().unwrap_or(&args.codex_bin),
+                        runtime: planner_runtime,
+                        codex_bin: &args.codex_bin,
+                        runtime_bin: planner_runtime_bin,
                         budget_overrides,
                         budget_max_duration_seconds,
                         rolling_quota,
@@ -3703,6 +3606,215 @@ fn run_supervise_command(
 
 /// End a run whose goal needs an owner decision. This always fails, because no
 /// work was done; `--json` also prints the question as one JSON object.
+enum SupervisePlanOutput {
+    Rendered(Box<supervise::SupervisorPlanDocument>),
+    AlreadyPrinted,
+}
+
+fn execute_supervise_plan(
+    args: PlanSuperviseArgs,
+    plan_selection: Option<&RepositoryStateSelection>,
+) -> Result<SupervisePlanOutput> {
+    let PlanSuperviseArgs {
+        task_file,
+        from_goal,
+        shard_preview,
+        live_planner,
+        live_planner_runtime,
+        live_planner_max_refinement_rounds,
+        runtime_bin,
+        repo,
+        objective_profile,
+        default_machine_global,
+        machine_global_config,
+        machine_global_runtime_root_id,
+        worktree_root,
+        json,
+    } = args;
+    if shard_preview && from_goal.is_none() {
+        bail!("--shard-preview requires --from-goal");
+    }
+    let max_refinement_rounds = live_planner_max_refinement_rounds
+        .unwrap_or(supervise::live_planner::DEFAULT_MAX_REFINEMENT_ROUNDS);
+    if max_refinement_rounds > supervise::live_planner::MAX_REFINEMENT_ROUNDS {
+        emit_supervisor_plan_error(
+            anyhow::anyhow!(
+                "--live-planner-max-refinement-rounds {} exceeds maximum {}",
+                max_refinement_rounds,
+                supervise::live_planner::MAX_REFINEMENT_ROUNDS
+            ),
+            json,
+        )?;
+        unreachable!("emit_supervisor_plan_error always returns Err");
+    }
+    if let Some(runtime) = live_planner_runtime {
+        if !supervise::live_planner::is_supported_live_planner_runtime(runtime) {
+            emit_supervisor_plan_error(
+                anyhow::anyhow!(
+                    "--live-planner-runtime '{}' is unsupported; use codex, claude-code, gemini-cli, or antigravity",
+                    runtime.as_str()
+                ),
+                json,
+            )?;
+            unreachable!("emit_supervisor_plan_error always returns Err");
+        }
+    }
+    let mut _live_planner_guard = None;
+    let mut resolved_runtime_root_id = machine_global_runtime_root_id.clone();
+    let (checked_plan, mut plan) = match (task_file, from_goal) {
+        (Some(task_file), None) => {
+            match supervise::supervisor_plan_and_document_from_task_file(&repo, task_file) {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    emit_supervisor_plan_error(error, json)?;
+                    unreachable!("emit_supervisor_plan_error always returns Err");
+                }
+            }
+        }
+        (None, Some(goal_file)) => {
+            let goal_spec = read_supervise_goal_file(&goal_file)?;
+            if shard_preview {
+                return match crate::sharding::preview(&repo, &goal_spec) {
+                    Ok(preview) => {
+                        print_query_report(&preview, json)?;
+                        Ok(SupervisePlanOutput::AlreadyPrinted)
+                    }
+                    Err(error) => {
+                        emit_supervisor_plan_error(error, json)?;
+                        unreachable!("emit_supervisor_plan_error always returns Err");
+                    }
+                };
+            }
+            if live_planner {
+                let (retention_config, retention_root_id) =
+                    match resolve_plan_live_planner_machine_global_binding(
+                        default_machine_global,
+                        machine_global_config.clone(),
+                        machine_global_runtime_root_id.clone(),
+                    ) {
+                        Ok(binding) => binding,
+                        Err(error) => {
+                            emit_supervisor_plan_error(error, json)?;
+                            unreachable!("emit_supervisor_plan_error always returns Err");
+                        }
+                    };
+                resolved_runtime_root_id = Some(retention_root_id.clone());
+                let discovered_repo = match artifacts::discover_repo_root(&repo) {
+                    Ok(root) => root,
+                    Err(error) => {
+                        emit_supervisor_plan_error(error, json)?;
+                        unreachable!("emit_supervisor_plan_error always returns Err");
+                    }
+                };
+                let plan_run_id = match supervise::live_planner::generated_plan_run_id() {
+                    Ok(id) => id,
+                    Err(error) => {
+                        emit_supervisor_plan_error(error, json)?;
+                        unreachable!("emit_supervisor_plan_error always returns Err");
+                    }
+                };
+                use supervise::live_planner::LivePlannerOutcome;
+                match supervise::live_planner::plan_and_bind(
+                    &supervise::live_planner::LivePlannerLaunch {
+                        repo: &discovered_repo,
+                        run_id: &plan_run_id,
+                        goal: &goal_spec,
+                        runtime: live_planner_runtime,
+                        codex_bin: Path::new("codex"),
+                        runtime_bin: runtime_bin.as_deref(),
+                        budget_overrides: supervise::RunBudgetLimits::default(),
+                        budget_max_duration_seconds: None,
+                        rolling_quota: None,
+                        machine_global_retention: MachineGlobalRetentionBinding {
+                            config: retention_config,
+                            root_id: retention_root_id,
+                            owner: "mars-plan".to_string(),
+                            correction_correlation_id: plan_run_id.as_str().to_string(),
+                        },
+                        max_refinement_rounds,
+                    },
+                ) {
+                    Ok(LivePlannerOutcome::Deterministic) => {}
+                    Ok(LivePlannerOutcome::Planned(guard)) => {
+                        _live_planner_guard = Some(guard);
+                    }
+                    Ok(LivePlannerOutcome::NeedsOwner(question)) => {
+                        report_needs_owner(&plan_run_id, &question, json)?;
+                        return Ok(SupervisePlanOutput::AlreadyPrinted);
+                    }
+                    Err(error) => {
+                        emit_supervisor_plan_error(error, json)?;
+                        unreachable!("emit_supervisor_plan_error always returns Err");
+                    }
+                }
+            }
+            match supervise::supervisor_plan_and_document_from_goal_spec(&repo, "", &goal_spec) {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    emit_supervisor_plan_error(error, json)?;
+                    unreachable!("emit_supervisor_plan_error always returns Err");
+                }
+            }
+        }
+        _ => {
+            bail!("supervise plan requires exactly one positional TASK_FILE or --from-goal <FILE>")
+        }
+    };
+    // Command entry only. Parse and validate stay independent of these
+    // conditions so sniff, queue reopen, and other loaders do not.
+    let discovered = match artifacts::discover_repo_root(&repo) {
+        Ok(root) => root,
+        Err(error) => {
+            emit_supervisor_plan_error(error, json)?;
+            unreachable!("emit_supervisor_plan_error always returns Err");
+        }
+    };
+    let check_worktree_root = || -> Result<()> {
+        let repository = crate::git_repository::open(&discovered)?;
+        let worktree_root = WorktreeManager::resolve_supervisor_root(
+            &repository,
+            plan_selection,
+            worktree_root.as_deref(),
+        )?;
+        if let Some(selection) = plan_selection.filter(|selection| selection.root().is_some()) {
+            let writable = supervise::supervisor_plan_has_writable_roles(&checked_plan);
+            crate::repository_state::inspect_supervisor_plan_selection(
+                &repository,
+                Some(selection),
+                writable,
+                worktree_root.as_ref(),
+            )?;
+            if let Some(worktree_root) = worktree_root.as_ref().filter(|_| writable) {
+                inspect_supervisor_plan_worktree_separation(
+                    selection,
+                    resolved_runtime_root_id.as_deref(),
+                    worktree_root,
+                )?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(error) = check_worktree_root() {
+        emit_supervisor_plan_error(error, json)?;
+        unreachable!("emit_supervisor_plan_error always returns Err");
+    }
+    if let Err(error) =
+        supervise::refuse_writable_plan_static_repository_conditions(&checked_plan, &discovered)
+    {
+        emit_supervisor_plan_error(error, json)?;
+        unreachable!("emit_supervisor_plan_error always returns Err");
+    }
+    if let Some(objective_profile) = objective_profile {
+        plan.as_object_mut()
+            .context("normalized supervisor plan must be a JSON object")?
+            .insert(
+                "objective_profile".to_string(),
+                serde_json::Value::String(objective_profile),
+            );
+    }
+    Ok(SupervisePlanOutput::Rendered(Box::new(plan)))
+}
+
 fn report_needs_owner(
     run_id: &RunId,
     question: &crate::planning::OwnerQuestion,
@@ -3864,7 +3976,10 @@ struct PlanSuperviseArgs {
     /// Named objective profile requested in the emitted supervisor plan.
     #[arg(long, value_name = "NAME")]
     objective_profile: Option<String>,
-    /// Reviewed machine-global config for worktree placement preflight.
+    /// Use the default config and its unique trusted runtime root (see mars machine-global init).
+    #[arg(long, conflicts_with_all = ["machine_global_config", "machine_global_runtime_root_id"])]
+    default_machine_global: bool,
+    /// Reviewed machine-global config for worktree placement preflight and live-planner retention.
     #[arg(long, env = "MARS_MACHINE_GLOBAL_CONFIG", value_name = "FILE")]
     machine_global_config: Option<PathBuf>,
     /// Check the selected invocation runtime root. Omit to check all configured roots.
@@ -8910,6 +9025,228 @@ mod peer_capacity_cli_tests {
             bail!("expected plan command");
         };
         assert!(run_supervise_command(SuperviseSubcommand::Plan(bad_args), None, None).is_err());
+
+        // --default-machine-global parses on `mars plan` and conflicts with explicit config flags.
+        let default_mg = Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--from-goal",
+            "goal.md",
+            "--live-planner",
+            "--default-machine-global",
+            "--json",
+        ])?;
+        let Command::Plan(default_mg_args) = default_mg.command else {
+            bail!("expected plan command");
+        };
+        assert!(default_mg_args.default_machine_global);
+        assert!(Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--from-goal",
+            "goal.md",
+            "--live-planner",
+            "--default-machine-global",
+            "--machine-global-config",
+            "/tmp/mg.json",
+        ])
+        .is_err());
+
+        // Missing machine-global binding fails early with an actionable error instead of
+        // defaulting to `<repo>/mars-machine-global.json`.
+        let missing_mg = Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--repo",
+            temp.path().to_str().context("utf8 repo path")?,
+            "--from-goal",
+            goal.path().to_str().context("utf8 goal path")?,
+            "--live-planner",
+        ])?;
+        let Command::Plan(missing_mg_args) = missing_mg.command else {
+            bail!("expected plan command");
+        };
+        let err = execute_supervise_plan(missing_mg_args, None)
+            .err()
+            .context("missing machine-global binding must fail early")?;
+        let err_text = format!("{err:#}");
+        assert!(
+            err_text.contains("--machine-global-config")
+                && err_text.contains("--default-machine-global"),
+            "expected actionable machine-global binding error, got: {err_text}"
+        );
+        assert!(
+            !err_text.contains("mars-machine-global.json"),
+            "must not fall back to <repo>/mars-machine-global.json: {err_text}"
+        );
+
+        // Runtime binary resolution must never forward Codex's `--runtime-bin` to a
+        // non-Codex `--live-planner-runtime`.
+        let custom_codex = PathBuf::from("/opt/custom/codex");
+        let custom_claude = PathBuf::from("/opt/custom/claude");
+        let extra = vec![(
+            supervise::SupervisorRuntime::ClaudeCode,
+            custom_claude.clone(),
+        )];
+        assert_eq!(
+            resolve_live_planner_runtime_bin(
+                Some(supervise::SupervisorRuntime::ClaudeCode),
+                Some(supervise::SupervisorRuntime::Codex),
+                Some(&custom_codex),
+                &[],
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_live_planner_runtime_bin(
+                Some(supervise::SupervisorRuntime::GeminiCli),
+                None,
+                Some(&custom_codex),
+                &[],
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_live_planner_runtime_bin(
+                Some(supervise::SupervisorRuntime::ClaudeCode),
+                Some(supervise::SupervisorRuntime::Codex),
+                Some(&custom_codex),
+                &extra,
+            ),
+            Some(custom_claude.as_path())
+        );
+        assert_eq!(
+            resolve_live_planner_runtime_bin(
+                Some(supervise::SupervisorRuntime::Codex),
+                Some(supervise::SupervisorRuntime::Codex),
+                Some(&custom_codex),
+                &[],
+            ),
+            Some(custom_codex.as_path())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn plan_from_goal_live_planner_end_to_end_with_fake_runner_emits_validated_plan_json(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("repo");
+        let repository = git2::Repository::init(&repo)?;
+        std::fs::create_dir_all(repo.join("src"))?;
+        std::fs::create_dir_all(repo.join("tests"))?;
+        std::fs::write(repo.join("README.md"), "# greenfield repo\n")?;
+        {
+            let mut index = repository.index()?;
+            index.add_path(Path::new("README.md"))?;
+            index.write()?;
+            let tree = repository.find_tree(index.write_tree()?)?;
+            let sig = git2::Signature::now("mars test", "mars-test@example.invalid")?;
+            repository.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+        }
+        let goal = temp.path().join("goal.md");
+        std::fs::write(
+            &goal,
+            "- Define src/schema.py.\n- Implement src/core.py.\n- Add tests/test_core.py.\n",
+        )?;
+        let mg_config = temp.path().join("machine-global.json");
+        std::fs::write(&mg_config, "{}")?;
+
+        let reply_json = serde_json::json!({
+            "assignments": [
+                {
+                    "id": "schema",
+                    "task": "Create src/schema.py.",
+                    "fragment_ids": ["fragment-001"],
+                    "assigned_paths": [],
+                    "new_files": ["src/schema.py"]
+                },
+                {
+                    "id": "impl",
+                    "task": "Implement src/core.py.",
+                    "fragment_ids": ["fragment-002"],
+                    "assigned_paths": [],
+                    "new_files": ["src/core.py"],
+                    "depends_on": ["schema"]
+                },
+                {
+                    "id": "tests",
+                    "task": "Add tests/test_core.py.",
+                    "fragment_ids": ["fragment-003"],
+                    "assigned_paths": [],
+                    "new_files": ["tests/test_core.py"],
+                    "depends_on": ["impl"]
+                }
+            ]
+        })
+        .to_string();
+
+        let parsed = Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--repo",
+            repo.to_str().context("utf8 repo path")?,
+            "--from-goal",
+            goal.to_str().context("utf8 goal path")?,
+            "--live-planner",
+            "--live-planner-runtime",
+            "claude-code",
+            "--machine-global-config",
+            mg_config.to_str().context("utf8 mg config path")?,
+            "--machine-global-runtime-root-id",
+            "runtime-custom",
+            "--json",
+        ])?;
+        let Command::Plan(plan_args) = parsed.command else {
+            bail!("expected plan command");
+        };
+
+        let expected_mg_config = mg_config.clone();
+        let output = supervise::live_planner::with_test_plan_and_bind_override(
+            move |launch| {
+                assert_eq!(launch.machine_global_retention.config, expected_mg_config);
+                assert_eq!(launch.machine_global_retention.root_id, "runtime-custom");
+                assert_eq!(
+                    launch.runtime,
+                    Some(supervise::SupervisorRuntime::ClaudeCode)
+                );
+                assert!(
+                    launch.runtime_bin.is_none(),
+                    "non-Codex live planner without --runtime-bin must leave runtime_bin None"
+                );
+                supervise::live_planner::plan_and_bind_with_fake_runner_for_cli_test(
+                    launch,
+                    &reply_json,
+                )
+            },
+            || execute_supervise_plan(plan_args, None),
+        )?;
+
+        let SupervisePlanOutput::Rendered(plan_doc) = output else {
+            bail!("expected rendered plan JSON output");
+        };
+        let plan_json = serde_json::to_value(&*plan_doc)?;
+        let assignments = plan_json
+            .get("assignments")
+            .and_then(Value::as_array)
+            .context("rendered plan JSON missing assignments array")?;
+        let ids = assignments
+            .iter()
+            .filter_map(|item| item.get("id").and_then(Value::as_str))
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["schema", "impl", "tests"]);
+        assert_eq!(
+            assignments[0].get("assigned_paths"),
+            Some(&serde_json::json!(["src/schema.py"]))
+        );
+        assert_eq!(
+            assignments[1].get("assigned_paths"),
+            Some(&serde_json::json!(["src/core.py"]))
+        );
+        assert_eq!(
+            assignments[2].get("assigned_paths"),
+            Some(&serde_json::json!(["tests/test_core.py"]))
+        );
         Ok(())
     }
 }

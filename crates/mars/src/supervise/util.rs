@@ -149,16 +149,42 @@ fn canonical_python_semantic_module(value: &str) -> Option<String> {
     Some(format!("py::{}", segments.join("::")))
 }
 
+/// Fold `.` separators inside a crate-rooted collision key to `::` so dotted
+/// module declarations (for example `crate::pkg.sub` on a mixed Rust+Python
+/// scope) collide safely with Python-normalized `py::pkg::sub` / `crate::pkg::sub`
+/// and hierarchy checks (`pkg` vs `pkg.sub`). Used for collision/hierarchy
+/// checks only; report matching remains strict via `ParsedSemanticModule`.
+fn fold_dotted_collision_key(crate_key: &str) -> Option<String> {
+    if !crate_key.contains('.') {
+        return None;
+    }
+    let segments = crate_key
+        .split("::")
+        .flat_map(|part| part.split('.'))
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments.join("::"))
+}
+
 /// Canonical collision keys for a normalized semantic module. Always includes
 /// the crate-rooted form (`py::foo` -> `crate::py::foo`) so Python-tagged
-/// modules still collide with Rust PyO3 modules named `py`. Explicit Python
-/// modules (`py::...` / `python::...`) also include both their canonical
-/// `py::...` key (with `.` normalized to `::`) and their unprefixed
+/// modules still collide with Rust PyO3 modules named `py`, plus a `.`-to-`::`
+/// folded crate key (`crate::pkg.sub` -> `crate::pkg::sub`) for safe-side
+/// collision and hierarchy detection across dotted and `::` declarations.
+/// Explicit Python modules (`py::...` / `python::...`) also include both their
+/// canonical `py::...` key (with `.` normalized to `::`) and their unprefixed
 /// `crate::...` key (`py::pkg` -> `crate::pkg`) so safe-side collision and
 /// hierarchy detection hold across Python-only, mixed, and Rust scopes.
 pub(super) fn semantic_module_collision_keys(module: &str) -> Vec<String> {
     let mut keys = BTreeSet::new();
     if let Some(crate_key) = canonical_semantic_path(module, true) {
+        if let Some(folded) = fold_dotted_collision_key(&crate_key) {
+            keys.insert(folded);
+        }
         keys.insert(crate_key);
     }
     if let Some(parsed) = parse_semantic_module(module) {
@@ -578,6 +604,39 @@ mod semantic_module_tests {
             semantic_module_collision_keys("crate::pkg"),
             vec!["crate::pkg".to_string()]
         );
+        assert_eq!(
+            semantic_module_collision_keys("crate::pkg.sub"),
+            vec!["crate::pkg.sub".to_string(), "crate::pkg::sub".to_string(),]
+        );
+    }
+
+    #[test]
+    fn dotted_mixed_scope_collides_with_python_scope_while_report_matching_stays_strict() {
+        let worker_a = normalize_semantic_modules_for_paths(
+            &["pkg.sub".to_string()],
+            &[PathBuf::from("a.py")],
+        );
+        let worker_b = normalize_semantic_modules_for_paths(
+            &["pkg.sub".to_string()],
+            &[PathBuf::from("b.py"), PathBuf::from("src/lib.rs")],
+        );
+        assert_eq!(worker_a, vec!["py::pkg::sub".to_string()]);
+        assert_eq!(worker_b, vec!["crate::pkg.sub".to_string()]);
+        let keys_a = semantic_module_collision_keys(&worker_a[0])
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let keys_b = semantic_module_collision_keys(&worker_b[0])
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        assert!(
+            !keys_a.is_disjoint(&keys_b),
+            "dotted mixed-scope key {keys_b:?} must intersect Python-scope key {keys_a:?}"
+        );
+        // Report matching remains strictly language-preserving and rejects dotted Rust names.
+        assert!(!semantic_modules_match_declared(
+            &["pkg.sub".to_string()],
+            &["crate::pkg::sub".to_string()],
+        ));
     }
 
     #[test]

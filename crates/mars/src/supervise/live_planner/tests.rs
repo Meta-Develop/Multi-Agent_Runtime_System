@@ -669,6 +669,7 @@ fn with_planner<T>(
         goal,
         runtime: Some(SupervisorRuntime::Codex),
         codex_bin: Path::new("codex"),
+        runtime_bin: None,
         budget_overrides: limits,
         budget_max_duration_seconds: None,
         rolling_quota: None,

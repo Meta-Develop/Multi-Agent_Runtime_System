@@ -141,6 +141,9 @@ pub(crate) struct LivePlannerLaunch<'a> {
     pub goal: &'a str,
     pub runtime: Option<SupervisorRuntime>,
     pub codex_bin: &'a Path,
+    /// Explicit executable for the selected live planner runtime. Never falls
+    /// back to `codex_bin` when the live planner runtime is non-Codex.
+    pub runtime_bin: Option<&'a Path>,
     pub budget_overrides: RunBudgetLimits,
     pub budget_max_duration_seconds: Option<u64>,
     pub rolling_quota: Option<crate::budget_ledger::RollingBudgetQuota>,
@@ -156,6 +159,8 @@ struct BoundPlan {
     /// Normalized plan document, kept as text so that every load is identical.
     plan: String,
     budget: RunBudgetReport,
+    #[cfg(all(test, not(target_os = "linux")))]
+    unsigned_test_plan: bool,
 }
 
 thread_local! {
@@ -195,9 +200,46 @@ pub(crate) enum LivePlannerOutcome {
     NeedsOwner(OwnerQuestion),
 }
 
+#[cfg(test)]
+type TestPlanAndBindOverride = Box<dyn Fn(&LivePlannerLaunch<'_>) -> Result<LivePlannerOutcome>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PLAN_AND_BIND_OVERRIDE: RefCell<Option<TestPlanAndBindOverride>> =
+        const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_plan_and_bind_override<T>(
+    override_fn: impl Fn(&LivePlannerLaunch<'_>) -> Result<LivePlannerOutcome> + 'static,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<TestPlanAndBindOverride>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PLAN_AND_BIND_OVERRIDE.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous =
+        TEST_PLAN_AND_BIND_OVERRIDE.with(|slot| slot.borrow_mut().replace(Box::new(override_fn)));
+    let _restore = Restore(previous);
+    f()
+}
+
 /// Plan `launch.goal` with the live planner if deterministic planning is not
 /// enough. Every failure is an error.
 pub(crate) fn plan_and_bind(launch: &LivePlannerLaunch<'_>) -> Result<LivePlannerOutcome> {
+    #[cfg(test)]
+    {
+        let override_result = TEST_PLAN_AND_BIND_OVERRIDE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|override_fn| override_fn(launch))
+        });
+        if let Some(result) = override_result {
+            return result;
+        }
+    }
     plan_and_bind_with_runner(launch, &select_live_model, &run_external_agent)
 }
 
@@ -210,9 +252,9 @@ fn select_live_model(
     let runtime = effective_live_planner_runtime(launch.runtime);
     match runtime {
         SupervisorRuntime::Codex => {
-            let catalog =
-                load_live_planner_codex_catalog(launch.run_id, launch.codex_bin, launch.repo)
-                    .map_err(|failure| anyhow!(failure.summary))?;
+            let program = launch.runtime_bin.unwrap_or(launch.codex_bin);
+            let catalog = load_live_planner_codex_catalog(launch.run_id, program, launch.repo)
+                .map_err(|failure| anyhow!(failure.summary))?;
             select_executable_researcher_codex(&catalog, policy)
         }
         SupervisorRuntime::ClaudeCode
@@ -546,6 +588,8 @@ pub(super) fn bind_with_provider_and_refinement(
         goal_sha256: goal_sha256(goal, spec),
         plan,
         budget,
+        #[cfg(all(test, not(target_os = "linux")))]
+        unsigned_test_plan: false,
     }))
 }
 
@@ -824,6 +868,24 @@ type LoweredPlannerOutput = (
     BTreeMap<String, Vec<String>>,
 );
 
+/// Collect only the outermost (top-down) nodes requesting refinement in the
+/// current round. Refining an ancestor replaces its entire child subtree, so
+/// queueing a descendant alongside its ancestor in the same round would either
+/// wastefully refine before replacement or fail against a stale ID.
+fn collect_top_down_refinement_targets(
+    nodes: &[planning::ProviderTaskAssignmentTree],
+    requested: &BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    for node in nodes {
+        if requested.contains(&node.id) {
+            out.push(node.id.clone());
+            continue;
+        }
+        collect_top_down_refinement_targets(&node.child_assignments, requested, out);
+    }
+}
+
 /// Ask `provider` for a policy-bounded (possibly recursive) plan, execute up to
 /// `max_refinement_rounds` (capped at `MAX_REFINEMENT_ROUNDS`) of focused
 /// read-only subtree refinement whenever nodes request `needs_refinement: true`,
@@ -860,12 +922,21 @@ fn lower_provider_plan_for_live_planner_with_refinement(
             "live planner subtree refinement exceeded the maximum of {max_refinement_rounds} round(s) with unrefined assignment(s): {:?}",
             session.refinement_requested_ids()
         );
-        let targets = session
-            .refinement_requested_ids()
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
+        let mut targets = Vec::new();
+        collect_top_down_refinement_targets(
+            session.provider_assignment_tree(),
+            session.refinement_requested_ids(),
+            &mut targets,
+        );
+        ensure!(
+            !targets.is_empty(),
+            "live planner refinement target(s) {:?} are absent from the provider assignment tree",
+            session.refinement_requested_ids()
+        );
         for target_id in targets {
+            if !session.refinement_requested_ids().contains(&target_id) {
+                continue;
+            }
             planning::refine_provider_subtree_with_provider(
                 repo,
                 &mut session,
@@ -1052,6 +1123,14 @@ pub(super) fn bound_plan(
     };
     if bound.repo != discover_repo_root(repo)? || bound.goal_sha256 != goal_sha256(goal, spec) {
         return Ok(None);
+    }
+    #[cfg(all(test, not(target_os = "linux")))]
+    if bound.unsigned_test_plan {
+        return plan_api::parse_supervisor_plan_with_consultant_in_repo(
+            &bound.plan,
+            Some(&bound.repo),
+        )
+        .map(Some);
     }
     load_plan(&bound.repo, &bound.run_id, &bound.plan).map(Some)
 }
@@ -1269,16 +1348,13 @@ fn build_live_planner_command(
         runtime_name(runtime)
     );
     let program = match runtime {
-        SupervisorRuntime::Codex => launch.codex_bin.to_path_buf(),
+        SupervisorRuntime::Codex => launch.runtime_bin.unwrap_or(launch.codex_bin).to_path_buf(),
         SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
-        | SupervisorRuntime::Antigravity => {
-            if launch.codex_bin != Path::new("codex") {
-                launch.codex_bin.to_path_buf()
-            } else {
-                configured_runtime_program(runtime, None)?
-            }
-        }
+        | SupervisorRuntime::Antigravity => match launch.runtime_bin {
+            Some(bin) => bin.to_path_buf(),
+            None => configured_runtime_program(runtime, None)?,
+        },
         other => bail!(
             "live planner runtime '{}' is unsupported",
             runtime_name(other)
@@ -2285,7 +2361,8 @@ mod recursive_planning_tests {
                 run_id: &run_id,
                 goal: "Fix foo.py",
                 runtime: Some(runtime),
-                codex_bin: Path::new(runtime.default_binary()),
+                codex_bin: Path::new("/custom/codex-should-not-leak"),
+                runtime_bin: None,
                 budget_overrides: RunBudgetLimits::default(),
                 budget_max_duration_seconds: None,
                 rolling_quota: None,
@@ -2311,6 +2388,41 @@ mod recursive_planning_tests {
                 1,
                 MAX_PLANNING_DURATION,
             )?;
+            if runtime == SupervisorRuntime::Codex {
+                assert_eq!(
+                    command.program,
+                    Path::new("/custom/codex-should-not-leak"),
+                    "Codex runtime should use codex_bin when runtime_bin is omitted"
+                );
+            } else {
+                assert_ne!(
+                    command.program,
+                    Path::new("/custom/codex-should-not-leak"),
+                    "non-Codex runtime {} must never inherit codex_bin",
+                    runtime_name(runtime)
+                );
+                let explicit_bin = PathBuf::from(format!("/opt/{}-bin", runtime_name(runtime)));
+                let explicit_launch = LivePlannerLaunch {
+                    runtime_bin: Some(&explicit_bin),
+                    ..launch
+                };
+                let explicit_cmd = build_live_planner_command(
+                    runtime,
+                    &explicit_launch,
+                    &selection,
+                    &prompt,
+                    scratch
+                        .path()
+                        .join(format!("{}-explicit-events.jsonl", runtime_name(runtime))),
+                    scratch
+                        .path()
+                        .join(format!("{}-explicit-plan.json", runtime_name(runtime))),
+                    "recursive-run-planner",
+                    2,
+                    MAX_PLANNING_DURATION,
+                )?;
+                assert_eq!(explicit_cmd.program, explicit_bin);
+            }
             assert_eq!(
                 command.workspace_access,
                 WorkspaceAccess::ReadOnly,
@@ -2338,6 +2450,176 @@ mod recursive_planning_tests {
             assert!(require_available(Some(unsupported)).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn top_down_refinement_skips_descendants_of_refined_ancestor_in_same_round() -> Result<()> {
+        let (_temp, repo) = init_repo(&[], &["src", "tests"]);
+        let policy = policy_with_tree(&repo, 4, 12);
+        let run_id = RunId::new(RUN)?;
+        let goal = "- Create src/a.py.\n- Create src/b.py.";
+
+        // Both parent (`parent-stage`) and children (`alpha-child` sorting before parent,
+        // `zeta-child` sorting after parent) request refinement in the initial tree.
+        // Top-down refinement must refine ONLY `parent-stage` in round 1 and must never
+        // refine the invalidated children before or after `parent-stage` replaces them.
+        let initial_reply = json!({
+            "assignments": [{
+                "id": "parent-stage",
+                "task": "Coordinate a and b.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": [],
+                "new_files": ["src/a.py", "src/b.py"],
+                "needs_refinement": true,
+                "child_assignments": [
+                    {
+                        "id": "alpha-child",
+                        "task": "Stale child sorting before parent.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": [],
+                        "new_files": ["src/a.py"],
+                        "needs_refinement": true
+                    },
+                    {
+                        "id": "zeta-child",
+                        "task": "Stale child sorting after parent.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": [],
+                        "new_files": ["src/b.py"],
+                        "needs_refinement": true
+                    }
+                ]
+            }]
+        });
+        let parent_refinement = json!({
+            "assignments": [
+                {
+                    "id": "leaf-a",
+                    "task": "Create src/a.py.",
+                    "fragment_ids": ["fragment-001"],
+                    "assigned_paths": [],
+                    "new_files": ["src/a.py"]
+                },
+                {
+                    "id": "leaf-b",
+                    "task": "Create src/b.py.",
+                    "fragment_ids": ["fragment-002"],
+                    "assigned_paths": [],
+                    "new_files": ["src/b.py"]
+                }
+            ]
+        });
+
+        let mut provider = FakeProvider::new("scripted", CONFIGURED_MODEL);
+        provider.push_json_response(REQUEST, &initial_reply)?;
+        provider.push_json_response(
+            "recursive-run-planner-refine-01-parent-stage",
+            &parent_refinement,
+        )?;
+
+        let (loaded, _new_files, _dependencies) = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner_with_refinement(
+                &repo,
+                &run_id,
+                "",
+                goal,
+                &policy,
+                &mut provider,
+                2,
+            )
+        })?;
+        assert_eq!(
+            provider.calls().len(),
+            2,
+            "only initial proposal + ancestor refinement should execute"
+        );
+        let ids = loaded
+            .plan
+            .assignments
+            .iter()
+            .map(|assignment| assignment.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["parent-stage", "leaf-a", "leaf-b"]);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn plan_and_bind_with_fake_runner_for_cli_test(
+    launch: &LivePlannerLaunch<'_>,
+    reply_json: &str,
+) -> Result<LivePlannerOutcome> {
+    let runtime = effective_live_planner_runtime(launch.runtime);
+    let policy = load_routing_policy(&discover_repo_root(launch.repo)?)
+        .context("failed to load live planner routing policy in CLI test")?;
+    let ledger = RunBudgetLedger::new_composed(
+        RunBudgetLimits::default(),
+        launch.budget_overrides,
+        None,
+        launch.budget_max_duration_seconds,
+    )?;
+    let reply = reply_json.to_string();
+    let model_selector = |_: &LivePlannerLaunch<'_>, policy: &FrozenRoutingPolicy| match runtime {
+        SupervisorRuntime::Codex => {
+            let mut catalog = CodexRuntimeModelCatalog::from_slugs(["gpt-6.3-astra"])?;
+            catalog.client_version = Some("0.179.0".to_string());
+            select_executable_researcher_codex(&catalog, policy)
+        }
+        SupervisorRuntime::ClaudeCode
+        | SupervisorRuntime::GeminiCli
+        | SupervisorRuntime::Antigravity => {
+            select_executable_researcher_for_adapter_runtime(runtime, policy)
+        }
+        other => bail!("unsupported test runtime '{}'", runtime_name(other)),
+    };
+    let runner = move |command: &ExternalAgentCommand| {
+        assert_eq!(command.workspace_access, WorkspaceAccess::ReadOnly);
+        fs::write(&command.output_last_message, &reply).expect("write fake live planner reply");
+        super::tests::injected_verified_run(command)
+    };
+    let mut provider =
+        RuntimeLivePlanner::new(runtime, launch, &policy, &ledger, &model_selector, &runner);
+    #[cfg(target_os = "linux")]
+    {
+        let planned = crate::planning::with_index_inventory_for_test(|| {
+            bind_with_provider_and_refinement(
+                launch.repo,
+                launch.run_id,
+                "",
+                launch.goal,
+                &policy,
+                &mut provider,
+                &ledger,
+                launch.max_refinement_rounds,
+            )
+        });
+        planner_outcome(planned)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (loaded, _new_files, _dependencies) =
+            crate::planning::with_index_inventory_for_test(|| {
+                lower_provider_plan_for_live_planner_with_refinement(
+                    launch.repo,
+                    launch.run_id,
+                    "",
+                    launch.goal,
+                    &policy,
+                    &mut provider,
+                    launch.max_refinement_rounds,
+                )
+            })?;
+        let plan = plan_text(&loaded)?;
+        let budget = ledger.report()?;
+        let guard = install(BoundPlan {
+            repo: discover_repo_root(launch.repo)?,
+            run_id: launch.run_id.as_str().to_string(),
+            goal_sha256: goal_sha256("", launch.goal),
+            plan,
+            budget,
+            unsigned_test_plan: true,
+        });
+        Ok(LivePlannerOutcome::Planned(guard))
     }
 }
 
