@@ -440,7 +440,8 @@ fn selection_only_reports_all_override_failures_without_dispatch() -> Result<()>
         .iter()
         .all(|entry| entry["status"] == "unknown" && entry["eligible_efforts"].is_null()));
     // Supply the exact frozen capability/quality inputs without any live probe.
-    let priors = multi_agent_runtime_system::selection::built_in_prior_dataset()?;
+    let priors: multi_agent_runtime_system::selection::PriorDataset =
+        serde_json::from_str(include_str!("fixtures/model-data/priors-fixture.json"))?;
     let objective = multi_agent_runtime_system::objective_profile::ResolvedObjectiveProfile {
         profile: multi_agent_runtime_system::objective_profile::default_objective_profile()
             .binding()?,

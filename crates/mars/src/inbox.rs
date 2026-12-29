@@ -5943,7 +5943,7 @@ fn independent_auditor_available_models(
     timeout: Duration,
     grant: Option<SupervisorCatalogCodexPreflightGrant>,
 ) -> std::result::Result<BTreeSet<String>, review_loop_entry::InboxIndependentAuditLaneBlocker> {
-    let priors = crate::selection::built_in_prior_dataset().map_err(|error| {
+    let priors = crate::supervise::effective_prior_dataset().map_err(|error| {
         review_loop_entry::InboxIndependentAuditLaneBlocker::SelectorRejected {
             detail: error.to_string(),
         }
@@ -5954,6 +5954,13 @@ fn independent_auditor_available_models(
         .filter(|prior| prior.runtime == "codex")
         .map(|prior| prior.model.clone())
         .collect::<BTreeSet<_>>();
+    if known.is_empty() {
+        return Err(
+            review_loop_entry::InboxIndependentAuditLaneBlocker::SelectorRejected {
+                detail: review_loop_entry::NO_AUDITOR_PRIORS_DETAIL.to_string(),
+            },
+        );
+    }
     let Some(grant) = grant else {
         return Err(
             review_loop_entry::InboxIndependentAuditLaneBlocker::UnavailableEligibleAuditor {

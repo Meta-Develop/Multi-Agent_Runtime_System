@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::optimizer::quota_pools::{
-    build_quota_selector_input, ConsumptionLedger, EntitlementDescriptor, NominalCapacity,
-    PoolReference, QuotaSelectorInput,
+    build_quota_selector_input_with_accounting, ConsumptionLedger, EntitlementDescriptor,
+    NominalCapacity, PoolAccounting, PoolKey, PoolReference, QuotaSelectorInput,
 };
 
 use super::{RuntimePoolState, SelectionError, SelectionInput};
@@ -20,7 +20,17 @@ pub fn fail_closed_quota_selector_input(
     entitlements: &[EntitlementDescriptor],
     ledger: &ConsumptionLedger,
 ) -> Result<QuotaSelectorInput, SelectionError> {
-    build_quota_selector_input(entitlements, ledger)
+    fail_closed_quota_selector_input_with_accounting(entitlements, ledger, &BTreeMap::new())
+}
+
+/// [`fail_closed_quota_selector_input`] that also enforces per-pool operator
+/// thresholds, reserve floors and active reservations.
+pub fn fail_closed_quota_selector_input_with_accounting(
+    entitlements: &[EntitlementDescriptor],
+    ledger: &ConsumptionLedger,
+    accounting: &BTreeMap<PoolKey, PoolAccounting>,
+) -> Result<QuotaSelectorInput, SelectionError> {
+    build_quota_selector_input_with_accounting(entitlements, ledger, accounting)
         .map_err(|error| SelectionError::InvalidInput(error.to_string()))
 }
 
@@ -97,6 +107,11 @@ pub fn runtime_pool_states(
             observation_revision: pool.observation_revision.clone(),
             observation_source: Some(pool.observation_source),
             admission_provenance: pool.admission_provenance.clone(),
+            limit_closed: pool
+                .limit_state
+                .is_some_and(|state| state.closes_admission()),
+            soft_reached: pool.limit_state
+                == Some(crate::optimizer::quota_pools::PoolLimitState::SoftReached),
             failover_provenance: None,
         });
     }
@@ -114,7 +129,17 @@ pub fn apply_fail_closed_quota_pools(
     entitlements: &[EntitlementDescriptor],
     ledger: &ConsumptionLedger,
 ) -> Result<QuotaSelectorInput, SelectionError> {
-    let quota = fail_closed_quota_selector_input(entitlements, ledger)?;
+    apply_fail_closed_quota_pools_with_accounting(input, entitlements, ledger, &BTreeMap::new())
+}
+
+/// [`apply_fail_closed_quota_pools`] honoring per-pool operator limits.
+pub fn apply_fail_closed_quota_pools_with_accounting(
+    input: &mut SelectionInput,
+    entitlements: &[EntitlementDescriptor],
+    ledger: &ConsumptionLedger,
+    accounting: &BTreeMap<PoolKey, PoolAccounting>,
+) -> Result<QuotaSelectorInput, SelectionError> {
+    let quota = fail_closed_quota_selector_input_with_accounting(entitlements, ledger, accounting)?;
     let pools = runtime_pool_states(&quota)?;
     let catalog_runtimes: BTreeSet<&str> = input
         .catalogs
@@ -275,6 +300,8 @@ mod tests {
             observation_revision: format!("{runtime}-dummy"),
             observation_source: None,
             admission_provenance: "placeholder before quota overlay".to_string(),
+            limit_closed: false,
+            soft_reached: false,
             failover_provenance: None,
         }
     }
@@ -405,6 +432,64 @@ mod tests {
         assert!(input.pools[0]
             .admission_provenance
             .contains("provider billing and rate-limit endpoints were not consulted"));
+    }
+
+    #[test]
+    fn operator_limit_closure_is_projected_as_limit_closed_not_exhausted() {
+        use crate::optimizer::quota_pools::PoolUsageLimits;
+        let (entitlement, ledger) = snapshot(&included("codex", 100), 95);
+        let accounting = BTreeMap::from([(
+            entitlement.key(),
+            PoolAccounting {
+                limits: PoolUsageLimits {
+                    hard_basis_points: Some(9_000),
+                    ..PoolUsageLimits::default()
+                },
+                reserved_units: 0,
+                settled_units: 0,
+            },
+        )]);
+        let mut input = selection_shell(&["codex"]);
+        apply_fail_closed_quota_pools_with_accounting(
+            &mut input,
+            &[entitlement],
+            &ledger,
+            &accounting,
+        )
+        .expect("apply");
+        let pool = &input.pools[0];
+        assert!(pool.limit_closed && !pool.admission_open);
+        assert!(
+            !pool.exhausted,
+            "a hard ceiling is not entitlement exhaustion"
+        );
+        assert!(pool.source_unavailable());
+    }
+
+    #[test]
+    fn unmeasurable_hard_ceiling_projects_as_limit_closed() {
+        use crate::optimizer::quota_pools::PoolUsageLimits;
+        let (entitlement, ledger) = snapshot(&metered("grok"), 3);
+        let accounting = BTreeMap::from([(
+            entitlement.key(),
+            PoolAccounting {
+                limits: PoolUsageLimits {
+                    reserve_floor_basis_points: Some(1_000),
+                    ..PoolUsageLimits::default()
+                },
+                reserved_units: 0,
+                settled_units: 0,
+            },
+        )]);
+        let mut input = selection_shell(&["grok"]);
+        apply_fail_closed_quota_pools_with_accounting(
+            &mut input,
+            &[entitlement],
+            &ledger,
+            &accounting,
+        )
+        .expect("apply");
+        assert!(input.pools[0].limit_closed && !input.pools[0].admission_open);
     }
 
     #[test]

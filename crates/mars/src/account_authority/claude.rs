@@ -12,7 +12,9 @@ use coding_agent_manager_lib::account_authority::{
     authority_id_for, SelectedAccountBinding, SelectedUseLease, StoredAccountRegistry,
 };
 use coding_agent_manager_lib::paths::{project_dirs, stored_accounts_path};
+use coding_agent_manager_lib::providers::claude_code::ClaudeCodeAdapter;
 use coding_agent_manager_lib::providers::launch_lifecycle::CredentialEnvironmentInput;
+use coding_agent_manager_lib::providers::ProviderAdapter;
 use coding_agent_manager_lib::storage::Secret;
 
 use crate::artifacts::state_auth::sha256_hex;
@@ -51,6 +53,8 @@ pub(crate) struct ClaudeLaunchAuthority {
     child_config_home: tempfile::TempDir,
     source: ClaudeCredentialSource,
     child_oauth_grant: Option<Secret>,
+    /// Catalog-designated auxiliary model; `None` fails closed.
+    auxiliary_model: Option<String>,
 }
 
 enum ClaudeCredentialSource {
@@ -78,6 +82,10 @@ impl ClaudeLaunchAuthority {
             selection_revision: self.binding.selection_revision,
             authority_id: self.authority_id.clone(),
         }
+    }
+
+    pub(crate) fn auxiliary_model(&self) -> Option<&str> {
+        self.auxiliary_model.as_deref()
     }
 
     #[cfg(test)]
@@ -191,13 +199,21 @@ impl ClaudeLaunchAuthority {
 }
 
 /// Advisory only. Launch still freezes the binding and revalidates the grant under lease.
+/// Readiness is evaluated against the EXACT account the run resolved or froze
+/// (`account_id`), never blindly the provider's default account.
 #[cfg(not(test))]
-pub(crate) fn claude_launch_ready(deadline_unix_millis: u64) -> bool {
+pub(crate) fn claude_launch_ready(deadline_unix_millis: u64, account_id: Option<&str>) -> bool {
     if let Some(relay) = crate::macos_vm_cam::active_relay() {
-        return deadline_unix_millis < relay.deadline_unix_millis && relay.verify_ready().is_ok();
+        return deadline_unix_millis < relay.deadline_unix_millis
+            && account_id.is_none_or(|account| account == relay.catalog.binding.account_id)
+            && relay.verify_ready().is_ok();
     }
     project_dirs().is_some_and(|dirs| {
-        super::claude_readiness::registry_grant_covers(dirs.data_dir(), deadline_unix_millis)
+        super::claude_readiness::registry_grant_covers(
+            dirs.data_dir(),
+            account_id,
+            deadline_unix_millis,
+        )
     })
 }
 
@@ -217,24 +233,22 @@ pub(crate) fn acquire_claude_launch_authority(
         .map(|dirs| dirs.data_dir().to_path_buf())
         .context("Coding Agent Manager data directory is unavailable")?;
     let registry = StoredAccountRegistry::new(stored_accounts_path(&data_dir));
-    // Multi-account `Auto` accepts any complete account of the frozen
-    // incarnation; `Pinned` and single-account providers stay strict.
-    let reconciled = frozen
-        .map(|frozen| reconcile_frozen(&registry, frozen))
-        .transpose()?;
-    let frozen = reconciled.as_ref();
+    // The ORIGINAL frozen binding reaches both the socket and the registry
+    // checks, so a provider revision change after selection is refused.
+    if let Some(frozen) = frozen {
+        super::auto_selection::validate_frozen_launch(
+            &registry,
+            &frozen.to_selected_binding(),
+            frozen.authority_id.as_deref(),
+        )?;
+    }
     if let (Some(socket_path), Some(frozen)) = (socket_path.as_ref(), frozen) {
-        let live =
-            super::selected_binding_via_authority_socket(socket_path, CLAUDE_CODE_PROVIDER_ID)
-                .context("failed to revalidate Coding Agent Manager Claude selection")?;
-        let Some((authority_id, binding)) = live else {
-            bail!("no complete selected Coding Agent Manager Claude account");
-        };
-        if frozen.authority_id.as_deref() != Some(authority_id.as_str())
-            || !frozen.matches_selected_binding(&binding)
-        {
-            bail!("Coding Agent Manager Claude selection changed after observation");
-        }
+        super::socket_client::revalidate_frozen_launch_via_socket(
+            socket_path,
+            &frozen.to_selected_binding(),
+            frozen.authority_id.as_deref(),
+        )
+        .context("Coding Agent Manager Claude selection changed after observation")?;
     }
 
     acquire_from_registry(
@@ -245,19 +259,6 @@ pub(crate) fn acquire_claude_launch_authority(
         deadline_unix_millis,
         admission,
     )
-}
-
-fn reconcile_frozen(
-    registry: &StoredAccountRegistry,
-    frozen: &FrozenClaudeSelectedBinding,
-) -> Result<FrozenClaudeSelectedBinding> {
-    let mut refreshed = frozen.clone();
-    refreshed.selection_revision = super::auto_selection::reconciled_selection_revision(
-        registry,
-        &frozen.to_selected_binding(),
-        frozen.authority_id.as_deref(),
-    )?;
-    Ok(refreshed)
 }
 
 fn acquire_from_lima(
@@ -291,6 +292,7 @@ fn acquire_from_lima(
                 removed_environment(),
             ))
         })?;
+    let auxiliary_model = catalog.auxiliary_model_id().map(str::to_owned);
     Ok(ClaudeLaunchAuthority {
         binding: binding.clone(),
         authority_id: Some(catalog.authority_id.clone()),
@@ -301,6 +303,7 @@ fn acquire_from_lima(
         child_config_home,
         source: ClaudeCredentialSource::Lima(relay),
         child_oauth_grant: Some(child_oauth_grant),
+        auxiliary_model,
     })
 }
 
@@ -334,23 +337,27 @@ fn acquire_from_registry(
 ) -> Result<ClaudeLaunchAuthority> {
     let current = registry
         .selected_binding(CLAUDE_CODE_PROVIDER_ID)
-        .context("failed to read Coding Agent Manager Claude selection")?
-        .context("no complete selected Coding Agent Manager Claude account")?;
+        .context("failed to read Coding Agent Manager Claude selection")?;
     let (binding, authority_id) = if let Some(frozen) = frozen {
         if let Some(expected) = &frozen.authority_id {
             if authority_id_for(registry.metadata_path()) != *expected {
                 bail!("Coding Agent Manager Claude execution authority does not match observation");
             }
         }
-        if !frozen.matches_selected_binding(&current) {
+        // A frozen multi-account `Auto` winner leases in place even with no
+        // default selected; the atomic launch lease below is authoritative.
+        let expected = frozen.to_selected_binding();
+        if !super::auto_selection::launch_admits_current_selection(current.as_ref(), &expected) {
             bail!("Coding Agent Manager Claude selection changed after observation");
         }
-        (frozen.to_selected_binding(), frozen.authority_id.clone())
+        (expected, frozen.authority_id.clone())
     } else {
+        let current =
+            current.context("no complete selected Coding Agent Manager Claude account")?;
         (current, None)
     };
     let selected_use_lease = registry
-        .acquire_selected_use(&binding)
+        .acquire_launch_use(&binding)
         .context("failed to acquire selected Coding Agent Manager Claude account")?;
     let (
         launch,
@@ -363,6 +370,7 @@ fn acquire_from_registry(
             oauth_expires_at_unix_millis,
             child_config_home,
             child_oauth_grant,
+            auxiliary_model,
         ),
     ) = SelectedLaunch::prepare_material(registry, &binding, admission, |account| {
         let managed_home = super::claude_readiness::managed_oauth_home(data_dir, account)?;
@@ -372,6 +380,11 @@ fn acquire_from_registry(
             read_oauth_grant(&mut credential_file, deadline_unix_millis)?;
         let (child_config_home, child_oauth_grant) =
             create_child_oauth_home(deadline_unix_millis, &std::env::temp_dir())?;
+        // Catalog attributes only; any absent, unreadable or ambiguous cache
+        // leaves the auxiliary model unset.
+        let auxiliary_model = ClaudeCodeAdapter::default()
+            .with_data_dir(data_dir)
+            .managed_auxiliary_model_id_for_account(account);
         Ok((
             (
                 managed_home,
@@ -382,6 +395,7 @@ fn acquire_from_registry(
                 oauth_expires_at_unix_millis,
                 child_config_home,
                 child_oauth_grant,
+                auxiliary_model,
             ),
             removed_environment(),
         ))
@@ -405,6 +419,7 @@ fn acquire_from_registry(
             oauth_grant: Some(oauth_grant),
         })),
         child_oauth_grant: Some(child_oauth_grant),
+        auxiliary_model,
     })
 }
 
@@ -563,6 +578,59 @@ mod tests {
             fs::set_permissions(&credentials, fs::Permissions::from_mode(0o600))?;
         }
         Ok((root, registry, data, deadline))
+    }
+
+    fn write_catalog_cache(data: &Path, models: serde_json::Value) -> Result<()> {
+        let dir = data
+            .join("accounts")
+            .join(CLAUDE_CODE_PROVIDER_ID)
+            .join("work/cache/model-catalog");
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("catalog.json"),
+            serde_json::json!({
+                "version": 2,
+                "fetchedAt": 1_797_889_531_499i64,
+                "staleAt": 1_797_893_131_499i64,
+                "catalog": {"surface": "cc", "config": {"id": "catalog", "models": models}}
+            })
+            .to_string(),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn native_launch_authority_binds_catalog_auxiliary_model_and_fails_closed() -> Result<()> {
+        let main = serde_json::json!({
+            "id": "claude-main-fixture", "section": "main",
+            "thinking": {"type": "effort", "effort_options": [{"id": "low"}]},
+            "runtime": {"effort_levels": ["low"]}
+        });
+        let aux = serde_json::json!({
+            "id": "claude-aux-native", "section": "overflow", "thinking": {"type": "none"}
+        });
+        let acquire = |data: &Path, registry: &StoredAccountRegistry, deadline| {
+            acquire_claude_launch_authority_from(registry, data, None, deadline)
+        };
+
+        // Absent cache: fails closed.
+        let (_root, registry, data, deadline) = selected_fixture()?;
+        assert_eq!(acquire(&data, &registry, deadline)?.auxiliary_model(), None);
+
+        // Qualifying overflow entry: designated from catalog attributes.
+        write_catalog_cache(&data, serde_json::json!([main.clone(), aux.clone()]))?;
+        assert_eq!(
+            acquire(&data, &registry, deadline)?.auxiliary_model(),
+            Some("claude-aux-native")
+        );
+
+        // Ambiguous designation: fails closed.
+        let second = serde_json::json!({
+            "id": "claude-aux-second", "section": "overflow", "thinking": {"type": "none"}
+        });
+        write_catalog_cache(&data, serde_json::json!([main, aux, second]))?;
+        assert_eq!(acquire(&data, &registry, deadline)?.auxiliary_model(), None);
+        Ok(())
     }
 
     #[test]

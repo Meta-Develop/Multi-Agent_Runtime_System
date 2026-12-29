@@ -88,6 +88,8 @@ enum AccountSubcommand {
     Remove(RemoveArgs),
     /// Show per-account usage, ranking and reset timing.
     Usage(UsageArgs),
+    /// Configure per-account soft/hard usage thresholds and a reserve floor.
+    Limits(LimitsArgs),
     /// Manage manually announced quota resets.
     ResetOverride(ResetOverrideArgs),
 }
@@ -216,6 +218,37 @@ struct UsageArgs {
     common: CommonArgs,
 }
 
+#[derive(Debug, Args)]
+struct LimitsArgs {
+    #[arg(value_name = "PROVIDER", value_parser = parse_provider)]
+    provider: String,
+    #[arg(value_name = "ACCOUNT_ID")]
+    account_id: String,
+    /// Soft threshold (fraction of a provider window, 0.0-1.0): deprioritize and warn.
+    #[arg(long, value_name = "FRACTION")]
+    soft: Option<f64>,
+    /// Hard threshold (fraction, 0.0-1.0): never auto-select at or above it.
+    #[arg(long, value_name = "FRACTION")]
+    hard: Option<f64>,
+    /// Reserve floor (fraction, 0.0-1.0): always keep this share of the window unspent.
+    #[arg(long, value_name = "FRACTION")]
+    reserve: Option<f64>,
+    /// Remove the soft threshold only.
+    #[arg(long, conflicts_with = "soft")]
+    clear_soft: bool,
+    /// Remove the hard threshold only.
+    #[arg(long, conflicts_with = "hard")]
+    clear_hard: bool,
+    /// Remove the reserve floor only.
+    #[arg(long, conflicts_with = "reserve")]
+    clear_reserve_floor: bool,
+    /// Remove every configured limit of the account.
+    #[arg(long, conflicts_with_all = ["soft", "hard", "reserve", "clear_soft", "clear_hard", "clear_reserve_floor"])]
+    clear: bool,
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
 impl AccountCommand {
     pub(super) fn run(self) -> Result<()> {
         imp::run(self.command)
@@ -235,16 +268,21 @@ mod imp {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod imp {
     use super::{
-        AccountSubcommand, AddArgs, AuthKindArg, AutoArgs, CommonArgs, ListArgs, RemoveArgs,
-        ResetOverrideSubcommand, UsageArgs, UseArgs,
+        AccountSubcommand, AddArgs, AuthKindArg, AutoArgs, CommonArgs, LimitsArgs, ListArgs,
+        RemoveArgs, ResetOverrideSubcommand, UsageArgs, UseArgs,
     };
     use anyhow::{anyhow, bail, Context, Result};
     use coding_agent_manager_lib::account_authority::{
         GeminiLoginPort, LoginPort, StoredAccountRegistry,
     };
+    use coding_agent_manager_lib::account_limits::{AccountLimitsStore, LimitUpdate, LimitsPatch};
     use coding_agent_manager_lib::account_selection::{
         best_eligible, rank_accounts, AccountCandidateUsage, AccountEligibility,
         AccountSelectionMode, ProviderSelectionPolicy, SelectionPolicyStore,
+    };
+    use coding_agent_manager_lib::account_usage::{
+        build_account_detail, totals_by_unit, AccountDetailInput, AccountUsageDetail,
+        AccountUsageLedger, UnitTotal, UsageRecorder,
     };
     use coding_agent_manager_lib::login::{
         LoginAccountBinding, LoginService, LoginStartRequest, LoginState,
@@ -296,6 +334,7 @@ mod imp {
             AccountSubcommand::Auto(args) => auto(args),
             AccountSubcommand::Remove(args) => remove(args),
             AccountSubcommand::Usage(args) => usage(args),
+            AccountSubcommand::Limits(args) => limits(args),
             AccountSubcommand::ResetOverride(args) => reset_override(args.command),
         }
     }
@@ -798,34 +837,84 @@ mod imp {
         let context = AccountContext::resolve(&args.common)?;
         let account = context.find_account(provider, &args.account_id)?;
         let adapter = context.adapter(provider)?;
-        providers::delete_managed_account_fenced(
+        // The cleanup runs inside the locked registry transaction: a leased
+        // account fails busy BEFORE anything is touched, and a failing cleanup
+        // keeps the registry entry so retrying the removal retries the cleanup.
+        // Every cleanup step runs regardless of the others' failures.
+        let mut was_pinned = false;
+        let mut selection_mode = "auto";
+        let data_dir = context.data_dir.clone();
+        let account_id = account.id.clone();
+        let incarnation = account.account_incarnation.clone();
+        let cleanup = |_: &coding_agent_manager_lib::model::StoredAccountMetadata| -> std::result::Result<(), coding_agent_manager_lib::error::Error> {
+            let mut failures: Vec<String> = Vec::new();
+            match context.policy_store().and_then(|mut policies| {
+                let pinned = policies
+                    .clear_pin_if_matches(provider, &account_id)
+                    .map_err(anyhow::Error::from)?;
+                Ok((pinned, mode_name(policies.policy_for(provider).mode)))
+            }) {
+                Ok((pinned, mode)) => {
+                    was_pinned = pinned;
+                    selection_mode = mode;
+                }
+                Err(error) => failures.push(format!("clearing its pin failed: {error:#}")),
+            }
+            let ledger = paths::usage_ledger_path(&data_dir);
+            // The watermark is written even when no ledger exists yet, so a relay
+            // that later merges an older in-flight observation discards it. A
+            // failed persist fails the cleanup.
+            if let Err(error) = ObservedQuotaCache::with_persistence(ledger)
+                .try_invalidate_account_incarnation(provider, &account_id, Some(incarnation.as_str()))
+            {
+                failures.push(format!("persisting its quota invalidation failed: {error:#}"));
+            }
+            // Limits and durable local usage belong to the removed account only.
+            if let Err(error) = AccountLimitsStore::load(&data_dir).and_then(|mut limits| {
+                limits.clear_account_incarnation(provider, &account_id, incarnation.as_str())
+            }) {
+                failures.push(format!("clearing its limits failed: {error:#}"));
+            }
+            let usage_path = paths::account_usage_path(&data_dir);
+            if usage_path.exists() {
+                if let Err(error) = UsageRecorder::new(&data_dir).invalidate_account(
+                    provider,
+                    &account_id,
+                    Some(incarnation.as_str()),
+                    unix_now(),
+                ) {
+                    failures.push(format!("clearing its local usage failed: {error:#}"));
+                }
+            }
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(coding_agent_manager_lib::error::Error::ConfigWrite {
+                    provider: provider.to_owned(),
+                    reason: format!(
+                        "cleanup failed and the account was kept, retry the removal: {}",
+                        failures.join("; ")
+                    ),
+                })
+            }
+        };
+        providers::delete_managed_account_fenced_with_cleanup(
             &context.registry,
             adapter.as_ref(),
             &account.id,
             Some(account.account_incarnation.as_str()),
+            cleanup,
             storage::default_store,
         )
         .with_context(|| format!("cannot remove account `{}`", account.id))?;
 
-        let mut policies = context.policy_store()?;
-        let was_pinned = policies
-            .clear_pin_if_matches(provider, &account.id)
-            .context("the account was removed but clearing its pin failed")?;
-        let ledger = paths::usage_ledger_path(&context.data_dir);
-        if ledger.exists() {
-            ObservedQuotaCache::with_persistence(ledger).invalidate_account_incarnation(
-                provider,
-                &account.id,
-                Some(account.account_incarnation.as_str()),
-            );
-        }
         if args.common.json {
             print_json(&json!({
                 "provider_id": provider,
                 "account_id": account.id,
                 "removed": true,
                 "pin_cleared": was_pinned,
-                "selection_mode": if was_pinned { "auto" } else { mode_name(policies.policy_for(provider).mode) },
+                "selection_mode": selection_mode,
             }))
         } else {
             println!(
@@ -846,6 +935,10 @@ mod imp {
     // The ranking API takes `time::OffsetDateTime`. This crate has no direct
     // `time` dependency, so instants are converted through `SystemTime`
     // (std `From` impls) and RFC 3339 is handled with plain integer math.
+
+    fn unix_now() -> i64 {
+        unix_from_instant(SystemTime::now())
+    }
 
     fn instant_from_unix<T: From<SystemTime>>(unix: i64) -> T {
         let at = if unix >= 0 {
@@ -1163,6 +1256,13 @@ mod imp {
         let overrides = ResetOverrideStore::load(&context.data_dir)?;
         let ledger_path = paths::usage_ledger_path(&context.data_dir);
         let cache = ObservedQuotaCache::with_persistence(ledger_path);
+        let usage_ledger = AccountUsageLedger::load(
+            &paths::account_usage_path(&context.data_dir),
+            instant_from_unix(unix_now()),
+        )
+        .context("cannot load the durable account usage ledger")?;
+        let limit_store = AccountLimitsStore::load(&context.data_dir)
+            .context("cannot load the account limits")?;
         let mut wall_time = SystemTime::now();
         cache.apply_reset_overrides(&overrides, wall_time.into());
 
@@ -1198,6 +1298,7 @@ mod imp {
                 .into_iter()
                 .find(|entry| entry.account_id.is_none());
             let mut windows: Vec<Option<ObservedWindow>> = Vec::new();
+            let mut details: Vec<AccountUsageDetail> = Vec::new();
             let mut candidates = Vec::new();
             for account in &complete {
                 let incarnation = Some(account.account_incarnation.as_str());
@@ -1208,6 +1309,24 @@ mod imp {
                     now,
                 );
                 let window = binding_window(&snapshots);
+                let account_limits =
+                    limit_store.limits_for(&provider, &account.id, &account.account_incarnation);
+                let throttled = cache.throttle_until_for_incarnation_at(
+                    &provider,
+                    &account.id,
+                    incarnation,
+                    now,
+                );
+                details.push(build_account_detail(&AccountDetailInput {
+                    provider_id: &provider,
+                    account_id: &account.id,
+                    account_incarnation: &account.account_incarnation,
+                    snapshots: &snapshots,
+                    throttled_until: throttled,
+                    ledger: &usage_ledger,
+                    limits: account_limits,
+                    now,
+                }));
                 let burn = window.as_ref().and_then(|window| {
                     cache.learned_burn_rate(&provider, &account.id, window.window_label.as_deref())
                 });
@@ -1227,13 +1346,10 @@ mod imp {
                     ),
                     learned_burn_rate_per_hour: burn.map(|rate| rate.utilization_per_hour),
                     burn_rate_samples: burn.map_or(0, |rate| rate.sample_count),
-                    throttled_until: cache.throttle_until_for_incarnation_at(
-                        &provider,
-                        &account.id,
-                        incarnation,
-                        now,
-                    ),
+                    throttled_until: throttled,
                     has_overage: false,
+                    soft_threshold: account_limits.soft_threshold,
+                    hard_ceiling: account_limits.hard_ceiling(),
                 });
                 windows.push(window);
             }
@@ -1277,6 +1393,8 @@ mod imp {
                 let eligibility = match entry.eligibility {
                     AccountEligibility::Throttled => "throttled",
                     AccountEligibility::Exhausted => "exhausted",
+                    AccountEligibility::LimitReached => "limit_reached",
+                    AccountEligibility::LimitUnverifiable => "limit_unverifiable",
                     AccountEligibility::Eligible if entry.utilization.is_none() => "unknown_quota",
                     AccountEligibility::Eligible if entry.near_exhaustion => "near_exhaustion",
                     AccountEligibility::Eligible => "eligible",
@@ -1338,6 +1456,7 @@ mod imp {
                         .map_or_else(|| "unknown".to_owned(), |u| format!("{:.0}%", u * 100.0)),
                     tags = tags,
                 ));
+                text.push_str(&detail_text(&details[position]));
                 rows.push(json!({
                     "rank": index + 1,
                     "account_id": entry.account_id,
@@ -1357,8 +1476,18 @@ mod imp {
                     "is_auto_selected": is_winner,
                     "is_pinned": is_pinned,
                     "is_selected": account.is_selected,
+                    // Desktop wire shape: unit-tagged windows with provenance,
+                    // active reservations, limits and exhaustion warnings.
+                    "detail": serde_json::to_value(&details[position])?,
                 }));
             }
+            let totals = totals_by_unit(
+                complete
+                    .iter()
+                    .zip(details.iter())
+                    .map(|(account, detail)| (account.id.as_str(), detail)),
+            );
+            text.push_str(&totals_text(&totals));
             providers_json.push(json!({
                 "provider_id": provider,
                 "selection_mode": mode_name(policy.mode),
@@ -1366,6 +1495,7 @@ mod imp {
                 "auto_selected_account_id": winner,
                 "provider_reset_override": provider_override.as_ref().map(reset_override_json),
                 "accounts": rows,
+                "totals_by_unit": serde_json::to_value(&totals)?,
             }));
         }
 
@@ -1389,6 +1519,137 @@ mod imp {
                 text.push_str("no accounts registered\n");
             }
             print!("{text}");
+            Ok(())
+        }
+    }
+
+    fn fraction_text(value: Option<f64>) -> String {
+        value.map_or_else(|| "-".to_owned(), |v| format!("{:.0}%", v * 100.0))
+    }
+
+    fn amount_text(value: f64) -> String {
+        if value.fract() == 0.0 {
+            format!("{value:.0}")
+        } else {
+            format!("{value:.2}")
+        }
+    }
+
+    /// Indented detail lines for one account: local consumption/reservations
+    /// with provenance, configured limits and exhaustion warnings.
+    fn detail_text(detail: &AccountUsageDetail) -> String {
+        let mut text = String::new();
+        for window in &detail.windows {
+            let consumed = window
+                .consumed
+                .map_or_else(|| "no signal".to_owned(), amount_text);
+            text.push_str(&format!(
+                "      window {} [{}] {consumed} {:?}  reserved={}  source={:?}\n",
+                window.window_label,
+                window.resets_at.as_deref().unwrap_or("reset unknown"),
+                window.unit,
+                amount_text(window.reserved),
+                window.provenance,
+            ));
+        }
+        if let Some(limits) = &detail.limits {
+            text.push_str(&format!(
+                "      limits soft={} hard={} reserve={} state={:?}\n",
+                fraction_text(limits.soft_threshold),
+                fraction_text(limits.hard_threshold),
+                fraction_text(limits.reserve_floor),
+                detail.limit_state,
+            ));
+        }
+        for warning in &detail.warnings {
+            text.push_str(&format!("      warning: {}\n", warning.message));
+        }
+        text
+    }
+
+    fn totals_text(totals: &[UnitTotal]) -> String {
+        if totals.is_empty() {
+            return String::new();
+        }
+        let mut text =
+            String::from("  totals by unit (incomparable units are never summed together):\n");
+        for total in totals {
+            text.push_str(&format!(
+                "    {:?}: consumed={} reserved={} accounts={}{}\n",
+                total.unit,
+                total.consumed.map_or_else(|| "n/a".to_owned(), amount_text),
+                total.reserved.map_or_else(|| "n/a".to_owned(), amount_text),
+                total.accounts,
+                if total.excluded_stale > 0 {
+                    format!(" stale_excluded={}", total.excluded_stale)
+                } else {
+                    String::new()
+                },
+            ));
+        }
+        text
+    }
+
+    // ---- limits --------------------------------------------------------
+
+    fn limits(args: LimitsArgs) -> Result<()> {
+        let context = AccountContext::resolve(&args.common)?;
+        let account = context.find_account(&args.provider, &args.account_id)?;
+        // Only the fields named on the command line change; every omitted limit
+        // keeps its stored value, so `--soft` alone never drops `--hard`.
+        let field = |set: Option<f64>, clear: bool| match (set, clear) {
+            (Some(value), _) => LimitUpdate::Set(value),
+            (None, true) => LimitUpdate::Clear,
+            (None, false) => LimitUpdate::Keep,
+        };
+        let patch = if args.clear {
+            LimitsPatch {
+                soft_threshold: LimitUpdate::Clear,
+                hard_threshold: LimitUpdate::Clear,
+                reserve_floor: LimitUpdate::Clear,
+            }
+        } else {
+            LimitsPatch {
+                soft_threshold: field(args.soft, args.clear_soft),
+                hard_threshold: field(args.hard, args.clear_hard),
+                reserve_floor: field(args.reserve, args.clear_reserve_floor),
+            }
+        };
+        if patch.is_noop() {
+            bail!(
+                "pass at least one of --soft, --hard, --reserve, --clear-soft, --clear-hard, --clear-reserve-floor (or --clear)"
+            );
+        }
+        let mut store = AccountLimitsStore::load(&context.data_dir)
+            .context("cannot load the account limits")?;
+        let requested = store
+            .update(
+                &args.provider,
+                &account.id,
+                &account.account_incarnation,
+                patch,
+            )
+            .context("cannot persist the account limits")?;
+        if args.common.json {
+            print_json(&json!({
+                "provider_id": args.provider,
+                "account_id": account.id,
+                "limits": serde_json::to_value(requested)?,
+                "effective_hard_ceiling": requested.hard_ceiling(),
+            }))
+        } else {
+            if requested.is_empty() {
+                println!("cleared limits of {} account {}", args.provider, account.id);
+            } else {
+                println!(
+                    "{} account {}: soft={} hard={} reserve={}",
+                    args.provider,
+                    account.id,
+                    fraction_text(requested.soft_threshold),
+                    fraction_text(requested.hard_threshold),
+                    fraction_text(requested.reserve_floor),
+                );
+            }
             Ok(())
         }
     }

@@ -317,6 +317,8 @@ fn select_executable_researcher_for_adapter_runtime(
             observed_consumption_units: 0,
             marginal_cost_microunits: 0,
             exhausted: false,
+            limit_closed: false,
+            soft_reached: false,
             exhaustion_behavior: None,
             authorized_alternatives: Vec::new(),
             observation_revision: catalog_revision,

@@ -1,9 +1,12 @@
 # Run-Scoped Asynchronous Peer Coordination Plan
 
-> **Status** — Run-scoped asynchronous peer coordination is **P2 future work**
-> on the [product roadmap](../README.md#roadmap). Peer channels described here
-> are planned. See [Run-Scoped Orchestration](RUN_SCOPED_ORCHESTRATION.md) for
-> currently implemented orchestration behavior.
+> **Status** — Phase 1 opt-in bounded peer-advisory sharing for concurrent
+> `researcher` exploration shards is **implemented** over `MessagingBroker` and
+> `AssignmentMessagingServer`. Phase 2 (writable waves) and Phase 3
+> (matched-commit evaluation and gated adoption) remain future work on the
+> [product roadmap](../README.md#roadmap). See
+> [Run-Scoped Orchestration](RUN_SCOPED_ORCHESTRATION.md) for general
+> orchestration behavior.
 
 ## Motivation and architectural thesis
 
@@ -52,9 +55,12 @@ claim, budget, audit and merge authority.
   `acknowledge`.
 - [`supervise/assignment_execution.rs`](../crates/mars/src/supervise/assignment_execution.rs)
   skips the ordinary `AssignmentMessagingServer` binding when
-  `codex_managed_readonly_continuation_enabled()` is true. P2 adds scoped peer
-  bindings, automatic channel provisioning for eligible waves, typed advisory
-  payloads, bounded unread batches and chatter controls tied to swarm health.
+  `codex_managed_readonly_continuation_enabled()` is true. Phase 1 wires opt-in
+  scoped peer bindings, automatic channel provisioning for concurrent
+  `researcher` shards in `sharded_exploration`, typed advisory payloads,
+  authenticated persisted `PeerAdvisoryLimits`, bounded unread batches, and
+  chatter/health reporting into supervisor orchestration events and the
+  swarm-health circuit breaker.
 
 ## Protocol and runtime invariants
 
@@ -112,13 +118,21 @@ receiving assignment's own scope.
 
 ## Phased rollout (P2)
 
-### Phase 1 — Read-only exploration lanes
+### Phase 1 — Read-only exploration lanes (Implemented)
 
-Start with opt-in channels for concurrent `researcher` shards in
-`sharded_exploration`. Add a scoped peer-channel binding compatible with
-managed read-only confinement, exposing only advisory publish, bounded read
-and acknowledgement on the assigned channel. Preserve the pinned snapshot,
-zero-diff requirement and independent parent command and evidence audit.
+Opt-in bounded peer-advisory sharing is available for concurrent `researcher`
+shards in `sharded_exploration` (`peer_advisory_sharing: true` with optional
+`peer_advisory_limits`; disabled by default). The supervisor provisions a
+reserved `peer-advisory/<wave-id>` channel over `MessagingBroker` with
+authenticated persisted `PeerAdvisoryLimits` (restored without widening on
+recovery), binds each admitted researcher shard through a scoped
+`AssignmentMessagingServer` exposing only `message`, `read_messages`, and
+`acknowledge` on that channel, enforces repository-relative paths, host-path
+rejection/redaction, secret exclusion, and strict isolation from generic
+channel and `acknowledge` operations, and feeds chatter-limit pressure and run
+summaries into supervisor journal events, findings, and
+`SwarmHealthCircuitBreaker`. The pinned snapshot, zero-diff requirement, and
+independent parent command and evidence audit remain unchanged.
 
 ### Phase 2 — Advisory sharing for disjoint execution waves
 

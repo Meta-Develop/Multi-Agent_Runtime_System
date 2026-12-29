@@ -12,9 +12,10 @@ pub use crate::supervise_budget::{
 };
 use crate::{
     artifacts::{
-        repository_authenticator_key_only, state_auth::random_identifier, ArtifactFileDisposition,
-        ArtifactRecoveryFile, ArtifactRunReader, ArtifactRunWriter, ArtifactScratchDirectory,
-        RunArtifactFamily,
+        repository_authenticator_key_only,
+        state_auth::{random_identifier, sha256_hex},
+        ArtifactFileDisposition, ArtifactRecoveryFile, ArtifactRunReader, ArtifactRunWriter,
+        ArtifactScratchDirectory, RunArtifactFamily,
     },
     decision_ref::DecisionRef,
     external_agent::{
@@ -226,22 +227,135 @@ pub(crate) fn live_quota_context_for_run(repo: &Path) -> Result<Option<LiveQuota
     Ok(Some(context))
 }
 
+/// The configured pool of `runtime` that serves the selected launch `account`.
+///
+/// Several pools of one runtime (one per account) resolve by exact
+/// `(runtime, account)` identity. Without an account identity a runtime with
+/// several pools is ambiguous and fails closed; so does an account that more
+/// than one pool names (for example two windows), which never resolves to
+/// whichever pool happens to be listed first.
 pub(crate) fn live_quota_pool_for_runtime<'context>(
     context: &'context LiveQuotaSelectionContext,
     runtime: &str,
+    account: Option<&str>,
 ) -> Result<&'context crate::optimizer::quota_pools::EntitlementDescriptor> {
-    context
+    let runtime_pools: Vec<_> = context
         .config
         .pools
         .iter()
-        .find(|pool| pool.runtime.as_str() == runtime)
-        .with_context(|| {
-            format!(
-                "operator quota config {} has no pool for selected runtime '{}'",
-                context.relative_path.display(),
-                runtime
-            )
-        })
+        .filter(|pool| pool.runtime.as_str() == runtime)
+        .collect();
+    if runtime_pools.is_empty() {
+        bail!(
+            "operator quota config {} has no pool for selected runtime '{}'",
+            context.relative_path.display(),
+            runtime
+        );
+    }
+    let candidates: Vec<_> = match account {
+        Some(account) => {
+            let matching: Vec<_> = runtime_pools
+                .iter()
+                .copied()
+                .filter(|pool| pool.account.as_str() == account)
+                .collect();
+            if matching.is_empty() {
+                bail!(
+                    "operator quota config {} has no pool for runtime '{}' bound to the selected account",
+                    context.relative_path.display(),
+                    runtime
+                );
+            }
+            matching
+        }
+        None => runtime_pools,
+    };
+    match candidates.as_slice() {
+        [pool] => Ok(pool),
+        _ => bail!(
+            "operator quota config {} has several pools for runtime '{}' and no selected account identifies one; the launch account is ambiguous",
+            context.relative_path.display(),
+            runtime
+        ),
+    }
+}
+
+#[cfg(test)]
+mod live_quota_pool_resolution_tests {
+    use super::*;
+    use crate::optimizer::quota_pools::{
+        AccountId, EntitlementDescriptor, ExhaustionBehavior, NominalCapacity, PoolKind,
+        QuotaConfig, RateLimits, ResetWindow, QUOTA_CONFIG_VERSION,
+    };
+
+    fn pool(runtime: &str, account: &str) -> EntitlementDescriptor {
+        EntitlementDescriptor {
+            runtime: crate::optimizer::ids::RuntimeSlug::new(runtime).expect("runtime"),
+            account: AccountId::new(account).expect("account"),
+            pool_kind: PoolKind::Metered,
+            window: ResetWindow::None,
+            nominal_capacity: NominalCapacity::Units(1_000),
+            rate_limits: RateLimits::default(),
+            priority_tier: None,
+            exhaustion_behavior: ExhaustionBehavior::FailClosed,
+            authorized_alternatives: Vec::new(),
+            declared_list_price_microunits: Some(1),
+        }
+    }
+
+    fn context(pools: Vec<EntitlementDescriptor>) -> LiveQuotaSelectionContext {
+        LiveQuotaSelectionContext {
+            repo: PathBuf::from("."),
+            relative_path: PathBuf::from("config/operator-quota.json"),
+            config: QuotaConfig {
+                version: QUOTA_CONFIG_VERSION,
+                pools,
+            },
+        }
+    }
+
+    #[test]
+    fn two_pools_of_one_runtime_resolve_to_the_selected_accounts_pool() {
+        let context = context(vec![pool("codex", "work"), pool("codex", "second")]);
+        for account in ["work", "second"] {
+            let resolved = live_quota_pool_for_runtime(&context, "codex", Some(account))
+                .expect("the selected account's pool resolves cleanly");
+            assert_eq!(resolved.account.as_str(), account);
+        }
+    }
+
+    #[test]
+    fn a_runtime_with_several_pools_fails_closed_without_an_account_identity() {
+        let context = context(vec![pool("codex", "work"), pool("codex", "second")]);
+        let error = live_quota_pool_for_runtime(&context, "codex", None)
+            .expect_err("no account identity disambiguates two pools");
+        assert!(error.to_string().contains("ambiguous"), "{error}");
+        let error = live_quota_pool_for_runtime(&context, "codex", Some("stranger"))
+            .expect_err("an account without a pool never borrows another's");
+        assert!(error.to_string().contains("no pool"), "{error}");
+    }
+
+    #[test]
+    fn an_account_named_by_two_pools_of_the_runtime_is_ambiguous() {
+        let mut monthly = pool("codex", "work");
+        monthly.window = ResetWindow::CalendarMonth;
+        let context = context(vec![
+            pool("codex", "work"),
+            monthly,
+            pool("codex", "second"),
+        ]);
+        let error = live_quota_pool_for_runtime(&context, "codex", Some("work"))
+            .expect_err("two pools match the same (runtime, account)");
+        assert!(error.to_string().contains("ambiguous"), "{error}");
+    }
+
+    #[test]
+    fn a_unique_pool_resolves_with_or_without_an_account_identity() {
+        let context = context(vec![pool("codex", "work"), pool("claude", "other")]);
+        assert!(live_quota_pool_for_runtime(&context, "codex", None).is_ok());
+        assert!(live_quota_pool_for_runtime(&context, "codex", Some("work")).is_ok());
+        assert!(live_quota_pool_for_runtime(&context, "grok", None).is_err());
+    }
 }
 
 pub(crate) fn live_quota_concurrency_bound(
@@ -347,7 +461,11 @@ pub use accepted_task_cost::{
 mod environment_observation;
 mod outcome_history;
 mod prior_input;
-pub(crate) use prior_input::{FrozenOperatorPriorData, OperatorPriorDataGuard};
+#[cfg(test)]
+pub(crate) use prior_input::bind_test_effective_priors;
+pub(crate) use prior_input::{
+    effective_prior_dataset, FrozenOperatorPriorData, OperatorPriorDataGuard,
+};
 pub(crate) mod deepseek_qualification;
 pub(crate) mod grok_acp_qualification;
 mod runtime_executables;
@@ -4566,11 +4684,43 @@ fn write_test_finalized_megafile_decomposition_evidence_with_binding(
     Ok(())
 }
 
+const FIELD_GUIDE_PROMPT_DIGEST_DOMAIN: &[u8] = b"MARS\0field-guide-prompt-content\0sha256\0v1\0";
+
+fn append_canonical_digest_len(canonical: &mut Vec<u8>, len: usize) -> Result<()> {
+    let len = u64::try_from(len).context("field-guide prompt digest length overflowed u64")?;
+    canonical.extend_from_slice(&len.to_be_bytes());
+    Ok(())
+}
+
+/// Computes a deterministic, nonce-free SHA-256 digest over the exact selected
+/// field-guide entries in prompt display order (`finding`, `context`, `date`,
+/// `source_run`).
+fn canonical_field_guide_prompt_sha256(
+    selected_newest_first: &[DecodedFieldGuidePromptEntry],
+) -> Result<String> {
+    let mut canonical = Vec::new();
+    canonical.extend_from_slice(FIELD_GUIDE_PROMPT_DIGEST_DOMAIN);
+    append_canonical_digest_len(&mut canonical, selected_newest_first.len())?;
+    for entry in selected_newest_first.iter().rev() {
+        for field in [
+            entry.finding().as_bytes(),
+            entry.context().as_bytes(),
+            entry.date().as_bytes(),
+            entry.source_run().as_bytes(),
+        ] {
+            append_canonical_digest_len(&mut canonical, field.len())?;
+            canonical.extend_from_slice(field);
+        }
+    }
+    Ok(sha256_hex(&canonical))
+}
+
 /// Immutable, independently bounded guide payload shared by every prompt in
 /// one supervise run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SupervisorFieldGuidePrompt {
     section: String,
+    prompt_sha256: String,
     entry_count: usize,
     line_count: usize,
     rendered_bytes: usize,
@@ -4587,6 +4737,13 @@ impl SupervisorFieldGuidePrompt {
         let rendered = store
             .render_for_prompt()
             .context("failed to render authenticated field guide for supervise prompts")?;
+        Self::from_rendered(&rendered)
+    }
+
+    fn from_store_for_paths(store: &FieldGuideStore, assigned_paths: &[PathBuf]) -> Result<Self> {
+        let rendered = store.render_for_prompt_scoped(assigned_paths).context(
+            "failed to render path-scoped authenticated field guide for supervise prompts",
+        )?;
         Self::from_rendered(&rendered)
     }
 
@@ -4643,6 +4800,7 @@ impl SupervisorFieldGuidePrompt {
             }
         }
         let section = field_guide_prompt_section(&selected_newest_first, &nonce)?;
+        let prompt_sha256 = canonical_field_guide_prompt_sha256(&selected_newest_first)?;
         let entry_count = selected_newest_first.len();
         let line_count = section.lines().count();
         let rendered_bytes = section.len();
@@ -4654,12 +4812,17 @@ impl SupervisorFieldGuidePrompt {
         let omitted_entry_count = total_entry_count.saturating_sub(entry_count);
         Ok(Self {
             section,
+            prompt_sha256,
             entry_count,
             line_count,
             rendered_bytes,
             omitted_entry_count,
             cap_applied: omitted_entry_count > 0,
         })
+    }
+
+    fn prompt_sha256(&self) -> &str {
+        &self.prompt_sha256
     }
 }
 

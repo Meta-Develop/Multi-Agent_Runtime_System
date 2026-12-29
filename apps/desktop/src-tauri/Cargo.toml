@@ -31,7 +31,7 @@ coding_agent_manager_core = { package = "coding-agent-manager", path = "../../..
 tauri = { version = "2.12.5", features = [], optional = true }
 open = { version = "5", features = ["shellexecute-on-windows"], optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 # RFC 3339 validation at the IPC boundary (`commands::is_rfc3339`); same pin as core.
 time = { version = "0.3", features = ["formatting", "parsing"] }

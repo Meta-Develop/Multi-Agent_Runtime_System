@@ -11496,7 +11496,7 @@ fn writable_grok_47_binds_selection_schema_protocol_and_worktree_proof() -> Resu
         ));
     let refusal = acp.current_grok_writable_contract().unwrap_err();
     assert!(refusal.is::<crate::supervise::grok_acp_qualification::QualificationRequired>());
-    assert!(refusal.to_string().contains("--qualify-grok47-acp"));
+    assert!(refusal.to_string().contains("--qualify-grok-acp"));
     assert!(acp.verified_writable_capabilities(RuntimeId::Grok).is_err());
     // The legacy 4.6 ACP contract does not require the 4.7 exception.
     let legacy = acp
@@ -19912,5 +19912,105 @@ fn unsupported_private_storage_fails_closed() -> Result<()> {
     let error = crate::safe_state::SafeRoot::open_or_create(&private).unwrap_err();
     assert!(error.to_string().contains("owner-private"));
     assert!(!private.exists());
+    Ok(())
+}
+
+#[test]
+fn budget_account_identity_names_the_account_the_launch_froze() {
+    use crate::supervise_budget::BudgetAccountIdentity;
+    let temp = tempfile::tempdir().expect("temp");
+    let claude = ExternalAgentCommand::claude_consultant(
+        "never-invoke",
+        temp.path(),
+        "prompt",
+        "events",
+        "report",
+        std::time::Duration::from_secs(1),
+    );
+    // No selected managed account is never mistaken for a managed one.
+    assert_eq!(
+        claude.budget_account_identity(),
+        BudgetAccountIdentity::Unspecified
+    );
+    let bound = claude.with_claude_run_account_binding(Some(FrozenClaudeSelectedBinding {
+        authority_socket: None,
+        authority_id: Some("authority".to_owned()),
+        provider_id: "claude-code".to_owned(),
+        account_id: "work".to_owned(),
+        account_incarnation: "0123456789abcdef0123456789abcdef".to_owned(),
+        selection_revision: 3,
+    }));
+    assert_eq!(
+        bound.budget_account_identity(),
+        BudgetAccountIdentity::Selected {
+            authority_id: "authority".to_owned(),
+            provider_id: "claude-code".to_owned(),
+            account_id: "work".to_owned(),
+            account_incarnation: "0123456789abcdef0123456789abcdef".to_owned(),
+            selection_revision: 3,
+        }
+    );
+    // Another runtime's frozen account is not this launch's account.
+    let codex = ExternalAgentCommand::codex(
+        "never-invoke",
+        temp.path(),
+        "prompt",
+        "events",
+        "report",
+        std::time::Duration::from_secs(1),
+    )
+    .with_claude_run_account_binding(Some(FrozenClaudeSelectedBinding {
+        authority_socket: None,
+        authority_id: None,
+        provider_id: "claude-code".to_owned(),
+        account_id: "work".to_owned(),
+        account_incarnation: "0123456789abcdef0123456789abcdef".to_owned(),
+        selection_revision: 1,
+    }));
+    assert_eq!(
+        codex.budget_account_identity(),
+        BudgetAccountIdentity::Unspecified
+    );
+}
+
+#[test]
+fn credential_account_id_names_only_the_launch_runtimes_selected_binding() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let new_codex = || {
+        ExternalAgentCommand::codex(
+            "never-invoke",
+            temp.path(),
+            "prompt",
+            "events",
+            "report",
+            std::time::Duration::from_secs(1),
+        )
+    };
+    let mut codex = new_codex();
+    assert_eq!(codex.credential_account_id(), None);
+    codex.codex_run_account_binding = Some(CodexRunAccountBinding::LocalAuth);
+    assert_eq!(codex.credential_account_id(), None);
+    codex.codex_run_account_binding = Some(CodexRunAccountBinding::Selected(
+        crate::account_authority::FrozenCodexSelectedBinding {
+            authority_socket: None,
+            authority_id: "authority".into(),
+            provider_id: "codex-cli".into(),
+            account_id: "acct-a".into(),
+            account_incarnation: "incarnation".into(),
+            selection_revision: 1,
+        },
+    ));
+    assert_eq!(codex.credential_account_id(), Some("acct-a"));
+    // Another runtime's frozen account is not this launch's credential.
+    let other_runtime =
+        new_codex().with_claude_run_account_binding(Some(FrozenClaudeSelectedBinding {
+            authority_socket: None,
+            authority_id: None,
+            provider_id: "claude-code".to_owned(),
+            account_id: "work".to_owned(),
+            account_incarnation: "0123456789abcdef0123456789abcdef".to_owned(),
+            selection_revision: 1,
+        }));
+    assert_eq!(other_runtime.credential_account_id(), None);
     Ok(())
 }

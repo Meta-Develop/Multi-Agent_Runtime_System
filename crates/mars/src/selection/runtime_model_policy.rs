@@ -236,36 +236,83 @@ pub(crate) fn constrain(input: &mut selection::SelectionInput) {
     constrain_with_trusted_codex_version(input, trusted_codex.as_deref());
 }
 
+fn trusted_codex_cli_version(trusted_codex_version: Option<&str>) -> Option<ObservedCliVersion> {
+    trusted_codex_version.map(|raw| match parse_semver_version(raw) {
+        Some(version) => ObservedCliVersion::Verified(version),
+        None => ObservedCliVersion::InvalidOrMissingObserved,
+    })
+}
+
+/// Policy models whose minimum CLI version `catalog` does not satisfy, judged
+/// from that catalog's own observed CLI version (and the trusted Codex version
+/// for the Codex runtime).
+fn cli_gated_policy_models(
+    catalog: &selection::RuntimeCatalog,
+    trusted_codex: Option<ObservedCliVersion>,
+) -> BTreeSet<String> {
+    let Some(list) = policy().required_models.get(&catalog.runtime) else {
+        return BTreeSet::new();
+    };
+    let observed_version = catalog_cli_version(catalog);
+    let trusted_override = if catalog.runtime == "codex" {
+        trusted_codex
+    } else {
+        None
+    };
+    list.iter()
+        .filter(|entry| {
+            !entry_satisfies_cli_version(entry, observed_version)
+                || trusted_override
+                    .is_some_and(|trusted| !entry_satisfies_cli_version(entry, trusted))
+        })
+        .map(|entry| entry.model.clone())
+        .collect()
+}
+
+/// Models `catalog` may not run because its own observed CLI version is below
+/// the policy floor. Sibling account catalogs are judged one by one with this
+/// before they are combined, so a newer sibling never launders an older one.
+pub(crate) fn cli_gated_models(catalog: &selection::RuntimeCatalog) -> BTreeSet<String> {
+    let trusted_codex = crate::codex_catalog::current_trusted_version();
+    cli_gated_models_with_trusted_codex_version(catalog, trusted_codex.as_deref())
+}
+
+pub(crate) fn cli_gated_models_with_trusted_codex_version(
+    catalog: &selection::RuntimeCatalog,
+    trusted_codex_version: Option<&str>,
+) -> BTreeSet<String> {
+    cli_gated_policy_models(catalog, trusted_codex_cli_version(trusted_codex_version))
+}
+
 pub(crate) fn constrain_with_trusted_codex_version(
     input: &mut selection::SelectionInput,
     trusted_codex_version: Option<&str>,
 ) {
-    let trusted_codex = trusted_codex_version.map(|raw| match parse_semver_version(raw) {
-        Some(version) => ObservedCliVersion::Verified(version),
-        None => ObservedCliVersion::InvalidOrMissingObserved,
-    });
+    let trusted_codex = trusted_codex_cli_version(trusted_codex_version);
     let mut forbidden = Vec::new();
     for catalog in &input.catalogs {
-        let Some(list) = policy().required_models.get(&catalog.runtime) else {
+        let gated = cli_gated_policy_models(catalog, trusted_codex);
+        if gated.is_empty() {
             continue;
-        };
-        let observed_version = catalog_cli_version(catalog);
-        let trusted_override = if catalog.runtime == "codex" {
-            trusted_codex
-        } else {
-            None
-        };
+        }
+        // The selector compares the complete candidate key, so the gate must
+        // name every account key it can generate for the runtime: the unnamed
+        // key and each named account (several pools, or a quota overlay).
+        let mut accounts: BTreeSet<Option<String>> = BTreeSet::new();
+        accounts.insert(None);
+        accounts.extend(
+            selection::candidate_account_identities(input, &catalog.runtime)
+                .into_iter()
+                .map(|(key_account, _)| key_account),
+        );
         for model in &catalog.models {
-            let incompatible_cli = list.iter().any(|entry| {
-                entry.model == model.model
-                    && (!entry_satisfies_cli_version(entry, observed_version)
-                        || trusted_override
-                            .is_some_and(|trusted| !entry_satisfies_cli_version(entry, trusted)))
-            });
-            if incompatible_cli {
-                for effort in &model.supported_efforts {
+            if !gated.contains(&model.model) {
+                continue;
+            }
+            for effort in &model.supported_efforts {
+                for account_id in &accounts {
                     forbidden.push(selection::CandidateKey {
-                        account_id: None,
+                        account_id: account_id.clone(),
                         runtime: catalog.runtime.clone(),
                         model: model.model.clone(),
                         effort: *effort,

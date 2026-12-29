@@ -105,9 +105,7 @@ fn record_claude_completion_with_stream(
         9_999_999,
         ClaudeTransportAuthMode::BareApiKey,
     )
-    .and_then(|binding| {
-        binding.with_requested_model(crate::runtime_adapter::claude::CLAUDE_MANAGED_PRIMARY_MODEL)
-    })
+    .and_then(|binding| binding.with_requested_model(CLAUDE_MANAGED_PRIMARY_MODEL))
     .map_err(anyhow::Error::msg)?;
     let grant = ClaudeTransportCredentialGrant::new(binding.clone(), b"fake-key".to_vec())
         .map_err(anyhow::Error::msg)?;

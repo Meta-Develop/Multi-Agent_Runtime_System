@@ -526,12 +526,12 @@ and benchmark/snapshot date. An xhigh score cannot stand in for a low score.
 Grok 4.7 ACP writable admission
 stays off pending Linux credential-confined, account-bound managed acceptance
 in Issue #616, returning
-`writable_grok47_acp_qualification_required`. The sole exception is an explicit
-operator `run --qualify-grok47-acp` on a fresh Codex-supervised run:
-one 4.7/xhigh terminal Worker, at most 160,000 hard tokens, a 1,200-second child
+`writable_grok_acp_qualification_required`. The sole exception is an explicit
+operator `run --qualify-grok-acp` on a fresh Codex-supervised run:
+one terminal Worker with an explicit model and canonical effort from the plan, at most 160,000 hard tokens, a 1,200-second child
 timeout, and zero retries or gate corrections. The exception is process-local,
 bound to the repository/run/assignment, and becomes usable only after writing
-`qualification/grok47-acp.json` into authenticated run evidence. Plans, Worker
+`qualification/grok-acp.json` into authenticated run evidence. Plans, Worker
 text and environment variables cannot grant it; resumption cannot restore it.
 All existing selection, account, identity, schema, confinement and publication
 gates still apply. This does not change 4.6 ACP admission or qualify production
@@ -1008,18 +1008,31 @@ resolved scheduler fan-out.
 strict JSON snapshot owned by the operator. Its top-level fields are
 `schema_version: 1`, `dataset_id`, `revision`, `published_on`, `models`, and
 `capability_policy`. Each `models` entry uses the `ModelPrior` shape shown in
-[`crates/mars/src/selection/data/priors-2026-08-07.json`](../../crates/mars/src/selection/data/priors-2026-08-07.json);
+the test-only sample
+[`crates/mars/tests/fixtures/model-data/priors-fixture.json`](../../crates/mars/tests/fixtures/model-data/priors-fixture.json);
 `capability_policy` uses the existing `ModelCapabilityPolicy` shape with `id`,
 `version`, `source`, and dated model evidence rows. The path must be inside
 `--repo`; symlinks, traversal, hard-linked leaves, oversized files, unknown
 fields, duplicate models, and malformed dates or evidence are refused.
 This feature requires Unix component-wise path confinement (including WSL);
 native Windows refuses `--prior-data` and continuation of a run containing
-prior data. Legacy runs without prior data retain their existing behavior.
+prior data. Runs without prior data use the empty production baseline described
+below: no model is admitted until the operator supplies `--prior-data`.
 
-The snapshot may add or update dated model priors. Bundled objective
-calibration, model prohibitions, role and long-context vetoes, and judgment
-effort floors remain binding. A newly advertised model needs both a dated
+The shipped baseline
+([`priors-baseline.json`](../../crates/mars/src/selection/data/priors-baseline.json))
+contains only the schema and `objective_profiles`; its `models` list,
+`model-capabilities.json`, and `seed-evidence-v0.json` are intentionally empty.
+No model, generation, or runtime is pinned in the product. Operators supply
+`--prior-data` and capability overlays when using judgment roles or
+legacy-strict authorization; unknown models fail closed until an active
+operator policy, routing policy, or measured prior admits them.
+
+The snapshot supplies the dated model priors and capability overlays; the
+empty baseline contributes none. Bundled objective calibration, role and
+long-context vetoes, and judgment effort floors remain binding, while model
+admission and any model prohibitions come only from the operator snapshot and
+capability overlays. A newly advertised model needs both a dated
 prior and an eligible operator capability row before execution admission;
 unknown models receive no inferred quality, cost, or authority. This source is
 operator-declared prior evidence, distinct from MARS's authenticated

@@ -270,8 +270,40 @@ struct LedgerThrottleRecord {
     account_incarnation: String,
     /// RFC 3339 deadline.
     until: String,
+    /// RFC 3339 instant the request that observed this 429 was dispatched.
+    /// Lets any process that merges the ledger discard a cooldown observed
+    /// through a predecessor credential. Absent on older documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatched_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recorded_at: Option<String>,
+}
+
+/// Durable invalidation watermark of one account incarnation: nothing
+/// observed through the credential it replaced (a snapshot captured, or a 429
+/// whose request was dispatched, at or before `invalidated_at`) may be loaded
+/// from this ledger again, by any process.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LedgerInvalidationRecord {
+    provider_id: String,
+    account_id: String,
+    account_incarnation: String,
+    /// RFC 3339 instant of the invalidation.
+    invalidated_at: String,
+}
+
+/// Durable snapshot-only eviction watermark of one account incarnation (for
+/// example after malformed rate-limit headers): a snapshot captured at or
+/// before `cleared_at` is never loaded again. Cooldowns are unaffected.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LedgerSnapshotsClearedRecord {
+    provider_id: String,
+    account_id: String,
+    account_incarnation: String,
+    /// RFC 3339 instant of the eviction.
+    cleared_at: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -294,6 +326,13 @@ struct LedgerDocument {
     entries: Vec<LedgerSnapshotRecord>,
     #[serde(default)]
     throttles: Vec<LedgerThrottleRecord>,
+    /// Absent unless an incarnation was invalidated; older documents omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    invalidations: Vec<LedgerInvalidationRecord>,
+    /// Absent unless an incarnation's snapshots were evicted; older documents
+    /// omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    snapshots_cleared_at: Vec<LedgerSnapshotsClearedRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     burn_rates: Vec<LedgerBurnRateRecord>,
 }
@@ -315,6 +354,14 @@ fn clean(value: &str) -> Option<String> {
 pub struct UsageLedger {
     entries: BTreeMap<SnapshotKey, QuotaSnapshot>,
     throttles: BTreeMap<ThrottleKey, ThrottleObservation>,
+    /// Dispatch instant of the request behind each throttle, when known.
+    throttle_dispatched: BTreeMap<ThrottleKey, OffsetDateTime>,
+    /// Latest invalidation of each incarnation. Observations at or before it
+    /// belong to a predecessor credential and are never kept.
+    invalidated: BTreeMap<ThrottleKey, OffsetDateTime>,
+    /// Latest snapshot-only eviction of each incarnation. Snapshots at or
+    /// before it are never kept; cooldowns are unaffected.
+    snapshots_cleared: BTreeMap<ThrottleKey, OffsetDateTime>,
     pub(crate) burn_velocity: BurnVelocityTracker,
 }
 
@@ -433,12 +480,54 @@ impl UsageLedger {
         )
     }
 
+    /// [`Self::record_throttle`] that also remembers when the observing request
+    /// was dispatched (the latest one wins), so a merging process can tell a
+    /// predecessor credential's cooldown from a replacement's.
+    pub fn record_throttle_dispatched(
+        &mut self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: &str,
+        until: OffsetDateTime,
+        dispatched_at: Option<OffsetDateTime>,
+    ) -> bool {
+        self.insert_throttle_dispatched(
+            provider_id,
+            account_id,
+            account_incarnation,
+            ThrottleObservation {
+                until,
+                recorded_at: Some(OffsetDateTime::now_utc()),
+            },
+            dispatched_at,
+        )
+    }
+
     pub(crate) fn insert_throttle(
         &mut self,
         provider_id: &str,
         account_id: &str,
         account_incarnation: &str,
         observation: ThrottleObservation,
+    ) -> bool {
+        self.insert_throttle_dispatched(
+            provider_id,
+            account_id,
+            account_incarnation,
+            observation,
+            None,
+        )
+    }
+
+    /// Store a throttle observation together with the dispatch instant of the
+    /// request that observed it, when known (the latest dispatch wins).
+    pub(crate) fn insert_throttle_dispatched(
+        &mut self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: &str,
+        observation: ThrottleObservation,
+        dispatched_at: Option<OffsetDateTime>,
     ) -> bool {
         let (Some(provider), Some(account), Some(incarnation)) = (
             clean(provider_id),
@@ -447,11 +536,200 @@ impl UsageLedger {
         ) else {
             return false;
         };
+        let key = (provider, account, incarnation);
         self.throttles
-            .entry((provider, account, incarnation))
+            .entry(key.clone())
             .and_modify(|current| current.extend(observation))
             .or_insert(observation);
+        if let Some(dispatched_at) = dispatched_at {
+            let slot = self.throttle_dispatched.entry(key).or_insert(dispatched_at);
+            if *slot < dispatched_at {
+                *slot = dispatched_at;
+            }
+        }
         true
+    }
+
+    /// Record that `(provider, account, incarnation)` was invalidated at `at`
+    /// (the latest instant wins) and drop whatever the ledger holds from before
+    /// it. The oldest watermark is forgotten once the cap is exceeded.
+    pub fn record_invalidation(
+        &mut self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: &str,
+        at: OffsetDateTime,
+    ) {
+        let (Some(provider), Some(account), Some(incarnation)) = (
+            clean(provider_id),
+            clean(account_id),
+            clean(account_incarnation),
+        ) else {
+            return;
+        };
+        let marked = self
+            .invalidated
+            .entry((provider, account, incarnation))
+            .or_insert(at);
+        if *marked < at {
+            *marked = at;
+        }
+        while self.invalidated.len() > MAX_LEDGER_ENTRIES {
+            let oldest = self
+                .invalidated
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(key) => {
+                    self.invalidated.remove(&key);
+                }
+                None => break,
+            }
+        }
+        self.apply_invalidations();
+    }
+
+    /// Record that the snapshots of `(provider, account, incarnation)` were
+    /// evicted at `at` (the latest instant wins) and drop every snapshot
+    /// captured at or before it. Cooldowns are kept.
+    pub fn record_snapshots_cleared(
+        &mut self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: &str,
+        at: OffsetDateTime,
+    ) {
+        let (Some(provider), Some(account), Some(incarnation)) = (
+            clean(provider_id),
+            clean(account_id),
+            clean(account_incarnation),
+        ) else {
+            return;
+        };
+        let marked = self
+            .snapshots_cleared
+            .entry((provider, account, incarnation))
+            .or_insert(at);
+        if *marked < at {
+            *marked = at;
+        }
+        while self.snapshots_cleared.len() > MAX_LEDGER_ENTRIES {
+            let oldest = self
+                .snapshots_cleared
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(key) => {
+                    self.snapshots_cleared.remove(&key);
+                }
+                None => break,
+            }
+        }
+        self.apply_snapshots_cleared();
+    }
+
+    /// Every `(provider_id, account_id, incarnation, cleared_at)` watermark.
+    pub fn snapshots_cleared(&self) -> impl Iterator<Item = (&str, &str, &str, OffsetDateTime)> {
+        self.snapshots_cleared
+            .iter()
+            .map(|((provider, account, inc), at)| {
+                (provider.as_str(), account.as_str(), inc.as_str(), *at)
+            })
+    }
+
+    fn apply_snapshots_cleared(&mut self) {
+        if self.snapshots_cleared.is_empty() {
+            return;
+        }
+        let cleared = &self.snapshots_cleared;
+        self.entries.retain(|key, snapshot| {
+            cleared
+                .get(&(
+                    key.provider_id.clone(),
+                    key.account_id.clone(),
+                    key.account_incarnation.clone(),
+                ))
+                .is_none_or(|at| captured_at(snapshot).is_some_and(|captured| captured > *at))
+        });
+    }
+
+    /// Latest recorded invalidation of one exact incarnation.
+    pub fn invalidated_at(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: &str,
+    ) -> Option<OffsetDateTime> {
+        self.invalidated
+            .get(&(
+                provider_id.to_owned(),
+                account_id.to_owned(),
+                account_incarnation.to_owned(),
+            ))
+            .copied()
+    }
+
+    /// Every `(provider_id, account_id, incarnation, invalidated_at)` watermark.
+    pub fn invalidations(&self) -> impl Iterator<Item = (&str, &str, &str, OffsetDateTime)> {
+        self.invalidated
+            .iter()
+            .map(|((provider, account, inc), at)| {
+                (provider.as_str(), account.as_str(), inc.as_str(), *at)
+            })
+    }
+
+    /// Drop every snapshot captured, and every throttle dispatched, at or before
+    /// its incarnation's invalidation watermark. A snapshot with an unparsable
+    /// capture time proves nothing about being newer and is dropped too; a
+    /// throttle without a recorded dispatch instant cannot be dated here (the
+    /// invalidating write discards it explicitly).
+    fn apply_invalidations(&mut self) {
+        if self.invalidated.is_empty() {
+            return;
+        }
+        let invalidated = &self.invalidated;
+        self.entries.retain(|key, snapshot| {
+            invalidated
+                .get(&(
+                    key.provider_id.clone(),
+                    key.account_id.clone(),
+                    key.account_incarnation.clone(),
+                ))
+                .is_none_or(|at| captured_at(snapshot).is_some_and(|captured| captured > *at))
+        });
+        let dispatched = &self.throttle_dispatched;
+        self.throttles.retain(|key, _| {
+            invalidated.get(key).is_none_or(|at| {
+                dispatched
+                    .get(key)
+                    .is_none_or(|dispatched_at| dispatched_at > at)
+            })
+        });
+        self.sync_throttle_dispatched();
+    }
+
+    /// Dispatch instant of the request behind a stored throttle, when recorded.
+    pub fn throttle_dispatched_at(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: &str,
+    ) -> Option<OffsetDateTime> {
+        self.throttle_dispatched
+            .get(&(
+                provider_id.to_owned(),
+                account_id.to_owned(),
+                account_incarnation.to_owned(),
+            ))
+            .copied()
+    }
+
+    fn sync_throttle_dispatched(&mut self) {
+        let throttles = &self.throttles;
+        self.throttle_dispatched
+            .retain(|key, _| throttles.contains_key(key));
     }
 
     /// Non-expired snapshots for one exact account incarnation.
@@ -541,6 +819,7 @@ impl UsageLedger {
             .retain(|(provider, account, _), observation| {
                 !matches(provider, account) || !observation.precedes_reset(reset_boundary)
             });
+        self.sync_throttle_dispatched();
         count != self.entries.len() + self.throttles.len()
     }
 
@@ -551,6 +830,7 @@ impl UsageLedger {
             .retain(|_, snapshot| !snapshot_is_expired_at(snapshot, now));
         self.throttles
             .retain(|_, observation| observation.until > now);
+        self.sync_throttle_dispatched();
     }
 
     /// Drop every entry whose `(provider, account, incarnation)` is not in
@@ -574,6 +854,7 @@ impl UsageLedger {
             .retain(|key, _| is_live(&key.provider_id, &key.account_id, &key.account_incarnation));
         self.throttles
             .retain(|(provider, account, inc), _| is_live(provider, account, inc));
+        self.sync_throttle_dispatched();
         self.burn_velocity
             .retain_incarnations(|provider, account, inc| {
                 inc.is_some_and(|inc| is_live(provider, account, inc))
@@ -607,6 +888,7 @@ impl UsageLedger {
                 None => break,
             }
         }
+        self.sync_throttle_dispatched();
     }
 
     /// Serialize the pruned, bounded ledger.
@@ -640,9 +922,37 @@ impl UsageLedger {
                         account_id: account.clone(),
                         account_incarnation: inc.clone(),
                         until: observation.until.format(&Rfc3339).ok()?,
+                        dispatched_at: pruned
+                            .throttle_dispatched
+                            .get(&(provider.clone(), account.clone(), inc.clone()))
+                            .and_then(|at| at.format(&Rfc3339).ok()),
                         recorded_at: observation
                             .recorded_at
                             .and_then(|at| at.format(&Rfc3339).ok()),
+                    })
+                })
+                .collect(),
+            invalidations: pruned
+                .invalidated
+                .iter()
+                .filter_map(|((provider, account, inc), at)| {
+                    Some(LedgerInvalidationRecord {
+                        provider_id: provider.clone(),
+                        account_id: account.clone(),
+                        account_incarnation: inc.clone(),
+                        invalidated_at: at.format(&Rfc3339).ok()?,
+                    })
+                })
+                .collect(),
+            snapshots_cleared_at: pruned
+                .snapshots_cleared
+                .iter()
+                .filter_map(|((provider, account, inc), at)| {
+                    Some(LedgerSnapshotsClearedRecord {
+                        provider_id: provider.clone(),
+                        account_id: account.clone(),
+                        account_incarnation: inc.clone(),
+                        cleared_at: at.format(&Rfc3339).ok()?,
                     })
                 })
                 .collect(),
@@ -696,7 +1006,7 @@ impl UsageLedger {
         }
         for record in document.throttles {
             if let Ok(until) = OffsetDateTime::parse(&record.until, &Rfc3339) {
-                ledger.insert_throttle(
+                ledger.insert_throttle_dispatched(
                     &record.provider_id,
                     &record.account_id,
                     &record.account_incarnation,
@@ -704,6 +1014,31 @@ impl UsageLedger {
                         until,
                         recorded_at: parse_timestamp(record.recorded_at.as_deref()),
                     },
+                    record
+                        .dispatched_at
+                        .as_deref()
+                        .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok()),
+                );
+            }
+        }
+        for record in document.invalidations {
+            // An unparsable watermark is dropped: it cannot date anything.
+            if let Ok(at) = OffsetDateTime::parse(&record.invalidated_at, &Rfc3339) {
+                ledger.record_invalidation(
+                    &record.provider_id,
+                    &record.account_id,
+                    &record.account_incarnation,
+                    at,
+                );
+            }
+        }
+        for record in document.snapshots_cleared_at {
+            if let Ok(at) = OffsetDateTime::parse(&record.cleared_at, &Rfc3339) {
+                ledger.record_snapshots_cleared(
+                    &record.provider_id,
+                    &record.account_id,
+                    &record.account_incarnation,
+                    at,
                 );
             }
         }

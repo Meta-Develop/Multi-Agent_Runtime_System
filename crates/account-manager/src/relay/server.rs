@@ -38,17 +38,18 @@ use super::{
     TranslationContext, WireFormat,
 };
 use crate::account_authority::{validate_account_incarnation, SelectedUseLease};
+use crate::account_limits::{AccountLimits, AccountLimitsStore};
 use crate::error::{Error, Result};
 use crate::model::{ProviderQuotaList, QuotaListOutcome, RelaySettings, RelayStatus, RouteRule};
 use crate::providers;
 use crate::quota_cache::{
     classify_rate_limit_headers, global_observed_quota_cache, parse_rate_limit_reset_deadline,
-    parse_retry_after_deadline, ObservedQuotaCache, ParsedRateLimitHeaders,
+    parse_retry_after_deadline, relay_quota_cache, ObservedQuotaCache, ParsedRateLimitHeaders,
 };
 use crate::reset_override::ResetOverrideStore;
 use crate::router::{
-    reasoning_budget_is_valid, validate_rules, RouteAccount, RouteError, RouteSelection,
-    RouterState,
+    reasoning_budget_is_valid, validate_rules, AccountLimitsHandle, RouteAccount, RouteError,
+    RouteSelection, RouterState,
 };
 use crate::storage::Secret;
 
@@ -259,6 +260,10 @@ pub struct RoutedRelayTarget {
     account_id: String,
     account_incarnation: Option<String>,
     selected_use_lease: Option<SelectedUseLease>,
+    account_limits: AccountLimits,
+    /// Durable limits document this target's limits came from; the running
+    /// relay re-reads it whenever the file changes.
+    limits_source: Option<std::path::PathBuf>,
     target: Arc<RelayTarget>,
 }
 
@@ -280,8 +285,26 @@ impl RoutedRelayTarget {
             account_id,
             account_incarnation: None,
             selected_use_lease: None,
+            account_limits: AccountLimits::default(),
+            limits_source: None,
             target: Arc::new(target),
         })
+    }
+
+    /// Follow the durable limits document at `path`: a running relay re-reads it
+    /// before routing whenever it changes, so a change made by any process (for
+    /// example the CLI) applies without a relay restart.
+    pub fn with_limits_source(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.limits_source = Some(path.into());
+        self
+    }
+
+    /// Enforce operator soft/hard thresholds and a reserve floor for this
+    /// account during automatic selection. Invalid limits are rejected.
+    pub fn with_account_limits(mut self, limits: AccountLimits) -> Result<Self> {
+        limits.validate()?;
+        self.account_limits = limits;
+        Ok(self)
     }
 
     /// Bind this target to one exact managed-account incarnation so quota
@@ -995,6 +1018,94 @@ struct RoutedServerState {
     quota_source: Arc<dyn RelayQuotaSource>,
     observed_quotas: Arc<ObservedQuotaCache>,
     router: Mutex<RouterState>,
+    limits: AccountLimitsHandle,
+    limits_watch: Arc<std::sync::Mutex<Option<LimitsWatch>>>,
+}
+
+/// Identity of the persisted limits document as last applied: any rewrite
+/// (the store replaces the file atomically) changes at least one component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LimitsFingerprint {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+fn limits_fingerprint(path: &std::path::Path) -> Option<LimitsFingerprint> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(LimitsFingerprint {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+        #[cfg(unix)]
+        inode: std::os::unix::fs::MetadataExt::ino(&metadata),
+    })
+}
+
+#[derive(Debug)]
+struct LimitsWatch {
+    path: std::path::PathBuf,
+    applied: Option<LimitsFingerprint>,
+}
+
+/// Refreshes the operator limits of one running routed relay from the durable
+/// limits store, binding each target to its exact account incarnation.
+#[derive(Debug, Clone)]
+struct LimitsRefresher {
+    handle: AccountLimitsHandle,
+    bindings: Vec<(String, String, Option<String>)>,
+    watch: Arc<std::sync::Mutex<Option<LimitsWatch>>>,
+}
+
+impl LimitsRefresher {
+    /// Stat, load and apply the limits document inside ONE acquisition of the
+    /// watch mutex, so no reader can apply an older copy over a newer one.
+    /// `force` reloads from `fallback_dir` (or the watched path) even when the
+    /// fingerprint is unchanged. A document that cannot be authenticated keeps
+    /// the last authenticated limits in force.
+    fn reload_limits_now(&self, force: Option<&std::path::Path>) -> Result<bool> {
+        let mut guard = self
+            .watch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, current) = match guard.as_ref() {
+            Some(watch) => {
+                let current = limits_fingerprint(&watch.path);
+                if force.is_none() && current == watch.applied {
+                    return Ok(false);
+                }
+                let Some(parent) = watch.path.parent() else {
+                    return Ok(false);
+                };
+                (parent.to_path_buf(), current)
+            }
+            None => match force {
+                Some(dir) => (dir.to_path_buf(), None),
+                None => return Ok(false),
+            },
+        };
+        let store = AccountLimitsStore::load(&dir)?;
+        self.refresh(&store);
+        if let Some(watch) = guard.as_mut() {
+            watch.applied = current;
+        }
+        Ok(true)
+    }
+
+    fn refresh(&self, store: &AccountLimitsStore) {
+        self.handle.replace(
+            self.bindings
+                .iter()
+                .filter_map(|(provider, account, incarnation)| {
+                    let incarnation = incarnation.as_deref()?;
+                    Some((
+                        provider.clone(),
+                        account.clone(),
+                        store.limits_for(provider, account, incarnation),
+                    ))
+                }),
+        );
+    }
 }
 
 impl RoutedServerState {
@@ -1028,7 +1139,12 @@ impl RoutedServerState {
         let mut accounts = Vec::with_capacity(targets.len());
         let mut target_map = HashMap::with_capacity(targets.len());
         let mut leases = Vec::new();
+        let mut limits = Vec::new();
+        let mut limits_source = None;
         for binding in targets {
+            if limits_source.is_none() {
+                limits_source = binding.limits_source.clone();
+            }
             // Several accounts may serve one provider; only an exactly
             // duplicated `(provider, account)` pair is ambiguous.
             if !identities.insert((binding.provider_id.clone(), binding.account_id.clone())) {
@@ -1044,6 +1160,11 @@ impl RoutedServerState {
                     leases.push(lease);
                 }
             }
+            limits.push((
+                binding.provider_id.clone(),
+                binding.account_id.clone(),
+                binding.account_limits,
+            ));
             let account = RouteAccount {
                 provider_id: binding.provider_id,
                 account_id: binding.account_id,
@@ -1067,6 +1188,9 @@ impl RoutedServerState {
             ));
         }
 
+        let mut router = RouterState::default();
+        router.set_account_limits(limits);
+        let limits = router.limits_handle();
         Ok(Self {
             rules,
             settings,
@@ -1075,8 +1199,45 @@ impl RoutedServerState {
             _selected_use_leases: leases,
             quota_source,
             observed_quotas,
-            router: Mutex::new(RouterState::default()),
+            router: Mutex::new(router),
+            limits,
+            limits_watch: Arc::new(std::sync::Mutex::new(limits_source.map(|path| {
+                LimitsWatch {
+                    // Never stamp the file's current fingerprint here: the limits were
+                    // loaded earlier by the caller, so a write since then would be
+                    // missed. `None` makes the first request re-check the file.
+                    applied: None,
+                    path,
+                }
+            }))),
         })
+    }
+
+    /// Re-read the persisted limits document when it changed since it was last
+    /// applied, so a change made by another process is enforced on the very next
+    /// request. A document that cannot be authenticated keeps the last
+    /// authenticated limits in force and is retried on the next request.
+    fn sync_limits_from_disk(&self) {
+        // An unauthenticated document is retried on the next request.
+        let _ = self.limits_refresher().reload_limits_now(None);
+    }
+
+    fn limits_refresher(&self) -> LimitsRefresher {
+        LimitsRefresher {
+            handle: self.limits.clone(),
+            watch: Arc::clone(&self.limits_watch),
+            bindings: self
+                .targets
+                .iter()
+                .map(|((provider, account), bound)| {
+                    (
+                        provider.clone(),
+                        account.clone(),
+                        bound.account_incarnation.clone(),
+                    )
+                })
+                .collect(),
+        }
     }
 
     fn target_with_incarnation(
@@ -1146,6 +1307,8 @@ pub struct RelayServer {
     mode: RelayModeKind,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<Result<()>>,
+    /// Present for a routed relay: lets an operator limit change take effect live.
+    limits: Option<LimitsRefresher>,
 }
 
 impl RelayServer {
@@ -1240,14 +1403,17 @@ impl RelayServer {
     ) -> Result<Self> {
         let routed =
             RoutedServerState::new(rules, settings, targets, quota_source, observed_quotas)?;
-        Self::start_with_mode(
+        let refresher = routed.limits_refresher();
+        let mut server = Self::start_with_mode(
             config,
             RelayRequestMode::Routed(routed),
             RelayModeKind::Routed,
             translator,
             None,
         )
-        .await
+        .await?;
+        server.limits = Some(refresher);
+        Ok(server)
     }
 
     async fn start_with_mode(
@@ -1313,6 +1479,7 @@ impl RelayServer {
             mode: mode_kind,
             shutdown: Some(shutdown),
             task,
+            limits: None,
         })
     }
 
@@ -1426,7 +1593,7 @@ pub async fn start_routed_relay_with_managed_targets(
         drop(stopped);
     }
 
-    let cache = global_observed_quota_cache();
+    let cache = relay_quota_cache();
     let server = RelayServer::start_routed_with_settings(
         RelayConfig::default(),
         rules,
@@ -1440,6 +1607,26 @@ pub async fn start_routed_relay_with_managed_targets(
     let status = server.status();
     *relay = Some(server);
     Ok(status)
+}
+
+/// Apply the operator limits in `store` to the running routed relay, if any,
+/// so a limit change never waits for a relay restart. Returns whether a live
+/// routed relay was updated.
+///
+/// The limits are re-read from `data_dir` while the relay lock is held, so a
+/// delayed caller can never push a stale pre-read copy over newer limits.
+pub async fn refresh_relay_account_limits(data_dir: &std::path::Path) -> Result<bool> {
+    let relay = relay_instance().lock().await;
+    let Some(server) = relay.as_ref().filter(|server| !server.task.is_finished()) else {
+        return Ok(false);
+    };
+    match &server.limits {
+        Some(refresher) => {
+            refresher.reload_limits_now(Some(data_dir))?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
 }
 
 /// Stop the desktop relay. Repeated stops are harmless.
@@ -1678,7 +1865,6 @@ async fn handle_routed_request(
         .observed_quotas
         .reset_overrides_dir()
         .and_then(|dir| ResetOverrideStore::load(dir).ok());
-    let mut quotas = None;
     let start_index = 0;
     let mut last_rate_limit = None;
     // Accounts already attempted for this request. After an upstream 429 the
@@ -1688,14 +1874,16 @@ async fn handle_routed_request(
 
     loop {
         let now = OffsetDateTime::now_utc();
+        routed.sync_limits_from_disk();
         if let Some(store) = overrides.as_ref() {
             routed.observed_quotas.apply_reset_overrides(store, now);
         }
-        let quotas = quotas.get_or_insert_with(|| {
-            routed
-                .quota_source
-                .snapshot_for_incarnations(&bound_incarnations)
-        });
+        // Re-read snapshots every attempt so a 429 retry sees evictions or
+        // invalidations written (in-process or on disk) while the previous
+        // attempt was in flight.
+        let quotas = routed
+            .quota_source
+            .snapshot_for_incarnations(&bound_incarnations);
         let selection = {
             let mut router = routed.router.lock().await;
             if let Some(store) = overrides.as_ref() {
@@ -1720,7 +1908,7 @@ async fn handle_routed_request(
             router.select_next_excluding_with_overrides(
                 &routed.rules,
                 &routed.accounts,
-                quotas,
+                &quotas,
                 &inbound_model,
                 start_index,
                 now,
@@ -1797,6 +1985,9 @@ async fn handle_routed_request(
                 );
             }
         };
+        // Taken before the request leaves: a response that outlives an
+        // invalidation of this incarnation belongs to the predecessor credential.
+        let dispatched_at = OffsetDateTime::now_utc();
         let upstream = match state
             .upstream_client(&endpoint)
             .request(parts.method.clone(), endpoint)
@@ -1819,21 +2010,25 @@ async fn handle_routed_request(
         ) {
             ParsedRateLimitHeaders::Observed(snapshots) => {
                 if !snapshots.is_empty() {
-                    routed.observed_quotas.record_all_for_incarnation(
-                        &selection.provider_id,
-                        incarnation,
-                        snapshots.clone(),
-                    );
+                    routed
+                        .observed_quotas
+                        .record_all_for_incarnation_dispatched(
+                            &selection.provider_id,
+                            incarnation,
+                            dispatched_at,
+                            snapshots.clone(),
+                        );
                 }
                 snapshots
             }
             ParsedRateLimitHeaders::Malformed => {
                 // Invalidate previously cached low-utilization snapshots without
                 // clearing any active HTTP 429 cooldown deadline (ARCHITECTURE.md).
-                routed.observed_quotas.invalidate_snapshots_only(
+                routed.observed_quotas.invalidate_snapshots_only_dispatched(
                     &selection.provider_id,
                     &selection.account_id,
                     incarnation,
+                    dispatched_at,
                 );
                 Vec::new()
             }
@@ -1852,12 +2047,13 @@ async fn handle_routed_request(
         );
         routed
             .observed_quotas
-            .record_throttle_until_for_incarnation_at(
+            .record_throttle_observation_for_incarnation_dispatched(
                 &selection.provider_id,
                 &selection.account_id,
                 incarnation,
                 deadline,
                 observed_at,
+                dispatched_at,
             );
         let response = upstream_error(upstream.status(), upstream.headers());
         {
@@ -4799,5 +4995,85 @@ mod tests {
         relay.stop().await.expect("stop relay");
         let _ = shutdown_tx.send(());
         upstream_task.await.expect("join upstream");
+    }
+
+    #[test]
+    fn a_running_relay_rereads_the_persisted_limits_when_another_process_changes_them() {
+        use crate::account_authority::StoredAccountRegistry;
+        use crate::model::{AuthKind, StoredAccountMaterial};
+
+        let dir = tempfile::tempdir().expect("data dir");
+        let incarnation =
+            StoredAccountRegistry::new(crate::paths::stored_accounts_path(dir.path()))
+                .enroll_complete_under_lock(
+                    "codex-cli",
+                    "acct-1",
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                    |_| Ok(Some("Acct".to_owned())),
+                )
+                .expect("enroll")
+                .expect("newly enrolled");
+        let mut store = AccountLimitsStore::load(dir.path()).expect("limits");
+        let target = RoutedRelayTarget::new(
+            "codex-cli",
+            "acct-1",
+            RelayTarget::new("http://127.0.0.1:9/", WireFormat::OpenAiChatCompletions)
+                .expect("target"),
+        )
+        .expect("routed")
+        .with_account_incarnation(incarnation.clone())
+        .expect("incarnation")
+        .with_limits_source(store.path());
+        let early = AccountLimits {
+            hard_threshold: Some(0.95),
+            ..AccountLimits::default()
+        };
+        store
+            .set("codex-cli", "acct-1", &incarnation, early)
+            .expect("write between load and bind");
+        let cache = Arc::new(ObservedQuotaCache::new());
+        let state = RoutedServerState::new(
+            vec![RouteRule {
+                match_model: "gpt-*".to_owned(),
+                provider_id: "codex-cli".to_owned(),
+                target_model: "gpt-5".to_owned(),
+                max_utilization: None,
+                reasoning_budget: None,
+            }],
+            RelaySettings::default(),
+            vec![target],
+            Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
+            cache,
+        )
+        .expect("routed state");
+        // The pre-bind write is picked up by the first request.
+        state.sync_limits_from_disk();
+        assert_eq!(state.limits.get("codex-cli", "acct-1"), Some(early));
+
+        // A different process (the CLI) writes the limits file.
+        let limits = |hard: f64| AccountLimits {
+            hard_threshold: Some(hard),
+            ..AccountLimits::default()
+        };
+        store
+            .set("codex-cli", "acct-1", &incarnation, limits(0.9))
+            .expect("first change");
+        state.sync_limits_from_disk();
+        assert_eq!(state.limits.get("codex-cli", "acct-1"), Some(limits(0.9)));
+
+        // An unchanged file is not re-read, and a later change is observed.
+        state.sync_limits_from_disk();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        store
+            .set("codex-cli", "acct-1", &incarnation, limits(0.5))
+            .expect("second change");
+        state.sync_limits_from_disk();
+        assert_eq!(state.limits.get("codex-cli", "acct-1"), Some(limits(0.5)));
+
+        // A document that cannot be authenticated keeps the last good limits.
+        std::fs::write(store.path(), b"{ not json").expect("corrupt");
+        state.sync_limits_from_disk();
+        assert_eq!(state.limits.get("codex-cli", "acct-1"), Some(limits(0.5)));
     }
 }

@@ -65,6 +65,16 @@ pub(crate) struct ShardedGoal {
     pub max_lines_per_shard: u64,
     #[serde(default = "default_token_budget")]
     pub hard_tokens: usize,
+    /// Opt-in Phase 1 bounded peer-advisory sharing across concurrent researcher shards.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub peer_advisory_sharing: bool,
+    /// Optional tighter bounds for the opt-in peer-advisory wave channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_advisory_limits: Option<crate::messaging::PeerAdvisoryLimits>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_shard_ceiling() -> usize {
@@ -195,6 +205,22 @@ impl ShardedGoal {
                         .all(|segment| !matches!(segment, "" | "." | ".."))),
             "shard path filters must be bounded repository-relative globs"
         );
+        if self.peer_advisory_sharing {
+            ensure!(
+                self.role == ExplorationRole::Researcher,
+                "opt-in sharded peer-advisory sharing is supported only for researcher shards"
+            );
+            if let Some(limits) = &self.peer_advisory_limits {
+                limits.validate().map_err(|error| {
+                    anyhow::anyhow!("invalid sharded peer_advisory_limits: {error}")
+                })?;
+            }
+        } else {
+            ensure!(
+                self.peer_advisory_limits.is_none(),
+                "peer_advisory_limits requires peer_advisory_sharing to be enabled"
+            );
+        }
         Ok(())
     }
 }

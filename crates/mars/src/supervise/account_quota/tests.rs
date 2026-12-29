@@ -766,6 +766,8 @@ fn weekly_selector_excludes_shared_unfunded_and_already_closed_routes() {
         observation_revision: "fixture".to_owned(),
         observation_source: Some(ConsumptionSource::LocalObserved),
         admission_provenance: "fixture".to_owned(),
+        limit_closed: false,
+        soft_reached: false,
         failover_provenance: None,
     };
     let mut pools = [
@@ -1141,4 +1143,253 @@ fn stale_authority_refuses_every_requester_without_minting_claims() {
         assert_eq!(requester.settle_attempt(key), Ok(SshSettlement::NoClaim));
     }
     assert_eq!(std::fs::read(&state).unwrap(), before);
+}
+
+/// Enroll `primary` as a complete registered account of `codex-cli` under
+/// `data_dir`; the durable writers only persist registered accounts.
+#[cfg(unix)]
+fn register_primary(data_dir: &std::path::Path) -> String {
+    use coding_agent_manager_lib::model::{AuthKind, StoredAccountMaterial};
+    coding_agent_manager_lib::account_authority::StoredAccountRegistry::new(
+        coding_agent_manager_lib::paths::stored_accounts_path(data_dir),
+    )
+    .enroll_complete_under_lock(
+        "codex-cli",
+        "primary",
+        AuthKind::OAuth,
+        StoredAccountMaterial::VendorHome,
+        |_| Ok(Some("Primary".to_owned())),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn production_coordinator_route_records_holds_in_the_durable_account_ledger() {
+    use crate::account_admission::{SharedAllowanceKey, WeeklyAllowanceExhausted};
+    use crate::account_usage_sink::{AccountManagerUsageSink, DurableAccountBinding};
+
+    let (_directory, _store, route) = fixture(100);
+    let data = tempfile::tempdir().unwrap();
+    let incarnation = register_primary(data.path());
+    let sink = AccountManagerUsageSink::with_frozen_binding(
+        data.path(),
+        DurableAccountBinding {
+            provider_id: "codex-cli".to_owned(),
+            account_id: "primary".to_owned(),
+            account_incarnation: incarnation,
+        },
+    );
+    let now = crate::budget_ledger::unix_now().unwrap();
+    let reset = now + 3_600;
+    let admission = route
+        .admission
+        .with_weekly_exhaustion(Some(WeeklyAllowanceExhausted {
+            observed_at_secs: now,
+            reset_at_secs: Some(reset),
+        }))
+        .with_durable_usage(
+            std::sync::Arc::new(sink),
+            SharedAllowanceKey::new("codex-cli", "primary", "coordinator", "shared").unwrap(),
+        );
+    let usage_path = coding_agent_manager_lib::paths::account_usage_path(data.path());
+    let holds = |path: &std::path::Path| -> usize {
+        let raw = std::fs::read_to_string(path).unwrap_or_default();
+        serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|document| document["reservations"].as_array().map(Vec::len))
+            .unwrap_or(0)
+    };
+
+    let reservation = admission.reserve().unwrap();
+    assert_eq!(
+        holds(&usage_path),
+        1,
+        "the production path wrote a durable hold"
+    );
+    let raw = std::fs::read_to_string(&usage_path).unwrap();
+    assert!(raw.contains("allowance_units"), "{raw}");
+    assert!(
+        raw.contains("\"integrity\""),
+        "the ledger is authenticated: {raw}"
+    );
+    assert!(
+        raw.contains("\"windowResetsAt\""),
+        "the known weekly reset boundary is recorded: {raw}"
+    );
+
+    // An unclaimed reservation that is dropped releases the durable hold too.
+    drop(reservation);
+    assert_eq!(holds(&usage_path), 0, "release reached the durable ledger");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hold_that_cannot_be_recorded_refuses_the_dispatch_and_returns_the_coordinator_hold() {
+    use crate::account_admission::SharedAllowanceKey;
+    use crate::account_usage_sink::AccountManagerUsageSink;
+
+    // Capacity for exactly one dispatch (10 units): a leaked coordinator hold
+    // would turn the second attempt into `QuotaExhausted`.
+    let (_directory, _store, route) = fixture(10);
+    let data = tempfile::tempdir().unwrap();
+    // The registered account was replaced: its frozen binding no longer resolves.
+    let sink = AccountManagerUsageSink::new(data.path(), |_| None);
+    let admission = route.admission.with_durable_usage(
+        std::sync::Arc::new(sink),
+        SharedAllowanceKey::new("codex-cli", "primary", "coordinator", "shared").unwrap(),
+    );
+    let error = admission
+        .reserve()
+        .expect_err("a dispatch whose usage cannot be recorded must not start");
+    assert_eq!(error, PeerQuotaError::LedgerUnavailable);
+    assert!(!coding_agent_manager_lib::paths::account_usage_path(data.path()).exists());
+    // The coordinator hold was handed back, so the allowance is still free and
+    // the second attempt fails on the durable ledger again, not on capacity.
+    let later = admission
+        .reserve()
+        .expect_err("still refused while the binding is unresolved");
+    assert_eq!(later, PeerQuotaError::LedgerUnavailable);
+}
+
+/// A configured hard ceiling is a fraction of the weekly window, so it can only
+/// be evaluated when the route declares that window's capacity: without it the
+/// bound dispatch fails closed, with it the ceiling is enforced truthfully.
+#[cfg(unix)]
+#[test]
+fn a_hard_ceiling_is_evaluated_against_the_declared_weekly_capacity() {
+    use crate::account_admission::SharedAllowanceKey;
+    use crate::account_usage_sink::{AccountManagerUsageSink, DurableAccountBinding};
+    use coding_agent_manager_lib::account_limits::{AccountLimits, AccountLimitsStore};
+
+    let data = tempfile::tempdir().unwrap();
+    let incarnation = register_primary(data.path());
+    AccountLimitsStore::load(data.path())
+        .unwrap()
+        .set(
+            "codex-cli",
+            "primary",
+            &incarnation,
+            AccountLimits {
+                hard_threshold: Some(0.5),
+                ..AccountLimits::default()
+            },
+        )
+        .unwrap();
+    let bind = |route: SharedAccountRoute, capacity: Option<u64>| {
+        let sink = AccountManagerUsageSink::with_frozen_binding(
+            data.path(),
+            DurableAccountBinding {
+                provider_id: "codex-cli".to_owned(),
+                account_id: "primary".to_owned(),
+                account_incarnation: incarnation.clone(),
+            },
+        );
+        route
+            .admission
+            .with_weekly_capacity_units(capacity)
+            .with_durable_usage(
+                std::sync::Arc::new(sink),
+                SharedAllowanceKey::new("codex-cli", "primary", "coordinator", "shared").unwrap(),
+            )
+    };
+
+    // Unknown capacity: the ceiling cannot be evaluated, so the dispatch is refused.
+    let (_directory, _store, route) = fixture(1_000);
+    let blind = bind(route, None);
+    assert_eq!(
+        blind.reserve().expect_err("fails closed"),
+        PeerQuotaError::LedgerUnavailable
+    );
+
+    // 100 weekly units at a 50% ceiling admit five dispatches of 10 units.
+    let (_directory, _store, route) = fixture(1_000);
+    let known = bind(route, Some(100));
+    let admitted: Vec<_> = (0..5)
+        .map(|_| known.reserve().expect("under the ceiling"))
+        .collect();
+    assert_eq!(
+        known.reserve().expect_err("the sixth passes the ceiling"),
+        PeerQuotaError::LedgerUnavailable
+    );
+    drop(admitted);
+}
+
+/// A Claude dispatch has no live grant and binds no account, so only the
+/// admission-time check can stop it: its current usage (100) is below the
+/// 500-token ceiling (50% of 1000) but the proposed spend is not.
+#[cfg(target_os = "linux")]
+#[test]
+fn claude_dispatch_over_the_account_ceiling_with_its_proposed_spend_is_refused() {
+    use crate::supervise_budget::account_ceiling_fixture::fixture;
+    let fx = fixture(
+        SupervisorRuntime::ClaudeCode.as_str(),
+        "claude-code",
+        "work",
+        1_000,
+        100.0,
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    git2::Repository::init(&repo).unwrap();
+    let mut ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+    ledger
+        .attach_quota_config(&repo, "claude-run", &fx.multi_pool_config())
+        .unwrap();
+    ledger
+        .freeze_pool_for_test(fx.pool.clone(), fx.binding.clone(), fx.data.path())
+        .unwrap();
+    // The launch's own managed account is the one the pool is bound to.
+    let claude_command = |path: &std::path::Path| {
+        ExternalAgentCommand::claude_consultant(
+            "never-invoke",
+            path,
+            "prompt",
+            "events",
+            "report",
+            std::time::Duration::from_secs(1),
+        )
+        .with_claude_run_account_binding(Some(
+            crate::account_authority::FrozenClaudeSelectedBinding {
+                authority_socket: None,
+                authority_id: Some("authority".to_owned()),
+                provider_id: "claude-code".to_owned(),
+                account_id: "work".to_owned(),
+                account_incarnation: fx.binding.account_incarnation.clone(),
+                selection_revision: 1,
+            },
+        ))
+    };
+    let sized = |tokens: usize| SupervisorBudgetConfig {
+        role_token_reservations: BTreeMap::from([(AgentRole::Worker, tokens)]),
+        ..budget()
+    };
+    let refused = reserve_dispatch_budget(
+        &plan(),
+        &sized(450),
+        &ledger,
+        (AgentRole::Worker, SupervisorRuntime::ClaudeCode),
+        &claude_command(temp.path()),
+    );
+    let Err(error) = refused else {
+        panic!("a dispatch whose proposed spend passes the ceiling must be refused");
+    };
+    assert!(
+        format!("{error:#}").contains("would be exceeded"),
+        "{error:#}"
+    );
+    assert_eq!(ledger.report().unwrap().active_reservations, 0);
+    // The same dispatch with a spend that fits is admitted.
+    assert!(matches!(
+        reserve_dispatch_budget(
+            &plan(),
+            &sized(300),
+            &ledger,
+            (AgentRole::Worker, SupervisorRuntime::ClaudeCode),
+            &claude_command(temp.path()),
+        )
+        .unwrap(),
+        DispatchBudgetAdmission::Admitted(_)
+    ));
 }

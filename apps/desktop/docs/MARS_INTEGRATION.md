@@ -33,16 +33,16 @@ These are repository implementation facts, not evidence that a vendor accepts a
 credential or grants access to a model. Provider behavior remains subject to the
 confidence markers in [the research notes](research/README.md).
 
-| Existing seam                                              | Available today                                                                                                                                                                                        | Required addition                                                                                                                                                  |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `ProviderAdapter` in `src-tauri/src/providers/mod.rs`      | Provider detection, account listing, capability declarations, and provider-specific lifecycle hooks.                                                                                                   | Account-scoped observations and fixed operation capabilities.                                                                                                      |
-| `StoredAccountRegistry` in the same module                 | Atomic versioned pending/complete/deleting metadata; at most one selected complete account per provider.                                                                                               | Cross-process coordination, selection revisions, and account incarnation identity. The current mutex protects only one process.                                    |
-| `launch_spec_for`, `select_launch_account`, `spawn_launch` | Adapter/account validation and core-owned child environment for Gemini and Grok. Credentials remain inside native code.                                                                                | An immutable operation binding and structured lifecycle/result channel. Existing launch inherits stdio and returns a PID.                                          |
-| `providers/codex_cli.rs`                                   | Isolated vendor login, stored-account listing, and a backed-up live `auth.json` switch.                                                                                                                | Managed account selection and isolated operation launch. Codex does not advertise `launch-tool`. Byte equality with live credentials is not remote authentication. |
-| `providers/gemini_oauth.rs` and `providers/gemini_cli.rs`  | Native Google loopback OAuth and managed Gemini launch selection.                                                                                                                                      | Integration lifecycle projections and verified subscription/model evidence. OAuth alone does not establish Google AI Pro entitlement.                              |
-| `commands.rs` and the Accounts UI                          | Manual account actions and asynchronous waiting for blocking login.                                                                                                                                    | Shared authority service calls and recoverable login progress. No common login status/cancel operation exists.                                                     |
-| `model.rs`, `ProviderAdapter::quota`, and Dashboard        | Sourced snapshots and distinct available/no-signal/failed outcomes.                                                                                                                                    | Every current adapter returns no numeric quota. Model discovery, quota persistence, and reset scheduling are absent.                                               |
-| `main.rs`, `lib.rs`, and `Cargo.toml`                      | Core logic lives in `crates/account-manager` (`--no-default-features`); the desktop shell adds Tauri commands and the `coding-agent-manager` binary; core ships the `account-authority` listen binary. | A shared service entry point beyond the socket listen loop; MARS-side wiring remains separate.                                                                     |
+| Existing seam                                              | Available today                                                                                                                                                                                                                                                                                                                                           | Required addition                                                                                                                                                  |
+| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ProviderAdapter` in `src-tauri/src/providers/mod.rs`      | Provider detection, account listing, capability declarations, and provider-specific lifecycle hooks.                                                                                                                                                                                                                                                      | Account-scoped observations and fixed operation capabilities.                                                                                                      |
+| `StoredAccountRegistry` in the same module                 | Atomic versioned pending/complete/deleting metadata; at most one selected complete account per provider.                                                                                                                                                                                                                                                  | Cross-process coordination, selection revisions, and account incarnation identity. The current mutex protects only one process.                                    |
+| `launch_spec_for`, `select_launch_account`, `spawn_launch` | Adapter/account validation and core-owned child environment for Gemini and Grok. Credentials remain inside native code.                                                                                                                                                                                                                                   | An immutable operation binding and structured lifecycle/result channel. Existing launch inherits stdio and returns a PID.                                          |
+| `providers/codex_cli.rs`                                   | Isolated vendor login, stored-account listing, and a backed-up live `auth.json` switch.                                                                                                                                                                                                                                                                   | Managed account selection and isolated operation launch. Codex does not advertise `launch-tool`. Byte equality with live credentials is not remote authentication. |
+| `providers/gemini_oauth.rs` and `providers/gemini_cli.rs`  | Native Google loopback OAuth and managed Gemini launch selection.                                                                                                                                                                                                                                                                                         | Integration lifecycle projections and verified subscription/model evidence. OAuth alone does not establish Google AI Pro entitlement.                              |
+| `commands.rs` and the Accounts UI                          | Manual account actions and asynchronous waiting for blocking login.                                                                                                                                                                                                                                                                                       | Shared authority service calls and recoverable login progress. No common login status/cancel operation exists.                                                     |
+| `model.rs`, `ProviderAdapter::quota`, and Dashboard        | Sourced snapshots and distinct available/no-signal/failed outcomes. Live provider quota probes return numeric observations for Claude Code, Codex, Antigravity, Vibe, Copilot and Gemini CLI. Verified snapshots and 429 cooldowns persist secret-free in `usage-ledger.json`, and local consumption, holds and settled receipts in `account-usage.json`. | Model discovery and reset scheduling are absent.                                                                                                                   |
+| `main.rs`, `lib.rs`, and `Cargo.toml`                      | Core logic lives in `crates/account-manager` (`--no-default-features`); the desktop shell adds Tauri commands and the `coding-agent-manager` binary; core ships the `account-authority` listen binary.                                                                                                                                                    | A shared service entry point beyond the socket listen loop; MARS-side wiring remains separate.                                                                     |
 
 The relay is a separate interface. Its runtime targets do not consume managed
 account selection, and its ordered rules can advance after HTTP 429. The MARS
@@ -229,10 +229,187 @@ model, and window label, with provenance (`QuotaSource`), `capturedAt`, and
 (`resetsAt` passed, or more than 15 minutes old without a reset) and stale
 incarnations, and stores no credentials, tokens, or fingerprints.
 `ObservedQuotaCache::with_persistence(path)` loads it at startup and writes
-through on every change; `ObservedQuotaCache::new()` stays disposable and
+through on every change. The routed relay records its response-header observations
+(`relay_header` provenance) into that very durable cache (`relay_quota_cache`, one
+shared instance per ledger path, the one the dashboard reads), so an observation
+for a registered, incarnation-bound target is on disk the moment it is received and
+a restart before the dashboard polls never loses it; `ObservedQuotaCache::new()` stays disposable and
 in-memory. Restored entries are dropped by the first credential-fingerprint
 reconciliation of their incarnation exactly like any other unproven observation,
 and a replaced account (new incarnation) never inherits another's usage.
+An account invalidation (removal, credential change) is persisted in the same
+locked write as an `invalidations` watermark per incarnation (`invalidatedAt`),
+so a snapshot captured, or a 429 dispatched, at or before it is never loaded or
+re-imported by any process, including a relay that learns of the invalidation
+only when it next writes. Dropping snapshots that carry malformed rate-limit
+headers does not move that watermark: the 429 that carried them still records
+and persists its own cooldown.
+
+**Durable local consumption and reservations.** What MARS itself observed
+consuming an account (supervised runs, admission reconciliation) and what is
+currently held against it is persisted secret-free in `account-usage.json`
+(schema `schemas/account-usage-v1.schema.json`, atomic write under the registry
+file lock, `paths::account_usage_path`). Records are keyed by provider, account,
+account incarnation, window label, reset boundary and unit
+(`tokens`, `allowance_units`, `basis_points`, `usd`, `unknown`) and carry a
+provenance: `local_observed` (measured), `local_estimated` (any conservative or
+reservation-based charge in the row) or `unknown`. `provider_probe` and
+`relay_header` observations are quota snapshots persisted in `usage-ledger.json`,
+never in `account-usage.json`. `stale` is derived at read time once the reset boundary has passed
+(or, without a boundary, after 24 hours) and is never persisted. Local consumption rows with `ResetWindow::None` (`unbounded`) never go stale and never expire after 24 hours; other reset-less records still go stale after 24 hours. An `unknown`
+row carries no number, no request count and no attribution; the published schema
+rejects one that does.
+
+_Attribution._ Several workspaces can draw on one account window. Each row stores
+a bounded per-source attribution list (`att-<hash of the attribution label>`, derived from the
+repository path, with a distinct `-est` label for estimated shares; measured
+and estimated shares are separate sources). A workspace's replay replaces only
+its own contribution (idempotent), the row's consumption is the sum, and the
+provenance is `local_estimated` as soon as an estimated share is non-zero, so an
+estimate is never presented as a measured actual. Rolling windows take their
+reset boundary per event (`event time + window length`, see _Rolling windows
+expire event by event_ below), so workspaces legitimately produce different rows
+for the same window: admission and totals sum the distinct sources across all
+active rows (a source seen under two boundaries contributes the sum of its
+per-event slices, one slice per boundary, because each event is charged to
+exactly one window) instead of taking the largest row. Settlement mirrors the
+journal immediately (not lazily on a later budget read): the hold is dropped and
+the charge recorded in one locked ledger transaction, so a concurrent dispatch
+never sees neither. A settlement that arrives after its hold expired still
+records the actual, and a settlement that crosses a window reset is charged to
+the window active at settlement time. A row keeps at most 64 sources; past that,
+the oldest settlements are folded into one `settled-rollover` source, so the exact
+total survives and no nonzero settlement is dropped.
+
+_Holds and units._ The optimizer reads token holds in the pool's own window; the
+shared-account coordinator holds `allowance_units` in the weekly window. They are
+different units and are never mixed. A hold is checked together with current
+consumption and every concurrent hold against the operator ceiling under one file
+lock, all or nothing. The coordinator route of a trust file may name a
+`registered_account`; its reservations and settlements are then recorded against
+that exact account incarnation, frozen when the route is bound, with the operator's
+known weekly reset boundary and the route's declared `weekly_capacity_units` (the
+window's capacity in allowance units, which a fractional hard ceiling needs). A hold or settlement that cannot be recorded for an
+account with operator limits (or whose frozen binding no longer holds) refuses the
+dispatch or surfaces the error instead of being dropped. Journal entries carry the
+account incarnation frozen at launch, and replay into the durable ledger counts
+only entries recorded under exactly that incarnation, so a replaced account never
+inherits its predecessor's journal; the optimizer's workspace projection applies the
+same incarnation filter. Every dispatch, whatever its runtime (not only live-granted
+Codex Supervisor Workers), holds its proposed spend against its pool's durable
+ceiling at admission, before launch, and the pool is frozen for settlement. A
+coordinator reservation is checked against the account's hard ceiling applied to
+the window's known capacity in allowance units; a ceiling over a window whose
+capacity is unknown (no `weekly_capacity_units` on the route) fails closed instead
+of being skipped. A runtime with several
+pools (two accounts) has no implicit launch account: the launch must run under
+exactly the account a pool is bound to (a different account, a replaced
+incarnation or a local login fails closed before launch), and reconciliation
+refuses an unbound dispatch as ambiguous instead of charging whichever pool is
+listed first.
+
+_Integrity and redaction._ Both documents carry an HMAC-SHA256 tag
+(`hmac-sha256-v1:...`) keyed by a random 32-byte owner-only key stored beside them
+(`account-state-integrity-v1.key`). A load that finds a missing tag or key, or a
+mismatch, fails closed (selection refuses instead of trusting edited limits or
+usage). The threat model is edits by anything that cannot read the key, not a
+process running as the same user. Identifiers follow strict allowlist grammars
+(provider `[a-z][a-z0-9-]{0,31}`, account `[A-Za-z0-9_-]{1,128}`, incarnation 32
+lowercase hex, window labels `[A-Za-z0-9][A-Za-z0-9._:-]{0,63}` (at most 64
+characters), reservation ids `[A-Za-z0-9][A-Za-z0-9._:-]{0,127}`) and
+credential-shaped values (token prefixes, JWT-like, long mixed alphanumerics)
+are refused on both the usage and limits writers; the published schemas carry the
+same rejection (`$defs/credentialShaped`). A grammar cannot prove that a
+value is an opaque id, so both writers additionally persist an account only when
+`(provider, account, incarnation)` is a complete account of the stored-account
+registry; any other string is refused. The usage document is only ever written
+through the registered-account recorder (there is no raw save of an arbitrary
+ledger), and a caller-supplied attribution label (a workspace, a settlement) is
+never persisted verbatim: it is stored as an irreversible `att-<sha256 prefix>`
+or `settle-<sha256 prefix>` id. History is kept 30 days and is bounded.
+
+_Rolling windows expire event by event._ A workspace's consumption of a rolling
+window is recorded as one slice per distinct journal event time (at most 16;
+closer events merge toward the later time, so consumption is only ever counted
+slightly longer, never dropped early), each under its own `event time + window
+length` reset boundary. With events at 10:00 and 12:00 in a 5-hour window, only
+the 10:00 event leaves the account window at 15:00; the 12:00 event keeps counting
+until 17:00. A workspace replay replaces all of its slices of the window at once,
+the durable batch that settles a hold is staged and committed atomically (a
+rejected charge never releases the hold; a failed journal projection never drops
+it either), and the ids of settlements compacted into the rollover bucket are
+remembered for as long as the row is retained (fail-closed ceiling of 16,384 per
+row) so a replayed receipt is never charged twice. Pruning past 1,024 rows evicts
+only rows whose window has elapsed: the rows of active windows are always kept, so
+admission never understates active consumption.
+
+_Settled receipts outlive their rows._ Separately from the per-row memory, the
+document keeps a document-wide `settledReceipts` set of every settlement id
+already charged (one record per account window label). A receipt is retained
+after the consumption row it was charged to is pruned or compacted, so replaying
+it later can never recharge it into a newer window; receipts leave the set only
+with their account (removal or re-enrolment), never by age. The set is capped at
+16,384 entries and fails closed: at the cap a settlement with a new receipt id is
+refused (the settlement stays pending and the hold expires or replays) instead of
+forgetting an older receipt to make room, while a replay of an already-settled id
+is still recognised and charges nothing. Settlement also fails closed on the
+account registry: a registry that cannot be read (I/O, corruption or lock error)
+is returned as a settlement error, not as zero contributions; only a cleanly read
+registry that no longer holds the frozen account incarnation settles as zero.
+
+**Per-account limits and warnings.** `account-limits.json`
+(`schemas/account-limits-v1.schema.json`, `mars account limits`, the
+`set_account_limits` command) stores an optional soft threshold, hard threshold
+and reserve floor per account **incarnation**, as fractions of a provider window.
+The effective hard ceiling is `min(hard, 1 - reserveFloor)`. At or above the soft
+threshold an account is deprioritized; at or above the ceiling it is
+`limit-reached` and never auto-selected, and paid overage does not override a
+reserve floor. A configured hard ceiling or reserve floor with no verified,
+unexpired utilization is `limit-unverifiable` and also blocks selection (fail
+closed); a soft-only configuration merely warns. Every warning (`soft`, `hard`,
+`reserve_floor`, `exhausted`, `throttled`, `unverifiable`) names the provider,
+account, window and, when known, the reset time. A pinned account is never
+silently replaced; it is warned about instead.
+
+_Schema versus validator._ The published JSON Schema validates each field's own
+bounds (`[0.0, 1.0]`, thresholds above `0.0`, reserve floor below `1.0`). JSON
+Schema Draft 2020-12 cannot compare two values of one instance, so the
+cross-field invariants, `soft <= hard` and `soft <= 1 - reserveFloor` (the
+effective ceiling is `min(hard, 1 - reserveFloor)`), are enforced only by the
+Rust load and write validation (`AccountLimits::validate` in
+`crates/account-manager/src/account_limits.rs`). A document with `soft` 80% and
+`hard` 50% therefore passes the schema but is refused by the writer and the
+loader; Rust stays the authority.
+
+`mars account limits` changes only the fields named: `--soft` alone keeps the
+stored hard threshold and reserve floor; `--clear-soft`, `--clear-hard`,
+`--clear-reserve-floor` remove one field and `--clear` removes all. The merged
+result is validated under the file lock. `set_account_limits` in the desktop app
+also refreshes a running routed relay in place, and a running relay re-reads the
+persisted limits file whenever it changes (checked before each routing decision),
+so a change made by `mars account limits` in another process applies to the next
+request too, without a restart or any cross-process channel.
+
+_Enforcement paths._ The relay enforces the ceilings per routed target. In
+`mars`, every live selection path (normal intake, frozen preflight, operator-quota
+selection) projects the operator limits and active holds into the quota pools;
+ordinary account-observation pools close admission when the ceiling is reached or
+unverifiable. A pool closed by an operator limit is marked `limit_closed` (distinct
+from `exhausted`): it fails closed, or degrades only to its explicitly authorized
+alternatives, exactly like an exhausted source, and ordinary selection never
+routes spend outside that authorization.
+
+**Cross-account totals.** `mars account usage` and `list_account_usage` return
+per-provider totals grouped by compatible `(unit, window label, quota scope)`
+bucket. Units, windows and model-specific scopes are never combined; within a
+bucket local rows (distinct sources across reset boundaries) add up and provider
+readings of the same window take the largest value; session and weekly windows
+are separate buckets and one reservation id counts once even when recorded under
+two reset boundaries. Stale
+windows are counted but excluded, and an account with no usage rows at all appears
+explicitly in the `unknown` group. The desktop dashboard judges hold deadlines and
+window resets against its own clock, so an expired hold or a reset window stops
+counting without a reload.
 
 **Relay routing.** A route rule names a provider and every configured account of
 that provider is a candidate. The router ranks eligible accounts with

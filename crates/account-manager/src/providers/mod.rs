@@ -515,6 +515,15 @@ pub trait ProviderAdapter: Send + Sync {
     ) -> Result<CategoryObservation<ModelsObservation>> {
         Ok(observe::models_category_default())
     }
+
+    /// Catalog-designated auxiliary model of a managed account, derived only
+    /// from catalog attributes. Fail-safe: `None` unless the provider can prove one.
+    fn managed_auxiliary_model_id_for_account(
+        &self,
+        _account: &StoredAccountMetadata,
+    ) -> Option<String> {
+        None
+    }
 }
 
 /// Spawn an adapter-declared provider process for a selected account.
@@ -806,14 +815,21 @@ pub fn delete_managed_account(
     account_id: &str,
     credential_store: Option<&dyn CredentialStore>,
 ) -> Result<()> {
-    let _ = delete_managed_account_impl(registry, adapter, account_id, None, || {
-        let store = credential_store.ok_or_else(|| {
-            Error::CredentialStoreUnavailable(
-                "deleting this account requires a credential store".to_string(),
-            )
-        })?;
-        store.delete(&SecretRef::for_account(adapter.id(), account_id))
-    })?;
+    let _ = delete_managed_account_impl(
+        registry,
+        adapter,
+        account_id,
+        None,
+        |_| Ok(()),
+        || {
+            let store = credential_store.ok_or_else(|| {
+                Error::CredentialStoreUnavailable(
+                    "deleting this account requires a credential store".to_string(),
+                )
+            })?;
+            store.delete(&SecretRef::for_account(adapter.id(), account_id))
+        },
+    )?;
     Ok(())
 }
 
@@ -827,10 +843,39 @@ pub fn delete_managed_account_fenced(
     expected_incarnation: Option<&str>,
     load_store: impl FnOnce() -> Result<Box<dyn CredentialStore>>,
 ) -> Result<String> {
-    delete_managed_account_impl(registry, adapter, account_id, expected_incarnation, || {
-        let store = load_store()?;
-        store.delete(&SecretRef::for_account(adapter.id(), account_id))
-    })
+    delete_managed_account_fenced_with_cleanup(
+        registry,
+        adapter,
+        account_id,
+        expected_incarnation,
+        |_| Ok(()),
+        load_store,
+    )
+}
+
+/// [`delete_managed_account_fenced`] that runs `cleanup` (derived-state removal)
+/// under the registry lock after the lease check and before the registry entry
+/// is changed; a failing `cleanup` keeps the account so the deletion can be
+/// retried.
+pub fn delete_managed_account_fenced_with_cleanup(
+    registry: &StoredAccountRegistry,
+    adapter: &dyn ProviderAdapter,
+    account_id: &str,
+    expected_incarnation: Option<&str>,
+    cleanup: impl FnOnce(&StoredAccountMetadata) -> Result<()>,
+    load_store: impl FnOnce() -> Result<Box<dyn CredentialStore>>,
+) -> Result<String> {
+    delete_managed_account_impl(
+        registry,
+        adapter,
+        account_id,
+        expected_incarnation,
+        cleanup,
+        || {
+            let store = load_store()?;
+            store.delete(&SecretRef::for_account(adapter.id(), account_id))
+        },
+    )
 }
 
 fn delete_managed_account_impl(
@@ -838,9 +883,10 @@ fn delete_managed_account_impl(
     adapter: &dyn ProviderAdapter,
     account_id: &str,
     expected_incarnation: Option<&str>,
+    cleanup: impl FnOnce(&StoredAccountMetadata) -> Result<()>,
     delete_secret: impl FnOnce() -> Result<()>,
 ) -> Result<String> {
-    registry.delete_hybrid_under_lock(
+    registry.delete_hybrid_cleanup_then_commit(
         adapter.id(),
         account_id,
         expected_incarnation,
@@ -856,6 +902,7 @@ fn delete_managed_account_impl(
             }
             adapter.validate_stored_account_delete(account)
         },
+        cleanup,
         |account| {
             if account.material == StoredAccountMaterial::CredentialStore {
                 delete_secret()?;

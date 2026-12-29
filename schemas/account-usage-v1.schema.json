@@ -1,0 +1,426 @@
+{
+  "$defs": {
+    "credentialShaped": {
+      "anyOf": [
+        {
+          "pattern": "^(?:[Ss][Kk]-|[Ss][Kk]_|[Gg][Hh][Pp]_|[Gg][Hh][Oo]_|[Gg][Hh][Uu]_|[Gg][Hh][Ss]_|[Gg][Hh][Rr]_|[Gg][Ii][Tt][Hh][Uu][Bb]_[Pp][Aa][Tt]_|[Xx][Oo][Xx][Bb]-|[Xx][Oo][Xx][Pp]-|[Xx][Oo][Xx][Aa]-|[Xx][Oo][Xx][Ss]-|[Yy][Aa]29\\.|[Yy][Aa]29-|[Aa][Ii][Zz][Aa]|[Ee][Yy][Jj]|[Bb][Ee][Aa][Rr][Ee][Rr]|[Gg][Ll][Pp][Aa][Tt]-|[Aa][Kk][Ii][Aa]|[Nn][Pp][Mm]_|[Rr][Kk]_[Ll][Ii][Vv][Ee]|[Pp][Kk]_[Ll][Ii][Vv][Ee]|[Ss][Hh][Pp][Aa][Tt]_|[Gg][Ss][Kk]_)"
+        },
+        {
+          "pattern": "^[^.]{8,}\\.[^.]{8,}\\.[^.]{8,}$"
+        },
+        {
+          "allOf": [
+            {
+              "pattern": "^.{40,}$"
+            },
+            {
+              "pattern": "[A-Z]"
+            },
+            {
+              "pattern": "[a-z]"
+            },
+            {
+              "pattern": "[0-9]"
+            }
+          ]
+        }
+      ],
+      "description": "Mirrors credential_shaped in crates/account-manager/src/usage_redaction.rs: a known secret prefix (any case), a JWT-like three-segment value, or a 40+ character run mixing upper case, lower case and digits. Identifiers of this shape are refused before persistence."
+    }
+  },
+  "$id": "account-usage-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "consumption": {
+      "items": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "description": "No signal: unknown provenance can never carry a numeric consumption balance.",
+            "properties": {
+              "attributions": {
+                "maxItems": 0
+              },
+              "consumed": {
+                "type": "null"
+              },
+              "provenance": {
+                "const": "unknown"
+              },
+              "requests": {
+                "const": 0
+              },
+              "unit": {
+                "const": "unknown"
+              }
+            }
+          },
+          {
+            "description": "A measured or estimated number carries a numeric balance and at least one attribution.",
+            "properties": {
+              "attributions": {
+                "minItems": 1
+              },
+              "consumed": {
+                "type": "number"
+              },
+              "provenance": {
+                "enum": [
+                  "local_observed",
+                  "local_estimated"
+                ]
+              },
+              "unit": {
+                "enum": [
+                  "tokens",
+                  "allowance_units",
+                  "basis_points",
+                  "usd"
+                ]
+              }
+            }
+          }
+        ],
+        "properties": {
+          "accountId": {
+            "description": "Opaque application-assigned identifier; values outside this grammar are refused before persistence.",
+            "maxLength": 128,
+            "minLength": 1,
+            "not": {
+              "$ref": "#/$defs/credentialShaped"
+            },
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "type": "string"
+          },
+          "accountIncarnation": {
+            "description": "Authority-assigned account incarnation: 32 lowercase hexadecimal digits.",
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "attributions": {
+            "description": "Cumulative amount attributed to each opaque source (workspace attribution or settlement); consumed is their sum.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "amount": {
+                  "maximum": 1000000000000000.0,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "estimated": {
+                  "description": "true when the amount is a conservative estimate or reservation charge instead of a measured actual.",
+                  "type": "boolean"
+                },
+                "observedAt": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "requests": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "source": {
+                  "description": "Opaque id of the contributing source: a SHA-256 digest id (`att-` for a caller-supplied attribution label, `settle-` for one reservation's settlement) or the reserved compaction bucket. A caller's own label is never persisted verbatim.",
+                  "maxLength": 40,
+                  "minLength": 1,
+                  "pattern": "^(?:att-[0-9a-f]{32}|settle-[0-9a-f]{32}|settled-rollover)$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "source",
+                "amount",
+                "requests",
+                "estimated",
+                "observedAt"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "compactedSettlements": {
+            "description": "Opaque ids of settlements already folded into the rollover bucket (oldest first); kept for as long as the row is retained so a replayed receipt is never charged twice. Fail-closed ceiling of 16384 per row.",
+            "items": {
+              "pattern": "^settle-[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "maxItems": 16384,
+            "type": "array"
+          },
+          "consumed": {
+            "description": "null means no signal was observed; a number is never invented.",
+            "oneOf": [
+              {
+                "maximum": 1000000000000000.0,
+                "minimum": 0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "firstObservedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "lastObservedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "provenance": {
+            "description": "`stale` is derived at read time and the provider probe/relay header provenances belong to the quota snapshot ledger, so only these values are persisted. `local_estimated` marks a total that contains any conservative estimate.",
+            "enum": [
+              "local_observed",
+              "local_estimated",
+              "unknown"
+            ]
+          },
+          "providerId": {
+            "description": "Opaque application-assigned identifier; values outside this grammar are refused before persistence.",
+            "maxLength": 32,
+            "minLength": 1,
+            "not": {
+              "$ref": "#/$defs/credentialShaped"
+            },
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "type": "string"
+          },
+          "requests": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unit": {
+            "enum": [
+              "tokens",
+              "allowance_units",
+              "basis_points",
+              "usd",
+              "unknown"
+            ]
+          },
+          "windowLabel": {
+            "description": "Opaque application-assigned identifier; values outside this grammar are refused before persistence.",
+            "maxLength": 64,
+            "minLength": 1,
+            "not": {
+              "$ref": "#/$defs/credentialShaped"
+            },
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+            "type": "string"
+          },
+          "windowResetsAt": {
+            "oneOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "providerId",
+          "accountId",
+          "accountIncarnation",
+          "windowLabel",
+          "windowResetsAt",
+          "unit",
+          "consumed",
+          "requests",
+          "provenance",
+          "attributions",
+          "firstObservedAt",
+          "lastObservedAt"
+        ],
+        "type": "object"
+      },
+      "maxItems": 16384,
+      "type": "array"
+    },
+    "integrity": {
+      "description": "Keyed HMAC-SHA-256 tag over the document without this field, verified on every read; a missing or mismatching tag makes the document untrusted.",
+      "pattern": "^hmac-sha256-v1:[A-Za-z0-9+/]{43}$",
+      "type": "string"
+    },
+    "reservations": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "accountId": {
+            "description": "Opaque application-assigned identifier; values outside this grammar are refused before persistence.",
+            "maxLength": 128,
+            "minLength": 1,
+            "not": {
+              "$ref": "#/$defs/credentialShaped"
+            },
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "type": "string"
+          },
+          "accountIncarnation": {
+            "description": "Authority-assigned account incarnation: 32 lowercase hexadecimal digits.",
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "amount": {
+            "maximum": 1000000000000000.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "expiresAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "providerId": {
+            "description": "Opaque application-assigned identifier; values outside this grammar are refused before persistence.",
+            "maxLength": 32,
+            "minLength": 1,
+            "not": {
+              "$ref": "#/$defs/credentialShaped"
+            },
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "type": "string"
+          },
+          "reservationId": {
+            "description": "Opaque application-assigned identifier; values outside this grammar are refused before persistence.",
+            "maxLength": 128,
+            "minLength": 1,
+            "not": {
+              "$ref": "#/$defs/credentialShaped"
+            },
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+            "type": "string"
+          },
+          "reservedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "unit": {
+            "enum": [
+              "tokens",
+              "allowance_units",
+              "basis_points",
+              "usd"
+            ]
+          },
+          "windowLabel": {
+            "description": "Opaque application-assigned identifier; values outside this grammar are refused before persistence.",
+            "maxLength": 64,
+            "minLength": 1,
+            "not": {
+              "$ref": "#/$defs/credentialShaped"
+            },
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+            "type": "string"
+          },
+          "windowResetsAt": {
+            "oneOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "reservationId",
+          "providerId",
+          "accountId",
+          "accountIncarnation",
+          "windowLabel",
+          "windowResetsAt",
+          "unit",
+          "amount",
+          "reservedAt",
+          "expiresAt"
+        ],
+        "type": "object"
+      },
+      "maxItems": 1024,
+      "type": "array"
+    },
+    "schemaVersion": {
+      "const": 1
+    },
+    "settledReceipts": {
+      "description": "Opaque ids of settlements already charged to an account window label (and unit). They outlive the consumption rows they were charged to, so a replayed receipt is never charged into a later window. Fail-closed ceiling of 16384: at it a new settlement is refused instead of forgetting an older receipt.",
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "accountId": {
+            "description": "Opaque application-assigned identifier; values outside this grammar are refused before persistence.",
+            "maxLength": 128,
+            "minLength": 1,
+            "not": {
+              "$ref": "#/$defs/credentialShaped"
+            },
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "type": "string"
+          },
+          "accountIncarnation": {
+            "description": "Authority-assigned account incarnation: 32 lowercase hexadecimal digits.",
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "providerId": {
+            "description": "Opaque application-assigned identifier; values outside this grammar are refused before persistence.",
+            "maxLength": 32,
+            "minLength": 1,
+            "not": {
+              "$ref": "#/$defs/credentialShaped"
+            },
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "type": "string"
+          },
+          "receipt": {
+            "description": "Opaque SHA-256 digest id of one reservation's settlement; never the reservation id itself.",
+            "pattern": "^settle-[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "unit": {
+            "enum": [
+              "tokens",
+              "allowance_units",
+              "basis_points",
+              "usd"
+            ]
+          },
+          "windowLabel": {
+            "description": "Opaque application-assigned identifier; values outside this grammar are refused before persistence.",
+            "maxLength": 64,
+            "minLength": 1,
+            "not": {
+              "$ref": "#/$defs/credentialShaped"
+            },
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "providerId",
+          "accountId",
+          "accountIncarnation",
+          "windowLabel",
+          "unit",
+          "receipt"
+        ],
+        "type": "object"
+      },
+      "maxItems": 16384,
+      "type": "array"
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "integrity"
+  ],
+  "title": "Durable per-account local usage and reservations (account-usage.json)",
+  "type": "object"
+}

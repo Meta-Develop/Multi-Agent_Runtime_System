@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "consumption": [
+    {
+      "providerId": "codex-cli",
+      "accountId": "acct-1",
+      "accountIncarnation": "0123456789abcdef0123456789abcdef",
+      "windowLabel": "rolling-5h",
+      "windowResetsAt": "2030-05-01T15:00:00Z",
+      "unit": "tokens",
+      "consumed": 2000.0,
+      "requests": 3,
+      "provenance": "local_observed",
+      "attributions": [
+        {
+          "source": "att-a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+          "amount": 1500.0,
+          "requests": 2,
+          "estimated": false,
+          "observedAt": "2030-05-01T10:00:00Z"
+        },
+        {
+          "source": "att-e5f6a7b8e5f6a7b8e5f6a7b8e5f6a7b8",
+          "amount": 500.0,
+          "requests": 1,
+          "estimated": false,
+          "observedAt": "2030-05-01T10:00:00Z"
+        }
+      ],
+      "firstObservedAt": "2030-05-01T10:00:00Z",
+      "lastObservedAt": "2030-05-01T10:30:00Z"
+    },
+    {
+      "providerId": "codex-cli",
+      "accountId": "acct-1",
+      "accountIncarnation": "0123456789abcdef0123456789abcdef",
+      "windowLabel": "rolling-5h",
+      "windowResetsAt": "2030-05-01T15:00:00Z",
+      "unit": "usd",
+      "consumed": 2.5,
+      "requests": 1,
+      "provenance": "local_estimated",
+      "attributions": [
+        {
+          "source": "settle-0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+          "amount": 2.5,
+          "requests": 1,
+          "estimated": true,
+          "observedAt": "2030-05-01T10:00:00Z"
+        }
+      ],
+      "firstObservedAt": "2030-05-01T10:00:00Z",
+      "lastObservedAt": "2030-05-01T10:30:00Z"
+    },
+    {
+      "providerId": "codex-cli",
+      "accountId": "acct-1",
+      "accountIncarnation": "0123456789abcdef0123456789abcdef",
+      "windowLabel": "weekly",
+      "windowResetsAt": null,
+      "unit": "unknown",
+      "consumed": null,
+      "requests": 0,
+      "provenance": "unknown",
+      "attributions": [],
+      "firstObservedAt": "2030-05-01T10:00:00Z",
+      "lastObservedAt": "2030-05-01T10:30:00Z"
+    }
+  ],
+  "reservations": [
+    {
+      "reservationId": "adm-4242-17f3a9c2b1-7",
+      "providerId": "codex-cli",
+      "accountId": "acct-1",
+      "accountIncarnation": "0123456789abcdef0123456789abcdef",
+      "windowLabel": "weekly",
+      "windowResetsAt": null,
+      "unit": "allowance_units",
+      "amount": 40.0,
+      "reservedAt": "2030-05-01T10:31:00Z",
+      "expiresAt": "2030-05-01T16:31:00Z"
+    }
+  ]
+}

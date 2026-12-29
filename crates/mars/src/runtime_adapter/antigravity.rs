@@ -2287,6 +2287,8 @@ mod tests {
             observation_revision: "antigravity-usage-test".to_string(),
             observation_source: None,
             admission_provenance: "test".to_string(),
+            limit_closed: false,
+            soft_reached: false,
             failover_provenance: None,
         };
         assert_eq!(
@@ -2494,6 +2496,8 @@ mod tests {
                 observation_revision: "antigravity-usage-sha256:test".to_string(),
                 observation_source: None,
                 admission_provenance: "test fixture".to_string(),
+                limit_closed: false,
+                soft_reached: false,
                 failover_provenance: None,
             })
         };

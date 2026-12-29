@@ -792,6 +792,11 @@ struct SchedulerProgress<'contract> {
     breaker_prevented_admission: bool,
     concurrency: SchedulerConcurrencyTracker,
     budget_degradation: BudgetDegradationController,
+    field_guide_store: Option<FieldGuideStore>,
+    active_field_guide: Option<SupervisorFieldGuidePrompt>,
+    field_guide_propagation: RunFieldGuidePropagationState,
+    field_guide_mutation_failed: bool,
+    field_guide_mutation_errors: Vec<String>,
 }
 
 impl SchedulerProgress<'_> {
@@ -830,6 +835,11 @@ impl SchedulerProgress<'_> {
                 automatic_selection_state,
                 runtime,
             )?,
+            field_guide_store: None,
+            active_field_guide: None,
+            field_guide_propagation: RunFieldGuidePropagationState::default(),
+            field_guide_mutation_failed: false,
+            field_guide_mutation_errors: Vec::new(),
         })
     }
 
@@ -845,6 +855,35 @@ impl SchedulerProgress<'_> {
             archived_plan,
         )?;
         Ok(())
+    }
+
+    fn install_field_guide(
+        &mut self,
+        store: Option<FieldGuideStore>,
+        prompt: SupervisorFieldGuidePrompt,
+    ) {
+        self.field_guide_store = store;
+        self.active_field_guide = Some(prompt);
+    }
+
+    fn active_field_guide<'a>(
+        &'a self,
+        fallback: &'a SupervisorFieldGuidePrompt,
+    ) -> &'a SupervisorFieldGuidePrompt {
+        self.active_field_guide.as_ref().unwrap_or(fallback)
+    }
+
+    fn active_field_guide_for_paths(
+        &self,
+        fallback: &SupervisorFieldGuidePrompt,
+        assigned_paths: &[PathBuf],
+    ) -> Result<SupervisorFieldGuidePrompt> {
+        if !assigned_paths.is_empty() {
+            if let Some(store) = &self.field_guide_store {
+                return SupervisorFieldGuidePrompt::from_store_for_paths(store, assigned_paths);
+            }
+        }
+        Ok(self.active_field_guide(fallback).clone())
     }
 
     fn install_preclaim_decisions(&mut self, decisions: Vec<PreclaimDecision>) -> Result<()> {
@@ -889,6 +928,175 @@ impl SchedulerProgress<'_> {
     }
 }
 
+fn propagate_completed_assignment_field_guide(
+    context: &AssignmentSchedulerContext<'_, '_>,
+    progress: &mut SchedulerProgress<'_>,
+    completed_succeeded: bool,
+    completed_report: Option<&OrchestratorReviewReport>,
+) {
+    propagate_completed_assignment_field_guide_core(
+        context.plan,
+        &context.options.run_id,
+        context.artifacts,
+        progress,
+        completed_succeeded,
+        completed_report,
+    );
+}
+
+fn propagate_completed_assignment_field_guide_core(
+    plan: &SupervisorPlan,
+    run_id: &RunId,
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    progress: &mut SchedulerProgress<'_>,
+    completed_succeeded: bool,
+    completed_report: Option<&OrchestratorReviewReport>,
+) {
+    if progress.field_guide_mutation_failed {
+        return;
+    }
+    let Some(store) = progress.field_guide_store.clone() else {
+        return;
+    };
+    let Some(report) = completed_report else {
+        return;
+    };
+    if !completed_succeeded
+        || report_failed(report)
+        || !report_has_field_guide_suggestions(report)
+        || progress
+            .field_guide_propagation
+            .contains_assignment(&report.id)
+    {
+        return;
+    }
+    let propagation_result = with_supervisor_artifacts(artifacts, |writer, journal| {
+        let appended = append_accepted_field_guide_drafts_incremental(
+            plan,
+            std::slice::from_ref(report),
+            &mut progress.field_guide_propagation,
+            run_id,
+            Some(&store),
+            journal,
+            writer,
+        )?;
+        if appended == 0 {
+            return Ok(None);
+        }
+        let refreshed = SupervisorFieldGuidePrompt::from_store(&store)
+            .context("failed to refresh authenticated field guide after mid-run append")?;
+        record_field_guide_event_strict(
+            journal,
+            writer,
+            &report.id,
+            Some(run_id.as_str()),
+            OrchestrationRole::Supervisor,
+            json!({
+                "field_guide_event_kind": FieldGuideEventKind::PromptInjectionEvidence,
+                "phase": "intra_run_refresh",
+                "source_assignment_id": report.id,
+                "appended_entry_count": appended,
+                "prompt_sha256": refreshed.prompt_sha256(),
+                "entry_count": refreshed.entry_count,
+                "line_count": refreshed.line_count,
+                "rendered_bytes": refreshed.rendered_bytes,
+                "line_cap": MAX_SUPERVISE_FIELD_GUIDE_LINES,
+                "byte_cap": MAX_SUPERVISE_FIELD_GUIDE_BYTES,
+                "cap_applied": refreshed.cap_applied,
+                "omitted_entry_count": refreshed.omitted_entry_count,
+            }),
+        )?;
+        Ok(Some(refreshed))
+    });
+    match propagation_result {
+        Ok(Some(refreshed)) => {
+            progress.active_field_guide = Some(refreshed);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            progress.field_guide_mutation_failed = true;
+            progress.field_guide_mutation_errors.push(format!(
+                "accepted field-guide suggestions were not fully persisted: {error:#}; do not retry blindly when planned mutation evidence exists"
+            ));
+        }
+    }
+}
+
+pub(super) fn observe_peer_advisory_chatter_health(
+    run_dir: &Path,
+    run_id: &RunId,
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    breaker: &mut SwarmHealthCircuitBreaker,
+) -> Result<Option<CircuitBreakerTrip>> {
+    let new_chatter_rejections =
+        super::messaging_bridge::drain_peer_advisory_chatter_pressure(run_dir)?;
+    if new_chatter_rejections == 0 {
+        return Ok(None);
+    }
+    let metrics = super::messaging_bridge::snapshot_peer_advisory_metrics(run_dir)?;
+    record_peer_advisory_chatter_health_event(
+        artifacts,
+        run_id,
+        new_chatter_rejections,
+        metrics.as_ref(),
+    )?;
+    let mut opened_trip = None;
+    for _ in 0..new_chatter_rejections {
+        if let Some(CircuitBreakerTransition::Opened(trip)) =
+            breaker.observe(SwarmHealthSignal::ClaimAcquisitionDenied)
+        {
+            if opened_trip.is_none() {
+                opened_trip = Some(trip);
+            }
+        }
+    }
+    Ok(opened_trip)
+}
+
+fn is_default_automatic_review_lens_set(
+    lenses: &[ReviewLensConfig],
+    initial_auditor: &RoleModelSelection,
+) -> bool {
+    let defaults = default_supervisor_review_lenses();
+    if lenses.len() != defaults.len() {
+        return false;
+    }
+    for (index, (lens, default_lens)) in lenses.iter().zip(defaults.iter()).enumerate() {
+        if lens.id != default_lens.id || lens.information_scope != default_lens.information_scope {
+            return false;
+        }
+        let ReviewLensBackendConfig::Model {
+            backend_id,
+            model,
+            model_provider,
+            reasoning_effort,
+        } = &lens.backend
+        else {
+            return false;
+        };
+        if model_provider.is_some() {
+            return false;
+        }
+        if index == 0 {
+            if backend_id != "automatic" {
+                return false;
+            }
+            let unbound_automatic =
+                model.eq_ignore_ascii_case("automatic") && reasoning_effort.is_none();
+            let bound_to_initial_auditor = initial_auditor.model.as_deref() == Some(model.as_str())
+                && initial_auditor.reasoning_effort.as_deref() == reasoning_effort.as_deref();
+            if !unbound_automatic && !bound_to_initial_auditor {
+                return false;
+            }
+        } else if backend_id != "automatic"
+            && super::selection_bridge::runtime_from_backend_id(backend_id).is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct AssignmentBudgetPolicy {
     /// Inner dispatch inherits the run bound, including provider, quota, host
@@ -900,6 +1108,7 @@ pub(super) struct AssignmentBudgetPolicy {
     selector_state: Option<SupervisorAutomaticSelectionState>,
     selector_overrides: BTreeMap<AgentRole, RoleModelSelection>,
     selector_runtime_overrides: BTreeMap<AgentRole, SupervisorRuntime>,
+    reselected_auditor_provenance: Option<crate::selection::SelectionProvenance>,
     pub(super) selector_decisions: Vec<SupervisorSelectionEvent>,
     pub(super) initial_selector_decisions: Vec<SupervisorSelectionEvent>,
     pub(super) active_budget_signal: crate::selection::BudgetSignal,
@@ -952,22 +1161,116 @@ impl AssignmentBudgetPolicy {
             }
         }
         if let Some(auditor) = self.selector_overrides.get(&AgentRole::Auditor) {
-            for lens in &mut effective.review_lenses {
-                if let ReviewLensBackendConfig::Model {
-                    model,
-                    reasoning_effort,
-                    ..
-                } = &mut lens.backend
-                {
-                    if initial_auditor.model.as_deref() == Some(model.as_str())
-                        && initial_auditor.reasoning_effort.as_deref()
-                            == reasoning_effort.as_deref()
-                    {
-                        if let (Some(selected_model), Some(selected_effort)) =
-                            (&auditor.model, &auditor.reasoning_effort)
+            if let (Some(selected_model), Some(selected_effort)) =
+                (&auditor.model, &auditor.reasoning_effort)
+            {
+                let initial_auditor_runtime = self
+                    .initial_selector_decisions
+                    .iter()
+                    .find(|event| event.role == AgentRole::Auditor)
+                    .and_then(|event| event.provenance.choice.as_ref())
+                    .and_then(|choice| {
+                        super::selection_bridge::runtime_from_name(&choice.candidate.runtime).ok()
+                    });
+                let selected_auditor_runtime = self
+                    .selector_runtime_overrides
+                    .get(&AgentRole::Auditor)
+                    .copied();
+                let is_default_automatic_lenses = self
+                    .selector_state
+                    .as_ref()
+                    .map(|state| state.uses_automatic_default_review_lenses())
+                    .unwrap_or_else(|| {
+                        is_default_automatic_review_lens_set(&plan.review_lenses, &initial_auditor)
+                    });
+                let model_or_effort_changed = initial_auditor.model.as_deref()
+                    != Some(selected_model.as_str())
+                    || initial_auditor.reasoning_effort.as_deref()
+                        != Some(selected_effort.as_str());
+                let runtime_changed = match (initial_auditor_runtime, selected_auditor_runtime) {
+                    (Some(initial), Some(selected)) => initial != selected,
+                    (None, Some(selected)) => plan.review_lenses.iter().any(|lens| {
+                        super::selection_bridge::runtime_from_backend_id(lens.backend.backend_id())
+                            == Some(selected)
+                    }),
+                    _ => false,
+                };
+                let auditor_changed = self.reselected_auditor_provenance.is_some()
+                    || model_or_effort_changed
+                    || runtime_changed;
+
+                if is_default_automatic_lenses {
+                    if auditor_changed {
+                        let rebound_from_provenance = self
+                            .reselected_auditor_provenance
+                            .as_ref()
+                            .is_some_and(|provenance| {
+                                let primary_runtime = selected_auditor_runtime
+                                    .or(initial_auditor_runtime)
+                                    .or_else(|| {
+                                        provenance.choice.as_ref().and_then(|choice| {
+                                            super::selection_bridge::runtime_from_name(
+                                                &choice.candidate.runtime,
+                                            )
+                                            .ok()
+                                        })
+                                    });
+                                let Some(primary_runtime) = primary_runtime else {
+                                    return false;
+                                };
+                                let launchable = self
+                                    .selector_state
+                                    .as_ref()
+                                    .map(|state| state.review_launchable_runtimes(primary_runtime))
+                                    .unwrap_or_else(|| {
+                                        BTreeSet::from([runtime_name(primary_runtime)])
+                                    });
+                                effective.review_lenses = default_supervisor_review_lenses();
+                                super::selection_bridge::bind_automatic_review_lenses_to_auditor_selection(
+                                    &mut effective,
+                                    Some(provenance),
+                                    primary_runtime,
+                                    &launchable,
+                                )
+                                .is_ok()
+                            });
+                        if !rebound_from_provenance {
+                            for lens in &mut effective.review_lenses {
+                                if let ReviewLensBackendConfig::Model {
+                                    backend_id,
+                                    model,
+                                    reasoning_effort,
+                                    ..
+                                } = &mut lens.backend
+                                {
+                                    *backend_id = "automatic".to_string();
+                                    *model = selected_model.clone();
+                                    *reasoning_effort = Some(selected_effort.clone());
+                                }
+                            }
+                        }
+                    }
+                } else if model_or_effort_changed || runtime_changed {
+                    for lens in &mut effective.review_lenses {
+                        if let ReviewLensBackendConfig::Model {
+                            backend_id,
+                            model,
+                            reasoning_effort,
+                            ..
+                        } = &mut lens.backend
                         {
-                            *model = selected_model.clone();
-                            *reasoning_effort = Some(selected_effort.clone());
+                            let explicit_lens_runtime =
+                                super::selection_bridge::runtime_from_backend_id(backend_id);
+                            let targets_other_runtime = explicit_lens_runtime.is_some()
+                                && explicit_lens_runtime != selected_auditor_runtime;
+                            if !targets_other_runtime
+                                && initial_auditor.model.as_deref() == Some(model.as_str())
+                                && initial_auditor.reasoning_effort.as_deref()
+                                    == reasoning_effort.as_deref()
+                            {
+                                *model = selected_model.clone();
+                                *reasoning_effort = Some(selected_effort.clone());
+                            }
                         }
                     }
                 }
@@ -1056,6 +1359,13 @@ impl AssignmentBudgetPolicy {
         self.selector_overrides.extend(reselection.overrides);
         self.selector_runtime_overrides
             .extend(reselection.runtime_overrides);
+        if let Some((_, provenance)) = reselection
+            .decisions
+            .iter()
+            .find(|(role, _)| *role == AgentRole::Auditor)
+        {
+            self.reselected_auditor_provenance = Some(provenance.clone());
+        }
         Ok(reselection
             .decisions
             .into_iter()
@@ -1098,6 +1408,13 @@ impl AssignmentBudgetPolicy {
         self.selector_overrides.extend(bindings.model_overrides);
         self.selector_runtime_overrides
             .extend(bindings.runtime_overrides);
+        if let Some(event) = events
+            .iter()
+            .rev()
+            .find(|event| event.role == AgentRole::Auditor)
+        {
+            self.reselected_auditor_provenance = Some(event.provenance.clone());
+        }
         Ok(())
     }
 
@@ -1140,6 +1457,14 @@ impl AssignmentBudgetPolicy {
     ) {
         self.selector_overrides.insert(role, selection);
         self.selector_runtime_overrides.insert(role, runtime);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_reselected_auditor_provenance_for_test(
+        &mut self,
+        provenance: crate::selection::SelectionProvenance,
+    ) {
+        self.reselected_auditor_provenance = Some(provenance);
     }
 
     #[cfg(test)]
@@ -2328,7 +2653,21 @@ fn conservative_role_cost_usd(
         .map(str::trim)
         .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("automatic"))
     {
-        return conservative_model_cost_usd(tokens, explicit, plan, runtime, budget_ledger);
+        let role_runtime = if runtime == SupervisorRuntime::Fake {
+            SupervisorRuntime::Fake
+        } else {
+            selector_decisions
+                .iter()
+                .rev()
+                .chain(initial_selector_decisions.iter().rev())
+                .find(|event| event.role == role)
+                .and_then(|event| event.provenance.choice.as_ref())
+                .and_then(|choice| {
+                    super::selection_bridge::runtime_from_name(&choice.candidate.runtime).ok()
+                })
+                .unwrap_or(runtime)
+        };
+        return conservative_model_cost_usd(tokens, explicit, plan, role_runtime, budget_ledger);
     }
     let mut matched = false;
     let mut max_cost = 0.0_f64;
@@ -2337,16 +2676,20 @@ fn conservative_role_cost_usd(
         .chain(initial_selector_decisions.iter())
         .filter(|event| event.role == role)
     {
-        let Some(model) = event
-            .provenance
-            .choice
-            .as_ref()
-            .map(|choice| choice.candidate.model.trim())
-            .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("automatic"))
-        else {
+        let Some(choice) = event.provenance.choice.as_ref() else {
             continue;
         };
-        let cost = conservative_model_cost_usd(tokens, model, plan, runtime, budget_ledger)?;
+        let model = choice.candidate.model.trim();
+        if model.is_empty() || model.eq_ignore_ascii_case("automatic") {
+            continue;
+        }
+        let decision_runtime = if runtime == SupervisorRuntime::Fake {
+            SupervisorRuntime::Fake
+        } else {
+            super::selection_bridge::runtime_from_name(&choice.candidate.runtime).unwrap_or(runtime)
+        };
+        let cost =
+            conservative_model_cost_usd(tokens, model, plan, decision_runtime, budget_ledger)?;
         matched = true;
         if cost > max_cost {
             max_cost = cost;
@@ -2401,17 +2744,42 @@ impl DynamicBudgetHeadroom {
                     selector_decisions,
                     initial_selector_decisions,
                 );
+                let default_auditor_runtime = if runtime == SupervisorRuntime::Fake {
+                    SupervisorRuntime::Fake
+                } else {
+                    selector_decisions
+                        .iter()
+                        .rev()
+                        .chain(initial_selector_decisions.iter().rev())
+                        .find(|event| event.role == AgentRole::Auditor)
+                        .and_then(|event| event.provenance.choice.as_ref())
+                        .and_then(|choice| {
+                            super::selection_bridge::runtime_from_name(&choice.candidate.runtime)
+                                .ok()
+                        })
+                        .unwrap_or(runtime)
+                };
                 for lens in &plan.review_lenses {
                     match &lens.backend {
-                        ReviewLensBackendConfig::Model { model, .. } => {
+                        ReviewLensBackendConfig::Model {
+                            backend_id, model, ..
+                        } => {
                             let lens_cost = if !model.trim().is_empty()
                                 && !model.trim().eq_ignore_ascii_case("automatic")
                             {
+                                let lens_runtime = if runtime == SupervisorRuntime::Fake {
+                                    SupervisorRuntime::Fake
+                                } else {
+                                    super::selection_bridge::runtime_from_backend_id(
+                                        backend_id.as_str(),
+                                    )
+                                    .unwrap_or(default_auditor_runtime)
+                                };
                                 conservative_model_cost_usd(
                                     auditor_tokens,
                                     model.as_str(),
                                     plan,
-                                    runtime,
+                                    lens_runtime,
                                     budget_ledger,
                                 )?
                             } else {
@@ -3245,6 +3613,8 @@ fn run_serial_assignment_schedule_with_gate(
         };
         let worker_gate = active_session.as_ref().map(|gate| gate.coordinator());
         let external_runner = bind_assignment_runner(context.external_runner, worker_gate);
+        let active_field_guide = progress
+            .active_field_guide_for_paths(context.field_guide, &assignment.assigned_paths)?;
         let execution = AssignmentExecutionContext {
             index,
             concurrent_mode: false,
@@ -3272,7 +3642,7 @@ fn run_serial_assignment_schedule_with_gate(
             prepared_semantic_failed: context.prepared_semantic_assignments[index]
                 .assignment_failed,
             assignment_schedule: context.assignment_schedule,
-            field_guide: context.field_guide,
+            field_guide: &active_field_guide,
             serial_semantic_warn_intents: Some(serial_semantic_warn_intents),
             semantic_block_order: None,
             semantic_block_gate: None,
@@ -3320,8 +3690,27 @@ fn run_serial_assignment_schedule_with_gate(
                 progress.circuit_breaker_trip = Some(trip);
             }
         }
+        if let Some(trip) = observe_peer_advisory_chatter_health(
+            context.run_dir,
+            &context.options.run_id,
+            context.artifacts,
+            &mut progress.health_breaker,
+        )? {
+            if progress.circuit_breaker_trip.is_none() {
+                record_breaker_trip(context.artifacts, &context.options.run_id, &trip)?;
+                progress.circuit_breaker_trip = Some(trip);
+            }
+        }
         let abort = stored.requires_scheduler_abort();
         let budget_stopped = stored.budget_dispatch_stopped;
+        let completed_succeeded = assignment_outcome_succeeded(stored);
+        let completed_report = stored.report.clone();
+        propagate_completed_assignment_field_guide(
+            context,
+            progress,
+            completed_succeeded,
+            completed_report.as_ref(),
+        );
         progress.commit_completed_selection_prefix(context.options.runtime, context.run_dir)?;
         monitor_result?;
         if abort || budget_stopped {
@@ -3891,6 +4280,10 @@ fn run_concurrent_assignment_schedule_for_pending(
                     let worker_gate = active_session
                         .as_ref()
                         .map(SchedulerActiveSessionGate::coordinator);
+                    let assignment_field_guide = progress.active_field_guide_for_paths(
+                        context.field_guide,
+                        &assignment.assigned_paths,
+                    )?;
                     #[cfg(all(test, target_os = "linux"))]
                     let cam_observe_fixture = captured_cam_observe_test_harness();
                     let spawn_result = thread::Builder::new().spawn_scoped(scope, move || {
@@ -3968,7 +4361,7 @@ fn run_concurrent_assignment_schedule_for_pending(
                             prepared_semantic_failed: context.prepared_semantic_assignments[index]
                                 .assignment_failed,
                             assignment_schedule: context.assignment_schedule,
-                            field_guide: context.field_guide,
+                            field_guide: &assignment_field_guide,
                             serial_semantic_warn_intents: None,
                             semantic_block_order,
                             semantic_block_gate: semantic_block_order.map(|_| semantic_block_gate),
@@ -4132,6 +4525,8 @@ fn run_concurrent_assignment_schedule_for_pending(
                 |outcome| record_completed_assignment_checkpoint(context, completed_index, outcome),
                 release_assignment,
             ))?;
+            let completed_succeeded = assignment_outcome_succeeded(outcome);
+            let completed_report = outcome.report.clone();
             let was_scheduling = !stop_scheduling;
             if cancel_aborted_concurrent_assignment(outcome, cancellation) {
                 stop_scheduling = true;
@@ -4145,6 +4540,19 @@ fn run_concurrent_assignment_schedule_for_pending(
                         // A breaker trip is a graceful scheduler stop: pending assignments are not
                         // admitted, while already-active children retain their cancellation tokens
                         // and are drained.
+                        progress.breaker_prevented_admission |= !pending.is_empty();
+                        stop_scheduling = true;
+                    }
+                }
+                if let Some(trip) = observe_peer_advisory_chatter_health(
+                    context.run_dir,
+                    &context.options.run_id,
+                    context.artifacts,
+                    &mut progress.health_breaker,
+                )? {
+                    if progress.circuit_breaker_trip.is_none() {
+                        record_breaker_trip(context.artifacts, &context.options.run_id, &trip)?;
+                        progress.circuit_breaker_trip = Some(trip);
                         progress.breaker_prevented_admission |= !pending.is_empty();
                         stop_scheduling = true;
                     }
@@ -4165,6 +4573,12 @@ fn run_concurrent_assignment_schedule_for_pending(
                     stop_scheduling = true;
                 }
             }
+            propagate_completed_assignment_field_guide(
+                context,
+                progress,
+                completed_succeeded,
+                completed_report.as_ref(),
+            );
             if was_scheduling && stop_scheduling {
                 retire_pending_dispatch_owners(
                     context.budget_ledger,
@@ -5889,6 +6303,14 @@ fn write_scheduler_evidence(
         OrchestrationEventKind::Status,
         lifecycle_event_payload("running", None, None),
     );
+    let run_directory = initialization.artifact_writer.run_dir().to_path_buf();
+    super::sharded_exploration::provision_peer_advisory_wave(
+        &run_directory,
+        initialization.plan_metadata,
+        run_id,
+        initialization.orchestration_journal,
+        initialization.artifact_writer,
+    )?;
 
     let baseline = supervisor_primary_worktree_snapshot(
         initialization.repo,
@@ -8542,7 +8964,7 @@ fn discover_normal_intake_observations(
     discover_normal_intake_observations_filtered(repo, run_id, codex_bin, false, &[])
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn discover_normal_intake_observations_filtered(
     repo: &Path,
     run_id: Option<&str>,
@@ -8550,11 +8972,35 @@ fn discover_normal_intake_observations_filtered(
     exclude_secondary_codex: bool,
     explicit_additional_runtime_bins: &[(SupervisorRuntime, PathBuf)],
 ) -> Result<(Vec<(SupervisorRuntime, AccountObserveResult)>, String)> {
+    let (observations, reasons, _) = discover_normal_intake_observations_with_sources(
+        repo,
+        run_id,
+        codex_bin,
+        exclude_secondary_codex,
+        explicit_additional_runtime_bins,
+    )?;
+    Ok((observations, reasons))
+}
+
+/// Account observations of every discovered runtime.
+#[cfg(target_os = "linux")]
+type DiscoveredRuntimeAccounts = Vec<(SupervisorRuntime, AccountObserveResult)>;
+
+/// [`discover_normal_intake_observations_filtered`] with the source carried by
+/// every unbound observation.
+#[cfg(target_os = "linux")]
+fn discover_normal_intake_observations_with_sources(
+    repo: &Path,
+    run_id: Option<&str>,
+    codex_bin: Option<&Path>,
+    exclude_secondary_codex: bool,
+    explicit_additional_runtime_bins: &[(SupervisorRuntime, PathBuf)],
+) -> Result<(DiscoveredRuntimeAccounts, String, ObservedAccountSources)> {
     if let Some(catalog) = vm_cam_catalog_for_selection()? {
-        let (runtime, observation) = vm_cam_observation_from_catalog(&catalog)?;
+        let (runtime, _) = vm_cam_observation_from_catalog(&catalog)?;
         // An explicit attachment is the entire candidate set. Qualification
         // failure must never reopen discovery of ambient guest accounts.
-        return normal_intake_observations(
+        let (observations, reasons) = normal_intake_observations(
             [runtime],
             |runtime| {
                 if !super::runtime_executables::runtime_allowed(runtime)
@@ -8569,11 +9015,9 @@ fn discover_normal_intake_observations_filtered(
                     explicit_additional_runtime_bins,
                 )
             },
-            |_| {
-                record_observed_vm_cam_selection(&catalog, run_id);
-                Ok(Some(observation.clone()))
-            },
-        );
+            |_| Ok(Some(vm_cam_selection_observation(&catalog, run_id)?.1)),
+        )?;
+        return Ok((observations, reasons, Vec::new()));
     }
     let runtimes = coding_agent_manager_lib::providers::registry()
         .iter()
@@ -8581,7 +9025,10 @@ fn discover_normal_intake_observations_filtered(
         .filter(|runtime| !exclude_secondary_codex || *runtime != SupervisorRuntime::Codex)
         .filter(|runtime| super::runtime_executables::runtime_allowed(*runtime))
         .collect::<Vec<_>>();
-    normal_intake_account_observations(
+    // Discovery is read-only for every candidate count; each observation keeps
+    // the source it came from so the selected winner freezes against it.
+    let mut sources = Vec::new();
+    let (observations, reasons) = normal_intake_account_observations(
         runtimes,
         |runtime| {
             qualify_normal_intake_runtime_with_explicit(
@@ -8591,8 +9038,21 @@ fn discover_normal_intake_observations_filtered(
                 explicit_additional_runtime_bins,
             )
         },
-        |runtime| account_observations_for_launch_runtime_all(runtime, run_id),
-    )
+        |runtime| {
+            Ok(
+                account_observations_for_launch_runtime_all(runtime, run_id)?
+                    .into_iter()
+                    .map(|(observation, source)| {
+                        if let Some(source) = source {
+                            sources.push((runtime, observation.binding.clone(), source));
+                        }
+                        observation
+                    })
+                    .collect(),
+            )
+        },
+    )?;
+    Ok((observations, reasons, sources))
 }
 
 /// Only launchable device candidates reach account/model scoring. Keep concrete
@@ -8697,7 +9157,10 @@ pub(crate) fn select_normal_intake(
                         "failed to open authenticated workspace budget ledger for quota-aware normal intake",
                     )?;
                 workspace
-                    .quota_consumption_ledger(&context.config, crate::budget_ledger::unix_now()?)
+                    .quota_consumption_ledger_for_current_accounts(
+                        &context.config,
+                        crate::budget_ledger::unix_now()?,
+                    )
                     .context("failed to project authenticated quota consumption for normal intake")
             })
             .transpose()?;
@@ -8752,13 +9215,14 @@ pub(crate) fn select_normal_intake(
             quota_context.as_ref(),
         )?;
         let objective = resolve_objective_profile(repo, config.objective_profile)?;
-        let (observations, runtime_reasons) = discover_normal_intake_observations_filtered(
-            repo,
-            Some(run_id.as_str()),
-            Some(config.codex_bin),
-            false,
-            explicit_bins,
-        )?;
+        let (observations, runtime_reasons, observed_sources) =
+            discover_normal_intake_observations_with_sources(
+                repo,
+                Some(run_id.as_str()),
+                Some(config.codex_bin),
+                false,
+                explicit_bins,
+            )?;
         let history = load_frozen_outcome_history(repo, run_id)?;
         let (selected, decision) =
             super::selection_bridge::select_normal_account_intake_with_assessment_and_context(
@@ -8791,36 +9255,20 @@ pub(crate) fn select_normal_intake(
             explicit_bins,
         )
         .context("normal intake executable qualification changed before dispatch")?;
-        // Check the complete live tuple again before handing this binding to the
+        // Check the complete tuple again before handing this binding to the
         // ordinary supervisor. Execution still performs its own account checks.
-        let provider = &selected.account_binding().provider_id;
-        let live = if let Some(catalog) = vm_cam_catalog_for_selection()? {
-            Some(catalog.binding)
-        } else if let Some(socket) =
-            crate::account_authority::cam_socket_for_run_selection(run_id.as_str(), provider)?
-        {
-            crate::account_authority::selected_binding_via_authority_socket(&socket, provider)?
-                .map(|(_, binding)| binding)
-        } else {
-            let data_dir = project_dirs().context("account metadata directory is unavailable")?;
-            StoredAccountRegistry::new(stored_accounts_path(data_dir.data_dir()))
-                .selected_binding(provider)
-                .map_err(|error| anyhow!("failed to revalidate normal intake selection: {error}"))?
-        }
-        .context("normal intake selected account disappeared");
-        // A multi-account winner need not be the provider's currently selected
-        // account: re-observe exactly the winning account and freeze it as the
-        // run's launch binding. A legacy single-account route is unchanged.
-        let live = match live {
-            Ok(live)
-                if selected.candidate().account_id.is_none()
-                    && crate::selection::routing_policy::AccountBinding::from(&live)
-                        == *selected.account_binding() =>
-            {
-                live
-            }
-            _ => winning_account_observation(runtime, run_id.as_str(), &selected)?.binding,
-        };
+        // Discovery froze nothing (an attached VM catalog aside): always
+        // re-observe exactly the winning account through the authority this
+        // selection observed it through, and freeze it as the launch binding.
+        // A binding another caller already recorded must match the complete
+        // tuple AND the originally carried authority.
+        let live = winning_account_observation(
+            runtime,
+            run_id.as_str(),
+            &selected,
+            Some(&observed_sources),
+        )?
+        .binding;
         selected.validate_binding(&(&live).into())?;
         Ok((runtime, selected, decision))
     }
@@ -9080,18 +9528,23 @@ fn terminal_review_matches(
         == Some(aggregate)
 }
 
+/// Selected-account discovery: each runtime contributes exactly the account
+/// its provider currently selects (or the account the run already froze).
+/// Merge arbitration, reaudit and fixture bootstrap use this route, because
+/// their launch paths revalidate the provider's selected account; only
+/// prepared supervisor selection discovers non-default secondary siblings (see
+/// [`prepared_account_observations_for_selection`]).
 pub(crate) fn account_observations_for_selection(
     primary_runtime: SupervisorRuntime,
     run_id: Option<&str>,
 ) -> Result<Vec<(SupervisorRuntime, AccountObserveResult)>> {
     #[cfg(target_os = "linux")]
     if let Some(catalog) = vm_cam_catalog_for_selection()? {
-        let (runtime, observation) = vm_cam_observation_from_catalog(&catalog)?;
+        let (runtime, _) = vm_cam_observation_from_catalog(&catalog)?;
         if primary_runtime != runtime || !super::runtime_executables::runtime_allowed(runtime) {
             bail!("selection runtime differs from the attached VM CAM runtime");
         }
-        record_observed_vm_cam_selection(&catalog, run_id);
-        return Ok(vec![(runtime, observation)]);
+        return Ok(vec![vm_cam_selection_observation(&catalog, run_id)?]);
     }
     if primary_runtime == SupervisorRuntime::Fake {
         return Ok(Vec::new());
@@ -9104,26 +9557,140 @@ pub(crate) fn account_observations_for_selection(
     #[cfg(target_os = "linux")]
     {
         let mut observations = Vec::new();
-        for adapter in coding_agent_manager_lib::providers::registry() {
-            let Some(runtime) = super::selection_bridge::runtime_for_account_provider(adapter.id())
-            else {
-                continue;
-            };
-            // Secondary Codex cannot launch under an adapter primary because
-            // `runtime_model_catalog_for_launch` requires an independently
-            // acquired `RuntimeModelCatalog::Codex`.
-            if runtime == SupervisorRuntime::Codex && primary_runtime != SupervisorRuntime::Codex {
-                continue;
-            }
-            if !super::runtime_executables::runtime_allowed(runtime) {
-                continue;
-            }
+        for runtime in selection_discovery_runtimes(primary_runtime) {
             if let Some(observation) = account_observation_for_launch_runtime(runtime, run_id)? {
                 observations.push((runtime, observation));
             }
         }
         Ok(observations)
     }
+}
+
+/// Account runtimes that may compete under `primary_runtime`, in registry order.
+#[cfg(target_os = "linux")]
+fn selection_discovery_runtimes(primary_runtime: SupervisorRuntime) -> Vec<SupervisorRuntime> {
+    coding_agent_manager_lib::providers::registry()
+        .iter()
+        .filter_map(|adapter| super::selection_bridge::runtime_for_account_provider(adapter.id()))
+        // Secondary Codex cannot launch under an adapter primary because
+        // `runtime_model_catalog_for_launch` requires an independently
+        // acquired `RuntimeModelCatalog::Codex`.
+        .filter(|runtime| {
+            *runtime != SupervisorRuntime::Codex || primary_runtime == SupervisorRuntime::Codex
+        })
+        .filter(|runtime| super::runtime_executables::runtime_allowed(*runtime))
+        .collect()
+}
+
+/// Prepared supervisor selection discovery, the ONLY route on which a
+/// secondary runtime contributes every eligible account. The primary runtime
+/// contributes its selected-account observation and each secondary runtime
+/// every candidate (whatever its count), all strictly read-only with the source
+/// each observation came from, so [`bind_unbound_launch_accounts`] freezes a winner
+/// only after quota-scope and launch-readiness filtering, against exactly the
+/// authority it was observed through.
+///
+/// A secondary runtime whose every candidate failed with an account-level
+/// availability error (removed or replaced between listing and its observation
+/// lease) is returned as UNAVAILABLE instead of aborting discovery; the caller
+/// refuses it when required and drops it (advertisements and metadata fallback
+/// included) when optional. Authority, policy and every other discovery error
+/// still propagates immediately.
+#[cfg(target_os = "linux")]
+fn prepared_account_observations_for_selection(
+    primary_runtime: SupervisorRuntime,
+    run_id: Option<&str>,
+) -> Result<PreparedAccountDiscovery> {
+    if primary_runtime == SupervisorRuntime::Fake || vm_cam_catalog_for_selection()?.is_some() {
+        return Ok((
+            account_observations_for_selection(primary_runtime, run_id)?,
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
+    let mut observations = Vec::new();
+    let mut sources = Vec::new();
+    let mut unavailable = Vec::new();
+    for runtime in selection_discovery_runtimes(primary_runtime) {
+        if runtime == primary_runtime {
+            // Read-only for a present selected account: its carried source lets
+            // the binding pass freeze it only once it is in quota scope and
+            // launch-ready. An empty selection keeps Codex's admission record.
+            if let Some((observation, source)) =
+                selected_account_observation_for_launch_runtime(runtime, run_id)?
+            {
+                if let Some(source) = source {
+                    sources.push((runtime, observation.binding.clone(), source));
+                }
+                observations.push((runtime, observation));
+            }
+            continue;
+        }
+        let discovered = match account_observations_for_launch_runtime_all(runtime, run_id) {
+            Ok(discovered) => discovered,
+            Err(error) if runtime_accounts_unavailable(&error) => {
+                unavailable.push(runtime);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        for (observation, source) in discovered {
+            if let Some(source) = source {
+                sources.push((runtime, observation.binding.clone(), source));
+            }
+            observations.push((runtime, observation));
+        }
+    }
+    Ok((observations, sources, unavailable))
+}
+
+/// Prepared discovery: the observations, the source each unbound observation
+/// carried, and the secondary runtimes whose every account was unavailable.
+#[cfg(target_os = "linux")]
+type PreparedAccountDiscovery = (
+    DiscoveredRuntimeAccounts,
+    ObservedAccountSources,
+    Vec<SupervisorRuntime>,
+);
+
+/// Route the runtimes prepared discovery found without any available account:
+/// a REQUIRED one refuses before any binding is recorded; the optional ones are
+/// returned to be dropped exactly like an optional runtime without an eligible
+/// account (advertisement suppression and metadata fallback refusal).
+#[cfg(target_os = "linux")]
+fn refuse_required_unavailable_runtimes(
+    unavailable: Vec<SupervisorRuntime>,
+    required: impl Fn(SupervisorRuntime) -> bool,
+) -> Result<Vec<SupervisorRuntime>> {
+    if let Some(runtime) = unavailable
+        .iter()
+        .copied()
+        .find(|runtime| required(*runtime))
+    {
+        bail!(
+            "every `{}` account became unavailable during discovery; refusing a required runtime before recording any binding",
+            runtime_name(runtime)
+        );
+    }
+    Ok(unavailable)
+}
+
+/// Attached VM catalog observation for selection. A run that already froze a
+/// binding for the catalog runtime goes through exact re-observation, which
+/// compares BOTH the recorded execution authority and the complete frozen
+/// binding with the active catalog and refuses on mismatch; only an unbound run
+/// records the catalog binding directly (insert-only, winner-checked).
+#[cfg(target_os = "linux")]
+fn vm_cam_selection_observation(
+    catalog: &crate::macos_vm_cam::VmCamCatalog,
+    run_id: Option<&str>,
+) -> Result<(SupervisorRuntime, AccountObserveResult)> {
+    let (runtime, observation) = vm_cam_observation_from_catalog(catalog)?;
+    if let Some(reobserved) = reobserve_frozen_run_binding(runtime, run_id)? {
+        return Ok((runtime, reobserved));
+    }
+    record_observed_vm_cam_selection(catalog, run_id)?;
+    Ok((runtime, observation))
 }
 
 /// The run attachment supplies an immutable envelope after broker admission.
@@ -9186,14 +9753,16 @@ pub(crate) fn vm_cam_observation_from_catalog(
 fn record_observed_vm_cam_selection(
     catalog: &crate::macos_vm_cam::VmCamCatalog,
     run_id: Option<&str>,
-) {
-    record_observed_managed_selection(
+) -> Result<()> {
+    let data_dir = project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
+    record_discovered_account_binding(
         run_id,
         &catalog.binding.provider_id,
-        Some(catalog.authority_id.clone()),
-        Some(&catalog.binding),
+        &catalog.authority_id,
+        &catalog.binding,
         None,
-    );
+        data_dir.as_deref(),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -9235,156 +9804,89 @@ impl Drop for TestVmCamAttachmentGuard {
     }
 }
 
+/// Selected-account observation for `runtime`, recorded as the run's binding
+/// (insert-only, winner-checked) against exactly the source it was observed
+/// through. Merge arbitration, reaudit, fixture bootstrap and the legacy
+/// single-account route use this; prepared supervisor selection discovers the
+/// primary read-only instead ([`selected_account_observation_for_launch_runtime`]).
 #[cfg(target_os = "linux")]
 pub(super) fn account_observation_for_launch_runtime(
     runtime: SupervisorRuntime,
     run_id: Option<&str>,
 ) -> Result<Option<AccountObserveResult>> {
+    let Some((observation, source)) =
+        selected_account_observation_for_launch_runtime(runtime, run_id)?
+    else {
+        return Ok(None);
+    };
+    if let (Some(source), Some(provider_id)) = (
+        source.as_ref(),
+        cam_provider_id_for_supervisor_runtime(runtime),
+    ) {
+        record_selected_account_from_source(run_id, provider_id, &observation.binding, source)?;
+    }
+    Ok(Some(observation))
+}
+
+/// Insert-only, winner-checked recording of a selected-account observation
+/// against the source it was observed through: a socket observation records
+/// the socket's authority with the project data directory; a registry
+/// observation records the registry's authority with its own data directory.
+#[cfg(target_os = "linux")]
+fn record_selected_account_from_source(
+    run_id: Option<&str>,
+    provider_id: &str,
+    binding: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+    source: &ObservedAccountSource,
+) -> Result<()> {
+    let (authority_socket, data_dir) = match &source.location {
+        ObservedAccountLocation::Socket(socket) => (
+            Some(socket.as_path()),
+            project_dirs().map(|dirs| dirs.data_dir().to_path_buf()),
+        ),
+        ObservedAccountLocation::Registry(metadata) => {
+            (None, metadata.parent().map(Path::to_path_buf))
+        }
+    };
+    record_discovered_account_binding(
+        run_id,
+        provider_id,
+        &source.authority_id,
+        binding,
+        authority_socket,
+        data_dir.as_deref(),
+    )
+}
+
+/// The provider's currently selected account for `runtime`, observed WITHOUT
+/// recording it as the run's binding: an unbound observation carries the
+/// execution authority source it came through, so the caller freezes it only
+/// after quota-scope and launch-readiness checks. A runtime the run already
+/// bound re-observes exactly its frozen binding (source `None`); an attached VM
+/// catalog keeps its admitted, winner-checked recording (source `None`). An
+/// empty selection still records Codex's explicit admission state (local auth
+/// or missing), which binds no account.
+#[cfg(target_os = "linux")]
+fn selected_account_observation_for_launch_runtime(
+    runtime: SupervisorRuntime,
+    run_id: Option<&str>,
+) -> Result<Option<(AccountObserveResult, Option<ObservedAccountSource>)>> {
     if let Some(catalog) = vm_cam_catalog_for_selection()? {
-        let (bound_runtime, observation) = vm_cam_observation_from_catalog(&catalog)?;
+        let (bound_runtime, _) = vm_cam_observation_from_catalog(&catalog)?;
         return if runtime == bound_runtime {
-            record_observed_vm_cam_selection(&catalog, run_id);
-            Ok(Some(observation))
+            Ok(Some((
+                vm_cam_selection_observation(&catalog, run_id)?.1,
+                None,
+            )))
         } else {
             Ok(None)
         };
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (runtime, run_id);
-        Ok(None)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let Some(provider_id) = cam_provider_id_for_supervisor_runtime(runtime) else {
-            return Ok(None);
-        };
-        let socket_path = match run_id {
-            Some(run_id) => {
-                crate::account_authority::cam_socket_for_run_selection(run_id, provider_id)?
-            }
-            None => crate::account_authority::configured_cam_authority_socket(),
-        };
-        #[cfg(test)]
-        {
-            if let Some(result) = CAM_OBSERVE_TEST_OVERRIDE.with(|cell| {
-                cell.borrow().as_ref().map(|harness| {
-                    let adapter = harness
-                        .secondary_adapter
-                        .as_deref()
-                        .filter(|adapter| adapter.id() == provider_id)
-                        .unwrap_or(harness.adapter.as_ref());
-                    observe_selected_cam_binding(&harness.registry, adapter, provider_id).inspect(
-                        |observation| {
-                            freeze_observed_managed_selection_from_registry(
-                                run_id,
-                                provider_id,
-                                &harness.registry,
-                                observation.as_ref(),
-                            );
-                        },
-                    )
-                })
-            }) {
-                return result;
-            }
-        }
-        if let Some(socket_path) = socket_path {
-            let observed = crate::account_authority::observe_selected_authority_via_socket(
-                &socket_path,
-                provider_id,
-            )?;
-            return Ok(match observed {
-                Some(observed) => {
-                    record_observed_managed_selection(
-                        run_id,
-                        provider_id,
-                        Some(observed.authority_id.clone()),
-                        Some(&observed.observation.binding),
-                        Some(&socket_path),
-                    );
-                    Some(observed.observation)
-                }
-                None => {
-                    record_observed_managed_selection(
-                        run_id,
-                        provider_id,
-                        None,
-                        None,
-                        Some(&socket_path),
-                    );
-                    None
-                }
-            });
-        }
-        let Some(data_dir) = project_dirs().map(|dirs| dirs.data_dir().to_path_buf()) else {
-            if provider_id == crate::account_authority::CODEX_CLI_PROVIDER_ID {
-                record_observed_managed_selection(run_id, provider_id, None, None, None);
-            }
-            return Ok(None);
-        };
-        let registry = StoredAccountRegistry::new(stored_accounts_path(&data_dir));
-        let adapter = coding_agent_manager_lib::providers::find(provider_id).ok_or_else(|| {
-            anyhow!("Coding Agent Manager provider `{provider_id}` is not registered")
-        })?;
-        let observation = observe_selected_cam_binding(&registry, adapter.as_ref(), provider_id)?;
-        freeze_observed_managed_selection_from_registry(
-            run_id,
-            provider_id,
-            &registry,
-            observation.as_ref(),
-        );
-        Ok(observation)
-    }
-}
-
-/// Every account of `runtime`'s provider that may compete for this run.
-///
-/// With the default `Auto` policy and at least two complete accounts each
-/// complete account is observed (selected or not, under its own lease) so the
-/// selector can choose the best `(runtime, account)` from live usage and reset
-/// timing. A `Pinned` policy observes only the pinned account and refuses when
-/// it is absent. With fewer than two complete accounts this is exactly the
-/// legacy selected-account observation, ambient fallback included.
-///
-/// A single resulting observation is frozen for the run immediately (the legacy
-/// contract). With several, nothing is frozen here: the winning account is
-/// frozen by [`freeze_winning_account_selection`] once the selector chose it.
-#[cfg(target_os = "linux")]
-fn account_observations_for_launch_runtime_all(
-    runtime: SupervisorRuntime,
-    run_id: Option<&str>,
-) -> Result<Vec<AccountObserveResult>> {
-    use super::selection_bridge::{accounts_for_selection_policy, AccountPolicyScope};
-    use coding_agent_manager_lib::account_selection::{AccountSelectionMode, SelectionPolicyStore};
-
-    let legacy = || -> Result<Vec<AccountObserveResult>> {
-        Ok(account_observation_for_launch_runtime(runtime, run_id)?
-            .into_iter()
-            .collect())
-    };
-    if vm_cam_catalog_for_selection()?.is_some() {
-        return legacy();
-    }
-    #[cfg(test)]
-    if CAM_OBSERVE_TEST_OVERRIDE.with(|cell| cell.borrow().is_some()) {
-        return legacy();
+    if let Some(observation) = reobserve_frozen_run_binding(runtime, run_id)? {
+        return Ok(Some((observation, None)));
     }
     let Some(provider_id) = cam_provider_id_for_supervisor_runtime(runtime) else {
-        return Ok(Vec::new());
-    };
-    let Some(data_dir) = project_dirs().map(|dirs| dirs.data_dir().to_path_buf()) else {
-        return legacy();
-    };
-    let policy = SelectionPolicyStore::load(&data_dir)
-        .map_err(|error| anyhow!("failed to read account selection policy: {error}"))?
-        .policy_for(provider_id);
-    let scope = match (policy.mode, policy.pinned_account_id.as_deref()) {
-        (AccountSelectionMode::Auto, _) => AccountPolicyScope::Auto,
-        (AccountSelectionMode::Pinned, Some(account)) => AccountPolicyScope::Pinned(account),
-        (AccountSelectionMode::Pinned, None) => {
-            bail!("pinned account policy for `{provider_id}` names no account");
-        }
+        return Ok(None);
     };
     let socket_path = match run_id {
         Some(run_id) => {
@@ -9392,122 +9894,1099 @@ fn account_observations_for_launch_runtime_all(
         }
         None => crate::account_authority::configured_cam_authority_socket(),
     };
-    let registry = StoredAccountRegistry::new(stored_accounts_path(&data_dir));
-    let (authority_id, complete) = match socket_path.as_deref() {
-        Some(socket) => {
-            crate::account_authority::socket_client::list_complete_accounts_via_authority_socket(
-                socket,
-                provider_id,
-            )?
-        }
-        None => (
-            authority_id_for(registry.metadata_path()),
-            registry
-                .list_complete_accounts(provider_id)
-                .map_err(|error| {
-                    anyhow!("failed to list complete `{provider_id}` accounts: {error}")
-                })?,
-        ),
-    };
-    // Managed Vibe launches require an isolated vendor home; an API-key-only
-    // account could win selection and then fail launch admission.
-    let complete: Vec<_> = if provider_id == "vibe-cli" {
-        complete
-            .into_iter()
-            .filter(|account| {
-                account.material
-                    == coding_agent_manager_lib::model::StoredAccountMaterial::VendorHome
-            })
-            .collect()
-    } else {
-        complete
-    };
-    if complete.len() < 2 && scope == AccountPolicyScope::Auto {
-        return legacy();
+    #[cfg(test)]
+    if let Some(harness) = CAM_OBSERVE_TEST_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        let adapter = harness
+            .secondary_adapter
+            .as_deref()
+            .filter(|adapter| adapter.id() == provider_id)
+            .unwrap_or(harness.adapter.as_ref());
+        let observation = observe_selected_cam_binding(&harness.registry, adapter, provider_id)?;
+        return registry_selected_observation(run_id, provider_id, &harness.registry, observation);
     }
-    let candidates = accounts_for_selection_policy(complete, |account| account.id.as_str(), scope)?;
+    if let Some(socket_path) = socket_path {
+        let observed = crate::account_authority::observe_selected_authority_via_socket(
+            &socket_path,
+            provider_id,
+        )?;
+        return Ok(match observed {
+            Some(observed) => Some((
+                observed.observation,
+                Some(ObservedAccountSource {
+                    authority_id: observed.authority_id,
+                    location: ObservedAccountLocation::Socket(socket_path),
+                }),
+            )),
+            None => {
+                record_observed_managed_selection(
+                    run_id,
+                    provider_id,
+                    None,
+                    None,
+                    Some(&socket_path),
+                );
+                None
+            }
+        });
+    }
+    let Some(data_dir) = project_dirs().map(|dirs| dirs.data_dir().to_path_buf()) else {
+        if provider_id == crate::account_authority::CODEX_CLI_PROVIDER_ID {
+            record_observed_managed_selection(run_id, provider_id, None, None, None);
+        }
+        return Ok(None);
+    };
+    let registry = StoredAccountRegistry::new(stored_accounts_path(&data_dir));
     let adapter = coding_agent_manager_lib::providers::find(provider_id).ok_or_else(|| {
         anyhow!("Coding Agent Manager provider `{provider_id}` is not registered")
     })?;
+    let observation = observe_selected_cam_binding(&registry, adapter.as_ref(), provider_id)?;
+    registry_selected_observation(run_id, provider_id, &registry, observation)
+}
+
+/// A registry's selected observation tagged with the registry as its source;
+/// an empty selection records only Codex's explicit admission state.
+#[cfg(target_os = "linux")]
+fn registry_selected_observation(
+    run_id: Option<&str>,
+    provider_id: &str,
+    registry: &StoredAccountRegistry,
+    observation: Option<AccountObserveResult>,
+) -> Result<Option<(AccountObserveResult, Option<ObservedAccountSource>)>> {
+    let Some(observation) = observation else {
+        freeze_selected_binding_from_registry(run_id, provider_id, registry, None)?;
+        return Ok(None);
+    };
+    let source = ObservedAccountSource {
+        authority_id: authority_id_for(registry.metadata_path()),
+        location: ObservedAccountLocation::Registry(registry.metadata_path().to_path_buf()),
+    };
+    Ok(Some((observation, Some(source))))
+}
+
+/// For a runtime whose run already froze a selected account binding,
+/// re-observe EXACTLY that frozen account (never the provider default or any
+/// other observed account) and validate the full binding: provider, account,
+/// incarnation and selection revision must all still match, otherwise the
+/// discovery refuses instead of substituting another account. `None` when the
+/// runtime has no frozen selected binding for this run.
+#[cfg(target_os = "linux")]
+fn reobserve_frozen_run_binding(
+    runtime: SupervisorRuntime,
+    run_id: Option<&str>,
+) -> Result<Option<AccountObserveResult>> {
+    let Some(run_id) = run_id else {
+        return Ok(None);
+    };
+    let Some(provider_id) = cam_provider_id_for_supervisor_runtime(runtime) else {
+        return Ok(None);
+    };
+    let Some(frozen) = crate::account_authority::frozen_run_selected_binding(provider_id, run_id)
+    else {
+        return Ok(None);
+    };
+    let observation = account_observation_for_frozen_binding(runtime, run_id, &frozen)
+        .with_context(|| {
+            format!(
+                "the run's frozen `{provider_id}` account `{}` could not be re-observed",
+                frozen.account_id
+            )
+        })?;
+    validate_frozen_run_reobservation(&frozen, &observation.binding)?;
+    Ok(Some(observation))
+}
+
+/// Full binding check of an exact re-observation against the run's frozen
+/// binding: removal, replacement (incarnation) and selection drift all refuse.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn validate_frozen_run_reobservation(
+    frozen: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+    observed: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+) -> Result<()> {
+    if observed != frozen {
+        bail!(
+            "the run's frozen `{}` account binding changed on re-observation (account, incarnation or selection revision drift)",
+            frozen.provider_id
+        );
+    }
+    Ok(())
+}
+
+/// Where the execution authority of one read-only discovery observation lives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) enum ObservedAccountLocation {
+    /// A CAM authority socket.
+    Socket(PathBuf),
+    /// A local stored-account registry, by its metadata path.
+    Registry(PathBuf),
+}
+
+/// The execution authority one read-only discovery observation was made
+/// through. It travels with the observation through selection so the winner is
+/// frozen against EXACTLY that authority, never one looked up again at freeze.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) struct ObservedAccountSource {
+    pub(super) authority_id: String,
+    pub(super) location: ObservedAccountLocation,
+}
+
+/// Unbound discovery observations, each with the source it was observed
+/// through, keyed by runtime and the complete observed binding.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) type ObservedAccountSources = Vec<(
+    SupervisorRuntime,
+    coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+    ObservedAccountSource,
+)>;
+
+/// The source carried with `runtime`'s observation of exactly `binding`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn carried_account_source<'a>(
+    sources: &'a ObservedAccountSources,
+    runtime: SupervisorRuntime,
+    binding: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+) -> Option<&'a ObservedAccountSource> {
+    sources
+        .iter()
+        .find(|(observed_runtime, observed, _)| *observed_runtime == runtime && observed == binding)
+        .map(|(_, _, source)| source)
+}
+
+/// The carried source must still present the authority the observation was
+/// made through; a replacement authority is refused, never adopted.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn require_carried_authority(source: &ObservedAccountSource, current: &str) -> Result<()> {
+    if source.authority_id != current {
+        bail!("the account source's execution authority changed between observation and freeze");
+    }
+    Ok(())
+}
+
+/// Full winner check of an insert-only discovery recording: the binding the
+/// run holds after insertion must equal the observation's complete tuple
+/// (provider, account, incarnation, selection revision) AND its authority. A
+/// mismatch means a concurrent discovery froze something else first; the
+/// losing observation is refused, never returned into selection.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn require_recorded_winner(
+    recorded: Option<(
+        &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+        Option<&str>,
+    )>,
+    observed: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+    authority_id: &str,
+) -> Result<()> {
+    match recorded {
+        Some((winner, winner_authority))
+            if winner == observed && winner_authority == Some(authority_id) =>
+        {
+            Ok(())
+        }
+        _ => bail!(
+            "observed `{}` account `{}` lost the run's insert-only binding to a different provider, account, incarnation, selection revision or execution authority",
+            observed.provider_id,
+            observed.account_id
+        ),
+    }
+}
+
+/// Re-observe exactly the account a run froze (provider, account id and
+/// incarnation), never the provider's currently selected default account.
+/// Observation freezes nothing: the run's first recorded binding stays
+/// immutable, and the caller's full binding check rejects removal and
+/// incarnation or revision drift.
+///
+/// The observation goes through the frozen source only after that source's
+/// execution authority ID matches the one RECORDED with the run's binding
+/// (socket-backed, registry-backed and VM-attached alike, managed Vibe and
+/// Antigravity included); a replacement authority is refused, never adopted.
+#[cfg(target_os = "linux")]
+pub(super) fn account_observation_for_frozen_binding(
+    runtime: SupervisorRuntime,
+    run_id: &str,
+    expected: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+) -> Result<AccountObserveResult> {
+    let provider_id = cam_provider_id_for_supervisor_runtime(runtime)
+        .context("runtime has no account provider to re-observe")?;
+    if expected.provider_id != provider_id {
+        bail!("frozen account binding belongs to a different provider than the runtime");
+    }
+    let recorded_authority = crate::account_authority::frozen_run_authority_id(provider_id, run_id)
+        .with_context(|| {
+            format!("the run's frozen `{provider_id}` binding has no recorded execution authority")
+        })?;
+    let require_recorded_authority = |current: &str| -> Result<()> {
+        if current != recorded_authority {
+            bail!(
+                "the `{provider_id}` execution authority differs from the one the run froze its account against"
+            );
+        }
+        Ok(())
+    };
+    if let Some(catalog) = vm_cam_catalog_for_selection()? {
+        require_recorded_authority(&catalog.authority_id)?;
+        // A VM-attached catalog carries exactly the one account the run uses.
+        return account_observation_for_launch_runtime(runtime, None)?
+            .context("frozen account observation disappeared");
+    }
+    #[cfg(test)]
+    if let Some(harness) = CAM_OBSERVE_TEST_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        require_recorded_authority(&authority_id_for(harness.registry.metadata_path()))?;
+        // Observe the exact frozen account of the harness registry, selected or
+        // not, exactly as production does; an absent account stays an error.
+        let complete = harness
+            .registry
+            .list_complete_accounts(provider_id)
+            .map_err(|error| anyhow!("{error}"))?;
+        if !complete
+            .iter()
+            .any(|account| account.id == expected.account_id)
+        {
+            bail!(
+                "frozen account `{}` is no longer an observable `{provider_id}` account",
+                expected.account_id
+            );
+        }
+        // The same provider-aware adapter resolution as the selected-account
+        // fixture path, so a frozen secondary is observed through its own adapter.
+        let adapter = harness
+            .secondary_adapter
+            .as_deref()
+            .filter(|adapter| adapter.id() == provider_id)
+            .unwrap_or(harness.adapter.as_ref());
+        return coding_agent_manager_lib::providers::observe::observe_account_with_deadline(
+            &harness.registry,
+            adapter,
+            &expected.account_id,
+            &expected.account_incarnation,
+            &[ObserveCategory::Models, ObserveCategory::Quota],
+            None,
+            None,
+        )
+        .map_err(|error| anyhow!("{error}"));
+    }
+    let socket_path = crate::account_authority::cam_socket_for_run_selection(run_id, provider_id)?;
     let categories = [ObserveCategory::Models, ObserveCategory::Quota];
-    let mut observations = Vec::new();
-    let mut failures = Vec::new();
-    for account in &candidates {
-        let observed = match socket_path.as_deref() {
-            Some(socket) => {
-                crate::account_authority::socket_client::observe_account_via_authority_socket(
+    match socket_path.as_deref() {
+        Some(socket) => {
+            require_recorded_authority(
+                &crate::account_authority::socket_client::authority_id_via_authority_socket(
                     socket,
-                    &authority_id,
-                    provider_id,
-                    &account.id,
-                    &account.account_incarnation,
-                )
-            }
-            None => coding_agent_manager_lib::providers::observe::observe_account_with_deadline(
+                )?,
+            )?;
+            crate::account_authority::socket_client::observe_account_via_authority_socket(
+                socket,
+                &recorded_authority,
+                provider_id,
+                &expected.account_id,
+                &expected.account_incarnation,
+            )
+        }
+        None => {
+            let data_dir = project_dirs()
+                .map(|dirs| dirs.data_dir().to_path_buf())
+                .context("Coding Agent Manager data directory is unavailable")?;
+            let registry = StoredAccountRegistry::new(stored_accounts_path(&data_dir));
+            require_recorded_authority(&authority_id_for(registry.metadata_path()))?;
+            let adapter =
+                coding_agent_manager_lib::providers::find(provider_id).ok_or_else(|| {
+                    anyhow!("Coding Agent Manager provider `{provider_id}` is not registered")
+                })?;
+            coding_agent_manager_lib::providers::observe::observe_account_with_deadline(
                 &registry,
                 adapter.as_ref(),
-                &account.id,
-                &account.account_incarnation,
+                &expected.account_id,
+                &expected.account_incarnation,
                 &categories,
                 None,
                 None,
             )
-            .map_err(|error| anyhow!("{error}")),
-        };
-        // One account's failure never hides a healthy sibling.
-        match observed {
-            Ok(observation) => observations.push(observation),
-            Err(error) => failures.push(format!("{}: {error:#}", account.id)),
+            .map_err(|error| anyhow!("{error}"))
+        }
+    }
+}
+
+/// Every account of `runtime`'s provider that may compete for this run,
+/// discovered STRICTLY READ-ONLY for every candidate count (zero, one or
+/// several): nothing is recorded here, and each observation carries the
+/// execution authority source it was observed through. The caller freezes a
+/// winner only after quota-scope and launch-readiness filtering, against that
+/// carried source ([`freeze_winning_account_selection`]).
+///
+/// With the default `Auto` policy each complete account is observed (selected
+/// or not, under its own lease) so the selector can choose the best
+/// `(runtime, account)` from live usage and reset timing; a `Pinned` policy
+/// observes only the pinned account and refuses when it is absent. Provider
+/// launch filtering (managed Vibe requires an isolated vendor home) narrows the
+/// candidates WITHOUT ever falling back to the provider's selected account:
+/// a sole eligible sibling stays the only candidate.
+///
+/// A runtime the run already bound (VM-attached included) re-observes exactly
+/// its frozen binding (source `None`); an unbound VM attachment records its
+/// admitted catalog binding directly, winner-checked (source `None`).
+#[cfg(target_os = "linux")]
+fn account_observations_for_launch_runtime_all(
+    runtime: SupervisorRuntime,
+    run_id: Option<&str>,
+) -> Result<Vec<(AccountObserveResult, Option<ObservedAccountSource>)>> {
+    // A runtime the run already bound competes with exactly its frozen
+    // account, re-observed and fully validated; siblings never re-enter.
+    if let Some(observation) = reobserve_frozen_run_binding(runtime, run_id)? {
+        return Ok(vec![(observation, None)]);
+    }
+    if let Some(catalog) = vm_cam_catalog_for_selection()? {
+        let (bound_runtime, _) = vm_cam_observation_from_catalog(&catalog)?;
+        if runtime != bound_runtime {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![(
+            vm_cam_selection_observation(&catalog, run_id)?.1,
+            None,
+        )]);
+    }
+    let Some(provider_id) = cam_provider_id_for_supervisor_runtime(runtime) else {
+        return Ok(Vec::new());
+    };
+    #[cfg(test)]
+    if let Some(harness) = CAM_OBSERVE_TEST_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        let adapter = harness
+            .secondary_adapter
+            .as_deref()
+            .filter(|adapter| adapter.id() == provider_id)
+            .unwrap_or(harness.adapter.as_ref());
+        return discover_registry_accounts(
+            provider_id,
+            &harness.registry,
+            adapter,
+            harness.registry.metadata_path().parent(),
+        );
+    }
+    let socket_path = match run_id {
+        Some(run_id) => {
+            crate::account_authority::cam_socket_for_run_selection(run_id, provider_id)?
+        }
+        None => crate::account_authority::configured_cam_authority_socket(),
+    };
+    let data_dir = project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
+    match (socket_path, data_dir) {
+        (Some(socket), data_dir) => {
+            let (authority_id, complete) =
+                crate::account_authority::socket_client::list_complete_accounts_via_authority_socket(
+                    &socket,
+                    provider_id,
+                )?;
+            let source = ObservedAccountSource {
+                authority_id: authority_id.clone(),
+                location: ObservedAccountLocation::Socket(socket.clone()),
+            };
+            observe_policy_candidates(
+                provider_id,
+                data_dir.as_deref(),
+                complete,
+                &source,
+                |account| {
+                    crate::account_authority::socket_client::observe_account_via_authority_socket(
+                        &socket,
+                        &authority_id,
+                        provider_id,
+                        &account.id,
+                        &account.account_incarnation,
+                    )
+                    .map_err(classify_socket_candidate_observe_error)
+                },
+            )
+        }
+        (None, Some(data_dir)) => {
+            let registry = StoredAccountRegistry::new(stored_accounts_path(&data_dir));
+            let adapter =
+                coding_agent_manager_lib::providers::find(provider_id).ok_or_else(|| {
+                    anyhow!("Coding Agent Manager provider `{provider_id}` is not registered")
+                })?;
+            discover_registry_accounts(provider_id, &registry, adapter.as_ref(), Some(&data_dir))
+        }
+        (None, None) => Ok(Vec::new()),
+    }
+}
+
+/// Read-only discovery of `provider_id`'s policy candidates in one local
+/// stored-account registry, observed through `adapter`.
+#[cfg(target_os = "linux")]
+fn discover_registry_accounts(
+    provider_id: &str,
+    registry: &StoredAccountRegistry,
+    adapter: &dyn coding_agent_manager_lib::providers::ProviderAdapter,
+    policy_data_dir: Option<&Path>,
+) -> Result<Vec<(AccountObserveResult, Option<ObservedAccountSource>)>> {
+    let complete = registry
+        .list_complete_accounts(provider_id)
+        .map_err(|error| anyhow!("failed to list complete `{provider_id}` accounts: {error}"))?;
+    let source = ObservedAccountSource {
+        authority_id: authority_id_for(registry.metadata_path()),
+        location: ObservedAccountLocation::Registry(registry.metadata_path().to_path_buf()),
+    };
+    observe_policy_candidates(provider_id, policy_data_dir, complete, &source, |account| {
+        coding_agent_manager_lib::providers::observe::observe_account_with_deadline(
+            registry,
+            adapter,
+            &account.id,
+            &account.account_incarnation,
+            &[ObserveCategory::Models, ObserveCategory::Quota],
+            None,
+            None,
+        )
+        .map_err(classify_registry_candidate_observe_error)
+    })
+}
+
+/// One candidate account vanished or was replaced (unknown account, or a
+/// different incarnation) between listing and its observation lease: an
+/// account-level availability failure, not an authority or policy failure.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug)]
+struct CandidateAccountUnavailable(String);
+
+impl std::fmt::Display for CandidateAccountUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CandidateAccountUnavailable {}
+
+/// Every policy candidate of one provider failed with an account-level
+/// availability error, so the runtime has no observable account right now.
+/// The prepared selection treats it as an unavailable runtime (dropped when
+/// optional, refused when required) instead of aborting discovery; every other
+/// discovery failure still propagates.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug)]
+struct RuntimeAccountsUnavailable(String);
+
+impl std::fmt::Display for RuntimeAccountsUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RuntimeAccountsUnavailable {}
+
+/// Registry observation failure of one candidate, keeping a removed or
+/// replaced account recognizable as an availability failure.
+#[cfg(target_os = "linux")]
+fn classify_registry_candidate_observe_error(
+    error: coding_agent_manager_lib::error::Error,
+) -> anyhow::Error {
+    use coding_agent_manager_lib::error::Error as CamError;
+    match error {
+        CamError::UnknownAccount(_) | CamError::StaleAccount { .. } => {
+            anyhow::Error::new(CandidateAccountUnavailable(error.to_string()))
+        }
+        // Keep the typed cause (for example an I/O permission failure) in
+        // the error chain instead of flattening it to text.
+        other => anyhow::Error::new(other),
+    }
+}
+
+/// Socket observation failure of one candidate: only the authority's own
+/// `unknown-account` and `stale-account` codes are availability failures;
+/// access, authority, transport and every other error stay fatal.
+#[cfg(target_os = "linux")]
+fn classify_socket_candidate_observe_error(error: anyhow::Error) -> anyhow::Error {
+    use coding_agent_manager_lib::account_authority::ErrorCode;
+    match crate::account_authority::socket_client::authority_error_code(&error) {
+        Some(ErrorCode::UnknownAccount | ErrorCode::StaleAccount) => {
+            anyhow::Error::new(CandidateAccountUnavailable(format!("{error:#}")))
+        }
+        _ => error,
+    }
+}
+
+/// Whether `error` reports that every candidate account of a runtime was
+/// unavailable (see [`RuntimeAccountsUnavailable`]).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn runtime_accounts_unavailable(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<RuntimeAccountsUnavailable>())
+}
+
+/// Complete accounts of `provider_id` that may launch it: managed Vibe launches
+/// require an isolated vendor home, so an API-key-only account (even the
+/// provider default) never becomes a candidate. Never substitutes an account.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn launchable_complete_accounts(
+    provider_id: &str,
+    complete: Vec<coding_agent_manager_lib::model::StoredAccountMetadata>,
+) -> Vec<coding_agent_manager_lib::model::StoredAccountMetadata> {
+    if provider_id != "vibe-cli" {
+        return complete;
+    }
+    complete
+        .into_iter()
+        .filter(|account| {
+            account.material == coding_agent_manager_lib::model::StoredAccountMaterial::VendorHome
+        })
+        .collect()
+}
+
+/// Observe every policy candidate among `complete` (after launch filtering),
+/// each tagged with `source`. Only a vanished or replaced candidate
+/// ([`CandidateAccountUnavailable`]) is skipped so it never hides a healthy
+/// sibling; every other failure (access, authority, transport, policy or a
+/// provider mismatch) propagates immediately with its original cause, even
+/// after a sibling was observed. No candidate at all is an empty, not failed,
+/// discovery.
+#[cfg(target_os = "linux")]
+fn observe_policy_candidates(
+    provider_id: &str,
+    policy_data_dir: Option<&Path>,
+    complete: Vec<coding_agent_manager_lib::model::StoredAccountMetadata>,
+    source: &ObservedAccountSource,
+    mut observe: impl FnMut(
+        &coding_agent_manager_lib::model::StoredAccountMetadata,
+    ) -> Result<AccountObserveResult>,
+) -> Result<Vec<(AccountObserveResult, Option<ObservedAccountSource>)>> {
+    use super::selection_bridge::{accounts_for_selection_policy, AccountPolicyScope};
+    use coding_agent_manager_lib::account_selection::{AccountSelectionMode, SelectionPolicyStore};
+
+    let policy = match policy_data_dir {
+        Some(data_dir) => Some(
+            SelectionPolicyStore::load(data_dir)
+                .context("failed to read account selection policy")?
+                .policy_for(provider_id),
+        ),
+        None => None,
+    };
+    let scope = match policy
+        .as_ref()
+        .map(|policy| (policy.mode, policy.pinned_account_id.as_deref()))
+    {
+        None | Some((AccountSelectionMode::Auto, _)) => AccountPolicyScope::Auto,
+        Some((AccountSelectionMode::Pinned, Some(account))) => AccountPolicyScope::Pinned(account),
+        Some((AccountSelectionMode::Pinned, None)) => {
+            bail!("pinned account policy for `{provider_id}` names no account");
+        }
+    };
+    let candidates = accounts_for_selection_policy(
+        launchable_complete_accounts(provider_id, complete),
+        |account| account.id.as_str(),
+        scope,
+    )?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut observations = Vec::new();
+    let mut unavailable = Vec::new();
+    for account in &candidates {
+        match observe(account) {
+            Ok(observation) if observation.binding.provider_id == provider_id => {
+                observations.push((observation, Some(source.clone())));
+            }
+            Ok(_) => bail!(
+                "observation of `{provider_id}` account `{}` belongs to a different provider",
+                account.id
+            ),
+            // Only a vanished or replaced candidate is skipped; an access,
+            // authority, transport or policy failure is fatal even when an
+            // earlier sibling was already observed.
+            Err(error)
+                if error
+                    .chain()
+                    .any(|cause| cause.is::<CandidateAccountUnavailable>()) =>
+            {
+                unavailable.push(format!("{}: {error:#}", account.id));
+            }
+            Err(error) => {
+                return Err(error.context(format!(
+                    "failed to observe complete `{provider_id}` account `{}`",
+                    account.id
+                )));
+            }
         }
     }
     if observations.is_empty() {
-        bail!(
+        return Err(anyhow::Error::new(RuntimeAccountsUnavailable(format!(
             "failed to observe any complete `{provider_id}` account: {}",
-            failures.join("; ")
-        );
-    }
-    if let [only] = observations.as_slice() {
-        record_observed_managed_selection(
-            run_id,
-            provider_id,
-            Some(authority_id),
-            Some(&only.binding),
-            socket_path.as_deref(),
-        );
+            unavailable.join("; ")
+        ))));
     }
     Ok(observations)
 }
 
+/// Account the provider currently selects for `provider_id` (its default),
+/// read from the source the run observed accounts from.
+#[cfg(target_os = "linux")]
+fn provider_selected_account_id(run_id: &str, provider_id: &str) -> Result<Option<String>> {
+    #[cfg(test)]
+    if let Some(selected) = CAM_OBSERVE_TEST_OVERRIDE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|harness| harness.registry.selected_binding(provider_id))
+    }) {
+        return Ok(selected
+            .map_err(|error| anyhow!("{error}"))?
+            .map(|binding| binding.account_id));
+    }
+    if let Some(socket) =
+        crate::account_authority::cam_socket_for_run_selection(run_id, provider_id)?
+    {
+        return Ok(
+            crate::account_authority::selected_binding_via_authority_socket(&socket, provider_id)?
+                .map(|(_, binding)| binding.account_id),
+        );
+    }
+    let data_dir = project_dirs().context("Coding Agent Manager data directory is unavailable")?;
+    let registry = StoredAccountRegistry::new(stored_accounts_path(data_dir.data_dir()));
+    Ok(registry
+        .selected_binding(provider_id)
+        .context("failed to read the selected Coding Agent Manager account")?
+        .map(|binding| binding.account_id))
+}
+
+/// Resolve ONE launch binding for every runtime that has observed accounts
+/// (one or several) and no run binding yet, freeze it against the source its
+/// observation carried, and keep only that account so role eligibility, lens
+/// preflight and dispatch all see the same account. Runtimes the run already
+/// bound keep their binding, which is never replaced.
+///
+/// The account is resolved ONLY among observations that pass BOTH the operator
+/// quota scope (a configured pool for that exact account) AND launch
+/// eligibility (observed catalog, no failed auth, plus `launch_ready`, which
+/// evaluates provider readiness such as the Claude OAuth grant against that
+/// exact account). An ineligible provider default is therefore never frozen
+/// while a usable configured sibling is discarded. The durable quota pools are
+/// projected BEFORE freezing (`durable_pools`), and a qualifying account whose
+/// pool is open wins over a closed one (the provider default when it is open,
+/// else the first open account); when every qualifying pool is closed the
+/// existing exhaustion routing applies to the default-or-first account. When
+/// no observation of an unbound REQUIRED runtime (`required`: the primary and
+/// every runtime the plan names explicitly) qualifies, the call refuses with an
+/// eligibility error before recording any binding. An unbound OPTIONAL
+/// secondary without a qualifying account is dropped instead: its observations
+/// are removed and it is returned in the dropped list, so the caller suppresses
+/// its advertised candidates and never freezes its provider default. Every
+/// retained observation carrying a discovery source is finally checked against
+/// the run's recorded winner (complete binding and authority), including
+/// runtimes bound concurrently after discovery.
+#[cfg(target_os = "linux")]
+fn bind_unbound_launch_accounts(
+    observations: Vec<(SupervisorRuntime, AccountObserveResult)>,
+    sources: &ObservedAccountSources,
+    run_id: Option<&str>,
+    quota_context: Option<&crate::supervise::LiveQuotaSelectionContext>,
+    durable_pools: impl FnOnce() -> Result<Vec<crate::selection::RuntimePoolState>>,
+    launch_ready: impl Fn(SupervisorRuntime, &AccountObserveResult) -> bool,
+    required: impl Fn(SupervisorRuntime) -> bool,
+) -> Result<BoundLaunchObservations> {
+    let Some(run_id) = run_id else {
+        return Ok((observations, Vec::new()));
+    };
+    let unbound = super::selection_bridge::unbound_observed_runtimes(&observations, |runtime| {
+        super::selection_bridge::immutable_bound_account(runtime, run_id)
+    });
+    bind_launch_accounts_from_unbound(
+        observations,
+        sources,
+        run_id,
+        unbound,
+        quota_context,
+        durable_pools,
+        launch_ready,
+        required,
+    )
+}
+
+/// [`bind_unbound_launch_accounts`] after the unbound lookup. `unbound` may be
+/// stale: a runtime another caller bound after that lookup is validated by the
+/// concurrent check and then excluded from winner resolution, so its accepted
+/// binding is kept instead of resolving (and refusing) a different account.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn bind_launch_accounts_from_unbound(
+    observations: Vec<(SupervisorRuntime, AccountObserveResult)>,
+    sources: &ObservedAccountSources,
+    run_id: &str,
+    unbound: Vec<SupervisorRuntime>,
+    quota_context: Option<&crate::supervise::LiveQuotaSelectionContext>,
+    durable_pools: impl FnOnce() -> Result<Vec<crate::selection::RuntimePoolState>>,
+    launch_ready: impl Fn(SupervisorRuntime, &AccountObserveResult) -> bool,
+    required: impl Fn(SupervisorRuntime) -> bool,
+) -> Result<BoundLaunchObservations> {
+    // A runtime bound concurrently after discovery is never resolved below and
+    // its sibling observations are filtered away afterwards, so its recorded
+    // binding must be proven eligible NOW, before any winner is recorded.
+    let concurrently_bound = require_concurrent_bindings_match_eligible_observations(
+        &observations,
+        sources,
+        run_id,
+        quota_context,
+        &launch_ready,
+    )?;
+    let unbound: Vec<SupervisorRuntime> = unbound
+        .into_iter()
+        .filter(|runtime| !concurrently_bound.contains(runtime))
+        .collect();
+    let durable_pools = if unbound.is_empty() {
+        Vec::new()
+    } else {
+        durable_pools()?
+    };
+    // Resolve every unbound runtime first: an ineligible runtime refuses
+    // before ANY binding of this call is recorded.
+    let mut winners = Vec::new();
+    let mut dropped = Vec::new();
+    for runtime in unbound {
+        let Some(provider_id) = cam_provider_id_for_supervisor_runtime(runtime) else {
+            continue;
+        };
+        let selected = provider_selected_account_id(run_id, provider_id)?;
+        let configured = super::selection_bridge::quota_configured_accounts(quota_context, runtime);
+        let identity = |observation: &AccountObserveResult| observation.binding.account_id.clone();
+        let Some(account) = super::selection_bridge::resolve_open_eligible_launch_account(
+            &observations,
+            runtime,
+            identity,
+            configured.as_ref(),
+            |observation| {
+                super::selection_bridge::observation_launch_eligible(observation)
+                    && launch_ready(runtime, observation)
+            },
+            |observation| {
+                super::selection_bridge::durable_account_pool_open(
+                    &durable_pools,
+                    runtime,
+                    &observation.binding.account_id,
+                )
+            },
+            selected.as_deref(),
+        ) else {
+            if !required(runtime) {
+                dropped.push(runtime);
+                continue;
+            }
+            bail!(
+                "no observed `{provider_id}` account is both in the operator quota scope and launch-ready; refusing to freeze an ineligible account"
+            );
+        };
+        let Some((_, observation)) = observations.iter().find(|(observed_runtime, observation)| {
+            *observed_runtime == runtime && observation.binding.account_id == account
+        }) else {
+            bail!(
+                "resolved `{provider_id}` launch account `{account}` is not among the observations"
+            );
+        };
+        let source = carried_account_source(sources, runtime, &observation.binding)
+            .with_context(|| {
+                format!(
+                    "unbound `{provider_id}` account `{}` has no observed execution authority source",
+                    observation.binding.account_id
+                )
+            })?;
+        winners.push((provider_id, observation, source));
+    }
+    for (provider_id, observation, source) in winners {
+        freeze_winning_account_selection(run_id, provider_id, observation, source)?;
+    }
+    let mut observations = observations;
+    observations.retain(|(runtime, _)| !dropped.contains(runtime));
+    let retained = super::selection_bridge::restrict_observations_to_bound_accounts(
+        observations,
+        Some(run_id),
+    );
+    require_retained_observations_match_recorded_winner(&retained, sources, run_id)?;
+    Ok((retained, dropped))
+}
+
+/// Every runtime that carried a discovery source and now holds a recorded run
+/// binding (inserted concurrently after discovery) must hold EXACTLY one of its
+/// carried observations: the complete binding (provider, account, incarnation,
+/// selection revision) AND the carried execution authority. That observation
+/// must also pass the operator quota scope and launch readiness. Otherwise the
+/// call refuses before recording anything, so the only primary observation is
+/// never filtered away to let selection fall back to a local catalog. Returns
+/// every runtime whose recorded binding was validated and accepted, which the
+/// caller must exclude from winner resolution.
+#[cfg(target_os = "linux")]
+fn require_concurrent_bindings_match_eligible_observations(
+    observations: &[(SupervisorRuntime, AccountObserveResult)],
+    sources: &ObservedAccountSources,
+    run_id: &str,
+    quota_context: Option<&crate::supervise::LiveQuotaSelectionContext>,
+    launch_ready: &impl Fn(SupervisorRuntime, &AccountObserveResult) -> bool,
+) -> Result<Vec<SupervisorRuntime>> {
+    let mut accepted = Vec::new();
+    let mut checked: Vec<SupervisorRuntime> = Vec::new();
+    for (runtime, _, _) in sources {
+        if checked.contains(runtime) {
+            continue;
+        }
+        checked.push(*runtime);
+        let Some(provider_id) = cam_provider_id_for_supervisor_runtime(*runtime) else {
+            continue;
+        };
+        let Some(recorded) =
+            crate::account_authority::frozen_run_selected_binding(provider_id, run_id)
+        else {
+            continue;
+        };
+        let recorded_authority =
+            crate::account_authority::frozen_run_authority_id(provider_id, run_id);
+        let matching = observations.iter().find(|(observed_runtime, observation)| {
+            *observed_runtime == *runtime
+                && observation.binding == recorded
+                && carried_account_source(sources, *runtime, &observation.binding).is_some_and(
+                    |source| recorded_authority.as_deref() == Some(source.authority_id.as_str()),
+                )
+        });
+        let Some((_, observation)) = matching else {
+            bail!(
+                "the run's recorded launch binding of `{provider_id}` account `{}` matches no observation this selection carried in full (provider, account, incarnation, selection revision and execution authority); refusing before recording any binding",
+                recorded.account_id
+            );
+        };
+        let in_quota_scope =
+            super::selection_bridge::quota_configured_accounts(quota_context, *runtime)
+                .is_none_or(|configured| configured.contains(&observation.binding.account_id));
+        if !in_quota_scope {
+            bail!(
+                "concurrently recorded `{provider_id}` account `{}` is outside the operator quota scope; refusing before recording any binding",
+                recorded.account_id
+            );
+        }
+        if !(super::selection_bridge::observation_launch_eligible(observation)
+            && launch_ready(*runtime, observation))
+        {
+            bail!(
+                "concurrently recorded `{provider_id}` account `{}` is not launch-ready; refusing before recording any binding",
+                recorded.account_id
+            );
+        }
+        accepted.push(*runtime);
+    }
+    Ok(accepted)
+}
+
+/// Launch observations kept by [`bind_unbound_launch_accounts`] and the
+/// optional secondary runtimes it dropped for lack of an eligible account.
+#[cfg(target_os = "linux")]
+type BoundLaunchObservations = (
+    Vec<(SupervisorRuntime, AccountObserveResult)>,
+    Vec<SupervisorRuntime>,
+);
+
+/// Runtimes a prepared selection REQUIRES an eligible launch account for: the
+/// primary runtime and every runtime an assignment names explicitly. Any other
+/// discovered runtime is an optional secondary.
+#[cfg(target_os = "linux")]
+fn prepared_selection_requires_runtime(
+    plan: &SupervisorPlan,
+    primary_runtime: SupervisorRuntime,
+    runtime: SupervisorRuntime,
+) -> bool {
+    runtime == primary_runtime
+        || plan
+            .assignments
+            .iter()
+            .any(|assignment| assignment.runtime == Some(runtime))
+}
+
+/// Remove every advertised (ambient, account-unqualified) catalog and usage
+/// observation of an optional runtime dropped for lack of an eligible account,
+/// and record the drop so initial selection and replay never rebuild its
+/// catalog from a frozen executable and operator priors either. It cannot
+/// re-enter selection without an account.
+#[cfg(target_os = "linux")]
+fn suppress_dropped_runtime_advertisements(
+    advertised: &mut AdvertisedCatalogSet,
+    dropped: &[SupervisorRuntime],
+) {
+    for runtime in dropped {
+        advertised.mark_runtime_dropped(*runtime);
+        match runtime {
+            SupervisorRuntime::ClaudeCode => {
+                advertised.claude = None;
+                advertised.claude_usage = None;
+            }
+            SupervisorRuntime::Cursor => advertised.clear_cursor(),
+            SupervisorRuntime::Grok => advertised.grok = None,
+            SupervisorRuntime::Vibe => {
+                advertised.vibe = None;
+                advertised.vibe_usage = None;
+            }
+            SupervisorRuntime::Antigravity => {
+                advertised.antigravity = None;
+                advertised.antigravity_usage = None;
+            }
+            SupervisorRuntime::Codex => advertised.codex_usage = None,
+            _ => {}
+        }
+    }
+}
+
+/// The metadata-only launch fallbacks freeze a selected runtime's provider
+/// default. A dropped optional runtime has no eligible account, so a selection
+/// or assignment that still resolves to it refuses before any fallback runs.
+#[cfg(target_os = "linux")]
+fn refuse_dropped_runtime_launch(
+    plan: &SupervisorPlan,
+    decisions: &[SupervisorSelectionEvent],
+    dropped: &[SupervisorRuntime],
+) -> Result<()> {
+    for runtime in dropped {
+        let name = runtime_name(*runtime);
+        let assigned = plan
+            .assignments
+            .iter()
+            .any(|assignment| assignment.runtime == Some(*runtime));
+        let selected = decisions.iter().any(|decision| {
+            decision
+                .provenance
+                .choice
+                .as_ref()
+                .is_some_and(|choice| choice.candidate.runtime == name)
+        });
+        if assigned || selected {
+            bail!(
+                "runtime `{name}` has no account that is both in the operator quota scope and launch-ready; refusing to freeze its provider default"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Every retained observation that carries a discovery source must be exactly
+/// the run's recorded winner: the complete binding (provider, account,
+/// incarnation, selection revision) AND the carried execution authority. This
+/// also covers a runtime another caller bound concurrently after discovery,
+/// which this call never froze itself; a mismatch or a missing record refuses.
+#[cfg(target_os = "linux")]
+fn require_retained_observations_match_recorded_winner(
+    retained: &[(SupervisorRuntime, AccountObserveResult)],
+    sources: &ObservedAccountSources,
+    run_id: &str,
+) -> Result<()> {
+    for (runtime, observation) in retained {
+        let Some(source) = carried_account_source(sources, *runtime, &observation.binding) else {
+            continue;
+        };
+        let provider_id = cam_provider_id_for_supervisor_runtime(*runtime)
+            .context("observed runtime has no account provider for its recorded binding")?;
+        let recorded = crate::account_authority::frozen_run_selected_binding(provider_id, run_id);
+        let recorded_authority =
+            crate::account_authority::frozen_run_authority_id(provider_id, run_id);
+        require_recorded_winner(
+            recorded
+                .as_ref()
+                .map(|winner| (winner, recorded_authority.as_deref())),
+            &observation.binding,
+            &source.authority_id,
+        )
+        .with_context(|| {
+            format!(
+                "observed `{provider_id}` account `{}` differs from the run's recorded launch binding",
+                observation.binding.account_id
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Provider launch readiness of one exact account observation, evaluated
+/// before any account of a multi-account runtime is frozen: a managed-home
+/// provider (Vibe, Antigravity) needs a resolvable isolated managed home for
+/// exactly that account, and Claude needs that exact account's OAuth grant to
+/// cover the child deadline (never the provider default's grant).
+#[cfg(target_os = "linux")]
+fn exact_account_launch_ready(
+    runtime: SupervisorRuntime,
+    observation: &AccountObserveResult,
+    child_timeout_seconds: u64,
+) -> bool {
+    let provider_id = observation.binding.provider_id.as_str();
+    if crate::account_authority::is_managed_home_provider(provider_id)
+        && !project_dirs().is_some_and(|dirs| {
+            crate::account_authority::managed_home::resolve_managed_home(
+                dirs.data_dir(),
+                &observation.binding,
+            )
+            .is_ok()
+        })
+    {
+        return false;
+    }
+    #[cfg(not(test))]
+    if runtime == SupervisorRuntime::ClaudeCode {
+        let deadline = crate::execution_backend::unix_millis()
+            .ok()
+            .and_then(|now| now.checked_add(child_timeout_seconds.checked_mul(1_000)?));
+        return deadline.is_some_and(|deadline| {
+            crate::account_authority::claude::claude_launch_ready(
+                deadline,
+                Some(&observation.binding.account_id),
+            )
+        });
+    }
+    let _ = (runtime, child_timeout_seconds);
+    true
+}
+
 /// Freeze the account the selector chose for `run_id` as the run's launch
-/// binding. Observation deliberately froze nothing while several accounts of
-/// the provider competed; the first recorded binding of a run is immutable.
+/// binding, against EXACTLY the execution authority `source` its observation
+/// was made through. Observation deliberately froze nothing; the first recorded
+/// binding of a run is immutable.
+///
+/// The source must still present the carried authority ID (a replacement
+/// authority is refused), the insertion uses that carried ID, and the run's
+/// binding after the insert-only recording must equal the observation's
+/// complete binding under that same authority.
 #[cfg(target_os = "linux")]
 fn freeze_winning_account_selection(
     run_id: &str,
     provider_id: &str,
     observation: &AccountObserveResult,
+    source: &ObservedAccountSource,
 ) -> Result<()> {
     if observation.binding.provider_id != provider_id {
         bail!("winning account observation belongs to a different provider");
     }
-    let socket_path = crate::account_authority::cam_socket_for_run_selection(run_id, provider_id)?;
-    let authority_id = match socket_path.as_deref() {
-        Some(socket) => {
-            crate::account_authority::socket_client::authority_id_via_authority_socket(socket)?
-        }
-        None => {
-            let data_dir =
-                project_dirs().context("Coding Agent Manager data directory is unavailable")?;
-            authority_id_for(&stored_accounts_path(data_dir.data_dir()))
-        }
+    let (current_authority, authority_socket, data_dir) = match &source.location {
+        ObservedAccountLocation::Socket(socket) => (
+            crate::account_authority::socket_client::authority_id_via_authority_socket(socket)?,
+            Some(socket.as_path()),
+            project_dirs().map(|dirs| dirs.data_dir().to_path_buf()),
+        ),
+        ObservedAccountLocation::Registry(metadata) => (
+            authority_id_for(metadata),
+            None,
+            metadata.parent().map(Path::to_path_buf),
+        ),
     };
-    record_observed_managed_selection(
+    require_carried_authority(source, &current_authority).with_context(|| {
+        format!(
+            "winning `{provider_id}` account `{}` cannot be frozen",
+            observation.binding.account_id
+        )
+    })?;
+    record_discovered_account_binding(
         Some(run_id),
         provider_id,
-        Some(authority_id),
-        Some(&observation.binding),
-        socket_path.as_deref(),
-    );
+        &source.authority_id,
+        &observation.binding,
+        authority_socket,
+        data_dir.as_deref(),
+    )
+    .with_context(|| {
+        format!(
+            "winning `{provider_id}` account `{}` differs from the run's immutable launch binding",
+            observation.binding.account_id
+        )
+    })?;
     if crate::account_authority::is_managed_home_provider(provider_id)
         && crate::account_authority::managed_home_run_account_binding(provider_id, run_id)
             .is_none_or(|frozen| frozen.managed_home.is_none())
@@ -9523,25 +11002,99 @@ fn freeze_winning_account_selection(
 /// Re-observe exactly the account the selector chose and freeze it as the run's
 /// launch binding. Used when the winner may differ from the provider's
 /// currently selected account (multi-account `Auto`); a winner that is no longer
-/// a complete, observable account refuses rather than falling back to a sibling.
+/// a complete, observable account, or whose complete binding drifted from the
+/// selected one, refuses rather than falling back to a sibling.
+///
+/// `discovered` holds the sources the selection's own discovery observed: when
+/// given, the re-observation must come through the SAME execution authority.
+/// A runtime the run already bound is never frozen again; its exact
+/// re-observation must equal the immutable binding.
 #[cfg(target_os = "linux")]
 fn winning_account_observation(
     runtime: SupervisorRuntime,
     run_id: &str,
     selected: &crate::selection::routing_policy::SelectedLaunchRequest,
+    discovered: Option<&ObservedAccountSources>,
 ) -> Result<AccountObserveResult> {
     let binding = selected.account_binding();
-    let winner = account_observations_for_launch_runtime_all(runtime, Some(run_id))?
+    let (winner, source) = account_observations_for_launch_runtime_all(runtime, Some(run_id))?
         .into_iter()
-        .find(|observation| observation.binding.account_id == binding.account_id)
+        .find(|(observation, _)| observation.binding.account_id == binding.account_id)
         .with_context(|| {
             format!(
                 "winning account `{}` is no longer an observable complete `{}` account",
                 binding.account_id, binding.provider_id
             )
         })?;
-    freeze_winning_account_selection(run_id, &binding.provider_id, &winner)?;
+    if crate::selection::routing_policy::AccountBinding::from(&winner.binding) != *binding {
+        bail!(
+            "winning account `{}` changed (incarnation or selection revision) since `{}` selection",
+            binding.account_id,
+            binding.provider_id
+        );
+    }
+    match source {
+        Some(source) => {
+            if let Some(discovered) = discovered {
+                let expected = carried_account_source(discovered, runtime, &winner.binding)
+                    .with_context(|| {
+                        format!(
+                            "winning `{}` account `{}` was not observed by this selection",
+                            binding.provider_id, binding.account_id
+                        )
+                    })?;
+                if *expected != source {
+                    bail!(
+                        "winning `{}` account `{}` is now observed through a different execution authority than at selection",
+                        binding.provider_id,
+                        binding.account_id
+                    );
+                }
+            }
+            freeze_winning_account_selection(run_id, &binding.provider_id, &winner, &source)?;
+        }
+        None => {
+            if crate::account_authority::frozen_run_selected_binding(&binding.provider_id, run_id)
+                .as_ref()
+                != Some(&winner.binding)
+            {
+                bail!(
+                    "winning `{}` account `{}` differs from the run's immutable launch binding",
+                    binding.provider_id,
+                    binding.account_id
+                );
+            }
+            require_bound_carried_authority(runtime, run_id, &winner.binding, discovered)?;
+        }
+    }
     Ok(winner)
+}
+
+/// An existing run binding (possibly frozen concurrently under another
+/// authority with an identical tuple) must carry exactly the authority this
+/// selection originally observed `binding` through, whenever discovery
+/// carried one.
+#[cfg(target_os = "linux")]
+fn require_bound_carried_authority(
+    runtime: SupervisorRuntime,
+    run_id: &str,
+    binding: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+    discovered: Option<&ObservedAccountSources>,
+) -> Result<()> {
+    let Some(expected) =
+        discovered.and_then(|discovered| carried_account_source(discovered, runtime, binding))
+    else {
+        return Ok(());
+    };
+    let recorded = crate::account_authority::frozen_run_authority_id(&binding.provider_id, run_id);
+    if recorded.as_deref() != Some(expected.authority_id.as_str()) {
+        bail!(
+            "winning `{}` account `{}` is bound under a different execution authority than at selection",
+            binding.provider_id,
+            binding.account_id
+        );
+    }
+    Ok(())
 }
 
 /// Observation backing a frozen selected launch: the provider's selected
@@ -9559,24 +11112,35 @@ fn account_observation_for_selected_launch(
             }
         }
     }
-    winning_account_observation(runtime, run_id, selected)
+    winning_account_observation(runtime, run_id, selected, None)
 }
 
+/// Metadata-only registry recording of the provider's selected binding:
+/// a selected binding is recorded and winner-checked (a concurrent insert of a
+/// different binding or authority refuses); an empty selection records only
+/// Codex's explicit admission state.
 #[cfg(target_os = "linux")]
-fn freeze_observed_managed_selection_from_registry(
+fn freeze_selected_binding_from_registry(
     run_id: Option<&str>,
     provider_id: &str,
     registry: &StoredAccountRegistry,
-    observation: Option<&AccountObserveResult>,
-) {
-    record_observed_managed_selection_in(
-        run_id,
-        provider_id,
-        observation.map(|_| authority_id_for(registry.metadata_path())),
-        observation.map(|observation| &observation.binding),
-        None,
-        registry.metadata_path().parent(),
-    );
+    binding: Option<&coding_agent_manager_lib::account_authority::SelectedAccountBinding>,
+) -> Result<()> {
+    let data_dir = registry.metadata_path().parent();
+    match binding {
+        Some(binding) => record_discovered_account_binding(
+            run_id,
+            provider_id,
+            &authority_id_for(registry.metadata_path()),
+            binding,
+            None,
+            data_dir,
+        ),
+        None => {
+            record_observed_managed_selection_in(run_id, provider_id, None, None, None, data_dir);
+            Ok(())
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -9592,51 +11156,40 @@ pub(super) fn freeze_selected_codex_launch_binding(run_id: Option<&str>) -> Resu
     // Read selection metadata only; never acquire a model catalog or auth here.
     const PROVIDER: &str = crate::account_authority::CODEX_CLI_PROVIDER_ID;
     #[cfg(test)]
-    if CAM_OBSERVE_TEST_OVERRIDE
-        .with(|cell| {
-            cell.borrow().as_ref().map(|harness| {
-                let binding = harness.registry.selected_binding(PROVIDER)?;
-                crate::account_authority::record_observed_codex_selection_from_source(
-                    Some(run_id),
-                    PROVIDER,
-                    binding
-                        .as_ref()
-                        .map(|_| authority_id_for(harness.registry.metadata_path())),
-                    binding.as_ref(),
-                    None,
-                );
-                Ok::<(), coding_agent_manager_lib::error::Error>(())
-            })
-        })
-        .transpose()?
-        .is_some()
-    {
-        return Ok(());
+    if let Some(harness) = CAM_OBSERVE_TEST_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        let binding = harness.registry.selected_binding(PROVIDER)?;
+        return freeze_selected_binding_from_registry(
+            Some(run_id),
+            PROVIDER,
+            &harness.registry,
+            binding.as_ref(),
+        );
     }
     if let Some(socket_path) = crate::account_authority::configured_cam_authority_socket() {
         let live = crate::account_authority::selected_binding_via_authority_socket(
             &socket_path,
             PROVIDER,
         )?;
-        match live {
-            Some((authority, binding)) => {
+        return match live {
+            Some((authority, binding)) => record_discovered_account_binding(
+                Some(run_id),
+                PROVIDER,
+                &authority,
+                &binding,
+                Some(&socket_path),
+                project_dirs().as_ref().map(|dirs| dirs.data_dir()),
+            ),
+            None => {
                 crate::account_authority::record_observed_codex_selection_from_source(
                     Some(run_id),
                     PROVIDER,
-                    Some(authority),
-                    Some(&binding),
+                    None,
+                    None,
                     Some(&socket_path),
-                )
+                );
+                Ok(())
             }
-            None => crate::account_authority::record_observed_codex_selection_from_source(
-                Some(run_id),
-                PROVIDER,
-                None,
-                None,
-                Some(&socket_path),
-            ),
-        }
-        return Ok(());
+        };
     }
     let Some(data_dir) = project_dirs() else {
         crate::account_authority::record_observed_codex_selection_from_source(
@@ -9652,22 +11205,21 @@ pub(super) fn freeze_selected_codex_launch_binding(run_id: Option<&str>) -> Resu
     let binding = registry
         .selected_binding(PROVIDER)
         .context("failed to read selected Coding Agent Manager Codex account")?;
-    crate::account_authority::record_observed_codex_selection_from_source(
-        Some(run_id),
-        PROVIDER,
-        binding
-            .as_ref()
-            .map(|_| authority_id_for(registry.metadata_path())),
-        binding.as_ref(),
-        None,
-    );
-    Ok(())
+    freeze_selected_binding_from_registry(Some(run_id), PROVIDER, &registry, binding.as_ref())
 }
 
 #[cfg(target_os = "linux")]
 fn freeze_selected_claude_launch_binding(run_id: Option<&str>) -> Result<()> {
     if let Some(catalog) = vm_cam_catalog_for_selection()? {
-        record_observed_vm_cam_selection(&catalog, run_id);
+        // A bound run re-observes its exact frozen binding against the catalog.
+        vm_cam_selection_observation(&catalog, run_id)?;
+        return Ok(());
+    }
+    // Never overwrite a binding the run already froze (for example the account
+    // role selection and lens preflight resolved) with the provider default.
+    if run_id.is_some_and(|run_id| {
+        crate::account_authority::claude_run_account_binding(run_id).is_some()
+    }) {
         return Ok(());
     }
     const PROVIDER: &str = crate::account_authority::CLAUDE_CODE_PROVIDER_ID;
@@ -9680,21 +11232,20 @@ fn freeze_selected_claude_launch_binding(run_id: Option<&str>) -> Result<()> {
             &socket_path,
             PROVIDER,
         )?;
-        match selected {
-            Some((authority_id, binding)) => {
-                record_observed_managed_selection(
-                    run_id,
-                    PROVIDER,
-                    Some(authority_id),
-                    Some(&binding),
-                    Some(&socket_path),
-                );
-            }
+        return match selected {
+            Some((authority_id, binding)) => record_discovered_account_binding(
+                run_id,
+                PROVIDER,
+                &authority_id,
+                &binding,
+                Some(&socket_path),
+                project_dirs().as_ref().map(|dirs| dirs.data_dir()),
+            ),
             None => {
                 record_observed_managed_selection(run_id, PROVIDER, None, None, Some(&socket_path));
+                Ok(())
             }
-        }
-        return Ok(());
+        };
     }
     let data_dir = project_dirs()
         .map(|dirs| dirs.data_dir().to_path_buf())
@@ -9703,17 +11254,16 @@ fn freeze_selected_claude_launch_binding(run_id: Option<&str>) -> Result<()> {
     let binding = registry
         .selected_binding(PROVIDER)
         .context("failed to read selected Coding Agent Manager Claude account")?;
-    record_observed_managed_selection(
-        run_id,
-        PROVIDER,
-        binding
-            .as_ref()
-            .map(|_| authority_id_for(registry.metadata_path())),
-        binding.as_ref(),
-        None,
-    );
-    Ok(())
+    freeze_selected_binding_from_registry(run_id, PROVIDER, &registry, binding.as_ref())
 }
+
+/// The run's account binding after a discovery-time recording (the winner)
+/// with its recorded execution authority ID.
+#[cfg(target_os = "linux")]
+type RecordedRunBinding = (
+    coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+    Option<String>,
+);
 
 #[cfg(target_os = "linux")]
 fn record_observed_managed_selection(
@@ -9722,7 +11272,7 @@ fn record_observed_managed_selection(
     authority_id: Option<String>,
     binding: Option<&coding_agent_manager_lib::account_authority::SelectedAccountBinding>,
     authority_socket: Option<&Path>,
-) {
+) -> Option<RecordedRunBinding> {
     let data_dir = project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
     record_observed_managed_selection_in(
         run_id,
@@ -9731,12 +11281,21 @@ fn record_observed_managed_selection(
         binding,
         authority_socket,
         data_dir.as_deref(),
-    );
+    )
 }
 
 /// [`record_observed_managed_selection`] with the registry data directory the
 /// observation came from; Vibe and Antigravity resolve their isolated managed
 /// home from it.
+///
+/// Discovery-time recording is strictly INSERT-ONLY and atomic: each
+/// provider's binding is inserted with `entry().or_insert()` inside that
+/// provider's own binding mutex, so a concurrent or later observation (of the
+/// provider default or another account) can never replace or clear the frozen
+/// account. An empty observation is a no-op; Codex alone records its explicit
+/// local-auth / missing admission state, insert-only as well. Explicit cleanup
+/// stays with the `admit_*` primitives. Returns the run's binding after the
+/// insertion (the winner) for the caller's full winner check.
 #[cfg(target_os = "linux")]
 fn record_observed_managed_selection_in(
     run_id: Option<&str>,
@@ -9745,57 +11304,61 @@ fn record_observed_managed_selection_in(
     binding: Option<&coding_agent_manager_lib::account_authority::SelectedAccountBinding>,
     authority_socket: Option<&Path>,
     data_dir: Option<&Path>,
-) {
-    if provider_id == crate::account_authority::CODEX_CLI_PROVIDER_ID {
+) -> Option<RecordedRunBinding> {
+    let run_id = run_id?;
+    if provider_id == crate::account_authority::CODEX_CLI_PROVIDER_ID
+        && (binding.is_none() || authority_id.is_none())
+    {
         crate::account_authority::record_observed_codex_selection_from_source(
-            run_id,
+            Some(run_id),
             provider_id,
             authority_id,
             binding,
             authority_socket,
         );
-    } else if provider_id == crate::account_authority::GROK_CLI_PROVIDER_ID {
-        crate::account_authority::record_observed_grok_selection(
-            run_id,
-            provider_id,
-            authority_id,
-            binding,
-            authority_socket,
-        );
-    } else if provider_id == crate::account_authority::CLAUDE_CODE_PROVIDER_ID {
-        crate::account_authority::record_observed_claude_selection(
-            run_id,
-            provider_id,
-            authority_id,
-            binding,
-            authority_socket,
-        );
-    } else if provider_id == crate::account_authority::GEMINI_CLI_PROVIDER_ID {
-        crate::account_authority::record_observed_gemini_selection(
-            run_id,
-            provider_id,
-            authority_id,
-            binding,
-            authority_socket,
-        );
-    } else if provider_id == crate::account_authority::CURSOR_PROVIDER_ID {
-        crate::account_authority::record_observed_cursor_selection_from_source(
-            run_id,
-            provider_id,
-            authority_id,
-            binding,
-            authority_socket,
-        );
-    } else if crate::account_authority::is_managed_home_provider(provider_id) {
-        crate::account_authority::record_observed_managed_home_selection(
-            run_id,
-            provider_id,
-            authority_id,
-            binding,
-            authority_socket,
-            data_dir,
-        );
+        return None;
     }
+    crate::account_authority::insert_observed_run_account_binding(
+        run_id,
+        provider_id,
+        authority_id,
+        binding?,
+        authority_socket,
+        data_dir,
+    )
+}
+
+/// Insert-only discovery recording of one observed account followed by the
+/// full winner check of [`require_recorded_winner`]: the observation is usable
+/// only when the run's binding after insertion is exactly it, under exactly
+/// `authority_id`. Without a run nothing is recorded or checked.
+#[cfg(target_os = "linux")]
+fn record_discovered_account_binding(
+    run_id: Option<&str>,
+    provider_id: &str,
+    authority_id: &str,
+    binding: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+    authority_socket: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Result<()> {
+    if run_id.is_none() {
+        return Ok(());
+    }
+    let recorded = record_observed_managed_selection_in(
+        run_id,
+        provider_id,
+        Some(authority_id.to_string()),
+        Some(binding),
+        authority_socket,
+        data_dir,
+    );
+    require_recorded_winner(
+        recorded
+            .as_ref()
+            .map(|(winner, authority)| (winner, authority.as_deref())),
+        binding,
+        authority_id,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -9928,13 +11491,17 @@ fn freeze_selected_secondary_managed_launch_bindings(
         if binding.provider_id != provider {
             bail!("selected secondary Coding Agent Manager binding has a different provider");
         }
-        record_observed_managed_selection(
+        record_discovered_account_binding(
             Some(run_id),
             provider,
-            Some(authority),
-            Some(&binding),
+            &authority,
+            &binding,
             authority_socket.as_deref(),
-        );
+            project_dirs().as_ref().map(|dirs| dirs.data_dir()),
+        )
+        .with_context(|| {
+            format!("selected secondary `{provider}` account lost the run's insert-only binding")
+        })?;
     }
     Ok(())
 }
@@ -10099,25 +11666,84 @@ fn initialize_supervisor_selection_with_catalog_discovery(
             let frozen_history = current_run
                 .map(|run| load_frozen_outcome_history(repo, run))
                 .transpose()?;
-            let account_observations = if plan_metadata.normal_intake_selection.is_some() {
-                #[cfg(target_os = "linux")]
-                {
-                    discover_normal_intake_observations_filtered(
-                        repo,
+            // Discovery for prepared selection is read-only for every unbound
+            // runtime; each observation carries the source it came from.
+            #[cfg(target_os = "linux")]
+            let (account_observations, observed_sources, unavailable_runtimes) =
+                if plan_metadata.normal_intake_selection.is_some() {
+                    let (observations, _, sources) =
+                        discover_normal_intake_observations_with_sources(
+                            repo,
+                            current_run.map(RunId::as_str),
+                            codex_bin,
+                            runtime != SupervisorRuntime::Codex,
+                            &[],
+                        )?;
+                    (observations, sources, Vec::new())
+                } else {
+                    prepared_account_observations_for_selection(
+                        runtime,
                         current_run.map(RunId::as_str),
-                        codex_bin,
-                        runtime != SupervisorRuntime::Codex,
-                        &[],
                     )?
-                    .0
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    Vec::new()
-                }
+                };
+            // A runtime whose every account vanished during discovery refuses
+            // here when required, before ANY binding of this call is recorded.
+            #[cfg(target_os = "linux")]
+            let unavailable_optional_runtimes =
+                refuse_required_unavailable_runtimes(unavailable_runtimes, |candidate| {
+                    prepared_selection_requires_runtime(plan, runtime, candidate)
+                })?;
+            #[cfg(not(target_os = "linux"))]
+            let account_observations = if plan_metadata.normal_intake_selection.is_some() {
+                Vec::new()
             } else {
                 account_observations_for_selection(runtime, current_run.map(RunId::as_str))?
             };
+            // A runtime whose account the run already froze (for example the
+            // normal-intake winner) only ranks that account for role selection.
+            // A runtime still unbound with several observed accounts resolves
+            // ONE launch binding here, so role eligibility, lens preflight and
+            // dispatch cannot diverge on which account the run launches with.
+            // An optional secondary without an eligible account is dropped
+            // (observations and advertised candidates) rather than aborting a
+            // valid primary-only run; a required runtime refuses.
+            #[cfg(target_os = "linux")]
+            let (account_observations, dropped_optional_runtimes) = bind_unbound_launch_accounts(
+                account_observations,
+                &observed_sources,
+                current_run.map(RunId::as_str),
+                quota.context,
+                || super::selection_bridge::project_launch_quota_pools(&quota),
+                |runtime, observation| {
+                    exact_account_launch_ready(runtime, observation, plan.child_timeout_seconds)
+                },
+                |candidate| prepared_selection_requires_runtime(plan, runtime, candidate),
+            )?;
+            #[cfg(target_os = "linux")]
+            let dropped_optional_runtimes = {
+                let mut dropped = dropped_optional_runtimes;
+                for unavailable in unavailable_optional_runtimes {
+                    if !dropped.contains(&unavailable) {
+                        dropped.push(unavailable);
+                    }
+                }
+                dropped
+            };
+            #[cfg(target_os = "linux")]
+            let advertised = {
+                let mut advertised = advertised;
+                suppress_dropped_runtime_advertisements(
+                    &mut advertised,
+                    &dropped_optional_runtimes,
+                );
+                advertised
+            };
+            #[cfg(not(target_os = "linux"))]
+            let account_observations =
+                super::selection_bridge::restrict_observations_to_bound_accounts(
+                    account_observations,
+                    current_run.map(RunId::as_str),
+                );
             #[cfg(not(test))]
             let (advertised, account_observations) = {
                 let mut advertised = advertised;
@@ -10130,7 +11756,7 @@ fn initialize_supervisor_selection_with_catalog_discovery(
                     #[cfg(target_os = "linux")]
                     crate::account_authority::claude::claude_launch_ready,
                     #[cfg(not(target_os = "linux"))]
-                    |_| false,
+                    |_, _| false,
                 );
                 (advertised, accounts)
             };
@@ -10281,7 +11907,17 @@ fn initialize_supervisor_selection_with_catalog_discovery(
                 }
                 resolution
             };
+            let mut resolution = resolution;
+            if let (Some(state), Some(run)) = (resolution.automatic_state.as_mut(), current_run) {
+                state.bind_run_id(run.as_str());
+            }
             if resolution.selection_preflight_failure.is_none() {
+                #[cfg(target_os = "linux")]
+                refuse_dropped_runtime_launch(
+                    plan,
+                    &resolution.decisions,
+                    &dropped_optional_runtimes,
+                )?;
                 bind_selected_assignment_runtimes(plan, &resolution.decisions)?;
                 #[cfg(target_os = "linux")]
                 // Automatic state supplies budget-selected Worker/Auditor
@@ -10855,6 +12491,9 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     let mut circuit_breaker_trip = None;
     let mut breaker_prevented_admission = false;
     let mut achieved_concurrency = AchievedConcurrency::default();
+    let mut field_guide_propagation = RunFieldGuidePropagationState::default();
+    let mut field_guide_mutation_failed_mid_run = false;
+    let mut field_guide_mutation_errors = Vec::new();
     let dynamic_expansion_eligible = plan_metadata.dynamic_o1_expansion.is_some()
         && plan_metadata.execution_target.is_none()
         && evidence_only_reaudit.is_none();
@@ -10950,6 +12589,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             progress.prepared_preclaim_evidence = Some(preclaim_evidence);
             progress.contract_first = plan_metadata.contract_first.as_deref();
             progress.install_plan_dependency_edges(&plan, &assignment_metadata, None)?;
+            progress.install_field_guide(field_guide_store_slot.clone(), field_guide.clone());
             let contract_index = plan_metadata
                 .contract_first
                 .as_ref()
@@ -11269,6 +12909,9 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             .append(&mut progress.budget_degradation.assignment_effort_bindings);
         breaker_prevented_admission = progress.breaker_prevented_admission;
         circuit_breaker_trip = progress.circuit_breaker_trip;
+        field_guide_propagation = progress.field_guide_propagation;
+        field_guide_mutation_failed_mid_run = progress.field_guide_mutation_failed;
+        field_guide_mutation_errors = progress.field_guide_mutation_errors;
 
         if dynamic_controller.is_some() {
             collected.escalation_ledger = live_escalation_ledger;
@@ -11471,26 +13114,51 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             paths: Vec::new(),
         });
     }
-    let field_guide_mutation_failed = match append_accepted_field_guide_drafts(
-        &plan,
-        &collected.orchestrator_reports,
-        &options.run_id,
-        field_guide_store_slot.as_ref(),
-        &mut orchestration_journal,
-        &mut artifact_writer,
-    ) {
-        Ok(_) => false,
-        Err(error) => {
-            collected.findings.push(Finding {
-                severity: FindingSeverity::Error,
-                message: format!(
-                    "accepted field-guide suggestions were not fully persisted: {error:#}; do not retry blindly when planned mutation evidence exists"
-                ),
-                paths: Vec::new(),
-            });
-            true
+    for message in field_guide_mutation_errors {
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message,
+            paths: Vec::new(),
+        });
+    }
+    let field_guide_mutation_failed = if field_guide_mutation_failed_mid_run {
+        true
+    } else {
+        match append_accepted_field_guide_drafts_incremental(
+            &plan,
+            &collected.orchestrator_reports,
+            &mut field_guide_propagation,
+            &options.run_id,
+            field_guide_store_slot.as_ref(),
+            &mut orchestration_journal,
+            &mut artifact_writer,
+        ) {
+            Ok(_) => false,
+            Err(error) => {
+                collected.findings.push(Finding {
+                    severity: FindingSeverity::Error,
+                    message: format!(
+                        "accepted field-guide suggestions were not fully persisted: {error:#}; do not retry blindly when planned mutation evidence exists"
+                    ),
+                    paths: Vec::new(),
+                });
+                true
+            }
         }
     };
+    if let Err(error) = record_peer_advisory_run_summary(
+        &run_dir,
+        &options.run_id,
+        &mut orchestration_journal,
+        &mut artifact_writer,
+        &mut collected.findings,
+    ) {
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Warning,
+            message: format!("peer-advisory run summary reporting failed: {error:#}"),
+            paths: Vec::new(),
+        });
+    }
     let autonomy_kpis =
         autonomy_kpi_collector.report(orchestration_journal_observable(&orchestration_journal));
     if let Some(trip) = &mut supervisor_breaker_trip {
@@ -12593,6 +14261,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     );
     progress.contract_first = contract.as_deref();
     progress.install_plan_dependency_edges(&plan, &assignment_metadata, Some(&archived_plan))?;
+    progress.install_field_guide(Some(field_guide_store.clone()), field_guide.clone());
     // Mark prior completed Wave 0 assignments as already completed so dependency
     // edges referencing Wave 0 prerequisites evaluate as Ready without re-running them.
     let prior_reports_by_id: BTreeMap<&str, &OrchestratorReviewReport> = paused_state
@@ -12607,6 +14276,9 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 report: Some((*prior).clone()),
                 ..AssignmentExecutionOutcome::default()
             });
+            progress
+                .field_guide_propagation
+                .restore_prior_assignment(assignment, prior)?;
         }
     }
     let prior_assignment_ids: BTreeSet<String> = plan
@@ -13026,26 +14698,51 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         autonomy_kpis: autonomy_kpis.clone(),
         recovery_guidance: BREAKER_RECOVERY_GUIDANCE.to_string(),
     });
-    let field_guide_mutation_failed = match append_accepted_field_guide_drafts(
-        &plan,
-        &collected.orchestrator_reports,
-        &run_id,
-        Some(&field_guide_store),
-        &mut orchestration_journal,
-        &mut artifact_writer,
-    ) {
-        Ok(_) => false,
-        Err(error) => {
-            collected.findings.push(Finding {
-                severity: FindingSeverity::Error,
-                message: format!(
-                    "accepted field-guide suggestions were not fully persisted: {error:#}; do not retry blindly when planned mutation evidence exists"
-                ),
-                paths: Vec::new(),
-            });
-            true
+    for message in progress.field_guide_mutation_errors {
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message,
+            paths: Vec::new(),
+        });
+    }
+    let field_guide_mutation_failed = if progress.field_guide_mutation_failed {
+        true
+    } else {
+        match append_accepted_field_guide_drafts_incremental(
+            &plan,
+            &collected.orchestrator_reports,
+            &mut progress.field_guide_propagation,
+            &run_id,
+            Some(&field_guide_store),
+            &mut orchestration_journal,
+            &mut artifact_writer,
+        ) {
+            Ok(_) => false,
+            Err(error) => {
+                collected.findings.push(Finding {
+                    severity: FindingSeverity::Error,
+                    message: format!(
+                        "accepted field-guide suggestions were not fully persisted: {error:#}; do not retry blindly when planned mutation evidence exists"
+                    ),
+                    paths: Vec::new(),
+                });
+                true
+            }
         }
     };
+    if let Err(error) = record_peer_advisory_run_summary(
+        &run_dir,
+        &run_id,
+        &mut orchestration_journal,
+        &mut artifact_writer,
+        &mut collected.findings,
+    ) {
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Warning,
+            message: format!("peer-advisory run summary reporting failed: {error:#}"),
+            paths: Vec::new(),
+        });
+    }
     let environment_failures =
         aggregate_environment_failures(&collected.command_records, &collected.orchestrator_reports);
     let mut wave_success = !(run_result.is_err()
@@ -13314,6 +15011,124 @@ mod selection_policy_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const SELECTOR_TEST_TARGET: &str = "tests/selector.rs";
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn auto_selection_binding(
+        account: &str,
+        revision: u64,
+    ) -> coding_agent_manager_lib::account_authority::SelectedAccountBinding {
+        coding_agent_manager_lib::account_authority::SelectedAccountBinding {
+            provider_id: "claude-code".into(),
+            account_id: account.into(),
+            account_incarnation: "0123456789abcdef0123456789abcdef".into(),
+            selection_revision: revision,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn auto_selection_insert_only_winner_must_equal_the_complete_observation() {
+        let observed = auto_selection_binding("acct-b", 4);
+        // The discovery that won the insert keeps its observation.
+        assert!(require_recorded_winner(
+            Some((&observed, Some("authority"))),
+            &observed,
+            "authority"
+        )
+        .is_ok());
+        // A concurrent discovery froze the same account at another revision or
+        // incarnation, another account, or under another authority: refused.
+        let other_revision = auto_selection_binding("acct-b", 5);
+        let other_incarnation =
+            coding_agent_manager_lib::account_authority::SelectedAccountBinding {
+                account_incarnation: "fedcba9876543210fedcba9876543210".into(),
+                ..observed.clone()
+            };
+        let other_account = auto_selection_binding("acct-a", 4);
+        for winner in [&other_revision, &other_incarnation, &other_account] {
+            assert!(require_recorded_winner(
+                Some((winner, Some("authority"))),
+                &observed,
+                "authority"
+            )
+            .is_err());
+        }
+        assert!(require_recorded_winner(
+            Some((&observed, Some("replacement"))),
+            &observed,
+            "authority"
+        )
+        .is_err());
+        assert!(require_recorded_winner(Some((&observed, None)), &observed, "authority").is_err());
+        // Nothing recorded for a run that should hold a binding is a loss too.
+        assert!(require_recorded_winner(None, &observed, "authority").is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn auto_selection_freeze_uses_the_carried_authority_and_refuses_a_replacement() {
+        let observed = auto_selection_binding("acct-b", 4);
+        let source = ObservedAccountSource {
+            authority_id: "observed-authority".into(),
+            location: ObservedAccountLocation::Socket(PathBuf::from("authority.sock")),
+        };
+        let sources: ObservedAccountSources = vec![(
+            SupervisorRuntime::ClaudeCode,
+            observed.clone(),
+            source.clone(),
+        )];
+        // The source travels with exactly that runtime and complete binding.
+        assert_eq!(
+            carried_account_source(&sources, SupervisorRuntime::ClaudeCode, &observed),
+            Some(&source)
+        );
+        assert!(carried_account_source(
+            &sources,
+            SupervisorRuntime::ClaudeCode,
+            &auto_selection_binding("acct-b", 5)
+        )
+        .is_none());
+        assert!(carried_account_source(&sources, SupervisorRuntime::Grok, &observed).is_none());
+        // At freeze the source must still present the carried authority.
+        assert!(require_carried_authority(&source, "observed-authority").is_ok());
+        assert!(require_carried_authority(&source, "replacement-authority").is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn auto_selection_vibe_discovery_keeps_the_sole_managed_home_sibling() {
+        use coding_agent_manager_lib::model::{
+            AuthKind, StoredAccountMaterial, StoredAccountMetadata, StoredAccountState,
+        };
+        let account = |id: &str, material, is_selected| StoredAccountMetadata {
+            id: id.into(),
+            provider_id: "vibe-cli".into(),
+            label: id.into(),
+            auth_kind: AuthKind::ApiKey,
+            state: StoredAccountState::Complete,
+            material,
+            is_selected,
+            account_incarnation: "0123456789abcdef0123456789abcdef".into(),
+        };
+        let complete = vec![
+            account("api-default", StoredAccountMaterial::CredentialStore, true),
+            account("managed-sibling", StoredAccountMaterial::VendorHome, false),
+        ];
+        // The API-key provider default is filtered out and never substituted
+        // back: the sole managed-home sibling stays the only candidate.
+        let kept = launchable_complete_accounts("vibe-cli", complete.clone());
+        assert_eq!(
+            kept.iter()
+                .map(|account| account.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["managed-sibling"]
+        );
+        // Other providers keep every complete account.
+        assert_eq!(
+            launchable_complete_accounts("claude-code", complete).len(),
+            2
+        );
+    }
 
     fn accepted_review_report(assignment_id: &str) -> OrchestratorReviewReport {
         OrchestratorReviewReport {
@@ -18079,6 +19894,8 @@ mod selection_policy_tests {
         enum SchedulerObserveStubMode {
             ObservedModels,
             ObservedSynthetic(ObservedModel),
+            /// An unready account: its model catalog was not observed.
+            UnobservedModels,
             ObserveError,
         }
 
@@ -18155,6 +19972,9 @@ mod selection_policy_tests {
                             provenance: None,
                             models: vec![model.clone()],
                         }))
+                    }
+                    SchedulerObserveStubMode::UnobservedModels => {
+                        Ok(CategoryObservation::unknown())
                     }
                     SchedulerObserveStubMode::ObserveError => Err(CamError::ConfigRead {
                         provider: self.id.to_string(),
@@ -18284,6 +20104,1540 @@ mod selection_policy_tests {
                 ..SupervisorPlanMetadata::default()
             };
             Ok((temporary, repo, catalog, admission, plan, plan_metadata))
+        }
+
+        #[test]
+        fn frozen_binding_reobservation_targets_the_frozen_account_not_the_provider_default(
+        ) -> Result<()> {
+            use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+            let _guard = activate_stub(true, SchedulerObserveStubMode::ObservedModels);
+            let default = account_observation_for_launch_runtime(SupervisorRuntime::Codex, None)?
+                .context("provider default account")?;
+            let run = "frozen-binding-reobservation";
+            let harness =
+                captured_cam_observe_test_harness().context("CAM fixture harness is installed")?;
+            let authority = authority_id_for(harness.registry.metadata_path());
+            // Without a recorded authority nothing is re-observed.
+            assert!(account_observation_for_frozen_binding(
+                SupervisorRuntime::Codex,
+                run,
+                &default.binding
+            )
+            .is_err());
+            // A binding frozen against another (replacement) authority is
+            // refused even though the account metadata matches.
+            let replaced = "frozen-binding-replacement-authority";
+            record_observed_managed_selection_in(
+                Some(replaced),
+                "codex-cli",
+                Some(format!("{authority}-replacement")),
+                Some(&default.binding),
+                None,
+                None,
+            );
+            let error = account_observation_for_frozen_binding(
+                SupervisorRuntime::Codex,
+                replaced,
+                &default.binding,
+            )
+            .expect_err("a different execution authority must not be adopted");
+            assert!(
+                format!("{error:#}").contains("execution authority"),
+                "{error:#}"
+            );
+            record_observed_managed_selection_in(
+                Some(run),
+                "codex-cli",
+                Some(authority),
+                Some(&default.binding),
+                None,
+                None,
+            );
+            // Intake froze the account the provider default also names.
+            let exact = account_observation_for_frozen_binding(
+                SupervisorRuntime::Codex,
+                run,
+                &default.binding,
+            )?;
+            assert_eq!(exact.binding, default.binding);
+            // Intake froze a sibling while the provider default stays on
+            // `default`: the exact account is re-observed (and refused when it
+            // is gone), never swapped for the default.
+            let sibling = SelectedAccountBinding {
+                account_id: "frozen-sibling".into(),
+                ..default.binding.clone()
+            };
+            let error =
+                account_observation_for_frozen_binding(SupervisorRuntime::Codex, run, &sibling)
+                    .expect_err("a vanished frozen account must not fall back to the default");
+            assert!(format!("{error:#}").contains("frozen-sibling"), "{error:#}");
+            // A binding of another provider is never observed for this runtime.
+            let foreign = SelectedAccountBinding {
+                provider_id: "claude-code".into(),
+                ..default.binding.clone()
+            };
+            assert!(account_observation_for_frozen_binding(
+                SupervisorRuntime::Codex,
+                run,
+                &foreign
+            )
+            .is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn discovery_recording_is_insert_only_and_reobserves_the_exact_frozen_account() -> Result<()>
+        {
+            use crate::account_authority::{
+                admit_claude_run_account_binding, claude_run_account_binding,
+                frozen_run_selected_binding,
+            };
+            use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+            // Insert-only: a discovery observation of another account (or an
+            // empty observation) never replaces or clears a frozen binding.
+            let claude_run = "insert-only-claude-discovery";
+            let frozen_b = SelectedAccountBinding {
+                provider_id: "claude-code".into(),
+                account_id: "acct-b".into(),
+                account_incarnation: "0123456789abcdef0123456789abcdef".into(),
+                selection_revision: 2,
+            };
+            record_observed_managed_selection_in(
+                Some(claude_run),
+                "claude-code",
+                Some("authority".into()),
+                Some(&frozen_b),
+                None,
+                None,
+            );
+            let default_a = SelectedAccountBinding {
+                account_id: "acct-a".into(),
+                ..frozen_b.clone()
+            };
+            record_observed_managed_selection_in(
+                Some(claude_run),
+                "claude-code",
+                Some("authority".into()),
+                Some(&default_a),
+                None,
+                None,
+            );
+            record_observed_managed_selection_in(
+                Some(claude_run),
+                "claude-code",
+                None,
+                None,
+                None,
+                None,
+            );
+            assert_eq!(
+                frozen_run_selected_binding("claude-code", claude_run),
+                Some(frozen_b)
+            );
+            assert!(claude_run_account_binding(claude_run).is_some());
+            admit_claude_run_account_binding(claude_run, None);
+
+            // Exact re-observation: discovery for a bound runtime observes the
+            // frozen non-default sibling, never the provider default.
+            let _guard = activate_stub(true, SchedulerObserveStubMode::ObservedModels);
+            let harness =
+                captured_cam_observe_test_harness().context("CAM fixture harness is installed")?;
+            let registry = &harness.registry;
+            registry.begin_add(
+                "codex-cli",
+                "personal",
+                "Personal",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )?;
+            registry.complete_add("codex-cli", "personal")?;
+            let sibling = registry.complete("codex-cli", "personal")?;
+            let frozen = SelectedAccountBinding {
+                provider_id: "codex-cli".into(),
+                account_id: sibling.id,
+                account_incarnation: sibling.account_incarnation,
+                selection_revision: registry.selection_revision("codex-cli")?,
+            };
+            let run = "insert-only-codex-discovery";
+            crate::account_authority::record_observed_codex_selection_from_source(
+                Some(run),
+                "codex-cli",
+                Some(authority_id_for(registry.metadata_path())),
+                Some(&frozen),
+                None,
+            );
+            let observed =
+                account_observation_for_launch_runtime(SupervisorRuntime::Codex, Some(run))?
+                    .context("exact frozen account observation")?;
+            assert_eq!(observed.binding, frozen);
+            assert_eq!(
+                account_observations_for_launch_runtime_all(SupervisorRuntime::Codex, Some(run))?
+                    .into_iter()
+                    .map(|(observation, _)| observation.binding)
+                    .collect::<Vec<_>>(),
+                vec![frozen.clone()]
+            );
+            // A selection drift refuses instead of substituting another account,
+            // and the frozen binding itself is never rewritten.
+            registry.select_complete_revision("codex-cli", "personal", None)?;
+            assert!(
+                account_observation_for_launch_runtime(SupervisorRuntime::Codex, Some(run))
+                    .is_err()
+            );
+            assert_eq!(frozen_run_selected_binding("codex-cli", run), Some(frozen));
+            Ok(())
+        }
+
+        fn discovery_harness(
+            registry: StoredAccountRegistry,
+            root: tempfile::TempDir,
+            secondary: &'static str,
+        ) -> CamObserveTestGuard {
+            activate_cam_observe_test_harness(CamObserveTestHarness {
+                trusted_codex_version: CAM_FIXTURE_CODEX_VERSION,
+                registry,
+                adapter: Box::new(SchedulerObserveStub {
+                    id: "codex-cli",
+                    mode: SchedulerObserveStubMode::ObservedModels,
+                }),
+                secondary_adapter: Some(Box::new(SchedulerObserveStub {
+                    id: secondary,
+                    mode: SchedulerObserveStubMode::ObservedModels,
+                })),
+                advertised: None,
+                resolved_auditor: None,
+                _root: root,
+            })
+        }
+
+        fn add_complete_account(
+            registry: &StoredAccountRegistry,
+            provider: &str,
+            account: &str,
+            auth: AuthKind,
+            material: StoredAccountMaterial,
+        ) -> Result<()> {
+            registry.begin_add(provider, account, account, auth, material)?;
+            registry.complete_add(provider, account)?;
+            Ok(())
+        }
+
+        #[test]
+        fn prepared_secondary_discovery_is_read_only_and_merge_keeps_the_selected_account(
+        ) -> Result<()> {
+            use crate::account_authority::{frozen_run_selected_binding, grok_run_account_binding};
+
+            let (root, registry) = isolated_registry();
+            seed_complete_account(&registry, true);
+            for account in ["work", "spare"] {
+                add_complete_account(
+                    &registry,
+                    "grok-cli",
+                    account,
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )?;
+            }
+            registry.select_complete_revision("grok-cli", "work", None)?;
+            let _guard = discovery_harness(registry, root, "grok-cli");
+            let grok_accounts = |observations: &[(SupervisorRuntime, AccountObserveResult)]| {
+                let mut accounts = observations
+                    .iter()
+                    .filter(|(runtime, _)| *runtime == SupervisorRuntime::Grok)
+                    .map(|(_, observation)| observation.binding.account_id.clone())
+                    .collect::<Vec<_>>();
+                accounts.sort();
+                accounts
+            };
+            // Merge arbitration (selected-account discovery) never receives a
+            // non-default sibling its launch path cannot revalidate.
+            let merge = account_observations_for_selection(
+                SupervisorRuntime::Codex,
+                Some("merge-arbiter-selected-account-discovery"),
+            )?;
+            assert_eq!(grok_accounts(&merge), vec!["work".to_string()]);
+            // Prepared supervisor selection discovers every sibling read-only,
+            // each with its carried source.
+            let run = "prepared-secondary-read-only-discovery";
+            let (observations, sources, unavailable) =
+                prepared_account_observations_for_selection(SupervisorRuntime::Codex, Some(run))?;
+            assert!(unavailable.is_empty());
+            assert_eq!(
+                grok_accounts(&observations),
+                vec!["spare".to_string(), "work".to_string()]
+            );
+            assert_eq!(
+                sources
+                    .iter()
+                    .filter(|(runtime, _, _)| *runtime == SupervisorRuntime::Grok)
+                    .count(),
+                2
+            );
+            assert!(grok_run_account_binding(run).is_none());
+            // The present selected primary is discovered read-only as well.
+            assert!(frozen_run_selected_binding("codex-cli", run).is_none());
+            // The binding is recorded only after filtering, against the source.
+            let (kept, dropped) = bind_unbound_launch_accounts(
+                observations,
+                &sources,
+                Some(run),
+                None,
+                || Ok(Vec::new()),
+                |_, _| true,
+                |_| true,
+            )?;
+            assert!(dropped.is_empty());
+            assert_eq!(grok_accounts(&kept), vec!["work".to_string()]);
+            assert!(frozen_run_selected_binding("codex-cli", run).is_some());
+            let frozen = grok_run_account_binding(run).context("frozen Grok winner")?;
+            assert_eq!(frozen.account_id, "work");
+            Ok(())
+        }
+
+        #[test]
+        fn vibe_discovery_keeps_the_sole_managed_home_sibling_without_recording() -> Result<()> {
+            let (root, registry) = isolated_registry();
+            add_complete_account(
+                &registry,
+                "vibe-cli",
+                "api-default",
+                AuthKind::ApiKey,
+                StoredAccountMaterial::CredentialStore,
+            )?;
+            registry.select_complete_revision("vibe-cli", "api-default", None)?;
+            add_complete_account(
+                &registry,
+                "vibe-cli",
+                "managed-sibling",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )?;
+            let _guard = discovery_harness(registry, root, "vibe-cli");
+            let run = "vibe-sole-managed-home-sibling";
+            let discovered =
+                account_observations_for_launch_runtime_all(SupervisorRuntime::Vibe, Some(run))?;
+            assert_eq!(
+                discovered
+                    .iter()
+                    .map(|(observation, _)| observation.binding.account_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["managed-sibling"]
+            );
+            assert!(discovered.iter().all(|(_, source)| source.is_some()));
+            assert!(
+                crate::account_authority::managed_home_run_account_binding("vibe-cli", run)
+                    .is_none()
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn winner_freeze_refuses_a_replaced_authority_and_a_concurrent_winner() -> Result<()> {
+            use crate::account_authority::{frozen_run_selected_binding, grok_run_account_binding};
+            use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+            let (root, registry) = isolated_registry();
+            add_complete_account(
+                &registry,
+                "grok-cli",
+                "work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )?;
+            registry.select_complete_revision("grok-cli", "work", None)?;
+            let authority = authority_id_for(registry.metadata_path());
+            let metadata = registry.metadata_path().to_path_buf();
+            let _guard = discovery_harness(registry, root, "grok-cli");
+            let run = "winner-freeze-carried-authority";
+            let discovered =
+                account_observations_for_launch_runtime_all(SupervisorRuntime::Grok, Some(run))?;
+            let [(observation, Some(source))] = discovered.as_slice() else {
+                bail!("expected one unbound Grok observation with its source");
+            };
+            assert_eq!(
+                source,
+                &ObservedAccountSource {
+                    authority_id: authority.clone(),
+                    location: ObservedAccountLocation::Registry(metadata),
+                }
+            );
+            // The authority changed between observation and freeze: refused.
+            let replaced = ObservedAccountSource {
+                authority_id: format!("{authority}-previous"),
+                ..source.clone()
+            };
+            let error = freeze_winning_account_selection(run, "grok-cli", observation, &replaced)
+                .expect_err("a replaced authority must not be attached to the observation");
+            assert!(
+                format!("{error:#}").contains("execution authority"),
+                "{error:#}"
+            );
+            assert!(grok_run_account_binding(run).is_none());
+            // A concurrent discovery froze another revision first: refused, and
+            // the winner it froze is kept.
+            let raced = "winner-freeze-concurrent-revision";
+            let other = SelectedAccountBinding {
+                selection_revision: observation.binding.selection_revision + 1,
+                ..observation.binding.clone()
+            };
+            record_observed_managed_selection_in(
+                Some(raced),
+                "grok-cli",
+                Some(authority.clone()),
+                Some(&other),
+                None,
+                None,
+            );
+            let error = freeze_winning_account_selection(raced, "grok-cli", observation, source)
+                .expect_err("a losing observation must not enter selection");
+            assert!(
+                format!("{error:#}").contains("immutable launch binding"),
+                "{error:#}"
+            );
+            assert_eq!(frozen_run_selected_binding("grok-cli", raced), Some(other));
+            // The carried source freezes exactly the observed winner.
+            freeze_winning_account_selection(run, "grok-cli", observation, source)?;
+            let frozen = grok_run_account_binding(run).context("frozen Grok winner")?;
+            assert_eq!(frozen.to_selected_binding(), observation.binding);
+            assert_eq!(frozen.authority_id.as_deref(), Some(authority.as_str()));
+            Ok(())
+        }
+
+        type GrokWorkDiscovery = (
+            CamObserveTestGuard,
+            String,
+            Vec<(SupervisorRuntime, AccountObserveResult)>,
+            ObservedAccountSources,
+        );
+
+        fn grok_work_discovery(run: &str) -> Result<GrokWorkDiscovery> {
+            let (root, registry) = isolated_registry();
+            add_complete_account(
+                &registry,
+                "grok-cli",
+                "work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )?;
+            registry.select_complete_revision("grok-cli", "work", None)?;
+            let authority = authority_id_for(registry.metadata_path());
+            let guard = discovery_harness(registry, root, "grok-cli");
+            let mut observations = Vec::new();
+            let mut sources = Vec::new();
+            for (observation, source) in
+                account_observations_for_launch_runtime_all(SupervisorRuntime::Grok, Some(run))?
+            {
+                let source = source.context("unbound Grok observation carries its source")?;
+                sources.push((SupervisorRuntime::Grok, observation.binding.clone(), source));
+                observations.push((SupervisorRuntime::Grok, observation));
+            }
+            Ok((guard, authority, observations, sources))
+        }
+
+        /// Unbound read-only discovery of the selected Codex primary and every
+        /// Claude account, each with its carried source.
+        fn codex_and_claude_discovery(
+            run: &str,
+        ) -> Result<(
+            Vec<(SupervisorRuntime, AccountObserveResult)>,
+            ObservedAccountSources,
+        )> {
+            let mut discovered = selected_account_observation_for_launch_runtime(
+                SupervisorRuntime::Codex,
+                Some(run),
+            )?
+            .map(|observed| (SupervisorRuntime::Codex, observed))
+            .into_iter()
+            .collect::<Vec<_>>();
+            for observed in account_observations_for_launch_runtime_all(
+                SupervisorRuntime::ClaudeCode,
+                Some(run),
+            )? {
+                discovered.push((SupervisorRuntime::ClaudeCode, observed));
+            }
+            let mut observations = Vec::new();
+            let mut sources = Vec::new();
+            for (runtime, (observation, source)) in discovered {
+                let source = source.context("unbound observation carries its source")?;
+                sources.push((runtime, observation.binding.clone(), source));
+                observations.push((runtime, observation));
+            }
+            Ok((observations, sources))
+        }
+
+        /// Codex primary with a selected account, plus one selected Claude
+        /// account whose observation is UNREADY (models unobserved), and
+        /// populated ambient Claude catalog and usage advertisements.
+        fn unready_claude_harness() -> Result<(CamObserveTestGuard, AdvertisedCatalogSet)> {
+            unready_claude_harness_with(true)
+        }
+
+        /// [`unready_claude_harness`]; without `managed_codex` the Codex
+        /// primary has no stored account and runs on local auth.
+        fn unready_claude_harness_with(
+            managed_codex: bool,
+        ) -> Result<(CamObserveTestGuard, AdvertisedCatalogSet)> {
+            let (root, registry) = isolated_registry();
+            if managed_codex {
+                seed_complete_account(&registry, true);
+            }
+            add_complete_account(
+                &registry,
+                "claude-code",
+                "work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )?;
+            registry.select_complete_revision("claude-code", "work", None)?;
+            let claude_prior = crate::selection::built_in_prior_dataset()?
+                .models
+                .into_iter()
+                .find(|prior| {
+                    prior.runtime == runtime_name(SupervisorRuntime::ClaudeCode)
+                        && !prior.prohibited
+                })
+                .context("synthetic advertised Claude prior")?;
+            let observed_ms: u64 = 1_787_240_463_000;
+            let mut advertised = AdvertisedCatalogSet::empty();
+            advertised.claude = Some(
+                crate::runtime_adapter::claude::parse_claude_model_catalog_cache(
+                    serde_json::to_vec(&serde_json::json!({
+                        "version": 2,
+                        "fetchedAt": observed_ms,
+                        "catalog": {
+                            "surface": "cc",
+                            "config": {
+                                "models": [{"id": claude_prior.model, "section": "main"}]
+                            }
+                        }
+                    }))?
+                    .as_slice(),
+                    observed_ms,
+                )?,
+            );
+            advertised.claude_usage =
+                Some(crate::runtime_adapter::claude::ClaudeUsageObservation {
+                    windows: vec![
+                        crate::runtime_adapter::claude::ClaudeUsageWindow {
+                            id: "five_hour".to_string(),
+                            window_seconds: 18_000,
+                            remaining_basis_points: 9_000,
+                            reset_time: None,
+                        },
+                        crate::runtime_adapter::claude::ClaudeUsageWindow {
+                            id: "seven_day".to_string(),
+                            window_seconds: 604_800,
+                            remaining_basis_points: 9_000,
+                            reset_time: None,
+                        },
+                    ],
+                    extra_usage_enabled: false,
+                    source_sha256: "6".repeat(64),
+                    observed_at_unix_millis: observed_ms,
+                });
+            let guard = activate_cam_observe_test_harness(CamObserveTestHarness {
+                trusted_codex_version: CAM_FIXTURE_CODEX_VERSION,
+                registry,
+                adapter: Box::new(SchedulerObserveStub {
+                    id: "codex-cli",
+                    mode: SchedulerObserveStubMode::ObservedModels,
+                }),
+                secondary_adapter: Some(Box::new(SchedulerObserveStub {
+                    id: "claude-code",
+                    mode: SchedulerObserveStubMode::UnobservedModels,
+                })),
+                advertised: None,
+                resolved_auditor: None,
+                _root: root,
+            });
+            Ok((guard, advertised))
+        }
+
+        #[test]
+        fn prepared_selection_drops_an_unready_optional_secondary_but_refuses_a_required_one(
+        ) -> Result<()> {
+            use crate::account_authority::frozen_run_selected_binding;
+
+            let (_guard, advertised) = unready_claude_harness()?;
+            let claude = runtime_name(SupervisorRuntime::ClaudeCode);
+
+            // (a) Optional Claude: the prepared entry point freezes the Codex
+            // primary, drops Claude (no binding) and leaves NO Claude catalog,
+            // usage pool or candidate in any selection input.
+            {
+                let (_temporary, repo, catalog, admission, mut plan, mut metadata) =
+                    prepared_selection_fixture()?;
+                let mut worker = super::terminal_worker_assignment("codex-only");
+                worker.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+                plan.assignments = vec![worker];
+                let _routing_policy =
+                    crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut metadata)?;
+                let run = RunId::new("prepared-optional-unready-claude")?;
+                let mut request = prepared_codex_request(&repo, &catalog, &admission);
+                request.current_run = Some(&run);
+                let offered = advertised.clone();
+                let resolution = initialize_supervisor_selection_with_catalog_discovery(
+                    &mut plan,
+                    &mut metadata,
+                    request,
+                    move |_| Ok(offered),
+                )?;
+                assert!(
+                    resolution.selection_preflight_failure.is_none(),
+                    "{:?}",
+                    resolution.selection_preflight_failure
+                );
+                assert_eq!(plan.assignments[0].runtime, Some(SupervisorRuntime::Codex));
+                assert!(frozen_run_selected_binding("codex-cli", run.as_str()).is_some());
+                assert!(frozen_run_selected_binding("claude-code", run.as_str()).is_none());
+                assert!(!resolution.decisions.is_empty());
+                for event in &resolution.decisions {
+                    let input = &event.provenance.normalized_input;
+                    assert!(
+                        input
+                            .catalogs
+                            .iter()
+                            .all(|catalog| catalog.runtime != claude),
+                        "a dropped Claude catalog reached selection"
+                    );
+                    assert!(
+                        input.pools.iter().all(|pool| pool.runtime != claude),
+                        "a dropped Claude usage pool reached selection"
+                    );
+                    assert!(event
+                        .provenance
+                        .candidate_set
+                        .iter()
+                        .all(|candidate| candidate.candidate.runtime != claude));
+                    assert!(event
+                        .provenance
+                        .choice
+                        .as_ref()
+                        .is_none_or(|choice| choice.candidate.runtime != claude));
+                }
+            }
+
+            // (b) The same unready Claude, explicitly required by the plan: the
+            // prepared entry point refuses before EITHER managed binding (the
+            // eligible Codex primary included) is recorded.
+            {
+                let (_temporary, repo, catalog, admission, mut plan, mut metadata) =
+                    prepared_selection_fixture()?;
+                let mut worker = super::terminal_worker_assignment("claude-required");
+                worker.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+                plan.assignments = vec![worker];
+                let _routing_policy =
+                    crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut metadata)?;
+                plan.assignments[0].runtime = Some(SupervisorRuntime::ClaudeCode);
+                let run = RunId::new("prepared-required-unready-claude")?;
+                let mut request = prepared_codex_request(&repo, &catalog, &admission);
+                request.current_run = Some(&run);
+                let offered = advertised.clone();
+                let error = initialize_supervisor_selection_with_catalog_discovery(
+                    &mut plan,
+                    &mut metadata,
+                    request,
+                    move |_| Ok(offered),
+                )
+                .expect_err("a required unready runtime must refuse");
+                assert!(format!("{error:#}").contains("launch-ready"), "{error:#}");
+                assert!(frozen_run_selected_binding("codex-cli", run.as_str()).is_none());
+                assert!(frozen_run_selected_binding("claude-code", run.as_str()).is_none());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn prepared_local_auth_selection_suppresses_a_dropped_claude_and_refuses_its_late_choice(
+        ) -> Result<()> {
+            use crate::account_authority::authority_socket_config::CamAuthoritySocketTestGuard;
+            use crate::account_authority::{
+                codex_run_account_binding, frozen_run_selected_binding, CodexRunAccountBinding,
+            };
+
+            let _socket = CamAuthoritySocketTestGuard::install(None);
+            let (_guard, advertised) = unready_claude_harness_with(false)?;
+            let claude = runtime_name(SupervisorRuntime::ClaudeCode);
+            let has_claude_catalog = |decisions: &[SupervisorSelectionEvent]| {
+                decisions.iter().any(|event| {
+                    event
+                        .provenance
+                        .normalized_input
+                        .catalogs
+                        .iter()
+                        .any(|catalog| catalog.runtime == claude)
+                })
+            };
+
+            // (a) Local-auth Codex primary: no account observation replaces
+            // the ambient catalogs, so the injected Claude advertisement
+            // reaches selection unless the dropped Claude is suppressed.
+            let auditor = {
+                let (_temporary, repo, catalog, admission, mut plan, mut metadata) =
+                    prepared_selection_fixture()?;
+                let mut worker = super::terminal_worker_assignment("local-auth-worker");
+                worker.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+                plan.assignments = vec![worker];
+                let _routing_policy =
+                    crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut metadata)?;
+                let mut control_plan = plan.clone();
+                let control =
+                    super::super::super::selection_bridge::initialize_supervisor_selection_with_assessment(
+                        &mut control_plan,
+                        SupervisorRuntime::Codex,
+                        catalog
+                            .as_ref()
+                            .map_err(|_| anyhow!("fixture runtime model catalog"))?,
+                        &admission,
+                        &advertised,
+                        metadata.resolved_objective_profile.as_ref(),
+                        SupervisorQuotaSelectionInput::default(),
+                        None,
+                        &[],
+                        metadata.task_routing_assessment.as_ref(),
+                    )?;
+                assert!(
+                    has_claude_catalog(&control.decisions),
+                    "the injected Claude advertisement must reach unsuppressed selection"
+                );
+                let run = RunId::new("prepared-local-auth-optional-unready-claude")?;
+                let mut request = prepared_codex_request(&repo, &catalog, &admission);
+                request.current_run = Some(&run);
+                let offered = advertised.clone();
+                let resolution = initialize_supervisor_selection_with_catalog_discovery(
+                    &mut plan,
+                    &mut metadata,
+                    request,
+                    move |_| Ok(offered),
+                )?;
+                assert!(
+                    resolution.selection_preflight_failure.is_none(),
+                    "{:?}",
+                    resolution.selection_preflight_failure
+                );
+                assert_eq!(plan.assignments[0].runtime, Some(SupervisorRuntime::Codex));
+                assert_eq!(
+                    codex_run_account_binding(run.as_str()),
+                    Some(CodexRunAccountBinding::LocalAuth)
+                );
+                assert!(frozen_run_selected_binding("claude-code", run.as_str()).is_none());
+                assert!(!resolution.decisions.is_empty());
+                assert!(
+                    !has_claude_catalog(&resolution.decisions),
+                    "a dropped Claude advertisement reached selection"
+                );
+                for event in &resolution.decisions {
+                    assert!(event
+                        .provenance
+                        .normalized_input
+                        .pools
+                        .iter()
+                        .all(|pool| pool.runtime != claude));
+                    assert!(event
+                        .provenance
+                        .candidate_set
+                        .iter()
+                        .all(|candidate| candidate.candidate.runtime != claude));
+                    assert!(event
+                        .provenance
+                        .choice
+                        .as_ref()
+                        .is_none_or(|choice| choice.candidate.runtime != claude));
+                }
+                resolution
+                    .decisions
+                    .iter()
+                    .find(|decision| decision.role == AgentRole::Auditor)
+                    .cloned()
+                    .context("resolved Auditor fixture")?
+            };
+
+            // (b) A late Claude choice injected through the resolved-role seam
+            // reaches the fallback guard, which refuses before any fallback
+            // freezes the dropped runtime's provider default.
+            {
+                let mut auditor = auditor;
+                auditor
+                    .provenance
+                    .choice
+                    .as_mut()
+                    .context("Auditor choice")?
+                    .candidate
+                    .runtime = claude.to_string();
+                CAM_OBSERVE_TEST_OVERRIDE.with(|cell| -> Result<()> {
+                    let mut cell = cell.borrow_mut();
+                    let harness = Arc::get_mut(cell.as_mut().context("CAM fixture harness")?)
+                        .context("CAM fixture setup requires exclusive observer custody")?;
+                    harness.resolved_auditor = Some(auditor);
+                    Ok(())
+                })?;
+                let (_temporary, repo, catalog, admission, mut plan, mut metadata) =
+                    prepared_selection_fixture()?;
+                let mut worker = super::terminal_worker_assignment("local-auth-worker");
+                worker.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+                plan.assignments = vec![worker];
+                let _routing_policy =
+                    crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut metadata)?;
+                let run = RunId::new("prepared-local-auth-late-claude-choice")?;
+                let mut request = prepared_codex_request(&repo, &catalog, &admission);
+                request.current_run = Some(&run);
+                let offered = advertised.clone();
+                let error = initialize_supervisor_selection_with_catalog_discovery(
+                    &mut plan,
+                    &mut metadata,
+                    request,
+                    move |_| Ok(offered),
+                )
+                .expect_err("a late choice of a dropped runtime must refuse");
+                assert!(
+                    format!("{error:#}").contains("refusing to freeze its provider default"),
+                    "{error:#}"
+                );
+                assert!(frozen_run_selected_binding("claude-code", run.as_str()).is_none());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn prepared_selection_refuses_a_concurrent_primary_binding_of_another_account() -> Result<()>
+        {
+            use crate::account_authority::frozen_run_selected_binding;
+            use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+            let (root, registry) = isolated_registry();
+            seed_complete_account(&registry, true);
+            add_complete_account(
+                &registry,
+                "claude-code",
+                "work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )?;
+            registry.select_complete_revision("claude-code", "work", None)?;
+            let authority = authority_id_for(registry.metadata_path());
+            let _guard = discovery_harness(registry, root, "claude-code");
+            let run = "prepared-concurrent-primary-other-account";
+            let (observations, sources) = codex_and_claude_discovery(run)?;
+            let observed = observations
+                .iter()
+                .find(|(runtime, _)| *runtime == SupervisorRuntime::Codex)
+                .map(|(_, observation)| observation.binding.clone())
+                .context("carried Codex primary observation")?;
+            // Another caller binds Codex to a DIFFERENT account (same authority)
+            // after discovery and before the binding pass.
+            let other = SelectedAccountBinding {
+                account_id: "concurrent-other".into(),
+                ..observed
+            };
+            record_observed_managed_selection_in(
+                Some(run),
+                "codex-cli",
+                Some(authority),
+                Some(&other),
+                None,
+                None,
+            );
+            assert_eq!(
+                frozen_run_selected_binding("codex-cli", run),
+                Some(other.clone())
+            );
+            let error = bind_unbound_launch_accounts(
+                observations,
+                &sources,
+                Some(run),
+                None,
+                || Ok(Vec::new()),
+                |_, _| true,
+                |_| true,
+            )
+            .expect_err("a concurrent binding of another account must refuse");
+            assert!(
+                format!("{error:#}").contains("recorded launch binding"),
+                "{error:#}"
+            );
+            // Refused before ANY winner was recorded: the eligible Claude
+            // secondary stays unbound and the concurrent binding is untouched.
+            assert!(frozen_run_selected_binding("claude-code", run).is_none());
+            assert_eq!(frozen_run_selected_binding("codex-cli", run), Some(other));
+            Ok(())
+        }
+
+        #[test]
+        fn prepared_selection_refuses_a_concurrent_binding_whose_observation_is_unready(
+        ) -> Result<()> {
+            let run = "prepared-concurrent-unready";
+            let (_guard, authority, observations, sources) = grok_work_discovery(run)?;
+            let observed = observations[0].1.binding.clone();
+            record_observed_managed_selection_in(
+                Some(run),
+                "grok-cli",
+                Some(authority),
+                Some(&observed),
+                None,
+                None,
+            );
+            let error = bind_unbound_launch_accounts(
+                observations,
+                &sources,
+                Some(run),
+                None,
+                || Ok(Vec::new()),
+                |runtime, _| runtime != SupervisorRuntime::Grok,
+                |_| true,
+            )
+            .expect_err("a concurrent binding of an unready observation must refuse");
+            assert!(format!("{error:#}").contains("launch-ready"), "{error:#}");
+            Ok(())
+        }
+
+        #[test]
+        fn candidate_availability_failures_mark_the_runtime_unavailable_only_when_all_fail(
+        ) -> Result<()> {
+            let (_root, registry) = isolated_registry();
+            for account in ["work", "spare"] {
+                add_complete_account(
+                    &registry,
+                    "claude-code",
+                    account,
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )?;
+            }
+            let complete = registry.list_complete_accounts("claude-code")?;
+            let source = ObservedAccountSource {
+                authority_id: authority_id_for(registry.metadata_path()),
+                location: ObservedAccountLocation::Registry(registry.metadata_path().to_path_buf()),
+            };
+            // Every candidate removed or replaced since listing: unavailable.
+            let error = observe_policy_candidates(
+                "claude-code",
+                None,
+                complete.clone(),
+                &source,
+                |account| {
+                    Err(classify_registry_candidate_observe_error(
+                        if account.id == "work" {
+                            CamError::StaleAccount {
+                                account_id: account.id.clone(),
+                            }
+                        } else {
+                            CamError::UnknownAccount(account.id.clone())
+                        },
+                    ))
+                },
+            )
+            .expect_err("no candidate was observable");
+            assert!(runtime_accounts_unavailable(&error), "{error:#}");
+            // Any other failure (authority, provider, configuration) stays fatal.
+            let error =
+                observe_policy_candidates("claude-code", None, complete, &source, |account| {
+                    Err(classify_registry_candidate_observe_error(
+                        if account.id == "work" {
+                            CamError::StaleAccount {
+                                account_id: account.id.clone(),
+                            }
+                        } else {
+                            CamError::ConfigRead {
+                                provider: "claude-code".into(),
+                                reason: "authority refused".into(),
+                            }
+                        },
+                    ))
+                })
+                .expect_err("no candidate was observable");
+            assert!(!runtime_accounts_unavailable(&error), "{error:#}");
+            Ok(())
+        }
+
+        #[test]
+        fn a_fatal_candidate_error_is_not_masked_by_a_healthy_sibling() -> Result<()> {
+            let (_root, registry) = isolated_registry();
+            for account in ["work", "spare"] {
+                add_complete_account(
+                    &registry,
+                    "claude-code",
+                    account,
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )?;
+            }
+            let complete = registry.list_complete_accounts("claude-code")?;
+            let source = ObservedAccountSource {
+                authority_id: authority_id_for(registry.metadata_path()),
+                location: ObservedAccountLocation::Registry(registry.metadata_path().to_path_buf()),
+            };
+            // A healthy observation followed by a typed registry access
+            // denial: the denial propagates through the registry classifier
+            // with its original typed cause instead of being discarded or
+            // flattened to text.
+            let mut calls = 0;
+            let error = observe_policy_candidates(
+                "claude-code",
+                None,
+                complete.clone(),
+                &source,
+                |account| {
+                    calls += 1;
+                    if calls == 1 {
+                        Ok(account_observation_fixture("claude-code", &account.id))
+                    } else {
+                        Err(classify_registry_candidate_observe_error(CamError::Io(
+                            std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "synthetic authority access denied",
+                            ),
+                        )))
+                    }
+                },
+            )
+            .expect_err("a fatal sibling failure must not be masked");
+            assert_eq!(calls, 2);
+            assert!(!runtime_accounts_unavailable(&error), "{error:#}");
+            assert!(
+                format!("{error:#}").contains("synthetic authority access denied"),
+                "{error:#}"
+            );
+            assert!(
+                error.chain().any(|cause| cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)),
+                "the typed PermissionDenied cause must survive: {error:#}"
+            );
+            assert!(
+                matches!(
+                    error.downcast_ref::<CamError>(),
+                    Some(CamError::Io(io)) if io.kind() == std::io::ErrorKind::PermissionDenied
+                ),
+                "the typed registry error must survive: {error:#}"
+            );
+            // A provider mismatch after a healthy observation is fatal too.
+            let mut calls = 0;
+            let error =
+                observe_policy_candidates("claude-code", None, complete, &source, |account| {
+                    calls += 1;
+                    let provider = if calls == 1 {
+                        "claude-code"
+                    } else {
+                        "grok-cli"
+                    };
+                    Ok(account_observation_fixture(provider, &account.id))
+                })
+                .expect_err("a provider mismatch must not be masked");
+            assert!(!runtime_accounts_unavailable(&error), "{error:#}");
+            assert!(
+                format!("{error:#}").contains("different provider"),
+                "{error:#}"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn a_concurrently_bound_eligible_sibling_is_kept_not_re_resolved() -> Result<()> {
+            use crate::account_authority::frozen_run_selected_binding;
+
+            let (root, registry) = isolated_registry();
+            seed_complete_account(&registry, true);
+            for account in ["work", "spare"] {
+                add_complete_account(
+                    &registry,
+                    "claude-code",
+                    account,
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )?;
+            }
+            registry.select_complete_revision("claude-code", "work", None)?;
+            let authority = authority_id_for(registry.metadata_path());
+            let _guard = discovery_harness(registry, root, "claude-code");
+            let run = "prepared-concurrent-eligible-sibling";
+            let (observations, sources) = codex_and_claude_discovery(run)?;
+            // The unbound lookup runs before the concurrent insertion.
+            let stale_unbound = super::super::super::selection_bridge::unbound_observed_runtimes(
+                &observations,
+                |runtime| {
+                    super::super::super::selection_bridge::immutable_bound_account(runtime, run)
+                },
+            );
+            assert!(stale_unbound.contains(&SupervisorRuntime::ClaudeCode));
+            // Another caller binds the eligible non-default sibling.
+            let spare = observations
+                .iter()
+                .find(|(runtime, observation)| {
+                    *runtime == SupervisorRuntime::ClaudeCode
+                        && observation.binding.account_id == "spare"
+                })
+                .map(|(_, observation)| observation.binding.clone())
+                .context("observed Claude sibling")?;
+            record_observed_managed_selection_in(
+                Some(run),
+                "claude-code",
+                Some(authority),
+                Some(&spare),
+                None,
+                None,
+            );
+            let (kept, dropped) = bind_launch_accounts_from_unbound(
+                observations,
+                &sources,
+                run,
+                stale_unbound,
+                None,
+                || Ok(Vec::new()),
+                |_, _| true,
+                |_| true,
+            )?;
+            assert!(dropped.is_empty());
+            assert_eq!(
+                frozen_run_selected_binding("claude-code", run),
+                Some(spare.clone())
+            );
+            let kept_claude: Vec<_> = kept
+                .iter()
+                .filter(|(runtime, _)| *runtime == SupervisorRuntime::ClaudeCode)
+                .map(|(_, observation)| observation.binding.clone())
+                .collect();
+            assert_eq!(kept_claude, vec![spare]);
+            assert!(frozen_run_selected_binding("codex-cli", run).is_some());
+            Ok(())
+        }
+
+        #[test]
+        fn unavailable_runtimes_refuse_when_required_and_drop_when_optional() -> Result<()> {
+            let mut plan = super::test_plan();
+            plan.assignments = vec![super::terminal_worker_assignment("codex-only")];
+            let required = |plan: &SupervisorPlan| {
+                let plan = plan.clone();
+                move |runtime| {
+                    prepared_selection_requires_runtime(&plan, SupervisorRuntime::Codex, runtime)
+                }
+            };
+            let dropped = refuse_required_unavailable_runtimes(
+                vec![SupervisorRuntime::ClaudeCode],
+                required(&plan),
+            )?;
+            assert_eq!(dropped, vec![SupervisorRuntime::ClaudeCode]);
+            let mut advertised = AdvertisedCatalogSet::empty();
+            advertised.claude_usage =
+                Some(crate::runtime_adapter::claude::ClaudeUsageObservation {
+                    windows: Vec::new(),
+                    extra_usage_enabled: false,
+                    source_sha256: "6".repeat(64),
+                    observed_at_unix_millis: 1,
+                });
+            suppress_dropped_runtime_advertisements(&mut advertised, &dropped);
+            assert!(advertised.claude.is_none() && advertised.claude_usage.is_none());
+            refuse_dropped_runtime_launch(&plan, &[], &dropped)?;
+            let mut claude_assigned = plan.clone();
+            claude_assigned.assignments[0].runtime = Some(SupervisorRuntime::ClaudeCode);
+            assert!(refuse_dropped_runtime_launch(&claude_assigned, &[], &dropped).is_err());
+            let error = refuse_required_unavailable_runtimes(
+                vec![SupervisorRuntime::ClaudeCode],
+                required(&claude_assigned),
+            )
+            .expect_err("a required unavailable runtime must refuse");
+            assert!(format!("{error:#}").contains("unavailable"), "{error:#}");
+            Ok(())
+        }
+
+        #[test]
+        fn prepared_primary_outside_quota_scope_is_refused_without_recording() -> Result<()> {
+            use crate::account_authority::frozen_run_selected_binding;
+            use crate::optimizer::{
+                ids::RuntimeSlug,
+                quota_pools::{
+                    AccountId, EntitlementDescriptor, ExhaustionBehavior, NominalCapacity,
+                    PoolKind, QuotaConfig, RateLimits, ResetWindow, QUOTA_CONFIG_VERSION,
+                },
+            };
+
+            let (root, registry) = isolated_registry();
+            seed_complete_account(&registry, true);
+            let _guard = discovery_harness(registry, root, "grok-cli");
+            let run = "prepared-primary-outside-quota-scope";
+            let (observations, sources, unavailable) =
+                prepared_account_observations_for_selection(SupervisorRuntime::Codex, Some(run))?;
+            assert!(unavailable.is_empty());
+            assert!(observations.iter().any(|(runtime, observation)| {
+                *runtime == SupervisorRuntime::Codex && observation.binding.account_id == "work"
+            }));
+            // Discovery recorded nothing for the selected primary.
+            assert!(frozen_run_selected_binding("codex-cli", run).is_none());
+            let repo = tempfile::tempdir()?;
+            let quota_context = crate::supervise::LiveQuotaSelectionContext {
+                repo: repo.path().to_path_buf(),
+                relative_path: PathBuf::from("config/operator-quota.json"),
+                config: QuotaConfig {
+                    version: QUOTA_CONFIG_VERSION,
+                    pools: vec![EntitlementDescriptor {
+                        runtime: RuntimeSlug::new("codex")?,
+                        account: AccountId::new("operator-other")?,
+                        pool_kind: PoolKind::SubscriptionIncluded,
+                        window: ResetWindow::None,
+                        nominal_capacity: NominalCapacity::Units(10),
+                        rate_limits: RateLimits::default(),
+                        priority_tier: None,
+                        exhaustion_behavior: ExhaustionBehavior::FailClosed,
+                        authorized_alternatives: Vec::new(),
+                        declared_list_price_microunits: None,
+                    }],
+                },
+            };
+            let plan = super::test_plan();
+            let error = bind_unbound_launch_accounts(
+                observations,
+                &sources,
+                Some(run),
+                Some(&quota_context),
+                || Ok(Vec::new()),
+                |_, _| true,
+                |runtime| {
+                    prepared_selection_requires_runtime(&plan, SupervisorRuntime::Codex, runtime)
+                },
+            )
+            .expect_err("an out-of-scope selected primary must be refused");
+            assert!(
+                format!("{error:#}").contains("operator quota scope"),
+                "{error:#}"
+            );
+            assert!(frozen_run_selected_binding("codex-cli", run).is_none());
+            Ok(())
+        }
+
+        #[test]
+        fn prepared_selection_refuses_an_ineligible_only_runtime_without_recording() -> Result<()> {
+            let run = "prepared-ineligible-only-runtime";
+            let (_guard, _, observations, sources) = grok_work_discovery(run)?;
+            let error = bind_unbound_launch_accounts(
+                observations,
+                &sources,
+                Some(run),
+                None,
+                || Ok(Vec::new()),
+                |runtime, _| runtime != SupervisorRuntime::Grok,
+                |_| true,
+            )
+            .expect_err("an unready sole account must not be frozen");
+            assert!(format!("{error:#}").contains("launch-ready"), "{error:#}");
+            assert!(crate::account_authority::grok_run_account_binding(run).is_none());
+            Ok(())
+        }
+
+        #[test]
+        fn prepared_selection_refuses_a_concurrent_binding_of_another_revision_or_authority(
+        ) -> Result<()> {
+            use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+            for (run, drift) in [
+                ("prepared-concurrent-revision", "revision"),
+                ("prepared-concurrent-authority", "authority"),
+                ("prepared-concurrent-identical", "none"),
+            ] {
+                let (_guard, authority, observations, sources) = grok_work_discovery(run)?;
+                let observed = observations[0].1.binding.clone();
+                let (binding, recorded_authority) = match drift {
+                    "revision" => (
+                        SelectedAccountBinding {
+                            selection_revision: observed.selection_revision + 1,
+                            ..observed.clone()
+                        },
+                        authority.clone(),
+                    ),
+                    "authority" => (observed.clone(), format!("{authority}-concurrent")),
+                    _ => (observed.clone(), authority.clone()),
+                };
+                // Another caller binds the runtime after discovery.
+                record_observed_managed_selection_in(
+                    Some(run),
+                    "grok-cli",
+                    Some(recorded_authority),
+                    Some(&binding),
+                    None,
+                    None,
+                );
+                let result = bind_unbound_launch_accounts(
+                    observations,
+                    &sources,
+                    Some(run),
+                    None,
+                    || Ok(Vec::new()),
+                    |_, _| true,
+                    |_| true,
+                );
+                if drift == "none" {
+                    assert_eq!(result?.0.len(), 1);
+                } else {
+                    let error = result.expect_err("a mismatched concurrent winner must refuse");
+                    assert!(
+                        format!("{error:#}").contains("recorded launch binding"),
+                        "{drift}: {error:#}"
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn normal_intake_refuses_a_concurrent_freeze_under_another_authority() -> Result<()> {
+            let run = "normal-intake-concurrent-authority";
+            let (_guard, authority, observations, sources) = grok_work_discovery(run)?;
+            let observed = observations[0].1.binding.clone();
+            // Identical tuple, frozen concurrently under another authority.
+            record_observed_managed_selection_in(
+                Some(run),
+                "grok-cli",
+                Some(format!("{authority}-concurrent")),
+                Some(&observed),
+                None,
+                None,
+            );
+            let error = require_bound_carried_authority(
+                SupervisorRuntime::Grok,
+                run,
+                &observed,
+                Some(&sources),
+            )
+            .expect_err("the original carried authority must be required");
+            assert!(
+                format!("{error:#}").contains("different execution authority"),
+                "{error:#}"
+            );
+            let same = "normal-intake-concurrent-same-authority";
+            record_observed_managed_selection_in(
+                Some(same),
+                "grok-cli",
+                Some(authority),
+                Some(&observed),
+                None,
+                None,
+            );
+            require_bound_carried_authority(
+                SupervisorRuntime::Grok,
+                same,
+                &observed,
+                Some(&sources),
+            )?;
+            Ok(())
+        }
+
+        #[test]
+        fn metadata_only_freeze_refuses_a_concurrent_insert_winner() -> Result<()> {
+            use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+            let (root, registry) = isolated_registry();
+            add_complete_account(
+                &registry,
+                "grok-cli",
+                "work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )?;
+            registry.select_complete_revision("grok-cli", "work", None)?;
+            let authority = authority_id_for(registry.metadata_path());
+            let selected = registry
+                .selected_binding("grok-cli")?
+                .context("selected Grok binding")?;
+            let run = "metadata-only-concurrent-winner";
+            let other = SelectedAccountBinding {
+                selection_revision: selected.selection_revision + 1,
+                ..selected.clone()
+            };
+            record_observed_managed_selection_in(
+                Some(run),
+                "grok-cli",
+                Some(authority),
+                Some(&other),
+                None,
+                None,
+            );
+            let error = freeze_selected_binding_from_registry(
+                Some(run),
+                "grok-cli",
+                &registry,
+                Some(&selected),
+            )
+            .expect_err("a concurrent insert winner must be refused");
+            assert!(format!("{error:#}").contains("lost the run"), "{error:#}");
+            assert_eq!(
+                crate::account_authority::frozen_run_selected_binding("grok-cli", run),
+                Some(other)
+            );
+            // The empty observation stays a no-op for a non-Codex provider.
+            freeze_selected_binding_from_registry(Some(run), "grok-cli", &registry, None)?;
+            // An unraced selection is recorded and winner-checked.
+            let fresh = "metadata-only-unraced";
+            freeze_selected_binding_from_registry(
+                Some(fresh),
+                "grok-cli",
+                &registry,
+                Some(&selected),
+            )?;
+            assert_eq!(
+                crate::account_authority::frozen_run_selected_binding("grok-cli", fresh),
+                Some(selected)
+            );
+            drop(root);
+            Ok(())
+        }
+
+        #[test]
+        fn vm_cam_discovery_for_a_bound_run_refuses_a_different_authority_or_binding() -> Result<()>
+        {
+            use crate::account_authority::{
+                admit_claude_run_account_binding, frozen_run_selected_binding,
+            };
+            use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+            let _ambient = activate_stub(true, SchedulerObserveStubMode::ObserveError);
+            let catalog = vm_cam_catalog_fixture("claude-code")?;
+            let _attached = TestVmCamAttachmentGuard::bind(Some(catalog.clone()));
+            let freeze = |run: &str, authority: String, binding: &SelectedAccountBinding| {
+                record_observed_managed_selection_in(
+                    Some(run),
+                    "claude-code",
+                    Some(authority),
+                    Some(binding),
+                    None,
+                    None,
+                );
+            };
+            // Bound under another authority: the active catalog is not adopted.
+            let replaced = "vm-cam-bound-replaced-authority";
+            freeze(
+                replaced,
+                format!("{}-previous", catalog.authority_id),
+                &catalog.binding,
+            );
+            assert!(account_observations_for_selection(
+                SupervisorRuntime::ClaudeCode,
+                Some(replaced)
+            )
+            .is_err());
+            // Bound to another revision under the same authority: refused, and
+            // the frozen binding is never rewritten.
+            let drifted = "vm-cam-bound-drifted-binding";
+            let other = SelectedAccountBinding {
+                selection_revision: catalog.binding.selection_revision + 1,
+                ..catalog.binding.clone()
+            };
+            freeze(drifted, catalog.authority_id.clone(), &other);
+            assert!(account_observations_for_selection(
+                SupervisorRuntime::ClaudeCode,
+                Some(drifted)
+            )
+            .is_err());
+            assert!(account_observation_for_launch_runtime(
+                SupervisorRuntime::ClaudeCode,
+                Some(drifted)
+            )
+            .is_err());
+            assert_eq!(
+                frozen_run_selected_binding("claude-code", drifted),
+                Some(other)
+            );
+            // An exact match re-observes the catalog.
+            let exact = "vm-cam-bound-exact";
+            freeze(exact, catalog.authority_id.clone(), &catalog.binding);
+            assert_eq!(
+                account_observations_for_selection(SupervisorRuntime::ClaudeCode, Some(exact))?,
+                vec![vm_cam_observation_from_catalog(&catalog)?]
+            );
+            for run in [replaced, drifted, exact] {
+                admit_claude_run_account_binding(run, None);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn claude_launch_freeze_never_overwrites_an_existing_run_binding() -> Result<()> {
+            use crate::account_authority::{
+                admit_claude_run_account_binding, claude_run_account_binding,
+                FrozenClaudeSelectedBinding,
+            };
+
+            let run = "claude-binding-preserved";
+            let pinned = FrozenClaudeSelectedBinding {
+                authority_socket: None,
+                authority_id: None,
+                provider_id: "claude-code".to_owned(),
+                account_id: "pinned-b".to_owned(),
+                account_incarnation: "0123456789abcdef0123456789abcdef".to_owned(),
+                selection_revision: 3,
+            };
+            admit_claude_run_account_binding(run, Some(pinned.clone()));
+            // The provider default is never consulted for an already bound run.
+            freeze_selected_claude_launch_binding(Some(run))?;
+            assert_eq!(claude_run_account_binding(run), Some(pinned));
+            admit_claude_run_account_binding(run, None);
+            Ok(())
+        }
+
+        #[test]
+        fn worker_launch_on_a_non_default_sibling_keeps_the_revision_and_the_lens_binding_check(
+        ) -> Result<()> {
+            use crate::account_authority::auto_selection::validate_frozen_selection;
+            use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+            let _guard = activate_stub(true, SchedulerObserveStubMode::ObservedModels);
+            let harness =
+                captured_cam_observe_test_harness().context("CAM fixture harness is installed")?;
+            let registry = &harness.registry;
+            registry.begin_add(
+                "codex-cli",
+                "personal",
+                "Personal",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )?;
+            registry.complete_add("codex-cli", "personal")?;
+            let default = registry
+                .selected_binding("codex-cli")?
+                .context("provider default account")?;
+            assert_eq!(default.account_id, "work");
+            // Intake froze the non-default sibling while the default stays `work`.
+            let sibling = registry.complete("codex-cli", "personal")?;
+            let frozen = SelectedAccountBinding {
+                provider_id: "codex-cli".into(),
+                account_id: sibling.id,
+                account_incarnation: sibling.account_incarnation,
+                selection_revision: registry.selection_revision("codex-cli")?,
+            };
+            // The Worker launch resolves and leases exactly that account.
+            validate_frozen_selection(registry, &frozen)?;
+            let lease = registry.acquire_launch_use(&frozen)?;
+            let selected_after = registry
+                .selected_binding("codex-cli")?
+                .context("provider default after launch")?;
+            assert_eq!(
+                selected_after, default,
+                "the default account is not promoted"
+            );
+            assert_eq!(
+                registry.selection_revision("codex-cli")?,
+                frozen.selection_revision,
+                "the launch must not bump the provider selection revision"
+            );
+            // Intake froze the sibling for this run against the fixture
+            // registry's execution authority, exactly as production records it.
+            let run = "worker-then-lens";
+            crate::account_authority::record_observed_codex_selection_from_source(
+                Some(run),
+                "codex-cli",
+                Some(authority_id_for(registry.metadata_path())),
+                Some(&frozen),
+                None,
+            );
+            // The live lens re-observes the frozen sibling and passes the full
+            // binding check against the run's frozen binding.
+            let observed =
+                account_observation_for_frozen_binding(SupervisorRuntime::Codex, run, &frozen)?;
+            assert_eq!(
+                crate::selection::routing_policy::AccountBinding::from(&observed.binding),
+                crate::selection::routing_policy::AccountBinding::from(&frozen)
+            );
+            drop(lease);
+            Ok(())
         }
 
         #[test]
@@ -19059,10 +22413,29 @@ mod selection_policy_tests {
                         .as_path()
                     )
                 );
-                // A stale incarnation or missing data dir freezes no managed home,
-                // which launch (and winning-account freezing) refuses.
+                // Insert-only: a later stale or empty observation neither
+                // replaces nor clears the frozen managed home.
                 let mut stale = winner.clone();
                 stale.account_incarnation = "recreated".into();
+                record_observed_managed_selection_in(
+                    Some(run),
+                    provider,
+                    None,
+                    Some(&stale),
+                    None,
+                    Some(data.path()),
+                );
+                record_observed_managed_selection_in(Some(run), provider, None, None, None, None);
+                assert_eq!(
+                    crate::account_authority::managed_home_run_account_binding(provider, run),
+                    Some(frozen)
+                );
+                // Only explicit cleanup clears it; a stale incarnation then
+                // freezes no managed home, which launch (and winning-account
+                // freezing) refuses.
+                crate::account_authority::admit_managed_home_run_account_binding(
+                    provider, run, None,
+                );
                 record_observed_managed_selection_in(
                     Some(run),
                     provider,
@@ -19075,10 +22448,8 @@ mod selection_policy_tests {
                     crate::account_authority::managed_home_run_account_binding(provider, run)
                         .is_some_and(|frozen| frozen.managed_home.is_none())
                 );
-                record_observed_managed_selection_in(Some(run), provider, None, None, None, None);
-                assert!(
-                    crate::account_authority::managed_home_run_account_binding(provider, run)
-                        .is_none()
+                crate::account_authority::admit_managed_home_run_account_binding(
+                    provider, run, None,
                 );
             }
             Ok(())
@@ -22235,6 +25606,1122 @@ mod run_scoped_replan_scheduler_tests {
             &mut collected_empty,
         );
         assert_eq!(join_fatal_errors(&empty_errors), None);
+    }
+
+    #[test]
+    fn auditor_reselection_rebinds_heterogeneous_default_lenses_without_mismatched_pairs_and_preserves_custom_lenses(
+    ) -> Result<()> {
+        let make_role_selection = |model: &str, effort: &str| RoleModelSelection {
+            model: Some(model.to_string()),
+            reasoning_effort: Some(effort.to_string()),
+            ..RoleModelSelection::default()
+        };
+        let mut plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Heterogeneous default lens reselection test",
+            "assignments": [{
+                "id": "impl-1",
+                "phase": "execution",
+                "task": "Implement change",
+                "assigned_paths": ["src/lib.rs"]
+            }]
+        }))?;
+        plan.role_models
+            .insert(AgentRole::Auditor, make_role_selection("gpt-5.4", "xhigh"));
+        plan.review_lenses = vec![
+            ReviewLensConfig {
+                id: "parent-acceptance".to_string(),
+                backend: ReviewLensBackendConfig::Model {
+                    backend_id: "automatic".to_string(),
+                    model: "gpt-5.4".to_string(),
+                    model_provider: None,
+                    reasoning_effort: Some("xhigh".to_string()),
+                },
+                information_scope: ReviewInformationScope::FullChildTranscript,
+            },
+            ReviewLensConfig {
+                id: "output-only".to_string(),
+                backend: ReviewLensBackendConfig::Model {
+                    backend_id: "claude-code".to_string(),
+                    model: "claude-opus-4-6".to_string(),
+                    model_provider: None,
+                    reasoning_effort: Some("high".to_string()),
+                },
+                information_scope: ReviewInformationScope::OutputReportOnly,
+            },
+            ReviewLensConfig {
+                id: "diff-only".to_string(),
+                backend: ReviewLensBackendConfig::Model {
+                    backend_id: "automatic".to_string(),
+                    model: "gpt-5.3-codex".to_string(),
+                    model_provider: None,
+                    reasoning_effort: Some("high".to_string()),
+                },
+                information_scope: ReviewInformationScope::DiffOnly,
+            },
+        ];
+
+        let mut initial_auditor_prov =
+            crate::supervise::scheduler::selection_policy_tests::automatic_provenance()?;
+        if let Some(choice) = initial_auditor_prov.choice.as_mut() {
+            choice.candidate.runtime = "codex".to_string();
+            choice.candidate.model = "gpt-5.4".to_string();
+            choice.candidate.effort = crate::selection::ReasoningEffort::Xhigh;
+        }
+        let initial_auditor_event = SupervisorSelectionEvent {
+            assignment_id: None,
+            parent_assignment_id: None,
+            attempt: 0,
+            role: AgentRole::Auditor,
+            primary_cause: SupervisorSelectionEventCause::Initial,
+            provenance: initial_auditor_prov.clone(),
+        };
+
+        // 1. Before any Auditor change (initial policy mirrors initial Auditor),
+        // heterogeneous default lenses must stay intact.
+        let mut unchanged_policy = AssignmentBudgetPolicy {
+            initial_selector_decisions: vec![initial_auditor_event.clone()],
+            ..Default::default()
+        };
+        unchanged_policy.set_selector_binding_for_test(
+            AgentRole::Auditor,
+            SupervisorRuntime::Codex,
+            make_role_selection("gpt-5.4", "xhigh"),
+        );
+        let unchanged = unchanged_policy.apply(&plan);
+        assert_eq!(unchanged.review_lenses, plan.review_lenses);
+
+        // 2. Auditor reselection switches runtime and model without full re-bind provenance:
+        // ALL default lenses collapse cleanly to ("automatic", new_model, new_effort) so
+        // diff-only never keeps "gpt-5.3-codex" under Claude and output-only never keeps a
+        // mismatched (backend_id, model) pair.
+        let mut collapsed_policy = AssignmentBudgetPolicy {
+            initial_selector_decisions: vec![initial_auditor_event.clone()],
+            ..Default::default()
+        };
+        collapsed_policy.set_selector_binding_for_test(
+            AgentRole::Auditor,
+            SupervisorRuntime::ClaudeCode,
+            make_role_selection("claude-sonnet-4-6", "high"),
+        );
+        let collapsed = collapsed_policy.apply(&plan);
+        assert_eq!(collapsed.review_lenses.len(), 3);
+        for lens in &collapsed.review_lenses {
+            assert_eq!(lens.backend.backend_id(), "automatic");
+            assert_eq!(lens.backend.model(), "claude-sonnet-4-6");
+            assert_eq!(lens.backend.reasoning_effort(), Some("high"));
+        }
+
+        // 3. Auditor reselection with full SelectionProvenance re-binds all default lenses as
+        // complete (backend_id, model, effort) triples from the new Auditor provenance.
+        let mut reselected_prov = initial_auditor_prov.clone();
+        reselected_prov.normalized_input.debug_override = None;
+        reselected_prov
+            .normalized_input
+            .constraints
+            .allowed_runtimes = BTreeSet::from(["claude-code".to_string()]);
+        let template = reselected_prov
+            .candidate_set
+            .first()
+            .cloned()
+            .context("provenance candidate template")?;
+        let mut primary_candidate = template.clone();
+        primary_candidate.candidate.runtime = "claude-code".to_string();
+        primary_candidate.candidate.model = "claude-opus-4-6".to_string();
+        primary_candidate.candidate.effort = crate::selection::ReasoningEffort::High;
+        primary_candidate.eligible = true;
+        if let Some(score) = primary_candidate.score.as_mut() {
+            score.total_score_microunits = 1_500;
+        }
+        let mut secondary_candidate = template;
+        secondary_candidate.candidate.runtime = "claude-code".to_string();
+        secondary_candidate.candidate.model = "claude-sonnet-4-6".to_string();
+        secondary_candidate.candidate.effort = crate::selection::ReasoningEffort::Medium;
+        secondary_candidate.eligible = true;
+        if let Some(score) = secondary_candidate.score.as_mut() {
+            score.total_score_microunits = 900;
+        }
+        reselected_prov.candidate_set = vec![primary_candidate, secondary_candidate];
+        if let Some(choice) = reselected_prov.choice.as_mut() {
+            choice.candidate.runtime = "claude-code".to_string();
+            choice.candidate.model = "claude-opus-4-6".to_string();
+            choice.candidate.effort = crate::selection::ReasoningEffort::High;
+        }
+        let mut rebound_policy = AssignmentBudgetPolicy {
+            initial_selector_decisions: vec![initial_auditor_event.clone()],
+            ..Default::default()
+        };
+        rebound_policy.set_selector_binding_for_test(
+            AgentRole::Auditor,
+            SupervisorRuntime::ClaudeCode,
+            make_role_selection("claude-opus-4-6", "high"),
+        );
+        rebound_policy.set_reselected_auditor_provenance_for_test(reselected_prov);
+        let rebound = rebound_policy.apply(&plan);
+        assert_eq!(rebound.review_lenses[0].backend.backend_id(), "automatic");
+        assert_eq!(rebound.review_lenses[0].backend.model(), "claude-opus-4-6");
+        assert_eq!(
+            rebound.review_lenses[0].backend.reasoning_effort(),
+            Some("high")
+        );
+        assert_eq!(rebound.review_lenses[1].backend.backend_id(), "automatic");
+        assert_eq!(
+            rebound.review_lenses[1].backend.model(),
+            "claude-sonnet-4-6"
+        );
+        assert_eq!(
+            rebound.review_lenses[1].backend.reasoning_effort(),
+            Some("medium")
+        );
+        assert_eq!(rebound.review_lenses[2].backend.backend_id(), "automatic");
+        assert_eq!(
+            rebound.review_lenses[2].backend.model(),
+            "claude-sonnet-4-6"
+        );
+
+        // 4. Custom user-authored non-default lenses are preserved untouched even if a custom
+        // cross-runtime lens happens to share the initial Auditor's (model, effort).
+        let mut custom_plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Custom non-default lens reselection test",
+            "assignments": [{
+                "id": "impl-1",
+                "phase": "execution",
+                "task": "Implement change",
+                "assigned_paths": ["src/lib.rs"]
+            }]
+        }))?;
+        custom_plan.role_models.insert(
+            AgentRole::Auditor,
+            make_role_selection("shared-model", "high"),
+        );
+        custom_plan.review_lenses = vec![
+            ReviewLensConfig {
+                id: "custom-claude-lens".to_string(),
+                backend: ReviewLensBackendConfig::Model {
+                    backend_id: "claude-code".to_string(),
+                    model: "shared-model".to_string(),
+                    model_provider: None,
+                    reasoning_effort: Some("high".to_string()),
+                },
+                information_scope: ReviewInformationScope::DiffOnly,
+            },
+            ReviewLensConfig {
+                id: "custom-fixed-lens".to_string(),
+                backend: ReviewLensBackendConfig::Model {
+                    backend_id: "custom-provider".to_string(),
+                    model: "fixed-auditor".to_string(),
+                    model_provider: None,
+                    reasoning_effort: Some("medium".to_string()),
+                },
+                information_scope: ReviewInformationScope::OutputReportOnly,
+            },
+        ];
+        let mut custom_policy = AssignmentBudgetPolicy {
+            initial_selector_decisions: vec![initial_auditor_event],
+            ..Default::default()
+        };
+        custom_policy.set_selector_binding_for_test(
+            AgentRole::Auditor,
+            SupervisorRuntime::Codex,
+            make_role_selection("gpt-5.4", "xhigh"),
+        );
+        let custom_effective = custom_policy.apply(&custom_plan);
+        assert_eq!(custom_effective.review_lenses, custom_plan.review_lenses);
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_budget_headroom_resolves_cross_runtime_lens_pricing_from_backend_id() -> Result<()> {
+        let mut plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Cross-runtime lens cost estimation test",
+            "model_pricing": {
+                "codex-o1": {
+                    "input_usd_per_million_tokens": 10.0,
+                    "output_usd_per_million_tokens": 20.0
+                },
+                "codex-auditor": {
+                    "input_usd_per_million_tokens": 5.0,
+                    "output_usd_per_million_tokens": 10.0
+                },
+                "codex-secondary": {
+                    "input_usd_per_million_tokens": 2.0,
+                    "output_usd_per_million_tokens": 5.0
+                }
+            },
+            "review_lenses": [
+                {
+                    "id": "parent-acceptance",
+                    "backend": {
+                        "kind": "model",
+                        "backend_id": "codex-cli",
+                        "model": "codex-auditor",
+                        "reasoning_effort": "xhigh"
+                    },
+                    "information_scope": "full_child_transcript"
+                },
+                {
+                    "id": "diff-only",
+                    "backend": {
+                        "kind": "model",
+                        "backend_id": "automatic",
+                        "model": "codex-secondary",
+                        "reasoning_effort": "high"
+                    },
+                    "information_scope": "diff_only"
+                }
+            ],
+            "assignments": [
+                {
+                    "id": "o1-initial",
+                    "phase": "execution",
+                    "task": "Initial",
+                    "assigned_paths": ["src/core.rs"]
+                }
+            ]
+        }))?;
+        let budget_config = SupervisorBudgetConfig {
+            limits: crate::supervise_budget::RunBudgetLimits {
+                hard_cost_usd: Some(0.50),
+                ..Default::default()
+            },
+            role_token_reservations: BTreeMap::from([
+                (AgentRole::ChildOrchestrator, 10_000),
+                (AgentRole::Auditor, 10_000),
+            ]),
+            ..Default::default()
+        };
+        let mut ledger = RunBudgetLedger::new(budget_config.limits)?;
+        super::operator_pricing::synthetic_ledger(&plan, &mut ledger);
+
+        let base_prov =
+            crate::supervise::scheduler::selection_policy_tests::automatic_provenance()?;
+        let make_sel = |role: AgentRole, rt: &str, model: &str| {
+            let mut prov = base_prov.clone();
+            if let Some(choice) = prov.choice.as_mut() {
+                choice.candidate.runtime = rt.to_string();
+                choice.candidate.model = model.to_string();
+            }
+            SupervisorSelectionEvent {
+                assignment_id: None,
+                parent_assignment_id: None,
+                attempt: 0,
+                role,
+                primary_cause: SupervisorSelectionEventCause::Initial,
+                provenance: prov,
+            }
+        };
+        let initial_sel = vec![
+            make_sel(AgentRole::ChildOrchestrator, "codex", "codex-o1"),
+            make_sel(AgentRole::Auditor, "codex", "codex-auditor"),
+        ];
+
+        // Primary runtime is ClaudeCode (no Claude pricing scope), while the lenses target
+        // Codex via explicit backend_id="codex-cli" and "automatic" (falling back to the
+        // Auditor's selected runtime Codex). Per-O1 cost = $0.20 + $0.10 + $0.05 = $0.35.
+        let headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+            &ledger,
+            &budget_config,
+            &plan,
+            SupervisorRuntime::ClaudeCode,
+            &[],
+            &initial_sel,
+        );
+        let estimated = headroom
+            .per_o1_estimated_cost_usd
+            .context("cross-runtime lens cost estimate must resolve via lens backend_id")?;
+        assert!((estimated - 0.35).abs() < 1e-9, "got {estimated}");
+        assert!(headroom.allows_wave(1));
+        assert!(!headroom.allows_wave(2));
+
+        // Conversely, a lens explicitly targeting claude-code on a Codex primary run must
+        // look up ClaudeCode pricing (not falsely reuse Codex pricing) and fail closed when
+        // ClaudeCode has no pricing scope.
+        plan.review_lenses[0].backend = ReviewLensBackendConfig::Model {
+            backend_id: "claude-code".to_string(),
+            model: "codex-auditor".to_string(),
+            model_provider: None,
+            reasoning_effort: Some("high".to_string()),
+        };
+        let missing_claude_headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+            &ledger,
+            &budget_config,
+            &plan,
+            SupervisorRuntime::Codex,
+            &[],
+            &initial_sel,
+        );
+        assert!(
+            missing_claude_headroom.per_o1_estimated_cost_usd.is_none(),
+            "claude-code lens must look up ClaudeCode pricing rather than primary Codex pricing"
+        );
+        assert!(!missing_claude_headroom.allows_wave(1));
+        Ok(())
+    }
+
+    #[test]
+    fn intra_run_field_guide_propagates_across_waves_without_finalization_duplicates() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().to_path_buf();
+        git2::Repository::init(&repo)?;
+        let plan: SupervisorPlan = serde_json::from_value(json!({
+            "version": 1,
+            "goal": "Propagate accepted field guide entries from Wave 1 to Wave 2",
+            "assignments": [
+                {
+                    "id": "wave1-parent",
+                    "phase": "execution",
+                    "task": "Discover build cache behavior",
+                    "assigned_paths": ["src/wave1.rs"]
+                },
+                {
+                    "id": "wave2-dependent",
+                    "phase": "execution",
+                    "task": "Use Wave 1 finding without rediscovery",
+                    "depends_on": ["wave1-parent"],
+                    "assigned_paths": ["src/wave2.rs"]
+                }
+            ]
+        }))?;
+        let run_id = RunId::new("intra-run-field-guide-prop")?;
+        let store = FieldGuideStore::open(&repo, FieldGuideLimits::default())?;
+        let initial_prompt = SupervisorFieldGuidePrompt::from_store(&store)?;
+        assert_eq!(initial_prompt.entry_count, 0);
+
+        let mut writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "intra-run-field-guide-test",
+        )?;
+        let mut journal = initialize_orchestration_event_journal(&repo, &run_id, None);
+        let mut kpis = AutonomyKpiCollector::default();
+        let mut progress = SchedulerProgress::new(plan.assignments.len(), 2);
+        progress.install_field_guide(Some(store.clone()), initial_prompt.clone());
+
+        let make_audited_report = |assignment: &OrchestratorAssignment,
+                                   finding: &str,
+                                   context: &str| {
+            let mut report = super::tests::injected_child_report(assignment);
+            report.field_guide_entries.push(FieldGuideEntrySuggestion {
+                finding: finding.to_string(),
+                context: context.to_string(),
+            });
+            report.audit_reports.push(AuditorReport {
+                escalation_proposals: Vec::new(),
+                id: review_lens_auditor_id(assignment, 0),
+                role: AgentRole::Auditor,
+                reviewed_worker_ids: required_auditor_prompt_subject_ids(assignment, &report),
+                reviewed_paths: required_auditor_review_paths(assignment, &report),
+                commands_run: Vec::new(),
+                environment_failures: Vec::new(),
+                validation_results: vec![ValidationResult {
+                    name: "parent auditor validation".to_string(),
+                    status: ReviewStatus::Succeeded,
+                    command: Vec::new(),
+                    message: None,
+                }],
+                findings: Vec::new(),
+                rejection_kind: None,
+                no_further_delegation: Some(true),
+                read_only: true,
+                accepted: true,
+                rejected: false,
+                status: ReviewStatus::Succeeded,
+                remaining_risk: "none".to_string(),
+                next_safe_action: "review".to_string(),
+            });
+            let output_report =
+                serde_json::to_string(&report).expect("serialize test orchestrator report");
+            let sources = ReviewLensRequestSources {
+                child_transcript: "bounded transcript",
+                diff: "bounded diff",
+                output_report: &output_report,
+            };
+            let coverage = supervisor_review_coverage_requirement(assignment, &report);
+            let requests = plan
+                .review_lenses
+                .iter()
+                .map(|lens| build_review_lens_request(lens, sources).expect("build lens request"))
+                .collect::<Vec<_>>();
+            let verdicts = plan
+                .review_lenses
+                .iter()
+                .zip(&requests)
+                .map(|(lens, request)| {
+                    ReviewLensVerdict::for_lens(
+                        lens,
+                        request.request_binding.clone(),
+                        ReviewLensVerdictStatus::Accept,
+                        ReviewLensCoverage {
+                            worker_ids: coverage.worker_ids.clone(),
+                            paths: coverage.paths.clone(),
+                        },
+                        vec![(
+                            ReviewLensEvidenceKind::ModelReview,
+                            format!("verified {}", lens.id),
+                        )],
+                    )
+                    .expect("build verdict")
+                })
+                .collect::<Vec<_>>();
+            report.review_lens_aggregate = Some(
+                aggregate_review_lenses_against_requests(
+                    &plan.review_lenses,
+                    &requests,
+                    plan.review_aggregation_policy,
+                    coverage,
+                    verdicts,
+                )
+                .expect("aggregate review lenses"),
+            );
+            report
+        };
+
+        let wave1_report = make_audited_report(
+            &plan.assignments[0],
+            "Cargo target cache requires offline locked mode",
+            "topic:build-cache",
+        );
+        let wave2_report = make_audited_report(
+            &plan.assignments[1],
+            "Wave 2 confirmed offline build passes",
+            "wave2 verification",
+        );
+
+        {
+            let shared_artifacts = Mutex::new(SharedSupervisorArtifacts {
+                writer: &mut writer,
+                journal: &mut journal,
+                autonomy_kpis: &mut kpis,
+                checkpoint: None,
+            });
+            propagate_completed_assignment_field_guide_core(
+                &plan,
+                &run_id,
+                &shared_artifacts,
+                &mut progress,
+                true,
+                Some(&wave1_report),
+            );
+        }
+        assert!(!progress.field_guide_mutation_failed);
+        assert!(progress
+            .field_guide_propagation
+            .contains_assignment("wave1-parent"));
+
+        // Wave 2 receives the refreshed SupervisorFieldGuidePrompt containing Wave 1's finding.
+        let wave2_prompt = progress.active_field_guide(&initial_prompt).clone();
+        assert_eq!(wave2_prompt.entry_count, 1);
+        assert_ne!(wave2_prompt.prompt_sha256(), initial_prompt.prompt_sha256());
+        assert!(wave2_prompt
+            .section
+            .contains("Cargo target cache requires offline locked mode"));
+        assert!(wave2_prompt.section.contains("topic:build-cache"));
+
+        // End-of-run finalization appends only Wave 2 and never duplicates Wave 1.
+        let final_appended = append_accepted_field_guide_drafts_incremental(
+            &plan,
+            &[wave1_report, wave2_report],
+            &mut progress.field_guide_propagation,
+            &run_id,
+            Some(&store),
+            &mut journal,
+            &mut writer,
+        )?;
+        assert_eq!(final_appended, 1);
+
+        let snapshot = store.snapshot()?;
+        assert_eq!(snapshot.entries().len(), 2);
+        assert_eq!(
+            snapshot.entries()[0].finding(),
+            "Cargo target cache requires offline locked mode"
+        );
+        assert_eq!(
+            snapshot.entries()[1].finding(),
+            "Wave 2 confirmed offline build passes"
+        );
+
+        // Journal contains the intra-run PromptInjectionEvidence refresh with deterministic digest.
+        let journal_text = std::fs::read_to_string(
+            writer
+                .run_dir()
+                .join(crate::orchestration_event::ORCHESTRATION_EVENT_PATH),
+        )?;
+        let events: Vec<crate::orchestration_event::OrchestrationEvent> = journal_text
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?;
+        let refresh_event = events
+            .iter()
+            .find(|event| {
+                event.kind == OrchestrationEventKind::Journal
+                    && event.payload["field_guide_event_kind"]
+                        == json!(FieldGuideEventKind::PromptInjectionEvidence)
+                    && event.payload["phase"] == "intra_run_refresh"
+            })
+            .context("missing intra-run PromptInjectionEvidence event")?;
+        assert_eq!(
+            refresh_event.payload["prompt_sha256"],
+            json!(wave2_prompt.prompt_sha256())
+        );
+        assert_eq!(refresh_event.payload["entry_count"], json!(1));
+        assert_eq!(
+            refresh_event.payload["line_count"],
+            json!(wave2_prompt.line_count)
+        );
+        assert_eq!(
+            refresh_event.payload["rendered_bytes"],
+            json!(wave2_prompt.rendered_bytes)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn field_guide_propagation_state_tracks_appended_waves_and_prompt_sha256_is_deterministic(
+    ) -> Result<()> {
+        let plan: SupervisorPlan = serde_json::from_value(json!({
+            "version": 1,
+            "goal": "Track intra-run field guide propagation state without duplicates",
+            "assignments": [
+                {
+                    "id": "wave1-parent",
+                    "phase": "execution",
+                    "task": "Wave 1",
+                    "assigned_paths": ["src/wave1.rs"]
+                },
+                {
+                    "id": "wave2-dependent",
+                    "phase": "execution",
+                    "task": "Wave 2",
+                    "depends_on": ["wave1-parent"],
+                    "assigned_paths": ["src/wave2.rs"]
+                }
+            ]
+        }))?;
+        let make_audited_report =
+            |assignment: &OrchestratorAssignment, finding: &str, context: &str| {
+                let mut report = super::tests::injected_child_report(assignment);
+                report.field_guide_entries.push(FieldGuideEntrySuggestion {
+                    finding: finding.to_string(),
+                    context: context.to_string(),
+                });
+                report.audit_reports.push(AuditorReport {
+                    escalation_proposals: Vec::new(),
+                    id: review_lens_auditor_id(assignment, 0),
+                    role: AgentRole::Auditor,
+                    reviewed_worker_ids: required_auditor_prompt_subject_ids(assignment, &report),
+                    reviewed_paths: required_auditor_review_paths(assignment, &report),
+                    commands_run: Vec::new(),
+                    environment_failures: Vec::new(),
+                    validation_results: vec![ValidationResult {
+                        name: "parent auditor validation".to_string(),
+                        status: ReviewStatus::Succeeded,
+                        command: Vec::new(),
+                        message: None,
+                    }],
+                    findings: Vec::new(),
+                    rejection_kind: None,
+                    no_further_delegation: Some(true),
+                    read_only: true,
+                    accepted: true,
+                    rejected: false,
+                    status: ReviewStatus::Succeeded,
+                    remaining_risk: "none".to_string(),
+                    next_safe_action: "review".to_string(),
+                });
+                let output_report =
+                    serde_json::to_string(&report).expect("serialize test orchestrator report");
+                let sources = ReviewLensRequestSources {
+                    child_transcript: "bounded transcript",
+                    diff: "bounded diff",
+                    output_report: &output_report,
+                };
+                let coverage = supervisor_review_coverage_requirement(assignment, &report);
+                let requests = plan
+                    .review_lenses
+                    .iter()
+                    .map(|lens| build_review_lens_request(lens, sources).expect("lens request"))
+                    .collect::<Vec<_>>();
+                let verdicts = plan
+                    .review_lenses
+                    .iter()
+                    .zip(&requests)
+                    .map(|(lens, request)| {
+                        ReviewLensVerdict::for_lens(
+                            lens,
+                            request.request_binding.clone(),
+                            ReviewLensVerdictStatus::Accept,
+                            ReviewLensCoverage {
+                                worker_ids: coverage.worker_ids.clone(),
+                                paths: coverage.paths.clone(),
+                            },
+                            vec![(
+                                ReviewLensEvidenceKind::ModelReview,
+                                format!("verified {}", lens.id),
+                            )],
+                        )
+                        .expect("verdict")
+                    })
+                    .collect::<Vec<_>>();
+                report.review_lens_aggregate = Some(
+                    aggregate_review_lenses_against_requests(
+                        &plan.review_lenses,
+                        &requests,
+                        plan.review_aggregation_policy,
+                        coverage,
+                        verdicts,
+                    )
+                    .expect("aggregate"),
+                );
+                report
+            };
+
+        let wave1_report = make_audited_report(
+            &plan.assignments[0],
+            "Wave 1 verified lockfile behavior",
+            "topic:lockfile",
+        );
+        let wave2_report = make_audited_report(
+            &plan.assignments[1],
+            "Wave 2 applied Wave 1 finding",
+            "wave2-context",
+        );
+
+        let mut propagation = RunFieldGuidePropagationState::default();
+        propagation.restore_prior_assignment(&plan.assignments[0], &wave1_report)?;
+        assert!(propagation.contains_assignment("wave1-parent"));
+        assert!(!propagation.contains_assignment("wave2-dependent"));
+        assert_eq!(propagation.appended_entry_count(), 1);
+        assert_eq!(
+            propagation.appended_bytes(),
+            "Wave 1 verified lockfile behavior".len() + "topic:lockfile".len()
+        );
+
+        let empty_prompt = SupervisorFieldGuidePrompt::empty()?;
+        let rendered_wave1 = format!(
+            "{FIELD_GUIDE_PROMPT_HEADER}\nMARS_FIELD_GUIDE_ENTRY_V1|finding_utf8_hex={}|context_utf8_hex={}|date=2026-07-26|source_run=intra-run-prop",
+            crate::field_guide::encode_utf8_lower_hex("Wave 1 verified lockfile behavior"),
+            crate::field_guide::encode_utf8_lower_hex("topic:lockfile")
+        );
+        let mut nonce_1 = || Ok("a".repeat(64));
+        let mut nonce_2 = || Ok("b".repeat(64));
+        let prompt_a = SupervisorFieldGuidePrompt::from_rendered_with_nonce_source(
+            &rendered_wave1,
+            &mut nonce_1,
+        )?;
+        let prompt_b = SupervisorFieldGuidePrompt::from_rendered_with_nonce_source(
+            &rendered_wave1,
+            &mut nonce_2,
+        )?;
+        assert_ne!(
+            prompt_a.section, prompt_b.section,
+            "different framing nonces must produce distinct framed prompt sections"
+        );
+        assert_eq!(
+            prompt_a.prompt_sha256(),
+            prompt_b.prompt_sha256(),
+            "prompt_sha256 must be reproducible and independent of random framing nonces"
+        );
+        assert_eq!(prompt_a.prompt_sha256().len(), 64);
+        assert_ne!(prompt_a.prompt_sha256(), empty_prompt.prompt_sha256());
+
+        // Injection payload includes the exact nonce-free prompt_sha256.
+        let injection_payload =
+            field_guide_injection_payload(SupervisePromptRole::O1ChildOrchestrator, &prompt_a, 1);
+        assert_eq!(
+            injection_payload["prompt_sha256"],
+            json!(prompt_a.prompt_sha256())
+        );
+
+        let mut progress = SchedulerProgress::new(plan.assignments.len(), 2);
+        progress.install_field_guide(None, prompt_a.clone());
+        assert_eq!(
+            progress.active_field_guide(&empty_prompt).prompt_sha256(),
+            prompt_a.prompt_sha256()
+        );
+
+        let all_drafts =
+            accepted_field_guide_drafts(&plan, &[wave1_report.clone(), wave2_report.clone()])?;
+        assert_eq!(all_drafts.len(), 2);
+        let (remaining_drafts, covered, _) = accepted_field_guide_drafts_for_state(
+            &plan,
+            &[wave1_report, wave2_report],
+            &propagation,
+        )?;
+        assert_eq!(remaining_drafts.len(), 1);
+        assert_eq!(
+            remaining_drafts[0].draft.finding(),
+            "Wave 2 applied Wave 1 finding"
+        );
+        assert!(covered.contains("wave2-dependent"));
+        assert!(!covered.contains("wave1-parent"));
+        Ok(())
+    }
+
+    #[test]
+    fn intra_run_field_guide_prompt_sha256_is_nonce_independent() -> Result<()> {
+        let rendered = format!(
+            "{FIELD_GUIDE_PROMPT_HEADER}\nMARS_FIELD_GUIDE_ENTRY_V1|finding_utf8_hex={}|context_utf8_hex={}|date=2026-07-26|source_run=nonce-test-run",
+            crate::field_guide::encode_utf8_lower_hex(
+                "Nonce-free digest remains stable across renders"
+            ),
+            crate::field_guide::encode_utf8_lower_hex("topic:digest-reproducibility")
+        );
+        let mut nonce_a = || Ok("a".repeat(64));
+        let mut nonce_b = || Ok("b".repeat(64));
+        let rendered_a =
+            SupervisorFieldGuidePrompt::from_rendered_with_nonce_source(&rendered, &mut nonce_a)?;
+        let rendered_b =
+            SupervisorFieldGuidePrompt::from_rendered_with_nonce_source(&rendered, &mut nonce_b)?;
+
+        assert_ne!(
+            rendered_a.section, rendered_b.section,
+            "different framing nonces must produce distinct framed prompt sections"
+        );
+        assert_eq!(
+            rendered_a.prompt_sha256(),
+            rendered_b.prompt_sha256(),
+            "same selected entries rendered with different nonces must have identical prompt_sha256"
+        );
+        assert_eq!(rendered_a.prompt_sha256().len(), 64);
+
+        let payload_a =
+            field_guide_injection_payload(SupervisePromptRole::TerminalWorker, &rendered_a, 1);
+        let payload_b =
+            field_guide_injection_payload(SupervisePromptRole::TerminalWorker, &rendered_b, 1);
+        assert_eq!(payload_a["prompt_sha256"], payload_b["prompt_sha256"]);
+        assert_eq!(
+            payload_a["prompt_sha256"],
+            json!(rendered_a.prompt_sha256())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn intra_run_field_guide_store_prompt_sha256_is_nonce_independent() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        let repo = git2::Repository::init(&repo_path)?;
+        std::fs::write(repo_path.join("README.md"), "# Field Guide Nonce Test\n")?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("README.md"))?;
+        index.write()?;
+        let tree_id = index.write_tree()?;
+        let tree = repo.find_tree(tree_id)?;
+        let sig = git2::Signature::now("mars test", "mars-test@example.invalid")?;
+        repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])?;
+        drop(tree);
+        drop(repo);
+
+        let store = FieldGuideStore::open(&repo_path, FieldGuideLimits::default())?;
+        store.append(
+            FieldGuideDraft::new(
+                "Nonce-free digest remains stable across renders",
+                "topic:digest-reproducibility",
+            )?,
+            ParentFieldGuideProvenance::new("2026-07-26", "nonce-test-run")?,
+        )?;
+
+        let mut nonce_a = || Ok("a".repeat(64));
+        let mut nonce_b = || Ok("b".repeat(64));
+        let rendered_a =
+            SupervisorFieldGuidePrompt::from_store_with_nonce_source(&store, &mut nonce_a)?;
+        let rendered_b =
+            SupervisorFieldGuidePrompt::from_store_with_nonce_source(&store, &mut nonce_b)?;
+
+        assert_ne!(
+            rendered_a.section, rendered_b.section,
+            "different framing nonces must produce distinct framed prompt sections"
+        );
+        assert_eq!(
+            rendered_a.prompt_sha256(),
+            rendered_b.prompt_sha256(),
+            "same FieldGuideStore rendered with different nonces must have identical prompt_sha256"
+        );
+        assert_eq!(rendered_a.prompt_sha256().len(), 64);
+
+        let payload_a =
+            field_guide_injection_payload(SupervisePromptRole::TerminalWorker, &rendered_a, 1);
+        let payload_b =
+            field_guide_injection_payload(SupervisePromptRole::TerminalWorker, &rendered_b, 1);
+        assert_eq!(payload_a["prompt_sha256"], payload_b["prompt_sha256"]);
+        assert_eq!(
+            payload_a["prompt_sha256"],
+            json!(rendered_a.prompt_sha256())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn field_guide_propagation_state_preserves_resume_entry_and_byte_bounds() -> Result<()> {
+        let plan: SupervisorPlan = serde_json::from_value(json!({
+            "version": 1,
+            "goal": "Verify resume preserves field-guide run entry and byte counters",
+            "assignments": [
+                {
+                    "id": "wave1-prior",
+                    "phase": "execution",
+                    "task": "Prior wave before pause",
+                    "assigned_paths": ["src/a.rs"]
+                },
+                {
+                    "id": "wave2-resumed",
+                    "phase": "execution",
+                    "task": "Resumed wave after pause",
+                    "depends_on": ["wave1-prior"],
+                    "assigned_paths": ["src/b.rs"]
+                }
+            ]
+        }))?;
+        let make_audited =
+            |assignment: &OrchestratorAssignment, suggestions: Vec<FieldGuideEntrySuggestion>| {
+                let mut report = super::tests::injected_child_report(assignment);
+                report.field_guide_entries = suggestions;
+                report.audit_reports.push(AuditorReport {
+                    escalation_proposals: Vec::new(),
+                    id: review_lens_auditor_id(assignment, 0),
+                    role: AgentRole::Auditor,
+                    reviewed_worker_ids: required_auditor_prompt_subject_ids(assignment, &report),
+                    reviewed_paths: required_auditor_review_paths(assignment, &report),
+                    commands_run: Vec::new(),
+                    environment_failures: Vec::new(),
+                    validation_results: vec![ValidationResult {
+                        name: "parent auditor validation".to_string(),
+                        status: ReviewStatus::Succeeded,
+                        command: Vec::new(),
+                        message: None,
+                    }],
+                    findings: Vec::new(),
+                    rejection_kind: None,
+                    no_further_delegation: Some(true),
+                    read_only: true,
+                    accepted: true,
+                    rejected: false,
+                    status: ReviewStatus::Succeeded,
+                    remaining_risk: "none".to_string(),
+                    next_safe_action: "review".to_string(),
+                });
+                let output_report = serde_json::to_string(&report).expect("serialize report");
+                let sources = ReviewLensRequestSources {
+                    child_transcript: "bounded",
+                    diff: "bounded",
+                    output_report: &output_report,
+                };
+                let coverage = supervisor_review_coverage_requirement(assignment, &report);
+                let requests = plan
+                    .review_lenses
+                    .iter()
+                    .map(|lens| build_review_lens_request(lens, sources).expect("lens request"))
+                    .collect::<Vec<_>>();
+                let verdicts = plan
+                    .review_lenses
+                    .iter()
+                    .zip(&requests)
+                    .map(|(lens, request)| {
+                        ReviewLensVerdict::for_lens(
+                            lens,
+                            request.request_binding.clone(),
+                            ReviewLensVerdictStatus::Accept,
+                            ReviewLensCoverage {
+                                worker_ids: coverage.worker_ids.clone(),
+                                paths: coverage.paths.clone(),
+                            },
+                            vec![(ReviewLensEvidenceKind::ModelReview, "ok".to_string())],
+                        )
+                        .expect("verdict")
+                    })
+                    .collect::<Vec<_>>();
+                report.review_lens_aggregate = Some(
+                    aggregate_review_lenses_against_requests(
+                        &plan.review_lenses,
+                        &requests,
+                        plan.review_aggregation_policy,
+                        coverage,
+                        verdicts,
+                    )
+                    .expect("aggregate"),
+                );
+                report
+            };
+
+        // 1. Entry-count cap preserved across resume: Wave 1 consumed MAX_FIELD_GUIDE_ENTRIES_PER_RUN - 1 entries.
+        let prior_entries: Vec<FieldGuideEntrySuggestion> = (0..MAX_FIELD_GUIDE_ENTRIES_PER_RUN
+            - 1)
+            .map(|idx| FieldGuideEntrySuggestion {
+                finding: format!("prior finding {idx}"),
+                context: format!("ctx-{idx}"),
+            })
+            .collect();
+        let expected_prior_bytes: usize = prior_entries
+            .iter()
+            .map(|s| s.finding.len() + s.context.len())
+            .sum();
+        let wave1_report = make_audited(&plan.assignments[0], prior_entries);
+        let mut restored = RunFieldGuidePropagationState::default();
+        restored.restore_prior_assignment(&plan.assignments[0], &wave1_report)?;
+        assert_eq!(
+            restored.appended_entry_count(),
+            MAX_FIELD_GUIDE_ENTRIES_PER_RUN - 1
+        );
+        assert_eq!(restored.appended_bytes(), expected_prior_bytes);
+
+        // One more entry in Wave 2 fits exactly at the run cap.
+        let wave2_fits = make_audited(
+            &plan.assignments[1],
+            vec![FieldGuideEntrySuggestion {
+                finding: "final allowed".to_string(),
+                context: "ctx-final".to_string(),
+            }],
+        );
+        let (drafts, _, _) = accepted_field_guide_drafts_for_state(
+            &plan,
+            &[wave1_report.clone(), wave2_fits],
+            &restored,
+        )?;
+        assert_eq!(drafts.len(), 1);
+
+        // Two entries in Wave 2 exceed MAX_FIELD_GUIDE_ENTRIES_PER_RUN because Wave 1's count was preserved!
+        let wave2_overflow = make_audited(
+            &plan.assignments[1],
+            vec![
+                FieldGuideEntrySuggestion {
+                    finding: "entry-a".to_string(),
+                    context: "ctx-a".to_string(),
+                },
+                FieldGuideEntrySuggestion {
+                    finding: "entry-b".to_string(),
+                    context: "ctx-b".to_string(),
+                },
+            ],
+        );
+        let err = match accepted_field_guide_drafts_for_state(
+            &plan,
+            &[wave1_report, wave2_overflow],
+            &restored,
+        ) {
+            Err(err) => err,
+            Ok(_) => bail!("resumed wave must enforce preserved run-scoped entry cap"),
+        };
+        assert!(err.to_string().contains("item run bound"));
+
+        // 2. Byte cap preserved across resume (MAX_FIELD_GUIDE_RUN_BYTES = 64 KiB).
+        let heavy_entries: Vec<FieldGuideEntrySuggestion> = (0..16)
+            .map(|idx| FieldGuideEntrySuggestion {
+                finding: "f".repeat(2000),
+                context: format!("c{idx:02}{}", "x".repeat(2000)),
+            })
+            .collect();
+        let heavy_wave1 = make_audited(&plan.assignments[0], heavy_entries);
+        let mut byte_restored = RunFieldGuidePropagationState::default();
+        byte_restored.restore_prior_assignment(&plan.assignments[0], &heavy_wave1)?;
+        assert!(byte_restored.appended_bytes() > 64_000);
+        let wave2_byte_overflow = make_audited(
+            &plan.assignments[1],
+            vec![FieldGuideEntrySuggestion {
+                finding: "y".repeat(2000),
+                context: "z".repeat(2000),
+            }],
+        );
+        let byte_err = match accepted_field_guide_drafts_for_state(
+            &plan,
+            &[heavy_wave1, wave2_byte_overflow],
+            &byte_restored,
+        ) {
+            Err(err) => err,
+            Ok(_) => bail!("resumed wave must enforce preserved run-scoped byte cap"),
+        };
+        assert!(byte_err.to_string().contains("byte run bound"));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn field_guide_propagation_state_retry_refreshes_snapshot_and_updates_digest() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        git2::Repository::init(&repo_path)?;
+
+        let store = FieldGuideStore::open(&repo_path, FieldGuideLimits::default())?;
+        let initial_prompt = SupervisorFieldGuidePrompt::from_store(&store)?;
+        assert_eq!(initial_prompt.entry_count, 0);
+
+        // Attempt 1 uses the initial snapshot without re-reading disk.
+        let attempt_1 = super::assignment_execution::resolve_attempt_field_guide(
+            &repo_path,
+            &[PathBuf::from("crates/mars/src/messaging.rs")],
+            &initial_prompt,
+            1,
+        )?;
+        assert_eq!(attempt_1.prompt_sha256(), initial_prompt.prompt_sha256());
+
+        // While assignment is running attempt 1, a sibling completes and appends a finding.
+        store.append(
+            FieldGuideDraft::new(
+                "Sibling discovered lock ordering in crates/mars/src/messaging.rs",
+                "path:crates/mars/src/messaging.rs",
+            )?,
+            ParentFieldGuideProvenance::new("2026-07-26", "retry-refresh-run")?,
+        )?;
+
+        // Attempt 2 (retry) refreshes from the authenticated store, observes the sibling
+        // finding, and records a new deterministic prompt_sha256.
+        let attempt_2 = super::assignment_execution::resolve_attempt_field_guide(
+            &repo_path,
+            &[PathBuf::from("crates/mars/src/messaging.rs")],
+            &initial_prompt,
+            2,
+        )?;
+        assert_eq!(attempt_2.entry_count, 1);
+        assert_ne!(attempt_2.prompt_sha256(), initial_prompt.prompt_sha256());
+        assert!(attempt_2
+            .section
+            .contains("Sibling discovered lock ordering in crates/mars/src/messaging.rs"));
+
+        let payload_1 =
+            field_guide_injection_payload(SupervisePromptRole::O1ChildOrchestrator, &attempt_1, 1);
+        let payload_2 =
+            field_guide_injection_payload(SupervisePromptRole::O1ChildOrchestrator, &attempt_2, 2);
+        assert_ne!(payload_1["prompt_sha256"], payload_2["prompt_sha256"]);
+        assert_eq!(payload_2["attempt"], json!(2));
+
+        // Path-scoped active prompt helper prioritizes assigned paths cleanly.
+        let mut progress = SchedulerProgress::new(1, 1);
+        progress.install_field_guide(Some(store), initial_prompt.clone());
+        let scoped = progress.active_field_guide_for_paths(
+            &initial_prompt,
+            &[PathBuf::from("crates/mars/src/messaging.rs")],
+        )?;
+        assert_eq!(scoped.prompt_sha256(), attempt_2.prompt_sha256());
+        Ok(())
+    }
+
+    #[test]
+    fn field_guide_propagation_state_retry_helper_preserves_base_when_store_absent() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        git2::Repository::init(&repo_path)?;
+
+        let rendered = format!(
+            "{FIELD_GUIDE_PROMPT_HEADER}\nMARS_FIELD_GUIDE_ENTRY_V1|finding_utf8_hex={}|context_utf8_hex={}|date=2026-07-26|source_run=retry-absent-store",
+            crate::field_guide::encode_utf8_lower_hex("Baseline finding"),
+            crate::field_guide::encode_utf8_lower_hex("path:crates/mars/src/messaging.rs")
+        );
+        let base = SupervisorFieldGuidePrompt::from_rendered(&rendered)?;
+        let retry_prompt = super::assignment_execution::resolve_attempt_field_guide(
+            &repo_path,
+            &[PathBuf::from("crates/mars/src/messaging.rs")],
+            &base,
+            2,
+        )?;
+        assert_eq!(retry_prompt.prompt_sha256(), base.prompt_sha256());
+        let mut progress = SchedulerProgress::new(1, 1);
+        progress.install_field_guide(None, base.clone());
+        let active = progress.active_field_guide_for_paths(
+            &base,
+            &[PathBuf::from("crates/mars/src/messaging.rs")],
+        )?;
+        assert_eq!(active.prompt_sha256(), base.prompt_sha256());
+        Ok(())
     }
 }
 

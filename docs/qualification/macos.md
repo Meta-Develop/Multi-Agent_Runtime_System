@@ -1108,9 +1108,11 @@ stay on the host. The relay holds the existing access token for at most one
 hour and refuses expired or replaced material. An assignment must fit inside
 that deadline. The relay leaves refresh to the host CAM lifecycle and carries
 Claude Code's version header, capability header and native Messages query
-through both hops. The relay also allows `claude-haiku-4-5-20251001` even when
-it is absent from the host catalog, so the pinned native client can make its
-tool-free auxiliary request. The guest broker checks the auxiliary request's
+through both hops. The relay also allows the single auxiliary model the host
+catalog designates (an `overflow`-section entry with no thinking or effort
+levels) even when it is not selectable, so the pinned native client can make
+its tool-free auxiliary request; with no designated auxiliary model it admits
+only selectable models and never a hardcoded slug. The guest broker checks the auxiliary request's
 shape (including refusing tools); the host relay's model allowlist relies on
 that guest check and does not independently enforce the auxiliary shape.
 Primary model selection uses the observed catalog. [Claude Code gateway compatibility](https://code.claude.com/docs/en/llm-gateway-protocol#request-headers)

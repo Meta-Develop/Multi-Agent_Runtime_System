@@ -253,6 +253,58 @@
       ]
     },
     {
+      "schema": "account-usage-v1.schema.json",
+      "valid": [
+        "account-usage-v1.valid.json"
+      ],
+      "invalid": [
+        {
+          "path": "account-usage-v1.invalid.json",
+          "expected_error": "$.consumption[2]: oneOf"
+        },
+        {
+          "path": "account-usage-secret-identifier-v1.invalid.json",
+          "expected_error": "$.consumption[0].accountId: pattern"
+        },
+        {
+          "path": "account-usage-unauthenticated-v1.invalid.json",
+          "expected_error": "$.integrity: required"
+        },
+        {
+          "path": "account-usage-credential-label-v1.invalid.json",
+          "expected_error": "$.consumption[0].windowLabel: not"
+        },
+        {
+          "path": "account-usage-credential-account-v1.invalid.json",
+          "expected_error": "$.consumption[0].accountId: not"
+        },
+        {
+          "path": "account-usage-settled-receipt-v1.invalid.json",
+          "expected_error": "$.settledReceipts[0].receipt: pattern"
+        }
+      ]
+    },
+    {
+      "schema": "account-limits-v1.schema.json",
+      "valid": [
+        "account-limits-v1.valid.json"
+      ],
+      "invalid": [
+        {
+          "path": "account-limits-v1.invalid.json",
+          "expected_error": "$.limits[0].reserveFloor: exclusiveMaximum"
+        },
+        {
+          "path": "account-limits-secret-identifier-v1.invalid.json",
+          "expected_error": "$.limits[0].accountIncarnation: pattern"
+        },
+        {
+          "path": "account-limits-credential-account-v1.invalid.json",
+          "expected_error": "$.limits[0].accountId: not"
+        }
+      ]
+    },
+    {
       "schema": "sharded-exploration-goal-v1.schema.json",
       "valid": [
         "sharded-exploration-goal-v1.valid.json"

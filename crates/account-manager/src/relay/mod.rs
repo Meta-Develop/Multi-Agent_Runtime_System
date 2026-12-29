@@ -104,17 +104,17 @@ pub use documents::{
     RELAY_SETTINGS_FILE, ROUTE_RULES_FILE,
 };
 pub use managed_targets::{
-    resolve_all_managed_account_relay_targets, resolve_managed_account_relay_targets,
-    resolve_managed_account_relay_targets_with_policy,
+    apply_account_limits, resolve_all_managed_account_relay_targets,
+    resolve_managed_account_relay_targets, resolve_managed_account_relay_targets_with_policy,
     resolve_routed_targets_preferring_environment, ManagedRelayEndpointPolicy,
     ANTHROPIC_OFFICIAL_API_BASE_URL, GEMINI_OFFICIAL_API_BASE_URL,
 };
 pub use server::routed_targets_from_environment;
 pub use server::{
-    relay_status, start_relay, start_routed_relay, start_routed_relay_with_managed_targets,
-    start_routed_relay_with_settings, stop_relay, AdapterQuotaSource, CoreTranslator,
-    RelayQuotaSource, RelayServer, RelayStreamTranslator, RelayTarget, RelayTranslator,
-    RelayUpstreamAuth, RoutedRelayTarget,
+    refresh_relay_account_limits, relay_status, start_relay, start_routed_relay,
+    start_routed_relay_with_managed_targets, start_routed_relay_with_settings, stop_relay,
+    AdapterQuotaSource, CoreTranslator, RelayQuotaSource, RelayServer, RelayStreamTranslator,
+    RelayTarget, RelayTranslator, RelayUpstreamAuth, RoutedRelayTarget,
 };
 pub use stream::{SourceEvent, StreamTranslator, TranslatedEvent};
 pub use translate::{

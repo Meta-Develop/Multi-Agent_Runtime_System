@@ -3619,6 +3619,24 @@ fn resolve_weekly_continuation_policy(
     Ok(continuation_policy)
 }
 
+pub(super) fn resolve_attempt_field_guide<'a>(
+    repo: &Path,
+    assigned_paths: &[PathBuf],
+    base: &'a SupervisorFieldGuidePrompt,
+    attempt: usize,
+) -> Result<std::borrow::Cow<'a, SupervisorFieldGuidePrompt>> {
+    if attempt > 1 {
+        if let Some(store) = FieldGuideStore::open_existing(repo, FieldGuideLimits::default())
+            .context("failed to refresh authenticated field guide for assignment retry")?
+        {
+            return Ok(std::borrow::Cow::Owned(
+                SupervisorFieldGuidePrompt::from_store_for_paths(&store, assigned_paths)?,
+            ));
+        }
+    }
+    Ok(std::borrow::Cow::Borrowed(base))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_child_attempt_with_purpose<'a>(
     context: &AssignmentExecutionContext<'a, '_>,
@@ -3664,6 +3682,9 @@ fn prepare_child_attempt_with_purpose<'a>(
         ..
     } = context;
     let assignment = &preflight.assignment;
+    let resolved_field_guide =
+        resolve_attempt_field_guide(repo, &assignment.assigned_paths, field_guide, attempt)?;
+    let field_guide = resolved_field_guide.as_ref();
     super::sharded_exploration::verify_launch_head(assignment, &preflight.worktree.path)?;
     if let Some(continuation) = continuation {
         if retry_feedback.is_some() {
@@ -4037,25 +4058,23 @@ fn prepare_child_attempt_with_purpose<'a>(
     } else {
         attempt_prompt
     };
-    // The messaging verifier requires this static appendix at the exact end of
-    // the manifested prompt, after source context and any retry instructions.
-    let attempt_prompt = if matches!(purpose, ChildAttemptPurpose::ManagedParentInitial) {
-        if launch_runtime == SupervisorRuntime::Codex {
-            crate::external_agent::render_prompt_with_managed_worker_request_tool_appendix(
-                attempt_prompt,
-            )?
-        } else {
-            attempt_prompt
-        }
-    } else if continuation.is_some() {
-        attempt_prompt
-    } else if launch_runtime_binds_assignment_messaging(launch_runtime) {
-        crate::external_agent::render_prompt_with_assignment_messaging_protocol_appendix(
-            attempt_prompt,
-        )?
+    let scoped_peer_advisory = if !matches!(purpose, ChildAttemptPurpose::ManagedParentInitial)
+        && continuation.is_none()
+        && launch_runtime_binds_assignment_messaging(launch_runtime)
+    {
+        super::sharded_exploration::scoped_peer_advisory_wave_for_assignment(run_dir, assignment)?
     } else {
-        attempt_prompt
+        None
     };
+    let attempt_prompt = append_assignment_messaging_prompt_instructions(
+        attempt_prompt,
+        &purpose,
+        continuation.is_some(),
+        launch_runtime,
+        scoped_peer_advisory
+            .as_ref()
+            .map(|(_, logical_channel, peer_limits)| (logical_channel.as_str(), peer_limits)),
+    )?;
     measurements.record_final_launch_prompt_bytes(&attempt_prompt)?;
     let prompt_relative = dirs.relative(&attempt_artifacts.prompt_path)?;
     let measurements_relative = prompt_measurements_relative(&prompt_relative);
@@ -4133,6 +4152,10 @@ fn prepare_child_attempt_with_purpose<'a>(
         options.run_id.as_str(),
         &assignment.id,
     );
+    // The selector authorizes an account together with runtime/model/effort;
+    // the credential binding the command just took from the run is checked
+    // against that account by the shared dispatch boundary
+    // (`validate_policy_bound_launch_account`) before any reservation or spawn.
     command = command.with_agent_parent(journal_parent_id);
     command = bind_supervisor_machine_global_staging_cleanup(command, options)?;
     command =
@@ -5206,6 +5229,42 @@ fn launch_runtime_binds_assignment_messaging(runtime: SupervisorRuntime) -> bool
     )
 }
 
+fn append_assignment_messaging_prompt_instructions(
+    attempt_prompt: String,
+    purpose: &ChildAttemptPurpose<'_, '_>,
+    has_continuation: bool,
+    launch_runtime: SupervisorRuntime,
+    scoped_peer_advisory: Option<(&str, &crate::messaging::PeerAdvisoryLimits)>,
+) -> Result<String> {
+    // The messaging verifier requires this static appendix at the exact end of
+    // the manifested prompt, after source context and any retry instructions.
+    if matches!(purpose, ChildAttemptPurpose::ManagedParentInitial) {
+        if launch_runtime == SupervisorRuntime::Codex {
+            crate::external_agent::render_prompt_with_managed_worker_request_tool_appendix(
+                attempt_prompt,
+            )
+        } else {
+            Ok(attempt_prompt)
+        }
+    } else if has_continuation {
+        Ok(attempt_prompt)
+    } else if launch_runtime_binds_assignment_messaging(launch_runtime) {
+        if let Some((logical_channel, peer_limits)) = scoped_peer_advisory {
+            super::sharded_exploration::render_prompt_with_scoped_peer_advisory_instructions(
+                attempt_prompt,
+                logical_channel,
+                peer_limits,
+            )
+        } else {
+            crate::external_agent::render_prompt_with_assignment_messaging_protocol_appendix(
+                attempt_prompt,
+            )
+        }
+    } else {
+        Ok(attempt_prompt)
+    }
+}
+
 fn pin_cam_authority_socket_for_nested_mars_launch(
     command: ExternalAgentCommand,
     launch_runtime: SupervisorRuntime,
@@ -5233,12 +5292,42 @@ fn bind_assignment_messaging_for_external_child_launch(
     let run_directory = with_supervisor_artifacts(context.artifacts, |writer, _| {
         Ok(writer.run_dir().to_path_buf())
     })?;
-    let server = super::messaging_bridge::start_assignment_messaging(
-        &run_directory,
-        context.options.run_id.as_str(),
-        task_id,
-    )?;
-    *command = command.clone().with_assignment_messaging(server.launch());
+    let (server, scoped_peer_advisory) = if task_id == context.assignment.id {
+        if let Some(scoped) =
+            super::sharded_exploration::start_scoped_shard_peer_advisory_messaging(
+                &run_directory,
+                context.options.run_id.as_str(),
+                context.assignment,
+            )?
+        {
+            (scoped, true)
+        } else {
+            (
+                super::messaging_bridge::start_assignment_messaging(
+                    &run_directory,
+                    context.options.run_id.as_str(),
+                    task_id,
+                )?,
+                false,
+            )
+        }
+    } else {
+        (
+            super::messaging_bridge::start_assignment_messaging(
+                &run_directory,
+                context.options.run_id.as_str(),
+                task_id,
+            )?,
+            false,
+        )
+    };
+    *command = if scoped_peer_advisory {
+        command
+            .clone()
+            .with_scoped_peer_advisory_messaging(server.launch())
+    } else {
+        command.clone().with_assignment_messaging(server.launch())
+    };
     command.verify_assignment_messaging_protocol_instructions()?;
     Ok(server)
 }
@@ -8871,6 +8960,66 @@ fn parent_auditor_spawn_payload(
     )
 }
 
+fn resolve_review_lens_launch_runtime(
+    lens: &ReviewLensConfig,
+    default_auditor_runtime: SupervisorRuntime,
+    budget_policy: &AssignmentBudgetPolicy,
+) -> Result<SupervisorRuntime> {
+    let backend_id = lens.backend.backend_id();
+    if backend_id == "automatic" {
+        return Ok(default_auditor_runtime);
+    }
+    let Some(target_runtime) = super::selection_bridge::runtime_from_backend_id(backend_id) else {
+        return Ok(default_auditor_runtime);
+    };
+    if target_runtime == default_auditor_runtime {
+        return Ok(default_auditor_runtime);
+    }
+    if default_auditor_runtime == SupervisorRuntime::Fake {
+        return Ok(SupervisorRuntime::Fake);
+    }
+    if target_runtime == SupervisorRuntime::Fake {
+        bail!(
+            "review lens '{}' cannot target Fake runtime (backend_id '{}') in a '{}' run",
+            lens.id,
+            backend_id,
+            runtime_name(default_auditor_runtime),
+        );
+    }
+    if target_runtime == SupervisorRuntime::DeepSeek {
+        bail!(
+            "review lens '{}' cannot target DeepSeek runtime (backend_id '{}'): DeepSeek is admitted only as a read-only Researcher",
+            lens.id,
+            backend_id,
+        );
+    }
+    if let Some(baseline) = budget_policy
+        .initial_selector_decisions
+        .iter()
+        .find(|event| event.role == AgentRole::Auditor)
+    {
+        let admitted = baseline
+            .provenance
+            .normalized_input
+            .constraints
+            .allowed_runtimes
+            .iter()
+            .any(|allowed| {
+                super::selection_bridge::runtime_from_name(allowed).ok() == Some(target_runtime)
+            });
+        if admitted {
+            return Ok(target_runtime);
+        }
+        bail!(
+            "review lens '{}' targets runtime '{}' (backend_id '{}'), which is outside the assessed Auditor allowed_runtimes",
+            lens.id,
+            runtime_name(target_runtime),
+            backend_id,
+        );
+    }
+    Ok(default_auditor_runtime)
+}
+
 fn prepare_parent_auditor<'a>(
     context: &AssignmentExecutionContext<'a, '_>,
     outcome: &mut AssignmentExecutionOutcome,
@@ -8903,9 +9052,11 @@ fn prepare_parent_auditor<'a>(
     } = context;
     let assignment = &preflight.assignment;
     let worktree = &preflight.worktree;
-    let launch_runtime = budget_policy
+    let default_auditor_launch_runtime = budget_policy
         .selected_runtime_for(AgentRole::Auditor)
         .unwrap_or(options.runtime);
+    let launch_runtime =
+        resolve_review_lens_launch_runtime(lens, default_auditor_launch_runtime, budget_policy)?;
     if let Some(finding) = weekly_launch_refusal(budget_ledger, AgentRole::Auditor, launch_runtime)
     {
         outcome.findings.push(finding);
@@ -8956,11 +9107,16 @@ fn prepare_parent_auditor<'a>(
             )?;
             // Observe without rewriting the run's frozen identity. Selection below
             // rejects removal, incarnation/revision drift, stale models and access loss.
+            // Re-observe the run's exact frozen account, never the provider's
+            // current default, which may be a sibling of the frozen winner.
             let observation = expected_binding
                 .as_ref()
-                .map(|_| {
-                    super::scheduler::account_observation_for_launch_runtime(launch_runtime, None)?
-                        .context("parent review selected account observation disappeared")
+                .map(|binding| {
+                    super::scheduler::account_observation_for_frozen_binding(
+                        launch_runtime,
+                        options.run_id.as_str(),
+                        binding,
+                    )
                 })
                 .transpose()?;
             let account_binding = expected_binding.as_ref().map(Into::into);
@@ -11573,7 +11729,7 @@ fn execute_supervisor_assignment_inner(
                 let required_coverage =
                     supervisor_review_coverage_requirement(assignment, &child_report);
                 let active_plan = active_budget_policy.apply(plan);
-                let auditor_launch_runtime = active_budget_policy
+                let default_auditor_launch_runtime = active_budget_policy
                     .selected_runtime_for(AgentRole::Auditor)
                     .unwrap_or(options.runtime);
                 review_cost_binding
@@ -11583,15 +11739,20 @@ fn execute_supervisor_assignment_inner(
                     sources,
                     required_coverage,
                     |lens_index, lens, expected_request, required_coverage| {
-                        let auditor_catalog = runtime_model_catalog_for_launch(
-                            runtime_model_catalog,
-                            options.runtime,
-                            auditor_launch_runtime,
-                        );
-                        let validation = auditor_catalog.and_then(|catalog| {
+                        let validation = resolve_review_lens_launch_runtime(
+                            lens,
+                            default_auditor_launch_runtime,
+                            &active_budget_policy,
+                        )
+                        .and_then(|lens_launch_runtime| {
+                            let catalog = runtime_model_catalog_for_launch(
+                                runtime_model_catalog,
+                                options.runtime,
+                                lens_launch_runtime,
+                            )?;
                             validate_review_lens_runtime_selection(
                                 lens,
-                                auditor_launch_runtime,
+                                lens_launch_runtime,
                                 &catalog,
                             )
                         });
@@ -24133,6 +24294,8 @@ done
                 observation_revision: "weekly-handoff-fixture".to_owned(),
                 observation_source: Some(ConsumptionSource::LocalObserved),
                 admission_provenance: "weekly-handoff-fixture".to_owned(),
+                limit_closed: false,
+                soft_reached: false,
                 failover_provenance: None,
             };
 
@@ -25144,6 +25307,225 @@ fn depth3_sibling_coordinators_assign_disjoint_isolated_worker_scratch_indices()
             capture.display()
         );
     }
+
+    Ok(())
+}
+
+#[test]
+fn resolve_review_lens_launch_runtime_honors_admitted_cross_runtime_backend_ids_and_fails_closed(
+) -> Result<()> {
+    let _policy = super::selection_bridge::tests::bind_fixture_routing_policy()?;
+    let priors = crate::selection::built_in_prior_dataset()?;
+    let codex_catalog = RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(
+        priors
+            .models
+            .iter()
+            .filter(|prior| prior.runtime == runtime_name(SupervisorRuntime::Codex))
+            .filter(|prior| {
+                crate::selection::runtime_model_policy::offered_by_codex_cli_0_162(&prior.model)
+            })
+            .map(|prior| prior.model.clone()),
+    )?);
+    let mut plan: SupervisorPlan = serde_json::from_value(json!({
+        "task": "Cross-runtime review lens launch resolution test",
+        "assignments": [{
+            "id": "impl-1",
+            "role": "worker",
+            "phase": "execution",
+            "task": "Implement change",
+            "assigned_paths": ["src/lib.rs"],
+            "worker_assignments": []
+        }]
+    }))?;
+    let admission = super::selection_bridge::tests::test_admission();
+    let mut resolution = super::selection_bridge::tests::initialize_supervisor_selection(
+        &mut plan,
+        SupervisorRuntime::Codex,
+        &codex_catalog,
+        &admission,
+        &super::selection_bridge::AdvertisedCatalogSet::empty(),
+    )?;
+    let auditor_decision = resolution
+        .decisions
+        .iter_mut()
+        .find(|event| event.role == AgentRole::Auditor)
+        .context("assessed Auditor decision")?;
+    auditor_decision
+        .provenance
+        .normalized_input
+        .constraints
+        .allowed_runtimes = BTreeSet::from([
+        "codex".to_string(),
+        "claude-code".to_string(),
+        "cursor".to_string(),
+    ]);
+
+    let mut budget_policy = AssignmentBudgetPolicy::default();
+    budget_policy.initial_selector_decisions = resolution.decisions;
+
+    let make_lens = |id: &str, backend_id: &str| ReviewLensConfig {
+        id: id.to_string(),
+        backend: ReviewLensBackendConfig::Model {
+            backend_id: backend_id.to_string(),
+            model: "test-auditor".to_string(),
+            model_provider: None,
+            reasoning_effort: Some("high".to_string()),
+        },
+        information_scope: ReviewInformationScope::DiffOnly,
+    };
+
+    // "automatic" and opaque provider labels stay on the primary Auditor runtime.
+    assert_eq!(
+        resolve_review_lens_launch_runtime(
+            &make_lens("auto", "automatic"),
+            SupervisorRuntime::Codex,
+            &budget_policy,
+        )?,
+        SupervisorRuntime::Codex
+    );
+    assert_eq!(
+        resolve_review_lens_launch_runtime(
+            &make_lens("custom-label", "provider-alpha"),
+            SupervisorRuntime::Codex,
+            &budget_policy,
+        )?,
+        SupervisorRuntime::Codex
+    );
+
+    // Admitted explicit runtime backend_ids resolve cleanly to their target runtime.
+    assert_eq!(
+        resolve_review_lens_launch_runtime(
+            &make_lens("claude-lens", "claude-code"),
+            SupervisorRuntime::Codex,
+            &budget_policy,
+        )?,
+        SupervisorRuntime::ClaudeCode
+    );
+    assert_eq!(
+        resolve_review_lens_launch_runtime(
+            &make_lens(
+                "cursor-lens",
+                crate::optimizer::ids::BackendId::CURSOR_AGENT
+            ),
+            SupervisorRuntime::Codex,
+            &budget_policy,
+        )?,
+        SupervisorRuntime::Cursor
+    );
+    assert_eq!(
+        resolve_review_lens_launch_runtime(
+            &make_lens("codex-lens", crate::optimizer::ids::BackendId::CODEX_CLI),
+            SupervisorRuntime::ClaudeCode,
+            &budget_policy,
+        )?,
+        SupervisorRuntime::Codex
+    );
+
+    // Unadmitted runtimes and Fake downgrades fail closed.
+    assert!(resolve_review_lens_launch_runtime(
+        &make_lens(
+            "grok-lens",
+            crate::optimizer::ids::BackendId::GROK_BUILD_CLI
+        ),
+        SupervisorRuntime::Codex,
+        &budget_policy,
+    )
+    .is_err());
+    assert!(resolve_review_lens_launch_runtime(
+        &make_lens("fake-lens", crate::optimizer::ids::BackendId::FAKE_PROVIDER),
+        SupervisorRuntime::Codex,
+        &budget_policy,
+    )
+    .is_err());
+    assert!(resolve_review_lens_launch_runtime(
+        &make_lens("deepseek-lens", "deepseek"),
+        SupervisorRuntime::Codex,
+        &budget_policy,
+    )
+    .is_err());
+
+    // Fake simulation runs stay Fake.
+    assert_eq!(
+        resolve_review_lens_launch_runtime(
+            &make_lens("fake-sim", "claude-code"),
+            SupervisorRuntime::Fake,
+            &budget_policy,
+        )?,
+        SupervisorRuntime::Fake
+    );
+    Ok(())
+}
+
+#[test]
+fn peer_advisory_prompt_appendix_matches_bound_runtime_and_gates_unbound_routes() -> Result<()> {
+    let limits = crate::messaging::PeerAdvisoryLimits::default();
+    let channel = "peer-advisory/explore-abcdef0123456789";
+    let base = "Base researcher shard prompt.".to_string();
+
+    // Bound messaging runtime with scoped peer advisory gets ONLY the scoped appendix.
+    let scoped = append_assignment_messaging_prompt_instructions(
+        base.clone(),
+        &ChildAttemptPurpose::Ordinary,
+        false,
+        SupervisorRuntime::Codex,
+        Some((channel, &limits)),
+    )?;
+    assert!(scoped.contains("Opt-in scoped peer-advisory sharing is active on channel"));
+    assert!(scoped.contains("## Scoped peer-advisory messaging (loopback IPC)"));
+    assert!(!scoped.contains("## Assignment messaging (loopback IPC)"));
+    for unsupported in [
+        "send_direct",
+        "create_channel",
+        "publish_channel",
+        "receive_next",
+        "receive_next_from_channel",
+    ] {
+        assert!(!scoped.contains(unsupported), "unexpected {unsupported}");
+    }
+
+    // Bound messaging runtime without scoped peer advisory gets ONLY the generic appendix.
+    let generic = append_assignment_messaging_prompt_instructions(
+        base.clone(),
+        &ChildAttemptPurpose::Ordinary,
+        false,
+        SupervisorRuntime::Codex,
+        None,
+    )?;
+    assert!(generic.contains("## Assignment messaging (loopback IPC)"));
+    assert!(!generic.contains("## Scoped peer-advisory messaging (loopback IPC)"));
+    assert!(!generic.contains("Opt-in scoped peer-advisory sharing is active"));
+
+    // Runtimes that receive no loopback binding (DeepSeek, Fake) and managed continuations
+    // receive neither peer-advisory instructions nor any loopback messaging appendix.
+    for (runtime, has_continuation) in [
+        (SupervisorRuntime::DeepSeek, false),
+        (SupervisorRuntime::Fake, false),
+        (SupervisorRuntime::Codex, true),
+    ] {
+        let rendered = append_assignment_messaging_prompt_instructions(
+            base.clone(),
+            &ChildAttemptPurpose::Ordinary,
+            has_continuation,
+            runtime,
+            Some((channel, &limits)),
+        )?;
+        assert_eq!(
+            rendered, base,
+            "runtime={runtime:?} continuation={has_continuation}"
+        );
+    }
+
+    // Managed initial parent routes never inject peer-advisory instructions.
+    let managed_codex = append_assignment_messaging_prompt_instructions(
+        base.clone(),
+        &ChildAttemptPurpose::ManagedParentInitial,
+        false,
+        SupervisorRuntime::Codex,
+        Some((channel, &limits)),
+    )?;
+    assert!(managed_codex.contains("## Managed worker requests (parent dynamic tool)"));
+    assert!(!managed_codex.contains("Opt-in scoped peer-advisory sharing is active"));
+    assert!(!managed_codex.contains("## Scoped peer-advisory messaging (loopback IPC)"));
 
     Ok(())
 }
