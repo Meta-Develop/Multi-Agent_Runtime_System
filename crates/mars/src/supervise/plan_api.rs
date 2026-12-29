@@ -4825,7 +4825,7 @@ pub(super) fn supervisor_plan_and_consultant_from_provider_session(
 
     let mut assignments = Vec::new();
     let mut assignment_schedule = Vec::new();
-    let assignment_metadata = AssignmentMetadata::new();
+    let mut assignment_metadata = AssignmentMetadata::new();
     let mut spec_fragment_ids_by_assignment = BTreeMap::new();
     let mut current_fragment_ids = BTreeSet::new();
     let mut actual_max_depth = MIN_SUPERVISOR_DEPTH;
@@ -4840,6 +4840,11 @@ pub(super) fn supervisor_plan_and_consultant_from_provider_session(
             &mut current_fragment_ids,
             &mut actual_max_depth,
         )?;
+    }
+    for (id, deps) in session.assignment_dependencies() {
+        if !deps.is_empty() {
+            assignment_metadata.insert_depends_on(id.clone(), deps.clone());
+        }
     }
     if let Some(frozen) = &resolved_routing_policy {
         validate_provider_routing_limits(&assignments, actual_max_depth, frozen)?;
@@ -4904,6 +4909,13 @@ pub(super) fn supervisor_plan_and_consultant_from_provider_session(
     };
     let (plan, plan_metadata) = validate_supervisor_plan_in_repo(plan, metadata, repo)
         .context("validated provider planning session could not be lowered safely")?;
+    if !assignment_metadata.depends_on.is_empty() {
+        validate_plan_dependency_dag(
+            &plan.assignments,
+            &plan_metadata.assignment_schedule,
+            Some(&assignment_metadata.depends_on),
+        )?;
+    }
     Ok(LoadedSupervisorPlan {
         plan,
         consultant: SupervisorConsultantPlan::default(),
@@ -4965,6 +4977,12 @@ fn lower_provider_assignment_tree(
         AgentRole::ChildOrchestrator
     };
 
+    let owned_paths = node.owned_paths();
+    ensure!(
+        !owned_paths.is_empty(),
+        "provider assignment '{}' must own at least one repository file",
+        node.id
+    );
     let flattened_index = assignments.len();
     assignments.push(OrchestratorAssignment {
         assignment_shape: None,
@@ -4978,7 +4996,7 @@ fn lower_provider_assignment_tree(
         role,
         role_category: Some(role.authority_category()),
         selection_source: None,
-        assigned_paths: node.owned_paths(),
+        assigned_paths: owned_paths,
         semantic_symbols: node.semantic_symbols.clone(),
         semantic_modules: node.semantic_modules.clone(),
         task: Some(node.task.clone()),
@@ -5822,10 +5840,19 @@ fn parse_supervisor_plan_with_effective_transform(
     // must not erase those checks by a Value -> JSON roundtrip.
     plan_metadata.operator_pricing = operator_pricing::load(contents, &mut plan)?;
     plan.assignments = assignments_from_plan_value(&value)?;
+    let raw_depends_on = collect_raw_assignment_dependencies(&value)?;
     let (mut plan, plan_metadata) = validate_supervisor_plan_in_repo(plan, plan_metadata, repo)?;
+    if !raw_depends_on.is_empty() {
+        validate_plan_dependency_dag(
+            &plan.assignments,
+            &plan_metadata.assignment_schedule,
+            Some(&raw_depends_on),
+        )?;
+    }
     bind_assignment_role_categories(&mut plan);
     validate_task_routing_assessment_binding(&plan, &plan_metadata)?;
-    let mut assignment_metadata = assignment_metadata_from_plan_value(&value, &plan)?;
+    let mut assignment_metadata =
+        assignment_metadata_from_plan_value(&value, &plan, &plan_metadata)?;
     if let Some(contract) = &plan_metadata.contract_first {
         ensure!(
             plan.assignments.iter().all(|assignment| {
@@ -6514,6 +6541,37 @@ pub(super) fn validate_assignment_schedule(
     Ok(supplied)
 }
 
+fn collect_raw_assignment_dependencies(value: &Value) -> Result<BTreeMap<String, Vec<String>>> {
+    fn walk(raw: &[Value], out: &mut BTreeMap<String, Vec<String>>) -> Result<()> {
+        for item in raw {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if let Some(depends_on) = item.get("depends_on") {
+                let deps = serde_json::from_value::<Vec<String>>(depends_on.clone()).with_context(
+                    || format!("assignment '{id}' depends_on must be a string list"),
+                )?;
+                let trimmed = deps
+                    .into_iter()
+                    .map(|dep| dep.trim().to_string())
+                    .collect::<Vec<_>>();
+                out.insert(id.to_string(), trimmed);
+            }
+            if let Some(children) = item.get("child_assignments").and_then(Value::as_array) {
+                walk(children, out)?;
+            }
+        }
+        Ok(())
+    }
+    let mut out = BTreeMap::new();
+    if let Some(raw_assignments) = value.get("assignments").and_then(Value::as_array) {
+        walk(raw_assignments, &mut out)?;
+    }
+    Ok(out)
+}
+
 fn raw_assignment_tree_has_children(assignments: &[Value]) -> bool {
     assignments.iter().any(|assignment| {
         assignment
@@ -6629,6 +6687,7 @@ fn consultant_from_plan_value(value: &Value) -> Result<SupervisorConsultantPlan>
 fn assignment_metadata_from_plan_value(
     value: &Value,
     plan: &SupervisorPlan,
+    plan_metadata: &SupervisorPlanMetadata,
 ) -> Result<AssignmentMetadata> {
     let raw_assignments = match value.get("assignments") {
         Some(assignments) => assignments
@@ -6645,6 +6704,13 @@ fn assignment_metadata_from_plan_value(
         .collect::<BTreeMap<_, _>>();
     for raw_assignment in raw_assignments {
         collect_assignment_metadata(raw_assignment, &assignments_by_id, &mut metadata_by_worker)?;
+    }
+    if plan_metadata.evidence_only_reaudit.is_none() {
+        for (id, deps) in plan_validation::plan_dependency_map(&plan.assignments)? {
+            if !deps.is_empty() {
+                metadata_by_worker.insert_depends_on(id, deps);
+            }
+        }
     }
     Ok(metadata_by_worker)
 }
@@ -6689,6 +6755,24 @@ fn collect_assignment_metadata(
             metadata_by_worker
                 .source_inputs
                 .insert(assignment.id.clone(), inputs);
+        }
+        if let Some(raw_depends_on) = raw_assignment.get("depends_on") {
+            let deps = serde_json::from_value::<Vec<String>>(raw_depends_on.clone()).with_context(
+                || {
+                    format!(
+                        "assignment '{}' depends_on must be a string list",
+                        assignment.id
+                    )
+                },
+            )?;
+            let trimmed = deps
+                .into_iter()
+                .map(|dep| dep.trim().to_string())
+                .filter(|dep| !dep.is_empty())
+                .collect::<Vec<_>>();
+            if !trimmed.is_empty() {
+                metadata_by_worker.insert_depends_on(assignment.id.clone(), trimmed);
+            }
         }
         if let Some(effort) = raw_assignment.get("reasoning_effort") {
             let effort =
@@ -6856,7 +6940,44 @@ fn supervisor_plan_value_with_depth_evidence(
         .get_mut("assignments")
         .and_then(Value::as_array_mut)
         .context("normalized supervisor plan assignments did not serialize to an array")?;
+    // Isolated evidence-only re-audit projections retain the source assignment's
+    // verbatim notes (which may carry multi-assignment planner `depends_on` /
+    // `plan_depends_on`), so skip dependency edge resolution and DAG validation
+    // on the single-assignment projection while keeping the source plan as the
+    // authenticated record.
+    let mut resolved_dependencies = if plan_metadata.evidence_only_reaudit.is_some() {
+        BTreeMap::new()
+    } else {
+        plan_validation::plan_dependency_map(&plan.assignments)?
+    };
+    if plan_metadata.evidence_only_reaudit.is_none() {
+        for (id, deps) in &assignment_metadata.depends_on {
+            if deps.is_empty() {
+                continue;
+            }
+            if let Some(existing) = resolved_dependencies.get(id) {
+                ensure!(
+                    existing == deps,
+                    "assignment '{}' metadata depends_on {:?} differs from planner contract {:?}",
+                    id,
+                    deps,
+                    existing
+                );
+            } else {
+                resolved_dependencies.insert(id.clone(), deps.clone());
+            }
+        }
+    }
     for (assignment_value, assignment) in assignments.iter_mut().zip(&plan.assignments) {
+        if let Some(deps) = resolved_dependencies
+            .get(&assignment.id)
+            .filter(|deps| !deps.is_empty())
+        {
+            assignment_value
+                .as_object_mut()
+                .context("normalized assignment is not an object")?
+                .insert("depends_on".to_string(), serde_json::to_value(deps)?);
+        }
         assignment_executor::serialize_assignment_executor(
             assignment_value,
             &assignment.id,
@@ -7022,6 +7143,19 @@ fn supervisor_plan_value_with_depth_evidence(
         serde_json::to_value(&plan_metadata.assignment_schedule)
             .context("failed to serialize assignment schedule")?,
     );
+    if !resolved_dependencies.is_empty() {
+        let waves = validate_plan_dependency_dag(
+            &plan.assignments,
+            &plan_metadata.assignment_schedule,
+            Some(&resolved_dependencies),
+        )?;
+        if !waves.is_empty() {
+            object.insert(
+                "dependency_waves".to_string(),
+                serde_json::to_value(&waves).context("failed to serialize dependency waves")?,
+            );
+        }
+    }
     let topology = coordination_topology_from_plan(plan, &plan_metadata.assignment_schedule);
     let (applied_record, legacy_worker_bound) = if render_applied_depth_evidence {
         (plan_metadata.applied_depth_decision.clone(), None)
@@ -8640,11 +8774,32 @@ pub(super) fn evidence_only_reaudit_plan_from_source(
         source_loaded.plan_metadata.task_routing_assessment.as_ref(),
     )?;
 
+    let resolved_objective_profile = source_report
+        .role_economics_profile
+        .as_ref()
+        .and_then(|profile| profile.resolved_objective_profile.clone());
+    project_evidence_only_reaudit_plan(
+        source_loaded,
+        source_assignment,
+        resolved_objective_profile,
+        operation,
+        Some(repo),
+    )
+}
+
+pub(super) fn project_evidence_only_reaudit_plan(
+    source_loaded: LoadedSupervisorPlan,
+    source_assignment: OrchestratorAssignment,
+    resolved_objective_profile: Option<ResolvedObjectiveProfile>,
+    operation: EvidenceOnlyReauditPlan,
+    repo: Option<&Path>,
+) -> Result<LoadedSupervisorPlan> {
+    let assignment_id = operation.assignment_id.clone();
     let mut plan = source_loaded.plan;
     plan.task = format!(
         "Evidence-only re-audit of assignment '{}' from authenticated run '{}'",
         assignment_id,
-        source_run_id.as_str()
+        operation.source_run_id.as_str()
     );
     plan.task_file = None;
     plan.max_child_assignments = 1;
@@ -8673,10 +8828,7 @@ pub(super) fn evidence_only_reaudit_plan_from_source(
         bounded_code_change: source_loaded.plan_metadata.bounded_code_change.clone(),
         operator_pricing: source_loaded.plan_metadata.operator_pricing.clone(),
         objective_profile: source_loaded.plan_metadata.objective_profile,
-        resolved_objective_profile: source_report
-            .role_economics_profile
-            .as_ref()
-            .and_then(|profile| profile.resolved_objective_profile.clone()),
+        resolved_objective_profile,
         spec_fragment_ids: fragments,
         spec_fragment_ids_by_assignment: fragments_by_assignment,
         assignment_schedule: vec![AssignmentScheduleEntry {
@@ -8704,7 +8856,7 @@ pub(super) fn evidence_only_reaudit_plan_from_source(
         normal_intake_selection: source_loaded.plan_metadata.normal_intake_selection.clone(),
         normal_intake_decision: source_loaded.plan_metadata.normal_intake_decision.clone(),
     };
-    let (plan, plan_metadata) = validate_supervisor_plan_in_repo(plan, plan_metadata, Some(repo))?;
+    let (plan, plan_metadata) = validate_supervisor_plan_in_repo(plan, plan_metadata, repo)?;
     Ok(LoadedSupervisorPlan {
         plan,
         consultant: SupervisorConsultantPlan::default(),

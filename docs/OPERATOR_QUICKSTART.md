@@ -1238,27 +1238,72 @@ check passed, and only read-only commands may stand next to a check.
 A rejected candidate is not retried. This floor proves that a check ran, not that it
 is sufficient: every configured review lens still runs and can reject the candidate.
 
-A goal that does not name its files, or that needs a new file, can use the opt-in
-`mars run --from-goal <FILE> --live-planner`. If deterministic planning already gives a
-complete plan with a check known before launch or the contract above, nothing changes.
-Otherwise one read-only, contained Codex turn (at most 10 minutes, charged to the run
-budget) proposes exact existing files and files to create. MARS selects an exact model
-for this turn from the live Codex catalog. The effort comes from the selector and the
-repository routing policy; if the catalog lists efforts for the model, the effort must be
-one of them. MARS refuses the launch, without a charge, if no candidate is eligible or if
-the policy sets `execution_evidence_requirements` for the `researcher` role, directly or
-through `default_role`. Because the live planner's prior-backed catalog does not carry
-account-observed access, `unknown_access_policy` does not apply here and the catalog does
-not prove that the account may use the model, so the provider can still reject a launched
-turn. The parent validates every
-path against the repository and refuses unknown, protected, linked, overlapping or
-already existing new files. The accepted plan is signed with the repository key, gets the
-same `post_work_verification` contract and floor, and is archived as `planner/plan.json`
-in the run directory. Continuing that run id with the same goal reuses the archived plan
-and never plans again. The floor also requires every planned new file to exist as a
-regular file in the candidate. Any planner failure ends the command before a run exists.
-The flag needs Linux and the Codex runtime, and it does not work with a VM-attached
-account. Two more limits fail closed:
+A goal that does not name its files, is greenfield (creating new files where
+deterministic matching finds 0 existing files), or needs recursive multi-stage
+planning can use the opt-in `--live-planner` flag on either
+`mars plan --from-goal <FILE> --live-planner` or
+`mars run --from-goal <FILE> --live-planner`. Both commands require the same
+machine-global binding (`--machine-global-config` and
+`--machine-global-runtime-root-id`, or `--default-machine-global` after
+`mars machine-global init`), and fail early with an actionable error if neither
+is supplied. Without `--live-planner`, deterministic `mars plan --from-goal`
+stays fail-closed on unmatched/greenfield goals. If deterministic planning
+already gives a complete plan with a check known before launch or the contract
+above, nothing changes.
+Otherwise MARS runs bounded read-only, contained planning turns (at most 10
+minutes per turn, charged to the run budget) to propose exact existing files,
+greenfield `new_files`, recursive `child_assignments`, and optional acyclic
+`depends_on` wave dependencies (for example schema -> implementation -> tests).
+
+- **`mars plan --from-goal <FILE> --live-planner` (preview)**: Emits an
+  inspectable, validated preview plan JSON (signed and bound to its generated
+  planning run ID) without creating a run directory or launching Workers.
+- **`mars run --from-goal <FILE> --live-planner` (execute)**: Binds the
+  accepted plan to the run ID, archives `planner/plan.json` in the run
+  directory, and executes the plan in one authenticated run.
+
+- **Provider-neutral runtime selection**: Use `--live-planner-runtime` to choose
+  `codex`, `claude-code`, `gemini-cli`, or `antigravity` (defaulting to `--runtime` on
+  `mars run` or `codex` otherwise). For Codex, MARS selects an exact model from
+  the live Codex catalog; for adapter runtimes (`claude-code`, `gemini-cli`,
+  `antigravity`), MARS selects an eligible read-only Researcher model under the
+  bound repository routing policy. MARS refuses the launch without charge if no
+  candidate is eligible or if the policy sets `execution_evidence_requirements`
+  for `researcher` (directly or through `default_role`).
+- **Bounded multi-step subtree refinement**: A coarse internal node below
+  `max_depth` may set `needs_refinement: true` to request a focused follow-up
+  read-only refinement turn within its parent path and budget envelope. Pass
+  `--live-planner-max-refinement-rounds <0..=3>` (default `2`, hard cap `3`) to
+  control refinement rounds; exceeding the bound fails closed before any Worker
+  starts.
+- **Phase-aware path caps & strict new-file refusal**: Aggregated internal
+  `Planning` nodes allow up to `32` paths (`MAX_PLANNING_NODE_PATHS = 32`),
+  while terminal `Execution` leaves remain capped at `16` paths. The parent
+  validates every path against the repository and strictly refuses unknown,
+  protected, linked, overlapping, already-existing, or dot-prefixed new files
+  (such as `.gitignore`, `.env`, `.agents/...`, or `.github/...`).
+- **Dependency-ordered waves**: `depends_on` edges are validated as a strict DAG
+  (rejecting cycles, self-dependencies, ancestor/descendant edges, and unknown
+  IDs fail-closed), ordered topologically, signed into the `post_work_verification`
+  contract, and emitted as `dependency_waves` in the plan JSON.
+- **Depth-3 Python `semantic_modules` restoration**: For Python and
+  Python+docs/config scopes (`.py`/`.pyi` with `.md`/`.toml` and no `.rs`),
+  MARS normalizes declared modules under `py::` while keeping safe-side
+  collision detection across Python, mixed, and Rust scopes, and accepts
+  canonical Python names (`math_ops`, `pkg.sub`) reported by Depth-3 workers
+  and coordinators while failing closed on undeclared or cross-language entries.
+
+For `mars run --from-goal <FILE> --live-planner`, the accepted plan is signed
+with the repository key, gets the same `post_work_verification` contract and
+floor, and is archived as `planner/plan.json` in the run directory. Continuing
+that run id with the same goal reuses the archived plan and never plans again.
+(By contrast, `mars plan --from-goal <FILE> --live-planner` only emits the
+inspectable preview plan bound to its planning run ID; pass `--from-goal` to
+`mars run --live-planner` to archive and execute in one authenticated run.)
+The floor also requires every planned new file to exist as a regular file in
+the candidate. Any planner failure ends the command before a run exists. Live
+planner execution requires managed Linux containment (and for Codex, no
+VM-attached account). Two more limits fail closed:
 
 - Evidence-only re-audit does not support live-planner runs. The re-audit copies the
   signed contract under a new run id, and MARS refuses a contract from another run.

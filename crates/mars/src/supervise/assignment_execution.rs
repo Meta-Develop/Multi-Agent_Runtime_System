@@ -3191,7 +3191,10 @@ impl<'evidence> ParentContinuationLaunch<'evidence> {
                 || evidence.report().role != AgentRole::Worker
                 || evidence.report().assigned_paths != worker.assigned_paths
                 || evidence.report().semantic_symbols != worker.semantic_symbols
-                || evidence.report().semantic_modules != worker.semantic_modules
+                || !semantic_modules_match_declared(
+                    &evidence.report().semantic_modules,
+                    &worker.semantic_modules,
+                )
                 || evidence.report().claim_token != Some(preflight.claim.token.get())
                 || evidence.report().semantic_intent_token != preflight.semantic_token
                 || evidence.report().no_further_delegation != Some(true)

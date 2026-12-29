@@ -16,6 +16,9 @@ pub(super) const PREFIX: &str = "mars-preclaim-v1:";
 const KIND: &str = "post_work_verification";
 /// Same bound as the deterministic preclaim scope limit.
 const MAX_PATHS: usize = 16;
+/// Path ceiling for aggregated internal `Planning` `ChildOrchestrator` nodes
+/// whose paths cover their descendant execution leaves.
+pub(super) const MAX_PLANNING_NODE_PATHS: usize = 32;
 const MAX_COMMAND_NESTING: usize = 4;
 
 /// Worker instructions, rendered only for an assignment under this contract.
@@ -49,6 +52,15 @@ pub(super) struct PlannerBinding {
     /// The subset of `paths` that the Worker creates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub new_files: Vec<String>,
+    /// Validated prerequisite assignment IDs (`depends_on`) that must precede
+    /// this assignment in DAG wave order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    /// Complete validated DAG dependency map across all nodes in the planner's
+    /// plan (including internal `Planning` `ChildOrchestrator` stages as well
+    /// as `Execution` `Worker` leaves), authenticated by `tag`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plan_depends_on: BTreeMap<String, Vec<String>>,
     /// Binds every assignment of the planner's complete plan.
     assignment_set_sha256: String,
     tag: String,
@@ -193,6 +205,30 @@ pub(super) fn bound_execution<'a>(
     Ok(execution)
 }
 
+/// Verify a non-worker node in a planner-backed plan is an uncontracted
+/// internal `Planning` `ChildOrchestrator`.
+pub(super) fn ensure_valid_planner_internal_node(
+    assignment: &OrchestratorAssignment,
+) -> Result<()> {
+    ensure!(
+        assignment.phase == AssignmentPhase::Planning
+            && assignment.role == AgentRole::ChildOrchestrator
+            && assignment.role_category == Some(RoleCategory::DelegatingCoordinator)
+            && !assignment.assigned_paths.is_empty()
+            && assignment.assigned_paths.len() <= MAX_PLANNING_NODE_PATHS
+            && assignment.worker_assignments.is_empty()
+            && assignment.environment_requirements.is_empty()
+            && assignment.licensed_breakage.is_none()
+            && assignment
+                .notes
+                .as_deref()
+                .is_none_or(|notes| !notes.trim().starts_with(PREFIX))
+            && declaration(assignment)?.is_none(),
+        "post-work verification scope or declaration differs"
+    );
+    Ok(())
+}
+
 /// Match one Worker of a planner's plan against the complete requested plan.
 /// This proves consistency only; `authenticate` proves where the plan is from.
 fn planner_execution<'a>(
@@ -221,25 +257,61 @@ fn planner_execution<'a>(
     );
     let mut owned = BTreeSet::new();
     let mut execution = None;
+    let mut declared_deps: BTreeMap<String, Vec<String>> = planner
+        .plan_depends_on
+        .iter()
+        .filter(|(_, deps)| !deps.is_empty())
+        .map(|(id, deps)| (id.clone(), deps.clone()))
+        .collect();
     for assignment in assignments {
+        if assignment.phase != AssignmentPhase::Execution || assignment.role != AgentRole::Worker {
+            ensure_valid_planner_internal_node(assignment)?;
+            continue;
+        }
         let declared = declaration(assignment)?
             .context("a planner assignment has no post-work verification contract")?;
         ensure!(
-            assignment.phase == AssignmentPhase::Execution
-                && assignment.role == AgentRole::Worker
-                && assignment.role_category == Some(RoleCategory::NonDelegatingTerminalWorker)
+            assignment.role_category == Some(RoleCategory::NonDelegatingTerminalWorker)
                 && assignment.worker_assignments.is_empty()
                 && assignment.environment_requirements.is_empty()
                 && assignment.licensed_breakage.is_none()
+                && declared.planning_assignment.is_none()
+                && !declared.paths.is_empty()
+                && declared.paths.len() <= MAX_PATHS
+                && distinct(&declared.paths)
                 && AssignmentBinding::from_assignment(assignment)? == declared.execution_assignment
                 && assignment.assigned_paths
                     == declared.paths.iter().map(PathBuf::from).collect::<Vec<_>>()
                 && declared.planner.as_ref().is_some_and(|other| {
                     other.run_id == planner.run_id
                         && other.assignment_set_sha256 == planner.assignment_set_sha256
+                        && other.plan_depends_on == planner.plan_depends_on
                 }),
             "post-work verification scope or declaration differs"
         );
+        if let Some(other_planner) = declared.planner.as_ref() {
+            if !other_planner.plan_depends_on.is_empty() {
+                let expected_self_deps = other_planner
+                    .plan_depends_on
+                    .get(&assignment.id)
+                    .cloned()
+                    .unwrap_or_default();
+                ensure!(
+                    other_planner.depends_on == expected_self_deps,
+                    "post-work verification planner depends_on differs from plan_depends_on"
+                );
+            }
+            if !other_planner.depends_on.is_empty() {
+                if let Some(existing) = declared_deps.get(&assignment.id) {
+                    ensure!(
+                        existing == &other_planner.depends_on,
+                        "post-work verification planner depends_on differs from plan_depends_on"
+                    );
+                } else {
+                    declared_deps.insert(assignment.id.clone(), other_planner.depends_on.clone());
+                }
+            }
+        }
         ensure!(
             assignment
                 .assigned_paths
@@ -253,6 +325,19 @@ fn planner_execution<'a>(
                 "post-work verification assignment identity is duplicated"
             );
         }
+    }
+    if !declared_deps.is_empty() {
+        let ordered_ids = assignments
+            .iter()
+            .map(|assignment| assignment.id.clone())
+            .collect::<Vec<_>>();
+        planning::validate_dependency_dag(
+            &ordered_ids,
+            &BTreeMap::new(),
+            &declared_deps,
+            true,
+            "post-work verification planner binding",
+        )?;
     }
     execution.context("post-work verification assignment identity, role or task differs")
 }
@@ -297,8 +382,12 @@ pub(super) fn authenticate(repo: &Path, contract: &Contract) -> Result<()> {
         .context("post-work verification planner binding is not authentic")
 }
 
-/// Bind a validated planner scope. `new_files` maps an assignment id to the
-/// files it creates; every other assigned path must be a clean tracked file.
+/// Bind a validated planner scope (flat or recursive). `new_files` maps an
+/// assignment id to the files it creates; every other assigned path must be a
+/// clean tracked file. `assignment_set_sha256` binds every node in the full plan
+/// (both internal `Planning` nodes and `Execution` `Worker` leaves), while
+/// contracts are attached only to `Execution` `Worker` leaves.
+#[cfg(test)]
 pub(super) fn attach_planner(
     repo: &Path,
     authenticator: &RepositoryAuthenticator,
@@ -306,8 +395,57 @@ pub(super) fn attach_planner(
     new_files: &BTreeMap<String, Vec<PathBuf>>,
     assignments: &mut [OrchestratorAssignment],
 ) -> Result<()> {
+    attach_planner_with_dependencies(
+        repo,
+        authenticator,
+        run_id,
+        new_files,
+        &BTreeMap::new(),
+        assignments,
+    )
+}
+
+/// Bind a validated planner scope (flat or recursive) including authenticated
+/// DAG-ordered `depends_on` edges across both internal `Planning`
+/// `ChildOrchestrator` nodes and `Execution` `Worker` leaves.
+pub(super) fn attach_planner_with_dependencies(
+    repo: &Path,
+    authenticator: &RepositoryAuthenticator,
+    run_id: &str,
+    new_files: &BTreeMap<String, Vec<PathBuf>>,
+    dependencies: &BTreeMap<String, Vec<String>>,
+    assignments: &mut [OrchestratorAssignment],
+) -> Result<()> {
     let repository = Repository::open(repo)?;
+    let normalized_dependencies: BTreeMap<String, Vec<String>> = dependencies
+        .iter()
+        .filter(|(_, deps)| !deps.is_empty())
+        .map(|(id, deps)| {
+            (
+                id.trim().to_string(),
+                deps.iter().map(|dep| dep.trim().to_string()).collect(),
+            )
+        })
+        .collect();
+    if !normalized_dependencies.is_empty() {
+        let ordered_ids = assignments
+            .iter()
+            .map(|assignment| assignment.id.clone())
+            .collect::<Vec<_>>();
+        planning::validate_dependency_dag(
+            &ordered_ids,
+            &BTreeMap::new(),
+            &normalized_dependencies,
+            true,
+            "planner attachment",
+        )?;
+    }
     let assignment_set_sha256 = assignment_set_sha256(assignments)?;
+    let all_created = new_files
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>();
     let utf8 = |path: &PathBuf| {
         path.to_str()
             .map(str::to_string)
@@ -315,6 +453,21 @@ pub(super) fn attach_planner(
     };
     let mut contracts = Vec::with_capacity(assignments.len());
     for assignment in assignments.iter_mut() {
+        if assignment.phase != AssignmentPhase::Execution || assignment.role != AgentRole::Worker {
+            ensure_valid_planner_internal_node(assignment)?;
+            if let Some(path) = assignment.assigned_paths.iter().find(|path| {
+                !all_created.contains(*path) && !clean_tracked_regular_file(&repository, repo, path)
+            }) {
+                bail!(
+                    "planner scope file '{}' is not a clean tracked regular file",
+                    path.display()
+                );
+            }
+            // Internal Planning ChildOrchestrator nodes remain uncontracted in `notes`;
+            // their validated `depends_on` edges are preserved and authenticated in
+            // `plan_depends_on` on every leaf `PlannerBinding`.
+            continue;
+        }
         let created = new_files
             .get(&assignment.id)
             .map(Vec::as_slice)
@@ -327,6 +480,10 @@ pub(super) fn attach_planner(
                 path.display()
             );
         }
+        let depends_on = normalized_dependencies
+            .get(&assignment.id)
+            .cloned()
+            .unwrap_or_default();
         let mut contract = Contract {
             paths: assignment
                 .assigned_paths
@@ -338,6 +495,8 @@ pub(super) fn attach_planner(
             planner: Some(PlannerBinding {
                 run_id: run_id.to_string(),
                 new_files: created.iter().map(utf8).collect::<Result<_>>()?,
+                depends_on,
+                plan_depends_on: normalized_dependencies.clone(),
                 assignment_set_sha256: assignment_set_sha256.clone(),
                 tag: String::new(),
             }),
@@ -352,6 +511,10 @@ pub(super) fn attach_planner(
         ));
         contracts.push(contract);
     }
+    ensure!(
+        !contracts.is_empty(),
+        "planner plan has no terminal execution Worker"
+    );
     for contract in &contracts {
         bound_execution(assignments, contract)?;
     }

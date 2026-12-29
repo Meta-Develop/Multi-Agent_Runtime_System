@@ -256,6 +256,68 @@ manifest shard, including assignments that never ran. Reduced findings are
 available once every shard is accepted. Coverage measures observed reads and
 accepted reports, while the quality of the analysis remains subject to review.
 
+## Recursive Planner-Worker Tree Decomposition and Live Planning
+
+When deterministic file matching cannot scope a goal—for example, greenfield
+multi-stage projects or goals creating new files—MARS supports opt-in
+read-only live planning via `mars plan --from-goal <FILE> --live-planner` and
+`mars run --from-goal <FILE> --live-planner` while keeping default
+deterministic planning fail-closed.
+
+### Provider-Neutral Read-Only Live Planner & Bounded Refinement
+
+- **Supported read-only runtimes**: The live planner is provider-neutral across
+  MARS's read-only runtimes (`codex`, `claude-code`, `gemini-cli`, `antigravity`),
+  selectable via `--live-planner-runtime` (defaulting to `--runtime` on
+  `mars run` or `codex` otherwise). Every turn executes read-only under
+  single-O2 authority and run-budget admission.
+- **Recursive `ProviderRecursiveTaskPlan` tree**: The planner may emit either a
+  flat assignment list or a nested `child_assignments` hierarchy up to the
+  frozen routing policy's `max_depth` (clamped to 1..=4). Internal nodes lower
+  to read-only `Planning` `ChildOrchestrator` gates; terminal leaves lower to
+  `Execution` `Worker` assignments.
+- **Bounded multi-step subtree refinement**: A coarse node below `max_depth`
+  may set `"needs_refinement": true` to request a focused follow-up read-only
+  planner turn for that subtree within the parent's exact path, `new_files`,
+  fragment, depth, and assignment-budget envelope. Refinement rounds are
+  strictly capped (`--live-planner-max-refinement-rounds`, default `2`, hard
+  ceiling `MAX_REFINEMENT_ROUNDS = 3`), and every merged tree is re-validated
+  globally under single-O2 invariants before any Worker is admitted.
+
+### Phase-Aware Path Caps, New-File Hygiene, and Dependency-Ordered Waves
+
+- **Phase-aware path caps**: Internal `Planning` `ChildOrchestrator` nodes that
+  aggregate descendant scopes are capped at `MAX_PLANNING_NODE_PATHS = 32`
+  paths, whereas terminal `Execution` leaves retain the strict `16`-path cap.
+- **Strict refusal of dot-prefixed new files**: Every `new_files` entry must be
+  an absent, unprotected, repository-relative path with a plain portable name
+  below an existing directory. Any dot-prefixed path component (such as
+  `.gitignore`, `.env`, `.github/...`, or `.agents/...`), wildcard, control
+  character, symlink target, or case/Unicode collision is refused fail-closed.
+- **Dependency-ordered waves (`depends_on`)**: Assignments in
+  `ProviderRecursiveTaskPlan` and lowered supervisor plans may declare acyclic
+  prerequisite assignment IDs via `depends_on` (for example greenfield
+  `schema` -> `implementation` -> `tests`). MARS topologically orders sibling
+  stages, validates global acyclicity (rejecting cycles, self-dependencies,
+  ancestor/descendant edges, and unknown IDs fail-closed), signs `depends_on`
+  into `post_work_verification` planner contracts, enforces prerequisite
+  completion at scheduler admission (including across resume), and emits
+  `dependency_waves` in the normalized plan document. Dependency waves control
+  **admission order across isolated primary-HEAD worktrees** (each admitted
+  assignment still executes in its own isolated worktree branched from the
+  run's primary `HEAD`, not as chained unmerged worktree overlays; use
+  `contract_first` when downstream implementation lanes need a frozen upstream
+  tree commit as their base).
+- **Depth-3 Python `semantic_modules` restoration**: Python-containing non-Rust
+  scopes (`.py`/`.pyi`, including companion docs/config such as `.md`/`.toml`)
+  preserve explicit `py::`/`python::` language tags and tag unprefixed Python
+  modules with `py::`, while safe-side collision keys continue to detect
+  cross-scope and hierarchy overlaps across Python, mixed, and Rust scopes.
+  Depth-3 workers and coordinators reporting canonical Python module names
+  (e.g., `math_ops`, `pkg.sub`) against declared `py::math_ops` / `py::pkg::sub`
+  are normalized and accepted, while undeclared, dotted-Rust, or cross-language
+  modules fail closed.
+
 ## Future Work: Run-Scoped Asynchronous Peer Coordination
 
 Supervisor-mediated advisory peer channels over the existing authenticated
