@@ -297,7 +297,7 @@ struct Report {
     has_failures: bool,
     checks: Vec<Check>,
     storage: crate::host_storage::StorageReport,
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
     #[serde(skip_serializing_if = "Option::is_none")]
     lima_cam: Option<crate::macos_vm_cam::DoctorObservation>,
 }
@@ -507,7 +507,7 @@ fn evaluate(snapshot: &Snapshot) -> Report {
             || storage.has_failures,
         checks,
         storage,
-        #[cfg(any(target_os = "linux", test))]
+        #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
         lima_cam: None,
     }
 }
@@ -550,7 +550,7 @@ fn render(report: &Report, json: bool, output: &mut impl Write) -> Result<()> {
             output,
             "{failures} FAIL rows; readiness incomplete: WARN rows were not checked"
         )?;
-        #[cfg(any(target_os = "linux", test))]
+        #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
         if let Some(cam) = &report.lima_cam {
             writeln!(
                 output,
@@ -1235,6 +1235,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
     #[test]
     fn doctor_renders_structured_lima_cam_readiness_for_brokered_and_guest_login_providers() {
         use coding_agent_manager_lib::account_authority::vm_bridge::VmCamExecutionSupport;

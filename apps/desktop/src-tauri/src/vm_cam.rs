@@ -447,7 +447,11 @@ mod tests {
             let view = readiness(provider, None, &state, no_store, |_| {
                 panic!("no guest probe")
             });
-            assert_eq!(view.state, VmExecutionState::GuestLoginRequired, "{provider}");
+            assert_eq!(
+                view.state,
+                VmExecutionState::GuestLoginRequired,
+                "{provider}"
+            );
             assert_eq!(
                 view.execution_support,
                 VmCamExecutionSupport::GuestLoginRequired,

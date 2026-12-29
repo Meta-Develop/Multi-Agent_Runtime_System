@@ -221,6 +221,14 @@ pub(crate) fn prepare_bridge_observation(subcommand: &str) -> Result<Option<Brid
         Err(std::env::VarError::NotPresent) => return Ok(None),
         Err(error) => return Err(error).context("invalid MARS_LIMA_CAM_PROVIDER"),
     };
+    if matches!(
+        std::env::var("MARS_LIMA_CAM_NETWORK_PROFILE").as_deref(),
+        Ok("none")
+    ) {
+        anyhow::bail!(
+            "Lima CAM needs an egress profile. Offline and unknown profiles refuse host CAM attachments"
+        );
+    }
     match plan_bridge_action(subcommand, &provider)? {
         BridgeAction::Doctor => prepare_doctor_packet(&provider).map(Some),
         BridgeAction::RunBroker => prepare_run_packet(&provider).map(Some),
