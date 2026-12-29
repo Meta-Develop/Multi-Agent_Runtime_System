@@ -178,11 +178,31 @@ fn offline_profile_refuses_before_registry_access() {
     let data = tempfile::tempdir().unwrap();
     let metadata = data.path().join("must-not-exist/stored-accounts.json");
     let registry = StoredAccountRegistry::new(&metadata);
-    for profile in ["none", "unknown"] {
-        let assessment = assess_host_broker(&registry, CLAUDE_CODE, profile);
-        assert_eq!(assessment.state, VmHostBrokerState::Offline);
-        assert_eq!(assessment.execution_state(true), VmExecutionState::Offline);
-        assert!(assessment.binding_sha256.is_none());
+    for provider in [
+        CLAUDE_CODE,
+        "codex-cli",
+        "gemini-cli",
+        "grok-cli",
+        "cursor",
+        "antigravity-cli",
+        "vibe-cli",
+        "github-copilot",
+        "unknown-provider",
+    ] {
+        for profile in ["none", "unknown"] {
+            let assessment = assess_host_broker(&registry, provider, profile);
+            assert_eq!(
+                assessment.state,
+                VmHostBrokerState::Offline,
+                "{provider} {profile}"
+            );
+            assert_eq!(
+                assessment.execution_state(true),
+                VmExecutionState::Offline,
+                "{provider} {profile}"
+            );
+            assert!(assessment.binding_sha256.is_none());
+        }
     }
     assert!(!metadata.parent().unwrap().exists());
 }
@@ -191,20 +211,144 @@ fn offline_profile_refuses_before_registry_access() {
 fn assessment_classifies_providers_without_touching_host_state() {
     let data = tempfile::tempdir().unwrap();
     let registry = StoredAccountRegistry::new(data.path().join("missing/stored-accounts.json"));
-    for provider in ["codex-cli", "gemini-cli", "grok-cli", "cursor"] {
+    for provider in [
+        "codex-cli",
+        "gemini-cli",
+        "grok-cli",
+        "cursor",
+        "antigravity-cli",
+        "vibe-cli",
+        "github-copilot",
+    ] {
         let assessment = assess_host_broker(&registry, provider, "egress");
+        assert_eq!(
+            assessment.state,
+            VmHostBrokerState::GuestLoginRequired,
+            "{provider}"
+        );
+        assert_eq!(
+            assessment.execution_state(true),
+            VmExecutionState::GuestLoginRequired,
+            "{provider}"
+        );
+        assert!(
+            assessment
+                .reason
+                .contains("separately authenticated, CAM-managed guest account"),
+            "{provider}: {}",
+            assessment.reason
+        );
+    }
+    for unknown in ["future-runtime", "unknown-provider", ""] {
+        let assessment = assess_host_broker(&registry, unknown, "egress");
+        assert_eq!(assessment.state, VmHostBrokerState::Unsupported);
+        assert_eq!(
+            assessment.execution_state(true),
+            VmExecutionState::Unsupported
+        );
+    }
+    assert!(!data.path().join("missing").exists());
+}
+
+#[test]
+fn open_host_session_and_assess_session_cover_guest_login_providers() {
+    let data = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(data.path()));
+    for (provider, auth_kind, material) in [
+        (
+            "antigravity-cli",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        ),
+        (
+            "vibe-cli",
+            AuthKind::ApiKey,
+            StoredAccountMaterial::CredentialStore,
+        ),
+        (
+            "github-copilot",
+            AuthKind::OAuth,
+            StoredAccountMaterial::CredentialStore,
+        ),
+    ] {
+        registry
+            .begin_add(provider, ACCOUNT, "Test account", auth_kind, material)
+            .unwrap();
+        registry.complete_add(provider, ACCOUNT).unwrap();
+        registry
+            .select_complete_revision(provider, ACCOUNT, None)
+            .unwrap();
+        let (session, binding) = open_host_session(&registry, provider, "egress").unwrap();
+        let assessment = assess_session(&session, &registry);
+        assert_eq!(
+            assessment.execution_support,
+            VmCamExecutionSupport::GuestLoginRequired
+        );
         assert_eq!(assessment.state, VmHostBrokerState::GuestLoginRequired);
         assert_eq!(
             assessment.execution_state(true),
             VmExecutionState::GuestLoginRequired
         );
+        assert_eq!(
+            assessment.selection_revision,
+            Some(binding.selection_revision)
+        );
+        assert!(assessment.binding_sha256.is_some());
+        assert!(assessment.relay_deadline_unix_millis.is_none());
+        let report = serde_json::to_string(&assessment).unwrap();
+        assert!(!report.contains(ACCOUNT));
+        assert!(!report.contains(&binding.account_incarnation));
+        session.revoke();
     }
-    let assessment = assess_host_broker(&registry, "github-copilot", "egress");
-    assert_eq!(
-        assessment.execution_state(true),
-        VmExecutionState::Unsupported
+}
+
+#[test]
+fn assess_host_broker_reaches_host_ready_and_refuses_non_oauth_claude() {
+    let data = tempfile::tempdir().unwrap();
+    let registry = registry_with_selected_account(data.path());
+    let home = private_home(data.path());
+    write_private(
+        &home.join(".credentials.json"),
+        &grant(now_unix_millis().unwrap() + MAX_RELAY_LIFETIME_MILLIS),
     );
-    assert!(!data.path().join("missing").exists());
+    write_managed_claude_catalog(&home, true);
+
+    let ready = assess_host_broker(&registry, CLAUDE_CODE, "egress");
+    assert_eq!(ready.state, VmHostBrokerState::HostReady);
+    assert_eq!(ready.execution_state(false), VmExecutionState::HostSignedIn);
+    assert_eq!(
+        ready.execution_state(true),
+        VmExecutionState::VmExecutionReady
+    );
+    assert!(ready.binding_sha256.is_some());
+    assert!(ready.catalog_sha256.is_some());
+    assert!(ready.relay_deadline_unix_millis.is_some());
+
+    // A CredentialStore API-key Claude entry is refused fail-closed for the OAuth VM relay.
+    let api_data = tempfile::tempdir().unwrap();
+    let api_registry = StoredAccountRegistry::new(paths::stored_accounts_path(api_data.path()));
+    api_registry
+        .begin_add(
+            CLAUDE_CODE,
+            "api-account",
+            "API account",
+            AuthKind::ApiKey,
+            StoredAccountMaterial::CredentialStore,
+        )
+        .unwrap();
+    api_registry
+        .complete_add(CLAUDE_CODE, "api-account")
+        .unwrap();
+    api_registry
+        .select_complete_revision(CLAUDE_CODE, "api-account", None)
+        .unwrap();
+    let api_assessment = assess_host_broker(&api_registry, CLAUDE_CODE, "egress");
+    assert_eq!(api_assessment.state, VmHostBrokerState::HostSignInRequired);
+    assert_eq!(
+        api_assessment.execution_state(true),
+        VmExecutionState::HostSignInRequired
+    );
+    assert!(api_assessment.relay_deadline_unix_millis.is_none());
 }
 
 #[test]
