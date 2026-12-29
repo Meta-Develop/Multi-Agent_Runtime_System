@@ -2662,9 +2662,12 @@ fn prepare_assignment_execution_with_claim<'a>(
             base: super::sharded_exploration::snapshot(&effective_assignment)
                 .map(str::to_owned)
                 .or_else(|| {
-                    worktree_creation
-                        .expected_source_head()
-                        .map(|head| head.to_string())
+                    effective_expected_source_head(
+                        *worktree_creation,
+                        context.assignment_metadata,
+                        &effective_assignment.id,
+                    )
+                    .map(|head| head.to_string())
                 }),
             worktree_root: None,
         };
@@ -2775,7 +2778,11 @@ fn prepare_assignment_execution_with_claim<'a>(
                 repo,
                 &effective_assignment,
                 lease,
-                worktree_creation.expected_source_head(),
+                effective_expected_source_head(
+                    *worktree_creation,
+                    context.assignment_metadata,
+                    &effective_assignment.id,
+                ),
             )
             .and_then(|inspection| {
                 if inspection.binding != source.operation.preserved_candidate_binding {
@@ -2790,9 +2797,12 @@ fn prepare_assignment_execution_with_claim<'a>(
         } else {
             ensure_reusable_child_worktree(
                 &worktree,
-                &worktree_creation
-                    .expected_source_head()
-                    .unwrap_or(current_primary_head),
+                &effective_expected_source_head(
+                    *worktree_creation,
+                    context.assignment_metadata,
+                    &effective_assignment.id,
+                )
+                .unwrap_or(current_primary_head),
             )
         };
         if let Err(error) = reusable {
@@ -2877,7 +2887,11 @@ fn prepare_assignment_execution_with_claim<'a>(
             return Ok(AssignmentExecutionDisposition::Complete);
         }
     };
-    if let Some(expected) = worktree_creation.expected_source_head() {
+    if let Some(expected) = effective_expected_source_head(
+        *worktree_creation,
+        context.assignment_metadata,
+        &effective_assignment.id,
+    ) {
         if child_base_head != expected {
             refuse_source_head_execution_base(
                 outcome,
@@ -3706,7 +3720,11 @@ fn prepare_child_attempt_with_purpose<'a>(
             "managed parent initial preparation requires a verified execution-phase delegating ChildOrchestrator with authored workers on an odd source attempt and no execution target or evidence-only reaudit"
         );
     }
-    if let Some(expected) = context.worktree_creation.expected_source_head() {
+    if let Some(expected) = effective_expected_source_head(
+        context.worktree_creation,
+        context.assignment_metadata,
+        &assignment.id,
+    ) {
         let observed = current_head_oid(&preflight.worktree.path)?;
         if observed != expected {
             refuse_source_head_execution_base(
@@ -4055,6 +4073,12 @@ fn prepare_child_attempt_with_purpose<'a>(
     } else {
         attempt_prompt
     };
+    let attempt_prompt = append_core_breaking_change_escalation_prompt_guidance(
+        attempt_prompt,
+        assignment,
+        evidence_only_reaudit.is_some(),
+        continuation.is_some(),
+    );
     let scoped_peer_advisory = if !matches!(purpose, ChildAttemptPurpose::ManagedParentInitial)
         && continuation.is_none()
         && launch_runtime_binds_assignment_messaging(launch_runtime)
@@ -5213,6 +5237,38 @@ struct ManagedChildMaterializationGate {
     external_side_effect_absent: bool,
 }
 
+fn effective_expected_source_head(
+    worktree_creation: SupervisorWorktreeCreation<'_>,
+    assignment_metadata: &AssignmentMetadata,
+    assignment_id: &str,
+) -> Option<Oid> {
+    assignment_metadata
+        .isolated_base_oid(assignment_id)
+        .or_else(|| worktree_creation.expected_source_head())
+}
+
+fn append_core_breaking_change_escalation_prompt_guidance(
+    attempt_prompt: String,
+    assignment: &OrchestratorAssignment,
+    is_evidence_only_reaudit: bool,
+    has_continuation: bool,
+) -> String {
+    if is_evidence_only_reaudit
+        || has_continuation
+        || assignment.phase != AssignmentPhase::Execution
+        || !matches!(
+            assignment.role,
+            AgentRole::Worker | AgentRole::ChildOrchestrator
+        )
+    {
+        return attempt_prompt;
+    }
+    format!(
+        "{attempt_prompt}\n\n{}",
+        super::escalation::core_breaking_change_worker_prompt_guidance()
+    )
+}
+
 fn launch_runtime_binds_assignment_messaging(runtime: SupervisorRuntime) -> bool {
     matches!(
         runtime,
@@ -5528,7 +5584,11 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
         }
     }
     let assignment_journal_role = direct_assignment_orchestration_role(assignment)?;
-    if let Some(expected) = context.worktree_creation.expected_source_head() {
+    if let Some(expected) = effective_expected_source_head(
+        context.worktree_creation,
+        context.assignment_metadata,
+        &assignment.id,
+    ) {
         let observed = current_head_oid(&worktree.path)?;
         if observed != expected {
             budget_reservation.settle_not_started()?;
@@ -6638,7 +6698,11 @@ fn dispatch_and_capture_attached_parent_attempt<'budget, 'turn>(
             return Err(error);
         }
     }
-    if let Some(expected) = context.worktree_creation.expected_source_head() {
+    if let Some(expected) = effective_expected_source_head(
+        context.worktree_creation,
+        context.assignment_metadata,
+        &assignment.id,
+    ) {
         match current_head_oid(&preflight.worktree.path) {
             Ok(observed) if observed == expected => {}
             Ok(observed) => {
@@ -7832,7 +7896,12 @@ fn collect_captured_child_attempt<'a>(
             }
             integrate(outcome, &attempt_report.files_changed)?;
         }
-        let captured_primary_head = if context.worktree_creation.expected_source_head().is_some() {
+        let assignment_expected_source_head = effective_expected_source_head(
+            context.worktree_creation,
+            context.assignment_metadata,
+            &assignment.id,
+        );
+        let captured_primary_head = if assignment_expected_source_head.is_some() {
             primary_before
                 .head
                 .target
@@ -7860,7 +7929,7 @@ fn collect_captured_child_attempt<'a>(
                 repo,
                 assignment,
                 write_lease,
-                context.worktree_creation.expected_source_head(),
+                assignment_expected_source_head,
                 "the pre-materialization managed child candidate",
             )?;
             if let Some(snapshot) = context.worktree_creation.primary_base_snapshot() {
@@ -7888,7 +7957,7 @@ fn collect_captured_child_attempt<'a>(
                 repo,
                 assignment,
                 write_lease,
-                context.worktree_creation.expected_source_head(),
+                assignment_expected_source_head,
                 &imported,
             )?;
             Ok::<_, anyhow::Error>(imported)
@@ -10032,7 +10101,11 @@ pub(super) fn inspect_assignment_candidate(
         context.repo,
         &preflight.assignment,
         lease,
-        context.worktree_creation.expected_source_head(),
+        effective_expected_source_head(
+            context.worktree_creation,
+            context.assignment_metadata,
+            &preflight.assignment.id,
+        ),
         |paths| {
             post_work_verification::check_frozen_paths(
                 context.worktree_creation.contract_wave(),
@@ -25524,5 +25597,69 @@ fn peer_advisory_prompt_appendix_matches_bound_runtime_and_gates_unbound_routes(
     assert!(!managed_codex.contains("Opt-in scoped peer-advisory sharing is active"));
     assert!(!managed_codex.contains("## Scoped peer-advisory messaging (loopback IPC)"));
 
+    Ok(())
+}
+
+#[test]
+fn closed_loop_worker_prompt_documents_core_breaking_change_schema_and_required_fields(
+) -> Result<()> {
+    let worker_assignment = OrchestratorAssignment {
+        id: "worker-core".to_string(),
+        assignment_shape: None,
+        phase: AssignmentPhase::Execution,
+        runtime: None,
+        role: AgentRole::Worker,
+        role_category: Some(RoleCategory::NonDelegatingTerminalWorker),
+        selection_source: None,
+        assigned_paths: vec![PathBuf::from("src/core/api.rs")],
+        semantic_symbols: Vec::new(),
+        semantic_modules: Vec::new(),
+        task: Some("Refactor core API".to_string()),
+        worker_assignments: Vec::new(),
+        environment_requirements: Vec::new(),
+        licensed_breakage: None,
+        notes: None,
+        decision_refs: Vec::new(),
+    };
+    let rendered = append_core_breaking_change_escalation_prompt_guidance(
+        "Base worker prompt.".to_string(),
+        &worker_assignment,
+        false,
+        false,
+    );
+    for required in [
+        "core_breaking_change",
+        "breaking_change",
+        "migration_rationale",
+        "target_files",
+        "interface_symbols",
+        "max_dependents",
+        "targeted_patch",
+        "escalation_proposals",
+    ] {
+        assert!(
+            rendered.contains(required),
+            "worker prompt missing core_breaking_change field documentation: {required}"
+        );
+    }
+
+    // Evidence-only re-audit and read-only researchers do not receive breaking-change prompt guidance.
+    let reaudit = append_core_breaking_change_escalation_prompt_guidance(
+        "Base worker prompt.".to_string(),
+        &worker_assignment,
+        true,
+        false,
+    );
+    assert_eq!(reaudit, "Base worker prompt.");
+
+    let mut researcher = worker_assignment;
+    researcher.role = AgentRole::Researcher;
+    let researcher_prompt = append_core_breaking_change_escalation_prompt_guidance(
+        "Base researcher prompt.".to_string(),
+        &researcher,
+        false,
+        false,
+    );
+    assert_eq!(researcher_prompt, "Base researcher prompt.");
     Ok(())
 }

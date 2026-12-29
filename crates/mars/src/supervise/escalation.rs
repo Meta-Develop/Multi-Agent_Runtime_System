@@ -145,8 +145,7 @@ fn is_valid_breaking_interface_symbol(symbol: &str) -> bool {
 }
 
 /// Typed, Run-scoped escalation proposal emitted by a lower-tier role.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EscalationProposal {
     pub proposal_id: String,
     pub origin_assignment_id: String,
@@ -159,6 +158,136 @@ pub struct EscalationProposal {
     pub suggested_paths: Vec<PathBuf>,
     #[serde(default = "default_true")]
     pub blocking: bool,
+}
+
+/// Wire representation accepted when deserializing [`EscalationProposal`].
+///
+/// Supports both the explicit structured `breaking_change` sub-object (preferred
+/// for workers emitting `kind: "core_breaking_change"`) and legacy
+/// `breaking_interface:` / `breaking_max_dependents:` / `breaking_patch_base64:`
+/// evidence strings for full backward compatibility.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EscalationProposalWire {
+    proposal_id: String,
+    origin_assignment_id: String,
+    origin_role: AgentRole,
+    kind: EscalationProposalKind,
+    summary: String,
+    #[serde(default)]
+    evidence: Vec<String>,
+    #[serde(default)]
+    suggested_paths: Vec<PathBuf>,
+    #[serde(default = "default_true")]
+    blocking: bool,
+    #[serde(default)]
+    breaking_change: Option<BreakingChangeProposalSpec>,
+}
+
+impl<'de> Deserialize<'de> for EscalationProposal {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = EscalationProposalWire::deserialize(deserializer)?;
+        if let Some(spec) = wire.breaking_change {
+            if wire.kind != EscalationProposalKind::CoreBreakingChange {
+                return Err(serde::de::Error::custom(
+                    "escalation proposal 'breaking_change' sub-object is only allowed when kind is 'core_breaking_change'",
+                ));
+            }
+            spec.validate().map_err(serde::de::Error::custom)?;
+            if !wire.summary.trim().is_empty() && wire.summary.trim() != spec.migration_rationale {
+                return Err(serde::de::Error::custom(
+                    "escalation proposal 'summary' conflicts with 'breaking_change.migration_rationale'",
+                ));
+            }
+            let mut spec_targets = BTreeSet::new();
+            for path in &spec.target_files {
+                let normalized =
+                    normalize_repo_relative_path(path).map_err(serde::de::Error::custom)?;
+                spec_targets.insert(normalized);
+            }
+            if !wire.suggested_paths.is_empty() {
+                let mut wire_targets = BTreeSet::new();
+                for path in &wire.suggested_paths {
+                    let normalized =
+                        normalize_repo_relative_path(path).map_err(serde::de::Error::custom)?;
+                    wire_targets.insert(normalized);
+                }
+                if wire_targets != spec_targets {
+                    return Err(serde::de::Error::custom(
+                        "escalation proposal 'suggested_paths' conflicts with 'breaking_change.target_files'",
+                    ));
+                }
+            }
+            let mut extra_evidence = Vec::new();
+            for item in wire.evidence {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.starts_with(BREAKING_INTERFACE_EVIDENCE_PREFIX)
+                    || trimmed.starts_with(BREAKING_MAX_DEPENDENTS_EVIDENCE_PREFIX)
+                    || trimmed.starts_with(BREAKING_PATCH_BASE64_EVIDENCE_PREFIX)
+                {
+                    return Err(serde::de::Error::custom(
+                        "do not combine structured 'breaking_change' with raw breaking_* evidence prefixes",
+                    ));
+                }
+                extra_evidence.push(trimmed.to_string());
+            }
+            let mut proposal = Self::for_core_breaking_change(
+                wire.proposal_id,
+                wire.origin_assignment_id,
+                wire.origin_role,
+                spec,
+                extra_evidence,
+            )
+            .map_err(serde::de::Error::custom)?;
+            proposal.blocking = wire.blocking;
+            return Ok(proposal);
+        }
+        Ok(Self {
+            proposal_id: wire.proposal_id,
+            origin_assignment_id: wire.origin_assignment_id,
+            origin_role: wire.origin_role,
+            kind: wire.kind,
+            summary: wire.summary,
+            evidence: wire.evidence,
+            suggested_paths: wire.suggested_paths,
+            blocking: wire.blocking,
+        })
+    }
+}
+
+/// Bounded worker prompt instructions documenting the exact JSON schema and
+/// required fields for emitting a structured `core_breaking_change`
+/// [`EscalationProposal`] inside `escalation_proposals`.
+pub fn core_breaking_change_worker_prompt_guidance() -> &'static str {
+    concat!(
+        "Core breaking-change escalation contract (`escalation_proposals`):\n",
+        "- If completing your assignment safely requires a core interface change that breaks out-of-scope dependents, emit an entry in `escalation_proposals` with `\"kind\": \"core_breaking_change\"` and the structured `\"breaking_change\"` sub-object:\n",
+        "  {\n",
+        "    \"proposal_id\": \"<unique-id>\",\n",
+        "    \"origin_assignment_id\": \"<your-assignment-id>\",\n",
+        "    \"origin_role\": \"worker\",\n",
+        "    \"kind\": \"core_breaking_change\",\n",
+        "    \"summary\": \"<same text as breaking_change.migration_rationale>\",\n",
+        "    \"evidence\": [\"<concise factual evidence>\"],\n",
+        "    \"suggested_paths\": [\"<same repo-relative target_files>\"],\n",
+        "    \"blocking\": true,\n",
+        "    \"breaking_change\": {\n",
+        "      \"migration_rationale\": \"<bounded single-line rationale>\",\n",
+        "      \"target_files\": [\"<repo-relative non-protected file(s)>\"],\n",
+        "      \"interface_symbols\": [\"<qualified::symbol::path>\"],\n",
+        "      \"max_dependents\": 4,\n",
+        "      \"targeted_patch\": \"<optional unified git diff touching ONLY target_files>\"\n",
+        "    }\n",
+        "  }\n",
+        "- Required `breaking_change` fields: `migration_rationale`, `target_files` (repo-relative, never protected paths like `.git/`, `.cargo/`, `.github/`, `.agents/`, `.maco/`), and `interface_symbols` (qualified `::` paths without wildcards). Optional fields: `max_dependents` (1..=8) and `targeted_patch` (unified diff restricted strictly to `target_files`).\n",
+        "- Do NOT mutate out-of-scope dependents or the primary worktree directly; O2 evaluates, isolates, and dispatches bounded follow-up dependent updates."
+    )
 }
 
 impl EscalationProposal {
@@ -1192,7 +1321,7 @@ mod tests {
         .is_err());
 
         // Dependent cap exceeding established ceiling fails closed.
-        let mut bad_cap = spec;
+        let mut bad_cap = spec.clone();
         bad_cap.max_dependents = Some(MAX_LICENSED_BREAKAGE_DEPENDENTS + 1);
         assert!(EscalationProposal::for_core_breaking_change(
             "esc-bad-cap",
@@ -1202,6 +1331,69 @@ mod tests {
             Vec::new(),
         )
         .is_err());
+
+        // Structured `breaking_change` JSON sub-object deserializes cleanly and matches canonical spec.
+        let structured_json = serde_json::json!({
+            "proposal_id": "esc-structured-1",
+            "origin_assignment_id": "o1-core",
+            "origin_role": "worker",
+            "kind": "core_breaking_change",
+            "summary": spec.migration_rationale,
+            "evidence": ["observed in compiler check"],
+            "suggested_paths": ["src/core/engine.rs"],
+            "blocking": true,
+            "breaking_change": {
+                "migration_rationale": spec.migration_rationale,
+                "target_files": ["src/core/engine.rs"],
+                "interface_symbols": ["core::Engine::run"],
+                "max_dependents": 3,
+                "targeted_patch": spec.targeted_patch,
+            }
+        });
+        let from_structured: EscalationProposal = serde_json::from_value(structured_json)?;
+        assert_eq!(
+            from_structured.kind,
+            EscalationProposalKind::CoreBreakingChange
+        );
+        assert_eq!(
+            from_structured
+                .parse_breaking_change_spec()?
+                .expect("parsed spec from structured JSON"),
+            spec
+        );
+
+        // Structured `breaking_change` on a non-breaking kind is rejected fail-closed.
+        let wrong_kind = serde_json::json!({
+            "proposal_id": "esc-wrong-kind",
+            "origin_assignment_id": "o1-core",
+            "origin_role": "worker",
+            "kind": "scope_expansion",
+            "summary": spec.migration_rationale,
+            "evidence": [],
+            "suggested_paths": ["src/core/engine.rs"],
+            "blocking": true,
+            "breaking_change": {
+                "migration_rationale": spec.migration_rationale,
+                "target_files": ["src/core/engine.rs"],
+                "interface_symbols": ["core::Engine::run"],
+            }
+        });
+        assert!(serde_json::from_value::<EscalationProposal>(wrong_kind).is_err());
+
+        // Legacy evidence-string JSON remains backward compatible.
+        let legacy_encoded = serde_json::to_value(&proposal)?;
+        let from_legacy: EscalationProposal = serde_json::from_value(legacy_encoded)?;
+        assert_eq!(from_legacy, proposal);
+
+        // Worker prompt guidance documents `core_breaking_change` and its required fields.
+        let guidance = core_breaking_change_worker_prompt_guidance();
+        assert!(guidance.contains("core_breaking_change"));
+        assert!(guidance.contains("breaking_change"));
+        assert!(guidance.contains("migration_rationale"));
+        assert!(guidance.contains("target_files"));
+        assert!(guidance.contains("interface_symbols"));
+        assert!(guidance.contains("max_dependents"));
+        assert!(guidance.contains("targeted_patch"));
         Ok(())
     }
 }

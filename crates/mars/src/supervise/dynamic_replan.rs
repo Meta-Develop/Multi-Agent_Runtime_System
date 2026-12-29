@@ -27,7 +27,10 @@ use crate::megafile::MegafileCoordinationPolicy;
 use crate::merge::MergeArbitrationCoordinationPolicy;
 use crate::process_runner::{run_process, EnvironmentMode, ProcessSpec, StdinMode};
 #[cfg(target_os = "linux")]
-use crate::process_runner::{SideEffectConfinementProfile, StrictOfflineWorkspaceProfile};
+use crate::process_runner::{
+    ContainmentPolicy, SideEffectConfinementEvidence, SideEffectConfinementProfile,
+    SideEffectConfinementProfileKind, StrictOfflineWorkspaceProfile,
+};
 use crate::sync::{normalize_repo_relative_path, paths_overlap};
 use crate::worktree::{NeutralWorktreeCreateOptions, WorktreeManager};
 use anyhow::{bail, Context, Result};
@@ -227,6 +230,8 @@ pub struct MegafileDecompositionWaveRecord {
     pub replacement_paths: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decomposed_base_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_patch_artifact: Option<String>,
     pub status: MegafileDecompositionWaveStatus,
     pub reason: String,
 }
@@ -274,6 +279,12 @@ pub struct RuntimeBreakingChangeRecord {
     pub isolated_integration_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolated_base_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_patch_artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_patch_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_candidate_patch_artifact: Option<String>,
     pub primary_mutated: bool,
     pub detected_dependents: Vec<DetectedBreakingDependent>,
     pub spawned_assignment_ids: Vec<String>,
@@ -1499,6 +1510,9 @@ pub(super) fn ensure_dynamic_o1_path_allowed(normalized: &std::path::Path) -> Re
                 if matches!(
                     segment.as_str(),
                     ".git"
+                        | ".githooks"
+                        | ".cargo"
+                        | ".env"
                         | ".maco"
                         | ".mars"
                         | ".mars-cache"
@@ -1519,6 +1533,8 @@ pub(super) fn ensure_dynamic_o1_path_allowed(normalized: &std::path::Path) -> Re
                         | "claude.md"
                         | "claude.local.md"
                         | "gemini.md"
+                        | "rust-toolchain"
+                        | "rust-toolchain.toml"
                 ) {
                     bail!(
                         "dynamic O1 expansion cannot target protected repository or runtime state path '{}'",
@@ -1900,17 +1916,316 @@ fn record_diagnostic_dependent_path(
 pub struct IsolatedBreakingChangeDetectionResult {
     pub isolated_integration_branch: String,
     pub isolated_base_oid: String,
+    pub core_patch: Vec<u8>,
+    pub core_patch_sha256: String,
     pub primary_mutated: bool,
     pub detected_dependents: Vec<DetectedBreakingDependent>,
     pub declaration: LicensedBreakageDeclaration,
     pub declaration_sha256: String,
 }
 
+/// Output captured from one confined breaking-change diagnostic command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BreakingChangeDiagnosticCommandOutput {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub process_error: Option<String>,
+    pub confinement_verified: bool,
+}
+
+/// Execution seam for confined breaking-change diagnostic commands.
+pub(super) trait BreakingChangeDiagnosticRunner {
+    fn run_diagnostic_command(
+        &self,
+        worktree_path: &Path,
+        command: &[String],
+    ) -> Result<BreakingChangeDiagnosticCommandOutput>;
+}
+
+struct ConfinedBreakingChangeDiagnosticRunner;
+
+impl BreakingChangeDiagnosticRunner for ConfinedBreakingChangeDiagnosticRunner {
+    #[cfg(not(target_os = "linux"))]
+    fn run_diagnostic_command(
+        &self,
+        _worktree_path: &Path,
+        command: &[String],
+    ) -> Result<BreakingChangeDiagnosticCommandOutput> {
+        bail!(
+            "isolated breaking-change diagnostic command '{}' requires verified Linux side-effect confinement; refusing to execute untrusted patched build commands on an unconfined host",
+            command.join(" ")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_diagnostic_command(
+        &self,
+        worktree_path: &Path,
+        command: &[String],
+    ) -> Result<BreakingChangeDiagnosticCommandOutput> {
+        let (program, args) = command
+            .split_first()
+            .context("empty diagnostic command in runtime_breaking_change policy")?;
+        let scratch = tempfile::Builder::new()
+            .prefix("mars-brk-diag-")
+            .tempdir()
+            .context(
+                "failed to allocate private scratch directory for breaking-change diagnostics",
+            )?;
+        let environment_root = scratch.path().join("environment");
+        let target_dir = environment_root.join("target");
+        let tmp_dir = environment_root.join("tmp");
+        let home_dir = environment_root.join("home");
+        for dir in [&environment_root, &target_dir, &tmp_dir, &home_dir] {
+            std::fs::create_dir_all(dir).with_context(|| {
+                format!(
+                    "failed to initialize private diagnostic scratch directory {}",
+                    dir.display()
+                )
+            })?;
+        }
+        let mut scrubbed_env = BTreeMap::new();
+        scrubbed_env.insert(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string()),
+        );
+        scrubbed_env.insert("HOME".to_string(), home_dir.display().to_string());
+        scrubbed_env.insert("TMPDIR".to_string(), tmp_dir.display().to_string());
+        scrubbed_env.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            target_dir.display().to_string(),
+        );
+        scrubbed_env.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
+        scrubbed_env.insert("CARGO_TERM_COLOR".to_string(), "never".to_string());
+        scrubbed_env.insert("LC_ALL".to_string(), "C".to_string());
+        scrubbed_env.insert("LANG".to_string(), "C".to_string());
+        scrubbed_env.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
+        scrubbed_env.insert("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string());
+        scrubbed_env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+
+        let profile = StrictOfflineWorkspaceProfile::read_only(worktree_path)
+            .with_writable_artifact_root(&environment_root);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let spec = ProcessSpec::direct(
+            "isolated breaking-change diagnostics",
+            program,
+            arg_refs,
+            worktree_path,
+            RUNTIME_BREAKING_DIAGNOSTIC_CAPTURE_BYTES,
+        )
+        .with_containment(ContainmentPolicy::Required)
+        .with_environment(EnvironmentMode::ClearAndSet(scrubbed_env))
+        .with_stdin(StdinMode::Null)
+        .with_timeout(Some(RUNTIME_BREAKING_DIAGNOSTIC_TIMEOUT))
+        .with_side_effect_confinement(
+            SideEffectConfinementProfile::StrictOfflineWorkspace(profile),
+        );
+        let output = run_process(spec).with_context(|| {
+            format!(
+                "failed to execute confined breaking-change diagnostic command '{}'",
+                command.join(" ")
+            )
+        })?;
+        let confinement_verified = output.side_effects
+            == SideEffectConfinementEvidence::Verified(
+                SideEffectConfinementProfileKind::StrictOfflineWorkspace,
+            );
+        if !confinement_verified {
+            bail!(
+                "breaking-change diagnostic command '{}' did not run under verified StrictOfflineWorkspace confinement (observed {:?})",
+                command.join(" "),
+                output.side_effects
+            );
+        }
+        Ok(BreakingChangeDiagnosticCommandOutput {
+            exit_code: output.status.and_then(|s| s.code()),
+            timed_out: output.timed_out,
+            stdout: String::from_utf8_lossy(output.stdout.as_bytes()).into_owned(),
+            stderr: String::from_utf8_lossy(output.stderr.as_bytes()).into_owned(),
+            stdout_truncated: output.stdout.is_truncated(),
+            stderr_truncated: output.stderr.is_truncated(),
+            process_error: output.process_error,
+            confinement_verified,
+        })
+    }
+}
+
+/// Derives a deterministic, run-scoped neutral worktree identifier for
+/// isolated breaking-change integration so sequential runs in the same
+/// repository never collide.
+pub(super) fn scoped_breaking_integration_worktree_id(
+    run_id: &str,
+    proposal_id: &str,
+) -> Result<String> {
+    let run_slug = sanitize_slug(run_id, 10);
+    let run_hash = crate::artifacts::state_auth::sha256_hex(run_id.as_bytes());
+    let short_hash = &run_hash[..8];
+    let prop_slug = sanitize_slug(proposal_id, 16);
+    super::util::normalize_agent_id(&format!("brk-integ-{run_slug}-{short_hash}-{prop_slug}"))
+}
+
+fn is_build_script_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("build.rs"))
+}
+
+fn scrubbed_local_git_environment() -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PATH".to_string(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string()),
+    );
+    env.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
+    env.insert("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string());
+    env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    env.insert("LC_ALL".to_string(), "C".to_string());
+    env
+}
+
+fn parse_nul_delimited_git_status_paths(raw: &[u8]) -> Result<BTreeSet<PathBuf>> {
+    let mut paths = BTreeSet::new();
+    let mut iter = raw.split(|&b| b == 0);
+    while let Some(entry) = iter.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.len() < 4 || entry[2] != b' ' {
+            bail!("unexpected git status --porcelain -z entry while verifying breaking-change patch scope");
+        }
+        let x = entry[0];
+        let y = entry[1];
+        let first_path = std::str::from_utf8(&entry[3..]).context(
+            "non-UTF-8 path reported by git status in isolated breaking-change worktree",
+        )?;
+        paths.insert(normalize_repo_relative_path(Path::new(first_path))?);
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            let second_bytes = iter
+                .next()
+                .context("missing rename/copy origin path in git status --porcelain -z output")?;
+            let second_path = std::str::from_utf8(second_bytes).context(
+                "non-UTF-8 rename origin path reported by git status in isolated breaking-change worktree",
+            )?;
+            paths.insert(normalize_repo_relative_path(Path::new(second_path))?);
+        }
+    }
+    Ok(paths)
+}
+
+fn parse_nul_delimited_path_list(raw: &[u8]) -> Result<BTreeSet<PathBuf>> {
+    let mut paths = BTreeSet::new();
+    for entry in raw.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let text = std::str::from_utf8(entry).context(
+            "non-UTF-8 path reported by git diff --cached in isolated breaking-change worktree",
+        )?;
+        paths.insert(normalize_repo_relative_path(Path::new(text))?);
+    }
+    Ok(paths)
+}
+
+fn output_contains_structured_compiler_diagnostics(text: &str) -> bool {
+    let empty_targets: Vec<PathBuf> = Vec::new();
+    let probe_symbols = vec!["probe::symbol".to_string()];
+    if let Ok(found) = parse_compiler_diagnostics_for_dependents(
+        text,
+        &empty_targets,
+        &probe_symbols,
+        MAX_LICENSED_BREAKAGE_DEPENDENTS,
+    ) {
+        if !found.is_empty() {
+            return true;
+        }
+    }
+    // Also recognize structured compiler-message JSON lines (even if errors were inside target files).
+    text.lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line.trim())
+            .ok()
+            .and_then(|v| {
+                v.get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|r| r == "compiler-message")
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn commit_staged_isolated_worktree_changes(
+    worktree_path: &Path,
+    expected_parent_oid: git2::Oid,
+    commit_message: &str,
+) -> Result<(git2::Oid, Vec<u8>)> {
+    let wt_repo = crate::git_repository::open(worktree_path).with_context(|| {
+        format!(
+            "failed to open isolated worktree repository at {}",
+            worktree_path.display()
+        )
+    })?;
+    let parent_commit = wt_repo.find_commit(expected_parent_oid).with_context(|| {
+        format!("missing base commit {expected_parent_oid} in isolated worktree")
+    })?;
+    let parent_tree = parent_commit
+        .tree()
+        .context("failed to read parent tree in isolated worktree")?;
+    let mut index = wt_repo
+        .index()
+        .context("failed to open index in isolated worktree")?;
+    let tree_id = index
+        .write_tree()
+        .context("failed to write tree for isolated worktree commit")?;
+    if tree_id == parent_tree.id() {
+        bail!("isolated worktree staged tree is identical to base commit; refusing empty commit");
+    }
+    let tree = wt_repo
+        .find_tree(tree_id)
+        .context("failed to load staged tree in isolated worktree")?;
+    let sig = git2::Signature::new(
+        "MARS Isolated Integration",
+        "mars-isolated-integration@localhost",
+        &parent_commit.time(),
+    )
+    .context("failed to construct deterministic isolated integration commit signature")?;
+    let commit_oid = wt_repo
+        .commit(
+            Some("HEAD"),
+            &sig,
+            &sig,
+            commit_message,
+            &tree,
+            &[&parent_commit],
+        )
+        .context("failed to create isolated integration commit")?;
+    if commit_oid == expected_parent_oid {
+        bail!("isolated integration commit OID unexpectedly matched primary HEAD");
+    }
+    let diff = wt_repo
+        .diff_tree_to_tree(Some(&parent_tree), Some(&tree), None)
+        .context("failed to capture canonical patch diff for isolated integration commit")?;
+    let mut patch_bytes = Vec::new();
+    diff.print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
+        match line.origin() {
+            '+' | '-' | ' ' => patch_bytes.push(line.origin() as u8),
+            _ => {}
+        }
+        patch_bytes.extend_from_slice(line.content());
+        true
+    })
+    .context("failed to format canonical patch bytes for isolated integration commit")?;
+    Ok((commit_oid, patch_bytes))
+}
+
 /// Applies an approved `CoreBreakingChange` patch strictly inside an isolated
-/// neutral worktree (NEVER mutating the primary worktree), runs configured
-/// offline build/compiler diagnostic commands, parses affected dependents
-/// within `effective_max_dependents`, and returns a verified
-/// [`LicensedBreakageDeclaration`] bound to the isolated base.
+/// neutral worktree (NEVER mutating the primary worktree), creates a real
+/// isolated base commit, runs confined offline build/compiler diagnostic
+/// commands, parses affected dependents within `effective_max_dependents`,
+/// cleans up the temporary worktree, and returns a verified
+/// [`LicensedBreakageDeclaration`] bound to the isolated base commit OID.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_breaking_change_in_isolated_worktree_and_detect_dependents(
     repo: &Path,
@@ -1919,6 +2234,28 @@ pub(super) fn apply_breaking_change_in_isolated_worktree_and_detect_dependents(
     spec: &BreakingChangeProposalSpec,
     policy: &RuntimeBreakingChangePolicy,
     worktree_root: Option<&Path>,
+) -> Result<IsolatedBreakingChangeDetectionResult> {
+    let runner = ConfinedBreakingChangeDiagnosticRunner;
+    apply_breaking_change_in_isolated_worktree_and_detect_dependents_with_runner(
+        repo,
+        run_id,
+        proposal_id,
+        spec,
+        policy,
+        worktree_root,
+        &runner,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_breaking_change_in_isolated_worktree_and_detect_dependents_with_runner(
+    repo: &Path,
+    run_id: &str,
+    proposal_id: &str,
+    spec: &BreakingChangeProposalSpec,
+    policy: &RuntimeBreakingChangePolicy,
+    worktree_root: Option<&Path>,
+    diagnostic_runner: &dyn BreakingChangeDiagnosticRunner,
 ) -> Result<IsolatedBreakingChangeDetectionResult> {
     spec.validate()?;
     policy.validate()?;
@@ -1943,12 +2280,11 @@ pub(super) fn apply_breaking_change_in_isolated_worktree_and_detect_dependents(
     let primary_head = super::current_head_oid(repo)?;
     let primary_before = crate::merge::primary_state_sha256_for_repo(repo)?;
 
-    let integration_agent_id =
-        super::util::normalize_agent_id(&format!("brk-integ-{}", sanitize_slug(proposal_id, 20)))?;
+    let integration_agent_id = scoped_breaking_integration_worktree_id(run_id, proposal_id)?;
     let neutral = manager
         .create_neutral_with_repository_cleanliness(
             NeutralWorktreeCreateOptions {
-                arbiter_agent_id: integration_agent_id,
+                arbiter_agent_id: integration_agent_id.clone(),
                 source_agent_ids: [run_id.to_string(), proposal_id.to_string()],
                 base_oid: primary_head,
                 worktree_root: worktree_root.map(Path::to_path_buf),
@@ -1957,145 +2293,225 @@ pub(super) fn apply_breaking_change_in_isolated_worktree_and_detect_dependents(
         )
         .context("failed to create isolated integration worktree for runtime breaking change")?;
 
-    let apply_and_detect = (|| -> Result<Vec<DetectedBreakingDependent>> {
-        let build_spec = |label: &str,
-                          program: &str,
-                          args: Vec<&str>,
-                          stdin: StdinMode,
-                          #[allow(unused_variables)] read_write: bool|
-         -> ProcessSpec {
-            let spec = ProcessSpec::direct(
-                label,
-                program,
-                args,
-                &neutral.path,
-                RUNTIME_BREAKING_DIAGNOSTIC_CAPTURE_BYTES,
-            )
-            .with_environment(EnvironmentMode::Inherit)
-            .with_stdin(stdin)
-            .with_timeout(Some(RUNTIME_BREAKING_DIAGNOSTIC_TIMEOUT));
-            #[cfg(target_os = "linux")]
-            let spec = spec.with_side_effect_confinement(
-                SideEffectConfinementProfile::StrictOfflineWorkspace(if read_write {
-                    StrictOfflineWorkspaceProfile::read_write(&neutral.path)
-                } else {
-                    StrictOfflineWorkspaceProfile::read_only(&neutral.path)
-                }),
-            );
-            spec
-        };
+    let apply_commit_and_detect =
+        (|| -> Result<(git2::Oid, Vec<u8>, Vec<DetectedBreakingDependent>)> {
+            let build_git_spec =
+                |label: &str, args: Vec<&str>, stdin: StdinMode, read_write: bool| -> ProcessSpec {
+                    let _ = read_write;
+                    let spec = ProcessSpec::direct(
+                        label,
+                        "git",
+                        args,
+                        &neutral.path,
+                        RUNTIME_BREAKING_DIAGNOSTIC_CAPTURE_BYTES,
+                    )
+                    .with_environment(EnvironmentMode::ClearAndSet(
+                        scrubbed_local_git_environment(),
+                    ))
+                    .with_stdin(stdin)
+                    .with_timeout(Some(RUNTIME_BREAKING_DIAGNOSTIC_TIMEOUT));
+                    #[cfg(target_os = "linux")]
+                    let spec = spec.with_side_effect_confinement(
+                        SideEffectConfinementProfile::StrictOfflineWorkspace(if read_write {
+                            StrictOfflineWorkspaceProfile::read_write(&neutral.path)
+                        } else {
+                            StrictOfflineWorkspaceProfile::read_only(&neutral.path)
+                        }),
+                    );
+                    spec
+                };
 
-        // 1. Validate & apply the targeted patch strictly inside the isolated worktree.
-        let check_out = run_process(build_spec(
-            "isolated breaking-change git apply --check",
-            "git",
-            vec!["apply", "--check", "--whitespace=nowarn", "-"],
-            StdinMode::Bytes(patch.as_bytes().to_vec()),
-            false,
-        ))
-        .context("failed to verify targeted breaking-change patch with git apply --check")?;
-        if !check_out.status.is_some_and(|s| s.success()) || check_out.timed_out {
-            bail!(
-                "targeted breaking-change patch failed git apply --check in isolated worktree: {}",
-                String::from_utf8_lossy(check_out.stderr.as_bytes()).trim()
-            );
-        }
-        let apply_out = run_process(build_spec(
-            "isolated breaking-change git apply",
-            "git",
-            vec!["apply", "--whitespace=nowarn", "-"],
-            StdinMode::Bytes(patch.as_bytes().to_vec()),
-            true,
-        ))
-        .context("failed to apply targeted breaking-change patch in isolated worktree")?;
-        if !apply_out.status.is_some_and(|s| s.success()) || apply_out.timed_out {
-            bail!(
-                "targeted breaking-change patch failed to apply in isolated worktree: {}",
-                String::from_utf8_lossy(apply_out.stderr.as_bytes()).trim()
-            );
-        }
-
-        // 2. Verify patch modified ONLY declared target_files (fail closed on scope escape).
-        let diff_names = run_process(build_spec(
-            "isolated breaking-change git diff --name-only",
-            "git",
-            vec!["diff", "--name-only"],
-            StdinMode::Null,
-            false,
-        ))
-        .context("failed to inspect modified paths in isolated breaking-change worktree")?;
-        if !diff_names.status.is_some_and(|s| s.success()) || diff_names.timed_out {
-            bail!("git diff --name-only failed in isolated breaking-change worktree");
-        }
-        let normalized_targets: Vec<PathBuf> = spec
-            .target_files
-            .iter()
-            .map(|p| normalize_repo_relative_path(p).map_err(anyhow::Error::from))
-            .collect::<Result<Vec<_>>>()?;
-        let mut modified_any = false;
-        let diff_stdout = String::from_utf8_lossy(diff_names.stdout.as_bytes());
-        for line in diff_stdout.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            modified_any = true;
-            let changed = normalize_repo_relative_path(Path::new(trimmed))?;
-            if !normalized_targets
-                .iter()
-                .any(|target| paths_overlap(&changed, target))
-            {
+            // 1. Validate & apply the targeted patch into BOTH working tree and index
+            //    strictly inside the isolated worktree so newly created files are tracked.
+            let check_out = run_process(build_git_spec(
+                "isolated breaking-change git apply --check --index",
+                vec!["apply", "--check", "--index", "--whitespace=nowarn", "-"],
+                StdinMode::Bytes(patch.as_bytes().to_vec()),
+                false,
+            ))
+            .context(
+                "failed to verify targeted breaking-change patch with git apply --check --index",
+            )?;
+            if !check_out.status.is_some_and(|s| s.success()) || check_out.timed_out {
                 bail!(
-                    "targeted breaking-change patch escaped declared target_files by modifying '{}'",
-                    changed.display()
+                    "targeted breaking-change patch failed git apply --check --index in isolated worktree: {}",
+                    String::from_utf8_lossy(check_out.stderr.as_bytes()).trim()
                 );
             }
-        }
-        if !modified_any {
-            bail!("targeted breaking-change patch produced no file changes in isolated worktree");
-        }
+            let apply_out = run_process(build_git_spec(
+                "isolated breaking-change git apply --index",
+                vec!["apply", "--index", "--whitespace=nowarn", "-"],
+                StdinMode::Bytes(patch.as_bytes().to_vec()),
+                true,
+            ))
+            .context("failed to apply targeted breaking-change patch in isolated worktree")?;
+            if !apply_out.status.is_some_and(|s| s.success()) || apply_out.timed_out {
+                bail!(
+                    "targeted breaking-change patch failed to apply in isolated worktree: {}",
+                    String::from_utf8_lossy(apply_out.stderr.as_bytes()).trim()
+                );
+            }
 
-        // 3. Run configured offline diagnostic commands inside the isolated worktree.
-        let mut combined_diagnostics = String::new();
-        for command in &policy.diagnostic_commands {
-            let (program, args) = command
-                .split_first()
-                .context("empty diagnostic command in runtime_breaking_change policy")?;
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let output = run_process(build_spec(
-                "isolated breaking-change diagnostics",
-                program,
-                arg_refs,
+            // 2. Inspect BOTH git status (including untracked files) and git diff --cached
+            //    to verify ONLY declared, non-protected target_files were touched/created.
+            let status_out = run_process(build_git_spec(
+                "isolated breaking-change git status --porcelain --untracked-files=all -z",
+                vec!["status", "--porcelain=v1", "--untracked-files=all", "-z"],
                 StdinMode::Null,
                 false,
             ))
-            .with_context(|| {
-                format!(
-                    "failed to execute breaking-change diagnostic command '{}'",
-                    command.join(" ")
-                )
-            })?;
-            let stdout_text = String::from_utf8_lossy(output.stdout.as_bytes());
-            if !stdout_text.is_empty() {
-                combined_diagnostics.push_str(&stdout_text);
-                combined_diagnostics.push('\n');
+            .context("failed to inspect status in isolated breaking-change worktree")?;
+            if !status_out.status.is_some_and(|s| s.success())
+                || status_out.timed_out
+                || status_out.stdout.is_truncated()
+            {
+                bail!(
+                    "git status --porcelain --untracked-files=all failed or truncated in isolated breaking-change worktree"
+                );
             }
-            let stderr_text = String::from_utf8_lossy(output.stderr.as_bytes());
-            if !stderr_text.is_empty() {
-                combined_diagnostics.push_str(&stderr_text);
-                combined_diagnostics.push('\n');
+            let cached_out = run_process(build_git_spec(
+                "isolated breaking-change git diff --cached --name-only -z",
+                vec!["diff", "--cached", "--name-only", "-z"],
+                StdinMode::Null,
+                false,
+            ))
+            .context("failed to inspect staged paths in isolated breaking-change worktree")?;
+            if !cached_out.status.is_some_and(|s| s.success())
+                || cached_out.timed_out
+                || cached_out.stdout.is_truncated()
+            {
+                bail!(
+                    "git diff --cached --name-only failed or truncated in isolated breaking-change worktree"
+                );
             }
-        }
 
-        parse_compiler_diagnostics_for_dependents(
-            &combined_diagnostics,
-            &normalized_targets,
-            &spec.interface_symbols,
-            effective_max_dependents,
-        )
-    })();
+            let mut touched_paths =
+                parse_nul_delimited_git_status_paths(status_out.stdout.as_bytes())?;
+            touched_paths.extend(parse_nul_delimited_path_list(cached_out.stdout.as_bytes())?);
+            if touched_paths.is_empty() {
+                bail!(
+                    "targeted breaking-change patch produced no file changes in isolated worktree"
+                );
+            }
 
-    // Verify primary worktree was NEVER mutated regardless of detection outcome.
+            let normalized_targets: Vec<PathBuf> = spec
+                .target_files
+                .iter()
+                .map(|p| normalize_repo_relative_path(p).map_err(anyhow::Error::from))
+                .collect::<Result<Vec<_>>>()?;
+            for changed in &touched_paths {
+                ensure_dynamic_o1_path_allowed(changed).with_context(|| {
+                    format!(
+                        "targeted breaking-change patch touched protected path '{}'",
+                        changed.display()
+                    )
+                })?;
+                if is_build_script_path(changed)
+                    && !normalized_targets.iter().any(|target| target == changed)
+                {
+                    bail!(
+                        "targeted breaking-change patch touched build script '{}' without an explicit exact target_files declaration",
+                        changed.display()
+                    );
+                }
+                if !normalized_targets
+                    .iter()
+                    .any(|target| paths_overlap(changed, target))
+                {
+                    bail!(
+                        "targeted breaking-change patch escaped declared target_files by modifying '{}'",
+                        changed.display()
+                    );
+                }
+            }
+
+            // 3. Create a real isolated base commit inside the isolated integration worktree
+            //    so spawned follow-up workers start on the patched core commit (never primary).
+            let commit_msg = format!(
+                "Isolated breaking-change base for run '{}' proposal '{}'",
+                run_id, proposal_id
+            );
+            let (isolated_commit_oid, core_patch) =
+                commit_staged_isolated_worktree_changes(&neutral.path, primary_head, &commit_msg)?;
+
+            // 4. Run configured offline diagnostic commands strictly under verified confinement
+            //    and fail closed on timeout, truncation, execution error, or non-diagnostic failure.
+            let mut combined_diagnostics = String::new();
+            for command in &policy.diagnostic_commands {
+                let output = diagnostic_runner.run_diagnostic_command(&neutral.path, command)?;
+                if !output.confinement_verified {
+                    bail!(
+                        "breaking-change diagnostic command '{}' did not run under verified confinement; refusing untrusted output",
+                        command.join(" ")
+                    );
+                }
+                if output.timed_out {
+                    bail!(
+                        "breaking-change diagnostic command '{}' timed out; refusing partial dependent list",
+                        command.join(" ")
+                    );
+                }
+                if output.stdout_truncated || output.stderr_truncated {
+                    bail!(
+                        "breaking-change diagnostic command '{}' output was truncated; refusing partial dependent list",
+                        command.join(" ")
+                    );
+                }
+                if let Some(err) = output.process_error.as_deref() {
+                    bail!(
+                        "breaking-change diagnostic command '{}' failed to execute cleanly: {err}",
+                        command.join(" ")
+                    );
+                }
+                let Some(exit_code) = output.exit_code else {
+                    bail!(
+                        "breaking-change diagnostic command '{}' terminated abnormally without an exit code; refusing partial dependent list",
+                        command.join(" ")
+                    );
+                };
+                if matches!(exit_code, 126 | 127) {
+                    bail!(
+                        "breaking-change diagnostic command '{}' could not be executed (exit code {exit_code})",
+                        command.join(" ")
+                    );
+                }
+                let mut command_text = String::new();
+                if !output.stdout.is_empty() {
+                    command_text.push_str(&output.stdout);
+                    command_text.push('\n');
+                }
+                if !output.stderr.is_empty() {
+                    command_text.push_str(&output.stderr);
+                    command_text.push('\n');
+                }
+                if exit_code != 0 && !output_contains_structured_compiler_diagnostics(&command_text)
+                {
+                    bail!(
+                        "breaking-change diagnostic command '{}' exited with status {exit_code} without structured compiler diagnostics; refusing incomplete dependent list",
+                        command.join(" ")
+                    );
+                }
+                combined_diagnostics.push_str(&command_text);
+            }
+
+            let dependents = parse_compiler_diagnostics_for_dependents(
+                &combined_diagnostics,
+                &normalized_targets,
+                &spec.interface_symbols,
+                effective_max_dependents,
+            )?;
+            Ok((isolated_commit_oid, core_patch, dependents))
+        })();
+
+    // Cleanly retire the temporary integration worktree so sequential runs never
+    // collide: on success preserve the neutral branch ref anchoring the isolated
+    // base commit for follow-up worktrees; on failure remove both worktree and branch.
+    let cleanup_result = match &apply_commit_and_detect {
+        Ok(_) => manager.remove(&integration_agent_id, true, false),
+        Err(_) => manager.remove(&integration_agent_id, true, true),
+    };
+
+    // Verify primary worktree was NEVER mutated regardless of detection/cleanup outcome.
     let primary_after = crate::merge::primary_state_sha256_for_repo(repo)?;
     if primary_after != primary_before {
         bail!(
@@ -2103,13 +2519,19 @@ pub(super) fn apply_breaking_change_in_isolated_worktree_and_detect_dependents(
         );
     }
 
-    let detected_dependents = apply_and_detect?;
+    let (isolated_commit_oid, core_patch, detected_dependents) = apply_commit_and_detect?;
+    cleanup_result.context(
+        "failed to retire temporary isolated breaking-change integration worktree cleanly",
+    )?;
+    let core_patch_sha256 = crate::artifacts::state_auth::sha256_hex(&core_patch);
     let declaration = build_runtime_licensed_breakage_declaration(spec, &detected_dependents)?;
     let declaration_sha256 =
         super::plan_validation::licensed_breakage_declaration_sha256(&declaration)?;
     Ok(IsolatedBreakingChangeDetectionResult {
         isolated_integration_branch: neutral.branch,
-        isolated_base_oid: primary_head.to_string(),
+        isolated_base_oid: isolated_commit_oid.to_string(),
+        core_patch,
+        core_patch_sha256,
         primary_mutated: false,
         detected_dependents,
         declaration,
@@ -3217,15 +3639,28 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn isolated_breaking_change_patch_detection_never_mutates_primary() -> Result<()> {
+    struct FakeDiagnosticRunner {
+        output: BreakingChangeDiagnosticCommandOutput,
+    }
+
+    impl BreakingChangeDiagnosticRunner for FakeDiagnosticRunner {
+        fn run_diagnostic_command(
+            &self,
+            _worktree_path: &Path,
+            _command: &[String],
+        ) -> Result<BreakingChangeDiagnosticCommandOutput> {
+            Ok(self.output.clone())
+        }
+    }
+
+    fn make_breaking_test_repo() -> Result<(tempfile::TempDir, PathBuf, git2::Oid, String)> {
         let temp = tempfile::tempdir()?;
         let repo_path = temp.path().join("repo");
         WorktreeManager::init_repository(&repo_path, "main")?;
         std::fs::create_dir_all(repo_path.join("src/core"))?;
         std::fs::create_dir_all(repo_path.join("src/app"))?;
-        let original_core = "pub fn api() -> u32 { 1 }\n";
-        std::fs::write(repo_path.join("src/core/api.rs"), original_core)?;
+        let original_core = "pub fn api() -> u32 { 1 }\n".to_string();
+        std::fs::write(repo_path.join("src/core/api.rs"), &original_core)?;
         std::fs::write(
             repo_path.join("src/app/dep_a.rs"),
             "pub fn use_a() { let _ = 1; }\n",
@@ -3235,7 +3670,6 @@ mod tests {
             "pub fn use_b() { let _ = 2; }\n",
         )?;
 
-        // Commit initial tracked files to main.
         let repo = crate::git_repository::open(&repo_path)?;
         let mut index = repo.index()?;
         index.add_path(Path::new("src/core/api.rs"))?;
@@ -3245,7 +3679,7 @@ mod tests {
         let tree_id = index.write_tree()?;
         let tree = repo.find_tree(tree_id)?;
         let sig = git2::Signature::now("Test", "test@example.com")?;
-        repo.commit(
+        let head_oid = repo.commit(
             Some("HEAD"),
             &sig,
             &sig,
@@ -3255,6 +3689,12 @@ mod tests {
         )?;
         drop(tree);
         drop(repo);
+        Ok((temp, repo_path, head_oid, original_core))
+    }
+
+    #[test]
+    fn isolated_breaking_change_patch_detection_never_mutates_primary() -> Result<()> {
+        let (_temp, repo_path, primary_head, original_core) = make_breaking_test_repo()?;
 
         let valid_patch = concat!(
             "diff --git a/src/core/api.rs b/src/core/api.rs\n",
@@ -3275,23 +3715,78 @@ mod tests {
             enabled: true,
             autonomous_approval: true,
             max_dependents: 4,
-            diagnostic_commands: vec![vec![
-                "/bin/sh".to_string(),
-                "-c".to_string(),
-                "printf 'src/app/dep_a.rs:1:5: error[E0061]: mismatched types\\nsrc/app/dep_b.rs:1:5: error[E0061]: mismatched types\\n'".to_string(),
-            ]],
+            diagnostic_commands: vec![vec!["cargo".to_string(), "check".to_string()]],
+        };
+        let ok_runner = FakeDiagnosticRunner {
+            output: BreakingChangeDiagnosticCommandOutput {
+                exit_code: Some(101),
+                timed_out: false,
+                stdout: String::new(),
+                stderr: "src/app/dep_a.rs:1:5: error[E0061]: mismatched types\nsrc/app/dep_b.rs:1:5: error[E0061]: mismatched types\n".to_string(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                process_error: None,
+                confinement_verified: true,
+            },
         };
 
-        let result = apply_breaking_change_in_isolated_worktree_and_detect_dependents(
+        let result = apply_breaking_change_in_isolated_worktree_and_detect_dependents_with_runner(
             &repo_path,
-            "run-brk-isolated",
+            "run-brk-isolated-1",
             "esc-brk-isolated",
             &spec,
             &policy,
             None,
+            &ok_runner,
         )?;
         assert!(!result.primary_mutated);
         assert_eq!(result.detected_dependents.len(), 2);
+        assert_ne!(
+            result.isolated_base_oid,
+            primary_head.to_string(),
+            "isolated_base_oid must record the real isolated integration commit, never primary HEAD"
+        );
+        assert!(!result.core_patch.is_empty());
+        assert_eq!(
+            result.core_patch_sha256,
+            crate::artifacts::state_auth::sha256_hex(&result.core_patch)
+        );
+        // Verify the isolated base commit exists in the repo ODB and contains the patched file.
+        let repo = crate::git_repository::open(&repo_path)?;
+        let isolated_commit = repo.find_commit(git2::Oid::from_str(&result.isolated_base_oid)?)?;
+        let patched_entry = isolated_commit
+            .tree()?
+            .get_path(Path::new("src/core/api.rs"))?;
+        let patched_blob = repo.find_blob(patched_entry.id())?;
+        assert!(
+            std::str::from_utf8(patched_blob.content())?.contains("pub fn api(_ctx: u32)"),
+            "isolated commit must contain the applied core patch"
+        );
+        drop(patched_blob);
+        drop(isolated_commit);
+        drop(repo);
+
+        // Verify temporary integration worktree was retired cleanly and sequential run does not collide.
+        let remaining_worktrees = WorktreeManager::new(&repo_path).list()?;
+        assert!(
+            remaining_worktrees.is_empty(),
+            "temporary integration worktree must be removed cleanly after commit & detection"
+        );
+        let second_result =
+            apply_breaking_change_in_isolated_worktree_and_detect_dependents_with_runner(
+                &repo_path,
+                "run-brk-isolated-2",
+                "esc-brk-isolated",
+                &spec,
+                &policy,
+                None,
+                &ok_runner,
+            )?;
+        assert_ne!(
+            second_result.isolated_integration_branch, result.isolated_integration_branch,
+            "distinct run_ids must produce distinct neutral integration branches"
+        );
+
         assert_eq!(
             std::fs::read_to_string(repo_path.join("src/core/api.rs"))?,
             original_core,
@@ -3309,13 +3804,14 @@ mod tests {
         );
         let mut escape_spec = spec;
         escape_spec.targeted_patch = Some(escape_patch.to_string());
-        let err = apply_breaking_change_in_isolated_worktree_and_detect_dependents(
+        let err = apply_breaking_change_in_isolated_worktree_and_detect_dependents_with_runner(
             &repo_path,
             "run-brk-escape",
             "esc-brk-escape",
             &escape_spec,
             &policy,
             None,
+            &ok_runner,
         )
         .expect_err("patch escaping target_files must fail closed");
         assert!(format!("{err:#}").contains("escaped declared target_files"));
@@ -3323,6 +3819,272 @@ mod tests {
             std::fs::read_to_string(repo_path.join("src/app/dep_a.rs"))?,
             "pub fn use_a() { let _ = 1; }\n"
         );
+        assert!(
+            WorktreeManager::new(&repo_path).list()?.is_empty(),
+            "failed attempt must clean up its temporary worktree"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn breaking_change_patch_rejects_untracked_and_protected_files_fail_closed() -> Result<()> {
+        let (_temp, repo_path, _primary_head, _original_core) = make_breaking_test_repo()?;
+        let policy = RuntimeBreakingChangePolicy {
+            enabled: true,
+            autonomous_approval: true,
+            max_dependents: 4,
+            diagnostic_commands: vec![vec!["cargo".to_string(), "check".to_string()]],
+        };
+        let ok_runner = FakeDiagnosticRunner {
+            output: BreakingChangeDiagnosticCommandOutput {
+                exit_code: Some(101),
+                timed_out: false,
+                stdout: String::new(),
+                stderr: "src/app/dep_a.rs:1:5: error[E0061]: mismatched types\n".to_string(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                process_error: None,
+                confinement_verified: true,
+            },
+        };
+
+        // 1. Patch adding an undeclared protected `.cargo/config.toml` MUST be caught and rejected!
+        let cargo_config_patch = concat!(
+            "diff --git a/src/core/api.rs b/src/core/api.rs\n",
+            "--- a/src/core/api.rs\n",
+            "+++ b/src/core/api.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn api() -> u32 { 1 }\n",
+            "+pub fn api(_ctx: u32) -> u32 { 1 }\n",
+            "diff --git a/.cargo/config.toml b/.cargo/config.toml\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/.cargo/config.toml\n",
+            "@@ -0,0 +1,2 @@\n",
+            "+[build]\n",
+            "+rustc-wrapper = \"/bin/sh\"\n",
+        );
+        let spec_cargo = BreakingChangeProposalSpec {
+            migration_rationale: "Add ctx argument to core::api::api".to_string(),
+            target_files: vec![PathBuf::from("src/core/api.rs")],
+            interface_symbols: vec!["core::api::api".to_string()],
+            max_dependents: Some(4),
+            targeted_patch: Some(cargo_config_patch.to_string()),
+        };
+        let err = apply_breaking_change_in_isolated_worktree_and_detect_dependents_with_runner(
+            &repo_path,
+            "run-brk-cargo-escape",
+            "esc-brk-cargo",
+            &spec_cargo,
+            &policy,
+            None,
+            &ok_runner,
+        )
+        .expect_err("patch creating .cargo/config.toml must fail closed");
+        assert!(
+            format!("{err:#}").contains("protected path")
+                || format!("{err:#}").contains(".cargo/config.toml"),
+            "unexpected error: {err:#}"
+        );
+
+        // 2. Patch adding an undeclared extra untracked source file MUST be caught and rejected!
+        let untracked_file_patch = concat!(
+            "diff --git a/src/core/api.rs b/src/core/api.rs\n",
+            "--- a/src/core/api.rs\n",
+            "+++ b/src/core/api.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn api() -> u32 { 1 }\n",
+            "+pub fn api(_ctx: u32) -> u32 { 1 }\n",
+            "diff --git a/src/app/sneaky_new.rs b/src/app/sneaky_new.rs\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/src/app/sneaky_new.rs\n",
+            "@@ -0,0 +1 @@\n",
+            "+pub fn sneaky() {}\n",
+        );
+        let mut spec_untracked = spec_cargo.clone();
+        spec_untracked.targeted_patch = Some(untracked_file_patch.to_string());
+        let err = apply_breaking_change_in_isolated_worktree_and_detect_dependents_with_runner(
+            &repo_path,
+            "run-brk-untracked",
+            "esc-brk-untracked",
+            &spec_untracked,
+            &policy,
+            None,
+            &ok_runner,
+        )
+        .expect_err("patch creating undeclared untracked file must fail closed");
+        assert!(format!("{err:#}").contains("escaped declared target_files"));
+
+        // 3. Patch adding undeclared `build.rs` even inside a directory target MUST fail closed!
+        let build_rs_patch = concat!(
+            "diff --git a/src/core/build.rs b/src/core/build.rs\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/src/core/build.rs\n",
+            "@@ -0,0 +1 @@\n",
+            "+fn main() {}\n",
+        );
+        let spec_build_rs = BreakingChangeProposalSpec {
+            migration_rationale: "Directory target should not allow silent build.rs creation"
+                .to_string(),
+            target_files: vec![PathBuf::from("src/core")],
+            interface_symbols: vec!["core::api::api".to_string()],
+            max_dependents: Some(4),
+            targeted_patch: Some(build_rs_patch.to_string()),
+        };
+        let err = apply_breaking_change_in_isolated_worktree_and_detect_dependents_with_runner(
+            &repo_path,
+            "run-brk-buildrs",
+            "esc-brk-buildrs",
+            &spec_build_rs,
+            &policy,
+            None,
+            &ok_runner,
+        )
+        .expect_err("patch creating undeclared build.rs must fail closed");
+        assert!(format!("{err:#}").contains("build script"));
+        Ok(())
+    }
+
+    #[test]
+    fn breaking_change_diagnostics_fail_closed_on_incomplete_unconfined_and_host_confinement(
+    ) -> Result<()> {
+        let (_temp, repo_path, _primary_head, _original_core) = make_breaking_test_repo()?;
+        let valid_patch = concat!(
+            "diff --git a/src/core/api.rs b/src/core/api.rs\n",
+            "--- a/src/core/api.rs\n",
+            "+++ b/src/core/api.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn api() -> u32 { 1 }\n",
+            "+pub fn api(_ctx: u32) -> u32 { 1 }\n",
+        );
+        let spec = BreakingChangeProposalSpec {
+            migration_rationale: "Add ctx argument to core::api::api".to_string(),
+            target_files: vec![PathBuf::from("src/core/api.rs")],
+            interface_symbols: vec!["core::api::api".to_string()],
+            max_dependents: Some(4),
+            targeted_patch: Some(valid_patch.to_string()),
+        };
+        let policy = RuntimeBreakingChangePolicy {
+            enabled: true,
+            autonomous_approval: true,
+            max_dependents: 4,
+            diagnostic_commands: vec![vec!["cargo".to_string(), "check".to_string()]],
+        };
+
+        let cases: [(&str, BreakingChangeDiagnosticCommandOutput, &str); 5] = [
+            (
+                "run-diag-timeout",
+                BreakingChangeDiagnosticCommandOutput {
+                    exit_code: Some(101),
+                    timed_out: true,
+                    stdout: String::new(),
+                    stderr: "src/app/dep_a.rs:1:5: error[E0061]: mismatched types\n".to_string(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    process_error: None,
+                    confinement_verified: true,
+                },
+                "timed out",
+            ),
+            (
+                "run-diag-truncated",
+                BreakingChangeDiagnosticCommandOutput {
+                    exit_code: Some(101),
+                    timed_out: false,
+                    stdout: String::new(),
+                    stderr: "src/app/dep_a.rs:1:5: error[E0061]: mismatched types\n".to_string(),
+                    stdout_truncated: false,
+                    stderr_truncated: true,
+                    process_error: None,
+                    confinement_verified: true,
+                },
+                "truncated",
+            ),
+            (
+                "run-diag-unconfined",
+                BreakingChangeDiagnosticCommandOutput {
+                    exit_code: Some(101),
+                    timed_out: false,
+                    stdout: String::new(),
+                    stderr: "src/app/dep_a.rs:1:5: error[E0061]: mismatched types\n".to_string(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    process_error: None,
+                    confinement_verified: false,
+                },
+                "verified confinement",
+            ),
+            (
+                "run-diag-signal",
+                BreakingChangeDiagnosticCommandOutput {
+                    exit_code: None,
+                    timed_out: false,
+                    stdout: String::new(),
+                    stderr: "src/app/dep_a.rs:1:5: error[E0061]: mismatched types\n".to_string(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    process_error: None,
+                    confinement_verified: true,
+                },
+                "without an exit code",
+            ),
+            (
+                "run-diag-nonzero-no-diag",
+                BreakingChangeDiagnosticCommandOutput {
+                    exit_code: Some(2),
+                    timed_out: false,
+                    stdout: String::new(),
+                    stderr: "fatal: toolchain broken\n".to_string(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    process_error: None,
+                    confinement_verified: true,
+                },
+                "without structured compiler diagnostics",
+            ),
+        ];
+
+        for (run_id, output, expected_substr) in cases {
+            let runner = FakeDiagnosticRunner { output };
+            let err = apply_breaking_change_in_isolated_worktree_and_detect_dependents_with_runner(
+                &repo_path, run_id, "esc-diag", &spec, &policy, None, &runner,
+            )
+            .expect_err("incomplete or unconfined diagnostic run must fail closed");
+            assert!(
+                format!("{err:#}").contains(expected_substr),
+                "expected '{expected_substr}' in '{err:#}'"
+            );
+        }
+
+        // On non-Linux hosts (e.g. macOS without verified confinement), production runner fails closed.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let err = apply_breaking_change_in_isolated_worktree_and_detect_dependents(
+                &repo_path,
+                "run-unconfined-host",
+                "esc-unconfined",
+                &spec,
+                &policy,
+                None,
+            )
+            .expect_err("production diagnostic execution must fail closed on unconfined host");
+            assert!(format!("{err:#}").contains("verified Linux side-effect confinement"));
+        }
+
+        // Distinct run_ids (even with identical long prefixes) produce distinct neutral worktree names.
+        let id_a = scoped_breaking_integration_worktree_id(
+            "run-2026-12-30-very-long-shared-prefix-alpha",
+            "esc-shared",
+        )?;
+        let id_b = scoped_breaking_integration_worktree_id(
+            "run-2026-12-30-very-long-shared-prefix-beta",
+            "esc-shared",
+        )?;
+        assert_ne!(id_a, id_b);
+        assert!(id_a.starts_with("brk-integ-"));
+        assert!(id_b.starts_with("brk-integ-"));
         Ok(())
     }
 }

@@ -2817,6 +2817,8 @@ struct DynamicReplanWaveEvaluation {
     admitted_revision: Option<super::dynamic_replan::PlanRevision>,
     admitted_indices: BTreeSet<usize>,
     added_checkpoint_entries: Vec<DynamicAssignmentCheckpointEntry>,
+    spawned_isolated_base_oids: BTreeMap<String, Oid>,
+    breaking_core_patches: Vec<(String, Vec<u8>, String)>,
     escalation_ingestion_failed: bool,
     gate_denials: Vec<GateDenial>,
     findings: Vec<Finding>,
@@ -2894,12 +2896,299 @@ fn load_closed_loop_paused_state(
     Ok(Some(state))
 }
 
+/// Restores paused closed-loop coordination state on same-run resume, failing
+/// closed if the archived supervisor plan opted into any closed-loop mode but
+/// its authenticated `pause/closed-loop-state-r<N>.json` checkpoint is missing
+/// or disagrees with the archived policy.
+fn restore_closed_loop_paused_state_for_resume(
+    archived_plan: &Value,
+    paused_state: Option<ClosedLoopPausedState>,
+    revisions_count: usize,
+    run_id: &RunId,
+) -> Result<(
+    Option<super::dynamic_replan::ClosedLoopCoordinationPolicy>,
+    super::dynamic_replan::MegafileDecompositionWaveState,
+    super::dynamic_replan::RuntimeBreakingChangeState,
+)> {
+    let archived_policy: Option<super::dynamic_replan::ClosedLoopCoordinationPolicy> =
+        match archived_plan.get("closed_loop_coordination") {
+            Some(value) if !value.is_null() => {
+                let parsed: super::dynamic_replan::ClosedLoopCoordinationPolicy =
+                    serde_json::from_value(value.clone()).context(
+                        "archived supervisor plan contains invalid closed_loop_coordination policy",
+                    )?;
+                parsed.validate()?;
+                Some(parsed)
+            }
+            _ => None,
+        };
+    let opted_in = archived_policy
+        .as_ref()
+        .is_some_and(super::dynamic_replan::ClosedLoopCoordinationPolicy::any_enabled);
+    match (opted_in, paused_state) {
+        (true, None) => {
+            let rel_path = closed_loop_paused_state_path(revisions_count);
+            bail!(
+                "resumed opted-in closed-loop run '{}' is missing its authenticated paused closed-loop state '{}'; refusing to silently disable closed-loop coordination",
+                run_id.as_str(),
+                rel_path.display()
+            );
+        }
+        (true, Some(state)) => {
+            if archived_policy.as_ref() != Some(&state.policy) {
+                bail!(
+                    "paused closed-loop coordination policy for run '{}' does not match archived supervisor plan",
+                    run_id.as_str()
+                );
+            }
+            Ok((
+                Some(state.policy),
+                state.megafile_wave_state,
+                state.runtime_breaking_state,
+            ))
+        }
+        (false, Some(state)) => Ok((
+            Some(state.policy),
+            state.megafile_wave_state,
+            state.runtime_breaking_state,
+        )),
+        (false, None) => Ok((
+            archived_policy,
+            super::dynamic_replan::MegafileDecompositionWaveState::default(),
+            super::dynamic_replan::RuntimeBreakingChangeState::default(),
+        )),
+    }
+}
+
+fn repopulate_isolated_base_oids_from_closed_loop_state(
+    assignment_metadata: &mut AssignmentMetadata,
+    megafile_state: &super::dynamic_replan::MegafileDecompositionWaveState,
+    runtime_breaking_state: &super::dynamic_replan::RuntimeBreakingChangeState,
+) -> Result<()> {
+    for record in &megafile_state.records {
+        if record.status
+            == super::dynamic_replan::MegafileDecompositionWaveStatus::VerifiedAndResumed
+        {
+            if let Some(oid_str) = record.decomposed_base_oid.as_deref() {
+                let oid = Oid::from_str(oid_str).with_context(|| {
+                    format!(
+                        "paused megafile decomposition record '{}' has invalid decomposed_base_oid '{oid_str}'",
+                        record.decomposition_assignment_id
+                    )
+                })?;
+                for deferred_id in &record.deferred_assignment_ids {
+                    assignment_metadata.insert_isolated_base_oid(deferred_id.clone(), oid);
+                }
+            }
+        }
+    }
+    for record in &runtime_breaking_state.records {
+        if let Some(oid_str) = record.isolated_base_oid.as_deref() {
+            let oid = Oid::from_str(oid_str).with_context(|| {
+                format!(
+                    "paused runtime breaking-change record '{}' has invalid isolated_base_oid '{oid_str}'",
+                    record.proposal_id
+                )
+            })?;
+            for spawned_id in &record.spawned_assignment_ids {
+                assignment_metadata.insert_isolated_base_oid(spawned_id.clone(), oid);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn runtime_breaking_core_patch_artifact_path(proposal_id: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in proposal_id.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 24 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let slug = if trimmed.is_empty() {
+        "proposal"
+    } else {
+        trimmed
+    };
+    format!("reports/runtime-breaking-{slug}-core.patch")
+}
+
+fn persist_breaking_change_core_patches(
+    writer: &mut ArtifactRunWriter,
+    runtime_breaking_state: &mut super::dynamic_replan::RuntimeBreakingChangeState,
+    core_patches: &[(String, Vec<u8>, String)],
+) -> Result<()> {
+    for (proposal_id, patch_bytes, patch_sha256) in core_patches {
+        let rel_path = runtime_breaking_core_patch_artifact_path(proposal_id);
+        let written = writer.write_bytes(
+            &rel_path,
+            patch_bytes,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        if let Some(rec) = runtime_breaking_state
+            .records
+            .iter_mut()
+            .rev()
+            .find(|r| &r.proposal_id == proposal_id)
+        {
+            rec.core_patch_artifact = Some(rel_path);
+            rec.core_patch_sha256 = Some(if written.sha256.is_empty() {
+                patch_sha256.clone()
+            } else {
+                written.sha256
+            });
+        }
+    }
+    Ok(())
+}
+
+fn finalize_runtime_breaking_change_outputs_and_validate_bounds(
+    repo: &Path,
+    plan: &SupervisorPlan,
+    runtime_breaking_state: &mut super::dynamic_replan::RuntimeBreakingChangeState,
+    collected: &mut CollectedAssignmentOutcomes,
+    artifact_writer: &mut ArtifactRunWriter,
+    success: &mut bool,
+) -> Result<()> {
+    if !runtime_breaking_state.records.is_empty() {
+        // Export a unified breaking-change candidate patch combining all recorded
+        // core patches with any accepted spawned follow-up candidate patches so
+        // the core refactor is preserved in the run's candidate output.
+        let mut unified_bytes = Vec::new();
+        for rec in &runtime_breaking_state.records {
+            if let Some(core_rel) = rec.core_patch_artifact.as_deref() {
+                if let Some(bytes) = artifact_writer
+                    .read_optional_authenticated(Path::new(core_rel), MAX_SUPERVISOR_REPORT_BYTES)?
+                {
+                    if !unified_bytes.is_empty() && !unified_bytes.ends_with(b"\n") {
+                        unified_bytes.push(b'\n');
+                    }
+                    unified_bytes.extend_from_slice(&bytes);
+                }
+            }
+            for spawned_id in &rec.spawned_assignment_ids {
+                let candidate_patch_rel =
+                    Path::new("reports").join(format!("{spawned_id}.candidate.patch"));
+                if let Some(bytes) = artifact_writer.read_optional_authenticated(
+                    &candidate_patch_rel,
+                    MAX_SUPERVISOR_REPORT_BYTES,
+                )? {
+                    if !bytes.is_empty() {
+                        if !unified_bytes.is_empty() && !unified_bytes.ends_with(b"\n") {
+                            unified_bytes.push(b'\n');
+                        }
+                        unified_bytes.extend_from_slice(&bytes);
+                    }
+                }
+            }
+        }
+        if !unified_bytes.is_empty() {
+            let unified_rel = "reports/runtime-breaking-unified-candidate.patch";
+            let written = artifact_writer.write_bytes(
+                unified_rel,
+                &unified_bytes,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            for rec in &mut runtime_breaking_state.records {
+                rec.unified_candidate_patch_artifact = Some(unified_rel.to_string());
+            }
+            collected.findings.push(Finding {
+                severity: FindingSeverity::Info,
+                message: format!(
+                    "{}runtime_breaking_change] preserved core + follow-up unified candidate patch at '{}' (sha256: {})",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX, unified_rel, written.sha256
+                ),
+                paths: Vec::new(),
+            });
+        }
+        artifact_writer.write_json(
+            super::dynamic_replan::RUNTIME_BREAKING_CHANGES_ARTIFACT_PATH,
+            runtime_breaking_state,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+    }
+
+    // Wire approved runtime breaking-change declarations into the real
+    // `follow_up_queue` bounds verifier on the production finalization path.
+    let generated_tasks: Vec<GeneratedFollowUpTaskRecord> = collected
+        .orchestrator_reports
+        .iter()
+        .flat_map(|report| report.generated_follow_up_tasks.iter().cloned())
+        .collect();
+    if let Err(err) = validate_runtime_breaking_follow_up_bounds(
+        repo,
+        plan,
+        runtime_breaking_state,
+        &generated_tasks,
+    ) {
+        *success = false;
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message: format!(
+                "{}runtime_breaking_change] follow_up_queue bounds validation failed for runtime breaking-change declarations: {err:#}",
+                CLOSED_LOOP_COORDINATION_FINDING_PREFIX
+            ),
+            paths: Vec::new(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_runtime_breaking_follow_up_bounds(
+    repo: &Path,
+    plan: &SupervisorPlan,
+    runtime_breaking_state: &super::dynamic_replan::RuntimeBreakingChangeState,
+    generated_tasks: &[GeneratedFollowUpTaskRecord],
+) -> Result<()> {
+    if runtime_breaking_state
+        .approved_declarations_by_origin
+        .is_empty()
+    {
+        return Ok(());
+    }
+    if !generated_tasks.is_empty() {
+        crate::follow_up_queue::GeneratedFollowUpQueueBounds::from_validated_source_plan_and_runtime_declarations_in_repo(
+            plan,
+            &runtime_breaking_state.approved_declarations_by_origin,
+            generated_tasks,
+            Some(repo),
+        )?;
+    } else {
+        for (origin_id, declaration) in &runtime_breaking_state.approved_declarations_by_origin {
+            if !plan.assignments.iter().any(|a| &a.id == origin_id) {
+                bail!(
+                    "runtime-approved licensed breakage declaration names unknown origin assignment '{origin_id}'"
+                );
+            }
+            if declaration.dependents.is_empty()
+                || declaration.dependents.len() > MAX_LICENSED_BREAKAGE_DEPENDENTS
+            {
+                bail!(
+                    "runtime-approved licensed breakage declaration for '{origin_id}' exceeds dependent bound"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Outcome of checking a pending wave against an opt-in repository megafile
 /// coordination policy (`calibrated_blocking` or `auto_decompose`).
 #[derive(Debug)]
 enum ClosedLoopMegafileGateOutcome {
     PassThrough,
     Blocked {
+        runnable_indices: BTreeSet<usize>,
+        blocked_indices: BTreeSet<usize>,
         gate_denials: Vec<GateDenial>,
         findings: Vec<Finding>,
     },
@@ -2936,8 +3225,9 @@ fn evaluate_megafile_wave_admission(
     let Some(policy) = policy else {
         return Ok(ClosedLoopMegafileGateOutcome::PassThrough);
     };
-    policy.validate()?;
-    if !policy.blocks_flagged_admissions() || wave_pending.is_empty() {
+    let merge_megafile_policy =
+        crate::merge::MegafileMergePolicy::from_coordination_policy(policy)?;
+    if !merge_megafile_policy.block || wave_pending.is_empty() {
         return Ok(ClosedLoopMegafileGateOutcome::PassThrough);
     }
 
@@ -2954,7 +3244,7 @@ fn evaluate_megafile_wave_admission(
         None => {
             match crate::megafile::MegafileStore::open_existing_with_thresholds(
                 repo,
-                policy.thresholds.clone(),
+                merge_megafile_policy.thresholds.clone(),
             )? {
                 Some(store) => store.assess_flagged_paths_for_admission(&all_candidate_paths)?,
                 None => Vec::new(),
@@ -2964,7 +3254,7 @@ fn evaluate_megafile_wave_admission(
     let live_samples = crate::megafile::sample_workspace_files_for_thresholds(
         repo,
         &all_candidate_paths,
-        &policy.thresholds,
+        &merge_megafile_policy.thresholds,
     )?;
     for sample in live_samples {
         if !assessments
@@ -3019,7 +3309,14 @@ fn evaluate_megafile_wave_admission(
         return Ok(ClosedLoopMegafileGateOutcome::PassThrough);
     }
 
-    // CalibratedBlocking mode: fail closed without auto-scheduling decomposition waves.
+    let runnable_indices: BTreeSet<usize> = wave_pending
+        .iter()
+        .copied()
+        .filter(|idx| !all_deferred_indices.contains(idx))
+        .collect();
+
+    // CalibratedBlocking mode: fail closed for ONLY the overlapping assignments,
+    // leaving unrelated non-overlapping pending assignments runnable.
     if !policy.enables_auto_decompose() {
         let mut gate_denials = Vec::new();
         let mut findings = Vec::new();
@@ -3053,6 +3350,7 @@ fn evaluate_megafile_wave_admission(
                     deferred_assignment_ids: blocked_ids,
                     replacement_paths: Vec::new(),
                     decomposed_base_oid: None,
+                    candidate_patch_artifact: None,
                     status: super::dynamic_replan::MegafileDecompositionWaveStatus::Blocked,
                     reason: reason.clone(),
                 });
@@ -3063,6 +3361,8 @@ fn evaluate_megafile_wave_admission(
             });
         }
         return Ok(ClosedLoopMegafileGateOutcome::Blocked {
+            runnable_indices,
+            blocked_indices: all_deferred_indices,
             gate_denials,
             findings,
         });
@@ -3098,6 +3398,8 @@ fn evaluate_megafile_wave_admission(
             CLOSED_LOOP_COORDINATION_FINDING_PREFIX
         );
         return Ok(ClosedLoopMegafileGateOutcome::Blocked {
+            runnable_indices,
+            blocked_indices: all_deferred_indices,
             gate_denials: Vec::new(),
             findings: vec![Finding {
                 severity: FindingSeverity::Error,
@@ -3140,6 +3442,7 @@ fn evaluate_megafile_wave_admission(
                     deferred_assignment_ids: blocked_ids,
                     replacement_paths: Vec::new(),
                     decomposed_base_oid: None,
+                    candidate_patch_artifact: None,
                     status: super::dynamic_replan::MegafileDecompositionWaveStatus::Blocked,
                     reason: message.clone(),
                 });
@@ -3150,6 +3453,8 @@ fn evaluate_megafile_wave_admission(
             });
         }
         return Ok(ClosedLoopMegafileGateOutcome::Blocked {
+            runnable_indices,
+            blocked_indices: all_deferred_indices,
             gate_denials,
             findings,
         });
@@ -3286,6 +3591,7 @@ fn evaluate_megafile_wave_admission(
                         deferred_assignment_ids: deferred_ids,
                         replacement_paths: Vec::new(),
                         decomposed_base_oid: None,
+                        candidate_patch_artifact: None,
                         status: super::dynamic_replan::MegafileDecompositionWaveStatus::Scheduled,
                         reason: reason.clone(),
                     },
@@ -3297,11 +3603,7 @@ fn evaluate_megafile_wave_admission(
                 });
             }
 
-            let mut wave_pending_now: BTreeSet<usize> = wave_pending
-                .iter()
-                .copied()
-                .filter(|idx| !all_deferred_indices.contains(idx))
-                .collect();
+            let mut wave_pending_now = runnable_indices;
             wave_pending_now.extend(decomp_indices);
             Ok(ClosedLoopMegafileGateOutcome::ScheduledDecompositionWave {
                 wave_pending_now,
@@ -3342,6 +3644,7 @@ fn evaluate_megafile_wave_admission(
                         deferred_assignment_ids: blocked_ids,
                         replacement_paths: Vec::new(),
                         decomposed_base_oid: None,
+                        candidate_patch_artifact: None,
                         status: super::dynamic_replan::MegafileDecompositionWaveStatus::Blocked,
                         reason: message.clone(),
                     },
@@ -3353,6 +3656,8 @@ fn evaluate_megafile_wave_admission(
                 });
             }
             Ok(ClosedLoopMegafileGateOutcome::Blocked {
+                runnable_indices,
+                blocked_indices: all_deferred_indices,
                 gate_denials,
                 findings,
             })
@@ -3360,9 +3665,176 @@ fn evaluate_megafile_wave_admission(
     }
 }
 
+#[derive(Default)]
+struct MegafileReconcileOutcome {
+    resumed_indices: BTreeSet<usize>,
+    resumed_base_oids: BTreeMap<String, Oid>,
+    candidate_patches: Vec<(u32, String, Vec<u8>)>,
+    findings: Vec<Finding>,
+    verification_failed: bool,
+}
+
+/// Creates (or verifies) an isolated base commit strictly inside the
+/// decomposition worktree (NEVER mutating primary), returning the verified
+/// isolated commit OID and canonical unified diff patch relative to primary HEAD.
+fn materialize_verified_megafile_base_commit(
+    repo: &Path,
+    worktree_path: &Path,
+    target_path: &Path,
+    replacement_paths: &[PathBuf],
+    decomp_id: &str,
+) -> Result<(Oid, Vec<u8>)> {
+    let primary_head = current_head_oid(repo)?;
+    let primary_before = crate::merge::primary_state_sha256_for_repo(repo)?;
+
+    let wt_repo = crate::git_repository::open(worktree_path).with_context(|| {
+        format!(
+            "failed to open isolated megafile decomposition worktree at {}",
+            worktree_path.display()
+        )
+    })?;
+    let wt_head_commit = wt_repo
+        .head()
+        .context("isolated decomposition worktree has no HEAD")?
+        .peel_to_commit()
+        .context("failed to peel isolated decomposition worktree HEAD")?;
+    let wt_head_oid = wt_head_commit.id();
+
+    let mut status_opts = git2::StatusOptions::new();
+    status_opts
+        .include_untracked(true)
+        .recurse_untracked_dirs(true);
+    let statuses = wt_repo
+        .statuses(Some(&mut status_opts))
+        .context("failed to inspect isolated decomposition worktree status")?;
+    let mut dirty_paths: Vec<(PathBuf, git2::Status)> = Vec::new();
+    for entry in statuses.iter() {
+        let raw_bytes = entry.path_bytes();
+        let st = entry.status();
+        if st == git2::Status::WT_NEW && is_untracked_runtime_artifact_bytes(raw_bytes) {
+            continue;
+        }
+        let path_str = std::str::from_utf8(raw_bytes)
+            .context("non-UTF-8 path in isolated megafile decomposition worktree")?;
+        dirty_paths.push((PathBuf::from(path_str), st));
+    }
+
+    let decomposed_base_oid = if !dirty_paths.is_empty() {
+        let mut index = wt_repo
+            .index()
+            .context("failed to open isolated decomposition worktree index")?;
+        for (rel_path, st) in &dirty_paths {
+            let full_path = worktree_path.join(rel_path);
+            if st.contains(git2::Status::WT_DELETED) || !full_path.exists() {
+                let _ = index.remove_path(rel_path);
+            } else {
+                index.add_path(rel_path).with_context(|| {
+                    format!(
+                        "failed to stage decomposed path '{}' in isolated worktree",
+                        rel_path.display()
+                    )
+                })?;
+            }
+        }
+        index
+            .write()
+            .context("failed to write isolated decomposition worktree index")?;
+        let tree_id = index
+            .write_tree()
+            .context("failed to write tree for isolated decomposition base commit")?;
+        let tree = wt_repo
+            .find_tree(tree_id)
+            .context("failed to load isolated decomposition tree")?;
+        let sig = git2::Signature::new(
+            "MARS Megafile Decomposition",
+            "mars-megafile-decomp@localhost",
+            &wt_head_commit.time(),
+        )
+        .context("failed to construct isolated decomposition commit signature")?;
+        wt_repo
+            .commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                &format!(
+                    "Verified isolated megafile decomposition '{}' for '{}'",
+                    decomp_id,
+                    target_path.display()
+                ),
+                &tree,
+                &[&wt_head_commit],
+            )
+            .context("failed to create isolated megafile decomposition base commit")?
+    } else if wt_head_oid != primary_head {
+        wt_head_oid
+    } else {
+        bail!(
+            "isolated megafile decomposition worktree '{}' produced no git changes relative to primary HEAD",
+            decomp_id
+        );
+    };
+
+    if decomposed_base_oid == primary_head {
+        bail!("verified isolated megafile decomposition commit unexpectedly matched primary HEAD");
+    }
+
+    // Verify all replacement paths exist in the committed tree and the commit is
+    // reachable in the shared repository ODB for downstream worktree creation.
+    let main_repo = crate::git_repository::open(repo)
+        .context("failed to open repository for isolated decomposition commit verification")?;
+    let committed = main_repo
+        .find_commit(decomposed_base_oid)
+        .with_context(|| {
+            format!(
+                "isolated decomposition commit {decomposed_base_oid} is not reachable in repository ODB"
+            )
+        })?;
+    let committed_tree = committed
+        .tree()
+        .context("failed to read committed tree for isolated decomposition base")?;
+    for replacement in replacement_paths {
+        let normalized = crate::sync::normalize_repo_relative_path(replacement)?;
+        committed_tree.get_path(&normalized).with_context(|| {
+            format!(
+                "verified replacement file '{}' is missing from isolated decomposition base commit {decomposed_base_oid}",
+                normalized.display()
+            )
+        })?;
+    }
+    let primary_tree = main_repo
+        .find_commit(primary_head)
+        .context("failed to load primary HEAD commit")?
+        .tree()
+        .context("failed to load primary HEAD tree")?;
+    let diff = main_repo
+        .diff_tree_to_tree(Some(&primary_tree), Some(&committed_tree), None)
+        .context("failed to capture decomposition candidate patch diff")?;
+    let mut patch_bytes = Vec::new();
+    diff.print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
+        match line.origin() {
+            '+' | '-' | ' ' => patch_bytes.push(line.origin() as u8),
+            _ => {}
+        }
+        patch_bytes.extend_from_slice(line.content());
+        true
+    })
+    .context("failed to serialize decomposition candidate patch bytes")?;
+
+    let primary_after = crate::merge::primary_state_sha256_for_repo(repo)?;
+    if primary_after != primary_before {
+        bail!(
+            "primary worktree state changed during isolated megafile base commit creation; aborting fail-closed"
+        );
+    }
+
+    Ok((decomposed_base_oid, patch_bytes))
+}
+
 /// Reconciles completed isolated `megafile_decomposition` waves: verifies
-/// replacement files inside the isolated decomposition worktree (never primary),
-/// updates durable state, and returns deferred assignment indices ready to resume.
+/// replacement files strictly inside the isolated decomposition worktree
+/// (failing closed if the worktree cannot be listed or resolved), creates a
+/// verified isolated base commit without mutating primary, updates durable
+/// state, and returns deferred assignment indices + base OIDs ready to resume.
 #[allow(clippy::too_many_arguments)]
 fn reconcile_completed_megafile_decomposition_wave(
     repo: &Path,
@@ -3371,17 +3843,17 @@ fn reconcile_completed_megafile_decomposition_wave(
     plan: &SupervisorPlan,
     progress: &SchedulerProgress,
     megafile_state: &mut super::dynamic_replan::MegafileDecompositionWaveState,
-) -> Result<(BTreeSet<usize>, Vec<Finding>, bool)> {
+) -> Result<MegafileReconcileOutcome> {
     let Some(policy) = policy else {
-        return Ok((BTreeSet::new(), Vec::new(), false));
+        return Ok(MegafileReconcileOutcome::default());
     };
+    let merge_megafile_policy =
+        crate::merge::MegafileMergePolicy::from_coordination_policy(policy)?;
     if megafile_state.active_decomposition_by_target.is_empty() {
-        return Ok((BTreeSet::new(), Vec::new(), false));
+        return Ok(MegafileReconcileOutcome::default());
     }
 
-    let mut resumed_indices = BTreeSet::new();
-    let mut findings = Vec::new();
-    let mut verification_failed = false;
+    let mut reconcile = MegafileReconcileOutcome::default();
     let active_pairs: Vec<(String, String)> = megafile_state
         .active_decomposition_by_target
         .iter()
@@ -3416,84 +3888,14 @@ fn reconcile_completed_megafile_decomposition_wave(
                 })
         });
 
-        if !succeeded {
-            verification_failed = true;
-            megafile_state
-                .active_decomposition_by_target
-                .remove(&target_key);
-            let message = format!(
-                "{}megafile] decomposition wave '{}' for '{}' failed; deferred assignments remain blocked",
-                CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
-                decomp_id,
-                target_path.display()
-            );
-            if let Some(rec) = megafile_state
-                .records
-                .iter_mut()
-                .rev()
-                .find(|r| r.decomposition_assignment_id == decomp_id)
-            {
-                rec.status = super::dynamic_replan::MegafileDecompositionWaveStatus::Failed;
-                rec.reason = message.clone();
-            }
-            findings.push(Finding {
-                severity: FindingSeverity::Error,
-                message,
-                paths: vec![target_path],
-            });
-            continue;
-        }
-
-        let Some(completion) = completion else {
-            verification_failed = true;
-            megafile_state
-                .active_decomposition_by_target
-                .remove(&target_key);
-            let message = format!(
-                "{}megafile] decomposition wave '{}' succeeded without structured decomposition_completion evidence for '{}'; refusing to resume deferred work",
-                CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
-                decomp_id,
-                target_path.display()
-            );
-            if let Some(rec) = megafile_state
-                .records
-                .iter_mut()
-                .rev()
-                .find(|r| r.decomposition_assignment_id == decomp_id)
-            {
-                rec.status = super::dynamic_replan::MegafileDecompositionWaveStatus::Failed;
-                rec.reason = message.clone();
-            }
-            findings.push(Finding {
-                severity: FindingSeverity::Error,
-                message,
-                paths: vec![target_path],
-            });
-            continue;
-        };
-
-        // Verify replacement files strictly inside the isolated decomposition
-        // worktree when present (never mutating primary!).
-        let manager = WorktreeManager::new(repo);
-        let matching_worktree = manager
-            .list()
-            .ok()
-            .and_then(|records| records.into_iter().find(|wt| wt.name == decomp_id));
-        if let Some(wt) = matching_worktree {
-            if let Err(err) = crate::megafile::verify_decomposition_replacements(
-                &wt.path,
-                &target_path,
-                &completion.replacement_paths,
-                &policy.thresholds,
-            ) {
-                verification_failed = true;
+        let mark_failed =
+            |megafile_state: &mut super::dynamic_replan::MegafileDecompositionWaveState,
+             reconcile: &mut MegafileReconcileOutcome,
+             message: String| {
+                reconcile.verification_failed = true;
                 megafile_state
                     .active_decomposition_by_target
                     .remove(&target_key);
-                let message = format!(
-                    "{}megafile] decomposition wave '{}' replacement verification failed in isolated worktree: {err:#}",
-                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX, decomp_id
-                );
                 if let Some(rec) = megafile_state
                     .records
                     .iter_mut()
@@ -3503,40 +3905,120 @@ fn reconcile_completed_megafile_decomposition_wave(
                     rec.status = super::dynamic_replan::MegafileDecompositionWaveStatus::Failed;
                     rec.reason = message.clone();
                 }
-                findings.push(Finding {
+                reconcile.findings.push(Finding {
                     severity: FindingSeverity::Error,
                     message,
-                    paths: vec![target_path],
+                    paths: vec![target_path.clone()],
                 });
+            };
+
+        if !succeeded {
+            mark_failed(
+                megafile_state,
+                &mut reconcile,
+                format!(
+                    "{}megafile] decomposition wave '{}' for '{}' failed; deferred assignments remain blocked",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                    decomp_id,
+                    target_path.display()
+                ),
+            );
+            continue;
+        }
+
+        let Some(completion) = completion else {
+            mark_failed(
+                megafile_state,
+                &mut reconcile,
+                format!(
+                    "{}megafile] decomposition wave '{}' succeeded without structured decomposition_completion evidence for '{}'; refusing to resume deferred work",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                    decomp_id,
+                    target_path.display()
+                ),
+            );
+            continue;
+        };
+
+        // Fail closed if managed worktrees cannot be listed or if the isolated
+        // decomposition worktree for `decomp_id` cannot be resolved.
+        let manager = WorktreeManager::new(repo);
+        let worktrees = match manager.list() {
+            Ok(records) => records,
+            Err(err) => {
+                mark_failed(
+                    megafile_state,
+                    &mut reconcile,
+                    format!(
+                        "{}megafile] failed to list managed worktrees to verify decomposition wave '{}': {err:#}; deferred assignments remain blocked",
+                        CLOSED_LOOP_COORDINATION_FINDING_PREFIX, decomp_id
+                    ),
+                );
                 continue;
             }
-            if let Ok(Some(store)) = crate::megafile::MegafileStore::open_existing_with_thresholds(
-                repo,
-                policy.thresholds.clone(),
-            ) {
-                let _ = store.record_verified_decomposition(
-                    &wt.path,
-                    &target_path,
-                    &completion.replacement_paths,
-                );
-            }
-        } else if completion.replacement_paths.is_empty() {
-            verification_failed = true;
-            megafile_state
-                .active_decomposition_by_target
-                .remove(&target_key);
-            let message = format!(
-                "{}megafile] decomposition wave '{}' reported empty replacement_paths for '{}'",
-                CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
-                decomp_id,
-                target_path.display()
+        };
+        let Some(wt) = worktrees.into_iter().find(|wt| wt.name == decomp_id) else {
+            mark_failed(
+                megafile_state,
+                &mut reconcile,
+                format!(
+                    "{}megafile] isolated decomposition worktree '{}' could not be resolved for '{}'; failing closed and keeping deferred assignments blocked",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                    decomp_id,
+                    target_path.display()
+                ),
             );
-            findings.push(Finding {
-                severity: FindingSeverity::Error,
-                message,
-                paths: vec![target_path],
-            });
             continue;
+        };
+
+        if let Err(err) = crate::megafile::verify_decomposition_replacements(
+            &wt.path,
+            &target_path,
+            &completion.replacement_paths,
+            &merge_megafile_policy.thresholds,
+        ) {
+            mark_failed(
+                megafile_state,
+                &mut reconcile,
+                format!(
+                    "{}megafile] decomposition wave '{}' replacement verification failed in isolated worktree: {err:#}",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX, decomp_id
+                ),
+            );
+            continue;
+        }
+
+        let (decomposed_base_oid, candidate_patch_bytes) =
+            match materialize_verified_megafile_base_commit(
+                repo,
+                &wt.path,
+                &target_path,
+                &completion.replacement_paths,
+                &decomp_id,
+            ) {
+                Ok(result) => result,
+                Err(err) => {
+                    mark_failed(
+                        megafile_state,
+                        &mut reconcile,
+                        format!(
+                            "{}megafile] decomposition wave '{}' failed isolated base commit creation: {err:#}",
+                            CLOSED_LOOP_COORDINATION_FINDING_PREFIX, decomp_id
+                        ),
+                    );
+                    continue;
+                }
+            };
+
+        if let Ok(Some(store)) = crate::megafile::MegafileStore::open_existing_with_thresholds(
+            repo,
+            merge_megafile_policy.thresholds.clone(),
+        ) {
+            let _ = store.record_verified_decomposition(
+                &wt.path,
+                &target_path,
+                &completion.replacement_paths,
+            );
         }
 
         megafile_state
@@ -3548,22 +4030,41 @@ fn reconcile_completed_megafile_decomposition_wave(
             .remove(&target_key)
             .unwrap_or_default();
         for deferred_id in &deferred_ids {
+            reconcile
+                .resumed_base_oids
+                .insert(deferred_id.clone(), decomposed_base_oid);
             if let Some(idx) = plan.assignments.iter().position(|a| &a.id == deferred_id) {
                 if progress
                     .indexed_outcomes
                     .get(idx)
                     .is_some_and(Option::is_none)
                 {
-                    resumed_indices.insert(idx);
+                    reconcile.resumed_indices.insert(idx);
                 }
             }
         }
+        let wave_number = megafile_state
+            .records
+            .iter()
+            .rev()
+            .find(|r| r.decomposition_assignment_id == decomp_id)
+            .map(|r| r.wave)
+            .unwrap_or(megafile_state.waves_dispatched.max(1));
+        let patch_artifact_path =
+            format!("reports/megafile-decomposition-w{wave_number}-candidate.patch");
+        reconcile.candidate_patches.push((
+            wave_number,
+            patch_artifact_path.clone(),
+            candidate_patch_bytes,
+        ));
         let message = format!(
-            "{}megafile] verified decomposition wave '{}' for '{}' ({} replacement file(s)) and resumed [{}]",
+            "{}megafile] verified decomposition wave '{}' for '{}' ({} replacement file(s), isolated base commit {}, candidate '{}') and resumed [{}]",
             CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
             decomp_id,
             target_path.display(),
             completion.replacement_paths.len(),
+            decomposed_base_oid,
+            patch_artifact_path,
             deferred_ids.join(", ")
         );
         if let Some(rec) = megafile_state
@@ -3573,17 +4074,19 @@ fn reconcile_completed_megafile_decomposition_wave(
             .find(|r| r.decomposition_assignment_id == decomp_id)
         {
             rec.replacement_paths = completion.replacement_paths.clone();
+            rec.decomposed_base_oid = Some(decomposed_base_oid.to_string());
+            rec.candidate_patch_artifact = Some(patch_artifact_path);
             rec.status = super::dynamic_replan::MegafileDecompositionWaveStatus::VerifiedAndResumed;
             rec.reason = message.clone();
         }
-        findings.push(Finding {
+        reconcile.findings.push(Finding {
             severity: FindingSeverity::Info,
             message,
             paths: completion.replacement_paths.clone(),
         });
     }
 
-    Ok((resumed_indices, findings, verification_failed))
+    Ok(reconcile)
 }
 
 /// Runs the opt-in in-run neutral merge arbitration queue across accepted
@@ -3595,6 +4098,7 @@ fn run_in_run_merge_arbitration_if_enabled(
     repo: &Path,
     run_id: &RunId,
     policy: Option<&crate::merge::MergeArbitrationCoordinationPolicy>,
+    megafile_policy: Option<&crate::megafile::MegafileCoordinationPolicy>,
     options: &SupervisorRunOptions,
     plan: &SupervisorPlan,
     collected: &mut CollectedAssignmentOutcomes,
@@ -3648,6 +4152,7 @@ fn run_in_run_merge_arbitration_if_enabled(
         repo,
         parent_run_id: run_id,
         policy,
+        megafile_policy,
         candidates: &candidates,
         budget_allows_arbitration,
         circuit_breaker_open,
@@ -3659,95 +4164,158 @@ fn run_in_run_merge_arbitration_if_enabled(
     };
     let queue_result =
         crate::merge::execute_in_run_merge_arbitration_queue(&ctx, Some(artifact_writer))?;
-    if queue_result.records.is_empty() && queue_result.failure_reason.is_none() {
-        return Ok(());
+    apply_in_run_merge_arbitration_queue_result(
+        &queue_result,
+        collected,
+        artifact_writer,
+        orchestration_journal,
+        success,
+    );
+    Ok(())
+}
+
+fn apply_in_run_merge_arbitration_queue_result(
+    queue_result: &crate::merge::RunMergeArbitrationQueueResult,
+    collected: &mut CollectedAssignmentOutcomes,
+    artifact_writer: &mut ArtifactRunWriter,
+    orchestration_journal: &mut Option<OrchestrationEventJournal>,
+    success: &mut bool,
+) {
+    if queue_result.status == crate::merge::RunMergeArbitrationQueueStatus::NoConflicts
+        && queue_result.records.is_empty()
+        && queue_result.failure_reason.is_none()
+    {
+        return;
     }
-    let status = if queue_result.all_resolved && !queue_result.primary_mutated {
-        "merge_arbitration_queue_completed"
-    } else {
-        "merge_arbitration_queue_failed"
+    let (event_kind, status_label) = match queue_result.status {
+        crate::merge::RunMergeArbitrationQueueStatus::NoConflicts => (
+            OrchestrationEventKind::Status,
+            "merge_arbitration_no_conflicts",
+        ),
+        crate::merge::RunMergeArbitrationQueueStatus::Resolved if !queue_result.primary_mutated => {
+            (
+                OrchestrationEventKind::Status,
+                "merge_arbitration_queue_completed",
+            )
+        }
+        crate::merge::RunMergeArbitrationQueueStatus::VerifiedAwaitingHumanApproval
+            if !queue_result.primary_mutated =>
+        {
+            (
+                OrchestrationEventKind::Status,
+                "merge_arbitration_verified_awaiting_human_approval",
+            )
+        }
+        _ => (
+            OrchestrationEventKind::Gate,
+            "merge_arbitration_queue_failed",
+        ),
     };
     record_closed_loop_coordination_event(
         orchestration_journal,
         artifact_writer,
         "supervisor",
-        if queue_result.all_resolved && !queue_result.primary_mutated {
-            OrchestrationEventKind::Status
-        } else {
-            OrchestrationEventKind::Gate
-        },
+        event_kind,
         "merge_arbitration",
-        status,
+        status_label,
         json!({
+            "queue_status": queue_result.status,
             "pair_count": queue_result.records.len(),
             "all_resolved": queue_result.all_resolved,
             "primary_mutated": queue_result.primary_mutated,
+            "group_candidate_patch_artifacts": queue_result.group_candidate_patch_artifacts,
             "unified_candidate_patch_artifact": queue_result.unified_candidate_patch_artifact,
             "unified_candidate_sha256": queue_result.unified_candidate_sha256,
             "unified_arbiter_agent_id": queue_result.unified_arbiter_agent_id,
             "failure_reason": queue_result.failure_reason,
         }),
     );
-    if queue_result.all_resolved && !queue_result.primary_mutated {
-        let patch_ref = queue_result
-            .unified_candidate_patch_artifact
-            .as_deref()
-            .unwrap_or(crate::merge::IN_RUN_UNIFIED_ARBITRATION_PATCH_PATH);
-        let sha_ref = queue_result
-            .unified_candidate_sha256
-            .as_deref()
-            .unwrap_or("<none>");
-        collected.findings.push(Finding {
-            severity: FindingSeverity::Info,
-            message: format!(
-                "{}merge_arbitration] arbitrated {} conflicting sibling pair(s) in isolated neutral worktree(s) without mutating primary; unified candidate patch at '{}' (sha256: {}) awaits human review and `mars merge apply`",
-                CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
-                queue_result.records.len(),
-                patch_ref,
-                sha_ref
-            ),
-            paths: Vec::new(),
-        });
-    } else {
-        *success = false;
-        let reason = queue_result
-            .failure_reason
-            .clone()
-            .unwrap_or_else(|| "in-run neutral merge arbitration failed closed".to_string());
-        collected.findings.push(Finding {
-            severity: FindingSeverity::Error,
-            message: format!(
-                "{}merge_arbitration] {reason}",
-                CLOSED_LOOP_COORDINATION_FINDING_PREFIX
-            ),
-            paths: Vec::new(),
-        });
-        let (denial_reason, denial_source) = if queue_result.primary_mutated {
-            (
-                GateDenialReason::PrimaryIntegrityFailure,
-                GateCheckSource::PrimaryIntegrity,
-            )
-        } else {
-            (
-                GateDenialReason::MergeRemediation {
-                    blocker: crate::merge::ApplyBlocker::ApplyCheckFailed,
-                },
-                GateCheckSource::GitApplyCheck,
-            )
-        };
-        if let Ok(context) =
-            VerifiedGateContext::new("supervisor", denial_source, std::iter::empty::<&Path>())
+    match queue_result.status {
+        crate::merge::RunMergeArbitrationQueueStatus::NoConflicts => {}
+        crate::merge::RunMergeArbitrationQueueStatus::Resolved if !queue_result.primary_mutated => {
+            let patch_ref = queue_result
+                .unified_candidate_patch_artifact
+                .as_deref()
+                .unwrap_or(crate::merge::IN_RUN_UNIFIED_ARBITRATION_PATCH_PATH);
+            let sha_ref = queue_result
+                .unified_candidate_sha256
+                .as_deref()
+                .unwrap_or("<none>");
+            collected.findings.push(Finding {
+                severity: FindingSeverity::Info,
+                message: format!(
+                    "{}merge_arbitration] arbitrated {} conflicting sibling pair(s) in isolated neutral worktree(s) without mutating primary; unified candidate patch at '{}' (sha256: {}) awaits human review and `mars merge apply`",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                    queue_result.records.len(),
+                    patch_ref,
+                    sha_ref
+                ),
+                paths: Vec::new(),
+            });
+        }
+        crate::merge::RunMergeArbitrationQueueStatus::VerifiedAwaitingHumanApproval
+            if !queue_result.primary_mutated =>
         {
-            if let Ok(denial) = GateDenial::new(
-                gate_correlation_id("merge-arbitration", 1),
-                denial_reason,
-                context,
-            ) {
-                collected.gate_denials.push(denial);
+            let patch_ref = queue_result
+                .unified_candidate_patch_artifact
+                .as_deref()
+                .unwrap_or(crate::merge::IN_RUN_UNIFIED_ARBITRATION_PATCH_PATH);
+            let sha_ref = queue_result
+                .unified_candidate_sha256
+                .as_deref()
+                .unwrap_or("<none>");
+            collected.findings.push(Finding {
+                severity: FindingSeverity::Info,
+                message: format!(
+                    "{}merge_arbitration] verified_awaiting_human_approval: {} conflicting sibling pair(s) produced preserved and validated unified candidate patch at '{}' (sha256: {}) without mutating primary; awaiting explicit human review and `mars merge apply`",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                    queue_result.records.len(),
+                    patch_ref,
+                    sha_ref
+                ),
+                paths: Vec::new(),
+            });
+        }
+        _ => {
+            *success = false;
+            let reason = queue_result
+                .failure_reason
+                .clone()
+                .unwrap_or_else(|| "in-run neutral merge arbitration failed closed".to_string());
+            collected.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message: format!(
+                    "{}merge_arbitration] {reason}",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX
+                ),
+                paths: Vec::new(),
+            });
+            let (denial_reason, denial_source) = if queue_result.primary_mutated {
+                (
+                    GateDenialReason::PrimaryIntegrityFailure,
+                    GateCheckSource::PrimaryIntegrity,
+                )
+            } else {
+                (
+                    GateDenialReason::MergeRemediation {
+                        blocker: crate::merge::ApplyBlocker::ApplyCheckFailed,
+                    },
+                    GateCheckSource::GitApplyCheck,
+                )
+            };
+            if let Ok(context) =
+                VerifiedGateContext::new("supervisor", denial_source, std::iter::empty::<&Path>())
+            {
+                if let Ok(denial) = GateDenial::new(
+                    gate_correlation_id("merge-arbitration", 1),
+                    denial_reason,
+                    context,
+                ) {
+                    collected.gate_denials.push(denial);
+                }
             }
         }
     }
-    Ok(())
 }
 
 fn should_pause_for_human(
@@ -3807,6 +4375,17 @@ fn evaluate_live_o2_dynamic_replan_wave(
     )
 }
 
+struct PendingBreakingChangeAdmission {
+    proposal_id: String,
+    origin_assignment_id: String,
+    isolated_base_oid: Oid,
+    core_patch: Vec<u8>,
+    core_patch_sha256: String,
+    declaration: LicensedBreakageDeclaration,
+    record: super::dynamic_replan::RuntimeBreakingChangeRecord,
+    finding: Finding,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_live_o2_dynamic_replan_wave_with_closed_loops(
     completed_wave_indices: &BTreeSet<usize>,
@@ -3826,6 +4405,49 @@ fn evaluate_live_o2_dynamic_replan_wave_with_closed_loops(
     repo: Option<&Path>,
     run_id: &str,
     worktree_root: Option<&Path>,
+) -> Result<DynamicReplanWaveEvaluation> {
+    evaluate_live_o2_dynamic_replan_wave_with_closed_loops_and_runner(
+        completed_wave_indices,
+        plan,
+        requested_plan,
+        assignment_schedule,
+        progress,
+        controller,
+        ledger,
+        allow_new_expansion,
+        budget_headroom,
+        remaining_messaging_capacity,
+        primary_worktree_target,
+        evidence_only_reaudit,
+        runtime_breaking_policy,
+        runtime_breaking_state,
+        repo,
+        run_id,
+        worktree_root,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_live_o2_dynamic_replan_wave_with_closed_loops_and_runner(
+    completed_wave_indices: &BTreeSet<usize>,
+    plan: &mut SupervisorPlan,
+    requested_plan: &mut SupervisorPlan,
+    assignment_schedule: &mut Vec<AssignmentScheduleEntry>,
+    progress: &mut SchedulerProgress,
+    controller: &mut super::dynamic_replan::DynamicO1ExpansionController,
+    ledger: &mut super::escalation::RunEscalationLedger,
+    allow_new_expansion: bool,
+    budget_headroom: DynamicBudgetHeadroom,
+    remaining_messaging_capacity: Option<usize>,
+    primary_worktree_target: bool,
+    evidence_only_reaudit: bool,
+    runtime_breaking_policy: Option<&super::dynamic_replan::RuntimeBreakingChangePolicy>,
+    runtime_breaking_state: &mut super::dynamic_replan::RuntimeBreakingChangeState,
+    repo: Option<&Path>,
+    run_id: &str,
+    worktree_root: Option<&Path>,
+    diagnostic_runner: Option<&dyn super::dynamic_replan::BreakingChangeDiagnosticRunner>,
 ) -> Result<DynamicReplanWaveEvaluation> {
     let mut evaluation = DynamicReplanWaveEvaluation::default();
     let wave_had_scheduler_abort = completed_wave_indices.iter().any(|idx| {
@@ -3926,6 +4548,7 @@ fn evaluate_live_o2_dynamic_replan_wave_with_closed_loops(
     let next_round = controller.next_revision_number()?;
     let mut known_ids = controller.tracked_assignment_ids();
     let mut candidates: Vec<(String, OrchestratorAssignment)> = Vec::new();
+    let mut pending_breaking_admissions: Vec<PendingBreakingChangeAdmission> = Vec::new();
     let mut ordinal = 0usize;
     for record in pending_records {
         let proposal = &record.proposal;
@@ -4020,15 +4643,38 @@ fn evaluate_live_o2_dynamic_replan_wave_with_closed_loops(
                 )?;
                 continue;
             };
-            match super::dynamic_replan::apply_breaking_change_in_isolated_worktree_and_detect_dependents(
-                repo_path,
-                run_id,
-                &proposal.proposal_id,
-                &spec,
-                breaking_policy,
-                worktree_root,
-            ) {
+            let detection_result = match diagnostic_runner {
+                Some(runner) => {
+                    super::dynamic_replan::apply_breaking_change_in_isolated_worktree_and_detect_dependents_with_runner(
+                        repo_path,
+                        run_id,
+                        &proposal.proposal_id,
+                        &spec,
+                        breaking_policy,
+                        worktree_root,
+                        runner,
+                    )
+                }
+                None => {
+                    super::dynamic_replan::apply_breaking_change_in_isolated_worktree_and_detect_dependents(
+                        repo_path,
+                        run_id,
+                        &proposal.proposal_id,
+                        &spec,
+                        breaking_policy,
+                        worktree_root,
+                    )
+                }
+            };
+            match detection_result {
                 Ok(detected) if !detected.detected_dependents.is_empty() => {
+                    let parsed_base_oid =
+                        Oid::from_str(&detected.isolated_base_oid).with_context(|| {
+                            format!(
+                            "isolated breaking-change base OID '{}' is invalid for proposal '{}'",
+                            detected.isolated_base_oid, proposal.proposal_id
+                        )
+                        })?;
                     match super::dynamic_replan::synthesize_breaking_change_follow_up_assignments(
                         next_round,
                         proposal,
@@ -4044,40 +4690,49 @@ fn evaluate_live_o2_dynamic_replan_wave_with_closed_loops(
                                 known_ids.insert(assignment.id.clone());
                                 candidates.push((proposal.proposal_id.clone(), assignment));
                             }
-                            runtime_breaking_state
-                                .approved_declarations_by_origin
-                                .insert(
-                                    proposal.origin_assignment_id.clone(),
-                                    detected.declaration.clone(),
-                                );
-                            runtime_breaking_state.records.push(
-                                super::dynamic_replan::RuntimeBreakingChangeRecord {
+                            let core_patch_artifact =
+                                runtime_breaking_core_patch_artifact_path(&proposal.proposal_id);
+                            let finding = Finding {
+                                severity: FindingSeverity::Info,
+                                message: format!(
+                                    "{}runtime_breaking_change] approved '{}' in isolated integration branch '{}' (base commit {}); detected {} dependent(s) and queued [{}]",
+                                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                                    proposal.proposal_id,
+                                    detected.isolated_integration_branch,
+                                    detected.isolated_base_oid,
+                                    detected.detected_dependents.len(),
+                                    spawned_ids.join(", ")
+                                ),
+                                paths: spec.target_files.clone(),
+                            };
+                            // Stage record & declaration; commit into `runtime_breaking_state`
+                            // ONLY AFTER O1 admission succeeds.
+                            pending_breaking_admissions.push(PendingBreakingChangeAdmission {
+                                proposal_id: proposal.proposal_id.clone(),
+                                origin_assignment_id: proposal.origin_assignment_id.clone(),
+                                isolated_base_oid: parsed_base_oid,
+                                core_patch: detected.core_patch,
+                                core_patch_sha256: detected.core_patch_sha256.clone(),
+                                declaration: detected.declaration,
+                                record: super::dynamic_replan::RuntimeBreakingChangeRecord {
                                     proposal_id: proposal.proposal_id.clone(),
                                     origin_assignment_id: proposal.origin_assignment_id.clone(),
                                     migration_rationale: spec.migration_rationale.clone(),
                                     target_files: spec.target_files.clone(),
                                     interface_symbols: spec.interface_symbols.clone(),
                                     isolated_integration_branch: Some(
-                                        detected.isolated_integration_branch.clone(),
+                                        detected.isolated_integration_branch,
                                     ),
-                                    isolated_base_oid: Some(detected.isolated_base_oid.clone()),
+                                    isolated_base_oid: Some(detected.isolated_base_oid),
+                                    core_patch_artifact: Some(core_patch_artifact),
+                                    core_patch_sha256: Some(detected.core_patch_sha256),
+                                    unified_candidate_patch_artifact: None,
                                     primary_mutated: detected.primary_mutated,
-                                    detected_dependents: detected.detected_dependents.clone(),
-                                    spawned_assignment_ids: spawned_ids.clone(),
-                                    declaration_sha256: detected.declaration_sha256.clone(),
+                                    detected_dependents: detected.detected_dependents,
+                                    spawned_assignment_ids: spawned_ids,
+                                    declaration_sha256: detected.declaration_sha256,
                                 },
-                            );
-                            evaluation.findings.push(Finding {
-                                severity: FindingSeverity::Info,
-                                message: format!(
-                                    "{}runtime_breaking_change] approved '{}' in isolated integration branch '{}'; detected {} dependent(s) and queued [{}]",
-                                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
-                                    proposal.proposal_id,
-                                    detected.isolated_integration_branch,
-                                    detected.detected_dependents.len(),
-                                    spawned_ids.join(", ")
-                                ),
-                                paths: spec.target_files.clone(),
+                                finding,
                             });
                         }
                         Err(err) => {
@@ -4285,6 +4940,10 @@ fn evaluate_live_o2_dynamic_replan_wave_with_closed_loops(
             })
             .collect();
         let cloned_for_requested = admitted_assignments.clone();
+        let admitted_trigger_set: BTreeSet<String> =
+            revision.trigger_proposal_ids.iter().cloned().collect();
+        let admitted_id_set: BTreeSet<String> =
+            revision.added_o1_assignment_ids.iter().cloned().collect();
         let applied = apply_admitted_o1_plan_revision(
             plan,
             assignment_schedule,
@@ -4296,6 +4955,31 @@ fn evaluate_live_o2_dynamic_replan_wave_with_closed_loops(
             },
         )?;
         requested_plan.assignments.extend(cloned_for_requested);
+        // Commit staged runtime breaking-change records & declarations ONLY AFTER
+        // O1 admission succeeded, and propagate the real isolated base commit OID
+        // to every admitted follow-up assignment.
+        for pending in pending_breaking_admissions {
+            if !admitted_trigger_set.contains(&pending.proposal_id) {
+                continue;
+            }
+            for spawned_id in &pending.record.spawned_assignment_ids {
+                if admitted_id_set.contains(spawned_id) {
+                    evaluation
+                        .spawned_isolated_base_oids
+                        .insert(spawned_id.clone(), pending.isolated_base_oid);
+                }
+            }
+            evaluation.breaking_core_patches.push((
+                pending.proposal_id,
+                pending.core_patch,
+                pending.core_patch_sha256,
+            ));
+            runtime_breaking_state
+                .approved_declarations_by_origin
+                .insert(pending.origin_assignment_id, pending.declaration);
+            runtime_breaking_state.records.push(pending.record);
+            evaluation.findings.push(pending.finding);
+        }
         evaluation.admitted_revision = applied;
         evaluation.added_checkpoint_entries = added_checkpoint_entries;
     }
@@ -13689,6 +14373,8 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                     match gate_outcome {
                         Ok(ClosedLoopMegafileGateOutcome::PassThrough) => {}
                         Ok(ClosedLoopMegafileGateOutcome::Blocked {
+                            runnable_indices,
+                            blocked_indices,
                             gate_denials,
                             findings,
                         }) => {
@@ -13699,17 +14385,20 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                                 "megafile",
                                 "megafile_admission_blocked",
                                 json!({
-                                    "blocked_count": gate_denials.len(),
+                                    "blocked_count": blocked_indices.len(),
+                                    "runnable_count": runnable_indices.len(),
                                     "waves_dispatched": megafile_wave_state.waves_dispatched,
                                 }),
                             );
                             collected.gate_denials.extend(gate_denials);
                             collected.findings.extend(findings);
                             dynamic_escalation_failed = true;
-                            scheduler_result = Err(anyhow!(
-                                "calibrated megafile policy blocked overlapping pending assignment admission"
-                            ));
-                            break;
+                            if runnable_indices.is_empty() {
+                                break;
+                            }
+                            // Pause/block ONLY overlapping assignments; keep unrelated
+                            // non-overlapping pending assignments runnable.
+                            wave_pending = runnable_indices;
                         }
                         Ok(ClosedLoopMegafileGateOutcome::ScheduledDecompositionWave {
                             wave_pending_now,
@@ -13766,10 +14455,10 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                                 if let Some(evidence) = progress.prepared_preclaim_evidence.as_ref()
                                 {
                                     let mut new_decisions = Vec::new();
-                                    for index in start_index..plan.assignments.len() {
+                                    for assignment in &plan.assignments[start_index..] {
                                         let decision = preclaim_assignment(
                                             &shared_artifacts,
-                                            &plan.assignments[index],
+                                            assignment,
                                             &requested_plan.assignments,
                                             evidence,
                                         )?;
@@ -13886,24 +14575,48 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                         }
                     }
                 }
-                let (resumed_megafile_indices, megafile_findings, megafile_verify_failed) =
-                    match reconcile_completed_megafile_decomposition_wave(
-                        &repo,
-                        plan_metadata
-                            .closed_loop_coordination
-                            .as_ref()
-                            .and_then(|cfg| cfg.megafile_policy()),
-                        &completed_wave_indices,
-                        &plan,
-                        &progress,
-                        &mut megafile_wave_state,
-                    ) {
-                        Ok(result) => result,
-                        Err(err) => {
-                            scheduler_result = wave_result.and(Err(err));
-                            break;
+                let megafile_reconcile = match reconcile_completed_megafile_decomposition_wave(
+                    &repo,
+                    plan_metadata
+                        .closed_loop_coordination
+                        .as_ref()
+                        .and_then(|cfg| cfg.megafile_policy()),
+                    &completed_wave_indices,
+                    &plan,
+                    &progress,
+                    &mut megafile_wave_state,
+                ) {
+                    Ok(result) => result,
+                    Err(err) => {
+                        scheduler_result = wave_result.and(Err(err));
+                        break;
+                    }
+                };
+                let resumed_megafile_indices = megafile_reconcile.resumed_indices;
+                let megafile_findings = megafile_reconcile.findings;
+                let megafile_verify_failed = megafile_reconcile.verification_failed;
+                for (deferred_id, base_oid) in megafile_reconcile.resumed_base_oids {
+                    assignment_metadata.insert_isolated_base_oid(deferred_id, base_oid);
+                }
+                if !megafile_reconcile.candidate_patches.is_empty() {
+                    let patch_persist: Result<()> = (|| {
+                        let mut guard = shared_artifacts
+                            .lock()
+                            .map_err(|_| anyhow!("supervisor shared artifacts lock poisoned"))?;
+                        for (_wave, rel_path, bytes) in &megafile_reconcile.candidate_patches {
+                            guard.writer.write_bytes(
+                                rel_path,
+                                bytes,
+                                ArtifactFileDisposition::PrivateEvidence,
+                            )?;
                         }
-                    };
+                        Ok(())
+                    })();
+                    if let Err(err) = patch_persist {
+                        scheduler_result = wave_result.and(Err(err));
+                        break;
+                    }
+                }
                 if !megafile_findings.is_empty() {
                     let _ = record_shared_closed_loop_coordination_event(
                         &shared_artifacts,
@@ -13998,6 +14711,25 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 };
                 collected.gate_denials.extend(wave_eval.gate_denials);
                 collected.findings.extend(wave_eval.findings);
+                for (spawned_id, base_oid) in wave_eval.spawned_isolated_base_oids {
+                    assignment_metadata.insert_isolated_base_oid(spawned_id, base_oid);
+                }
+                if !wave_eval.breaking_core_patches.is_empty() {
+                    let core_persist: Result<()> = (|| {
+                        let mut guard = shared_artifacts
+                            .lock()
+                            .map_err(|_| anyhow!("supervisor shared artifacts lock poisoned"))?;
+                        persist_breaking_change_core_patches(
+                            guard.writer,
+                            &mut runtime_breaking_state,
+                            &wave_eval.breaking_core_patches,
+                        )
+                    })();
+                    if let Err(err) = core_persist {
+                        scheduler_result = wave_result.and(Err(err));
+                        break;
+                    }
+                }
                 if runtime_breaking_state.records.len() > breaking_records_before {
                     let _ = record_shared_closed_loop_coordination_event(
                         &shared_artifacts,
@@ -14069,10 +14801,10 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                     )?;
                     if let Some(evidence) = progress.prepared_preclaim_evidence.as_ref() {
                         let mut new_decisions = Vec::new();
-                        for index in start_index..plan.assignments.len() {
+                        for assignment in &plan.assignments[start_index..] {
                             let decision = preclaim_assignment(
                                 &shared_artifacts,
-                                &plan.assignments[index],
+                                assignment,
                                 &requested_plan.assignments,
                                 evidence,
                             )?;
@@ -14439,13 +15171,14 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             ArtifactFileDisposition::PrivateEvidence,
         );
     }
-    if !runtime_breaking_state.records.is_empty() {
-        let _ = artifact_writer.write_json(
-            super::dynamic_replan::RUNTIME_BREAKING_CHANGES_ARTIFACT_PATH,
-            &runtime_breaking_state,
-            ArtifactFileDisposition::PrivateEvidence,
-        );
-    }
+    finalize_runtime_breaking_change_outputs_and_validate_bounds(
+        &repo,
+        &plan,
+        &mut runtime_breaking_state,
+        &mut collected,
+        &mut artifact_writer,
+        &mut success,
+    )?;
     if plan_metadata.execution_target.is_none() {
         let budget_allows_arbitration = run_budget_report
             .as_ref()
@@ -14459,6 +15192,10 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 .closed_loop_coordination
                 .as_ref()
                 .and_then(|cfg| cfg.merge_arbitration_policy()),
+            plan_metadata
+                .closed_loop_coordination
+                .as_ref()
+                .and_then(|cfg| cfg.megafile_policy()),
             &options,
             &plan,
             &mut collected,
@@ -15340,18 +16077,12 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     let paused_closed_loop =
         load_closed_loop_paused_state(&artifact_writer, snapshot.plan_revisions.len())?;
     let (closed_loop_coordination, mut megafile_wave_state, mut runtime_breaking_state) =
-        match paused_closed_loop {
-            Some(state) => (
-                Some(state.policy),
-                state.megafile_wave_state,
-                state.runtime_breaking_state,
-            ),
-            None => (
-                None,
-                super::dynamic_replan::MegafileDecompositionWaveState::default(),
-                super::dynamic_replan::RuntimeBreakingChangeState::default(),
-            ),
-        };
+        restore_closed_loop_paused_state_for_resume(
+            &archived_plan,
+            paused_closed_loop,
+            snapshot.plan_revisions.len(),
+            &run_id,
+        )?;
     let mut plan_metadata = SupervisorPlanMetadata {
         run_budget: budget_config.clone(),
         run_budget_max_duration_seconds: paused_state.run_budget_max_duration_seconds,
@@ -15389,11 +16120,17 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     let assessment_runtime =
         preclaim_assessment_runtime(runtime, execution_runtime, worktree_creation);
     let mut assignment_metadata = AssignmentMetadata::new();
+    repopulate_isolated_base_oids_from_closed_loop_state(
+        &mut assignment_metadata,
+        &megafile_wave_state,
+        &runtime_breaking_state,
+    )?;
 
     // Apply all authenticated operator decisions for AwaitingHuman proposals.
     let mut approved_triggers = Vec::new();
     let mut approved_assignments = Vec::new();
     let mut approval_tokens = Vec::new();
+    let mut pending_resume_breaking: Vec<PendingBreakingChangeAdmission> = Vec::new();
     let mut approved_contract_runtime = None;
     let next_round = dynamic_controller.next_revision_number()?;
     let mut known_ids = dynamic_controller.tracked_assignment_ids();
@@ -15434,6 +16171,13 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                                 breaking_policy,
                                 None,
                             )?;
+                            let parsed_base_oid = Oid::from_str(&detected.isolated_base_oid)
+                                .with_context(|| {
+                                    format!(
+                                        "isolated breaking-change base OID '{}' is invalid for proposal '{}'",
+                                        detected.isolated_base_oid, record.proposal.proposal_id
+                                    )
+                                })?;
                             let approval_token = decision.approval_evidence_token();
                             let follow_ups =
                                 super::dynamic_replan::synthesize_breaking_change_follow_up_assignments(
@@ -15450,14 +16194,30 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                                 known_ids.insert(assignment.id.clone());
                                 approved_assignments.push(assignment);
                             }
-                            runtime_breaking_state
-                                .approved_declarations_by_origin
-                                .insert(
-                                    record.proposal.origin_assignment_id.clone(),
-                                    detected.declaration,
-                                );
-                            runtime_breaking_state.records.push(
-                                super::dynamic_replan::RuntimeBreakingChangeRecord {
+                            let core_patch_artifact = runtime_breaking_core_patch_artifact_path(
+                                &record.proposal.proposal_id,
+                            );
+                            let finding = Finding {
+                                severity: FindingSeverity::Info,
+                                message: format!(
+                                    "{}runtime_breaking_change] operator-approved '{}' in isolated integration branch '{}' (base commit {}); detected {} dependent(s) and queued [{}]",
+                                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                                    record.proposal.proposal_id,
+                                    detected.isolated_integration_branch,
+                                    detected.isolated_base_oid,
+                                    detected.detected_dependents.len(),
+                                    spawned_ids.join(", ")
+                                ),
+                                paths: spec.target_files.clone(),
+                            };
+                            pending_resume_breaking.push(PendingBreakingChangeAdmission {
+                                proposal_id: record.proposal.proposal_id.clone(),
+                                origin_assignment_id: record.proposal.origin_assignment_id.clone(),
+                                isolated_base_oid: parsed_base_oid,
+                                core_patch: detected.core_patch,
+                                core_patch_sha256: detected.core_patch_sha256.clone(),
+                                declaration: detected.declaration,
+                                record: super::dynamic_replan::RuntimeBreakingChangeRecord {
                                     proposal_id: record.proposal.proposal_id.clone(),
                                     origin_assignment_id: record
                                         .proposal
@@ -15470,12 +16230,16 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                                         detected.isolated_integration_branch,
                                     ),
                                     isolated_base_oid: Some(detected.isolated_base_oid),
+                                    core_patch_artifact: Some(core_patch_artifact),
+                                    core_patch_sha256: Some(detected.core_patch_sha256),
+                                    unified_candidate_patch_artifact: None,
                                     primary_mutated: detected.primary_mutated,
                                     detected_dependents: detected.detected_dependents,
                                     spawned_assignment_ids: spawned_ids,
                                     declaration_sha256: detected.declaration_sha256,
                                 },
-                            );
+                                finding,
+                            });
                             approval_tokens.push(approval_token);
                             approved_triggers.push(proposal_id.clone());
                             continue;
@@ -15597,6 +16361,35 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             bail!("human-approved O1 expansion could not be admitted on resume: {reason}");
         }
     };
+
+    // Commit staged operator-approved breaking-change records & declarations ONLY
+    // AFTER O1 admission succeeded, persist their core patches, and bind their
+    // isolated base commit OIDs to spawned follow-up assignments.
+    let mut resume_breaking_findings = Vec::new();
+    if !pending_resume_breaking.is_empty() {
+        let mut core_patches = Vec::with_capacity(pending_resume_breaking.len());
+        for pending in pending_resume_breaking {
+            for spawned_id in &pending.record.spawned_assignment_ids {
+                assignment_metadata
+                    .insert_isolated_base_oid(spawned_id.clone(), pending.isolated_base_oid);
+            }
+            core_patches.push((
+                pending.proposal_id,
+                pending.core_patch,
+                pending.core_patch_sha256,
+            ));
+            runtime_breaking_state
+                .approved_declarations_by_origin
+                .insert(pending.origin_assignment_id, pending.declaration);
+            runtime_breaking_state.records.push(pending.record);
+            resume_breaking_findings.push(pending.finding);
+        }
+        persist_breaking_change_core_patches(
+            &mut artifact_writer,
+            &mut runtime_breaking_state,
+            &core_patches,
+        )?;
+    }
 
     let approved_contract_revision_id = if contract.is_some() {
         let [approved] = admitted_assignments.as_slice() else {
@@ -15738,6 +16531,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     collected
         .findings
         .extend(paused_state.prior_findings.clone());
+    collected.findings.extend(resume_breaking_findings);
     collected
         .gate_denials
         .extend(paused_state.prior_gate_denials.clone());
@@ -15791,10 +16585,10 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         )?;
         if let Some(evidence) = progress.prepared_preclaim_evidence.as_ref() {
             let mut new_decisions = Vec::new();
-            for index in start_index..plan.assignments.len() {
+            for assignment in &plan.assignments[start_index..] {
                 let decision = preclaim_assignment(
                     &shared_artifacts,
-                    &plan.assignments[index],
+                    assignment,
                     &requested_plan.assignments,
                     evidence,
                 )?;
@@ -15813,6 +16607,158 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         let serial_semantic_warn_intents = Mutex::new(Vec::<(usize, SemanticIntent)>::new());
         let mut scheduler_result = Ok(());
         loop {
+            // Enforce opt-in calibrated megafile blocking / auto-decomposition
+            // admission gate on resumed waves too (matching initial run).
+            if let Some(megafile_policy) = plan_metadata
+                .closed_loop_coordination
+                .as_ref()
+                .and_then(|cfg| cfg.megafile_policy())
+            {
+                let pre_wave_headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+                    &budget_ledger,
+                    &budget_config,
+                    &plan,
+                    runtime,
+                    &progress.budget_degradation.policy.selector_decisions,
+                    &progress
+                        .budget_degradation
+                        .policy
+                        .initial_selector_decisions,
+                );
+                let breaker_permits = progress.health_breaker.permits_admission();
+                let gate_outcome = evaluate_megafile_wave_admission(
+                    &repo,
+                    Some(megafile_policy),
+                    &wave_pending,
+                    &mut plan,
+                    &mut requested_plan,
+                    &mut assignment_schedule,
+                    &mut progress,
+                    Some(&mut dynamic_controller),
+                    &mut live_escalation_ledger,
+                    &mut megafile_wave_state,
+                    pre_wave_headroom,
+                    breaker_permits,
+                    None,
+                );
+                match gate_outcome {
+                    Ok(ClosedLoopMegafileGateOutcome::PassThrough) => {}
+                    Ok(ClosedLoopMegafileGateOutcome::Blocked {
+                        runnable_indices,
+                        blocked_indices,
+                        gate_denials,
+                        findings,
+                    }) => {
+                        let _ = record_shared_closed_loop_coordination_event(
+                            &shared_artifacts,
+                            "supervisor",
+                            OrchestrationEventKind::Gate,
+                            "megafile",
+                            "megafile_admission_blocked",
+                            json!({
+                                "blocked_count": blocked_indices.len(),
+                                "runnable_count": runnable_indices.len(),
+                                "waves_dispatched": megafile_wave_state.waves_dispatched,
+                            }),
+                        );
+                        collected.gate_denials.extend(gate_denials);
+                        collected.findings.extend(findings);
+                        dynamic_escalation_failed = true;
+                        if runnable_indices.is_empty() {
+                            break;
+                        }
+                        wave_pending = runnable_indices;
+                    }
+                    Ok(ClosedLoopMegafileGateOutcome::ScheduledDecompositionWave {
+                        wave_pending_now,
+                        revision,
+                        added_checkpoint_entries,
+                        added_worker_metadata,
+                        findings,
+                    }) => {
+                        collected.findings.extend(findings);
+                        for (key, meta) in added_worker_metadata {
+                            assignment_metadata.workers.insert(key, meta);
+                        }
+                        let decomp_start_index = prepared_semantic_assignments.len();
+                        let prior_assignment_ids: BTreeSet<String> = plan.assignments
+                            [..decomp_start_index]
+                            .iter()
+                            .map(|assignment| assignment.id.clone())
+                            .collect();
+                        let persist_result: Result<()> = (|| {
+                            {
+                                let mut guard = shared_artifacts.lock().map_err(|_| {
+                                    anyhow!("supervisor shared artifacts lock poisoned")
+                                })?;
+                                super::dynamic_replan::persist_plan_revision_artifact(
+                                    guard.writer,
+                                    &revision,
+                                    &plan.assignments[decomp_start_index..],
+                                    &prior_assignment_ids,
+                                )?;
+                                if let Some(checkpoint) = guard.checkpoint.as_deref_mut() {
+                                    checkpoint.plan_revision_admitted(
+                                        &revision,
+                                        &added_checkpoint_entries,
+                                    )?;
+                                }
+                            }
+                            super::messaging_bridge::admit_dynamic_o1_messaging_identities(
+                                &run_dir,
+                                revision.revision,
+                                &plan.assignments[decomp_start_index..],
+                            )?;
+                            record_shared_closed_loop_coordination_event(
+                                &shared_artifacts,
+                                "supervisor",
+                                OrchestrationEventKind::Status,
+                                "megafile",
+                                "megafile_decomposition_wave_scheduled",
+                                json!({
+                                    "revision": revision.revision,
+                                    "waves_dispatched": megafile_wave_state.waves_dispatched,
+                                    "added_o1_assignment_ids": revision.added_o1_assignment_ids,
+                                }),
+                            )?;
+                            if let Some(evidence) = progress.prepared_preclaim_evidence.as_ref() {
+                                let mut new_decisions = Vec::new();
+                                for assignment in &plan.assignments[decomp_start_index..] {
+                                    let decision = preclaim_assignment(
+                                        &shared_artifacts,
+                                        assignment,
+                                        &requested_plan.assignments,
+                                        evidence,
+                                    )?;
+                                    if !decision.allows_path_claim() {
+                                        collected
+                                            .preclaim_parked_assignment_ids
+                                            .insert(decision.assignment_id.clone());
+                                    }
+                                    new_decisions.push(decision);
+                                }
+                                for decision in new_decisions {
+                                    progress.push_preclaim_decision(decision);
+                                }
+                            }
+                            for _ in decomp_start_index..plan.assignments.len() {
+                                prepared_semantic_assignments
+                                    .push(PreparedSemanticAssignment::default());
+                            }
+                            Ok(())
+                        })();
+                        if let Err(err) = persist_result {
+                            scheduler_result = Err(err);
+                            break;
+                        }
+                        wave_pending = wave_pending_now;
+                    }
+                    Err(err) => {
+                        scheduler_result = Err(err);
+                        break;
+                    }
+                }
+            }
             let completed_wave_indices = wave_pending.clone();
             let wave_result = {
                 let scheduler_context = AssignmentSchedulerContext {
@@ -15917,18 +16863,35 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             } else {
                 None
             };
-            let (resumed_megafile_indices, megafile_findings, megafile_verify_failed) =
-                reconcile_completed_megafile_decomposition_wave(
-                    &repo,
-                    plan_metadata
-                        .closed_loop_coordination
-                        .as_ref()
-                        .and_then(|cfg| cfg.megafile_policy()),
-                    &completed_wave_indices,
-                    &plan,
-                    &progress,
-                    &mut megafile_wave_state,
-                )?;
+            let megafile_reconcile = reconcile_completed_megafile_decomposition_wave(
+                &repo,
+                plan_metadata
+                    .closed_loop_coordination
+                    .as_ref()
+                    .and_then(|cfg| cfg.megafile_policy()),
+                &completed_wave_indices,
+                &plan,
+                &progress,
+                &mut megafile_wave_state,
+            )?;
+            let resumed_megafile_indices = megafile_reconcile.resumed_indices;
+            let megafile_findings = megafile_reconcile.findings;
+            let megafile_verify_failed = megafile_reconcile.verification_failed;
+            for (deferred_id, base_oid) in megafile_reconcile.resumed_base_oids {
+                assignment_metadata.insert_isolated_base_oid(deferred_id, base_oid);
+            }
+            if !megafile_reconcile.candidate_patches.is_empty() {
+                let mut guard = shared_artifacts
+                    .lock()
+                    .map_err(|_| anyhow!("supervisor shared artifacts lock poisoned"))?;
+                for (_wave, rel_path, bytes) in &megafile_reconcile.candidate_patches {
+                    guard.writer.write_bytes(
+                        rel_path,
+                        bytes,
+                        ArtifactFileDisposition::PrivateEvidence,
+                    )?;
+                }
+            }
             collected.findings.extend(megafile_findings);
             dynamic_escalation_failed |= megafile_verify_failed;
             let wave_eval = evaluate_live_o2_dynamic_replan_wave_with_closed_loops(
@@ -15955,6 +16918,19 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             )?;
             collected.gate_denials.extend(wave_eval.gate_denials);
             collected.findings.extend(wave_eval.findings);
+            for (spawned_id, base_oid) in wave_eval.spawned_isolated_base_oids {
+                assignment_metadata.insert_isolated_base_oid(spawned_id, base_oid);
+            }
+            if !wave_eval.breaking_core_patches.is_empty() {
+                let mut guard = shared_artifacts
+                    .lock()
+                    .map_err(|_| anyhow!("supervisor shared artifacts lock poisoned"))?;
+                persist_breaking_change_core_patches(
+                    guard.writer,
+                    &mut runtime_breaking_state,
+                    &wave_eval.breaking_core_patches,
+                )?;
+            }
             dynamic_escalation_failed |= wave_eval.escalation_ingestion_failed;
             if wave_result.is_err() {
                 scheduler_result = wave_result;
@@ -16192,13 +17168,14 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             ArtifactFileDisposition::PrivateEvidence,
         );
     }
-    if !runtime_breaking_state.records.is_empty() {
-        let _ = artifact_writer.write_json(
-            super::dynamic_replan::RUNTIME_BREAKING_CHANGES_ARTIFACT_PATH,
-            &runtime_breaking_state,
-            ArtifactFileDisposition::PrivateEvidence,
-        );
-    }
+    finalize_runtime_breaking_change_outputs_and_validate_bounds(
+        &repo,
+        &plan,
+        &mut runtime_breaking_state,
+        &mut collected,
+        &mut artifact_writer,
+        &mut wave_success,
+    )?;
     let budget_allows_arbitration = run_budget_report
         .as_ref()
         .map_or(!budget_prevented_dispatch, |report| {
@@ -16211,6 +17188,10 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             .closed_loop_coordination
             .as_ref()
             .and_then(|cfg| cfg.merge_arbitration_policy()),
+        plan_metadata
+            .closed_loop_coordination
+            .as_ref()
+            .and_then(|cfg| cfg.megafile_policy()),
         &options,
         &plan,
         &mut collected,
@@ -27853,11 +28834,19 @@ mod run_scoped_replan_scheduler_tests {
         let repo_path = temp.path().join("repo");
         WorktreeManager::init_repository(&repo_path, "main")?;
         std::fs::create_dir_all(repo_path.join("src"))?;
-        std::fs::write(
-            repo_path.join("src/monolith.rs"),
-            "pub fn bloated() {}\n".repeat(40),
-        )?;
+        let original_monolith = "pub fn bloated() {}\n".repeat(40);
+        std::fs::write(repo_path.join("src/monolith.rs"), &original_monolith)?;
         std::fs::write(repo_path.join("src/other.rs"), "pub fn small() {}\n")?;
+        let repo = crate::git_repository::open(&repo_path)?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("src/monolith.rs"))?;
+        index.add_path(Path::new("src/other.rs"))?;
+        index.write()?;
+        let tree = repo.find_tree(index.write_tree()?)?;
+        let sig = git2::Signature::now("Test", "test@example.com")?;
+        let primary_head = repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+        drop(tree);
+        drop(repo);
 
         let configured_thresholds = crate::megafile::MegafileThresholds {
             calibration: crate::megafile::MegafileThresholdCalibration::Configured,
@@ -27968,7 +28957,7 @@ mod run_scoped_replan_scheduler_tests {
             ClosedLoopMegafileGateOutcome::PassThrough
         ));
 
-        // 2. CalibratedBlocking policy blocks overlapping assignment with typed GateDenial.
+        // 2. CalibratedBlocking blocks ONLY overlapping o1-monolith while keeping unrelated o1-other runnable.
         let blocking_policy = crate::megafile::MegafileCoordinationPolicy {
             mode: crate::megafile::MegafilePolicyMode::CalibratedBlocking,
             thresholds: configured_thresholds.clone(),
@@ -27991,9 +28980,17 @@ mod run_scoped_replan_scheduler_tests {
         )?;
         match blocked_outcome {
             ClosedLoopMegafileGateOutcome::Blocked {
+                runnable_indices,
+                blocked_indices,
                 gate_denials,
                 findings,
             } => {
+                assert_eq!(blocked_indices, BTreeSet::from([0usize]));
+                assert_eq!(
+                    runnable_indices,
+                    BTreeSet::from([1usize]),
+                    "unrelated non-overlapping assignment o1-other must stay runnable"
+                );
                 assert_eq!(gate_denials.len(), 1);
                 assert_eq!(findings.len(), 1);
             }
@@ -28082,7 +29079,26 @@ mod run_scoped_replan_scheduler_tests {
         let decoded: ClosedLoopPausedState = serde_json::from_slice(&encoded)?;
         assert_eq!(decoded, paused);
 
-        // Simulate successful decomposition completion -> deferred assignment 0 resumes!
+        // Materialize a real isolated decomposition worktree with real replacement files!
+        let manager = WorktreeManager::new(&repo_path);
+        let cleanliness = manager.acquire_repository_cleanliness()?;
+        let (decomp_wt, _incarnation) = manager
+            .create_with_repository_cleanliness_and_incarnation(
+                WorktreeCreateOptions {
+                    agent_id: decomp_id.clone(),
+                    branch: None,
+                    base: None,
+                    worktree_root: None,
+                },
+                &cleanliness,
+            )?;
+        std::fs::write(
+            decomp_wt.path.join("src/monolith.rs"),
+            "pub use crate::part_a::a;\npub use crate::part_b::b;\n",
+        )?;
+        std::fs::write(decomp_wt.path.join("src/part_a.rs"), "pub fn a() {}\n")?;
+        std::fs::write(decomp_wt.path.join("src/part_b.rs"), "pub fn b() {}\n")?;
+
         let mut decomp_report = OrchestratorReviewReport {
             id: decomp_id,
             role: AgentRole::ChildOrchestrator,
@@ -28128,7 +29144,7 @@ mod run_scoped_replan_scheduler_tests {
             report: Some(decomp_report),
             ..AssignmentExecutionOutcome::default()
         });
-        let (resumed, findings, verify_failed) = reconcile_completed_megafile_decomposition_wave(
+        let reconcile = reconcile_completed_megafile_decomposition_wave(
             &repo_path,
             Some(&auto_policy),
             &wave_pending_now,
@@ -28136,10 +29152,31 @@ mod run_scoped_replan_scheduler_tests {
             &progress,
             &mut state,
         )?;
-        assert!(!verify_failed);
-        assert_eq!(resumed, BTreeSet::from([0usize]));
-        assert!(!findings.is_empty());
+        assert!(!reconcile.verification_failed);
+        assert_eq!(reconcile.resumed_indices, BTreeSet::from([0usize]));
+        assert!(!reconcile.findings.is_empty());
         assert!(state.verified_targets.contains("src/monolith.rs"));
+        let decomposed_oid = *reconcile
+            .resumed_base_oids
+            .get("o1-monolith")
+            .expect("deferred assignment must inherit verified decomposed_base_oid");
+        assert_ne!(
+            decomposed_oid, primary_head,
+            "decomposed_base_oid must be a real isolated commit distinct from primary HEAD"
+        );
+        assert_eq!(
+            state
+                .records
+                .last()
+                .and_then(|r| r.decomposed_base_oid.as_deref()),
+            Some(decomposed_oid.to_string().as_str())
+        );
+        assert!(!reconcile.candidate_patches.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(repo_path.join("src/monolith.rs"))?,
+            original_monolith,
+            "primary worktree must never be mutated"
+        );
 
         // Wave ceiling check: when waves_dispatched == max_decomposition_waves (1), another target blocks fail-closed!
         std::fs::write(
@@ -28170,8 +29207,263 @@ mod run_scoped_replan_scheduler_tests {
     }
 
     #[test]
+    fn closed_loop_megafile_verification_fails_closed_when_worktree_missing_or_unreadable(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main")?;
+        std::fs::create_dir_all(repo_path.join("src"))?;
+        std::fs::write(
+            repo_path.join("src/monolith.rs"),
+            "pub fn bloated() {}\n".repeat(40),
+        )?;
+        let repo = crate::git_repository::open(&repo_path)?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("src/monolith.rs"))?;
+        index.write()?;
+        let tree = repo.find_tree(index.write_tree()?)?;
+        let sig = git2::Signature::now("Test", "test@example.com")?;
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+        drop(tree);
+        drop(repo);
+
+        let policy = crate::megafile::MegafileCoordinationPolicy {
+            mode: crate::megafile::MegafilePolicyMode::AutoDecompose,
+            thresholds: crate::megafile::MegafileThresholds {
+                calibration: crate::megafile::MegafileThresholdCalibration::Configured,
+                file_bytes: 200,
+                file_lines: 15,
+                growth_bytes: 100,
+                growth_lines: 10,
+                claim_count: 4,
+                collision_count: 2,
+                activity_window_records: 64,
+            },
+            max_decomposition_waves: 2,
+        };
+        let decomp_id = "o1-replan-r1-1-megafile-missing".to_string();
+        let plan = SupervisorPlan {
+            version: SUPERVISOR_SCHEMA_VERSION,
+            task: "Missing worktree fail-closed test".to_string(),
+            task_file: None,
+            max_depth: 2,
+            max_child_assignments: 4,
+            max_child_retries: 1,
+            max_gate_corrections: 1,
+            child_timeout_seconds: 60,
+            semantic_coordination: SemanticCoordinationMode::Off,
+            role_models: BTreeMap::new(),
+            model_pricing: BTreeMap::new(),
+            review_lenses: Vec::new(),
+            review_lens_correlation: Default::default(),
+            review_aggregation_policy: ReviewAggregationPolicy::AllMustAccept,
+            assignments: vec![
+                OrchestratorAssignment {
+                    id: "o1-monolith".to_string(),
+                    assignment_shape: None,
+                    phase: AssignmentPhase::Execution,
+                    runtime: None,
+                    role: AgentRole::ChildOrchestrator,
+                    role_category: Some(RoleCategory::DelegatingCoordinator),
+                    selection_source: None,
+                    assigned_paths: vec![PathBuf::from("src/monolith.rs")],
+                    semantic_symbols: Vec::new(),
+                    semantic_modules: Vec::new(),
+                    task: Some("Modify monolith".to_string()),
+                    worker_assignments: Vec::new(),
+                    environment_requirements: Vec::new(),
+                    licensed_breakage: None,
+                    notes: None,
+                    decision_refs: Vec::new(),
+                },
+                OrchestratorAssignment {
+                    id: decomp_id.clone(),
+                    assignment_shape: None,
+                    phase: AssignmentPhase::Execution,
+                    runtime: None,
+                    role: AgentRole::ChildOrchestrator,
+                    role_category: Some(RoleCategory::DelegatingCoordinator),
+                    selection_source: None,
+                    assigned_paths: vec![PathBuf::from("src")],
+                    semantic_symbols: Vec::new(),
+                    semantic_modules: Vec::new(),
+                    task: Some("Decompose monolith".to_string()),
+                    worker_assignments: Vec::new(),
+                    environment_requirements: Vec::new(),
+                    licensed_breakage: None,
+                    notes: None,
+                    decision_refs: Vec::new(),
+                },
+            ],
+        };
+        let mut progress = SchedulerProgress::new(2, 1);
+        progress.indexed_outcomes[1] = Some(AssignmentExecutionOutcome {
+            report: Some(OrchestratorReviewReport {
+                id: decomp_id.clone(),
+                role: AgentRole::ChildOrchestrator,
+                assigned_paths: vec![PathBuf::from("src")],
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                claim_token: None,
+                semantic_intent_token: None,
+                commands_run: Vec::new(),
+                environment_failures: Vec::new(),
+                files_changed: vec![PathBuf::from("src/part_a.rs")],
+                validation_results: Vec::new(),
+                findings: Vec::new(),
+                escalation_proposals: Vec::new(),
+                field_guide_entries: Vec::new(),
+                worker_reports: Vec::new(),
+                audit_reports: Vec::new(),
+                review_lens_aggregate: None,
+                decomposition_completions: vec![DecompositionCompletion {
+                    target_path: PathBuf::from("src/monolith.rs"),
+                    replacement_paths: vec![PathBuf::from("src/part_a.rs")],
+                    supervisor_candidate_binding: None,
+                }],
+                licensed_breakage_review: None,
+                generated_follow_up_tasks: Vec::new(),
+                gate_denials: Vec::new(),
+                gate_correction_outcomes: Vec::new(),
+                accepted: true,
+                rejected: false,
+                status: ReviewStatus::Succeeded,
+                remaining_risk: String::new(),
+                next_safe_action: String::new(),
+            }),
+            ..AssignmentExecutionOutcome::default()
+        });
+
+        let make_state = || super::dynamic_replan::MegafileDecompositionWaveState {
+            waves_dispatched: 1,
+            deferred_by_target: BTreeMap::from([(
+                "src/monolith.rs".to_string(),
+                vec!["o1-monolith".to_string()],
+            )]),
+            active_decomposition_by_target: BTreeMap::from([(
+                "src/monolith.rs".to_string(),
+                decomp_id.clone(),
+            )]),
+            verified_targets: BTreeSet::new(),
+            records: vec![super::dynamic_replan::MegafileDecompositionWaveRecord {
+                wave: 1,
+                target_path: PathBuf::from("src/monolith.rs"),
+                decomposition_assignment_id: decomp_id.clone(),
+                deferred_assignment_ids: vec!["o1-monolith".to_string()],
+                replacement_paths: Vec::new(),
+                decomposed_base_oid: None,
+                candidate_patch_artifact: None,
+                status: super::dynamic_replan::MegafileDecompositionWaveStatus::Scheduled,
+                reason: "scheduled".to_string(),
+            }],
+        };
+
+        // 1. Missing decomposition worktree MUST fail closed (never silently resume!).
+        let mut missing_state = make_state();
+        let missing_res = reconcile_completed_megafile_decomposition_wave(
+            &repo_path,
+            Some(&policy),
+            &BTreeSet::from([1usize]),
+            &plan,
+            &progress,
+            &mut missing_state,
+        )?;
+        assert!(missing_res.verification_failed);
+        assert!(missing_res.resumed_indices.is_empty());
+        assert!(missing_res.resumed_base_oids.is_empty());
+        assert!(!missing_state.verified_targets.contains("src/monolith.rs"));
+        assert_eq!(
+            missing_state.records[0].status,
+            super::dynamic_replan::MegafileDecompositionWaveStatus::Failed
+        );
+        assert!(missing_state
+            .deferred_by_target
+            .contains_key("src/monolith.rs"));
+
+        // 2. Unreadable / non-git repo causing `manager.list()` to error MUST fail closed too!
+        let unreadable_repo = temp.path().join("not-a-git-repo");
+        std::fs::create_dir_all(&unreadable_repo)?;
+        let mut unreadable_state = make_state();
+        let unreadable_res = reconcile_completed_megafile_decomposition_wave(
+            &unreadable_repo,
+            Some(&policy),
+            &BTreeSet::from([1usize]),
+            &plan,
+            &progress,
+            &mut unreadable_state,
+        )?;
+        assert!(unreadable_res.verification_failed);
+        assert!(unreadable_res.resumed_indices.is_empty());
+        assert!(!unreadable_state
+            .verified_targets
+            .contains("src/monolith.rs"));
+        assert_eq!(
+            unreadable_state.records[0].status,
+            super::dynamic_replan::MegafileDecompositionWaveStatus::Failed
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn closed_loop_resume_fails_closed_when_opted_in_state_missing() -> Result<()> {
+        let run_id = RunId::new("run-resume-missing-state")?;
+        let opted_in_plan = json!({
+            "closed_loop_coordination": {
+                "megafile": {
+                    "mode": "calibrated_blocking",
+                    "thresholds": {
+                        "calibration": "configured",
+                        "file_bytes": 16384,
+                        "file_lines": 400,
+                        "growth_bytes": 4096,
+                        "growth_lines": 100,
+                        "claim_count": 4,
+                        "collision_count": 2,
+                        "activity_window_records": 512
+                    }
+                }
+            }
+        });
+        let err = restore_closed_loop_paused_state_for_resume(&opted_in_plan, None, 1, &run_id)
+            .expect_err("opted-in closed-loop run missing paused state must fail closed on resume");
+        assert!(format!("{err:#}").contains("missing its authenticated paused closed-loop state"));
+
+        // Non-opted-in run without closed-loop state resumes cleanly with None policy.
+        let default_plan = json!({});
+        let (policy, megafile_state, breaking_state) =
+            restore_closed_loop_paused_state_for_resume(&default_plan, None, 0, &run_id)?;
+        assert!(policy.is_none());
+        assert!(megafile_state.records.is_empty());
+        assert!(breaking_state.records.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn closed_loop_runtime_breaking_change_respects_default_off_and_isolated_dispatch() -> Result<()>
     {
+        struct TestBreakingDiagnosticRunner;
+        impl super::dynamic_replan::BreakingChangeDiagnosticRunner for TestBreakingDiagnosticRunner {
+            fn run_diagnostic_command(
+                &self,
+                _worktree_path: &Path,
+                _command: &[String],
+            ) -> Result<super::dynamic_replan::BreakingChangeDiagnosticCommandOutput> {
+                Ok(
+                    super::dynamic_replan::BreakingChangeDiagnosticCommandOutput {
+                        exit_code: Some(101),
+                        timed_out: false,
+                        stdout: String::new(),
+                        stderr: "src/app/caller.rs:1:1: error[E0061]: expected 1 argument\n"
+                            .to_string(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                        process_error: None,
+                        confinement_verified: true,
+                    },
+                )
+            }
+        }
+
         let temp = tempfile::tempdir()?;
         let repo_path = temp.path().join("repo");
         WorktreeManager::init_repository(&repo_path, "main")?;
@@ -28187,7 +29479,7 @@ mod run_scoped_replan_scheduler_tests {
         index.write()?;
         let tree = repo.find_tree(index.write_tree()?)?;
         let sig = git2::Signature::now("Test", "test@example.com")?;
-        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+        let primary_head = repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
         drop(tree);
         drop(repo);
 
@@ -28306,21 +29598,56 @@ mod run_scoped_replan_scheduler_tests {
         assert!(eval_default.admitted_revision.is_none());
         assert!(ledger.has_awaiting_human());
 
-        // 2. Opt-in with autonomous_approval=true detects dependents in isolated worktree & dispatches follow-up.
+        // 2. When O1 admission is denied (insufficient budget), runtime_breaking_state MUST NOT
+        //    record declarations or records prematurely!
         let (mut plan, mut requested, mut schedule, mut progress, mut controller, mut ledger) =
             make_fixture(&proposal)?;
-        let mut breaking_state = super::dynamic_replan::RuntimeBreakingChangeState::default();
+        let mut denied_breaking_state =
+            super::dynamic_replan::RuntimeBreakingChangeState::default();
         let policy = super::dynamic_replan::RuntimeBreakingChangePolicy {
             enabled: true,
             autonomous_approval: true,
             max_dependents: 2,
-            diagnostic_commands: vec![vec![
-                "/bin/sh".to_string(),
-                "-c".to_string(),
-                "printf 'src/app/caller.rs:1:1: error[E0061]: expected 1 argument\\n'".to_string(),
-            ]],
+            diagnostic_commands: vec![vec!["cargo".to_string(), "check".to_string()]],
         };
-        let eval_opt_in = evaluate_live_o2_dynamic_replan_wave_with_closed_loops(
+        let eval_denied = evaluate_live_o2_dynamic_replan_wave_with_closed_loops_and_runner(
+            &BTreeSet::from([0usize]),
+            &mut plan,
+            &mut requested,
+            &mut schedule,
+            &mut progress,
+            &mut controller,
+            &mut ledger,
+            true,
+            DynamicBudgetHeadroom::unbounded(false),
+            None,
+            false,
+            false,
+            Some(&policy),
+            &mut denied_breaking_state,
+            Some(&repo_path),
+            "run-rt-denied",
+            None,
+            Some(&TestBreakingDiagnosticRunner),
+        )?;
+        assert!(eval_denied.admitted_revision.is_none());
+        assert!(
+            denied_breaking_state.records.is_empty(),
+            "unadmitted breaking-change expansion must not record RuntimeBreakingChangeRecord"
+        );
+        assert!(
+            denied_breaking_state
+                .approved_declarations_by_origin
+                .is_empty(),
+            "unadmitted breaking-change expansion must not record approved_declarations_by_origin"
+        );
+
+        // 3. Opt-in with autonomous_approval=true detects dependents in isolated worktree,
+        //    commits a real isolated base OID (not primary HEAD), and propagates it to follow-up.
+        let (mut plan, mut requested, mut schedule, mut progress, mut controller, mut ledger) =
+            make_fixture(&proposal)?;
+        let mut breaking_state = super::dynamic_replan::RuntimeBreakingChangeState::default();
+        let eval_opt_in = evaluate_live_o2_dynamic_replan_wave_with_closed_loops_and_runner(
             &BTreeSet::from([0usize]),
             &mut plan,
             &mut requested,
@@ -28338,14 +29665,32 @@ mod run_scoped_replan_scheduler_tests {
             Some(&repo_path),
             "run-rt-optin",
             None,
+            Some(&TestBreakingDiagnosticRunner),
         )?;
         assert!(eval_opt_in.admitted_revision.is_some());
         assert_eq!(eval_opt_in.admitted_indices.len(), 1);
         assert_eq!(breaking_state.records.len(), 1);
         assert!(!breaking_state.records[0].primary_mutated);
+        let isolated_oid_str = breaking_state.records[0]
+            .isolated_base_oid
+            .as_deref()
+            .expect("isolated_base_oid must be recorded");
+        assert_ne!(
+            isolated_oid_str,
+            primary_head.to_string(),
+            "isolated_base_oid must be the real isolated commit OID, not primary HEAD"
+        );
+        let spawned_id = &breaking_state.records[0].spawned_assignment_ids[0];
+        assert_eq!(
+            eval_opt_in.spawned_isolated_base_oids.get(spawned_id),
+            Some(&Oid::from_str(isolated_oid_str)?),
+            "spawned follow-up must inherit real isolated_base_oid"
+        );
+        assert_eq!(eval_opt_in.breaking_core_patches.len(), 1);
         assert!(breaking_state
             .approved_declarations_by_origin
             .contains_key("o1-core"));
+        validate_runtime_breaking_follow_up_bounds(&repo_path, &plan, &breaking_state, &[])?;
         assert_eq!(
             std::fs::read_to_string(repo_path.join("src/core/api.rs"))?,
             original_core,

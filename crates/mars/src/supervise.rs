@@ -2475,6 +2475,10 @@ struct AssignmentMetadata {
     /// Assignment-level mechanical duty for a direct Worker (empty nested list).
     /// Nested `worker_assignments` keep [`WorkerAssignmentMetadata::mechanical_duty`].
     direct_mechanical_duties: BTreeMap<String, MechanicalTerminalDuty>,
+    /// Verified isolated base commit OIDs bound to specific assignments (e.g.
+    /// deferred assignments resuming on a verified megafile decomposition commit
+    /// or follow-up assignments spawned on an isolated breaking-change commit).
+    isolated_base_oids: BTreeMap<String, Oid>,
 }
 
 impl AssignmentMetadata {
@@ -2531,6 +2535,14 @@ impl AssignmentMetadata {
         self.direct_mechanical_duties.get(assignment_id).copied()
     }
 
+    fn insert_isolated_base_oid(&mut self, assignment_id: String, base_oid: Oid) -> Option<Oid> {
+        self.isolated_base_oids.insert(assignment_id, base_oid)
+    }
+
+    fn isolated_base_oid(&self, assignment_id: &str) -> Option<Oid> {
+        self.isolated_base_oids.get(assignment_id).copied()
+    }
+
     fn retain_assignment(&mut self, assignment_id: &str) {
         self.executors
             .retain(|(owner, _), _| owner == assignment_id);
@@ -2541,6 +2553,8 @@ impl AssignmentMetadata {
         self.reasoning_efforts
             .retain(|owner, _| owner == assignment_id);
         self.direct_mechanical_duties
+            .retain(|owner, _| owner == assignment_id);
+        self.isolated_base_oids
             .retain(|owner, _| owner == assignment_id);
     }
 }
@@ -2557,6 +2571,7 @@ impl From<BTreeMap<(String, String), WorkerAssignmentMetadata>> for AssignmentMe
             executors: BTreeMap::new(),
             ssh_hosts: Vec::new(),
             direct_mechanical_duties: BTreeMap::new(),
+            isolated_base_oids: BTreeMap::new(),
         }
     }
 }
