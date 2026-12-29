@@ -4330,6 +4330,7 @@ fn escalation_proposal_schema_value() -> serde_json::Value {
                     "new_domain_needed",
                     "scope_expansion",
                     "architecture_conflict",
+                    "core_breaking_change",
                     "human_decision_required"
                 ]
             },

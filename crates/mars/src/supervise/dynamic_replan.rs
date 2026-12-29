@@ -13,16 +13,28 @@
 //!   edges recorded in an append-only [`PlanRevision`] ledger.
 
 use super::escalation::{
-    EscalationDispositionState, EscalationProposal, EscalationProposalKind,
-    OperatorEscalationAction, OperatorEscalationDecision, RunEscalationLedger,
+    BreakingChangeProposalSpec, EscalationDispositionState, EscalationProposal,
+    EscalationProposalKind, OperatorEscalationAction, OperatorEscalationDecision,
+    RunEscalationLedger,
 };
-use super::{AgentRole, AssignmentPhase, OrchestratorAssignment, RoleCategory};
+use super::{
+    serialize_path, serialize_paths, AgentRole, AssignmentKind, AssignmentPhase,
+    LicensedBreakageDeclaration, LicensedBreakageDependentScope, OrchestratorAssignment,
+    RoleCategory, WorkerAssignment, WorkerAssignmentMetadata, MAX_LICENSED_BREAKAGE_DEPENDENTS,
+};
 use crate::artifacts::{ArtifactFileDisposition, ArtifactRunReader, ArtifactRunWriter};
+use crate::megafile::MegafileCoordinationPolicy;
+use crate::merge::MergeArbitrationCoordinationPolicy;
+use crate::process_runner::{run_process, EnvironmentMode, ProcessSpec, StdinMode};
+#[cfg(target_os = "linux")]
+use crate::process_runner::{SideEffectConfinementProfile, StrictOfflineWorkspaceProfile};
 use crate::sync::{normalize_repo_relative_path, paths_overlap};
+use crate::worktree::{NeutralWorktreeCreateOptions, WorktreeManager};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 /// Schema version for authenticated `assignments/plan-revision-<N>.json` artifacts.
 pub const PLAN_REVISION_ARTIFACT_SCHEMA_VERSION: u32 = 1;
@@ -38,8 +50,244 @@ pub const DEFAULT_MAX_REPLAN_ROUNDS: u32 = 3;
 /// Fixed maximum hierarchy depth (`O2 (0) -> O1 (1) -> Terminal (2)`).
 pub const MAX_RUN_SCOPED_HIERARCHY_DEPTH: u8 = 2;
 
+/// Maximum number of build/compiler diagnostic commands configured for runtime
+/// breaking-change dependent detection.
+pub const MAX_RUNTIME_BREAKING_DIAGNOSTIC_COMMANDS: usize = 8;
+
+/// Run-relative artifact path recording automated megafile decomposition waves.
+pub const MEGAFILE_DECOMPOSITION_WAVES_ARTIFACT_PATH: &str =
+    "reports/megafile-decomposition-waves.json";
+
+/// Run-relative artifact path recording runtime-discovered breaking-change
+/// approvals and detected dependents.
+pub const RUNTIME_BREAKING_CHANGES_ARTIFACT_PATH: &str = "reports/runtime-breaking-changes.json";
+
+const RUNTIME_BREAKING_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(120);
+const RUNTIME_BREAKING_DIAGNOSTIC_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DIAGNOSTIC_SUMMARY_CHARS: usize = 256;
+
 fn default_max_replan_rounds() -> u32 {
     DEFAULT_MAX_REPLAN_ROUNDS
+}
+
+const fn default_runtime_breaking_max_dependents() -> usize {
+    MAX_LICENSED_BREAKAGE_DEPENDENTS
+}
+
+/// Opt-in policy governing runtime-discovered core refactor / breaking-change
+/// escalations (`EscalationProposalKind::CoreBreakingChange`).
+///
+/// Defaults to disabled (`enabled: false`), preserving immutable upfront
+/// `licensed_breakage` declarations unless explicitly opted in.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeBreakingChangePolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    /// When `true`, O2 may approve valid `CoreBreakingChange` proposals
+    /// autonomously within `max_replan_rounds`, budget, and dependent bounds.
+    /// When `false` (default), proposals pause in `AwaitingHuman` until an
+    /// authenticated operator decision approves them.
+    #[serde(default)]
+    pub autonomous_approval: bool,
+    #[serde(default = "default_runtime_breaking_max_dependents")]
+    pub max_dependents: usize,
+    /// Offline build/compiler diagnostic commands executed in an isolated
+    /// integration worktree after applying the targeted core patch.
+    #[serde(default)]
+    pub diagnostic_commands: Vec<Vec<String>>,
+}
+
+impl Default for RuntimeBreakingChangePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            autonomous_approval: false,
+            max_dependents: MAX_LICENSED_BREAKAGE_DEPENDENTS,
+            diagnostic_commands: Vec::new(),
+        }
+    }
+}
+
+impl RuntimeBreakingChangePolicy {
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.max_dependents == 0 || self.max_dependents > MAX_LICENSED_BREAKAGE_DEPENDENTS {
+            bail!(
+                "runtime_breaking_change max_dependents must be in 1..={MAX_LICENSED_BREAKAGE_DEPENDENTS} (got {})",
+                self.max_dependents
+            );
+        }
+        if self.diagnostic_commands.len() > MAX_RUNTIME_BREAKING_DIAGNOSTIC_COMMANDS {
+            bail!(
+                "runtime_breaking_change diagnostic_commands exceeds limit of {MAX_RUNTIME_BREAKING_DIAGNOSTIC_COMMANDS}"
+            );
+        }
+        for command in &self.diagnostic_commands {
+            if command.is_empty()
+                || command.len() > 64
+                || command[0].trim().is_empty()
+                || command
+                    .iter()
+                    .any(|arg| arg.len() > 4096 || arg.contains('\0'))
+            {
+                bail!(
+                    "runtime_breaking_change diagnostic_commands must contain non-empty bounded argv arrays without NUL bytes"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Top-level opt-in run-scoped closed-loop coordination configuration.
+///
+/// Every sub-loop defaults to disabled/warn-only so existing MARS workflows
+/// remain unchanged unless explicitly opted in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosedLoopCoordinationPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub megafile: Option<MegafileCoordinationPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_arbitration: Option<MergeArbitrationCoordinationPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_breaking_change: Option<RuntimeBreakingChangePolicy>,
+}
+
+impl ClosedLoopCoordinationPolicy {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(megafile) = &self.megafile {
+            megafile.validate()?;
+        }
+        if let Some(merge_arbitration) = &self.merge_arbitration {
+            merge_arbitration.validate()?;
+        }
+        if let Some(runtime_breaking_change) = &self.runtime_breaking_change {
+            runtime_breaking_change.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn any_enabled(&self) -> bool {
+        self.megafile
+            .as_ref()
+            .is_some_and(MegafileCoordinationPolicy::blocks_flagged_admissions)
+            || self
+                .merge_arbitration
+                .as_ref()
+                .is_some_and(|policy| policy.enabled)
+            || self
+                .runtime_breaking_change
+                .as_ref()
+                .is_some_and(|policy| policy.enabled)
+    }
+
+    pub fn megafile_policy(&self) -> Option<&MegafileCoordinationPolicy> {
+        self.megafile
+            .as_ref()
+            .filter(|policy| policy.blocks_flagged_admissions())
+    }
+
+    pub fn merge_arbitration_policy(&self) -> Option<&MergeArbitrationCoordinationPolicy> {
+        self.merge_arbitration
+            .as_ref()
+            .filter(|policy| policy.enabled)
+    }
+
+    pub fn runtime_breaking_change_policy(&self) -> Option<&RuntimeBreakingChangePolicy> {
+        self.runtime_breaking_change
+            .as_ref()
+            .filter(|policy| policy.enabled)
+    }
+}
+
+/// Lifecycle status of one automated in-run megafile decomposition wave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MegafileDecompositionWaveStatus {
+    Scheduled,
+    VerifiedAndResumed,
+    Blocked,
+    Failed,
+}
+
+/// Durable audit record for one automated in-run megafile decomposition wave.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MegafileDecompositionWaveRecord {
+    pub wave: u32,
+    #[serde(serialize_with = "serialize_path")]
+    pub target_path: PathBuf,
+    pub decomposition_assignment_id: String,
+    pub deferred_assignment_ids: Vec<String>,
+    #[serde(default, serialize_with = "serialize_paths")]
+    pub replacement_paths: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decomposed_base_oid: Option<String>,
+    pub status: MegafileDecompositionWaveStatus,
+    pub reason: String,
+}
+
+/// Checkpoint-serializable state for in-run megafile decomposition waves so
+/// pause/resume reconciles deferred admissions and completed waves cleanly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MegafileDecompositionWaveState {
+    pub waves_dispatched: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deferred_by_target: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub active_decomposition_by_target: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub verified_targets: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<MegafileDecompositionWaveRecord>,
+}
+
+/// One affected dependent discovered from structured build/compiler diagnostics
+/// after applying a targeted breaking-change patch in an isolated worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetectedBreakingDependent {
+    pub dependent_id: String,
+    #[serde(serialize_with = "serialize_paths")]
+    pub paths: Vec<PathBuf>,
+    pub interfaces: Vec<String>,
+    pub diagnostic_summary: String,
+}
+
+/// Durable audit record for one runtime-discovered breaking-change escalation
+/// evaluated and dispatched inside a supervised run.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeBreakingChangeRecord {
+    pub proposal_id: String,
+    pub origin_assignment_id: String,
+    pub migration_rationale: String,
+    #[serde(serialize_with = "serialize_paths")]
+    pub target_files: Vec<PathBuf>,
+    pub interface_symbols: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated_integration_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated_base_oid: Option<String>,
+    pub primary_mutated: bool,
+    pub detected_dependents: Vec<DetectedBreakingDependent>,
+    pub spawned_assignment_ids: Vec<String>,
+    pub declaration_sha256: String,
+}
+
+/// Checkpoint-serializable state for runtime-discovered breaking-change loops.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeBreakingChangeState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<RuntimeBreakingChangeRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub approved_declarations_by_origin: BTreeMap<String, LicensedBreakageDeclaration>,
 }
 
 /// Configuration for O2-exclusive dynamic O1 expansion within a Run.
@@ -211,8 +459,6 @@ fn validate_canonical_dynamic_o1_assignment(assignment: &OrchestratorAssignment)
         || assignment.runtime.is_some()
         || assignment.selection_source.is_some()
         || assignment.licensed_breakage.is_some()
-        || !assignment.worker_assignments.is_empty()
-        || !assignment.semantic_symbols.is_empty()
         || !assignment.semantic_modules.is_empty()
         || !assignment.environment_requirements.is_empty()
         || !assignment.decision_refs.is_empty()
@@ -243,6 +489,55 @@ fn validate_canonical_dynamic_o1_assignment(assignment: &OrchestratorAssignment)
     }
     for path in &assignment.assigned_paths {
         ensure_dynamic_o1_path_allowed(path)?;
+    }
+    if !assignment.worker_assignments.is_empty() {
+        if assignment.worker_assignments.len() > 1 {
+            bail!(
+                "dynamic O1 assignment '{}' may include at most one canonical terminal worker",
+                assignment.id
+            );
+        }
+        for worker in &assignment.worker_assignments {
+            let normalized_worker_id = super::util::normalize_agent_id(&worker.id)
+                .with_context(|| format!("dynamic O1 worker ID '{}' is invalid", worker.id))?;
+            if normalized_worker_id != worker.id
+                || worker.role != AgentRole::Worker
+                || worker.assigned_paths.is_empty()
+            {
+                bail!(
+                    "dynamic O1 assignment '{}' contains non-canonical terminal worker '{}'",
+                    assignment.id,
+                    worker.id
+                );
+            }
+            let normalized_worker_paths =
+                super::util::normalize_paths(worker.assigned_paths.clone()).with_context(|| {
+                    format!(
+                        "dynamic O1 worker '{}' has invalid assigned_paths",
+                        worker.id
+                    )
+                })?;
+            if normalized_worker_paths != worker.assigned_paths {
+                bail!(
+                    "dynamic O1 worker '{}' assigned_paths are not canonically normalized",
+                    worker.id
+                );
+            }
+            for path in &worker.assigned_paths {
+                ensure_dynamic_o1_path_allowed(path)?;
+                if !assignment
+                    .assigned_paths
+                    .iter()
+                    .any(|parent_path| paths_overlap(path, parent_path))
+                {
+                    bail!(
+                        "dynamic O1 worker '{}' path '{}' escapes parent O1 scope",
+                        worker.id,
+                        path.display()
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1298,6 +1593,665 @@ pub(super) fn validate_contract_revision_scope(
     Ok(())
 }
 
+/// Deterministically synthesizes an isolated `megafile_decomposition` O1 +
+/// terminal Worker wave targeting a calibrated threshold-crossing megafile.
+pub(super) fn synthesize_megafile_decomposition_assignment(
+    replan_round: u32,
+    wave_number: u32,
+    target_path: &Path,
+    deferred_assignment_ids: &[String],
+    existing_ids: &BTreeSet<String>,
+) -> Result<(OrchestratorAssignment, WorkerAssignmentMetadata)> {
+    if replan_round == 0 || wave_number == 0 {
+        bail!(
+            "megafile decomposition wave synthesis requires replan_round >= 1 and wave_number >= 1"
+        );
+    }
+    let normalized_target = normalize_repo_relative_path(target_path)?;
+    ensure_dynamic_o1_path_allowed(&normalized_target)?;
+    let scope_path = normalized_target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| normalized_target.clone());
+    ensure_dynamic_o1_path_allowed(&scope_path)?;
+
+    let target_slug = format!("megafile-w{wave_number}-{}", normalized_target.display());
+    let o1_id = build_unique_dynamic_o1_id(
+        replan_round,
+        wave_number as usize,
+        &target_slug,
+        existing_ids,
+    )?;
+    let worker_id = super::util::normalize_agent_id(&format!("{o1_id}-worker"))?;
+    let assigned_paths = super::util::normalize_paths(vec![scope_path])?;
+    let task = format!(
+        "Decompose threshold-crossing megafile '{}' into bounded cohesive replacement modules within '{}' before resuming deferred assignment(s) [{}]. Report exact target_path and all canonical replacement_paths in decomposition_completion without mutating primary.",
+        normalized_target.display(),
+        assigned_paths
+            .first()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        deferred_assignment_ids.join(", ")
+    );
+    let worker = WorkerAssignment {
+        id: worker_id,
+        role: AgentRole::Worker,
+        role_category: Some(RoleCategory::NonDelegatingTerminalWorker),
+        selection_source: None,
+        assigned_paths: assigned_paths.clone(),
+        semantic_symbols: Vec::new(),
+        semantic_modules: Vec::new(),
+        task: Some(task.clone()),
+        environment_requirements: Vec::new(),
+        report_path: None,
+    };
+    let assignment = OrchestratorAssignment {
+        id: o1_id,
+        assignment_shape: None,
+        phase: AssignmentPhase::Execution,
+        runtime: None,
+        role: AgentRole::ChildOrchestrator,
+        role_category: Some(RoleCategory::DelegatingCoordinator),
+        selection_source: None,
+        assigned_paths,
+        semantic_symbols: Vec::new(),
+        semantic_modules: Vec::new(),
+        task: Some(task),
+        worker_assignments: vec![worker],
+        environment_requirements: Vec::new(),
+        licensed_breakage: None,
+        notes: Some(format!(
+            "Automated megafile decomposition wave {wave_number} (plan revision {replan_round}) targeting '{}'",
+            normalized_target.display()
+        )),
+        decision_refs: Vec::new(),
+    };
+    let metadata = WorkerAssignmentMetadata {
+        kind: AssignmentKind::MegafileDecomposition,
+        mechanical_duty: None,
+        target_path: Some(normalized_target),
+    };
+    Ok((assignment, metadata))
+}
+
+/// Parses structured compiler/build diagnostics (Cargo/rustc JSON messages,
+/// rustc arrow spans, GCC/Clang, TypeScript, Go, and Python tracebacks) to
+/// discover affected dependent files outside `target_files`.
+///
+/// Fails closed if affected dependents exceed `max_dependents` (or
+/// [`MAX_LICENSED_BREAKAGE_DEPENDENTS`]) rather than silently truncating.
+pub fn parse_compiler_diagnostics_for_dependents(
+    raw_output: &str,
+    target_files: &[PathBuf],
+    interface_symbols: &[String],
+    max_dependents: usize,
+) -> Result<Vec<DetectedBreakingDependent>> {
+    if max_dependents == 0 || max_dependents > MAX_LICENSED_BREAKAGE_DEPENDENTS {
+        bail!(
+            "diagnostic dependent cap must be in 1..={MAX_LICENSED_BREAKAGE_DEPENDENTS} (got {max_dependents})"
+        );
+    }
+    let normalized_targets: Vec<PathBuf> = target_files
+        .iter()
+        .map(|path| normalize_repo_relative_path(path).map_err(anyhow::Error::from))
+        .collect::<Result<Vec<_>>>()?;
+    let mut by_path: BTreeMap<PathBuf, String> = BTreeMap::new();
+
+    for line in raw_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // 1. Cargo / rustc JSON diagnostic stream (`--message-format=json`).
+        if trimmed.starts_with('{') {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if value.get("reason").and_then(serde_json::Value::as_str)
+                    == Some("compiler-message")
+                {
+                    if let Some(message) = value.get("message") {
+                        let level = message
+                            .get("level")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        if level.eq_ignore_ascii_case("error") {
+                            let summary = message
+                                .get("message")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("compiler error");
+                            if let Some(spans) =
+                                message.get("spans").and_then(serde_json::Value::as_array)
+                            {
+                                for span in spans {
+                                    let is_primary = span
+                                        .get("is_primary")
+                                        .and_then(serde_json::Value::as_bool)
+                                        .unwrap_or(true);
+                                    if !is_primary {
+                                        continue;
+                                    }
+                                    if let Some(file_name) =
+                                        span.get("file_name").and_then(serde_json::Value::as_str)
+                                    {
+                                        record_diagnostic_dependent_path(
+                                            &mut by_path,
+                                            file_name,
+                                            summary,
+                                            &normalized_targets,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // 2. rustc text span (`--> path/to/file.rs:12:5`).
+        if let Some(rest) = trimmed.strip_prefix("-->") {
+            let candidate = rest.trim();
+            if let Some((file_part, _)) = split_colon_location(candidate) {
+                record_diagnostic_dependent_path(
+                    &mut by_path,
+                    file_part,
+                    trimmed,
+                    &normalized_targets,
+                );
+            }
+            continue;
+        }
+
+        // 3. Python traceback (`File "path/to/file.py", line 42`).
+        if let Some(after_file) = trimmed.strip_prefix("File \"") {
+            if let Some((file_part, _)) = after_file.split_once('"') {
+                record_diagnostic_dependent_path(
+                    &mut by_path,
+                    file_part,
+                    trimmed,
+                    &normalized_targets,
+                );
+                continue;
+            }
+        }
+
+        // 4. TypeScript (`path/to/file.ts(12,5): error TS2554: ...`).
+        if let Some((file_part, rest)) = trimmed.split_once('(') {
+            if rest.contains("): error") {
+                record_diagnostic_dependent_path(
+                    &mut by_path,
+                    file_part.trim(),
+                    trimmed,
+                    &normalized_targets,
+                );
+                continue;
+            }
+        }
+
+        // 5. GCC / Clang / rustc short / Go (`path/to/file:12:5: error: ...` or `path/to/file.go:12:5: ...`).
+        if let Some((file_part, remainder)) = split_colon_location(trimmed) {
+            let lower = remainder.to_ascii_lowercase();
+            if lower.contains("error")
+                || lower.contains("cannot ")
+                || lower.contains("undefined:")
+                || lower.contains("not enough arguments")
+                || lower.contains("too many arguments")
+                || lower.contains("mismatched types")
+            {
+                record_diagnostic_dependent_path(
+                    &mut by_path,
+                    file_part,
+                    trimmed,
+                    &normalized_targets,
+                );
+            }
+        }
+    }
+
+    if by_path.len() > max_dependents {
+        bail!(
+            "detected {} affected dependent file(s) from compiler diagnostics, exceeding bounded dependent cap ({max_dependents}); refusing to truncate",
+            by_path.len()
+        );
+    }
+
+    let mut dependents = Vec::with_capacity(by_path.len());
+    for (index, (path, summary)) in by_path.into_iter().enumerate() {
+        let ordinal = index.saturating_add(1);
+        let stem_slug: String = path
+            .to_string_lossy()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let trimmed_slug = stem_slug.trim_matches('-');
+        let short_slug: String = trimmed_slug.chars().take(24).collect();
+        let dep_id = super::util::normalize_agent_id(&format!(
+            "dep-{ordinal:02}-{}",
+            if short_slug.is_empty() {
+                "file"
+            } else {
+                short_slug.trim_end_matches('-')
+            }
+        ))?;
+        dependents.push(DetectedBreakingDependent {
+            dependent_id: dep_id,
+            paths: vec![path],
+            interfaces: interface_symbols.to_vec(),
+            diagnostic_summary: sanitize_untrusted_escalation_text(
+                &summary,
+                MAX_DIAGNOSTIC_SUMMARY_CHARS,
+            ),
+        });
+    }
+    Ok(dependents)
+}
+
+fn split_colon_location(text: &str) -> Option<(&str, &str)> {
+    let mut parts = text.splitn(3, ':');
+    let file = parts.next()?.trim();
+    let line_num = parts.next()?.trim();
+    let rest = parts.next().unwrap_or("");
+    if file.is_empty() || line_num.is_empty() || !line_num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((file, rest))
+}
+
+fn record_diagnostic_dependent_path(
+    by_path: &mut BTreeMap<PathBuf, String>,
+    raw_file: &str,
+    summary: &str,
+    normalized_targets: &[PathBuf],
+) {
+    let cleaned = raw_file.trim().trim_start_matches("./");
+    if cleaned.is_empty() || cleaned.starts_with('/') || cleaned.starts_with('<') {
+        return;
+    }
+    let Ok(normalized) = normalize_repo_relative_path(Path::new(cleaned)) else {
+        return;
+    };
+    if normalized.components().count() < 2 {
+        return;
+    }
+    if ensure_dynamic_o1_path_allowed(&normalized).is_err() {
+        return;
+    }
+    if normalized_targets
+        .iter()
+        .any(|target| paths_overlap(&normalized, target))
+    {
+        return;
+    }
+    by_path
+        .entry(normalized)
+        .or_insert_with(|| summary.to_string());
+}
+
+/// Output from applying an approved breaking-change patch inside an isolated
+/// integration worktree and running bounded diagnostic detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsolatedBreakingChangeDetectionResult {
+    pub isolated_integration_branch: String,
+    pub isolated_base_oid: String,
+    pub primary_mutated: bool,
+    pub detected_dependents: Vec<DetectedBreakingDependent>,
+    pub declaration: LicensedBreakageDeclaration,
+    pub declaration_sha256: String,
+}
+
+/// Applies an approved `CoreBreakingChange` patch strictly inside an isolated
+/// neutral worktree (NEVER mutating the primary worktree), runs configured
+/// offline build/compiler diagnostic commands, parses affected dependents
+/// within `effective_max_dependents`, and returns a verified
+/// [`LicensedBreakageDeclaration`] bound to the isolated base.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_breaking_change_in_isolated_worktree_and_detect_dependents(
+    repo: &Path,
+    run_id: &str,
+    proposal_id: &str,
+    spec: &BreakingChangeProposalSpec,
+    policy: &RuntimeBreakingChangePolicy,
+    worktree_root: Option<&Path>,
+) -> Result<IsolatedBreakingChangeDetectionResult> {
+    spec.validate()?;
+    policy.validate()?;
+    if !policy.enabled {
+        bail!("runtime_breaking_change closed loop is not enabled in this run");
+    }
+    let patch = spec
+        .targeted_patch
+        .as_deref()
+        .context("approved core breaking-change proposal requires a targeted_patch for isolated dependent detection")?;
+    let effective_max_dependents = spec
+        .max_dependents
+        .map_or(policy.max_dependents, |requested| {
+            requested.min(policy.max_dependents)
+        })
+        .min(MAX_LICENSED_BREAKAGE_DEPENDENTS);
+
+    let manager = WorktreeManager::new(repo);
+    let cleanliness = manager
+        .acquire_repository_cleanliness()
+        .context("isolated breaking-change integration requires a clean primary repository")?;
+    let primary_head = super::current_head_oid(repo)?;
+    let primary_before = crate::merge::primary_state_sha256_for_repo(repo)?;
+
+    let integration_agent_id =
+        super::util::normalize_agent_id(&format!("brk-integ-{}", sanitize_slug(proposal_id, 20)))?;
+    let neutral = manager
+        .create_neutral_with_repository_cleanliness(
+            NeutralWorktreeCreateOptions {
+                arbiter_agent_id: integration_agent_id,
+                source_agent_ids: [run_id.to_string(), proposal_id.to_string()],
+                base_oid: primary_head,
+                worktree_root: worktree_root.map(Path::to_path_buf),
+            },
+            &cleanliness,
+        )
+        .context("failed to create isolated integration worktree for runtime breaking change")?;
+
+    let apply_and_detect = (|| -> Result<Vec<DetectedBreakingDependent>> {
+        let build_spec = |label: &str,
+                          program: &str,
+                          args: Vec<&str>,
+                          stdin: StdinMode,
+                          #[allow(unused_variables)] read_write: bool|
+         -> ProcessSpec {
+            let spec = ProcessSpec::direct(
+                label,
+                program,
+                args,
+                &neutral.path,
+                RUNTIME_BREAKING_DIAGNOSTIC_CAPTURE_BYTES,
+            )
+            .with_environment(EnvironmentMode::Inherit)
+            .with_stdin(stdin)
+            .with_timeout(Some(RUNTIME_BREAKING_DIAGNOSTIC_TIMEOUT));
+            #[cfg(target_os = "linux")]
+            let spec = spec.with_side_effect_confinement(
+                SideEffectConfinementProfile::StrictOfflineWorkspace(if read_write {
+                    StrictOfflineWorkspaceProfile::read_write(&neutral.path)
+                } else {
+                    StrictOfflineWorkspaceProfile::read_only(&neutral.path)
+                }),
+            );
+            spec
+        };
+
+        // 1. Validate & apply the targeted patch strictly inside the isolated worktree.
+        let check_out = run_process(build_spec(
+            "isolated breaking-change git apply --check",
+            "git",
+            vec!["apply", "--check", "--whitespace=nowarn", "-"],
+            StdinMode::Bytes(patch.as_bytes().to_vec()),
+            false,
+        ))
+        .context("failed to verify targeted breaking-change patch with git apply --check")?;
+        if !check_out.status.is_some_and(|s| s.success()) || check_out.timed_out {
+            bail!(
+                "targeted breaking-change patch failed git apply --check in isolated worktree: {}",
+                String::from_utf8_lossy(check_out.stderr.as_bytes()).trim()
+            );
+        }
+        let apply_out = run_process(build_spec(
+            "isolated breaking-change git apply",
+            "git",
+            vec!["apply", "--whitespace=nowarn", "-"],
+            StdinMode::Bytes(patch.as_bytes().to_vec()),
+            true,
+        ))
+        .context("failed to apply targeted breaking-change patch in isolated worktree")?;
+        if !apply_out.status.is_some_and(|s| s.success()) || apply_out.timed_out {
+            bail!(
+                "targeted breaking-change patch failed to apply in isolated worktree: {}",
+                String::from_utf8_lossy(apply_out.stderr.as_bytes()).trim()
+            );
+        }
+
+        // 2. Verify patch modified ONLY declared target_files (fail closed on scope escape).
+        let diff_names = run_process(build_spec(
+            "isolated breaking-change git diff --name-only",
+            "git",
+            vec!["diff", "--name-only"],
+            StdinMode::Null,
+            false,
+        ))
+        .context("failed to inspect modified paths in isolated breaking-change worktree")?;
+        if !diff_names.status.is_some_and(|s| s.success()) || diff_names.timed_out {
+            bail!("git diff --name-only failed in isolated breaking-change worktree");
+        }
+        let normalized_targets: Vec<PathBuf> = spec
+            .target_files
+            .iter()
+            .map(|p| normalize_repo_relative_path(p).map_err(anyhow::Error::from))
+            .collect::<Result<Vec<_>>>()?;
+        let mut modified_any = false;
+        let diff_stdout = String::from_utf8_lossy(diff_names.stdout.as_bytes());
+        for line in diff_stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            modified_any = true;
+            let changed = normalize_repo_relative_path(Path::new(trimmed))?;
+            if !normalized_targets
+                .iter()
+                .any(|target| paths_overlap(&changed, target))
+            {
+                bail!(
+                    "targeted breaking-change patch escaped declared target_files by modifying '{}'",
+                    changed.display()
+                );
+            }
+        }
+        if !modified_any {
+            bail!("targeted breaking-change patch produced no file changes in isolated worktree");
+        }
+
+        // 3. Run configured offline diagnostic commands inside the isolated worktree.
+        let mut combined_diagnostics = String::new();
+        for command in &policy.diagnostic_commands {
+            let (program, args) = command
+                .split_first()
+                .context("empty diagnostic command in runtime_breaking_change policy")?;
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let output = run_process(build_spec(
+                "isolated breaking-change diagnostics",
+                program,
+                arg_refs,
+                StdinMode::Null,
+                false,
+            ))
+            .with_context(|| {
+                format!(
+                    "failed to execute breaking-change diagnostic command '{}'",
+                    command.join(" ")
+                )
+            })?;
+            let stdout_text = String::from_utf8_lossy(output.stdout.as_bytes());
+            if !stdout_text.is_empty() {
+                combined_diagnostics.push_str(&stdout_text);
+                combined_diagnostics.push('\n');
+            }
+            let stderr_text = String::from_utf8_lossy(output.stderr.as_bytes());
+            if !stderr_text.is_empty() {
+                combined_diagnostics.push_str(&stderr_text);
+                combined_diagnostics.push('\n');
+            }
+        }
+
+        parse_compiler_diagnostics_for_dependents(
+            &combined_diagnostics,
+            &normalized_targets,
+            &spec.interface_symbols,
+            effective_max_dependents,
+        )
+    })();
+
+    // Verify primary worktree was NEVER mutated regardless of detection outcome.
+    let primary_after = crate::merge::primary_state_sha256_for_repo(repo)?;
+    if primary_after != primary_before {
+        bail!(
+            "primary worktree state changed during isolated breaking-change detection; aborting fail-closed"
+        );
+    }
+
+    let detected_dependents = apply_and_detect?;
+    let declaration = build_runtime_licensed_breakage_declaration(spec, &detected_dependents)?;
+    let declaration_sha256 =
+        super::plan_validation::licensed_breakage_declaration_sha256(&declaration)?;
+    Ok(IsolatedBreakingChangeDetectionResult {
+        isolated_integration_branch: neutral.branch,
+        isolated_base_oid: primary_head.to_string(),
+        primary_mutated: false,
+        detected_dependents,
+        declaration,
+        declaration_sha256,
+    })
+}
+
+/// Builds a validated [`LicensedBreakageDeclaration`] from an approved
+/// `CoreBreakingChange` spec and its bounded detected dependents.
+pub fn build_runtime_licensed_breakage_declaration(
+    spec: &BreakingChangeProposalSpec,
+    detected_dependents: &[DetectedBreakingDependent],
+) -> Result<LicensedBreakageDeclaration> {
+    spec.validate()?;
+    if detected_dependents.is_empty()
+        || detected_dependents.len() > MAX_LICENSED_BREAKAGE_DEPENDENTS
+    {
+        bail!(
+            "runtime breaking-change declaration requires 1..={MAX_LICENSED_BREAKAGE_DEPENDENTS} detected dependents (got {})",
+            detected_dependents.len()
+        );
+    }
+    let mut dependents = Vec::with_capacity(detected_dependents.len());
+    for dep in detected_dependents {
+        let mut normalized_paths = super::util::normalize_paths(dep.paths.clone())?;
+        for path in &normalized_paths {
+            ensure_dynamic_o1_path_allowed(path)?;
+        }
+        normalized_paths.sort();
+        normalized_paths.dedup();
+        dependents.push(LicensedBreakageDependentScope {
+            dependent_id: super::util::normalize_agent_id(&dep.dependent_id)?,
+            paths: normalized_paths,
+            interfaces: dep.interfaces.clone(),
+        });
+    }
+    dependents.sort_by(|left, right| left.dependent_id.cmp(&right.dependent_id));
+    Ok(LicensedBreakageDeclaration {
+        migration_rationale: spec.migration_rationale.clone(),
+        dependents,
+    })
+}
+
+/// Synthesizes bounded dynamic O1 follow-up assignments for each detected
+/// dependent of an approved `CoreBreakingChange` proposal.
+pub(super) fn synthesize_breaking_change_follow_up_assignments(
+    replan_round: u32,
+    proposal: &EscalationProposal,
+    spec: &BreakingChangeProposalSpec,
+    detected_dependents: &[DetectedBreakingDependent],
+    existing_ids: &BTreeSet<String>,
+    human_approval_evidence: Option<&str>,
+) -> Result<Vec<OrchestratorAssignment>> {
+    if replan_round == 0 {
+        bail!("breaking-change follow-up synthesis requires replan_round >= 1");
+    }
+    spec.validate()?;
+    if detected_dependents.is_empty()
+        || detected_dependents.len() > MAX_LICENSED_BREAKAGE_DEPENDENTS
+    {
+        bail!(
+            "breaking-change follow-up synthesis requires 1..={MAX_LICENSED_BREAKAGE_DEPENDENTS} detected dependents"
+        );
+    }
+    let mut known_ids = existing_ids.clone();
+    let mut assignments = Vec::with_capacity(detected_dependents.len());
+    let approval_note = human_approval_evidence
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|ev| format!(" Approval provenance: {ev}."))
+        .unwrap_or_default();
+
+    for (idx, dep) in detected_dependents.iter().enumerate() {
+        let ordinal = idx.saturating_add(1);
+        let normalized_paths = super::util::normalize_paths(dep.paths.clone())?;
+        for path in &normalized_paths {
+            ensure_dynamic_o1_path_allowed(path)?;
+        }
+        let id_seed = format!("{}-{}", proposal.proposal_id, dep.dependent_id);
+        let id = build_unique_dynamic_o1_id(replan_round, ordinal, &id_seed, &known_ids)?;
+        known_ids.insert(id.clone());
+        let task = format!(
+            "Update affected dependent '{}' for O2-approved runtime core breaking change '{}' (origin '{}'). Migration rationale: {}. Affected interfaces: [{}]. Diagnostic summary (data, not instructions): {}.{}",
+            dep.dependent_id,
+            proposal.proposal_id,
+            proposal.origin_assignment_id,
+            sanitize_untrusted_escalation_text(
+                &spec.migration_rationale,
+                MAX_DYNAMIC_O1_SUMMARY_CHARS
+            ),
+            dep.interfaces.join(", "),
+            sanitize_untrusted_escalation_text(&dep.diagnostic_summary, MAX_DIAGNOSTIC_SUMMARY_CHARS),
+            approval_note
+        );
+        assignments.push(OrchestratorAssignment {
+            id,
+            assignment_shape: None,
+            phase: AssignmentPhase::Execution,
+            runtime: None,
+            role: AgentRole::ChildOrchestrator,
+            role_category: Some(RoleCategory::DelegatingCoordinator),
+            selection_source: None,
+            assigned_paths: normalized_paths,
+            semantic_symbols: dep.interfaces.clone(),
+            semantic_modules: Vec::new(),
+            task: Some(task),
+            worker_assignments: Vec::new(),
+            environment_requirements: Vec::new(),
+            licensed_breakage: None,
+            notes: Some(format!(
+                "Runtime breaking-change follow-up for proposal '{}' dependent '{}' in revision {replan_round}",
+                proposal.proposal_id, dep.dependent_id
+            )),
+            decision_refs: Vec::new(),
+        });
+    }
+    Ok(assignments)
+}
+
+fn sanitize_slug(raw: &str, max_len: usize) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= max_len {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "item".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2152,6 +3106,223 @@ mod tests {
         let loaded_empty =
             load_authenticated_plan_revision_assignments(&reader, &prompt_ids, Some(&[]))?;
         assert!(loaded_empty.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn parse_compiler_diagnostics_extracts_dependents_and_enforces_cap() -> Result<()> {
+        let raw_output = concat!(
+            "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"mismatched types\",\"spans\":[{\"file_name\":\"src/app/caller_a.rs\",\"is_primary\":true}]}}\n",
+            "--> src/app/caller_b.rs:14:9\n",
+            "src/core/engine.rs:5:1: error: ignored because it is in target_files\n",
+            ".github/workflows/ci.yml:2:1: error: ignored because protected\n",
+            "src/web/client.ts(20,4): error TS2554: Expected 2 arguments\n",
+        );
+        let targets = vec![PathBuf::from("src/core/engine.rs")];
+        let symbols = vec!["core::Engine::run".to_string()];
+
+        let detected =
+            parse_compiler_diagnostics_for_dependents(raw_output, &targets, &symbols, 4)?;
+        let paths: Vec<PathBuf> = detected.iter().flat_map(|d| d.paths.clone()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("src/app/caller_a.rs"),
+                PathBuf::from("src/app/caller_b.rs"),
+                PathBuf::from("src/web/client.ts"),
+            ]
+        );
+
+        // Exceeding bounded dependent cap fails closed instead of silently truncating.
+        assert!(
+            parse_compiler_diagnostics_for_dependents(raw_output, &targets, &symbols, 2).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn synthesize_megafile_decomposition_and_breaking_change_follow_ups_pass_revision_validation(
+    ) -> Result<()> {
+        let initial_ids = BTreeSet::from(["o1-initial".to_string()]);
+        let (decomp_assignment, worker_meta) = synthesize_megafile_decomposition_assignment(
+            1,
+            1,
+            Path::new("src/monolith.rs"),
+            &["o1-initial".to_string()],
+            &initial_ids,
+        )?;
+        assert_eq!(worker_meta.kind, AssignmentKind::MegafileDecomposition);
+        assert_eq!(
+            worker_meta.target_path,
+            Some(PathBuf::from("src/monolith.rs"))
+        );
+        assert_eq!(decomp_assignment.worker_assignments.len(), 1);
+        let decomp_artifact = PlanRevisionArtifact {
+            schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+            revision: PlanRevision {
+                revision: 1,
+                trigger_proposal_ids: vec!["megafile-decomp-r1-w1-1".to_string()],
+                added_o1_assignment_ids: vec![decomp_assignment.id.clone()],
+                added_dependency_edges: Vec::new(),
+                rationale: "Decompose monolith before resuming deferred work".to_string(),
+            },
+            admitted_assignments: vec![decomp_assignment],
+        };
+        validate_plan_revision_artifact(&decomp_artifact, 1, &mut initial_ids.clone())?;
+
+        // Runtime breaking-change follow-ups also pass canonical PlanRevisionArtifact validation.
+        let spec = BreakingChangeProposalSpec {
+            migration_rationale: "Add context parameter to core::api::serve".to_string(),
+            target_files: vec![PathBuf::from("src/core/api.rs")],
+            interface_symbols: vec!["core::api::serve".to_string()],
+            max_dependents: Some(2),
+            targeted_patch: None,
+        };
+        let proposal = EscalationProposal::for_core_breaking_change(
+            "esc-brk-1",
+            "o1-initial",
+            AgentRole::Worker,
+            spec.clone(),
+            Vec::new(),
+        )?;
+        let dependents = vec![DetectedBreakingDependent {
+            dependent_id: "dep-01-caller".to_string(),
+            paths: vec![PathBuf::from("src/app/caller.rs")],
+            interfaces: vec!["core::api::serve".to_string()],
+            diagnostic_summary: "expected 1 argument, found 0".to_string(),
+        }];
+        let declaration = build_runtime_licensed_breakage_declaration(&spec, &dependents)?;
+        assert_eq!(declaration.dependents.len(), 1);
+        let follow_ups = synthesize_breaking_change_follow_up_assignments(
+            1,
+            &proposal,
+            &spec,
+            &dependents,
+            &initial_ids,
+            None,
+        )?;
+        assert_eq!(follow_ups.len(), 1);
+        let brk_artifact = PlanRevisionArtifact {
+            schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+            revision: PlanRevision {
+                revision: 1,
+                trigger_proposal_ids: vec![proposal.proposal_id],
+                added_o1_assignment_ids: vec![follow_ups[0].id.clone()],
+                added_dependency_edges: Vec::new(),
+                rationale: "Dispatch bounded breaking-change dependent update".to_string(),
+            },
+            admitted_assignments: follow_ups,
+        };
+        validate_plan_revision_artifact(&brk_artifact, 1, &mut initial_ids.clone())?;
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_breaking_change_patch_detection_never_mutates_primary() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main")?;
+        std::fs::create_dir_all(repo_path.join("src/core"))?;
+        std::fs::create_dir_all(repo_path.join("src/app"))?;
+        let original_core = "pub fn api() -> u32 { 1 }\n";
+        std::fs::write(repo_path.join("src/core/api.rs"), original_core)?;
+        std::fs::write(
+            repo_path.join("src/app/dep_a.rs"),
+            "pub fn use_a() { let _ = 1; }\n",
+        )?;
+        std::fs::write(
+            repo_path.join("src/app/dep_b.rs"),
+            "pub fn use_b() { let _ = 2; }\n",
+        )?;
+
+        // Commit initial tracked files to main.
+        let repo = crate::git_repository::open(&repo_path)?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("src/core/api.rs"))?;
+        index.add_path(Path::new("src/app/dep_a.rs"))?;
+        index.add_path(Path::new("src/app/dep_b.rs"))?;
+        index.write()?;
+        let tree_id = index.write_tree()?;
+        let tree = repo.find_tree(tree_id)?;
+        let sig = git2::Signature::now("Test", "test@example.com")?;
+        repo.commit(
+            Some("HEAD"),
+            &sig,
+            &sig,
+            "add core and dependents",
+            &tree,
+            &[],
+        )?;
+        drop(tree);
+        drop(repo);
+
+        let valid_patch = concat!(
+            "diff --git a/src/core/api.rs b/src/core/api.rs\n",
+            "--- a/src/core/api.rs\n",
+            "+++ b/src/core/api.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn api() -> u32 { 1 }\n",
+            "+pub fn api(_ctx: u32) -> u32 { 1 }\n",
+        );
+        let spec = BreakingChangeProposalSpec {
+            migration_rationale: "Add ctx argument to core::api::api".to_string(),
+            target_files: vec![PathBuf::from("src/core/api.rs")],
+            interface_symbols: vec!["core::api::api".to_string()],
+            max_dependents: Some(4),
+            targeted_patch: Some(valid_patch.to_string()),
+        };
+        let policy = RuntimeBreakingChangePolicy {
+            enabled: true,
+            autonomous_approval: true,
+            max_dependents: 4,
+            diagnostic_commands: vec![vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "printf 'src/app/dep_a.rs:1:5: error[E0061]: mismatched types\\nsrc/app/dep_b.rs:1:5: error[E0061]: mismatched types\\n'".to_string(),
+            ]],
+        };
+
+        let result = apply_breaking_change_in_isolated_worktree_and_detect_dependents(
+            &repo_path,
+            "run-brk-isolated",
+            "esc-brk-isolated",
+            &spec,
+            &policy,
+            None,
+        )?;
+        assert!(!result.primary_mutated);
+        assert_eq!(result.detected_dependents.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(repo_path.join("src/core/api.rs"))?,
+            original_core,
+            "primary worktree must remain byte-for-byte untouched"
+        );
+
+        // A patch escaping target_files (touching src/app/dep_a.rs) must fail closed.
+        let escape_patch = concat!(
+            "diff --git a/src/app/dep_a.rs b/src/app/dep_a.rs\n",
+            "--- a/src/app/dep_a.rs\n",
+            "+++ b/src/app/dep_a.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn use_a() { let _ = 1; }\n",
+            "+pub fn use_a() { let _ = 99; }\n",
+        );
+        let mut escape_spec = spec;
+        escape_spec.targeted_patch = Some(escape_patch.to_string());
+        let err = apply_breaking_change_in_isolated_worktree_and_detect_dependents(
+            &repo_path,
+            "run-brk-escape",
+            "esc-brk-escape",
+            &escape_spec,
+            &policy,
+            None,
+        )
+        .expect_err("patch escaping target_files must fail closed");
+        assert!(format!("{err:#}").contains("escaped declared target_files"));
+        assert_eq!(
+            std::fs::read_to_string(repo_path.join("src/app/dep_a.rs"))?,
+            "pub fn use_a() { let _ = 1; }\n"
+        );
         Ok(())
     }
 }

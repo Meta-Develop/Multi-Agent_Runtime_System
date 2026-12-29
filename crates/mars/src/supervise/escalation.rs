@@ -10,9 +10,14 @@
 //! inside the same Run; any Run with a `Pending`, `ApprovedReplan`, or
 //! `AwaitingHuman` proposal fails closed and cannot finalize as `success`.
 
-use super::{serialize_paths, AgentRole, OrchestratorReviewReport};
+use super::{
+    serialize_paths, AgentRole, OrchestratorReviewReport, MAX_LICENSED_BREAKAGE_DEPENDENTS,
+    MAX_LICENSED_BREAKAGE_INTERFACES_PER_DEPENDENT, MAX_LICENSED_BREAKAGE_PATHS_PER_DEPENDENT,
+    MAX_LICENSED_BREAKAGE_RATIONALE_BYTES,
+};
 use crate::sync::normalize_repo_relative_path;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -28,6 +33,10 @@ const MAX_OPERATOR_DECIDED_BY_CHARS: usize = 128;
 const MAX_OPERATOR_NOTE_CHARS: usize = 512;
 const MAX_OPERATOR_GUIDANCE_CHARS: usize = 512;
 const MAX_OPERATOR_OVERRIDE_PATHS: usize = 64;
+const MAX_BREAKING_CHANGE_PATCH_BYTES: usize = 1024 * 1024;
+const BREAKING_INTERFACE_EVIDENCE_PREFIX: &str = "breaking_interface:";
+const BREAKING_MAX_DEPENDENTS_EVIDENCE_PREFIX: &str = "breaking_max_dependents:";
+const BREAKING_PATCH_BASE64_EVIDENCE_PREFIX: &str = "breaking_patch_base64:";
 
 fn default_true() -> bool {
     true
@@ -43,8 +52,96 @@ pub enum EscalationProposalKind {
     ScopeExpansion,
     /// An architectural conflict or invariant mismatch blocks safe local completion.
     ArchitectureConflict,
+    /// A worker discovered a necessary core interface change whose bounded
+    /// patch and dependent updates require O2 approval and isolated detection.
+    CoreBreakingChange,
     /// A policy, product, or irreversible decision requires explicit operator input.
     HumanDecisionRequired,
+}
+
+/// Structured specification parsed from a `CoreBreakingChange`
+/// [`EscalationProposal`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BreakingChangeProposalSpec {
+    pub migration_rationale: String,
+    #[serde(default, serialize_with = "serialize_paths")]
+    pub target_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub interface_symbols: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_dependents: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targeted_patch: Option<String>,
+}
+
+impl BreakingChangeProposalSpec {
+    pub fn validate(&self) -> Result<()> {
+        let rationale = self.migration_rationale.trim();
+        if rationale.is_empty()
+            || rationale != self.migration_rationale
+            || rationale.len() > MAX_LICENSED_BREAKAGE_RATIONALE_BYTES
+            || rationale.chars().any(char::is_control)
+        {
+            bail!(
+                "core breaking-change migration_rationale must be bounded printable text without surrounding whitespace"
+            );
+        }
+        if self.target_files.is_empty()
+            || self.target_files.len() > MAX_LICENSED_BREAKAGE_PATHS_PER_DEPENDENT
+        {
+            bail!(
+                "core breaking-change proposal must name between 1 and {MAX_LICENSED_BREAKAGE_PATHS_PER_DEPENDENT} target_files"
+            );
+        }
+        for path in &self.target_files {
+            let normalized = normalize_repo_relative_path(path)?;
+            super::dynamic_replan::ensure_dynamic_o1_path_allowed(&normalized)?;
+        }
+        if self.interface_symbols.is_empty()
+            || self.interface_symbols.len() > MAX_LICENSED_BREAKAGE_INTERFACES_PER_DEPENDENT
+        {
+            bail!(
+                "core breaking-change proposal must name between 1 and {MAX_LICENSED_BREAKAGE_INTERFACES_PER_DEPENDENT} interface_symbols"
+            );
+        }
+        for symbol in &self.interface_symbols {
+            if !is_valid_breaking_interface_symbol(symbol) {
+                bail!(
+                    "core breaking-change interface symbol '{symbol}' must be a bounded qualified identifier without wildcards"
+                );
+            }
+        }
+        if let Some(max_dependents) = self.max_dependents {
+            if max_dependents == 0 || max_dependents > MAX_LICENSED_BREAKAGE_DEPENDENTS {
+                bail!(
+                    "core breaking-change max_dependents must be in 1..={MAX_LICENSED_BREAKAGE_DEPENDENTS} (got {max_dependents})"
+                );
+            }
+        }
+        if let Some(patch) = &self.targeted_patch {
+            if patch.trim().is_empty()
+                || patch.len() > MAX_BREAKING_CHANGE_PATCH_BYTES
+                || patch.contains('\0')
+            {
+                bail!(
+                    "core breaking-change targeted_patch must be non-empty UTF-8 within {MAX_BREAKING_CHANGE_PATCH_BYTES} bytes without NUL"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_valid_breaking_interface_symbol(symbol: &str) -> bool {
+    symbol.contains("::")
+        && symbol.len() <= 512
+        && symbol.split("::").all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        })
 }
 
 /// Typed, Run-scoped escalation proposal emitted by a lower-tier role.
@@ -65,6 +162,133 @@ pub struct EscalationProposal {
 }
 
 impl EscalationProposal {
+    /// Constructs a structured `CoreBreakingChange` escalation proposal whose
+    /// interface symbols, bounded dependent cap, and optional targeted patch
+    /// are encoded deterministically into `evidence` and bound by
+    /// [`Self::canonical_sha256`].
+    pub fn for_core_breaking_change(
+        proposal_id: impl Into<String>,
+        origin_assignment_id: impl Into<String>,
+        origin_role: AgentRole,
+        spec: BreakingChangeProposalSpec,
+        additional_evidence: Vec<String>,
+    ) -> Result<Self> {
+        spec.validate()?;
+        let mut evidence = Vec::new();
+        for symbol in &spec.interface_symbols {
+            evidence.push(format!("{BREAKING_INTERFACE_EVIDENCE_PREFIX}{symbol}"));
+        }
+        if let Some(max_dependents) = spec.max_dependents {
+            evidence.push(format!(
+                "{BREAKING_MAX_DEPENDENTS_EVIDENCE_PREFIX}{max_dependents}"
+            ));
+        }
+        if let Some(patch) = &spec.targeted_patch {
+            let encoded = BASE64_STANDARD.encode(patch.as_bytes());
+            evidence.push(format!("{BREAKING_PATCH_BASE64_EVIDENCE_PREFIX}{encoded}"));
+        }
+        for item in additional_evidence {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                evidence.push(trimmed.to_string());
+            }
+        }
+        let mut normalized_targets = BTreeSet::new();
+        for path in &spec.target_files {
+            normalized_targets.insert(normalize_repo_relative_path(path)?);
+        }
+        let proposal = Self {
+            proposal_id: proposal_id.into(),
+            origin_assignment_id: origin_assignment_id.into(),
+            origin_role,
+            kind: EscalationProposalKind::CoreBreakingChange,
+            summary: spec.migration_rationale,
+            evidence,
+            suggested_paths: normalized_targets.into_iter().collect(),
+            blocking: true,
+        };
+        proposal.validate()?;
+        Ok(proposal)
+    }
+
+    /// Extracts and validates the structured [`BreakingChangeProposalSpec`]
+    /// from a `CoreBreakingChange` escalation proposal. Returns `Ok(None)` for
+    /// non-breaking escalation kinds.
+    pub fn parse_breaking_change_spec(&self) -> Result<Option<BreakingChangeProposalSpec>> {
+        if self.kind != EscalationProposalKind::CoreBreakingChange {
+            return Ok(None);
+        }
+        let mut interface_symbols = BTreeSet::new();
+        let mut max_dependents = None;
+        let mut targeted_patch = None;
+        for item in &self.evidence {
+            if let Some(raw_symbol) = item.strip_prefix(BREAKING_INTERFACE_EVIDENCE_PREFIX) {
+                let symbol = raw_symbol.trim();
+                if !is_valid_breaking_interface_symbol(symbol) {
+                    bail!(
+                        "core breaking-change proposal '{}' contains invalid interface symbol '{symbol}'",
+                        self.proposal_id
+                    );
+                }
+                interface_symbols.insert(symbol.to_string());
+            } else if let Some(raw_cap) = item.strip_prefix(BREAKING_MAX_DEPENDENTS_EVIDENCE_PREFIX)
+            {
+                if max_dependents.is_some() {
+                    bail!(
+                        "core breaking-change proposal '{}' repeats breaking_max_dependents",
+                        self.proposal_id
+                    );
+                }
+                let parsed = raw_cap.trim().parse::<usize>().with_context(|| {
+                    format!(
+                        "core breaking-change proposal '{}' has invalid breaking_max_dependents '{}'",
+                        self.proposal_id, raw_cap
+                    )
+                })?;
+                max_dependents = Some(parsed);
+            } else if let Some(raw_b64) = item.strip_prefix(BREAKING_PATCH_BASE64_EVIDENCE_PREFIX) {
+                if targeted_patch.is_some() {
+                    bail!(
+                        "core breaking-change proposal '{}' repeats breaking_patch_base64",
+                        self.proposal_id
+                    );
+                }
+                let decoded = BASE64_STANDARD.decode(raw_b64.trim()).with_context(|| {
+                    format!(
+                        "core breaking-change proposal '{}' has invalid base64 targeted patch",
+                        self.proposal_id
+                    )
+                })?;
+                if decoded.len() > MAX_BREAKING_CHANGE_PATCH_BYTES {
+                    bail!(
+                        "core breaking-change proposal '{}' targeted patch exceeds {MAX_BREAKING_CHANGE_PATCH_BYTES} byte limit",
+                        self.proposal_id
+                    );
+                }
+                let patch = String::from_utf8(decoded).with_context(|| {
+                    format!(
+                        "core breaking-change proposal '{}' targeted patch is not valid UTF-8",
+                        self.proposal_id
+                    )
+                })?;
+                targeted_patch = Some(patch);
+            }
+        }
+        let mut target_files = BTreeSet::new();
+        for path in &self.suggested_paths {
+            target_files.insert(normalize_repo_relative_path(path)?);
+        }
+        let spec = BreakingChangeProposalSpec {
+            migration_rationale: self.summary.clone(),
+            target_files: target_files.into_iter().collect(),
+            interface_symbols: interface_symbols.into_iter().collect(),
+            max_dependents,
+            targeted_patch,
+        };
+        spec.validate()?;
+        Ok(Some(spec))
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.proposal_id.trim().is_empty() {
             bail!("escalation proposal_id must not be empty");
@@ -80,6 +304,9 @@ impl EscalationProposal {
                 "escalation proposal '{}' summary must not be empty",
                 self.proposal_id
             );
+        }
+        if self.kind == EscalationProposalKind::CoreBreakingChange {
+            self.parse_breaking_change_spec()?;
         }
         Ok(())
     }
@@ -910,6 +1137,71 @@ mod tests {
             ..approve
         };
         assert!(bad_reject.validate_for("run-1", &awaiting_record).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn core_breaking_change_proposal_round_trips_spec_and_rejects_invalid_inputs() -> Result<()> {
+        let spec = BreakingChangeProposalSpec {
+            migration_rationale: "Rename core::Engine::run signature to accept RunContext"
+                .to_string(),
+            target_files: vec![PathBuf::from("src/core/engine.rs")],
+            interface_symbols: vec!["core::Engine::run".to_string()],
+            max_dependents: Some(3),
+            targeted_patch: Some(
+                "--- a/src/core/engine.rs\n+++ b/src/core/engine.rs\n@@ -1 +1 @@\n-pub fn run() {}\n+pub fn run(_ctx: u32) {}\n"
+                    .to_string(),
+            ),
+        };
+        let proposal = EscalationProposal::for_core_breaking_change(
+            "esc-core-break-1",
+            "o1-core",
+            AgentRole::Worker,
+            spec.clone(),
+            vec!["observed in compiler check".to_string()],
+        )?;
+        assert_eq!(proposal.kind, EscalationProposalKind::CoreBreakingChange);
+        let parsed = proposal
+            .parse_breaking_change_spec()?
+            .expect("core breaking-change spec");
+        assert_eq!(parsed, spec);
+        assert_eq!(proposal.canonical_sha256()?.len(), 64);
+
+        // Protected target path fails closed.
+        let mut bad_target = spec.clone();
+        bad_target.target_files = vec![PathBuf::from(".github/workflows/ci.yml")];
+        assert!(EscalationProposal::for_core_breaking_change(
+            "esc-bad-target",
+            "o1-core",
+            AgentRole::Worker,
+            bad_target,
+            Vec::new(),
+        )
+        .is_err());
+
+        // Unqualified/wildcard interface symbol fails closed.
+        let mut bad_symbol = spec.clone();
+        bad_symbol.interface_symbols = vec!["core::*".to_string()];
+        assert!(EscalationProposal::for_core_breaking_change(
+            "esc-bad-symbol",
+            "o1-core",
+            AgentRole::Worker,
+            bad_symbol,
+            Vec::new(),
+        )
+        .is_err());
+
+        // Dependent cap exceeding established ceiling fails closed.
+        let mut bad_cap = spec;
+        bad_cap.max_dependents = Some(MAX_LICENSED_BREAKAGE_DEPENDENTS + 1);
+        assert!(EscalationProposal::for_core_breaking_change(
+            "esc-bad-cap",
+            "o1-core",
+            AgentRole::Worker,
+            bad_cap,
+            Vec::new(),
+        )
+        .is_err());
         Ok(())
     }
 }

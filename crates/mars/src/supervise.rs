@@ -587,15 +587,22 @@ pub(crate) mod operator_pricing;
 mod pricing_provenance;
 use dispatch::*;
 pub use dynamic_replan::{
-    plan_revision_artifact_relative_path, DynamicO1AdmissionOutcome, DynamicO1ExpansionController,
-    DynamicO1ExpansionPolicy, PlanRevision, PlanRevisionArtifact, DEFAULT_MAX_REPLAN_ROUNDS,
-    MAX_RUN_SCOPED_HIERARCHY_DEPTH, PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+    build_runtime_licensed_breakage_declaration, parse_compiler_diagnostics_for_dependents,
+    plan_revision_artifact_relative_path, ClosedLoopCoordinationPolicy, DetectedBreakingDependent,
+    DynamicO1AdmissionOutcome, DynamicO1ExpansionController, DynamicO1ExpansionPolicy,
+    IsolatedBreakingChangeDetectionResult, MegafileDecompositionWaveRecord,
+    MegafileDecompositionWaveState, MegafileDecompositionWaveStatus, PlanRevision,
+    PlanRevisionArtifact, RuntimeBreakingChangePolicy, RuntimeBreakingChangeRecord,
+    RuntimeBreakingChangeState, DEFAULT_MAX_REPLAN_ROUNDS, MAX_RUN_SCOPED_HIERARCHY_DEPTH,
+    MEGAFILE_DECOMPOSITION_WAVES_ARTIFACT_PATH, PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+    RUNTIME_BREAKING_CHANGES_ARTIFACT_PATH,
 };
 pub use escalation::{
     awaiting_human_proposal_ids, has_awaiting_human, has_unresolved_escalations,
-    unresolved_escalation_ids, EscalationDecisionReceipt, EscalationDispositionState,
-    EscalationProposal, EscalationProposalKind, EscalationRecord, OperatorEscalationAction,
-    OperatorEscalationDecision, RunEscalationLedger, OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION,
+    unresolved_escalation_ids, BreakingChangeProposalSpec, EscalationDecisionReceipt,
+    EscalationDispositionState, EscalationProposal, EscalationProposalKind, EscalationRecord,
+    OperatorEscalationAction, OperatorEscalationDecision, RunEscalationLedger,
+    OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION,
 };
 pub(crate) use pricing_provenance::outcome_charge_schema_value;
 pub use pricing_provenance::{
@@ -2583,6 +2590,7 @@ struct SupervisorPlanMetadata {
     path_proposal: planning::TaskPathProposalDiagnostics,
     router: SupervisorRouterConfig,
     dynamic_o1_expansion: Option<DynamicO1ExpansionPolicy>,
+    closed_loop_coordination: Option<ClosedLoopCoordinationPolicy>,
 }
 
 #[derive(Debug, Clone)]
