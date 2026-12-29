@@ -35,7 +35,6 @@
   --color-ok: oklch(0.45 0.13 155);
   --color-provider-claude-code: oklch(0.58 0.17 45);
   --color-provider-codex-cli: oklch(0.52 0.13 165);
-  --color-provider-gemini-cli: oklch(0.54 0.19 262);
   --color-provider-grok-cli: oklch(0.3 0 0);
   --color-provider-cursor: oklch(0.5 0.19 305);
   --shadow-xs: 0 1px 1px 0 oklch(0 0 0 / 0.03);
@@ -84,7 +83,6 @@
     --color-ok: oklch(0.79 0.15 155);
     --color-provider-claude-code: oklch(0.78 0.13 48);
     --color-provider-codex-cli: oklch(0.78 0.12 165);
-    --color-provider-gemini-cli: oklch(0.77 0.13 260);
     --color-provider-grok-cli: oklch(0.85 0 0);
     --color-provider-cursor: oklch(0.79 0.12 300);
     --shadow-xs: 0 1px 1px 0 oklch(0 0 0 / 0.3);
@@ -124,7 +122,6 @@
   --color-ok: oklch(0.79 0.15 155);
   --color-provider-claude-code: oklch(0.78 0.13 48);
   --color-provider-codex-cli: oklch(0.78 0.12 165);
-  --color-provider-gemini-cli: oklch(0.77 0.13 260);
   --color-provider-grok-cli: oklch(0.85 0 0);
   --color-provider-cursor: oklch(0.79 0.12 300);
   --shadow-xs: 0 1px 1px 0 oklch(0 0 0 / 0.3);
@@ -316,10 +313,6 @@ meter::-moz-meter-bar {
 
   [data-provider='codex-cli'] {
     --provider-color: var(--color-provider-codex-cli);
-  }
-
-  [data-provider='gemini-cli'] {
-    --provider-color: var(--color-provider-gemini-cli);
   }
 
   [data-provider='grok-cli'] {

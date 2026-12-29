@@ -115,9 +115,12 @@ mod tests {
             .expect("list_providers")
             .deserialize()
             .expect("provider list");
-        assert!(providers
+        assert!(!providers
             .iter()
             .any(|provider| provider["id"] == "gemini-cli"));
+        assert!(providers
+            .iter()
+            .any(|provider| provider["id"] == "codex-cli"));
         assert_eq!(
             call("install_dependency", json!({"targetId": "invalid-id"})).unwrap_err(),
             json!("Unknown dependency id: invalid-id")

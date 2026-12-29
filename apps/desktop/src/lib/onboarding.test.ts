@@ -113,12 +113,7 @@ describe('onboarding helpers', () => {
     expect(providerOnboardingGuide('claude-code')?.cliLoginCommand).toBe(
       'claude auth login',
     )
-    expect(providerOnboardingGuide('gemini-cli')?.cliLoginCommand).toBe(
-      'gemini',
-    )
-    expect(providerOnboardingGuide('gemini-cli')?.note).toMatch(
-      /Personal Google Account OAuth for Gemini CLI is deprecated/i,
-    )
+    expect(providerOnboardingGuide('gemini-cli')).toBeNull()
     expect(providerOnboardingGuide('antigravity-cli')).toMatchObject({
       providerId: 'antigravity-cli',
       cliInstallCommand:

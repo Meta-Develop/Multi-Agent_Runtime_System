@@ -55,6 +55,20 @@ describe('Settings MARS CLI section', () => {
     cleanup()
   })
 
+  it('shows a quiet Local credential store row without a ready alert when healthy', async () => {
+    mockStatus.mockResolvedValue(cliStatus())
+    render(<Settings />)
+
+    expect(
+      await screen.findByRole('heading', { name: 'Local credential store' }),
+    ).toBeTruthy()
+    expect(screen.getByText(/Connected/)).toBeTruthy()
+    expect(
+      screen.getByRole('button', { name: 'Check connection' }),
+    ).toBeTruthy()
+    expect(screen.queryByText(/Account authority is ready/i)).toBeNull()
+  })
+
   it('loads status on mount and offers installation', async () => {
     mockStatus.mockResolvedValue(cliStatus())
     render(<Settings />)

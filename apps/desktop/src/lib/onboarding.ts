@@ -179,12 +179,6 @@ const PROVIDER_GUIDES: Record<string, ProviderOnboardingGuide> = {
     cliLoginCommand: 'claude auth login',
     note: null,
   },
-  'gemini-cli': {
-    providerId: 'gemini-cli',
-    cliInstallCommand: 'npm install -g @google/gemini-cli',
-    cliLoginCommand: 'gemini',
-    note: 'Personal Google Account OAuth for Gemini CLI is deprecated; use Antigravity CLI (`agy`) for personal plans, or GEMINI_API_KEY / Google Cloud Enterprise with Gemini CLI.',
-  },
   'antigravity-cli': {
     providerId: 'antigravity-cli',
     cliInstallCommand:

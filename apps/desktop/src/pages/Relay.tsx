@@ -403,13 +403,14 @@ export default function Relay() {
                     <span className="mt-1 block text-ink-muted">
                       Off by default (environment variables only). When enabled,
                       starting the desktop relay resolves uncovered routing
-                      rules from CredentialStore API-key accounts (Gemini CLI
-                      and Claude Code) pinned to each vendor&apos;s official
-                      HTTPS host. By default (Auto) every registered API-key
-                      account of a rule&apos;s provider is a relay target; a
-                      provider pinned on the Accounts page relays only its
-                      pinned account. Vendor OAuth homes are never extracted,
-                      and headless <code>cam-relay</code> refuses this setting.
+                      rules from CredentialStore API-key accounts (Claude Code,
+                      plus any previously stored Gemini API-key accounts) pinned
+                      to each vendor&apos;s official HTTPS host. By default
+                      (Auto) every registered API-key account of a rule&apos;s
+                      provider is a relay target; a provider pinned on the
+                      Accounts page relays only its pinned account. Vendor OAuth
+                      homes are never extracted, and headless{' '}
+                      <code>cam-relay</code> refuses this setting.
                     </span>
                   </span>
                 </label>

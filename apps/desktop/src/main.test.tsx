@@ -37,7 +37,10 @@ it('boots the real hash-router entry point and keeps Sessions and existing route
       case 'list_route_rules':
       case 'list_account_usage':
       case 'get_selection_policy':
+      case 'scope_list_projects':
         return []
+      case 'scope_discover_runs':
+        return { projects: [], runs: [], warnings: [] }
       case 'relay_status':
         return {
           running: false,
@@ -100,7 +103,7 @@ it('boots the real hash-router entry point and keeps Sessions and existing route
     await user.keyboard('{Escape}')
     expect(paletteTrigger).toHaveFocus()
     for (const [label, path, heading] of [
-      ['Live Org', 'organization', 'Organization monitor'],
+      ['Live Org', 'organization', 'Live Organization'],
       ['Analytics', 'analytics', 'Analytics'],
       ['Accounts', 'accounts', 'Accounts'],
       ['Providers', 'providers', 'Providers'],
@@ -143,6 +146,8 @@ it('boots the real hash-router entry point and keeps Sessions and existing route
             'relay_status',
             'get_relay_settings',
             'cli_install_status',
+            'scope_discover_runs',
+            'scope_list_projects',
           ].includes(name),
         ),
     ).toBe(true)

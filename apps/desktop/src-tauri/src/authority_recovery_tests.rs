@@ -100,3 +100,30 @@ fn unreachable_remote_can_recover_but_replacement_identity_is_refused() {
     );
     peer.join().unwrap();
 }
+
+#[test]
+fn credential_store_state_messages_use_plain_language_and_preserve_wire_states() {
+    let ready = format_credential_store_message("ready", None, false);
+    assert!(ready.starts_with("Local credential store is ready."));
+    assert!(!ready.contains("Account authority"));
+
+    for (state, detail) in [
+        ("setup-required", "missing connection record"),
+        ("invalid-configuration", "invalid connection binding"),
+        ("unavailable", "socket unreachable"),
+    ] {
+        let message = format_credential_store_message(state, Some(detail), false);
+        assert!(
+            message.contains("Local credential store"),
+            "{state}: {message}"
+        );
+        assert!(message.contains("provider sign-ins") || message.contains("Provider sign-ins"));
+        assert!(message.contains(detail), "{state}: {message}");
+        assert!(!message.contains("Account authority"), "{state}: {message}");
+    }
+
+    let bound_message = format_credential_store_message("unavailable", Some("offline"), true);
+    assert!(bound_message.contains("Local credential store is unavailable"));
+    assert!(bound_message.contains("retains its original validated connection"));
+    assert!(!bound_message.contains("Account authority"));
+}

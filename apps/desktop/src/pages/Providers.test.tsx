@@ -104,15 +104,11 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
       screen.getByText('No automated setup instructions for this provider.'),
     ).toBeInTheDocument()
 
-    expect(screen.getByText('Gemini CLI')).toBeInTheDocument()
+    // Retired Gemini CLI is filtered out and never shown in the GUI
+    expect(screen.queryByText('Gemini CLI')).not.toBeInTheDocument()
     expect(
-      screen.getByRole('link', { name: 'Manage accounts' }),
-    ).toHaveAttribute('href', '/accounts?provider=gemini-cli')
-    expect(
-      screen.getByText(
-        /Personal Google Account OAuth for Gemini CLI is deprecated/,
-      ),
-    ).toBeInTheDocument()
+      screen.queryByRole('link', { name: 'Manage accounts' }),
+    ).not.toBeInTheDocument()
 
     // Antigravity CLI onboarding is reachable even before an in-app provider adapter is registered
     expect(

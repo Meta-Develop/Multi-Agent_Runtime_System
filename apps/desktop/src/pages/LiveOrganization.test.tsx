@@ -7,26 +7,55 @@ import type { SessionBinding, SessionRun } from '@/lib/sessions'
 import {
   getScopeTopology,
   requestWorkbenchTopology,
+  type DiscoveredProject,
+  type DiscoveredRun,
+  type DiscoveredRunsResponse,
   type RunTopologySnapshot,
-  type ScopeRunSummary,
   type TopologyNode,
+  type WatchedProject,
 } from '@/lib/topology'
 
 const key = { repo: 'sandbox', family: 'o2', run: 'active-run' }
 const source = {
   source_id: 'source-1',
-  kind: 'local_repo',
+  kind: 'local_repo' as const,
   label: 'Local · /tmp/sandbox',
 }
-const run = (runId: string, lifecycle = 'running'): ScopeRunSummary => ({
+
+const discoveredRun = (
+  runId: string,
+  lifecycle = 'running',
+  overrides: Partial<DiscoveredRun> = {},
+): DiscoveredRun => ({
+  source_id: source.source_id,
+  source_kind: 'local_repo',
+  source_label: source.label,
+  project_id: 'local:/tmp/sandbox',
+  project_name: 'sandbox',
   ...key,
   run: runId,
   lifecycle,
   final_report_exists: lifecycle === 'succeeded',
-  modified_unix_seconds: 1,
-  event_count: 0,
+  modified_unix_seconds: 100,
+  event_count: 12,
   observed_coordination_depth: 2,
+  ...overrides,
 })
+
+const discoveredProject = (
+  overrides: Partial<DiscoveredProject> = {},
+): DiscoveredProject => ({
+  project_id: 'local:/tmp/sandbox',
+  name: 'sandbox',
+  location_label: 'Local',
+  source_kind: 'local_repo',
+  path: '/tmp/sandbox',
+  watched: false,
+  run_count: 2,
+  active_count: 1,
+  ...overrides,
+})
+
 function node(id: string, extra: Partial<TopologyNode> = {}): TopologyNode {
   return {
     id,
@@ -72,13 +101,15 @@ function node(id: string, extra: Partial<TopologyNode> = {}): TopologyNode {
     ...extra,
   }
 }
+
 function snapshot(
   runId = key.run,
   lifecycle: RunTopologySnapshot['lifecycle'] = 'running',
+  repo = key.repo,
 ): RunTopologySnapshot {
   return {
     schema_version: 1,
-    key: { ...key, run: runId },
+    key: { ...key, repo, run: runId },
     lifecycle,
     projection: 'local',
     revision: 'initial',
@@ -122,19 +153,62 @@ function topologyCalls() {
     .mock.calls.filter(([command]) => command === 'scope_get_topology')
 }
 
-function setupDirect(read: (runId: string) => Promise<RunTopologySnapshot>) {
+function setupDiscovered(
+  read: (runId: string, repo?: string) => Promise<RunTopologySnapshot>,
+  options: {
+    discovery?: DiscoveredRunsResponse
+    watched?: WatchedProject[]
+  } = {},
+) {
+  const discovery: DiscoveredRunsResponse = options.discovery ?? {
+    projects: [discoveredProject()],
+    runs: [
+      discoveredRun('complete', 'succeeded', { modified_unix_seconds: 50 }),
+      discoveredRun(key.run, 'running', { modified_unix_seconds: 100 }),
+    ],
+    warnings: [],
+  }
+  const watched = options.watched ?? []
+
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     switch (command) {
+      case 'scope_discover_runs':
+        return discovery
+      case 'scope_list_projects':
+        return watched
+      case 'session_routes':
+        return { selected: null, routes: [] }
       case 'scope_open_source':
         return source
       case 'scope_list_runs':
         expect(args).toEqual({ sourceId: source.source_id })
         return {
           source_id: source.source_id,
-          runs: [run('complete', 'succeeded'), run(key.run)],
+          runs: [
+            {
+              ...key,
+              run: 'complete',
+              lifecycle: 'succeeded',
+              final_report_exists: true,
+              modified_unix_seconds: 1,
+              event_count: 0,
+              observed_coordination_depth: 2,
+            },
+            {
+              ...key,
+              run: key.run,
+              lifecycle: 'running',
+              final_report_exists: false,
+              modified_unix_seconds: 2,
+              event_count: 0,
+              observed_coordination_depth: 2,
+            },
+          ],
         }
-      case 'scope_get_topology':
-        return read((args as { run: string }).run)
+      case 'scope_get_topology': {
+        const typed = args as { run: string; repo: string }
+        return read(typed.run, typed.repo)
+      }
       default:
         throw new Error(`Unexpected command ${command}`)
     }
@@ -151,12 +225,9 @@ async function click(name: string | RegExp) {
   })
 }
 
-async function connectLocal() {
+async function renderAutoDiscovered() {
   render(<LiveOrganization />)
-  fireEvent.change(screen.getByRole('textbox', { name: 'Repository path' }), {
-    target: { value: '/tmp/sandbox' },
-  })
-  await click('Connect')
+  await tick(0)
   await tick(0)
 }
 
@@ -188,6 +259,227 @@ describe('Live Organization monitor', () => {
       ).rejects.toThrow('Workbench returned a malformed topology snapshot.')
     },
   )
+
+  it('auto-discovers runs across multiple projects and environments on mount with no Source type selector', async () => {
+    const marsRun = discoveredRun('mars-live-1', 'running', {
+      source_id: 'src-lima',
+      source_kind: 'lima_guest',
+      source_label: 'Lima · mars-linux',
+      project_id: 'lima:mars-linux:/home/user.guest/mars',
+      project_name: 'Multi-Agent_Runtime_System',
+      repo: 'Multi-Agent_Runtime_System',
+      modified_unix_seconds: 200,
+    })
+    const exampleRun = discoveredRun('example-done-1', 'succeeded', {
+      source_id: 'src-local',
+      source_kind: 'local_repo',
+      source_label: 'Local · /Users/example/example-project',
+      project_id: 'local:/Users/example/example-project',
+      project_name: 'example-project',
+      repo: 'example-project',
+      modified_unix_seconds: 150,
+    })
+
+    setupDiscovered(
+      async (runId, repo) =>
+        snapshot(
+          runId,
+          runId === 'mars-live-1' ? 'running' : 'succeeded',
+          repo ?? 'Multi-Agent_Runtime_System',
+        ),
+      {
+        discovery: {
+          projects: [
+            discoveredProject({
+              project_id: marsRun.project_id,
+              name: marsRun.project_name,
+              location_label: 'Lima (mars-linux)',
+              source_kind: 'lima_guest',
+              run_count: 1,
+              active_count: 1,
+            }),
+            discoveredProject({
+              project_id: exampleRun.project_id,
+              name: exampleRun.project_name,
+              location_label: 'Local',
+              source_kind: 'local_repo',
+              run_count: 1,
+              active_count: 0,
+            }),
+          ],
+          runs: [exampleRun, marsRun],
+          warnings: [],
+        },
+      },
+    )
+
+    await renderAutoDiscovered()
+
+    // No "Source type" combobox anywhere!
+    expect(screen.queryByRole('combobox', { name: /Source type/i })).toBeNull()
+    expect(screen.queryByText('Source type')).toBeNull()
+
+    // Automatically discovered and selected the active Lima run without clicking Connect.
+    expect(invoke).toHaveBeenCalledWith('scope_discover_runs')
+    expect(topologyCalls()).toEqual([
+      [
+        'scope_get_topology',
+        {
+          sourceId: 'src-lima',
+          repo: 'Multi-Agent_Runtime_System',
+          family: 'o2',
+          run: 'mars-live-1',
+        },
+      ],
+    ])
+
+    // Both projects & environments appear in the unified list.
+    const runsList = screen.getByRole('list', { name: 'Observed runs' })
+    const items = within(runsList).getAllByRole('button')
+    expect(items).toHaveLength(2)
+    expect(items[0]).toHaveTextContent('Multi-Agent_Runtime_System')
+    expect(items[0]).toHaveTextContent('Lima')
+    expect(items[0]).toHaveTextContent('mars-live-1')
+    expect(items[0]).toHaveAttribute('aria-pressed', 'true')
+    expect(items[1]).toHaveTextContent('example-project')
+    expect(items[1]).toHaveTextContent('Local')
+    expect(items[1]).toHaveTextContent('example-done-1')
+
+    // Filter by specific project: example-project
+    const filterGroup = screen.getByRole('group', { name: 'Project filter' })
+    await act(async () => {
+      fireEvent.click(
+        within(filterGroup).getByRole('button', { name: /example-project/ }),
+      )
+    })
+    await tick(0)
+    const filteredItems = within(runsList).getAllByRole('button')
+    expect(filteredItems).toHaveLength(1)
+    expect(filteredItems[0]).toHaveTextContent('example-done-1')
+    expect(topologyCalls()).toContainEqual([
+      'scope_get_topology',
+      {
+        sourceId: 'src-local',
+        repo: 'example-project',
+        family: 'o2',
+        run: 'example-done-1',
+      },
+    ])
+
+    // Back to All projects
+    await act(async () => {
+      fireEvent.click(
+        within(filterGroup).getByRole('button', { name: /All projects/ }),
+      )
+    })
+    expect(within(runsList).getAllByRole('button')).toHaveLength(2)
+  })
+
+  it('adds and removes watched project folders via scope_add_project and scope_remove_project', async () => {
+    let watched: WatchedProject[] = [
+      { path: '/Users/example/repos/alpha', name: 'alpha' },
+    ]
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      switch (command) {
+        case 'scope_discover_runs':
+          return { projects: [], runs: [], warnings: [] }
+        case 'scope_list_projects':
+          return watched
+        case 'scope_add_project': {
+          const { repoPath } = args as { repoPath: string }
+          const added = {
+            path: repoPath,
+            name: repoPath.split('/').pop() || repoPath,
+          }
+          watched = [...watched, added]
+          return added
+        }
+        case 'scope_remove_project': {
+          const { repoPath } = args as { repoPath: string }
+          watched = watched.filter((project) => project.path !== repoPath)
+          return watched
+        }
+        case 'session_routes':
+          return { selected: null, routes: [] }
+        default:
+          throw new Error(`Unexpected command ${command}`)
+      }
+    })
+
+    await renderAutoDiscovered()
+    await click(/\+ Add project/)
+
+    expect(screen.getByText('/Users/example/repos/alpha')).toBeVisible()
+
+    fireEvent.change(
+      screen.getByRole('textbox', { name: 'Project folder path' }),
+      { target: { value: '/Users/example/repos/beta' } },
+    )
+    await click(/^Add$/)
+    await tick(0)
+
+    expect(invoke).toHaveBeenCalledWith('scope_add_project', {
+      repoPath: '/Users/example/repos/beta',
+    })
+    expect(screen.getByText('/Users/example/repos/beta')).toBeVisible()
+
+    await click('Remove alpha')
+    await tick(0)
+
+    expect(invoke).toHaveBeenCalledWith('scope_remove_project', {
+      repoPath: '/Users/example/repos/alpha',
+    })
+    expect(screen.queryByText('/Users/example/repos/alpha')).toBeNull()
+    expect(screen.getByText('/Users/example/repos/beta')).toBeVisible()
+  })
+
+  it('stops background discovery polling when paused while a discovery call is in flight', async () => {
+    let discoveryCalls = 0
+    let resolveInFlight: ((value: DiscoveredRunsResponse) => void) | null = null
+    const emptyDiscovery: DiscoveredRunsResponse = {
+      projects: [],
+      runs: [],
+      warnings: [],
+    }
+
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      switch (command) {
+        case 'scope_discover_runs':
+          discoveryCalls += 1
+          if (discoveryCalls === 1) {
+            return new Promise<DiscoveredRunsResponse>((resolve) => {
+              resolveInFlight = resolve
+            })
+          }
+          return emptyDiscovery
+        case 'scope_list_projects':
+          return []
+        case 'session_routes':
+          return { selected: null, routes: [] }
+        default:
+          throw new Error(`Unexpected command ${command}`)
+      }
+    })
+
+    render(<LiveOrganization />)
+    await tick(0)
+    expect(discoveryCalls).toBe(1)
+    expect(resolveInFlight).not.toBeNull()
+
+    await click(/^Live$/)
+    expect(screen.getByRole('button', { name: /Paused/ })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    )
+
+    await act(async () => {
+      resolveInFlight!(emptyDiscovery)
+    })
+    await tick(0)
+    await tick(60_000)
+
+    expect(discoveryCalls).toBe(1)
+  })
 
   it('shows active runs first, keeps expansion and selected node across wave admission, and follows review links', async () => {
     const first = snapshot()
@@ -222,22 +514,20 @@ describe('Live Organization monitor', () => {
         },
       ],
     }
-    setupDirect(
+    setupDiscovered(
       vi
         .fn<(id: string) => Promise<RunTopologySnapshot>>()
         .mockResolvedValueOnce(first)
         .mockResolvedValue(next),
     )
-    await connectLocal()
-    expect(
-      screen.getAllByRole('option', { name: /sandbox/ })[0],
-    ).toHaveTextContent('active-run')
+    await renderAutoDiscovered()
+    const runsList = screen.getByRole('list', { name: 'Observed runs' })
+    expect(within(runsList).getAllByRole('button')[0]).toHaveTextContent(
+      'active-run',
+    )
     expect(topologyCalls()).toEqual([
       ['scope_get_topology', { sourceId: source.source_id, ...key }],
     ])
-    expect(invoke).toHaveBeenCalledWith('scope_open_source', {
-      source: { kind: 'local_repo', repo_path: '/tmp/sandbox' },
-    })
     const researcher = screen.getByRole('button', {
       name: /Researcher research/,
     })
@@ -280,19 +570,19 @@ describe('Live Organization monitor', () => {
     const old = new Promise<RunTopologySnapshot>((resolve) => {
       finish = resolve
     })
-    setupDirect(async (runId) =>
+    setupDiscovered(async (runId) =>
       runId === key.run ? old : snapshot(runId, 'succeeded'),
     )
-    await connectLocal()
+    await renderAutoDiscovered()
     expect(topologyCalls()).toHaveLength(1)
     await click('Refresh topology')
     await tick(4500)
     expect(topologyCalls()).toHaveLength(1)
+    const runsList = screen.getByRole('list', { name: 'Observed runs' })
     await act(async () => {
-      const selector = screen.getByRole('combobox', { name: 'Observed run' })
-      fireEvent.change(selector, {
-        target: { value: JSON.stringify([key.repo, key.family, 'complete']) },
-      })
+      fireEvent.click(
+        within(runsList).getByRole('button', { name: /complete/ }),
+      )
     })
     await tick(0)
     expect(topologyCalls()).toHaveLength(1)
@@ -424,8 +714,8 @@ describe('Live Organization monitor', () => {
       .mockResolvedValueOnce(snapshot())
       .mockRejectedValueOnce(new Error('disconnected'))
       .mockResolvedValue(snapshot())
-    setupDirect(read)
-    await connectLocal()
+    setupDiscovered(read)
+    await renderAutoDiscovered()
     await tick(1500)
     expect(screen.getByRole('status')).toHaveTextContent(
       'Stale · showing the last observation',
@@ -453,151 +743,141 @@ describe('Live Organization monitor', () => {
     }
   })
 
-  it('opens Lima and numeric Scope HTTP sources using the Tauri input contract', async () => {
-    setupDirect(async () => snapshot())
-    render(<LiveOrganization />)
-    const selector = screen.getByRole('combobox', { name: 'Source type' })
-    fireEvent.change(selector, { target: { value: 'lima_guest' } })
-    expect(screen.getByRole('textbox', { name: 'Lima instance' })).toHaveValue(
-      'mars-linux',
-    )
-    fireEvent.change(
-      screen.getByRole('textbox', { name: 'Guest repository path' }),
-      { target: { value: '/home/test/project' } },
-    )
-    fireEvent.change(
-      screen.getByRole('textbox', { name: /Guest MARS binary/ }),
-      { target: { value: '/opt/bin/mars' } },
-    )
-    await click('Connect')
-    expect(invoke).toHaveBeenCalledWith('scope_open_source', {
-      source: {
-        kind: 'lima_guest',
-        instance: 'mars-linux',
-        guest_repo_path: '/home/test/project',
-        guest_mars_bin: '/opt/bin/mars',
-      },
+  it('validates and opens custom Scope HTTP URLs inside the collapsed Advanced disclosure', async () => {
+    setupDiscovered(async () => snapshot(), {
+      discovery: { projects: [], runs: [], warnings: [] },
     })
-    fireEvent.change(selector, { target: { value: 'scope_http' } })
+    await renderAutoDiscovered()
+    const details = document.querySelector('details')
+    expect(details).not.toHaveAttribute('open')
+    fireEvent.click(screen.getByText('Advanced connection'))
+
     const url = screen.getByRole('textbox', { name: 'Numeric loopback URL' })
     expect(url).toHaveValue('http://127.0.0.1:7878')
     fireEvent.change(url, { target: { value: 'http://localhost:7878' } })
-    await click('Connect')
+    await click('Connect Scope HTTP')
     expect(screen.getByRole('alert')).toHaveTextContent('numeric loopback')
+
     fireEvent.change(url, { target: { value: 'http://[::1]:7878' } })
-    await click('Connect')
-    expect(invoke).toHaveBeenLastCalledWith('scope_list_runs', {
-      sourceId: source.source_id,
-    })
+    await click('Connect Scope HTTP')
+    await tick(0)
     expect(invoke).toHaveBeenCalledWith('scope_open_source', {
       source: { kind: 'scope_http', base_url: 'http://[::1]:7878' },
     })
+    expect(invoke).toHaveBeenCalledWith('scope_list_runs', {
+      sourceId: source.source_id,
+    })
   })
 
-  it('inspects a Workbench route from the dedicated monitor with a redacted topology request', async () => {
+  it('auto-includes connected Workbench runs with redacted topology and supports pagination', async () => {
     const route = { handle: 'fixture-ssh' }
     const binding = {
       route: { kind: 'ssh' },
       service_id: 's-' + 'a'.repeat(64),
     }
+    let listPage = 0
     vi.mocked(invoke).mockImplementation(async (command, input) => {
+      if (command === 'scope_discover_runs')
+        return { projects: [], runs: [], warnings: [] }
+      if (command === 'scope_list_projects') return []
       if (command === 'session_routes')
         return {
           selected: route,
           routes: [{ route, label: 'Workbench fixture' }],
         }
-      const args = input as { request: { command: string }; binding?: unknown }
+      const args = input as {
+        request: { command: string; after?: string; run_id?: string }
+      }
       if (args.request.command === 'list') {
+        listPage += 1
+        if (!args.request.after) {
+          return {
+            runs: [
+              {
+                run_id: 'logical',
+                attempt: 1,
+                native_run_id: key.run,
+                state: 'running',
+                terminal: false,
+              },
+              {
+                run_id: 'second',
+                attempt: 1,
+                native_run_id: 'second-native',
+                state: 'running',
+                terminal: false,
+              },
+            ],
+            binding,
+            capabilities: { topology: 'run_topology_v1_redacted' },
+            next_after: 'page-2',
+          }
+        }
         return {
           runs: [
             {
-              run_id: 'logical',
+              run_id: 'second',
               attempt: 1,
-              native_run_id: key.run,
+              native_run_id: 'second-native',
               state: 'running',
+              terminal: false,
+            },
+            {
+              run_id: 'third',
+              attempt: 1,
+              native_run_id: 'third-native',
+              state: 'running',
+              terminal: false,
             },
           ],
           binding,
           capabilities: { topology: 'run_topology_v1_redacted' },
+          next_after: null,
         }
       }
       return {
         binding,
         topology: {
-          run_id: 'logical',
-          native_run_id: key.run,
+          run_id: args.request.run_id ?? 'logical',
+          native_run_id:
+            args.request.run_id === 'second' ? 'second-native' : key.run,
           attempt: 1,
-          topology: { ...snapshot(), projection: 'workbench' },
+          topology: {
+            ...snapshot(
+              args.request.run_id === 'second' ? 'second-native' : key.run,
+            ),
+            projection: 'workbench',
+          },
         },
       }
     })
-    render(<LiveOrganization />)
-    await act(async () => {
-      fireEvent.change(screen.getByRole('combobox', { name: 'Source type' }), {
-        target: { value: 'workbench' },
-      })
-    })
-    await click('Connect')
-    await tick(0)
-    expect(invoke).toHaveBeenLastCalledWith('session_request', {
+
+    await renderAutoDiscovered()
+    expect(invoke).toHaveBeenCalledWith('session_request', {
       route,
       binding,
       request: { command: 'topology', run_id: 'logical', attempt: 1 },
     })
     expect(screen.getByText(/Task prose is redacted/)).toBeVisible()
-  })
 
-  it('appends Workbench pages using the cursor and preserves the selected run', async () => {
-    const route = { handle: 'fixture-ssh' }
-    const binding = {
-      route: { kind: 'ssh' },
-      service_id: 's-' + 'a'.repeat(64),
-    }
-    const listedRun = (id: string) => ({
-      run_id: id,
-      attempt: 1,
-      state: 'running',
-      terminal: false,
-    })
-    vi.mocked(invoke)
-      .mockResolvedValueOnce({
-        selected: route,
-        routes: [{ route, label: 'Workbench fixture' }],
-      })
-      .mockResolvedValueOnce({
-        runs: [listedRun('first'), listedRun('selected')],
-        binding,
-        capabilities: {},
-        next_after: 'page-2',
-      })
-      .mockResolvedValueOnce({
-        runs: [listedRun('selected'), listedRun('third')],
-        binding,
-        capabilities: {},
-        next_after: null,
-      })
-    render(<LiveOrganization />)
+    // Select 'second', then load more pages and verify selection is preserved.
+    const runsList = screen.getByRole('list', { name: 'Observed runs' })
     await act(async () => {
-      fireEvent.change(screen.getByRole('combobox', { name: 'Source type' }), {
-        target: { value: 'workbench' },
-      })
+      fireEvent.click(within(runsList).getByRole('button', { name: /second/ }))
     })
-    await click('Connect')
-    const picker = screen.getByRole('combobox', { name: 'Observed run' })
-    fireEvent.change(picker, { target: { value: 'selected' } })
     await click('Load more runs')
+    await tick(0)
 
-    expect(invoke).toHaveBeenLastCalledWith('session_request', {
+    expect(listPage).toBe(2)
+    expect(invoke).toHaveBeenCalledWith('session_request', {
       route,
       binding,
       request: { command: 'list', after: 'page-2' },
     })
+    expect(within(runsList).getAllByRole('button')).toHaveLength(3)
     expect(
-      within(picker)
-        .getAllByRole<HTMLOptionElement>('option')
-        .map((option) => option.value),
-    ).toEqual(['first', 'selected', 'third'])
-    expect(picker).toHaveValue('selected')
+      within(runsList).getByRole('button', { name: /second/ }),
+    ).toHaveAttribute('aria-pressed', 'true')
     expect(
       screen.queryByRole('button', { name: 'Load more runs' }),
     ).not.toBeInTheDocument()

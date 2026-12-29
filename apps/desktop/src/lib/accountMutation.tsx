@@ -853,9 +853,6 @@ function progressMessage(
     if (importsParentApiKey(provider, authKind)) {
       return `Importing ${importedSecretNoun(provider)} for ${accountId} from the native parent process into CredentialStore…`
     }
-    if (provider.id === 'gemini-cli') {
-      return `Signing in to ${provider.displayName} as ${accountId}. Finish Google sign-in in the browser; this window never takes a password. Leaving this page does not cancel it.`
-    }
     if (provider.id === 'grok-cli') {
       return `Signing in to ${provider.displayName} as ${accountId}. The vendor window or terminal completes OAuth and will write a retained isolated home; leaving this page does not cancel it.`
     }
@@ -872,9 +869,6 @@ function progressMessage(
   }
   if (retainsVendorHome(provider, authKind)) {
     return `Forgetting ${accountName} from this application's metadata. The vendor-written home and credential will remain on disk.`
-  }
-  if (provider.id === 'gemini-cli') {
-    return `Deleting ${accountName} from CredentialStore. Already-running ${provider.displayName} processes are unaffected.`
   }
   return `Deleting this application's stored copy of ${accountName}…`
 }
@@ -901,9 +895,6 @@ function successMessage(
   if (retainsVendorHome(provider, authKind)) {
     return `Forgot ${accountName} from this application's metadata. Its vendor-written home and credential remain on disk.`
   }
-  if (provider.id === 'gemini-cli') {
-    return `Deleted ${accountName} from CredentialStore. Already-running ${provider.displayName} processes were not changed.`
-  }
   return `Deleted this application's stored copy of ${accountName}.`
 }
 
@@ -929,9 +920,6 @@ function failureLead(
   if (retainsVendorHome(provider, authKind)) {
     return `Could not forget ${accountName} from this application's metadata:`
   }
-  if (provider.id === 'gemini-cli') {
-    return `Could not delete ${accountName} from CredentialStore:`
-  }
   return `Could not delete ${accountName}:`
 }
 
@@ -947,9 +935,7 @@ function importsParentApiKey(
 ): boolean {
   return (
     authKind === 'api-key' &&
-    (provider.id === 'gemini-cli' ||
-      provider.id === 'vibe-cli' ||
-      provider.id === 'github-copilot')
+    (provider.id === 'vibe-cli' || provider.id === 'github-copilot')
   )
 }
 
@@ -960,7 +946,6 @@ function retainsVendorHome(
   return (
     provider.id === 'grok-cli' ||
     provider.id === 'antigravity-cli' ||
-    (provider.id === 'gemini-cli' && authKind === 'oauth') ||
     (provider.id === 'vibe-cli' && authKind === 'oauth')
   )
 }
