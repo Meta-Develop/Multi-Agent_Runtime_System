@@ -11496,7 +11496,7 @@ fn writable_grok_47_binds_selection_schema_protocol_and_worktree_proof() -> Resu
         ));
     let refusal = acp.current_grok_writable_contract().unwrap_err();
     assert!(refusal.is::<crate::supervise::grok_acp_qualification::QualificationRequired>());
-    assert!(refusal.to_string().contains("--qualify-grok47-acp"));
+    assert!(refusal.to_string().contains("--qualify-grok-acp"));
     assert!(acp.verified_writable_capabilities(RuntimeId::Grok).is_err());
     // The legacy 4.6 ACP contract does not require the 4.7 exception.
     let legacy = acp

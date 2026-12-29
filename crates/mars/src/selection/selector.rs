@@ -10,7 +10,7 @@ use crate::optimizer::quota_pools::{ConsumptionSource, ExhaustionBehavior, PoolK
 
 use super::types::*;
 
-const BUILT_IN_PRIORS: &str = include_str!("data/priors-2026-08-07.json");
+const BUILT_IN_PRIORS: &str = include_str!("data/priors-baseline.json");
 const PRIOR_DATASET_SCHEMA_VERSION: u32 = 2;
 const SELECTOR_CALIBRATION_VERSION: u32 = 3;
 const SELECTION_SCHEMA_VERSION: u32 = 4;
@@ -25,7 +25,24 @@ pub enum SelectionError {
     Serialization(String),
 }
 
+#[cfg(test)]
+fn built_in_priors_json() -> &'static str {
+    include_str!("../../tests/fixtures/model-data/priors-fixture.json")
+}
+
+#[cfg(not(test))]
+fn built_in_priors_json() -> &'static str {
+    BUILT_IN_PRIORS
+}
+
 pub fn built_in_prior_dataset() -> Result<PriorDataset, SelectionError> {
+    serde_json::from_str(built_in_priors_json())
+        .map_err(|error| SelectionError::Data(error.to_string()))
+}
+
+/// Parses the shipped baseline directly so tests can guard the real JSON.
+#[cfg(test)]
+pub(crate) fn production_built_in_prior_dataset() -> Result<PriorDataset, SelectionError> {
     serde_json::from_str(BUILT_IN_PRIORS).map_err(|error| SelectionError::Data(error.to_string()))
 }
 
@@ -60,12 +77,7 @@ pub fn effective_task_shape_ceiling(
         .models
         .into_iter()
         .find(|prior| prior.runtime == runtime && prior.model == model)
-        .and_then(|prior| prior.task_shape_ceiling)
-        .or_else(|| {
-            (runtime == crate::optimizer::objective::SEED_PRIOR_TERMINAL_RUNTIME
-                && model == crate::optimizer::objective::SEED_PRIOR_TERMINAL_MODEL)
-                .then(TaskShapeCeiling::bounded_terminal)
-        });
+        .and_then(|prior| prior.task_shape_ceiling);
     Ok(match (declared, bundled) {
         (Some(declared), Some(bundled)) => declared.intersect(&bundled),
         (Some(declared), None) => declared.clone(),
@@ -1224,7 +1236,7 @@ fn evaluate_candidate(
         reject(
             &mut reasons,
             IneligibilityCode::PolicyProhibited,
-            "shipped model capability policy marks the model ineligible",
+            "active model capability policy marks the model ineligible",
         );
     }
 

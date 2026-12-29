@@ -85,10 +85,6 @@ use claude_switch::SwitchFault;
 /// therefore always produces this id.
 const ON_DISK_ACCOUNT_ID: &str = "claude-code-on-disk";
 
-/// Auxiliary model the pinned native Claude client may request beside the
-/// selected primary. Single source for the guest broker and the host VM relay.
-pub const CLAUDE_MANAGED_AUXILIARY_MODEL: &str = "claude-haiku-4-5-20251001";
-
 #[cfg(test)]
 #[derive(Clone)]
 struct TestPathHook(std::sync::Arc<dyn Fn(&Path) + Send + Sync>);
@@ -1510,12 +1506,36 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             let home = self.managed_oauth_home(account)?;
             match read_managed_claude_model_catalog_dir(&home) {
                 Ok(None) => Ok(CategoryObservation::unknown()),
-                Ok(Some(models)) => Ok(CategoryObservation::observed(models)),
+                Ok(Some((models, _))) => Ok(CategoryObservation::observed(models)),
                 Err(message) => Ok(CategoryObservation::failed(ObservationError {
                     kind: ObservationErrorKind::ConfigRead,
                     message: message.to_string(),
                 })),
             }
+        }
+    }
+
+    fn managed_auxiliary_model_id_for_account(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Option<String> {
+        if account.provider_id != self.id()
+            || !account_id_is_safe(&account.id)
+            || account.state != StoredAccountState::Complete
+            || account.auth_kind != AuthKind::OAuth
+            || account.material != StoredAccountMaterial::VendorHome
+        {
+            return None;
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+        #[cfg(unix)]
+        {
+            let home = self.managed_oauth_home(account).ok()?;
+            let (_, bytes) = read_managed_claude_model_catalog_dir(&home).ok()??;
+            managed_auxiliary_model_id_from_catalog(&bytes)
         }
     }
 
@@ -2114,7 +2134,6 @@ pub fn parse_claude_oauth_usage_snapshots(
     Ok((snapshots, extra_usage_enabled))
 }
 
-#[cfg(unix)]
 const MAX_CLAUDE_MODEL_CATALOG_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(unix)]
 const MAX_CLAUDE_MODEL_CATALOG_FILES: usize = 64;
@@ -2124,7 +2143,8 @@ const MAX_CLAUDE_MODEL_CATALOG_MODELS: usize = 512;
 #[cfg(unix)]
 fn read_managed_claude_model_catalog_dir(
     managed_home: &Path,
-) -> std::result::Result<Option<crate::account_authority::ModelsObservation>, &'static str> {
+) -> std::result::Result<Option<(crate::account_authority::ModelsObservation, Vec<u8>)>, &'static str>
+{
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -2161,7 +2181,7 @@ fn read_managed_claude_model_catalog_dir(
     }
     json_paths.sort();
 
-    let mut freshest: Option<(i64, crate::account_authority::ModelsObservation)> = None;
+    let mut freshest: Option<(i64, crate::account_authority::ModelsObservation, Vec<u8>)> = None;
     for path in json_paths {
         let meta = fs::symlink_metadata(&path)
             .map_err(|_| "managed Claude Code model catalog cache failed no-follow inspection")?;
@@ -2195,15 +2215,14 @@ fn read_managed_claude_model_catalog_dir(
         let rank = fetched_at_ms.unwrap_or(i64::MIN);
         if freshest
             .as_ref()
-            .is_none_or(|(best_rank, _)| rank >= *best_rank)
+            .is_none_or(|(best_rank, _, _)| rank >= *best_rank)
         {
-            freshest = Some((rank, observation));
+            freshest = Some((rank, observation, bytes));
         }
     }
-    Ok(freshest.map(|(_, obs)| obs))
+    Ok(freshest.map(|(_, obs, bytes)| (obs, bytes)))
 }
 
-#[cfg(unix)]
 fn is_valid_claude_cached_model_id(model: &str) -> bool {
     !model.is_empty()
         && model.len() <= 128
@@ -2219,6 +2238,53 @@ fn is_known_claude_observed_effort(effort: &str) -> bool {
         effort,
         "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
     )
+}
+
+/// Identify the optional auxiliary model of a native Claude model catalog purely
+/// from catalog attributes: an `overflow`-section entry that advertises neither
+/// thinking nor effort levels. Returns `None` when no entry (or more than one
+/// entry, which would be ambiguous) qualifies; never falls back to a slug.
+pub fn managed_auxiliary_model_id_from_catalog(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() as u64 > MAX_CLAUDE_MODEL_CATALOG_BYTES {
+        return None;
+    }
+    let root: Value = serde_json::from_slice(bytes).ok()?;
+    let models = root
+        .get("catalog")?
+        .get("config")?
+        .get("models")?
+        .as_array()?;
+    let mut found: Option<&str> = None;
+    for entry in models {
+        let Some(entry) = entry.as_object() else {
+            continue;
+        };
+        if entry.get("section").and_then(Value::as_str) != Some("overflow") {
+            continue;
+        }
+        let thinking_type = entry
+            .get("thinking")
+            .and_then(|thinking| thinking.get("type"))
+            .and_then(Value::as_str);
+        let has_efforts = entry
+            .get("thinking")
+            .and_then(|thinking| thinking.get("effort_options"))
+            .and_then(Value::as_array)
+            .is_some_and(|options| !options.is_empty())
+            || entry
+                .get("runtime")
+                .and_then(|runtime| runtime.get("effort_levels"))
+                .and_then(Value::as_array)
+                .is_some_and(|levels| !levels.is_empty());
+        if !matches!(thinking_type, None | Some("none")) || has_efforts {
+            continue;
+        }
+        let id = entry.get("id").and_then(Value::as_str)?;
+        if !is_valid_claude_cached_model_id(id) || found.replace(id).is_some() {
+            return None;
+        }
+    }
+    found.map(str::to_owned)
 }
 
 #[cfg(unix)]
@@ -4534,7 +4600,6 @@ mod tests {
         assert!(matches!(failed.outcome, ObservationOutcome::Failed { .. }));
     }
 
-    #[cfg(unix)]
     /// The catalog shape Claude Code 2.1 writes, reduced to one model of each kind and
     /// carrying the neighbouring fields that observation must ignore.
     fn native_catalog_fixture() -> serde_json::Value {
@@ -4573,7 +4638,7 @@ mod tests {
                             }
                         },
                         {
-                            "id": "claude-haiku-4-5-20251001",
+                            "id": "claude-aux-fixture",
                             "section": "overflow",
                             "auto_permission_mode": "off",
                             "thinking": {"type": "none"},
@@ -4584,6 +4649,45 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn auxiliary_model_is_identified_from_catalog_attributes_only() {
+        let aux = |value: &serde_json::Value| {
+            managed_auxiliary_model_id_from_catalog(value.to_string().as_bytes())
+        };
+        // Present: the overflow non-thinking entry, whatever its slug.
+        assert_eq!(
+            aux(&native_catalog_fixture()).as_deref(),
+            Some("claude-aux-fixture")
+        );
+        let mut renamed = native_catalog_fixture();
+        renamed["catalog"]["config"]["models"][1]["id"] = "claude-aux-renamed".into();
+        assert_eq!(aux(&renamed).as_deref(), Some("claude-aux-renamed"));
+        // Absent: no overflow entry means None, never a hardcoded fallback.
+        let mut none = native_catalog_fixture();
+        none["catalog"]["config"]["models"]
+            .as_array_mut()
+            .unwrap()
+            .remove(1);
+        assert_eq!(aux(&none), None);
+        // An overflow entry that thinks or has efforts is not auxiliary.
+        let mut thinking = native_catalog_fixture();
+        thinking["catalog"]["config"]["models"][1]["thinking"] = serde_json::json!({
+            "type": "effort", "effort_options": [{"id": "low"}]
+        });
+        assert_eq!(aux(&thinking), None);
+        // Ambiguous designation fails closed.
+        let mut two = native_catalog_fixture();
+        let extra = serde_json::json!({
+            "id": "claude-aux-two", "section": "overflow", "thinking": {"type": "none"}
+        });
+        two["catalog"]["config"]["models"]
+            .as_array_mut()
+            .unwrap()
+            .push(extra);
+        assert_eq!(aux(&two), None);
+        assert_eq!(managed_auxiliary_model_id_from_catalog(b"not json"), None);
     }
 
     #[cfg(unix)]
@@ -4647,8 +4751,8 @@ mod tests {
         assert_eq!(
             models,
             [
+                ("claude-aux-fixture".to_string(), None),
                 ("claude-future-1".to_string(), None),
-                ("claude-haiku-4-5-20251001".to_string(), None),
                 ("claude-opus-5-5".to_string(), Some(efforts)),
             ]
         );

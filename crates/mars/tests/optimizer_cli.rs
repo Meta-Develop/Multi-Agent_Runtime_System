@@ -223,8 +223,7 @@ fn optimizer_preference_cli_rejects_quality_floor_relaxation() -> Result<()> {
 }
 
 #[test]
-fn optimizer_preference_select_emits_bound_scores_and_breaks_ties_by_stable_identity() -> Result<()>
-{
+fn optimizer_preference_select_emits_bound_scores_and_stable_identity_tie_break() -> Result<()> {
     let working = TempDir::new().context("tempdir")?;
     let store = working.path().join("prefs");
     fs::create_dir_all(&store)?;
@@ -347,8 +346,7 @@ fn optimizer_preference_select_emits_bound_scores_and_breaks_ties_by_stable_iden
             .len(),
         3
     );
-    // Equal scores break on the stable candidate identity (policy id); no
-    // model is pinned as a default terminal preference.
+    // Equal scores break by stable candidate identity, never by a model pin.
     assert_eq!(decision["selected"]["policy_id"], "codex-peer");
     assert_eq!(decision["selected"]["runtime"], "codex");
     assert_eq!(decision["runner_up"]["policy_id"], "grok-default");
@@ -452,6 +450,7 @@ fn optimizer_preference_select_scores_before_default_and_requires_grok_admission
     assert_eq!(unadmitted["eligible"], false);
     assert!(unadmitted["admitted"].is_null());
     assert_eq!(unadmitted["effective_admission"], false);
+    assert!(unadmitted.get("default_terminal_preference").is_none());
     assert!(unadmitted["rejection_reasons"]
         .as_array()
         .context("rejections")?

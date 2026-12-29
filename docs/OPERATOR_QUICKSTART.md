@@ -1002,10 +1002,10 @@ Prerequisites:
 - Unset `MARS_GROK_INTERACTION_PROTOCOL`. Unset, the protocol is
   headless streaming JSON. The only other accepted value is `acp_stdio`.
   Grok 4.7 ACP writable launches are refused with
-  `writable_grok47_acp_qualification_required` until qualified. The operator-only
-  `run --qualify-grok47-acp` exception is restricted to a fresh
+  `writable_grok_acp_qualification_required` until qualified. The operator-only
+  `run --qualify-grok-acp` exception is restricted to a fresh
   Codex-supervised, bounded single-Worker qualification and is recorded in
-  `qualification/grok47-acp.json` under that run's authenticated artifacts.
+  `qualification/grok-acp.json` under that run's authenticated artifacts.
   It grants no account, prior, schema, identity or publication exemption.
   4.6 ACP behavior is unchanged. Follow the
   [4.7 ACP qualification command](qualification/grok47-acp.md) for this exception.
@@ -1393,10 +1393,13 @@ this authored worker runtime and role category. Direct workers must explicitly
 declare `role_category: non_delegating_terminal_worker`; a `role: worker` alone
 is rejected. Unspecified control roles use the selected `--runtime codex`.
 
-`--prior-data` is **optional**, including with a positional plan. Omit it for
-this `grok-4.6` / `xhigh` example: the supervisor adds the bundled terminal
-economics to the base selector priors. An error's contextual `Usage:` line
-can include supplied options; use `--help` to establish the contract.
+`--prior-data` supplies the operator-owned selector evidence. The shipped
+baseline is empty: production adds no synthetic or bundled terminal economics
+for `grok-4.6` / `xhigh` or any other model, so supply a dated `--prior-data`
+snapshot naming the models you intend to select. The same flag is accepted by
+`mars inbox run`, `watch` and `intake` to supply independent-auditor priors.
+An error's contextual `Usage:` line can include supplied options; use `--help`
+to establish the contract.
 If extending the evidence for a new model, `--prior-data` must name a regular,
 non-symlink file **relative to the target repository**. It contains strict JSON
 `OperatorPriorSnapshot` version 1: `schema_version`, `dataset_id`, `revision`,
@@ -1678,8 +1681,9 @@ published sources, version/help receipts and candidate selection qualify neither
 ## Troubleshooting
 
 Managed headless Grok writable publication checks exact `end.modelUsage` keys
-against the admitted model using the explicit receipt-backed mappings
-`grok-4.6` / `grok-4.6-build` and `grok-4.7` / `grok-4.7-build`.
+against the admitted model. A key matches when it equals the admitted slug or
+differs from it by exactly one trailing `-build` suffix (for example `<model>` /
+`<model>-build`); no model generation is pinned.
 Missing, ambiguous, malformed or mismatched model identity refuses publication.
 CLI 1.0.60 supplies no served effort. Under the owner's 2026-11-02 policy,
 supported effort rendered into the exact launch uses `effort_basis: requested`;

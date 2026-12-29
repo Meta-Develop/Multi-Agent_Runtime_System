@@ -1,0 +1,25 @@
+{
+  "schema_version": 2,
+  "dataset_id": "mars-runtime-model-effort-priors",
+  "revision": "baseline.1",
+  "published_on": "2026-10-29",
+  "objective_profiles": [
+    {
+      "name": "accepted-task-total-cost",
+      "version": 3,
+      "effective_date": "2026-08-26",
+      "minimum_quality_basis_points": 8000,
+      "minimum_class_fit_samples": 1,
+      "minimum_authority_samples": 1,
+      "pool_pressure_full_cost_microunits": 200000,
+      "observed_consumption_unit_cost_microunits": 50,
+      "entitlement_scarcity_full_cost_microunits": 50000,
+      "retry_penalty_microunits": 100000,
+      "degrade_effort_rank_penalty_microunits": 30000,
+      "omission_risk_full_cost_microunits": 60000,
+      "reward_hack_risk_full_cost_microunits": 90000,
+      "cross_family_audit_discount_microunits": 25000
+    }
+  ],
+  "models": []
+}

@@ -5644,7 +5644,9 @@ pub(super) fn base_selector_priors_with_terminal_worker_economics(
         priors.revision = format!("{}+selector-triple-runner-up-fixture", priors.revision);
         priors.models.push(runner_up);
     }
-    let economics = crate::optimizer::objective::terminal_worker_routing_economics()?;
+    let Some(economics) = terminal_worker_economics_for_priors()? else {
+        return Ok(priors);
+    };
     if priors
         .models
         .iter()
@@ -5705,6 +5707,22 @@ pub(super) fn base_selector_priors_with_terminal_worker_economics(
         one_shot_environment_fallbacks: Vec::new(),
     });
     Ok(priors)
+}
+
+/// Production seed evidence names no terminal-worker identity, so no synthetic
+/// prior row is injected; selection relies on operator priors and measured
+/// evidence.
+#[cfg(not(test))]
+fn terminal_worker_economics_for_priors(
+) -> Result<Option<crate::optimizer::objective::TerminalWorkerRoutingEconomics>> {
+    Ok(None)
+}
+
+/// Tests derive a synthetic terminal-worker prior from the staged fixture.
+#[cfg(test)]
+fn terminal_worker_economics_for_priors(
+) -> Result<Option<crate::optimizer::objective::TerminalWorkerRoutingEconomics>> {
+    Ok(crate::optimizer::test_terminal_worker::routing_economics()?)
 }
 
 #[cfg(test)]
@@ -11931,15 +11949,6 @@ pub(super) mod tests {
                 .contains(&Boundedness::CrossCutting));
             assert!(!model.capabilities.long_context);
         }
-        let terminal = priors
-            .models
-            .iter()
-            .find(|prior| prior.model == "grok-4.6")
-            .context("terminal economics prior")?;
-        assert_eq!(
-            capabilities_from_prior(terminal, &task)?.maximum_risk,
-            RiskLevel::Medium
-        );
         #[cfg(target_os = "linux")]
         {
             let observed = ObservedModel {
@@ -18397,11 +18406,11 @@ pub(super) mod tests {
         let choice = worker.provenance.choice.as_ref().context("worker choice")?;
         assert_eq!(
             choice.candidate.runtime,
-            crate::optimizer::objective::SEED_PRIOR_TERMINAL_RUNTIME
+            crate::optimizer::test_terminal_worker::RUNTIME
         );
         assert_eq!(
             choice.candidate.model,
-            crate::optimizer::objective::SEED_PRIOR_TERMINAL_MODEL
+            crate::optimizer::test_terminal_worker::MODEL
         );
         assert_eq!(choice.candidate.effort, SelectorEffort::Xhigh);
         assert_eq!(choice.reason, selection::ChoiceReason::LoadedRoutingPolicy);
@@ -18414,7 +18423,7 @@ pub(super) mod tests {
         assert!(evaluation.eligible);
         assert_eq!(
             evaluation.prior_source_id.as_deref(),
-            Some(crate::optimizer::objective::SEED_PRIOR_TERMINAL_EVIDENCE_SOURCE_ID)
+            Some(crate::optimizer::test_terminal_worker::EVIDENCE_SOURCE_ID)
         );
         let selected_score = evaluation.score.as_ref().context("selected worker score")?;
         assert_eq!(selected_score.posterior_quality_basis_points, 9_560);
@@ -18447,12 +18456,12 @@ pub(super) mod tests {
             .catalogs
             .iter()
             .any(|runtime_catalog| {
-                runtime_catalog.runtime == crate::optimizer::objective::SEED_PRIOR_TERMINAL_RUNTIME
+                runtime_catalog.runtime == crate::optimizer::test_terminal_worker::RUNTIME
                     && runtime_catalog
                         .revision
                         .starts_with("grok-advertised-sha256:")
                     && runtime_catalog.models.iter().any(|model| {
-                        model.model == crate::optimizer::objective::SEED_PRIOR_TERMINAL_MODEL
+                        model.model == crate::optimizer::test_terminal_worker::MODEL
                             && model.supported_efforts == [SelectorEffort::Xhigh]
                     })
             }));
@@ -18489,7 +18498,7 @@ pub(super) mod tests {
             .find(|decision| decision.role == AgentRole::Worker)
             .context("worker decision")?;
         assert!(worker.provenance.candidate_set.iter().all(|evaluation| {
-            evaluation.candidate.model != crate::optimizer::objective::SEED_PRIOR_TERMINAL_MODEL
+            evaluation.candidate.model != crate::optimizer::test_terminal_worker::MODEL
         }));
         let choice = worker
             .provenance
@@ -18509,6 +18518,24 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn production_empty_seed_evidence_injects_no_synthetic_prior_row() -> Result<()> {
+        use crate::optimizer::test_terminal_worker as terminal;
+        let document = crate::optimizer::seed_evidence::load_production_seed_evidence()?;
+        assert!(document.observations.is_empty());
+        assert!(
+            crate::optimizer::objective::terminal_worker_routing_economics_from_document(
+                &document,
+                &terminal::identity(),
+            )?
+            .is_none()
+        );
+        // Fixture evidence still derives a row, proving the absence above is
+        // due to the empty production baseline and not a broken derivation.
+        assert!(terminal::routing_economics()?.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn grok_worker_economics_never_grant_delegating_or_judgment_authority() -> Result<()> {
         let _fixture_policy = bind_fixture_routing_policy()?;
         let priors = selector_priors_with_terminal_worker_economics()?;
@@ -18519,7 +18546,7 @@ pub(super) mod tests {
         ] {
             assert!(matches!(
                 priors.measured_authority_eligibility(
-                    crate::optimizer::objective::SEED_PRIOR_TERMINAL_MODEL,
+                    crate::optimizer::test_terminal_worker::MODEL,
                     authority,
                 ),
                 selection::MeasuredAuthorityEligibility::Ineligible { .. }
@@ -18560,7 +18587,7 @@ pub(super) mod tests {
                 role.as_str()
             );
             assert!(decision.provenance.candidate_set.iter().all(|evaluation| {
-                evaluation.candidate.model != crate::optimizer::objective::SEED_PRIOR_TERMINAL_MODEL
+                evaluation.candidate.model != crate::optimizer::test_terminal_worker::MODEL
                     || !evaluation.eligible
             }));
         }

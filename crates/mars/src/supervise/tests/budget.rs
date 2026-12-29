@@ -3585,19 +3585,20 @@ fn placeholder_zero_catalog_fails_closed_for_paid_usd_ceilings() {
         crate::llm::provider::DEFAULT_MODEL_PRICING_CATALOG_NOTICE
     );
     assert!(catalog.notice.contains("not vendor list prices"));
-    for model in ["gpt-5.6-sol", "gpt-5.6-luna", "fake"] {
-        let resolved =
-            crate::llm::provider::resolve_model_pricing(&BTreeMap::new(), model).expect(model);
-        assert_eq!(resolved.pricing.input_usd_per_million_tokens, 0.0);
-        assert_eq!(resolved.pricing.output_usd_per_million_tokens, 0.0);
-        assert_eq!(
-            resolved.provenance,
-            crate::llm::provider::ModelPricingProvenance::ProjectPolicyDefault
+    let resolved =
+        crate::llm::provider::resolve_model_pricing(&BTreeMap::new(), "fake").expect("fake");
+    assert_eq!(resolved.pricing.input_usd_per_million_tokens, 0.0);
+    assert_eq!(resolved.pricing.output_usd_per_million_tokens, 0.0);
+    assert_eq!(
+        resolved.provenance,
+        crate::llm::provider::ModelPricingProvenance::ProjectPolicyDefault
+    );
+    for model in ["gpt-5.6-sol", "gpt-5.6-luna", "unknown-model"] {
+        assert!(
+            crate::llm::provider::resolve_model_pricing(&BTreeMap::new(), model).is_none(),
+            "{model} must not have a built-in default price"
         );
     }
-    assert!(
-        crate::llm::provider::resolve_model_pricing(&BTreeMap::new(), "unknown-model").is_none()
-    );
 
     let hard_ceiling = injected_run_budget(None, Some(100), None, Some(2.0), 50, 50);
     for runtime in [
@@ -3731,16 +3732,8 @@ fn assert_catalog_model_settlement(model: &str, rate: Option<f64>, expected_cost
         operator_pricing::synthetic_ledger(&plan, &mut ledger);
     }
     let catalog_default = crate::llm::provider::resolve_model_pricing(&BTreeMap::new(), model);
-    if model == "unknown-model" {
-        assert!(catalog_default.is_none());
-    } else {
-        let catalog_default = catalog_default.expect("catalog placeholder");
-        assert_eq!(catalog_default.pricing.input_usd_per_million_tokens, 0.0);
-        assert_eq!(
-            catalog_default.provenance,
-            crate::llm::provider::ModelPricingProvenance::ProjectPolicyDefault
-        );
-    }
+    // The built-in catalog carries only the deterministic fake placeholder.
+    assert_eq!(catalog_default.is_some(), model == "fake", "{model}");
     let temp = tempfile::tempdir().expect("command root");
     let mut command = ExternalAgentCommand::codex(
         "unused",

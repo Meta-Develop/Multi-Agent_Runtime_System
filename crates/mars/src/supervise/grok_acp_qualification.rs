@@ -1,4 +1,4 @@
-//! Process-local operator authority for the unqualified 4.7 ACP writable route.
+//! Process-local operator authority for the unqualified Grok ACP writable route.
 //! Neither environment variables nor serialized plans/Worker reports mint this authority.
 
 use super::{
@@ -6,6 +6,7 @@ use super::{
     SupervisorRunOptions, SupervisorRuntime, UnavailableModelFallback,
 };
 use crate::artifacts::{ArtifactFileDisposition, ArtifactRunWriter};
+use crate::runtime_adapter::grok::identity::{canonical_effort, valid_model_slug};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::{
@@ -14,10 +15,10 @@ use std::{
     sync::Mutex,
 };
 
-pub(crate) const EVIDENCE_PATH: &str = "qualification/grok47-acp.json";
+pub(crate) const EVIDENCE_PATH: &str = "qualification/grok-acp.json";
 
 #[derive(Debug, thiserror::Error)]
-#[error("writable_grok47_acp_qualification_required: grok-4.7 ACP writable admission is disabled pending Linux managed-child qualification (#616); a fresh Codex supervise run requires operator --qualify-grok47-acp and archived qualification evidence")]
+#[error("writable_grok_acp_qualification_required: Grok ACP writable admission is disabled pending Linux managed-child qualification (#616); a fresh Codex supervise run requires operator --qualify-grok-acp and archived qualification evidence")]
 pub(crate) struct QualificationRequired;
 
 type RunKey = (PathBuf, String);
@@ -41,7 +42,7 @@ pub(crate) fn bind_operator_run(
     runtime: SupervisorRuntime,
 ) -> Result<OperatorRunGuard> {
     if runtime != SupervisorRuntime::Codex {
-        bail!("--qualify-grok47-acp requires --runtime codex");
+        bail!("--qualify-grok-acp requires --runtime codex");
     }
     let key = (repo.to_path_buf(), run_id.to_string());
     let mut runs = OPERATOR_RUNS.lock().map_err(|_| QualificationRequired)?;
@@ -84,11 +85,14 @@ fn qualification_assignment<'a>(
         || worker.role != AgentRole::Worker
         || worker.effective_role_category() != RoleCategory::NonDelegatingTerminalWorker
         || !worker.worker_assignments.is_empty()
-        || selection.model.as_deref() != Some("grok-4.7")
-        || selection.reasoning_effort.as_deref() != Some("xhigh")
+        || !selection.model.as_deref().is_some_and(valid_model_slug)
+        || !selection
+            .reasoning_effort
+            .as_deref()
+            .is_some_and(canonical_effort)
         || selection.unavailable_model_fallback != UnavailableModelFallback::FailClosed
     {
-        bail!("Grok ACP qualification requires exactly one non-delegating terminal grok-4.7/xhigh Worker with fail-closed availability");
+        bail!("Grok ACP qualification requires exactly one non-delegating terminal Worker with an explicit valid model, canonical effort and fail-closed availability");
     }
     Ok(&worker.id)
 }
@@ -108,20 +112,25 @@ pub(crate) fn archive_and_admit(
         return Ok(());
     };
     let assignment_id = qualification_assignment(options.runtime, plan, budget)?;
+    // `qualification_assignment` already proved explicit Worker model and effort.
+    let selection = plan
+        .role_models
+        .get(&AgentRole::Worker)
+        .context("Grok ACP qualification requires explicit Worker selection")?;
     writer.write_json(
         EVIDENCE_PATH,
         &json!({
             "schema_version": 1,
             "source": "operator_cli",
-            "flag": "--qualify-grok47-acp",
+            "flag": "--qualify-grok-acp",
             "qualification_only": true,
             "issue": 616,
             "run_id": options.run_id.as_str(),
             "assignment_id": assignment_id,
             "supervisor_runtime": "codex",
             "worker_runtime": "grok",
-            "model": "grok-4.7",
-            "reasoning_effort": "xhigh",
+            "model": selection.model,
+            "reasoning_effort": selection.reasoning_effort,
             "protocol": "acp_stdio",
             "hard_tokens": budget.limits.hard_tokens,
             "max_child_retries": 0,
@@ -168,6 +177,8 @@ mod tests {
             "two-workers",
             "effort",
             "model",
+            "model-missing",
+            "effort-missing",
             "runtime",
             "role",
             "fallback",
@@ -183,14 +194,28 @@ mod tests {
                         .role_models
                         .get_mut(&AgentRole::Worker)
                         .unwrap()
-                        .reasoning_effort = Some("low".into())
+                        .reasoning_effort = Some("deep".into())
                 }
                 "model" => {
                     changed
                         .role_models
                         .get_mut(&AgentRole::Worker)
                         .unwrap()
-                        .model = Some("grok-4.6".into())
+                        .model = Some("not a slug".into())
+                }
+                "model-missing" => {
+                    changed
+                        .role_models
+                        .get_mut(&AgentRole::Worker)
+                        .unwrap()
+                        .model = None
+                }
+                "effort-missing" => {
+                    changed
+                        .role_models
+                        .get_mut(&AgentRole::Worker)
+                        .unwrap()
+                        .reasoning_effort = None
                 }
                 "runtime" => changed.assignments[0].runtime = Some(SupervisorRuntime::Codex),
                 "role" => changed.assignments[0].role = AgentRole::ChildOrchestrator,
@@ -259,6 +284,12 @@ mod tests {
         assert_eq!(receipt["source"], "operator_cli");
         assert_eq!(receipt["run_id"], run_id.as_str());
         assert_eq!(receipt["assignment_id"], worker.as_str());
+        let selection = &plan.role_models[&AgentRole::Worker];
+        assert_eq!(receipt["model"], json!(selection.model));
+        assert_eq!(
+            receipt["reasoning_effort"],
+            json!(selection.reasoning_effort)
+        );
         assert_eq!(receipt["hard_tokens"], 160000);
         assert_eq!(receipt["production_qualified"], false);
         assert!(admits_worker(&repo, run_id.as_str(), worker));

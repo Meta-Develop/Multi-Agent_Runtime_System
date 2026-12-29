@@ -3212,9 +3212,9 @@ fn run_supervise_command(
                 args.runtime_bin.as_deref(),
             )
             .map(Path::to_path_buf);
-            let _grok_acp_qualification = if args.qualify_grok47_acp {
+            let _grok_acp_qualification = if args.qualify_grok_acp {
                 if resume_existing || goal_spec.is_some() || normal_document.is_some() {
-                    bail!("--qualify-grok47-acp requires a fresh explicit supervisor plan");
+                    bail!("--qualify-grok-acp requires a fresh explicit supervisor plan");
                 }
                 if crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(
                     supervise::SupervisorRuntime::Grok,
@@ -3222,7 +3222,7 @@ fn run_supervise_command(
                 .grok_interaction_protocol()
                     != crate::runtime_adapter::GrokInteractionProtocol::AcpStdio
                 {
-                    bail!("--qualify-grok47-acp requires MARS_GROK_INTERACTION_PROTOCOL=acp_stdio");
+                    bail!("--qualify-grok-acp requires MARS_GROK_INTERACTION_PROTOCOL=acp_stdio");
                 }
                 Some(supervise::grok_acp_qualification::bind_operator_run(
                     &resolved_repo,
@@ -4090,15 +4090,15 @@ struct RunSuperviseArgs {
     /// Explicit operator trust file for candidate-only supervised SSH (Linux).
     #[arg(long)]
     ssh_trust: Option<PathBuf>,
-    /// Qualification only: permit one bounded grok-4.7/xhigh ACP Worker under Codex control.
+    /// Qualification only: permit one bounded Grok ACP Worker with explicit model and effort under Codex control.
     /// Recorded in run evidence; does not bypass account, prior, containment or publication gates.
     #[arg(long, requires_all = ["runtime", "run_id"], conflicts_with_all = ["from_goal", "literal_goal", "allow_primary_worktree"])]
-    qualify_grok47_acp: bool,
+    qualify_grok_acp: bool,
     /// Enable one bounded DeepSeek terminal Worker qualification candidate.
     /// Requires archived intent, managed confinement, journals and settled usage.
     /// Target release requires composed-profile and invocation-wide usage proof.
     /// This candidate never promotes `production_qualified`.
-    #[arg(long, requires_all = ["runtime", "run_id"], conflicts_with_all = ["from_goal", "literal_goal", "allow_primary_worktree", "parent_node", "qualify_grok47_acp"])]
+    #[arg(long, requires_all = ["runtime", "run_id"], conflicts_with_all = ["from_goal", "literal_goal", "allow_primary_worktree", "parent_node", "qualify_grok_acp"])]
     qualify_deepseek_headless: bool,
     /// JSON supervisor plan file to run.
     #[arg(
@@ -5535,6 +5535,7 @@ impl InboxCommand {
             }
             InboxSubcommand::Run(args) => {
                 let repo = args.repo.clone();
+                let _prior_data_guard = bind_inbox_prior_data(&repo, args.prior_data.as_deref())?;
                 let resolved = resolve_run_id_for_run(
                     &repo,
                     RunArtifactFamily::Inbox,
@@ -5564,11 +5565,15 @@ impl InboxCommand {
                 }
                 Ok(())
             }
-            InboxSubcommand::Intake(args) => run_inbox_intake_controller(
-                args,
-                crate::pr_intake::produce_repository_pr_intake,
-                print_query_report,
-            ),
+            InboxSubcommand::Intake(args) => {
+                let _prior_data_guard =
+                    bind_inbox_prior_data(&args.repo, args.prior_data.as_deref())?;
+                run_inbox_intake_controller(
+                    args,
+                    crate::pr_intake::produce_repository_pr_intake,
+                    print_query_report,
+                )
+            }
             InboxSubcommand::Status(args) => {
                 let report = inbox::inbox_status(args.repo, RunId::new(&args.run_id)?)?;
                 print_query_report(&report, args.json)
@@ -5599,6 +5604,8 @@ impl InboxCommand {
                 Ok(())
             }
             InboxSubcommand::Watch(args) => {
+                let _prior_data_guard =
+                    bind_inbox_prior_data(&args.repo, args.prior_data.as_deref())?;
                 let report = inbox::watch_inbox(InboxWatchOptions {
                     repo: args.repo,
                     poll_seconds: args.poll_seconds,
@@ -5624,6 +5631,17 @@ impl InboxCommand {
             InboxSubcommand::Artifacts(command) => command.run(RunArtifactFamily::Inbox),
         }
     }
+}
+
+/// Bind operator priors for the lifetime of an inbox command so independent
+/// auditor selection sees the same dataset as `supervise --prior-data`.
+fn bind_inbox_prior_data(
+    repo: &Path,
+    prior_data: Option<&Path>,
+) -> Result<Option<supervise::OperatorPriorDataGuard>> {
+    prior_data
+        .map(|path| supervise::bind_operator_prior_data(repo, path))
+        .transpose()
 }
 
 fn inbox_intake_options(args: &IntakeInboxArgs) -> Result<InboxRunOptions> {
@@ -6079,6 +6097,10 @@ struct RunInboxArgs {
     /// Absolute operator-owned GitHub review policy file outside the source repository.
     #[arg(long)]
     review_policy_file: Option<PathBuf>,
+    /// Repository-relative strict versioned operator prior/capability snapshot used to select
+    /// the independent auditor.
+    #[arg(long, value_name = "REPO_RELATIVE_FILE")]
+    prior_data: Option<PathBuf>,
     /// Codex-compatible executable to invoke. Omit for deterministic local fake mode.
     #[arg(long)]
     codex_bin: Option<PathBuf>,
@@ -6107,6 +6129,10 @@ struct IntakeInboxArgs {
     /// Codex-compatible executable used for catalog loading and the independent audit.
     #[arg(long)]
     codex_bin: Option<PathBuf>,
+    /// Repository-relative strict versioned operator prior/capability snapshot used to select
+    /// the independent auditor.
+    #[arg(long, value_name = "REPO_RELATIVE_FILE")]
+    prior_data: Option<PathBuf>,
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
@@ -6200,6 +6226,10 @@ struct WatchInboxArgs {
     /// Absolute operator-owned GitHub review policy file outside the source repository.
     #[arg(long)]
     review_policy_file: Option<PathBuf>,
+    /// Repository-relative strict versioned operator prior/capability snapshot used to select
+    /// the independent auditor.
+    #[arg(long, value_name = "REPO_RELATIVE_FILE")]
+    prior_data: Option<PathBuf>,
     /// Codex-compatible executable to invoke. Omit for deterministic local fake mode.
     #[arg(long)]
     codex_bin: Option<PathBuf>,
@@ -9427,6 +9457,99 @@ mod cli_integration_tests {
         assert_eq!(args.grant_file, PathBuf::from("/tmp/grant.json"));
     }
 
+    #[test]
+    fn inbox_auditor_commands_parse_prior_data() {
+        let run = inbox_run_args(&["mars", "inbox", "run", "--prior-data", "priors.json"]);
+        assert_eq!(run.prior_data, Some(PathBuf::from("priors.json")));
+        assert_eq!(inbox_run_args(&["mars", "inbox", "run"]).prior_data, None);
+
+        let watch = Cli::try_parse_from([
+            "mars",
+            "inbox",
+            "watch",
+            "--once",
+            "--prior-data",
+            "priors.json",
+        ])
+        .expect("inbox watch --prior-data should parse");
+        let Command::Inbox(InboxCommand {
+            command: InboxSubcommand::Watch(watch),
+        }) = watch.command
+        else {
+            panic!("expected inbox watch command");
+        };
+        assert_eq!(watch.prior_data, Some(PathBuf::from("priors.json")));
+
+        let intake = Cli::try_parse_from([
+            "mars",
+            "inbox",
+            "intake",
+            "--pr",
+            "7",
+            "--prior-data",
+            "priors.json",
+        ])
+        .expect("inbox intake --prior-data should parse");
+        let Command::Inbox(InboxCommand {
+            command: InboxSubcommand::Intake(intake),
+        }) = intake.command
+        else {
+            panic!("expected inbox intake command");
+        };
+        assert_eq!(intake.prior_data, Some(PathBuf::from("priors.json")));
+    }
+
+    #[test]
+    fn binding_inbox_prior_data_supplies_independent_auditor_priors_for_its_scope() -> Result<()> {
+        const MODEL: &str = "operator-auditor-fixture";
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo)?;
+        git2::Repository::init(&repo)?;
+
+        assert!(bind_inbox_prior_data(&repo, None)?.is_none());
+        let base = supervise::effective_prior_dataset()?;
+        assert!(!base.models.iter().any(|prior| prior.model == MODEL));
+        let mut prior = base
+            .models
+            .first()
+            .cloned()
+            .context("baseline prior row to derive the fixture from")?;
+        prior.runtime = "codex".to_string();
+        prior.model = MODEL.to_string();
+        prior.observed_on = base.published_on.clone();
+        prior.source_id = "operator-auditor-fixture".to_string();
+        prior.prior_scope = "operator dated prior for inbox auditor binding test".to_string();
+        let snapshot = serde_json::json!({
+            "schema_version": 1,
+            "dataset_id": "operator-inbox-auditor-test",
+            "revision": format!("{}+operator-inbox-auditor-test", base.revision),
+            "published_on": base.published_on,
+            "models": [prior],
+            "capability_policy": {
+                "id": "operator-inbox-auditor-capability-test",
+                "version": 1,
+                "source": "operator-owned fixture",
+                "models": []
+            }
+        });
+        std::fs::write(repo.join("priors.json"), serde_json::to_vec(&snapshot)?)?;
+
+        {
+            let guard = bind_inbox_prior_data(&repo, Some(Path::new("priors.json")))?;
+            assert!(guard.is_some());
+            let bound = supervise::effective_prior_dataset()?;
+            assert!(bound
+                .models
+                .iter()
+                .any(|prior| prior.runtime == "codex" && prior.model == MODEL));
+        }
+        let restored = supervise::effective_prior_dataset()?;
+        assert!(!restored.models.iter().any(|prior| prior.model == MODEL));
+        assert!(bind_inbox_prior_data(&repo, Some(Path::new("missing.json"))).is_err());
+        Ok(())
+    }
+
     fn inbox_run_args(argv: &[&str]) -> RunInboxArgs {
         let parsed = Cli::try_parse_from(argv).expect("inbox run arguments should parse");
         let Command::Inbox(InboxCommand {
@@ -9741,7 +9864,7 @@ mod cli_integration_tests {
     }
 
     #[test]
-    fn supervise_grok47_acp_qualification_is_explicit_cli_only() {
+    fn supervise_grok_acp_qualification_is_explicit_cli_only() {
         let mut argv = vec![
             "mars",
             "supervise",
@@ -9753,9 +9876,9 @@ mod cli_integration_tests {
             "qualification-01",
         ];
         argv.extend(LAUNCH_RETENTION);
-        assert!(!supervise_run_args(&argv).qualify_grok47_acp);
-        argv.push("--qualify-grok47-acp");
-        assert!(supervise_run_args(&argv).qualify_grok47_acp);
+        assert!(!supervise_run_args(&argv).qualify_grok_acp);
+        argv.push("--qualify-grok-acp");
+        assert!(supervise_run_args(&argv).qualify_grok_acp);
         assert!(!supervise_run_args(&argv).qualify_deepseek_headless);
         argv.push("--qualify-deepseek-headless");
         assert!(Cli::try_parse_from(&argv).is_err());
@@ -9792,7 +9915,7 @@ mod cli_integration_tests {
         for forbidden in [
             vec!["--parent-node", "parent"],
             vec!["--allow-primary-worktree"],
-            vec!["--qualify-grok47-acp"],
+            vec!["--qualify-grok-acp"],
         ] {
             let mut invalid = argv.clone();
             invalid.extend(forbidden);
