@@ -31,6 +31,7 @@ import {
   type HostPlatform,
 } from '@/lib/onboarding'
 import {
+  installBundledCliToPath,
   installDependency,
   installMissingDependencies,
   listDependencies,
@@ -251,6 +252,9 @@ export default function Providers() {
   )
   const [refreshing, setRefreshing] = useState(true)
   const [installing, setInstalling] = useState<InstallRequest | null>(null)
+  const [confirmingMarsReplace, setConfirmingMarsReplace] = useState(false)
+  const [replacingMars, setReplacingMars] = useState(false)
+  const [marsReplaceError, setMarsReplaceError] = useState<string | null>(null)
   const [report, setReport] = useState<InstallReportState | null>(null)
   const [error, setError] = useState<string | null>(null)
   const mounted = useRef(true)
@@ -297,7 +301,7 @@ export default function Providers() {
   }, [refresh])
 
   async function runInstall(request: InstallRequest) {
-    if (installing !== null || refreshing) return
+    if (installing !== null || replacingMars || refreshing) return
     setInstalling(request)
     setReport(null)
     try {
@@ -317,6 +321,45 @@ export default function Providers() {
     if (mounted.current) setInstalling(null)
   }
 
+  async function runMarsReplace(item: DependencyStatus) {
+    if (installing !== null || replacingMars || refreshing) return
+    setReplacingMars(true)
+    setMarsReplaceError(null)
+    setReport(null)
+    try {
+      const cliStatus = await installBundledCliToPath(true)
+      if (!mounted.current) return
+      setConfirmingMarsReplace(false)
+      setReport({
+        results: [
+          {
+            id: item.id,
+            displayName: item.displayName,
+            commandDisplay: 'Link bundled mars CLI to user PATH',
+            succeeded: cliStatus.installedViaBundle,
+            installedAfter: cliStatus.onPath,
+            exitCode: 0,
+            outputSummary: cliStatus.detail,
+            error: cliStatus.installedViaBundle ? null : cliStatus.detail,
+          },
+        ],
+        failure: null,
+        request: { mode: 'single', items: [item] },
+      })
+      await refresh()
+    } catch (cause) {
+      if (mounted.current) {
+        setMarsReplaceError(
+          cause instanceof Error && cause.message !== ''
+            ? cause.message
+            : String(cause),
+        )
+      }
+    } finally {
+      if (mounted.current) setReplacingMars(false)
+    }
+  }
+
   async function handleCopy(stepId: string, command: string) {
     try {
       if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
@@ -331,14 +374,19 @@ export default function Providers() {
 
   const guide = HOST_SETUP_GUIDES[platform]
   const installable = missingAutoInstallable(dependencies ?? [])
-  const missingCount = dependencies?.filter((item) => !item.installed).length
-  const busy = installing !== null
+  const missingCount = dependencies?.filter(
+    (item) => item.category !== 'optionalIntegration' && !item.installed,
+  ).length
+  const busy = installing !== null || replacingMars
   const controlsDisabled = busy || refreshing
   const isInstalling = (id: string) =>
     installing?.mode === 'single' &&
     installing.items.some((item) => item.id === id)
   const hostPrerequisites = (dependencies ?? []).filter(
     (dependency) => dependency.category === 'hostPrerequisite',
+  )
+  const optionalIntegrations = (dependencies ?? []).filter(
+    (dependency) => dependency.category === 'optionalIntegration',
   )
   const antigravityFallback =
     !refreshing &&
@@ -582,19 +630,185 @@ export default function Providers() {
             Host Prerequisites
           </CardTitle>
           <ul className="surface-well space-y-1.5">
-            {hostPrerequisites.map((item) => (
+            {hostPrerequisites.map((item) => {
+              const needsMarsReplace =
+                item.id === 'mars' &&
+                !item.installed &&
+                item.requiresReplaceConfirmation === true
+              return (
+                <li
+                  key={item.id}
+                  data-dependency={item.id}
+                  className="surface-well-item space-y-2 px-3 py-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                    <div className="min-w-0 space-y-1">
+                      <p className="inline-flex items-center gap-2 text-[13px] font-medium text-ink">
+                        {item.displayName}
+                        <Badge variant={item.installed ? 'ok' : 'secondary'}>
+                          {item.installed ? 'installed' : 'not-installed'}
+                        </Badge>
+                      </p>
+                      {!item.installed && item.canAutoInstall && (
+                        <p className="text-ink-muted">
+                          Runs{' '}
+                          <code className="font-mono text-ink">
+                            {item.installCommandDisplay}
+                          </code>
+                        </p>
+                      )}
+                      {!item.installed &&
+                        !item.canAutoInstall &&
+                        item.manualNote && (
+                          <p className="text-ink-muted">{item.manualNote}</p>
+                        )}
+                      {item.installed && item.resolvedPath !== null && (
+                        <p className="font-mono break-all text-ink-subtle">
+                          {item.resolvedPath}
+                        </p>
+                      )}
+                    </div>
+                    {!item.installed && item.canAutoInstall && (
+                      <InstallButton
+                        name={item.displayName}
+                        command={item.installCommandDisplay}
+                        busy={isInstalling(item.id)}
+                        disabled={controlsDisabled}
+                        onInstall={() =>
+                          void runInstall({ mode: 'single', items: [item] })
+                        }
+                      />
+                    )}
+                    {needsMarsReplace && !confirmingMarsReplace && (
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        disabled={controlsDisabled}
+                        onClick={() => {
+                          setMarsReplaceError(null)
+                          setConfirmingMarsReplace(true)
+                        }}
+                      >
+                        Replace existing mars CLI
+                      </Button>
+                    )}
+                  </div>
+                  {needsMarsReplace && confirmingMarsReplace && (
+                    <Alert
+                      variant="warn"
+                      role="alertdialog"
+                      aria-label="Confirm MARS CLI replacement"
+                    >
+                      <div className="col-start-2 grid gap-2 text-xs leading-5">
+                        <p>
+                          A different <code className="font-mono">mars</code>{' '}
+                          binary already exists
+                          {item.resolvedPath !== null && (
+                            <>
+                              {' '}
+                              at{' '}
+                              <code className="font-mono break-all">
+                                {item.resolvedPath}
+                              </code>
+                            </>
+                          )}
+                          . Replace it with the bundled MARS CLI?
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          <Button
+                            size="xs"
+                            variant="destructive"
+                            disabled={controlsDisabled}
+                            onClick={() => void runMarsReplace(item)}
+                          >
+                            {replacingMars ? (
+                              <>
+                                <LoaderCircle
+                                  className="size-3 animate-spin"
+                                  aria-hidden="true"
+                                />
+                                Replacing…
+                              </>
+                            ) : (
+                              'Confirm replacement'
+                            )}
+                          </Button>
+                          <Button
+                            size="xs"
+                            disabled={controlsDisabled}
+                            onClick={() => {
+                              setConfirmingMarsReplace(false)
+                              setMarsReplaceError(null)
+                            }}
+                          >
+                            Cancel
+                          </Button>
+                        </div>
+                      </div>
+                    </Alert>
+                  )}
+                  {needsMarsReplace && marsReplaceError !== null && (
+                    <Alert variant="danger" role="alert">
+                      <TriangleAlert aria-hidden="true" />
+                      <AlertDescription>{marsReplaceError}</AlertDescription>
+                    </Alert>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+        </Card>
+      )}
+
+      {optionalIntegrations.length > 0 && (
+        <Card
+          role="region"
+          aria-labelledby="optional-git-services-heading"
+          className="text-xs"
+        >
+          <div className="space-y-1">
+            <CardTitle id="optional-git-services-heading">
+              Optional Git Services
+            </CardTitle>
+            <p className="text-ink-muted">
+              MARS runs completely on local Git. Connect GitHub or GitLab
+              optionally as a remote backup, PR, or issue sync target.
+            </p>
+          </div>
+          <ul className="surface-well space-y-1.5">
+            {optionalIntegrations.map((item) => (
               <li
                 key={item.id}
                 data-dependency={item.id}
                 className="surface-well-item flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3 py-2.5"
               >
                 <div className="min-w-0 space-y-1">
-                  <p className="inline-flex items-center gap-2 text-[13px] font-medium text-ink">
+                  <p className="inline-flex flex-wrap items-center gap-2 text-[13px] font-medium text-ink">
                     {item.displayName}
                     <Badge variant={item.installed ? 'ok' : 'secondary'}>
-                      {item.installed ? 'installed' : 'not-installed'}
+                      {item.installed ? 'Installed' : 'Not installed'}
                     </Badge>
+                    {item.installed &&
+                      item.connectionStatus === 'connected' && (
+                        <Badge variant="ok">Connected</Badge>
+                      )}
+                    {item.installed &&
+                      item.connectionStatus === 'not-signed-in' && (
+                        <Badge variant="warn">Not signed in</Badge>
+                      )}
+                    {item.installed &&
+                      item.connectionStatus === 'unavailable' && (
+                        <Badge variant="secondary">Unavailable</Badge>
+                      )}
                   </p>
+                  {item.installed && item.connectionDetail && (
+                    <p className="text-ink-muted">{item.connectionDetail}</p>
+                  )}
+                  {item.installed && item.resolvedPath !== null && (
+                    <p className="font-mono break-all text-ink-subtle">
+                      {item.resolvedPath}
+                    </p>
+                  )}
                   {!item.installed && item.canAutoInstall && (
                     <p className="text-ink-muted">
                       Runs{' '}
@@ -603,24 +817,11 @@ export default function Providers() {
                       </code>
                     </p>
                   )}
-                  {!item.installed && !item.canAutoInstall && (
-                    <div className="space-y-1 text-ink-muted">
-                      {item.manualNote && <p>{item.manualNote}</p>}
-                      {item.id === 'mars' && (
-                        <Link
-                          className="font-medium text-ink underline underline-offset-4"
-                          to="/settings"
-                        >
-                          Install the bundled MARS CLI in Settings
-                        </Link>
-                      )}
-                    </div>
-                  )}
-                  {item.installed && item.resolvedPath !== null && (
-                    <p className="font-mono break-all text-ink-subtle">
-                      {item.resolvedPath}
-                    </p>
-                  )}
+                  {!item.installed &&
+                    !item.canAutoInstall &&
+                    item.manualNote && (
+                      <p className="text-ink-muted">{item.manualNote}</p>
+                    )}
                 </div>
                 {!item.installed && item.canAutoInstall && (
                   <InstallButton
