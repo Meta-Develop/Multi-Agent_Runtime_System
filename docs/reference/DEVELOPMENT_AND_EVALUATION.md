@@ -736,12 +736,43 @@ limit/outcome observability only; they do not execute Issue #22 or a real
 provider. Merely having credentials or real-looking model labels must never opt
 in.
 
-Phase B remains required: once the Issue #22 path is available, one command
-must rerun every profile and repetition from the bound goal and base through
-goal-to-integration, use the v1 outcome and dispatch-count fields, enforce
-the same limits and held-out grading contract, and emit schema-compatible run
-and Pareto results without replacing these phase-A fixtures. The phase-A
-fixtures do not claim that command exists.
+Phase B multi-module qualification scaffolding is integrated with
+`mars evaluation experiment` and `mars evaluation benchmark-fixture`:
+
+- `mars evaluation benchmark-fixture --out-dir <DIR> [--max-budget-usd <USD>] [--json]`
+  generates a reproducible medium-scale, 3-wave, multi-module Git repository
+  (18+ tracked files spanning Rust, TypeScript, and Go with cross-module imports
+  and interfaces) together with a validated `manifest.json` that persists an
+  optional `benchmark_budget` (`BenchmarkBudget`). The generator fails closed
+  without overwriting if `<DIR>/repo` already exists non-empty or
+  `<DIR>/manifest.json` already exists, and the untouched base commit contains
+  incomplete stubs so every declared held-out check fails until the target
+  benchmark edits are implemented.
+- `mars evaluation experiment` loads any persisted `benchmark_budget` from
+  `manifest.json` (while staying backward-compatible with manifests that omit
+  it) and accepts optional explicit `--max-budget-usd <USD>`,
+  `--max-wall-time-seconds <SECONDS>`, `--max-total-dispatches <COUNT>`, and
+  `--estimated-cost-per-dispatch-usd <USD>` without synthesizing ceilings from
+  `manifest.limits`. It refuses `--execution real-provider` unless explicit
+  operator opt-in (`--allow-real-provider`), an explicit cost ceiling, a
+  positive `--estimated-cost-per-dispatch-usd`, and the full
+  runtime/source/plan/retention tuple are supplied, and audits actual observed
+  spend against the budget post-execution.
+- Executed Phase B observation reports (`ExecutedExperimentResults`) collect
+  per-run governance telemetry from authenticated supervisor reports and
+  compute `economics_kpis` (`EmpiricalEconomicsKpis`) with fail-closed `Option`
+  semantics across profiles and overall: `cost_per_accepted_task_usd`,
+  `held_out_pass_rate`, `planner_to_worker_amplification_ratio`,
+  `churn_retry_rate`, `conflict_rate`,
+  `human_interventions_per_accepted_change`, and `budget_compliant`
+  (`Option<bool>`) plus `budget_violations`. Any KPI whose underlying cost,
+  governance telemetry, or budget evidence is absent remains `None` (never
+  inferring retries from `dispatches - 1` or fabricating `0.0` / `true`).
+- Deterministic unit tests verify the fixture generator (including non-empty
+  target refusal and base-commit held-out failures), budget persistence and
+  enforcement, KPI aggregation, and deterministic-fake Phase B dry-runs; live
+  paid-provider multi-hour runs remain strictly operator opt-in under an
+  explicit budget and are not claimed by deterministic harness checks.
 Gate-policy/classifier corpus experiments remain separate and depend on the
 Issue #28 production broker path.
 
@@ -1185,38 +1216,76 @@ effort is accepted identity, not evidence of served effort or cost/quality.
 Complete usage, applicable contract cost, held-out outcomes and independent
 acceptance evidence in #631 remain required before production qualification.
 
-### Same-run context-switch cost
+### Closed-loop attempt cost, planner-to-worker amplification, and transition calibration
 
-Automatic routing includes a conservative objective-profile cost when a role
-changes model or runtime after an earlier assignment in the same supervisor
-run. The built-in profile configures 10,000 microunits for a model change on
-the same runtime and 25,000 microunits for a runtime change. Initial selection,
-staying on the exact runtime/model pair, and changing only reasoning effort on
-that same pair configure and charge zero. The effort-only case is deliberately
-zero because this contract models runtime/model re-priming rather than every
-assignment parameter change.
+Authenticated attempt evidence under `selection-attempts/` now closes the
+empirical routing feedback loop while staying fail-closed on incomplete or
+unauthenticated records:
 
-These defaults are inferred operating policy, not measured transition
-telemetry. Operators can tune them through the existing versioned objective
-profile. The charged term is normalized inside the existing checked
-cost-per-accepted-task objective as
-`ceil(configured switch cost × 10,000 / candidate posterior-quality basis points)`.
-It therefore generally differs from the configured value unless candidate
-quality is 10,000 basis points. Malformed values, zero-quality normalization,
-intermediate or result overflow, and total-score overflow fail closed. The state
-boundary is the previous assignment for the same role in the current supervisor
-run, not process-global or cross-run mutable state.
+- **Attributable per-attempt cost:** `outcome_history` binds five-bucket
+  attributable cost (`execution`, `review`, `rework`, `rereview`, `environment`)
+  from explicit provider native cost (e.g., Grok ACP), settled budget-ledger
+  charges, dated plan `ModelPricing`, or observed token usage priced through
+  frozen catalog/operator `ApiTokenPricing` microunits (`1 USD = 100,000`
+  microunits). Records with missing/zero pricing, unverified execution,
+  mismatched observed vs requested identity, or missing parent review outcome
+  remain excluded from numeric scoring.
+- **Planner-to-worker amplification telemetry:** Companion authenticated
+  artifacts (`selection-attempts/<assignment>.lineage-<attempt>.json` and
+  `selection-attempts/<assignment>.amplification-<attempt>.json`) link
+  planner/coordinator attempts to their real descendant child worker attempts
+  via `parent_assignment_id` and schedule lineage across all runtimes, summing
+  only the linked children's observed tokens, attributable cost, retry/churn
+  counts, and observed conflict counts into `PlannerAmplificationTelemetry`
+  (with integer basis-point `amplification_ratio_bp` where `10_000 = 1.0x` and
+  synced `parent_review_outcome`). Unlinked leaf workers and childless planners
+  emit `None` (never self-counting a single attempt or double-counting its own
+  cost as downstream amplification), and invalid ratios or mismatched review
+  outcomes fail closed.
+- **Closed-loop numeric scoring:** Authenticated `OutcomeRecord`s with complete
+  costs, parent review outcomes, and optional linked amplification telemetry
+  feed into selector `LedgerSummary` and numeric scoring (`ScoreBreakdown`):
+  historical outcomes update posterior quality and expected cost per accepted
+  task, and observed downstream worker cost plus retry/churn/conflict overhead
+  add `downstream_amplification_cost_microunits` in both standard and
+  loaded-policy scoring.
 
-Serialized selection evidence records the previous choice in the normalized
-input and records each candidate's typed transition, configured switch cost,
-charged switch term, and checked total score. The selected choice and runner-up
-scores repeat the transition and charged term, so the finalized supervisor
-artifact can reconstruct why staying or switching won.
+### Same-run context-switch cost and measured transition fitting
 
-This bounded Issue #201 increment does not implement measured transition
-fitting, replay correction, oscillation telemetry or alarms, or safe-set policy
-promotion. It also does not recreate Issue #150's profile loader, repository
-override, or command-line override surface.
+Automatic routing includes a context-switch cost when a role changes model or
+runtime after an earlier assignment in the same supervisor run. The built-in
+objective profile retains conservative fallback constants of 10,000 microunits
+for a model change on the same runtime and 25,000 microunits for a runtime
+change. Initial selection, staying on the exact runtime/model pair, and changing
+only reasoning effort on that same pair configure and charge zero.
+
+When finalized authenticated `selection-attempts/` history is loaded for a run,
+MARS fits measured transition costs (`ModelChangeSameRuntime` and
+`RuntimeAdapterChange`) and oscillation telemetry (transition count, switch
+count, A->B->A oscillation count, per-class sample counts, and fitted class
+costs) strictly from consecutive same-assignment verified attempts
+(`attempt -> attempt + 1` on the same `(run_id, role, assignment_id)`) using
+independent leave-one-out non-switch destination baselines (skipping any switch
+whose destination lacks an independent baseline rather than synthesizing a zero
+delta), and seeds `LiveSwitchCostSession`:
+
+- Once a transition class reaches at least `MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES`
+  (`3`) measured authenticated samples, the selector applies the fitted
+  measured transition cost directly instead of clamping to the fixed inferred
+  `10,000` / `25,000` constants.
+- Below the calibration threshold (`< 3` samples) or when estimates are
+  inferred/cold-start, the selector falls back deterministically to the
+  conservative profile constants (`max(evidence_derived, configured)`).
+- Live switch-cost artifacts retain `oscillation_telemetry` alongside
+  invocations, four-arm comparisons, and oscillation alarms.
+
+The charged term is normalized inside the existing checked cost-per-accepted-task
+objective as
+`ceil(applied switch cost × 10,000 / candidate posterior-quality basis points)`.
+Malformed values, zero-quality normalization, intermediate or result overflow,
+and total-score overflow fail closed. Serialized selection evidence records the
+previous choice, each candidate's typed transition, configured fallback prior,
+applied switch cost, charged switch term, and checked total score.
 
 ### Platform boundary
 

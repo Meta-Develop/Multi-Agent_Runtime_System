@@ -22,15 +22,23 @@ The current implementation covers a local-first command-line slice:
 - `mars repo map` prints a read-only repository file map with coarse file
   categories and Git status while excluding runtime-only `.mars` output and
   local `.agents/temp`, `.agents/storage`, and `.agents/live` coordination data.
-- `mars repo map --semantic` builds a parser-backed Rust semantic map for modules, symbols, impls, imports, public re-exports, module declarations, import dependencies, and parse errors.
+- `mars repo map --semantic` builds a bounded, parser-backed semantic map for
+  **Rust** (`.rs`), **Python** (`.py`, `.pyi`), **TypeScript/JavaScript**
+  (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, including regex literals, JSX
+  text in `.tsx`/`.jsx`, and UTF-8-safe string/template escapes), and **Go**
+  (`.go`, including UTF-8-safe string/rune escapes), covering modules/packages,
+  symbols (functions, classes/structs, methods with receivers,
+  interfaces/traits, type aliases, enums, exported consts/vars), impls, imports,
+  re-exports, import dependencies, and typed parse/read/unsupported errors while
+  enforcing no-follow and file/total byte limits.
 - `mars repo map --allow-incomplete` (not with `--semantic`) still prints the
   map when an ordinary repository directory cannot be opened or listed because
   of a permission error: the directory itself is listed, its contents are
   omitted, and the result reports `complete: false` with one
   `permission_denied` warning per unreadable directory. The default map and
   every cleanliness, containment and admission check stay strict.
-- `mars repo query symbol <name>` and `mars repo query path <path>` search the semantic Rust map.
-- `mars repo query risk --path <path> --json` reports touched symbols, dependency impacts, and impacted files for changed Rust paths.
+- `mars repo query symbol <name>` and `mars repo query path <path>` search the semantic map across all adapted languages (Rust, Python, TypeScript/JavaScript, and Go).
+- `mars repo query risk --path <path> --json` reports touched symbols, dependency impacts, and impacted files for changed paths across adapted languages (and surfaces typed `unsupported` errors for unadapted languages).
 - `mars coord preview/claim/status/release/release-agent` provides standalone
   repo-local semantic intent coordination for paths, modules, and symbols
   without automatic task planning.
@@ -446,7 +454,12 @@ tombstone.
 Hard path claims remain the write boundary. Semantic intents sit earlier in the
 workflow as a planning and coordination layer: blocking conflicts can prevent an
 intent from being claimed, while advisory conflicts can warn about likely
-overlap without reserving files. MVP semantic analysis is Rust-only.
+overlap without reserving files. Built-in semantic analysis and strictly
+language-aware symbol-level merge conflict classification cover Rust, Python,
+TypeScript/JavaScript, and Go (so language-specific syntax such as Rust
+`#[...]` attributes, TypeScript `#private` fields, and Go `return "..."`
+statements are never misclassified as `ImportOnly`, while unadapted source
+languages emit typed `unsupported` diagnostics rather than failing the scan).
 
 ```bash
 mars coord preview agent-a --path crates/mars/src/lib.rs --symbol WorktreeManager --repo . --json

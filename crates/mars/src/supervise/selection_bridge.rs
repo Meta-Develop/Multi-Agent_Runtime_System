@@ -1843,6 +1843,9 @@ fn initialize_supervisor_selection_with_task_binding(
                 Some(&routing_features),
                 frozen_policy.as_ref(),
             )?;
+            if let Some(history) = history {
+                seed_live_switch_cost_from_outcome_history(history);
+            }
             if let Some(task) = assignment_shapes.role_profile(plan, role)? {
                 input.task = task;
                 input.outcomes = history
@@ -2822,6 +2825,9 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
         // because the live scope below re-forbids what is not eligible.
         let previously_closed = closed_accounts_with_open_sibling(&input.pools, |_, _| true);
         release_closed_account_forbids(&mut input, &previously_closed);
+        if let Some(history) = state.history.as_ref() {
+            seed_live_switch_cost_from_outcome_history(history);
+        }
         if let Some(assignment_id) = assignment_id {
             state.assignment_shapes.bind_input_with_parent(
                 assignment_id,
@@ -5750,6 +5756,9 @@ fn selection_input_for_role_with_assessment(
         debug_override,
         history,
     } = args;
+    if let Some(history) = history {
+        seed_live_switch_cost_from_outcome_history(history);
+    }
     let priors = selector_priors_with_terminal_worker_economics()?;
     let task = task_profile_with_assessment(role, assessment, final_features, frozen)?;
     let outcomes = history
@@ -10019,6 +10028,7 @@ struct LiveSwitchCostSession {
     config: SupervisorRouterConfig,
     model: SwitchCostModel,
     invocations: Vec<InvocationRecord>,
+    authenticated_calibration: super::outcome_history::AuthenticatedTransitionCalibration,
     trajectory: Vec<String>,
     comparison: Option<EscalationComparison>,
     alarms: Vec<OscillationAlarmEvent>,
@@ -10030,6 +10040,8 @@ impl Default for LiveSwitchCostSession {
             config: SupervisorRouterConfig::default(),
             model: SwitchCostModel::new(),
             invocations: Vec::new(),
+            authenticated_calibration:
+                super::outcome_history::AuthenticatedTransitionCalibration::default(),
             trajectory: Vec::new(),
             comparison: None,
             alarms: Vec::new(),
@@ -10040,9 +10052,27 @@ impl Default for LiveSwitchCostSession {
 impl LiveSwitchCostSession {
     fn apply_config(&mut self, config: SupervisorRouterConfig) {
         self.config = config;
-        self.model = self.model.clone().with_hysteresis(SwitchHysteresis {
+        self.rebuild_model();
+    }
+
+    fn set_authenticated_calibration(
+        &mut self,
+        calibration: super::outcome_history::AuthenticatedTransitionCalibration,
+    ) {
+        self.authenticated_calibration = calibration;
+        self.rebuild_model();
+    }
+
+    fn rebuild_model(&mut self) {
+        self.model = SwitchCostModel::new().with_hysteresis(SwitchHysteresis {
             margin_bp: self.config.hysteresis_margin_bp,
         });
+        for sample in &self.authenticated_calibration.samples {
+            if let Ok(cost) = i64::try_from(sample.observed_cost_microunits) {
+                self.model.observe(sample.class, 0, 0, cost, 0);
+            }
+        }
+        self.model.observe_invocations(&self.invocations);
     }
 
     fn observe_record(&mut self, record: InvocationRecord) -> Result<()> {
@@ -10052,10 +10082,7 @@ impl LiveSwitchCostSession {
         self.invocations.push(record);
         // Refit the full history once; appending a row must not count every
         // previous observation again.
-        self.model = SwitchCostModel::new().with_hysteresis(SwitchHysteresis {
-            margin_bp: self.config.hysteresis_margin_bp,
-        });
-        self.model.observe_invocations(&self.invocations);
+        self.rebuild_model();
         Ok(())
     }
 
@@ -10099,6 +10126,10 @@ impl LiveSwitchCostSession {
             invocations: self.invocations.clone(),
             router_comparison: self.comparison.clone(),
             oscillation_alarms: self.alarms.clone(),
+            oscillation_telemetry: self
+                .authenticated_calibration
+                .has_measured_samples()
+                .then(|| self.authenticated_calibration.telemetry.clone()),
         }
     }
 }
@@ -10119,10 +10150,18 @@ pub(super) struct LiveSwitchCostArtifact {
     pub invocations: Vec<InvocationRecord>,
     pub router_comparison: Option<EscalationComparison>,
     pub oscillation_alarms: Vec<OscillationAlarmEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oscillation_telemetry: Option<super::outcome_history::AuthenticatedOscillationTelemetry>,
 }
 
 fn with_live_switch_cost_session<T>(op: impl FnOnce(&mut LiveSwitchCostSession) -> T) -> T {
     LIVE_SWITCH_COST_SESSION.with(|slot| op(&mut slot.borrow_mut()))
+}
+
+pub(super) fn seed_live_switch_cost_from_outcome_history(history: &FrozenOutcomeHistory) {
+    with_live_switch_cost_session(|session| {
+        session.set_authenticated_calibration(history.transition_calibration().clone());
+    });
 }
 
 pub(crate) fn bind_live_router_config(config: SupervisorRouterConfig) {
@@ -10163,6 +10202,7 @@ fn write_live_switch_cost_evidence(writer: &mut crate::artifacts::ArtifactRunWri
     if snapshot.invocations.is_empty()
         && snapshot.router_comparison.is_none()
         && snapshot.oscillation_alarms.is_empty()
+        && snapshot.oscillation_telemetry.is_none()
     {
         return Ok(());
     }
@@ -12465,17 +12505,20 @@ pub(super) mod tests {
             .find(|row| row.model == "gpt-5.6-sol")
             .context("bundled Sol prior")?;
 
-        for (model, capability, eligible, expected_error) in [
+        for (model, capability_entry, expected_error) in [
             (
                 "synthetic-weak-researcher",
-                ModelCapabilityClass::WeakMechanical,
-                true,
+                Some((ModelCapabilityClass::WeakMechanical, true)),
                 "below the Researcher planning floor",
             ),
             (
                 "synthetic-ineligible-researcher",
-                ModelCapabilityClass::CriticalJudgment,
-                false,
+                Some((ModelCapabilityClass::CriticalJudgment, false)),
+                "failed closed for role 'researcher'",
+            ),
+            (
+                "synthetic-unclassified-researcher",
+                None,
                 "lost its trusted capability evidence",
             ),
         ] {
@@ -12484,6 +12527,16 @@ pub(super) mod tests {
             prior.observed_on = base.published_on.clone();
             prior.source_id = "test-researcher-pre-seal-floor".to_string();
             prior.prior_scope = "synthetic prior for pre-seal capability check test".to_string();
+            let capability_models = capability_entry
+                .map(|(capability, eligible)| ModelCapabilityEvidence {
+                    model: model.to_string(),
+                    capability,
+                    eligible,
+                    evidence: "synthetic test capability fixture".to_string(),
+                    as_of: base.published_on.clone(),
+                })
+                .into_iter()
+                .collect();
             let snapshot = OperatorPriorSnapshot {
                 schema_version: 1,
                 dataset_id: "test-researcher-pre-seal".to_string(),
@@ -12495,13 +12548,7 @@ pub(super) mod tests {
                     id: "test-researcher-pre-seal-capability".to_string(),
                     version: 1,
                     source: "synthetic test capability fixture".to_string(),
-                    models: vec![ModelCapabilityEvidence {
-                        model: model.to_string(),
-                        capability,
-                        eligible,
-                        evidence: "synthetic test capability fixture".to_string(),
-                        as_of: base.published_on.clone(),
-                    }],
+                    models: capability_models,
                 },
             };
             let _priors = bind_test_operator_prior_snapshot(&snapshot)?;
@@ -27790,6 +27837,66 @@ pub(super) mod tests {
                 Some(explicit_effort.as_str())
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn live_switch_cost_session_calibrates_from_authenticated_outcome_history() -> Result<()> {
+        reset_live_switch_cost_session();
+        let make_sample = |from: &str, to: &str, cost: u64| {
+            super::outcome_history::AuthenticatedTransitionSample {
+                class: TransitionClass::ModelChangeSameRuntime,
+                from_candidate: CandidateKey {
+                    account_id: None,
+                    runtime: "codex".to_string(),
+                    model: from.to_string(),
+                    effort: selection::ReasoningEffort::High,
+                },
+                to_candidate: CandidateKey {
+                    account_id: None,
+                    runtime: "codex".to_string(),
+                    model: to.to_string(),
+                    effort: selection::ReasoningEffort::High,
+                },
+                observed_cost_microunits: cost,
+            }
+        };
+        let calibration = super::outcome_history::AuthenticatedTransitionCalibration {
+            samples: vec![
+                make_sample("gpt-5.6-sol", "gpt-5.6-luna", 3_000),
+                make_sample("gpt-5.6-luna", "gpt-5.6-sol", 3_500),
+                make_sample("gpt-5.6-sol", "gpt-5.6-luna", 2_500),
+            ],
+            telemetry: super::outcome_history::AuthenticatedOscillationTelemetry {
+                calibration_threshold: selection::MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES,
+                observed_attempts: 4,
+                transition_count: 3,
+                switch_count: 3,
+                oscillation_count: 2,
+                model_change_samples: 3,
+                runtime_change_samples: 0,
+                fitted_model_change_microunits: Some(3_000),
+                fitted_runtime_change_microunits: None,
+            },
+        };
+        with_live_switch_cost_session(|session| {
+            session.set_authenticated_calibration(calibration);
+        });
+        let estimate = live_fitted_switch_estimate(TransitionClass::ModelChangeSameRuntime);
+        assert_eq!(
+            estimate.status,
+            crate::optimizer::switch_cost::SwitchEvidenceStatus::Measured
+        );
+        assert_eq!(estimate.sample_count, 3);
+        assert_eq!(estimate.total_cost_micros, 3_000);
+
+        let artifact = live_switch_cost_artifact();
+        let telemetry = artifact
+            .oscillation_telemetry
+            .expect("oscillation telemetry retained on live artifact");
+        assert_eq!(telemetry.oscillation_count, 2);
+        assert_eq!(telemetry.fitted_model_change_microunits, Some(3_000));
+        reset_live_switch_cost_session();
         Ok(())
     }
 }

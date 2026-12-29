@@ -249,6 +249,7 @@ fn outcome_history_and_replay_bind_exact_assignment_shape() -> anyhow::Result<()
         environment_cost_microunits: 0,
         environment_failures: Vec::new(),
         fixed_cause_relaunch: None,
+        amplification: None,
     };
     for (shape, expected) in [
         (None, 0),
@@ -709,6 +710,7 @@ fn loaded_policy_observed_ledger_without_class_fit_applies_review_tradeoffs() ->
         environment_cost_microunits: 0,
         environment_failures: Vec::new(),
         fixed_cause_relaunch: None,
+        amplification: None,
     });
     let mut profile = crate::objective_profile::default_objective_profile();
     profile.id = "review-sensitive-observed-ledger-loaded-v1".to_string();
@@ -3313,6 +3315,7 @@ fn judgment_fallback_below_xhigh_remains_ineligible_despite_prior_declaration() 
         environment_cost_microunits: 0,
         environment_failures: Vec::new(),
         fixed_cause_relaunch: None,
+        amplification: None,
     });
 
     let decision = select(&input).expect("low judgment fallback decision");
@@ -3578,6 +3581,7 @@ fn accepted_task_cost_ledger_includes_every_cost_class() {
         environment_cost_microunits: 5,
         environment_failures: Vec::new(),
         fixed_cause_relaunch: None,
+        amplification: None,
     });
     let decision = select(&input).expect("ledger selection");
     let ledger = &decision
@@ -3963,6 +3967,7 @@ fn conflicting_duplicate_outcome_attempt_ids_fail_independent_of_order() {
         environment_cost_microunits: 0,
         environment_failures: Vec::new(),
         fixed_cause_relaunch: None,
+        amplification: None,
     };
     let mut rejected = accepted.clone();
     rejected.result = OutcomeResult::Rejected;
@@ -5070,6 +5075,7 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
             environment_cost_microunits: 0,
             environment_failures: Vec::new(),
             fixed_cause_relaunch: None,
+            amplification: None,
         });
     }
     let learned_dec = select(&learned_input).expect("posterior learned selection");
@@ -5114,6 +5120,7 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
             environment_cost_microunits: 0,
             environment_failures: Vec::new(),
             fixed_cause_relaunch: None,
+            amplification: None,
         });
     }
     base_dilution_input.outcomes.push(OutcomeRecord {
@@ -5132,6 +5139,7 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
         environment_cost_microunits: 0,
         environment_failures: Vec::new(),
         fixed_cause_relaunch: None,
+        amplification: None,
     });
     let base_dilution_dec = select(&base_dilution_input).expect("base dilution selection");
     let base_trait_cost = base_dilution_dec
@@ -5161,6 +5169,7 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
             environment_cost_microunits: 0,
             environment_failures: Vec::new(),
             fixed_cause_relaunch: None,
+            amplification: None,
         });
     }
     let diluted_dec = select(&diluted_check_input).expect("unclassified rejection check");
@@ -5787,6 +5796,7 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
             environment_cost_microunits: 0,
             environment_failures: Vec::new(),
             fixed_cause_relaunch: None,
+            amplification: None,
         });
     }
     let d5 = select(&impl_in).unwrap();
@@ -7730,6 +7740,7 @@ fn legacy_outcomes_still_count_for_multi_account_candidates() -> anyhow::Result<
         environment_cost_microunits: 0,
         environment_failures: Vec::new(),
         fixed_cause_relaunch: None,
+        amplification: None,
     };
     let account = |id: &str| CandidateKey {
         account_id: Some(id.to_string()),
@@ -8334,6 +8345,7 @@ fn expiring_quota_preserves_quality_gates_and_penalties_in_both_scoring_paths() 
         environment_cost_microunits: 0,
         environment_failures: Vec::new(),
         fixed_cause_relaunch: None,
+        amplification: None,
     });
 
     let mut on_pace = input.clone();
@@ -8466,5 +8478,205 @@ fn expiring_subscription_upgrades_routine_task_from_cheaper_metered_pool() -> an
         assert_eq!(metered.expiring_quota_burndown_discount_microunits, 0);
         assert!(best.total_score_microunits * 2 < metered.total_score_microunits);
     }
+    Ok(())
+}
+
+#[test]
+fn amplification_telemetry_penalizes_high_amplification_candidate_and_fails_closed_when_invalid(
+) -> Result<(), SelectionError> {
+    let mut input = base_input();
+    let cheap_planner = CandidateKey {
+        account_id: None,
+        runtime: "codex".to_string(),
+        model: "gpt-5.6-luna".to_string(),
+        effort: ReasoningEffort::High,
+    };
+    let clean_planner = CandidateKey {
+        account_id: None,
+        runtime: "codex".to_string(),
+        model: "gpt-5.6-sol".to_string(),
+        effort: ReasoningEffort::High,
+    };
+
+    // Without amplification telemetry, establish baseline ranking.
+    let baseline = select(&input)?;
+    let baseline_luna = baseline
+        .candidate_set
+        .iter()
+        .find(|entry| entry.candidate == cheap_planner)
+        .and_then(|entry| entry.score.as_ref())
+        .expect("baseline luna score")
+        .total_score_microunits;
+
+    // Bind authenticated historical attempts with heavy downstream worker amplification,
+    // retries, churn, and conflicts onto `gpt-5.6-luna`, and clean low-amplification
+    // telemetry onto `gpt-5.6-sol`.
+    input.outcomes.push(OutcomeRecord {
+        pricing: Vec::new(),
+        attempt_id: "amp-high-1".to_string(),
+        task: input.task.clone(),
+        assignment_shape_identity: None,
+        candidate: cheap_planner.clone(),
+        result: OutcomeResult::Accepted,
+        failure_class: None,
+        quality_failure_mode: None,
+        execution_cost_microunits: 10_000,
+        review_cost_microunits: 5_000,
+        rework_cost_microunits: 0,
+        rereview_cost_microunits: 0,
+        environment_cost_microunits: 0,
+        environment_failures: Vec::new(),
+        fixed_cause_relaunch: None,
+        amplification: Some(
+            PlannerAmplificationTelemetry::from_observed(
+                1_000,
+                9_000,
+                250_000,
+                2,
+                2,
+                1,
+                Some(OutcomeResult::Accepted),
+            )
+            .expect("valid high amplification"),
+        ),
+    });
+    input.outcomes.push(OutcomeRecord {
+        pricing: Vec::new(),
+        attempt_id: "amp-clean-1".to_string(),
+        task: input.task.clone(),
+        assignment_shape_identity: None,
+        candidate: clean_planner.clone(),
+        result: OutcomeResult::Accepted,
+        failure_class: None,
+        quality_failure_mode: None,
+        execution_cost_microunits: 10_000,
+        review_cost_microunits: 5_000,
+        rework_cost_microunits: 0,
+        rereview_cost_microunits: 0,
+        environment_cost_microunits: 0,
+        environment_failures: Vec::new(),
+        fixed_cause_relaunch: None,
+        amplification: Some(
+            PlannerAmplificationTelemetry::from_observed(
+                2_000,
+                2_000,
+                10_000,
+                0,
+                0,
+                0,
+                Some(OutcomeResult::Accepted),
+            )
+            .expect("valid clean amplification"),
+        ),
+    });
+
+    let feedback = select(&input)?;
+    let luna_eval = feedback
+        .candidate_set
+        .iter()
+        .find(|entry| entry.candidate == cheap_planner)
+        .expect("luna evaluation");
+    let sol_eval = feedback
+        .candidate_set
+        .iter()
+        .find(|entry| entry.candidate == clean_planner)
+        .expect("sol evaluation");
+    assert_eq!(luna_eval.ledger.amplification_samples, 1);
+    assert_eq!(luna_eval.ledger.mean_amplification_ratio_bp, Some(90_000));
+    assert_eq!(sol_eval.ledger.mean_amplification_ratio_bp, Some(10_000));
+    let luna_score = luna_eval.score.as_ref().expect("luna score");
+    let sol_score = sol_eval.score.as_ref().expect("sol score");
+    assert!(
+        luna_score.downstream_amplification_cost_microunits
+            > sol_score.downstream_amplification_cost_microunits
+    );
+    assert!(luna_score.total_score_microunits > baseline_luna);
+    assert!(sol_score.total_score_microunits < luna_score.total_score_microunits);
+
+    // Mismatched amplification parent_review_outcome must fail closed.
+    let mut bad_review = input.clone();
+    bad_review.outcomes[0]
+        .amplification
+        .as_mut()
+        .expect("amp")
+        .parent_review_outcome = Some(OutcomeResult::Rejected);
+    assert!(select(&bad_review).is_err());
+
+    // Tampered amplification_ratio_bp must fail closed.
+    let mut bad_ratio = input.clone();
+    bad_ratio.outcomes[0]
+        .amplification
+        .as_mut()
+        .expect("amp")
+        .amplification_ratio_bp = 123;
+    assert!(select(&bad_ratio).is_err());
+    Ok(())
+}
+
+#[test]
+fn measured_switch_calibration_replaces_fixed_constants_at_threshold_and_falls_back_below(
+) -> Result<(), SelectionError> {
+    let input = codex_model_switch_input(10_000);
+    let switch = CandidateKey {
+        account_id: None,
+        runtime: "codex".to_string(),
+        model: "gpt-5.6-luna".to_string(),
+        effort: ReasoningEffort::High,
+    };
+
+    // Below MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES (2 < 3): must fall back to
+    // conservative default constant (10_000) even when measured samples average 2_000.
+    let mut below_model = crate::optimizer::switch_cost::SwitchCostModel::new();
+    for _ in 0..(MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES - 1) {
+        below_model.observe(TransitionClass::ModelChangeSameRuntime, 0, 0, 2_000, 0);
+    }
+    let below_est = below_model.estimate(TransitionClass::ModelChangeSameRuntime);
+    assert_eq!(
+        below_est.sample_count,
+        MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES - 1
+    );
+    let below_decision = select_with_switch_cost_estimates(
+        &input,
+        &[CandidateSwitchCostEvidence {
+            candidate: switch.clone(),
+            estimate: below_est,
+        }],
+    )?;
+    let below_score = below_decision
+        .candidate_set
+        .iter()
+        .find(|entry| entry.candidate == switch)
+        .and_then(|entry| entry.score.as_ref())
+        .expect("below threshold score");
+    assert_eq!(below_score.configured_switch_cost_microunits, 10_000);
+    assert_eq!(below_score.applied_switch_cost_microunits, 10_000);
+
+    // At/above MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES (3 >= 3): fitted measured cost
+    // (2_000) calibrates and replaces the fixed 10_000 inferred constant.
+    let mut calibrated_model = crate::optimizer::switch_cost::SwitchCostModel::new();
+    for _ in 0..MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES {
+        calibrated_model.observe(TransitionClass::ModelChangeSameRuntime, 0, 0, 2_000, 0);
+    }
+    let calibrated_est = calibrated_model.estimate(TransitionClass::ModelChangeSameRuntime);
+    assert_eq!(
+        calibrated_est.sample_count,
+        MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES
+    );
+    let calibrated_decision = select_with_switch_cost_estimates(
+        &input,
+        &[CandidateSwitchCostEvidence {
+            candidate: switch.clone(),
+            estimate: calibrated_est,
+        }],
+    )?;
+    let calibrated_score = calibrated_decision
+        .candidate_set
+        .iter()
+        .find(|entry| entry.candidate == switch)
+        .and_then(|entry| entry.score.as_ref())
+        .expect("calibrated score");
+    assert_eq!(calibrated_score.configured_switch_cost_microunits, 10_000);
+    assert_eq!(calibrated_score.applied_switch_cost_microunits, 2_000);
+    assert!(calibrated_score.switch_cost_microunits < below_score.switch_cost_microunits);
     Ok(())
 }
