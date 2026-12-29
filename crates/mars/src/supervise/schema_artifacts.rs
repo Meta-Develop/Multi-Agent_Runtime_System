@@ -53,6 +53,18 @@ pub(super) fn write_plan_snapshot(
         assignment_metadata,
         plan_metadata,
     )?;
+    if plan_metadata.contract_first.is_some() {
+        write_schema(
+            writer,
+            Path::new("schemas/contract-first-v1.schema.json"),
+            contract_first_schema_value(),
+        )?;
+        write_schema(
+            writer,
+            Path::new("schemas/contract-freeze-v1.schema.json"),
+            contract_freeze_schema_value(),
+        )?;
+    }
     if plan_metadata.operator_pricing.is_some() {
         write_schema(
             writer,
@@ -68,6 +80,95 @@ pub(super) fn write_plan_snapshot(
         ArtifactFileDisposition::PrivateEvidence,
     )
     .with_context(|| format!("failed to write plan snapshot {}", relative.display()))
+}
+
+fn contract_first_schema_value() -> Value {
+    let argv = json!({
+        "type": "array", "minItems": 1, "maxItems": 64,
+        "prefixItems": [{"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "\\S"}],
+        "items": {"type": "string", "maxLength": 4096},
+    });
+    let checks = json!({"type": "array", "minItems": 1, "maxItems": 16, "items": argv});
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/contract-first-v1.schema.json",
+        "title": "Contract-first plan section",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["contract_wave", "parallel_impl_wave", "frozen_contract_paths", "contract_checks"],
+        "properties": {
+            "contract_wave": identifier_schema_value(),
+            "parallel_impl_wave": {
+                "type": "object", "minProperties": 2,
+                "propertyNames": identifier_schema_value(),
+                "additionalProperties": checks,
+            },
+            "frozen_contract_paths": {
+                "type": "array", "minItems": 1, "uniqueItems": true,
+                "items": repository_relative_path_schema_value(),
+            },
+            "contract_checks": checks,
+            "discover_semantic_contracts": {"type": "boolean", "default": false},
+        },
+    })
+}
+
+fn contract_freeze_schema_value() -> Value {
+    let oid = json!({"type": "string", "pattern": "^[0-9a-f]{40}$"});
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/contract-freeze-v1.schema.json",
+        "title": "Authenticated contract freeze receipt",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "version", "assignment_id", "primary_head", "source_base", "frozen_base",
+            "candidate_tree", "candidate_binding", "frozen_contract_paths",
+        ],
+        "properties": {
+            "version": {"const": 1},
+            "assignment_id": identifier_schema_value(),
+            "primary_head": oid,
+            "source_base": oid,
+            "frozen_base": oid,
+            "candidate_tree": oid,
+            "candidate_binding": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["version", "agent_id", "primary_head", "agent_head", "merge_base", "diff_oid"],
+                "properties": {
+                    "version": {"const": 1},
+                    "agent_id": identifier_schema_value(),
+                    "primary_head": oid,
+                    "agent_head": oid,
+                    "merge_base": {"anyOf": [oid, {"type": "null"}]},
+                    "diff_oid": oid,
+                }
+            },
+            "frozen_contract_paths": {
+                "type": "array", "minItems": 1, "uniqueItems": true,
+                "items": repository_relative_path_schema_value(),
+            }
+        },
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn contract_first_schema_artifacts_match() -> Result<()> {
+    for (schema, checked_in) in [
+        (
+            contract_first_schema_value(),
+            include_str!("../../../../schemas/contract-first-v1.schema.json"),
+        ),
+        (
+            contract_freeze_schema_value(),
+            include_str!("../../../../schemas/contract-freeze-v1.schema.json"),
+        ),
+    ] {
+        assert_eq!(schema, serde_json::from_str::<Value>(checked_in)?);
+    }
+    Ok(())
 }
 
 pub(super) fn operator_pricing_plan_schema_value() -> serde_json::Value {
@@ -142,6 +243,22 @@ pub(super) fn write_orchestrator_schema(
     relative: &Path,
 ) -> Result<()> {
     write_schema(writer, relative, orchestrator_report_schema_value())
+}
+
+pub(super) fn write_exploration_auditor_schemas(writer: &mut ArtifactRunWriter) -> Result<()> {
+    let mut schema = auditor_report_schema_value();
+    schema["properties"]["commands_run"]["items"]["properties"]["cwd"] =
+        json!({"type": "string", "minLength": 1});
+    write_schema(
+        writer,
+        Path::new("schemas/shard-auditor-report.schema.json"),
+        schema.clone(),
+    )?;
+    write_schema(
+        writer,
+        Path::new("schemas/shard-auditor-report.codex-output.schema.json"),
+        codex_response_format_schema(schema)?,
+    )
 }
 
 pub(super) fn write_researcher_schemas(writer: &mut ArtifactRunWriter) -> Result<()> {
@@ -742,6 +859,57 @@ fn supervisor_report_required_fields() -> Vec<&'static str> {
     ]
 }
 
+pub(super) fn validate_shard_findings(contents: Option<&[u8]>) -> Result<()> {
+    let report: Value = serde_json::from_slice(contents.context("missing shard report")?)
+        .context("shard report must be a single JSON object")?;
+    let findings = report
+        .get("findings")
+        .context("shard report omitted findings")?;
+    let schema = json!({"type": "array", "items": finding_schema_value()});
+    let id = "urn:mars:shard-findings";
+    let mut compiler = boon::Compiler::new();
+    compiler.set_default_draft(boon::Draft::V2020_12);
+    compiler
+        .add_resource(id, schema)
+        .map_err(|error| anyhow!("invalid shard findings schema: {error}"))?;
+    let mut schemas = boon::Schemas::new();
+    let index = compiler
+        .compile(id, &mut schemas)
+        .map_err(|error| anyhow!("cannot compile shard findings schema: {error}"))?;
+    schemas
+        .validate(findings, index)
+        .map_err(|_| anyhow!("shard findings must match the typed findings schema"))
+}
+
+fn shard_coverage_schema_value() -> serde_json::Value {
+    json!({
+        "type": "object", "additionalProperties": false,
+        "required": ["manifest_sha256", "snapshot_oid", "complete", "shards", "findings"],
+        "properties": {
+            "manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "snapshot_oid": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+            "complete": {"type": "boolean"},
+            "shards": {"type": "array", "minItems": 1, "maxItems": 128, "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["id", "paths", "status"],
+                "properties": {
+                    "id": {"type": "string", "pattern": "^exploration-shard-[0-9a-f]{24}$"},
+                    "paths": {"type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true,
+                        "items": safe_published_path_schema_value()},
+                    "status": {"enum": ["unexecuted", "incomplete", "rejected", "accepted"]}
+                }
+            }},
+            "findings": {"type": "array", "uniqueItems": true, "items": finding_schema_value()}
+        },
+        "if": {"properties": {"complete": {"const": true}}},
+        "then": {"properties": {"shards": {"items": {"properties": {"status": {"const": "accepted"}}}}}},
+        "else": {"properties": {
+            "findings": {"maxItems": 0},
+            "shards": {"contains": {"properties": {"status": {"enum": ["unexecuted", "incomplete", "rejected"]}}}}
+        }}
+    })
+}
+
 fn supervisor_report_properties_value(run_lifecycle: &str) -> serde_json::Value {
     merge_schema_property_groups([
         json!({
@@ -759,6 +927,7 @@ fn supervisor_report_properties_value(run_lifecycle: &str) -> serde_json::Value 
           "status": review_status_schema_value(),
           "run_lifecycle": {"const": run_lifecycle},
           "evidence_only_reaudit": evidence_only_reaudit_schema_value(),
+          "shard_coverage": shard_coverage_schema_value(),
           "primary_base_snapshot": {
               "type": "object",
               "additionalProperties": false,
@@ -865,6 +1034,10 @@ fn supervisor_report_outcome_constraints() -> Vec<serde_json::Value> {
         json!({
             "if": environment_failure_source_schema_with_recovery(true),
             "then": failed_environment_outcome_schema_value()
+        }),
+        json!({
+            "if": {"required": ["shard_coverage"], "properties": {"shard_coverage": {"properties": {"complete": {"const": false}}}}},
+            "then": {"properties": {"success": {"const": false}, "publishable": {"const": false}}}
         }),
     ]
 }
@@ -1677,6 +1850,7 @@ fn runtime_pool_state_schema_value() -> serde_json::Value {
             "entitlement_remaining_units": {"type": "integer", "minimum": 0},
             "pool_pressure_basis_points": {"type": "integer", "minimum": 0, "maximum": 10000},
             "reset_remaining_basis_points": {"type": ["integer", "null"], "minimum": 0, "maximum": 10000},
+            "expected_burn_before_reset_basis_points": {"type": ["integer", "null"], "minimum": 0, "maximum": 10000},
             "observed_consumption_units": {"type": "integer", "minimum": 0},
             "marginal_cost_microunits": {"type": "integer", "minimum": 0},
             "exhausted": {"type": "boolean"},
@@ -2542,8 +2716,7 @@ fn supervisor_final_orchestrator_report_schema_value() -> serde_json::Value {
         supervisor_final_worker_report_schema_value(),
         supervisor_final_decomposition_completion_object_schema_value(),
     );
-    schema["properties"]["role"] =
-        json!({"type": "string", "enum": ["child_orchestrator", "worker", "researcher"]});
+    schema["properties"]["role"] = json!({"type": "string", "enum": ["child_orchestrator", "worker", "researcher", "auditor"]});
     schema
 }
 
@@ -5264,6 +5437,7 @@ pub(super) fn read_marked_supervisor_report(
         bail!("authenticated supervisor final report has a foreign run identity");
     }
     super::target_containment::verify_researcher_inputs(&reader, &report)?;
+    super::sharded_exploration::verify_completed_coverage(repo, &reader, &report)?;
     Ok(report)
 }
 

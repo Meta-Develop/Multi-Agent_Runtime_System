@@ -27,6 +27,9 @@ use coding_agent_manager_core::account_usage::{
     AccountUsageLedger, GoverningWindow, UnitTotal,
 };
 use coding_agent_manager_core::quota_cache::{self, ObservedQuotaCache};
+use coding_agent_manager_core::reset_override::{
+    ManualResetOverride, ResetOverrideSource, ResetOverrideStore,
+};
 
 use crate::account_authority::{ObservationOutcome, ObserveCategory, StoredAccountRegistry};
 use crate::error::{Error, Result};
@@ -67,6 +70,31 @@ impl From<AccountEligibility> for AccountEligibilityWire {
     }
 }
 
+/// A manual quota reset announcement, with RFC 3339 timestamps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualResetOverrideWire {
+    pub provider_id: String,
+    pub account_id: Option<String>,
+    pub resets_at: String,
+    pub created_at: String,
+    pub source: ResetOverrideSource,
+    pub note: Option<String>,
+}
+
+impl From<ManualResetOverride> for ManualResetOverrideWire {
+    fn from(entry: ManualResetOverride) -> Self {
+        Self {
+            provider_id: entry.provider_id,
+            account_id: entry.account_id,
+            resets_at: entry.resets_at,
+            created_at: entry.created_at,
+            source: entry.source,
+            note: entry.note,
+        }
+    }
+}
+
 /// One registered account with its rank and verified usage.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +112,11 @@ pub struct RankedAccountUsage {
     /// The account selected for the next app-owned launch.
     pub is_selected: bool,
     pub throttled_until: Option<String>,
+    pub effective_resets_at: Option<String>,
+    pub manual_reset_override: Option<ManualResetOverrideWire>,
+    pub learned_burn_rate_per_hour: Option<f64>,
+    pub burn_rate_samples: u32,
+    pub burn_down_boost: f64,
     /// Verified, non-expired snapshots only; empty means "no signal".
     pub quota: Vec<QuotaSnapshot>,
     /// The latest refresh probe for this account failed (set only by refresh).
@@ -108,6 +141,8 @@ pub struct ProviderAccountUsage {
     pub totals_by_unit: Vec<UnitTotal>,
     /// Every account's exhaustion warnings, most urgent accounts first.
     pub warnings: Vec<ExhaustionWarning>,
+    pub provider_reset_override: Option<ManualResetOverrideWire>,
+    pub reset_overrides: Vec<ManualResetOverrideWire>,
 }
 
 /// Application data directory (non-secret documents and the usage ledger).
@@ -133,6 +168,21 @@ pub(crate) fn desktop_usage_cache() -> Arc<ObservedQuotaCache> {
         }
         Err(_) => Arc::new(ObservedQuotaCache::new()),
     }))
+}
+
+pub(crate) fn apply_desktop_reset_overrides(now: OffsetDateTime) -> Result<ResetOverrideStore> {
+    let overrides = ResetOverrideStore::load(&data_dir()?)?;
+    apply_shared_reset_overrides(&desktop_usage_cache(), &overrides, now);
+    Ok(overrides)
+}
+
+pub(crate) fn apply_shared_reset_overrides(
+    cache: &ObservedQuotaCache,
+    overrides: &ResetOverrideStore,
+    now: OffsetDateTime,
+) {
+    quota_cache::global_observed_quota_cache().apply_reset_overrides(overrides, now);
+    cache.apply_reset_overrides(overrides, now);
 }
 
 fn live_incarnations(accounts: &[StoredAccountMetadata]) -> Vec<(String, String)> {
@@ -162,17 +212,18 @@ pub(crate) fn absorb_relay_observations(
         if !snapshots.is_empty() {
             desktop.record_all_for_incarnation(provider_id, incarnation, snapshots);
         }
-        if let Some(until) = relay_cache.throttle_until_for_incarnation_at(
+        if let Some(observation) = relay_cache.throttle_observation_for_incarnation_at(
             provider_id,
             &account.id,
             incarnation,
             now,
         ) {
-            desktop.record_throttle_until_for_incarnation(
+            desktop.record_throttle_observation_for_incarnation(
                 provider_id,
                 &account.id,
                 incarnation,
-                until,
+                observation.until,
+                observation.recorded_at,
             );
         }
     }
@@ -208,16 +259,33 @@ pub(crate) fn absorb_relay_for_provider(registry: &StoredAccountRegistry, provid
 /// Seed the relay cache from the persistent desktop cache for every provider
 /// named by the relay's rules (best effort).
 pub(crate) fn seed_relay_for_provider(registry: &StoredAccountRegistry, provider_id: &str) {
+    let overrides = data_dir().and_then(|dir| ResetOverrideStore::load(&dir));
+    seed_relay_for_provider_with(
+        registry,
+        provider_id,
+        desktop_usage_cache().as_ref(),
+        quota_cache::global_observed_quota_cache().as_ref(),
+        overrides.as_ref().ok(),
+        OffsetDateTime::now_utc(),
+    );
+}
+
+fn seed_relay_for_provider_with(
+    registry: &StoredAccountRegistry,
+    provider_id: &str,
+    desktop: &ObservedQuotaCache,
+    relay_cache: &ObservedQuotaCache,
+    overrides: Option<&ResetOverrideStore>,
+    now: OffsetDateTime,
+) {
     let Ok(accounts) = registry.list_complete_accounts(provider_id) else {
         return;
     };
-    seed_relay_cache(
-        desktop_usage_cache().as_ref(),
-        quota_cache::global_observed_quota_cache().as_ref(),
-        provider_id,
-        &accounts,
-        OffsetDateTime::now_utc(),
-    );
+    if let Some(overrides) = overrides {
+        desktop.apply_reset_overrides(overrides, now);
+        relay_cache.apply_reset_overrides(overrides, now);
+    }
+    seed_relay_cache(desktop, relay_cache, provider_id, &accounts, now);
 }
 
 fn parse_rfc3339(value: &str) -> Option<OffsetDateTime> {
@@ -252,7 +320,8 @@ fn candidate_for(
 }
 
 /// Build one provider's usage summary from verified cache contents, merging
-/// durable local consumption/reservations and enforcing per-account limits.
+/// durable local consumption/reservations, manual reset overrides and learned
+/// burn rates, and enforcing per-account limits.
 /// Pure with respect to the registry: callers pass the accounts and policy they read.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn provider_usage_with_accounting(
@@ -262,6 +331,7 @@ pub(crate) fn provider_usage_with_accounting(
     cache: &ObservedQuotaCache,
     usage: &AccountUsageLedger,
     limits_for: &dyn Fn(&StoredAccountMetadata) -> AccountLimits,
+    overrides: &ResetOverrideStore,
     refresh_failed: &[String],
     now: OffsetDateTime,
 ) -> ProviderAccountUsage {
@@ -299,7 +369,16 @@ pub(crate) fn provider_usage_with_accounting(
             &snapshots,
             now,
         );
-        candidates.push(candidate_for(account, governing, throttled).with_limits(&limits));
+        let mut candidate = candidate_for(account, governing, throttled).with_limits(&limits);
+        candidate.manual_resets_at =
+            overrides.effective_manual_reset_at(provider_id, &account.id, now);
+        if let Some(rate) =
+            cache.learned_burn_rate(provider_id, &account.id, candidate.window_label.as_deref())
+        {
+            candidate.learned_burn_rate_per_hour = Some(rate.utilization_per_hour);
+            candidate.burn_rate_samples = rate.sample_count;
+        }
+        candidates.push(candidate);
         quotas.push(snapshots);
     }
 
@@ -320,6 +399,7 @@ pub(crate) fn provider_usage_with_accounting(
             let account = accounts.get(position)?;
             let quota = quotas.get(position).cloned().unwrap_or_default();
             let detail = details.get(position).cloned()?;
+            let candidate = candidates.get(position)?;
             Some(RankedAccountUsage {
                 account_id: account.id.clone(),
                 label: account.label.clone(),
@@ -331,6 +411,13 @@ pub(crate) fn provider_usage_with_accounting(
                     && policy.pinned_account_id.as_deref() == Some(account.id.as_str()),
                 is_selected: account.is_selected,
                 throttled_until: ranked_account.throttled_until.and_then(format_rfc3339),
+                effective_resets_at: ranked_account.resets_at.and_then(format_rfc3339),
+                manual_reset_override: overrides
+                    .effective_manual_override(provider_id, &account.id, now)
+                    .map(Into::into),
+                learned_burn_rate_per_hour: candidate.learned_burn_rate_per_hour,
+                burn_rate_samples: candidate.burn_rate_samples,
+                burn_down_boost: ranked_account.burn_down_boost,
                 quota,
                 refresh_failed: refresh_failed.iter().any(|id| id == &account.id),
                 detail,
@@ -346,6 +433,11 @@ pub(crate) fn provider_usage_with_accounting(
         .flat_map(|row| row.detail.warnings.iter().cloned())
         .collect();
 
+    let reset_overrides: Vec<ManualResetOverrideWire> = overrides
+        .list_active(Some(provider_id), now)
+        .into_iter()
+        .map(Into::into)
+        .collect();
     ProviderAccountUsage {
         provider_id: provider_id.to_owned(),
         selection_mode: policy.mode,
@@ -354,6 +446,11 @@ pub(crate) fn provider_usage_with_accounting(
         accounts: rows,
         totals_by_unit: totals,
         warnings,
+        provider_reset_override: reset_overrides
+            .iter()
+            .find(|entry| entry.account_id.is_none())
+            .cloned(),
+        reset_overrides,
     }
 }
 
@@ -409,6 +506,8 @@ pub(crate) fn list_usage_with(
     let policies = SelectionPolicyStore::load(data_dir)?;
     let usage = AccountUsageLedger::load(&paths::account_usage_path(data_dir), now)?;
     let limits = AccountLimitsStore::load(data_dir)?;
+    let overrides = ResetOverrideStore::load(data_dir)?;
+    cache.apply_reset_overrides(&overrides, now);
     adapters_for(provider_id)?
         .iter()
         .map(|adapter| {
@@ -421,6 +520,7 @@ pub(crate) fn list_usage_with(
                 cache,
                 &usage,
                 &|account| limits_of(&limits, adapter.id(), account),
+                &overrides,
                 &[],
                 now,
             ))
@@ -440,6 +540,8 @@ pub(crate) fn refresh_usage_with(
 ) -> Result<Vec<ProviderAccountUsage>> {
     let policies = SelectionPolicyStore::load(data_dir)?;
     let limits = AccountLimitsStore::load(data_dir)?;
+    let overrides = ResetOverrideStore::load(data_dir)?;
+    cache.apply_reset_overrides(&overrides, OffsetDateTime::now_utc());
     let mut summaries = Vec::new();
     for adapter in adapters_for(provider_id)? {
         let accounts = registry.list_complete_accounts(adapter.id())?;
@@ -481,8 +583,11 @@ pub(crate) fn refresh_usage_with(
         }
         let accounts = registry.list_complete_accounts(adapter.id())?;
         let policy = policies.policy_for(adapter.id());
+        // A reset may have passed, or its announcement may have changed, during the probe.
         let now = OffsetDateTime::now_utc();
         let usage = AccountUsageLedger::load(&paths::account_usage_path(data_dir), now)?;
+        let overrides = ResetOverrideStore::load(data_dir)?;
+        cache.apply_reset_overrides(&overrides, now);
         summaries.push(provider_usage_with_accounting(
             adapter.id(),
             &accounts,
@@ -490,6 +595,7 @@ pub(crate) fn refresh_usage_with(
             cache,
             &usage,
             &|account| limits_of(&limits, adapter.id(), account),
+            &overrides,
             &failed,
             now,
         ));
@@ -604,6 +710,7 @@ pub async fn list_account_usage(provider_id: Option<String>) -> Result<Vec<Provi
         let authority = in_process_authority()?;
         let registry = authority.in_process_registry()?;
         let dir = data_dir()?;
+        apply_desktop_reset_overrides(OffsetDateTime::now_utc())?;
         for adapter in adapters_for(provider_id.as_deref())? {
             absorb_relay_for_provider(registry, adapter.id());
         }
@@ -628,6 +735,7 @@ pub async fn refresh_account_usage(
         let authority = in_process_authority()?;
         let registry = authority.in_process_registry()?;
         let dir = data_dir()?;
+        apply_desktop_reset_overrides(OffsetDateTime::now_utc())?;
         let store = storage::default_store().ok();
         refresh_usage_with(
             registry,
@@ -640,6 +748,115 @@ pub async fn refresh_account_usage(
     })
     .await
     .map_err(|_| worker_failed("refresh account usage"))?
+}
+
+fn active_reset_overrides_with(
+    dir: &Path,
+    provider_id: Option<&str>,
+    now: OffsetDateTime,
+) -> Result<Vec<ManualResetOverrideWire>> {
+    if let Some(id) = provider_id {
+        adapter_for(id)?;
+    }
+    Ok(ResetOverrideStore::load(dir)?
+        .list_active(provider_id, now)
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+
+fn set_reset_override_with(
+    registry: &StoredAccountRegistry,
+    dir: &Path,
+    cache: &ObservedQuotaCache,
+    entry: ManualResetOverride,
+    now: OffsetDateTime,
+) -> Result<ManualResetOverrideWire> {
+    adapter_for(&entry.provider_id)?;
+    if let Some(account_id) = entry.account_id.as_deref() {
+        registry.complete(&entry.provider_id, account_id)?;
+    }
+    let mut overrides = ResetOverrideStore::load(dir)?;
+    // Apply a passed reset before replacing its entry.
+    apply_shared_reset_overrides(cache, &overrides, now);
+    let entry = overrides.set_override(entry, now)?;
+    apply_shared_reset_overrides(cache, &overrides, now);
+    Ok(entry.into())
+}
+
+fn clear_reset_override_with(
+    dir: &Path,
+    cache: &ObservedQuotaCache,
+    provider_id: &str,
+    account_id: Option<&str>,
+    now: OffsetDateTime,
+) -> Result<bool> {
+    adapter_for(provider_id)?;
+    let mut overrides = ResetOverrideStore::load(dir)?;
+    apply_shared_reset_overrides(cache, &overrides, now);
+    overrides.clear_override(provider_id, account_id)
+}
+
+#[tauri::command]
+pub async fn list_reset_overrides(
+    provider_id: Option<String>,
+) -> Result<Vec<ManualResetOverrideWire>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        active_reset_overrides_with(
+            &data_dir()?,
+            provider_id.as_deref(),
+            OffsetDateTime::now_utc(),
+        )
+    })
+    .await
+    .map_err(|_| worker_failed("list reset overrides"))?
+}
+
+#[tauri::command]
+pub async fn set_reset_override(
+    provider_id: String,
+    account_id: Option<String>,
+    resets_at: String,
+    note: Option<String>,
+) -> Result<ManualResetOverrideWire> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let now = OffsetDateTime::now_utc();
+        let created_at = format_rfc3339(now).ok_or_else(|| {
+            invalid_policy("reset-overrides", "could not format the current time")
+        })?;
+        let authority = in_process_authority()?;
+        set_reset_override_with(
+            authority.in_process_registry()?,
+            &data_dir()?,
+            &desktop_usage_cache(),
+            ManualResetOverride {
+                provider_id,
+                account_id,
+                resets_at,
+                created_at,
+                source: ResetOverrideSource::Manual,
+                note,
+            },
+            now,
+        )
+    })
+    .await
+    .map_err(|_| worker_failed("set reset override"))?
+}
+
+#[tauri::command]
+pub async fn clear_reset_override(provider_id: String, account_id: Option<String>) -> Result<bool> {
+    tauri::async_runtime::spawn_blocking(move || {
+        clear_reset_override_with(
+            &data_dir()?,
+            &desktop_usage_cache(),
+            &provider_id,
+            account_id.as_deref(),
+            OffsetDateTime::now_utc(),
+        )
+    })
+    .await
+    .map_err(|_| worker_failed("clear reset override"))?
 }
 
 /// Current selection policies (default `auto`) for one provider or all.
@@ -828,6 +1045,208 @@ mod tests {
             .into_iter()
             .find(|usage| usage.provider_id == "gemini-cli")
             .expect("gemini usage row")
+    }
+
+    fn reset_entry(
+        account_id: Option<&str>,
+        now: OffsetDateTime,
+        reset: OffsetDateTime,
+    ) -> ManualResetOverride {
+        ManualResetOverride {
+            provider_id: "gemini-cli".to_owned(),
+            account_id: account_id.map(str::to_owned),
+            resets_at: format_rfc3339(reset).expect("reset time"),
+            created_at: format_rfc3339(now).expect("creation time"),
+            source: ResetOverrideSource::Manual,
+            note: Some("Published reset".to_owned()),
+        }
+    }
+
+    #[test]
+    fn reset_override_crud_validates_and_serializes_both_scopes() {
+        let fx = fixture(&["a"]);
+        let dir = fx.dir.path();
+        let cache = ObservedQuotaCache::new();
+        let now = OffsetDateTime::now_utc();
+        let reset = now + time::Duration::hours(1);
+        let set = |entry| set_reset_override_with(&fx.registry, dir, &cache, entry, now);
+        assert!(set(reset_entry(None, now, now)).is_err());
+        assert!(set(reset_entry(Some("missing"), now, reset)).is_err());
+        let mut invalid = reset_entry(None, now, reset);
+        invalid.resets_at = "tomorrow".to_owned();
+        assert!(set(invalid).is_err());
+        assert!(active_reset_overrides_with(dir, None, now)
+            .expect("list")
+            .is_empty());
+
+        let provider = set(reset_entry(None, now, reset)).expect("provider override");
+        let account = set(reset_entry(Some("a"), now, reset)).expect("account override");
+        assert_eq!(
+            serde_json::to_value(&provider).expect("wire format"),
+            serde_json::json!({
+                "providerId": "gemini-cli",
+                "accountId": null,
+                "resetsAt": provider.resets_at,
+                "createdAt": provider.created_at,
+                "source": "manual",
+                "note": "Published reset",
+            }),
+        );
+        assert_eq!(
+            active_reset_overrides_with(dir, Some("gemini-cli"), now).expect("list"),
+            [provider, account.clone()],
+        );
+        assert!(active_reset_overrides_with(dir, None, reset)
+            .expect("expired list")
+            .is_empty());
+        assert!(clear_reset_override_with(dir, &cache, "gemini-cli", None, now).expect("clear"));
+        assert!(
+            !clear_reset_override_with(dir, &cache, "gemini-cli", None, now)
+                .expect("already cleared")
+        );
+        assert_eq!(
+            active_reset_overrides_with(dir, None, now).expect("list"),
+            [account]
+        );
+        assert!(
+            clear_reset_override_with(dir, &cache, "gemini-cli", Some("a"), now)
+                .expect("clear account")
+        );
+        assert!(active_reset_overrides_with(dir, None, now)
+            .expect("empty list")
+            .is_empty());
+    }
+
+    #[test]
+    fn manual_reset_and_learned_burn_velocity_feed_ranking() {
+        let fx = fixture(&["a", "b"]);
+        let cache = ObservedQuotaCache::new();
+        let now = OffsetDateTime::now_utc();
+        let observed_reset = now + time::Duration::hours(3);
+        for id in ["a", "b"] {
+            let incarnation = incarnation(&fx, id);
+            for (captured, utilization) in [(now - time::Duration::hours(1), 0.20), (now, 0.30)] {
+                cache.record_all_for_incarnation(
+                    "gemini-cli",
+                    Some(&incarnation),
+                    [QuotaSnapshot {
+                        captured_at: format_rfc3339(captured).expect("captured"),
+                        resets_at: format_rfc3339(observed_reset),
+                        ..snapshot(id, &incarnation, utilization, Duration::from_secs(1))
+                    }],
+                );
+            }
+        }
+        let provider_reset = now + time::Duration::hours(4);
+        let account_reset = now + time::Duration::minutes(5);
+        let set = |account, reset| {
+            set_reset_override_with(
+                &fx.registry,
+                fx.dir.path(),
+                &cache,
+                reset_entry(account, now, reset),
+                now,
+            )
+            .expect("set reset")
+        };
+        let provider_override = set(None, provider_reset);
+        let account_override = set(Some("b"), account_reset);
+        let usage = gemini_usage(
+            list_usage_with(&fx.registry, fx.dir.path(), &cache, Some("gemini-cli"), now)
+                .expect("usage"),
+        );
+        assert_eq!(
+            usage.provider_reset_override.as_ref(),
+            Some(&provider_override)
+        );
+        let [boosted, other] = usage.accounts.as_slice() else {
+            panic!("expected two accounts")
+        };
+        assert_eq!(usage.auto_selected_account_id.as_deref(), Some("b"));
+        assert_eq!(boosted.account_id, "b");
+        assert_eq!(boosted.effective_resets_at, format_rfc3339(account_reset));
+        assert_eq!(
+            boosted.manual_reset_override.as_ref(),
+            Some(&account_override)
+        );
+        assert_eq!(boosted.burn_rate_samples, 1);
+        let rate = boosted.learned_burn_rate_per_hour.expect("learned rate");
+        assert!((rate - 0.10).abs() < 1e-6);
+        assert!(boosted.burn_down_boost > 0.05);
+        assert!(other.burn_down_boost < boosted.burn_down_boost);
+        assert_eq!(other.effective_resets_at, format_rfc3339(observed_reset));
+        assert_eq!(
+            other.manual_reset_override.as_ref(),
+            Some(&provider_override)
+        );
+    }
+
+    #[test]
+    fn passed_resets_evict_pre_reset_usage_and_cooldowns_at_the_boundary() {
+        let fx = fixture(&["a", "b"]);
+        let now = OffsetDateTime::now_utc();
+        let resets_at = now + time::Duration::minutes(5);
+        let cache = ObservedQuotaCache::new();
+        let directory = fx.dir.path();
+        let account_incarnation = incarnation(&fx, "a");
+        for id in ["a", "b"] {
+            let inc = incarnation(&fx, id);
+            cache.record_all_for_incarnation(
+                "gemini-cli",
+                Some(&inc),
+                [snapshot(id, &inc, 1.0, Duration::from_secs(3_600))],
+            );
+            cache.record_throttle_until_for_incarnation(
+                "gemini-cli",
+                id,
+                Some(&inc),
+                now + time::Duration::hours(1),
+            );
+        }
+        set_reset_override_with(
+            &fx.registry,
+            directory,
+            &cache,
+            reset_entry(Some("a"), now, resets_at),
+            now,
+        )
+        .expect("set reset");
+        let list = |when| {
+            gemini_usage(
+                list_usage_with(&fx.registry, directory, &cache, Some("gemini-cli"), when)
+                    .expect("usage"),
+            )
+        };
+        assert!(list(resets_at - time::Duration::seconds(1))
+            .accounts
+            .iter()
+            .all(|row| {
+                row.eligibility == AccountEligibilityWire::Throttled && row.quota.len() == 1
+            }));
+        let after = list(resets_at);
+        assert_eq!(after.accounts[0].account_id, "a");
+        assert_eq!(
+            after.accounts[0].eligibility,
+            AccountEligibilityWire::Eligible
+        );
+        assert!(after.accounts[0].manual_reset_override.is_none());
+        assert!(after.accounts[0].quota.is_empty());
+        assert!(after.accounts[0].throttled_until.is_none());
+        assert_eq!(
+            after.accounts[1].eligibility,
+            AccountEligibilityWire::Throttled
+        );
+        assert_eq!(after.accounts[1].quota.len(), 1);
+
+        cache.record_all_for_incarnation(
+            "gemini-cli",
+            Some(&account_incarnation),
+            [QuotaSnapshot {
+                captured_at: format_rfc3339(resets_at).expect("post-reset capture"),
+                ..snapshot("a", &account_incarnation, 0.1, Duration::from_secs(3_600))
+            }],
+        );
+        assert_eq!(list(resets_at).accounts[0].quota.len(), 1);
     }
 
     #[test]
@@ -1392,6 +1811,86 @@ mod tests {
             Some(&inc),
             now
         ));
+    }
+
+    #[test]
+    fn relay_restart_preserves_throttle_observation_time_and_honors_passed_reset() {
+        let fx = fixture(&["a", "b"]);
+        let inc_a = incarnation(&fx, "a");
+        let inc_b = incarnation(&fx, "b");
+        let accounts = fx
+            .registry
+            .list_complete_accounts("gemini-cli")
+            .expect("accounts");
+        let seed_at = OffsetDateTime::now_utc();
+        let reset_at = seed_at - time::Duration::minutes(1);
+        let recorded_at = reset_at - time::Duration::minutes(1);
+        let until = seed_at + time::Duration::minutes(5);
+        let mut overrides = ResetOverrideStore::load(fx.dir.path()).expect("load overrides");
+        overrides
+            .set_override(reset_entry(None, recorded_at, reset_at), recorded_at)
+            .expect("set override");
+
+        let ledger_path = paths::usage_ledger_path(fx.dir.path());
+        let desktop = ObservedQuotaCache::with_persistence(ledger_path.clone());
+        desktop.record_throttle_observation_for_incarnation(
+            "gemini-cli",
+            "a",
+            Some(&inc_a),
+            until,
+            Some(recorded_at),
+        );
+        desktop.record_throttle_observation_for_incarnation(
+            "gemini-cli",
+            "b",
+            Some(&inc_b),
+            until,
+            Some(seed_at),
+        );
+        drop(desktop);
+        let desktop = ObservedQuotaCache::with_persistence(ledger_path);
+        let relay_cache = ObservedQuotaCache::new();
+        let observation = |cache: &ObservedQuotaCache, account, inc: &str| {
+            cache
+                .throttle_observation_for_incarnation_at("gemini-cli", account, Some(inc), seed_at)
+                .map(|observation| (observation.until, observation.recorded_at))
+        };
+
+        seed_relay_cache(&desktop, &relay_cache, "gemini-cli", &accounts, seed_at);
+        assert_eq!(
+            observation(&relay_cache, "a", &inc_a),
+            Some((until, Some(recorded_at)))
+        );
+        // The same deadline in the destination may already carry a later timestamp.
+        relay_cache.record_throttle_until_for_incarnation_at(
+            "gemini-cli",
+            "a",
+            Some(&inc_a),
+            until,
+            seed_at,
+        );
+        assert_eq!(
+            observation(&relay_cache, "a", &inc_a),
+            Some((until, Some(recorded_at)))
+        );
+        relay_cache.apply_reset_overrides(&overrides, seed_at);
+        assert_eq!(observation(&relay_cache, "a", &inc_a), None);
+
+        let restarted_relay = ObservedQuotaCache::new();
+        seed_relay_for_provider_with(
+            &fx.registry,
+            "gemini-cli",
+            &desktop,
+            &restarted_relay,
+            Some(&overrides),
+            seed_at,
+        );
+        assert_eq!(observation(&desktop, "a", &inc_a), None);
+        assert_eq!(observation(&restarted_relay, "a", &inc_a), None);
+        assert_eq!(
+            observation(&restarted_relay, "b", &inc_b),
+            Some((until, Some(seed_at)))
+        );
     }
 
     fn gemini_rules() -> Vec<RouteRule> {

@@ -30,7 +30,7 @@ export default function LaunchOperations() {
 
   if (remoteLaunches.length === 0) return null
   return (
-    <section aria-label="Authority launches" className="mb-6 space-y-3">
+    <section aria-label="Authority launches" className="mb-5 space-y-2">
       {remoteLaunches.map((status) => (
         <div key={status.handle} className="notice">
           <p>Launch {status.handle}</p>

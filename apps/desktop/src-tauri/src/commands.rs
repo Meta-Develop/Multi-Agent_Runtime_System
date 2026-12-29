@@ -30,6 +30,7 @@ use coding_agent_manager_core::quota_cache;
 
 use crate::account_authority::{LaunchOperationStatus, OperationHandle};
 use crate::authority_client;
+use crate::installer;
 use crate::launch_client::{DesktopLaunch, ManagedLaunchService};
 #[path = "login_commands.rs"]
 mod login_commands;
@@ -89,6 +90,36 @@ pub fn list_providers() -> Vec<ProviderDescriptor> {
         .iter()
         .map(|adapter| adapter.descriptor())
         .collect()
+}
+
+/// Detect installer dependencies without running any installer.
+#[tauri::command]
+pub async fn list_dependencies() -> std::result::Result<Vec<installer::DependencyStatus>, String> {
+    tauri::async_runtime::spawn_blocking(installer::list_dependencies)
+        .await
+        .map_err(|error| format!("Dependency detection worker failed: {error}"))
+}
+
+/// Install one allowlisted dependency.
+#[tauri::command]
+pub async fn install_dependency(
+    target_id: String,
+) -> std::result::Result<installer::InstallItemResult, String> {
+    tauri::async_runtime::spawn_blocking(move || installer::install_dependency(&target_id))
+        .await
+        .map_err(|error| format!("Installer worker failed: {error}"))?
+}
+
+/// Install explicit dependencies, or every missing auto-installable item when omitted.
+#[tauri::command]
+pub async fn install_missing_dependencies(
+    target_ids: Option<Vec<String>>,
+) -> std::result::Result<Vec<installer::InstallItemResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        installer::install_missing_dependencies(target_ids)
+    })
+    .await
+    .map_err(|error| format!("Installer worker failed: {error}"))?
 }
 
 /// Accounts for one provider, or for every provider when `provider_id` is null.
@@ -935,13 +966,33 @@ fn quota_listing_for(
 ) -> ProviderQuotaList {
     // Observations persist in the secret-free usage ledger; live relay
     // observations are merged in first so one cache backs the dashboard.
+    let overrides =
+        match usage_commands::apply_desktop_reset_overrides(time::OffsetDateTime::now_utc()) {
+            Ok(overrides) => overrides,
+            Err(error) => return failed_quota_listing(adapter.id(), quota_list_error(&error)),
+        };
     usage_commands::absorb_relay_for_provider(registry, adapter.id());
-    quota_listing_for_with_cache(
-        adapter,
-        registry,
-        usage_commands::desktop_usage_cache().as_ref(),
-        None,
-    )
+    let cache = usage_commands::desktop_usage_cache();
+    let mut listing = quota_listing_for_with_cache(adapter, registry, &cache, None);
+
+    // The probe may straddle a reset boundary or return an older direct observation.
+    let now = time::OffsetDateTime::now_utc();
+    usage_commands::apply_shared_reset_overrides(&cache, &overrides, now);
+    listing.snapshots.retain(|snapshot| {
+        overrides
+            .latest_passed_reset_at(adapter.id(), &snapshot.account_id, now)
+            .is_none_or(|boundary| {
+                time::OffsetDateTime::parse(
+                    &snapshot.captured_at,
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .is_ok_and(|captured| captured >= boundary)
+            })
+    });
+    if listing.snapshots.is_empty() && listing.outcome == QuotaListOutcome::Available {
+        listing.outcome = QuotaListOutcome::NoSignal;
+    }
+    listing
 }
 
 fn quota_listing_for_with_cache(
@@ -1607,6 +1658,9 @@ pub fn invoke_handler<R: tauri::Runtime>(
 ) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         crate::session_client::session_request,
+        crate::scope_client::scope_open_source,
+        crate::scope_client::scope_list_runs,
+        crate::scope_client::scope_get_topology,
         crate::session_routes::session_routes,
         crate::session_prepared::session_setup,
         crate::session_prepared::session_wsl_readiness,
@@ -1615,6 +1669,9 @@ pub fn invoke_handler<R: tauri::Runtime>(
         crate::cli_install::install_bundled_cli_to_path,
         account_authority_state,
         list_providers,
+        list_dependencies,
+        install_dependency,
+        install_missing_dependencies,
         list_accounts,
         add_account,
         activate_account,
@@ -1638,6 +1695,9 @@ pub fn invoke_handler<R: tauri::Runtime>(
         observe_commands::selected_account_binding,
         usage_commands::list_account_usage,
         usage_commands::refresh_account_usage,
+        usage_commands::list_reset_overrides,
+        usage_commands::set_reset_override,
+        usage_commands::clear_reset_override,
         usage_commands::get_selection_policy,
         usage_commands::set_selection_policy,
         usage_commands::set_account_limits,
@@ -1648,6 +1708,7 @@ pub fn invoke_handler<R: tauri::Runtime>(
 /// The mock-runtime smoke uses this same setup to guard independent first-run navigation.
 pub fn manage_native_states<R: tauri::Runtime>(app: &tauri::App<R>) {
     app.manage(crate::session_routes::SessionState::default());
+    app.manage(crate::scope_client::ScopeSourceRegistry::default());
     app.manage(ManagedLaunchService::lazy());
     app.manage(login_commands::build_lazy_managed_login_service());
 }

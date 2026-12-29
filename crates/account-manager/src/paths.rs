@@ -41,3 +41,8 @@ pub fn account_usage_path(data_dir: &Path) -> PathBuf {
 pub fn account_limits_path(data_dir: &Path) -> PathBuf {
     data_dir.join("account-limits.json")
 }
+
+/// Secret-free manual quota reset overrides.
+pub fn reset_overrides_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("reset-overrides.json")
+}

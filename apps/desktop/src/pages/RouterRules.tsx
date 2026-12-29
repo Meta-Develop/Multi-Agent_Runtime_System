@@ -1,5 +1,7 @@
+import { ArrowDown, ArrowUp, Plus, Save, Trash2 } from 'lucide-react'
 import { useEffect, useState, type FormEvent } from 'react'
 import PageHeader from '@/components/PageHeader'
+import { Button, Input, Select } from '@/components/ui'
 import {
   getSelectionPolicy,
   listProviders,
@@ -14,9 +16,6 @@ import type {
   RouteRule,
 } from '@/types'
 
-const inputClass = 'field mt-1'
-const buttonClass = 'btn'
-const primaryButtonClass = 'btn btn-primary'
 const MAX_BUDGET_TOKENS = 1_000_000
 const EFFORT_OPTIONS: readonly ReasoningEffort[] = [
   'minimal',
@@ -157,13 +156,16 @@ export default function RouterRules() {
         description="Ordered model mappings that select a provider and upstream model."
       />
 
-      <p className="mb-6 text-sm text-ink-muted">
+      <p className="mb-5 max-w-[48rem] text-[13px] leading-5 text-ink-muted">
         Rules are tried strictly from top to bottom. There is no default route;
         a request errors when every matching rule is ineligible or no rule
         matches. Saved changes apply when the relay next starts. If it is
         running, stop and start it to apply them.
       </p>
-      <p className="mb-6 text-sm text-ink-muted" data-account-routing-note>
+      <p
+        className="surface-well mb-5 max-w-[48rem] p-3 text-[13px] leading-5 text-ink-muted"
+        data-account-routing-note
+      >
         A rule selects a provider, not a single account. By default (Auto) every
         registered account of that provider is ranked by verified usage and
         reset timing, and a rate-limited (429) request fails over to a sibling
@@ -172,7 +174,7 @@ export default function RouterRules() {
       </p>
 
       {loading && (
-        <p className="text-sm text-ink-muted" role="status">
+        <p className="text-[13px] text-ink-muted" role="status">
           Loading routing rules…
         </p>
       )}
@@ -182,13 +184,13 @@ export default function RouterRules() {
           <p className="notice notice-danger" role="alert">
             Could not load routing rules: {loadError}
           </p>
-          <button
+          <Button
             type="button"
-            className={buttonClass}
+            variant="secondary"
             onClick={() => setRetryEpoch((epoch) => epoch + 1)}
           >
             Retry loading routing rules
-          </button>
+          </Button>
         </div>
       )}
 
@@ -206,13 +208,13 @@ export default function RouterRules() {
             </p>
           )}
 
-          <ol className="space-y-4" aria-label="Ordered routing rules">
+          <ol className="space-y-3" aria-label="Ordered routing rules">
             {rules.map((rule, index) => {
               const id = `route-rule-${rule.key}`
               return (
                 <li key={rule.key}>
                   <fieldset disabled={saving} className="panel p-4">
-                    <legend className="px-1 text-sm font-semibold">
+                    <legend className="px-1 text-xs font-medium tracking-[0.02em] text-ink-muted tabular-nums">
                       Rule {index + 1}
                     </legend>
 
@@ -220,18 +222,18 @@ export default function RouterRules() {
                       <div>
                         <label
                           htmlFor={`${id}-match-model`}
-                          className="block text-sm font-medium"
+                          className="block text-[13px] font-medium"
                         >
                           Model pattern
                         </label>
-                        <input
+                        <Input
                           id={`${id}-match-model`}
                           type="text"
                           value={rule.matchModel}
                           autoComplete="off"
                           spellCheck={false}
                           aria-describedby={`${id}-match-help`}
-                          className={inputClass}
+                          className="mt-1"
                           onChange={(event) =>
                             updateRule(rule.key, {
                               matchModel: event.target.value,
@@ -251,14 +253,14 @@ export default function RouterRules() {
                       <div>
                         <label
                           htmlFor={`${id}-provider`}
-                          className="block text-sm font-medium"
+                          className="block text-[13px] font-medium"
                         >
                           Provider
                         </label>
-                        <select
+                        <Select
                           id={`${id}-provider`}
                           value={rule.providerId}
-                          className={inputClass}
+                          className="mt-1"
                           onChange={(event) =>
                             updateRule(rule.key, {
                               providerId: event.target.value,
@@ -279,7 +281,7 @@ export default function RouterRules() {
                               {provider.displayName}
                             </option>
                           ))}
-                        </select>
+                        </Select>
                         {rule.providerId !== '' && (
                           <p
                             className="mt-1 text-xs text-ink-muted"
@@ -297,17 +299,17 @@ export default function RouterRules() {
                       <div>
                         <label
                           htmlFor={`${id}-target-model`}
-                          className="block text-sm font-medium"
+                          className="block text-[13px] font-medium"
                         >
                           Upstream model
                         </label>
-                        <input
+                        <Input
                           id={`${id}-target-model`}
                           type="text"
                           value={rule.targetModel}
                           autoComplete="off"
                           spellCheck={false}
-                          className={inputClass}
+                          className="mt-1"
                           onChange={(event) =>
                             updateRule(rule.key, {
                               targetModel: event.target.value,
@@ -319,11 +321,11 @@ export default function RouterRules() {
                       <div>
                         <label
                           htmlFor={`${id}-max-utilization`}
-                          className="block text-sm font-medium"
+                          className="block text-[13px] font-medium"
                         >
                           Maximum utilization (%)
                         </label>
-                        <input
+                        <Input
                           id={`${id}-max-utilization`}
                           type="number"
                           min="0"
@@ -331,7 +333,7 @@ export default function RouterRules() {
                           step="any"
                           value={rule.maxUtilizationPercent}
                           aria-describedby={`${id}-quota-help`}
-                          className={inputClass}
+                          className="mt-1"
                           onChange={(event) =>
                             updateRule(rule.key, {
                               maxUtilizationPercent: event.target.value,
@@ -350,14 +352,14 @@ export default function RouterRules() {
                       <div>
                         <label
                           htmlFor={`${id}-reasoning-mode`}
-                          className="block text-sm font-medium"
+                          className="block text-[13px] font-medium"
                         >
                           Reasoning override
                         </label>
-                        <select
+                        <Select
                           id={`${id}-reasoning-mode`}
                           value={rule.reasoningMode}
-                          className={inputClass}
+                          className="mt-1"
                           onChange={(event) =>
                             updateRule(rule.key, {
                               reasoningMode: event.target
@@ -368,21 +370,21 @@ export default function RouterRules() {
                           <option value="inherit">Inherit relay default</option>
                           <option value="effort">Categorical effort</option>
                           <option value="budget-tokens">Token budget</option>
-                        </select>
+                        </Select>
                       </div>
 
                       {rule.reasoningMode === 'effort' && (
                         <div>
                           <label
                             htmlFor={`${id}-reasoning-effort`}
-                            className="block text-sm font-medium"
+                            className="block text-[13px] font-medium"
                           >
                             Route reasoning effort
                           </label>
-                          <select
+                          <Select
                             id={`${id}-reasoning-effort`}
                             value={rule.reasoningEffort}
-                            className={inputClass}
+                            className="mt-1"
                             onChange={(event) =>
                               updateRule(rule.key, {
                                 reasoningEffort: event.target
@@ -395,7 +397,7 @@ export default function RouterRules() {
                                 {effort}
                               </option>
                             ))}
-                          </select>
+                          </Select>
                         </div>
                       )}
 
@@ -403,18 +405,18 @@ export default function RouterRules() {
                         <div>
                           <label
                             htmlFor={`${id}-reasoning-tokens`}
-                            className="block text-sm font-medium"
+                            className="block text-[13px] font-medium"
                           >
                             Route thinking token budget
                           </label>
-                          <input
+                          <Input
                             id={`${id}-reasoning-tokens`}
                             type="number"
                             min="0"
                             max={MAX_BUDGET_TOKENS}
                             step="1"
                             value={rule.reasoningBudgetTokens}
-                            className={inputClass}
+                            className="mt-1"
                             onChange={(event) =>
                               updateRule(rule.key, {
                                 reasoningBudgetTokens: event.target.value,
@@ -426,27 +428,29 @@ export default function RouterRules() {
                     </div>
 
                     <div className="mt-4 flex flex-wrap gap-2">
-                      <button
+                      <Button
                         type="button"
                         disabled={index === 0}
-                        className={buttonClass}
+                        variant="secondary"
                         aria-label={`Move rule ${index + 1} up`}
                         onClick={() => moveRule(index, -1)}
                       >
+                        <ArrowUp aria-hidden="true" />
                         Move up
-                      </button>
-                      <button
+                      </Button>
+                      <Button
                         type="button"
                         disabled={index === rules.length - 1}
-                        className={buttonClass}
+                        variant="secondary"
                         aria-label={`Move rule ${index + 1} down`}
                         onClick={() => moveRule(index, 1)}
                       >
+                        <ArrowDown aria-hidden="true" />
                         Move down
-                      </button>
-                      <button
+                      </Button>
+                      <Button
                         type="button"
-                        className={buttonClass}
+                        variant="destructive"
                         aria-label={`Remove rule ${index + 1}`}
                         onClick={() => {
                           setRules((current) =>
@@ -457,8 +461,9 @@ export default function RouterRules() {
                           clearSaveMessage()
                         }}
                       >
+                        <Trash2 aria-hidden="true" />
                         Remove
-                      </button>
+                      </Button>
                     </div>
                   </fieldset>
                 </li>
@@ -466,25 +471,23 @@ export default function RouterRules() {
             })}
           </ol>
 
-          <div className="mt-4 flex flex-wrap gap-3">
-            <button
+          <div className="mt-4 flex flex-wrap gap-2">
+            <Button
               type="button"
               disabled={saving}
-              className={buttonClass}
+              variant="secondary"
               onClick={() => {
                 setRules((current) => [...current, emptyDraftRule()])
                 clearSaveMessage()
               }}
             >
+              <Plus aria-hidden="true" />
               Add rule
-            </button>
-            <button
-              type="submit"
-              disabled={saving}
-              className={primaryButtonClass}
-            >
+            </Button>
+            <Button type="submit" disabled={saving} variant="primary">
+              <Save aria-hidden="true" />
               {saving ? 'Saving…' : 'Save rules'}
-            </button>
+            </Button>
           </div>
 
           {saveError !== null && (
@@ -493,7 +496,7 @@ export default function RouterRules() {
             </p>
           )}
           {saveStatus !== null && (
-            <p className="mt-4 text-sm text-ink-muted" role="status">
+            <p className="mt-4 text-[13px] text-ink-muted" role="status">
               {saveStatus}
             </p>
           )}

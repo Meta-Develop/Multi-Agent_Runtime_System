@@ -36,7 +36,7 @@ use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::fs::OpenOptions;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Component, Path, PathBuf},
 };
@@ -351,6 +351,61 @@ fn scan_repository_with_limits_and_exclusions(
 
     sort_map(&mut map);
     Ok(map)
+}
+
+pub(crate) fn supports_snapshot_source(path: &Path) -> bool {
+    adapter_for(path).is_some()
+}
+
+/// Build semantic evidence from already bounded, immutable Git blob contents.
+pub(crate) fn scan_snapshot_sources(sources: &BTreeMap<PathBuf, String>) -> SemanticRepoMap {
+    let mut map = SemanticRepoMap {
+        root: PathBuf::new(),
+        files: Vec::new(),
+        symbols: Vec::new(),
+        imports: Vec::new(),
+        re_exports: Vec::new(),
+        dependencies: Vec::new(),
+        errors: Vec::new(),
+    };
+    let paths = sources.keys().cloned().collect::<Vec<_>>();
+    let mut total_bytes = 0u64;
+    for (file, source) in sources {
+        let Some(adapter) = adapter_for(file) else {
+            continue;
+        };
+        let bytes = u64::try_from(source.len()).unwrap_or(u64::MAX);
+        if bytes > MAX_SEMANTIC_FILE_BYTES
+            || bytes > MAX_SEMANTIC_TOTAL_BYTES.saturating_sub(total_bytes)
+        {
+            map.errors.push(SemanticScanError {
+                file: file.clone(),
+                kind: SemanticScanErrorKind::Read,
+                message: "snapshot source exceeds semantic scan budget".to_string(),
+                span: None,
+            });
+            continue;
+        }
+        total_bytes += bytes;
+        let mut parse_error = None;
+        adapter.parse(
+            file,
+            source,
+            &paths,
+            AdapterOutput {
+                symbols: &mut map.symbols,
+                imports: &mut map.imports,
+                re_exports: &mut map.re_exports,
+                dependencies: &mut map.dependencies,
+                parse_error: &mut parse_error,
+            },
+        );
+        if let Some(error) = parse_error {
+            map.errors.push(error);
+        }
+    }
+    sort_map(&mut map);
+    map
 }
 
 pub fn risk_report_for_paths<I, P>(map: &SemanticRepoMap, paths: I) -> SemanticRiskReport
@@ -1079,6 +1134,15 @@ fn path_key(path: &Path) -> String {
         .filter_map(|component| component.as_os_str().to_str())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// Resolved imports connect parsed source files across module boundaries.
+pub(crate) fn resolved_file_imports(map: &SemanticRepoMap) -> impl Iterator<Item = (&Path, &Path)> {
+    map.dependencies.iter().filter_map(|edge| {
+        let target = edge.to_file.as_deref()?;
+        (edge.kind == SemanticDependencyKind::Import && edge.from_file != target)
+            .then_some((edge.from_file.as_path(), target))
+    })
 }
 
 #[cfg(test)]

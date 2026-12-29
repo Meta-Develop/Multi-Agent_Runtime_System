@@ -16,7 +16,9 @@ use crate::account_authority::lock::RegistryFileLock;
 use crate::error::{Error, Result};
 use crate::fsx;
 use crate::model::{QuotaSnapshot, QuotaSource};
-use crate::usage_ledger::UsageLedger;
+use crate::paths;
+use crate::reset_override::ResetOverrideStore;
+use crate::usage_ledger::{BurnVelocityTracker, LearnedBurnRate, ThrottleObservation, UsageLedger};
 
 const MAX_CACHED_ENTRIES: usize = 512;
 /// Upper bound on remembered invalidations; the oldest is forgotten first.
@@ -64,7 +66,8 @@ pub enum VerifiedCredentialCommit {
 #[derive(Debug, Default)]
 struct CacheState {
     entries: BTreeMap<CacheKey, QuotaSnapshot>,
-    throttles: BTreeMap<ThrottleKey, OffsetDateTime>,
+    throttles: BTreeMap<ThrottleKey, ThrottleObservation>,
+    burn_velocity: BurnVelocityTracker,
     credential_fingerprints: BTreeMap<CredentialFingerprintKey, [u8; 32]>,
     /// Last ledger bytes written through, so unchanged state is not rewritten.
     last_persisted: Option<Vec<u8>>,
@@ -73,7 +76,7 @@ struct CacheState {
     /// what this process removed since is told apart from what another process
     /// added.
     base_entries: BTreeMap<CacheKey, QuotaSnapshot>,
-    base_throttles: BTreeMap<ThrottleKey, OffsetDateTime>,
+    base_throttles: BTreeMap<ThrottleKey, ThrottleObservation>,
     /// Dispatch instant of the request behind each incarnation-bound cooldown,
     /// when known. It is persisted with the cooldown so a process that merges
     /// the ledger can discard one observed through a predecessor credential.
@@ -284,6 +287,7 @@ fn dispatched_before_snapshot_clear(
 pub struct ObservedQuotaCache {
     state: Mutex<CacheState>,
     persist_path: Option<PathBuf>,
+    reset_overrides_dir: Option<PathBuf>,
 }
 
 /// Mutable cache lock that writes the usage ledger through when released.
@@ -329,7 +333,7 @@ fn durable_view(
     state: &CacheState,
 ) -> (
     BTreeMap<CacheKey, QuotaSnapshot>,
-    BTreeMap<ThrottleKey, OffsetDateTime>,
+    BTreeMap<ThrottleKey, ThrottleObservation>,
 ) {
     (
         state
@@ -342,7 +346,7 @@ fn durable_view(
             .throttles
             .iter()
             .filter(|((_, _, incarnation), _)| incarnation.is_some())
-            .map(|(key, until)| (key.clone(), *until))
+            .map(|(key, observation)| (key.clone(), *observation))
             .collect(),
     )
 }
@@ -481,16 +485,16 @@ fn merge_disk_into_state(state: &mut CacheState, disk: &UsageLedger) {
         }
     }
 
-    let theirs: BTreeMap<ThrottleKey, OffsetDateTime> = disk
-        .throttles()
-        .map(|(provider, account, incarnation, until)| {
+    let theirs: BTreeMap<ThrottleKey, ThrottleObservation> = disk
+        .throttle_observations()
+        .map(|(provider, account, incarnation, observation)| {
             (
                 (
                     provider.to_owned(),
                     account.to_owned(),
                     Some(incarnation.to_owned()),
                 ),
-                until,
+                observation,
             )
         })
         .collect();
@@ -538,8 +542,14 @@ fn merge_disk_into_state(state: &mut CacheState, disk: &UsageLedger) {
                 .filter(|_| !discarded && !predecessor_cooldown),
         ) {
             (Some(ours), Some(theirs)) => {
-                if theirs > ours {
-                    state.throttles.insert(key.clone(), theirs);
+                // A later deadline wins; copies of the same deadline keep the
+                // earliest known observation time.
+                let mut merged = ours;
+                merged.extend(theirs);
+                if merged != ours {
+                    state.throttles.insert(key.clone(), merged);
+                }
+                if theirs.until > ours.until {
                     if let Some(dispatched_at) = disk_dispatched.get(&key) {
                         state.throttle_dispatched.insert(key, *dispatched_at);
                     }
@@ -603,18 +613,19 @@ fn persist_state_checked(state: &mut CacheState, path: &Path) -> Result<()> {
         merge_disk_into_state(state, &disk);
     }
     let mut ledger = UsageLedger::new();
+    ledger.burn_velocity = state.burn_velocity.clone();
     for (key, snapshot) in &state.entries {
         if key.account_incarnation.is_some() {
-            ledger.record_snapshot(&key.provider_id, snapshot.clone());
+            ledger.insert_snapshot(&key.provider_id, snapshot.clone(), false);
         }
     }
-    for ((provider, account, incarnation), until) in &state.throttles {
+    for ((provider, account, incarnation), observation) in &state.throttles {
         if let Some(incarnation) = incarnation {
-            ledger.record_throttle_dispatched(
+            ledger.insert_throttle_dispatched(
                 provider,
                 account,
                 incarnation,
-                *until,
+                *observation,
                 state
                     .throttle_dispatched
                     .get(&(provider.clone(), account.clone(), Some(incarnation.clone())))
@@ -787,11 +798,12 @@ fn snapshots_for_provider_incarnations_for_ipc_locked(
 }
 
 fn insert_snapshots_locked(
-    entries: &mut BTreeMap<CacheKey, QuotaSnapshot>,
+    state: &mut CacheState,
     provider_id: &str,
     incarnation: Option<String>,
     snapshots: impl IntoIterator<Item = QuotaSnapshot>,
 ) {
+    let entries = &mut state.entries;
     for mut snapshot in snapshots {
         if !snapshot_is_valid(&snapshot) {
             continue;
@@ -804,17 +816,50 @@ fn insert_snapshots_locked(
             model: snapshot.model.clone(),
             window_label: snapshot.window_label.clone(),
         };
-        if let Some(existing) = entries.get(&key) {
-            if !should_replace_snapshot(&snapshot, existing) {
-                continue;
-            }
-        } else if entries.len() >= MAX_CACHED_ENTRIES {
+        let existing = entries.get(&key);
+        if existing.is_some_and(|existing| !should_replace_snapshot(&snapshot, existing)) {
+            continue;
+        }
+        let previous = entries
+            .iter()
+            .filter(|(key, _)| key.provider_id == provider_id)
+            .map(|(_, snapshot)| snapshot);
+        state
+            .burn_velocity
+            .observe(provider_id, &snapshot, previous);
+        if existing.is_none() && entries.len() >= MAX_CACHED_ENTRIES {
             if let Some(oldest_key) = oldest_entry_key(entries) {
                 entries.remove(&oldest_key);
             }
         }
         entries.insert(key, snapshot);
     }
+}
+
+fn invalidate_before_reset_locked(
+    state: &mut CacheState,
+    provider_id: &str,
+    account_id: Option<&str>,
+    reset_boundary: OffsetDateTime,
+) -> bool {
+    let count = state.entries.len() + state.throttles.len();
+    let matches = |provider: &str, account: &str| {
+        provider == provider_id && account_id.is_none_or(|id| id == account)
+    };
+    state.entries.retain(|key, snapshot| {
+        !matches(&key.provider_id, &key.account_id)
+            || !snapshot_precedes_reset(snapshot, reset_boundary)
+    });
+    state
+        .throttles
+        .retain(|(provider, account, _), observation| {
+            !matches(provider, account) || !observation.precedes_reset(reset_boundary)
+        });
+    let throttles = &state.throttles;
+    state
+        .throttle_dispatched
+        .retain(|key, _| throttles.contains_key(key));
+    count != state.entries.len() + state.throttles.len()
 }
 
 impl ObservedQuotaCache {
@@ -843,16 +888,17 @@ impl ObservedQuotaCache {
                 };
                 state.entries.insert(key, snapshot.clone());
             }
-            for (provider, account, incarnation, until) in ledger.throttles() {
+            for (provider, account, incarnation, observation) in ledger.throttle_observations() {
                 state.throttles.insert(
                     (
                         provider.to_owned(),
                         account.to_owned(),
                         Some(incarnation.to_owned()),
                     ),
-                    until,
+                    observation,
                 );
             }
+            state.burn_velocity = ledger.burn_velocity;
         }
         let (base_entries, base_throttles) = durable_view(&state);
         state.base_entries = base_entries;
@@ -861,6 +907,19 @@ impl ObservedQuotaCache {
         Self {
             state: Mutex::new(state),
             persist_path: Some(path),
+            reset_overrides_dir: None,
+        }
+    }
+
+    /// Path to the backing usage ledger, if configured.
+    pub fn persistence_path(&self) -> Option<&Path> {
+        self.persist_path.as_deref()
+    }
+
+    pub(crate) fn reset_overrides_dir(&self) -> Option<&Path> {
+        match self.persistence_path() {
+            Some(path) => path.parent(),
+            None => self.reset_overrides_dir.as_deref(),
         }
     }
 
@@ -918,6 +977,62 @@ impl ObservedQuotaCache {
             .retain(|(provider, account, incarnation), _| {
                 is_live(provider, account, Some(incarnation))
             });
+        state.burn_velocity.retain_incarnations(is_live);
+    }
+
+    /// Return the learned account rate, falling back to provider history.
+    pub fn learned_burn_rate(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        window_label: Option<&str>,
+    ) -> Option<LearnedBurnRate> {
+        self.state.lock().ok()?.burn_velocity.learned_burn_rate(
+            provider_id,
+            account_id,
+            window_label,
+        )
+    }
+
+    /// Drop observations and cooldowns from before a reset and report whether any were removed.
+    /// Pass `None` for `account_id` to invalidate the whole provider.
+    pub fn invalidate_before_reset(
+        &self,
+        provider_id: &str,
+        account_id: Option<&str>,
+        reset_boundary: OffsetDateTime,
+    ) -> bool {
+        let Some(mut state) = self.lock_persisting() else {
+            return false;
+        };
+        let changed =
+            invalidate_before_reset_locked(&mut state, provider_id, account_id, reset_boundary);
+        if !changed {
+            state.path = None;
+        }
+        changed
+    }
+
+    /// Drop stale observations and cooldowns for all stored, passed resets.
+    pub fn apply_reset_overrides(&self, overrides: &ResetOverrideStore, now: OffsetDateTime) {
+        let mut passed = overrides.passed_overrides(now).peekable();
+        if passed.peek().is_none() {
+            return;
+        }
+        if let Some(mut state) = self.lock_persisting() {
+            let mut changed = false;
+            for (boundary, entry) in passed {
+                changed |= invalidate_before_reset_locked(
+                    &mut state,
+                    &entry.provider_id,
+                    entry.account_id.as_deref(),
+                    boundary,
+                );
+            }
+            if !changed {
+                state.path = None;
+            }
+        }
     }
 
     /// Flush the current state to the ledger (no-op for an in-memory cache).
@@ -953,7 +1068,7 @@ impl ObservedQuotaCache {
         let Some(mut state) = self.lock_persisting() else {
             return;
         };
-        insert_snapshots_locked(&mut state.entries, provider_id, incarnation, snapshots);
+        insert_snapshots_locked(&mut state, provider_id, incarnation, snapshots);
     }
 
     /// [`Self::record_all_for_incarnation`] for snapshots observed on the
@@ -1007,7 +1122,7 @@ impl ObservedQuotaCache {
                 snapshot
             })
             .collect::<Vec<_>>();
-        insert_snapshots_locked(&mut state.entries, provider_id, incarnation, accepted);
+        insert_snapshots_locked(&mut state, provider_id, incarnation, accepted);
     }
 
     /// Record validated snapshots for `(provider_id, account_id, account_incarnation)`
@@ -1043,7 +1158,7 @@ impl ObservedQuotaCache {
             .into_iter()
             .filter(|snapshot| snapshot.account_id == account_id);
         insert_snapshots_locked(
-            &mut state.entries,
+            &mut state,
             provider_id,
             Some(account_incarnation.to_owned()),
             matching,
@@ -1107,7 +1222,7 @@ impl ObservedQuotaCache {
             .into_iter()
             .filter(|snapshot| snapshot.account_id == account_id);
         insert_snapshots_locked(
-            &mut state.entries,
+            &mut state,
             provider_id,
             Some(account_incarnation.to_owned()),
             matching,
@@ -1236,7 +1351,7 @@ impl ObservedQuotaCache {
                                 .into_iter()
                                 .filter(|snapshot| snapshot.account_id == sel.account_id);
                             insert_snapshots_locked(
-                                &mut state.entries,
+                                &mut state,
                                 provider_id,
                                 Some(sel.account_incarnation.to_owned()),
                                 matching,
@@ -1324,6 +1439,42 @@ impl ObservedQuotaCache {
         account_incarnation: Option<&str>,
         resets_at: OffsetDateTime,
     ) {
+        self.record_throttle_until_for_incarnation_at(
+            provider_id,
+            account_id,
+            account_incarnation,
+            resets_at,
+            OffsetDateTime::now_utc(),
+        );
+    }
+
+    /// Record a cooldown together with the timestamp of the 429 observation.
+    pub fn record_throttle_until_for_incarnation_at(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: Option<&str>,
+        resets_at: OffsetDateTime,
+        recorded_at: OffsetDateTime,
+    ) {
+        self.record_throttle_observation_for_incarnation(
+            provider_id,
+            account_id,
+            account_incarnation,
+            resets_at,
+            Some(recorded_at),
+        );
+    }
+
+    /// Record a cooldown with its original observation timestamp, if known.
+    pub fn record_throttle_observation_for_incarnation(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: Option<&str>,
+        resets_at: OffsetDateTime,
+        recorded_at: Option<OffsetDateTime>,
+    ) {
         if provider_id.trim().is_empty() || account_id.trim().is_empty() {
             return;
         }
@@ -1335,12 +1486,15 @@ impl ObservedQuotaCache {
             return;
         };
         let key = (provider_id.to_owned(), account_id.to_owned(), incarnation);
-        if let Some(existing) = state.throttles.get(&key) {
-            if *existing >= resets_at {
-                return;
-            }
-        }
-        state.throttles.insert(key, resets_at);
+        let observation = ThrottleObservation {
+            until: resets_at,
+            recorded_at,
+        };
+        state
+            .throttles
+            .entry(key)
+            .and_modify(|current| current.extend(observation))
+            .or_insert(observation);
     }
 
     /// [`Self::record_throttle_until_for_incarnation`] for a 429 observed on the
@@ -1354,6 +1508,28 @@ impl ObservedQuotaCache {
         account_id: &str,
         account_incarnation: Option<&str>,
         resets_at: OffsetDateTime,
+        dispatched_at: OffsetDateTime,
+    ) {
+        self.record_throttle_observation_for_incarnation_dispatched(
+            provider_id,
+            account_id,
+            account_incarnation,
+            resets_at,
+            OffsetDateTime::now_utc(),
+            dispatched_at,
+        );
+    }
+
+    /// [`Self::record_throttle_until_for_incarnation_dispatched`] that also
+    /// keeps the timestamp of the 429 observation, so a later manual reset can
+    /// tell a pre-reset cooldown from a post-reset one.
+    pub fn record_throttle_observation_for_incarnation_dispatched(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: Option<&str>,
+        resets_at: OffsetDateTime,
+        recorded_at: OffsetDateTime,
         dispatched_at: OffsetDateTime,
     ) {
         if provider_id.trim().is_empty() || account_id.trim().is_empty() {
@@ -1381,15 +1557,22 @@ impl ObservedQuotaCache {
             return;
         }
         let key = (provider_id.to_owned(), account_id.to_owned(), incarnation);
-        if let Some(existing) = state.throttles.get(&key) {
-            if *existing >= resets_at {
-                return;
-            }
-        }
-        if key.2.is_some() {
+        let observation = ThrottleObservation {
+            until: resets_at,
+            recorded_at: Some(recorded_at),
+        };
+        let extends = state
+            .throttles
+            .get(&key)
+            .is_none_or(|existing| existing.until < resets_at);
+        if extends && key.2.is_some() {
             state.throttle_dispatched.insert(key.clone(), dispatched_at);
         }
-        state.throttles.insert(key, resets_at);
+        state
+            .throttles
+            .entry(key)
+            .and_modify(|current| current.extend(observation))
+            .or_insert(observation);
     }
 
     /// Return the active cooldown deadline for `(provider_id, account_id)` at `now`,
@@ -1412,6 +1595,23 @@ impl ObservedQuotaCache {
         account_incarnation: Option<&str>,
         now: OffsetDateTime,
     ) -> Option<OffsetDateTime> {
+        self.throttle_observation_for_incarnation_at(
+            provider_id,
+            account_id,
+            account_incarnation,
+            now,
+        )
+        .map(|observation| observation.until)
+    }
+
+    /// Return the active cooldown and its original observation timestamp, if known.
+    pub fn throttle_observation_for_incarnation_at(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Option<ThrottleObservation> {
         let incarnation = account_incarnation
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -1419,7 +1619,7 @@ impl ObservedQuotaCache {
         let mut state = self.lock_reading()?;
         let key = (provider_id.to_owned(), account_id.to_owned(), incarnation);
         match state.throttles.get(&key).copied() {
-            Some(deadline) if deadline > now => Some(deadline),
+            Some(observation) if observation.until > now => Some(observation),
             Some(_) => {
                 state.throttles.remove(&key);
                 None
@@ -1724,11 +1924,12 @@ impl ObservedQuotaCache {
         ids
     }
 
-    /// Clear all cached observations and throttle deadlines.
+    /// Clear all cached observations, learned rates, and throttle deadlines.
     pub fn clear(&self) {
         if let Some(mut state) = self.lock_persisting() {
             state.entries.clear();
             state.throttles.clear();
+            state.burn_velocity = BurnVelocityTracker::default();
             state.credential_fingerprints.clear();
         }
     }
@@ -1765,6 +1966,22 @@ pub fn snapshot_is_expired_at(snapshot: &QuotaSnapshot, now: OffsetDateTime) -> 
     now - captured > MAX_SNAPSHOT_AGE_WITHOUT_RESET
 }
 
+/// Treat observations from before a passed manual reset as expired.
+pub fn snapshot_is_expired_with_reset_boundary(
+    snapshot: &QuotaSnapshot,
+    now: OffsetDateTime,
+    passed_manual_reset_at: Option<OffsetDateTime>,
+) -> bool {
+    snapshot_is_expired_at(snapshot, now)
+        || passed_manual_reset_at
+            .is_some_and(|boundary| boundary <= now && snapshot_precedes_reset(snapshot, boundary))
+}
+
+pub(crate) fn snapshot_precedes_reset(snapshot: &QuotaSnapshot, boundary: OffsetDateTime) -> bool {
+    OffsetDateTime::parse(&snapshot.captured_at, &Rfc3339)
+        .map_or(true, |captured| captured < boundary)
+}
+
 /// Extract an explicit upstream HTTP 429 `Retry-After` cooldown deadline.
 ///
 /// Only parses explicit positive `Retry-After` headers on HTTP 429; never
@@ -1798,7 +2015,12 @@ pub fn parse_retry_after_deadline(
 /// Shared process-wide disposable cache linking the local relay and dashboard.
 pub fn global_observed_quota_cache() -> Arc<ObservedQuotaCache> {
     static CACHE: OnceLock<Arc<ObservedQuotaCache>> = OnceLock::new();
-    Arc::clone(CACHE.get_or_init(|| Arc::new(ObservedQuotaCache::new())))
+    Arc::clone(CACHE.get_or_init(|| {
+        Arc::new(ObservedQuotaCache {
+            reset_overrides_dir: paths::project_dirs().map(|dirs| dirs.data_dir().to_path_buf()),
+            ..ObservedQuotaCache::new()
+        })
+    }))
 }
 
 /// The one durable cache of `path` shared by every caller of this process: the
@@ -2306,6 +2528,63 @@ mod tests {
 
     fn fixed_time() -> OffsetDateTime {
         OffsetDateTime::parse("2026-12-20T00:00:00Z", &Rfc3339).expect("valid timestamp")
+    }
+
+    #[test]
+    fn reset_invalidation_writes_only_when_a_retained_override_removes_an_observation() {
+        use crate::reset_override::{ManualResetOverride, ResetOverrideSource};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = paths::usage_ledger_path(dir.path());
+        let cache = ObservedQuotaCache::with_persistence(path.clone());
+        let boundary = OffsetDateTime::now_utc();
+        let recorded_at = boundary - TimeDuration::seconds(1);
+        let mut overrides = ResetOverrideStore::load(dir.path()).expect("load overrides");
+        overrides
+            .set_override(
+                ManualResetOverride {
+                    provider_id: "provider".to_owned(),
+                    account_id: None,
+                    resets_at: boundary.format(&Rfc3339).expect("reset time"),
+                    created_at: recorded_at.format(&Rfc3339).expect("creation time"),
+                    source: ResetOverrideSource::Manual,
+                    note: None,
+                },
+                recorded_at,
+            )
+            .expect("set override");
+
+        assert!(!cache.invalidate_before_reset("provider", None, boundary));
+        cache.apply_reset_overrides(&overrides, boundary);
+        assert!(!path.exists());
+
+        let last_retained = boundary + TimeDuration::days(7);
+        let stale = last_retained + TimeDuration::seconds(1);
+        cache.record_throttle_until_for_incarnation_at(
+            "provider",
+            "account",
+            Some("incarnation"),
+            stale + TimeDuration::hours(1),
+            recorded_at,
+        );
+        let before = std::fs::read(&path).expect("ledger with throttle");
+        cache.apply_reset_overrides(&overrides, stale);
+        assert_eq!(std::fs::read(&path).expect("unchanged ledger"), before);
+        assert!(cache.is_throttled_for_incarnation_at(
+            "provider",
+            "account",
+            Some("incarnation"),
+            stale
+        ));
+
+        cache.apply_reset_overrides(&overrides, last_retained);
+        let reloaded = ObservedQuotaCache::with_persistence(path);
+        assert!(!reloaded.is_throttled_for_incarnation_at(
+            "provider",
+            "account",
+            Some("incarnation"),
+            last_retained
+        ));
     }
 
     #[test]

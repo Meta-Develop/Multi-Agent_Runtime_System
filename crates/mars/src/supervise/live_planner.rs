@@ -167,6 +167,15 @@ fn plan_and_bind_with_runner(
     model_selector: &ModelSelector<'_>,
     runner: &dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
 ) -> Result<LivePlannerOutcome> {
+    if planning::contract_first_goal_document(launch.goal)?.is_some() {
+        plan_api::supervisor_plan_and_consultant_from_goal_spec(
+            launch.repo,
+            "",
+            launch.goal,
+            None,
+        )?;
+        return Ok(LivePlannerOutcome::Deterministic);
+    }
     let Some(reason) = planning_need(launch.repo, "", launch.goal) else {
         return Ok(LivePlannerOutcome::Deterministic);
     };
@@ -299,6 +308,9 @@ pub(super) fn bind_with_provider(
 /// every assignment has a typed contract or a check known before launch needs
 /// no planner.
 fn planning_need(repo: &Path, goal: &str, spec: &str) -> Option<&'static str> {
+    if crate::sharding::is_sharded_goal(spec) {
+        return None;
+    }
     let Ok(proposal) = planning::propose_task_decomposition(repo, goal, spec) else {
         return Some("deterministic planning could not resolve the goal");
     };

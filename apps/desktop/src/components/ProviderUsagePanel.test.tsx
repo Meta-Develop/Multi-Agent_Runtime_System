@@ -1,6 +1,6 @@
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import ProviderUsagePanel, {
   MultiAccountUsage,
   formatCountdown,
@@ -11,6 +11,7 @@ import ProviderUsagePanel, {
 import * as tauri from '@/lib/tauri'
 import type {
   AccountUsageDetail,
+  ManualResetOverride,
   ProviderAccountUsage,
   QuotaSnapshot,
   RankedAccountUsage,
@@ -20,6 +21,8 @@ vi.mock('@/lib/tauri', () => ({
   listAccountUsage: vi.fn(),
   refreshAccountUsage: vi.fn(),
   setSelectionPolicy: vi.fn(),
+  setResetOverride: vi.fn(),
+  clearResetOverride: vi.fn(),
 }))
 
 const HOUR = 3_600_000
@@ -97,6 +100,20 @@ const MIXED = usage([
     quota: [snapshot('spent', 1)],
   }),
 ])
+
+function manualReset(
+  accountId: string | null,
+  resetsAt: string,
+): ManualResetOverride {
+  return {
+    providerId: 'codex-cli',
+    accountId,
+    resetsAt,
+    createdAt: new Date().toISOString(),
+    source: 'manual',
+    note: 'Published reset',
+  }
+}
 
 describe('usage helpers', () => {
   it('derives the closed eligibility badge without inferring signal', () => {
@@ -617,6 +634,43 @@ describe('usage helpers', () => {
 })
 
 describe('ProviderUsagePanel', () => {
+  it('displays the governing manual reset, learned burn velocity and priority', () => {
+    const resetsAt = new Date(Date.now() + HOUR).toISOString()
+    const announcement = manualReset('a', resetsAt)
+    render(
+      <ProviderUsagePanel
+        usage={usage([
+          row('a', 1, {
+            quota: [snapshot('a', 0.3)],
+            effectiveResetsAt: resetsAt,
+            manualResetOverride: announcement,
+            learnedBurnRatePerHour: 0.124,
+            burnRateSamples: 2,
+            burnDownBoost: 0.32,
+          }),
+        ])}
+        providerName="Codex CLI"
+        busy={false}
+        onPolicyChange={vi.fn()}
+      />,
+    )
+    const badges = within(
+      screen.getByRole('list', { name: 'Active manual resets' }),
+    )
+    expect(badges.getByText('Manual reset')).toBeVisible()
+    expect(badges.getByText(/Published reset/)).toBeVisible()
+    const accounts = within(
+      screen.getByRole('list', { name: 'Codex CLI accounts by rank' }),
+    )
+    expect(accounts.getByText('Manual reset in')).toBeVisible()
+    expect(accounts.getByText(/59m|1h 0m/)).toHaveAttribute(
+      'datetime',
+      resetsAt,
+    )
+    expect(accounts.getByText('Learned burn rate ~12.4%/h')).toBeVisible()
+    expect(accounts.getByText('Burn-down priority')).toBeVisible()
+  })
+
   it('shows every account side by side with rank, utilization, reset and eligibility', () => {
     render(
       <ProviderUsagePanel
@@ -754,12 +808,85 @@ describe('MultiAccountUsage', () => {
     expect(tauri.listAccountUsage).toHaveBeenCalledWith(undefined)
 
     await user.click(screen.getByRole('button', { name: 'Refresh usage' }))
-    expect(await screen.findByText('FRESH')).toBeVisible()
+    const accounts = within(
+      screen.getByRole('list', { name: 'Codex CLI accounts by rank' }),
+    )
+    expect(await accounts.findByText('FRESH')).toBeVisible()
     expect(tauri.refreshAccountUsage).toHaveBeenCalledWith(undefined)
-    expect(screen.queryByText('SPENT')).toBeNull()
+    expect(accounts.queryByText('SPENT')).toBeNull()
     expect(onUsageChange).toHaveBeenLastCalledWith([
       expect.objectContaining({ providerId: 'codex-cli' }),
     ])
+  })
+
+  it('sets and clears both provider and account overrides, including a masked account override', async () => {
+    const user = userEvent.setup()
+    const accounts = [row('a', 1), row('b', 2)]
+    let entries: ManualResetOverride[] = []
+    vi.mocked(tauri.listAccountUsage).mockImplementation(async () => [
+      usage(accounts, { resetOverrides: entries }),
+    ])
+    vi.mocked(tauri.setResetOverride).mockImplementation(async (input) => {
+      const entry = {
+        ...manualReset(input.accountId ?? null, input.resetsAt),
+        note: input.note ?? null,
+      }
+      entries = [...entries, entry]
+      return entry
+    })
+    vi.mocked(tauri.clearResetOverride).mockImplementation(
+      async (_providerId, accountId) => {
+        entries = entries.filter((entry) => entry.accountId !== accountId)
+        return true
+      },
+    )
+
+    render(<MultiAccountUsage providerNames={{ 'codex-cli': 'Codex CLI' }} />)
+    const scope = await screen.findByRole('combobox', { name: 'Reset scope' })
+    expect(scope).toHaveValue('')
+    await user.click(screen.getByRole('button', { name: '+1h' }))
+    await user.type(
+      screen.getByRole('textbox', { name: 'Note (optional)' }),
+      'Global notice',
+    )
+    await user.click(screen.getByRole('button', { name: 'Set reset' }))
+    expect(await screen.findByText(/Global notice/)).toBeVisible()
+    expect(tauri.setResetOverride).toHaveBeenLastCalledWith({
+      providerId: 'codex-cli',
+      accountId: null,
+      resetsAt: expect.stringMatching(/T.*Z$/),
+      note: 'Global notice',
+    })
+
+    await user.selectOptions(scope, 'b')
+    await user.click(screen.getByRole('button', { name: '+3h' }))
+    await user.click(screen.getByRole('button', { name: 'Set reset' }))
+    expect(
+      await screen.findByRole('button', { name: 'Clear manual reset for B' }),
+    ).toBeVisible()
+    expect(tauri.setResetOverride).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        providerId: 'codex-cli',
+        accountId: 'b',
+      }),
+    )
+
+    await user.click(
+      screen.getByRole('button', { name: 'Clear manual reset for B' }),
+    )
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('button', { name: 'Clear manual reset for B' }),
+      ).toBeNull(),
+    )
+    expect(tauri.clearResetOverride).toHaveBeenLastCalledWith('codex-cli', 'b')
+    await user.selectOptions(scope, '')
+    const form = within(
+      screen.getByRole('group', { name: 'Schedule manual reset' }),
+    )
+    await user.click(form.getByRole('button', { name: 'Clear' }))
+    await waitFor(() => expect(screen.queryByText('Manual reset')).toBeNull())
+    expect(tauri.clearResetOverride).toHaveBeenLastCalledWith('codex-cli', null)
   })
 
   it('pins an account and returns to Auto in one click, then reloads usage', async () => {
@@ -875,5 +1002,98 @@ describe('MultiAccountUsage', () => {
       expect(tauri.listAccountUsage).toHaveBeenCalledWith('codex-cli'),
     )
     await waitFor(() => expect(container).toBeEmptyDOMElement())
+  })
+})
+
+describe('continuous usage monitoring', () => {
+  let visibility: DocumentVisibilityState
+
+  beforeEach(() => {
+    vi.resetAllMocks()
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-29T00:00:00Z'))
+    visibility = 'visible'
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(
+      () => visibility,
+    )
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  async function advance(ms: number) {
+    await act(async () => vi.advanceTimersByTimeAsync(ms))
+  }
+
+  it('polls once per minute while visible, resumes when stale and cleans up', async () => {
+    const cached = usage([row('a', 1)])
+    vi.mocked(tauri.listAccountUsage).mockResolvedValue([cached])
+    vi.mocked(tauri.refreshAccountUsage).mockResolvedValue([
+      usage([row('fresh', 1, { quota: [snapshot('fresh', 0.35)] })]),
+    ])
+    const { unmount } = render(<MultiAccountUsage />)
+    await advance(0)
+    expect(screen.getByText('Live monitoring')).toBeVisible()
+    await advance(59_999)
+    expect(tauri.refreshAccountUsage).not.toHaveBeenCalled()
+    await advance(1)
+    expect(tauri.refreshAccountUsage).toHaveBeenCalledExactlyOnceWith(
+      'codex-cli',
+    )
+    expect(screen.getByText('35%')).toBeVisible()
+
+    visibility = 'hidden'
+    document.dispatchEvent(new Event('visibilitychange'))
+    await advance(120_000)
+    expect(tauri.refreshAccountUsage).toHaveBeenCalledTimes(1)
+
+    visibility = 'visible'
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    expect(tauri.refreshAccountUsage).toHaveBeenCalledTimes(2)
+    unmount()
+    await advance(120_000)
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(tauri.refreshAccountUsage).toHaveBeenCalledTimes(2)
+  })
+
+  it('re-probes each manual and observed boundary once, waiting for an in-flight probe', async () => {
+    const now = Date.now()
+    const observedReset = new Date(now + 10_000).toISOString()
+    const manual = manualReset('a', new Date(now + 5_000).toISOString())
+    const cached = usage([
+      row('a', 1, {
+        manualResetOverride: manual,
+        quota: [snapshot('a', 0.8, { resetsAt: observedReset })],
+      }),
+    ])
+    vi.mocked(tauri.listAccountUsage).mockResolvedValue([cached])
+    let finishFirst: (rows: ProviderAccountUsage[]) => void = () => {}
+    const first = new Promise<ProviderAccountUsage[]>((resolve) => {
+      finishFirst = resolve
+    })
+    vi.mocked(tauri.refreshAccountUsage)
+      .mockReturnValueOnce(first)
+      .mockResolvedValue([cached])
+    render(<MultiAccountUsage />)
+    await advance(0)
+    await advance(5_999)
+    expect(tauri.refreshAccountUsage).not.toHaveBeenCalled()
+    await advance(1)
+    expect(tauri.refreshAccountUsage).toHaveBeenCalledExactlyOnceWith(
+      'codex-cli',
+    )
+    await advance(5_000)
+    expect(tauri.refreshAccountUsage).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      finishFirst([cached])
+    })
+    expect(tauri.refreshAccountUsage).toHaveBeenCalledTimes(2)
+    expect(tauri.refreshAccountUsage).toHaveBeenLastCalledWith('codex-cli')
+    await advance(10_000)
+    expect(tauri.refreshAccountUsage).toHaveBeenCalledTimes(2)
   })
 })

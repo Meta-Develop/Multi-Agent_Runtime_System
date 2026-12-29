@@ -1344,6 +1344,8 @@ struct ManagedWorktreeBinding {
     base_oid: String,
     created_branch_oid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    frozen_contract: Option<FrozenContractBase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     created_branch_ref_stamp: Option<BranchRefStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created_branch_reflog_first_line: Option<String>,
@@ -1351,6 +1353,18 @@ struct ManagedWorktreeBinding {
     created_at_unix_nanos: Option<i64>,
     #[serde(default, skip_serializing_if = "is_false")]
     creation_lock_pending: bool,
+}
+
+/// Creation-bound contract ancestry used by the merge collector.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FrozenContractBase {
+    pub(crate) run_id: String,
+    pub(crate) commit: String,
+    pub(crate) primary_head: String,
+    pub(crate) paths: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) superseded: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -5719,6 +5733,74 @@ impl WorktreeManager {
             _lock: lock,
             _process_lease: process_lease,
         })
+    }
+
+    pub(crate) fn bind_frozen_contract(
+        &self,
+        lease: &ManagedWorktreeWriteLease,
+        contract: FrozenContractBase,
+    ) -> Result<()> {
+        self.verify_write_execution_lease(&lease.record().name, lease)?;
+        let repo = self.open_repository()?;
+        let store = ManagedWorktreeRegistryStore::open(&repo)?;
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        let binding = registry
+            .records
+            .get_mut(&lease.record().name)
+            .context("managed worktree disappeared while binding its frozen contract")?;
+        if binding.base_oid != contract.commit || !binding.branch_created_by_mars {
+            bail!("frozen contract base differs from the managed worktree creation base");
+        }
+        if let Some(previous) = &binding.frozen_contract {
+            if previous != &contract {
+                bail!("managed worktree already has a different frozen contract");
+            }
+            return Ok(());
+        }
+        binding.frozen_contract = Some(contract);
+        store.save(&lock, &mut registry)
+    }
+
+    pub(crate) fn supersede_frozen_contract(&self, run_id: &str, commit: Oid) -> Result<()> {
+        let repo = self.open_repository()?;
+        let store = ManagedWorktreeRegistryStore::open(&repo)?;
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        let commit = commit.to_string();
+        let mut modified = false;
+        for contract in registry
+            .records
+            .values_mut()
+            .filter_map(|binding| binding.frozen_contract.as_mut())
+        {
+            if contract.run_id == run_id && contract.commit == commit && !contract.superseded {
+                contract.superseded = true;
+                modified = true;
+            }
+        }
+        if modified {
+            store.save(&lock, &mut registry)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn frozen_contract_base(
+        &self,
+        record: &WorktreeRecord,
+    ) -> Result<Option<FrozenContractBase>> {
+        let repo = self.open_repository()?;
+        let store = ManagedWorktreeRegistryStore::open(&repo)?;
+        let lock = store.lock()?;
+        let registry = store.load(&lock)?;
+        let binding = registry
+            .records
+            .get(&record.name)
+            .context("managed worktree has no authenticated binding for candidate capture")?;
+        if binding.path != record.path || binding.branch != record.branch {
+            bail!("managed worktree record changed during frozen contract lookup");
+        }
+        Ok(binding.frozen_contract.clone())
     }
 
     /// Compatibility wrapper for the original shared execution lease API.

@@ -1441,6 +1441,17 @@ fn excerpt(contents: &str) -> String {
     contents.chars().take(MAX_CHARS).collect()
 }
 
+/// An unavailable or unsupported semantic map yields no suggestions. The
+/// scheduler still enforces the plan-declared contract boundary.
+pub(crate) fn suggest_contract_paths(
+    repo: &Path,
+    lanes: &BTreeMap<String, Vec<PathBuf>>,
+) -> Vec<crate::merge_semantic::ContractDependencyHint> {
+    crate::repo_semantic::scan_repository(repo)
+        .map(|map| crate::merge_semantic::contract_dependency_hints(&map, lanes))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

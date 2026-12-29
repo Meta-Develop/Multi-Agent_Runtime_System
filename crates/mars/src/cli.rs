@@ -2714,6 +2714,7 @@ fn run_supervise_command(
             let PlanSuperviseArgs {
                 task_file,
                 from_goal,
+                shard_preview,
                 repo,
                 objective_profile,
                 machine_global_config: _machine_global_config,
@@ -2721,6 +2722,9 @@ fn run_supervise_command(
                 worktree_root,
                 json,
             } = args;
+            if shard_preview && from_goal.is_none() {
+                bail!("--shard-preview requires --from-goal");
+            }
             let (checked_plan, mut plan) = match (task_file, from_goal) {
                 (Some(task_file), None) => {
                     match supervise::supervisor_plan_and_document_from_task_file(&repo, task_file) {
@@ -2730,6 +2734,12 @@ fn run_supervise_command(
                 }
                 (None, Some(goal_file)) => {
                     let goal_spec = read_supervise_goal_file(&goal_file)?;
+                    if shard_preview {
+                        return match crate::sharding::preview(&repo, &goal_spec) {
+                            Ok(preview) => print_query_report(&preview, json),
+                            Err(error) => emit_supervisor_plan_error(error, json),
+                        };
+                    }
                     match supervise::supervisor_plan_and_document_from_goal_spec(
                         &repo, "", &goal_spec,
                     ) {
@@ -3070,6 +3080,13 @@ fn run_supervise_command(
             let mut normal_document = None;
             let runtime = match args.runtime {
                 Some(runtime) => runtime,
+                None if !resume_existing
+                    && goal_spec
+                        .as_deref()
+                        .is_some_and(crate::sharding::is_sharded_goal) =>
+                {
+                    supervise::SupervisorRuntime::Codex
+                }
                 None if goal_spec.is_some() && !resume_existing => {
                     let (plan, mut document) =
                         supervise::supervisor_plan_and_document_from_goal_spec(
@@ -3650,6 +3667,10 @@ fn run_before_prepared_supervisor_dispatch_hook() {
 }
 
 fn validate_supervise_goal_spec(spec: String) -> Result<String> {
+    if crate::planning::parse_sharded_goal(&spec)?.is_some() {
+        return Ok(spec);
+    }
+
     // Only the exact core fragment grammar/bounds, with no repository/status,
     // inventory, runtime, store or provider access.
     // Keep the exact validated text for later lowering, without rereading the
@@ -3733,6 +3754,9 @@ struct PlanSuperviseArgs {
     /// High-level goal/spec file to decompose, even when its contents are valid JSON.
     #[arg(long, value_name = "FILE", conflicts_with = "task_file")]
     from_goal: Option<PathBuf>,
+    /// Preview the bounded Git snapshot manifest for a sharded exploration goal.
+    #[arg(long, requires = "from_goal", conflicts_with = "task_file")]
+    shard_preview: bool,
     /// Repository path.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
@@ -5762,11 +5786,28 @@ struct ScopeCommand {
 impl ScopeCommand {
     fn run(self) -> Result<()> {
         match self.command {
-            ScopeSubcommand::Serve(args) => scope::serve(ScopeServeOptions {
+            ScopeSubcommand::Serve {
+                args,
+                include_task_previews,
+            } => scope::serve(ScopeServeOptions {
                 repositories: args.repositories,
                 workspace: args.workspace,
                 bind: args.bind,
+                include_task_previews,
             }),
+            ScopeSubcommand::Runs { repo, json } => Self::print_report(&scope::runs(&repo)?, json),
+            ScopeSubcommand::Topology {
+                repo,
+                family,
+                run,
+                projection,
+                max_nodes,
+                json,
+            } => {
+                let snapshot =
+                    scope::run_topology(&repo, family.as_deref(), &run, projection, max_nodes)?;
+                Self::print_report(&snapshot, json)
+            }
             ScopeSubcommand::Event(args) => {
                 let payload = parse_external_event_payload(&args.payload)?;
                 let event = append_external_orchestration_event(
@@ -5782,12 +5823,49 @@ impl ScopeCommand {
             }
         }
     }
+
+    fn print_report(report: &(impl Serialize + std::fmt::Debug), json: bool) -> Result<()> {
+        if json {
+            println!("{}", serde_json::to_string(report)?);
+            Ok(())
+        } else {
+            print_query_report(report, false)
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
 enum ScopeSubcommand {
     /// Serve the localhost-only Scope observability backend.
-    Serve(ScopeServeArgs),
+    Serve {
+        #[command(flatten)]
+        args: ScopeServeArgs,
+        /// Include bounded task previews in topology responses on this server.
+        #[arg(long)]
+        include_task_previews: bool,
+    },
+    /// List observed runs in a repository.
+    Runs {
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Project a run's current organization and evidence.
+    Topology {
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        family: Option<String>,
+        #[arg(long)]
+        run: String,
+        #[arg(long, value_enum, default_value = "local")]
+        projection: scope::Projection,
+        #[arg(long)]
+        max_nodes: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Append one disclosure-safe event for an external root or directly spawned child.
     Event(EmitScopeEventArgs),
 }
@@ -8691,6 +8769,40 @@ mod cli_integration_tests {
         assert!(Cli::try_parse_from(route_literal_instruction_args(argv)).is_err());
         Ok(())
     }
+    #[test]
+    fn sharded_preview_requires_goal_file_and_parses_through_dry_run() -> Result<()> {
+        let argv = [
+            "mars",
+            "run",
+            "--dry-run",
+            "--from-goal",
+            "explore.json",
+            "--shard-preview",
+            "--json",
+        ];
+        let cli = Cli::try_parse_from(route_literal_instruction_args(argv))?;
+        let Command::Plan(args) = cli.command else {
+            bail!("expected dry-run plan");
+        };
+        assert!(args.shard_preview);
+        assert!(args.json);
+        assert!(Cli::try_parse_from(["mars", "plan", "plan.json", "--shard-preview"]).is_err());
+
+        let (repo, _) = crate::sharding::tests::fixture(&[("README.md", "tracked")])?;
+        let goal = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            goal.path(),
+            r#"{"kind":"sharded_exploration","task":"Inventory tracked files"}"#,
+        )?;
+        let args = PlanSuperviseArgs {
+            from_goal: Some(goal.path().to_path_buf()),
+            repo: repo.path().to_path_buf(),
+            machine_global_config: None,
+            ..args
+        };
+        run_supervise_command(SuperviseSubcommand::Plan(args), None, None)
+    }
+
     #[test]
     fn catalog_only_refresh_is_an_explicit_account_scoped_command() -> Result<()> {
         let parsed = Cli::try_parse_from(["mars", "refresh-codex-models", "--account-id", "work"])?;

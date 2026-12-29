@@ -1,0 +1,14 @@
+{
+  "kind": "sharded_exploration",
+  "task": "Inventory tracked files",
+  "snapshot_oid": "1111111111111111111111111111111111111111",
+  "paths": [
+    "src/**"
+  ],
+  "strategy": "locality",
+  "role": "researcher",
+  "max_shards": 129,
+  "max_bytes_per_shard": 65536,
+  "max_lines_per_shard": 1600,
+  "hard_tokens": 4000000
+}

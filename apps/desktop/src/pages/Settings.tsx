@@ -4,11 +4,29 @@ import AccountAuthorityNotice from '@/components/AccountAuthorityNotice'
 import PageHeader from '@/components/PageHeader'
 import NotImplemented from '@/components/NotImplemented'
 import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+  ThemeToggle,
+} from '@/components/ui'
+import {
   cliInstallStatus,
   installBundledCliToPath,
   type CliInstallStatus,
 } from '@/lib/tauri'
+import { useThemePreference, type ThemePreference } from '@/lib/theme'
 import thirdPartyNotice from '../../NOTICE?raw'
+
+const THEME_DESCRIPTION: Record<ThemePreference, string> = {
+  system: 'Following your operating system appearance.',
+  light: 'Light theme is always used.',
+  dark: 'Dark theme is always used.',
+}
 
 function errorMessage(error: unknown): string {
   if (typeof error === 'string' && error !== '') return error
@@ -62,141 +80,203 @@ function MarsCliSection() {
     status !== null && status.bundledAvailable && !status.installedViaBundle
 
   return (
-    <section
+    <Card
+      role="region"
       aria-labelledby="mars-cli-heading"
-      className="panel mt-6 p-4"
       data-testid="mars-cli-section"
     >
-      <h2 id="mars-cli-heading" className="text-base font-semibold">
-        MARS CLI (<code>mars</code>)
-      </h2>
-      {loading && (
-        <p className="mt-3 text-sm text-ink-muted" role="status">
-          Checking the bundled mars CLI…
-        </p>
-      )}
-      {status !== null && (
-        <>
-          <p className="mt-3 text-sm text-ink-muted">{status.detail}</p>
-          <dl className="mt-3 grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 text-sm">
-            <dt className="text-ink-muted">Bundled CLI</dt>
-            <dd>{status.bundledAvailable ? 'Present' : 'Not found'}</dd>
-            <dt className="text-ink-muted">Installed from this app</dt>
-            <dd>{status.installedViaBundle ? 'Yes' : 'No'}</dd>
-            <dt className="text-ink-muted">On PATH</dt>
-            <dd>{status.onPath ? 'Yes' : 'No'}</dd>
-            {status.installTargetPath !== null && (
-              <>
-                <dt className="text-ink-muted">Install location</dt>
-                <dd className="break-all font-mono text-xs">
-                  {status.installTargetPath}
-                </dd>
-              </>
-            )}
-          </dl>
-          {status.needsShellPathHint && status.shellPathSnippet !== null && (
-            <div className="mt-3 text-sm">
-              <p>
-                <code>~/.local/bin</code> is not on your PATH yet. Add this line
-                to your shell profile, then open a new terminal:
-              </p>
-              <pre
-                aria-label="Shell PATH snippet"
-                className="mt-2 overflow-x-auto rounded bg-surface-sunken p-2 font-mono text-xs"
-              >
-                {status.shellPathSnippet}
-              </pre>
-            </div>
-          )}
-          {canInstall && !confirming && (
-            <button
-              type="button"
-              className="btn btn-primary mt-4"
-              disabled={busy}
-              onClick={() => (replacing ? setConfirming(true) : install(false))}
-            >
-              {replacing
-                ? 'Replace existing mars CLI'
-                : 'Install mars CLI to PATH'}
-            </button>
-          )}
-          {canInstall && confirming && (
-            <div
-              role="alertdialog"
-              aria-label="Confirm replacement"
-              className="mt-4"
-            >
-              <p className="text-sm">
-                A different <code>mars</code> already exists
-                {status.installTargetPath !== null && (
-                  <>
-                    {' '}
-                    at{' '}
-                    <code className="break-all">
-                      {status.installTargetPath}
-                    </code>
-                  </>
-                )}
-                . Replace it with the bundled mars CLI?
-              </p>
-              <div className="mt-2 flex gap-2">
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  disabled={busy}
-                  onClick={() => install(true)}
+      <CardHeader>
+        <CardTitle id="mars-cli-heading">
+          MARS CLI (<code className="font-mono">mars</code>)
+        </CardTitle>
+        <CardDescription>
+          Command-line interface bundled with this application.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="grid gap-3">
+        {loading && (
+          <p className="text-[13px] leading-5 text-ink-muted" role="status">
+            Checking the bundled mars CLI…
+          </p>
+        )}
+        {status !== null && (
+          <>
+            <p className="text-[13px] leading-5 text-ink-muted">
+              {status.detail}
+            </p>
+            <dl className="grid grid-cols-[max-content_1fr] items-center gap-x-4 gap-y-1.5 rounded-inner bg-surface-well px-3 py-2.5 text-[13px] leading-5 ring-1 ring-border-subtle ring-inset">
+              <dt className="text-ink-muted">Bundled CLI</dt>
+              <dd>
+                <Badge variant={status.bundledAvailable ? 'ok' : 'warn'}>
+                  {status.bundledAvailable ? 'Present' : 'Not found'}
+                </Badge>
+              </dd>
+              <dt className="text-ink-muted">Installed from this app</dt>
+              <dd>
+                <Badge variant={status.installedViaBundle ? 'ok' : 'secondary'}>
+                  {status.installedViaBundle ? 'Yes' : 'No'}
+                </Badge>
+              </dd>
+              <dt className="text-ink-muted">On PATH</dt>
+              <dd>
+                <Badge variant={status.onPath ? 'ok' : 'secondary'}>
+                  {status.onPath ? 'Yes' : 'No'}
+                </Badge>
+              </dd>
+              {status.installTargetPath !== null && (
+                <>
+                  <dt className="text-ink-muted">Install location</dt>
+                  <dd className="font-mono text-xs break-all">
+                    {status.installTargetPath}
+                  </dd>
+                </>
+              )}
+            </dl>
+            {status.needsShellPathHint && status.shellPathSnippet !== null && (
+              <div className="text-[13px] leading-5">
+                <p>
+                  <code className="font-mono">~/.local/bin</code> is not on your
+                  PATH yet. Add this line to your shell profile, then open a new
+                  terminal:
+                </p>
+                <pre
+                  aria-label="Shell PATH snippet"
+                  className="mt-2 overflow-x-auto rounded-inner bg-surface-well p-2 font-mono ring-1 ring-border-subtle ring-inset text-xs"
                 >
-                  Confirm replacement
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={busy}
-                  onClick={() => setConfirming(false)}
-                >
-                  Cancel
-                </button>
+                  {status.shellPathSnippet}
+                </pre>
               </div>
-            </div>
-          )}
-        </>
-      )}
-      {error !== null && (
-        <p className="mt-3 text-sm text-danger" role="alert">
-          {error}
-        </p>
-      )}
-    </section>
+            )}
+            {canInstall && !confirming && (
+              <div>
+                <Button
+                  variant="primary"
+                  disabled={busy}
+                  onClick={() =>
+                    replacing ? setConfirming(true) : install(false)
+                  }
+                >
+                  {replacing
+                    ? 'Replace existing mars CLI'
+                    : 'Install mars CLI to PATH'}
+                </Button>
+              </div>
+            )}
+            {canInstall && confirming && (
+              <Alert
+                variant="warn"
+                role="alertdialog"
+                aria-label="Confirm replacement"
+              >
+                <div className="col-start-2 grid gap-2.5 text-[13px] leading-5">
+                  <p>
+                    A different <code className="font-mono">mars</code> already
+                    exists
+                    {status.installTargetPath !== null && (
+                      <>
+                        {' '}
+                        at{' '}
+                        <code className="font-mono break-all">
+                          {status.installTargetPath}
+                        </code>
+                      </>
+                    )}
+                    . Replace it with the bundled mars CLI?
+                  </p>
+                  <div className="flex gap-2">
+                    <Button
+                      variant="destructive"
+                      disabled={busy}
+                      onClick={() => install(true)}
+                    >
+                      Confirm replacement
+                    </Button>
+                    <Button
+                      disabled={busy}
+                      onClick={() => setConfirming(false)}
+                    >
+                      Cancel
+                    </Button>
+                  </div>
+                </div>
+              </Alert>
+            )}
+          </>
+        )}
+        {error !== null && (
+          <Alert variant="danger" role="alert">
+            <p className="col-start-2 text-[13px] leading-5">{error}</p>
+          </Alert>
+        )}
+      </CardContent>
+    </Card>
   )
 }
 
 export default function Settings() {
+  const theme = useThemePreference()
   return (
     <>
       <PageHeader
         title="Settings"
         description="Credential storage backend, backup retention, relay binding, and diagnostics."
       />
-      <AccountAuthorityNotice />
-      <NotImplemented requirement="FR-3">
-        Storage backend selection appears once the keychain and encrypted-file
-        stores are implemented.
-      </NotImplemented>
-      <MarsCliSection />
-      <section
-        aria-labelledby="third-party-notices-heading"
-        className="panel mt-6 p-4"
-      >
-        <h2
-          id="third-party-notices-heading"
-          className="text-base font-semibold"
-        >
-          Third-party notices
-        </h2>
-        <pre className="mt-3 whitespace-pre-wrap break-words font-mono text-xs text-ink-muted">
-          {thirdPartyNotice}
-        </pre>
-      </section>
+      <div className="grid max-w-[880px] gap-4">
+        <Card role="region" aria-labelledby="appearance-heading">
+          <CardContent className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+            <div className="min-w-0">
+              <h2
+                id="appearance-heading"
+                className="text-[13px] leading-5 font-semibold"
+              >
+                Appearance
+              </h2>
+              <p className="text-xs leading-5 text-ink-muted" role="status">
+                {THEME_DESCRIPTION[theme]}
+              </p>
+            </div>
+            <ThemeToggle showLabels />
+          </CardContent>
+        </Card>
+
+        <div className="grid gap-4">
+          <AccountAuthorityNotice />
+          <Card role="region" aria-labelledby="storage-heading">
+            <CardHeader>
+              <CardTitle id="storage-heading">
+                Storage &amp; diagnostics
+              </CardTitle>
+              <CardDescription>
+                Credential storage backend and backup behavior.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <NotImplemented requirement="FR-3">
+                Storage backend selection appears once the keychain and
+                encrypted-file stores are implemented.
+              </NotImplemented>
+            </CardContent>
+          </Card>
+        </div>
+
+        <MarsCliSection />
+
+        <Card role="region" aria-labelledby="third-party-notices-heading">
+          <CardHeader>
+            <CardTitle id="third-party-notices-heading">
+              Third-party notices
+            </CardTitle>
+            <CardDescription>
+              Open-source licenses bundled with this application.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <pre className="max-h-96 overflow-auto rounded-inner bg-surface-well p-3 font-mono ring-1 ring-border-subtle ring-inset text-xs leading-5 break-words whitespace-pre-wrap text-ink-muted">
+              {thirdPartyNotice}
+            </pre>
+          </CardContent>
+        </Card>
+      </div>
     </>
   )
 }

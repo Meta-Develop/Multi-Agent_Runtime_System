@@ -789,7 +789,11 @@ pub(super) fn record_final_report_decisions(
         writer,
         &report.id,
         Some(orchestrator_parent_id),
-        OrchestrationRole::Orchestrator,
+        if report.role == AgentRole::Auditor {
+            OrchestrationRole::Auditor
+        } else {
+            OrchestrationRole::Orchestrator
+        },
         if report_failed(report) {
             OrchestrationEventKind::Reject
         } else {

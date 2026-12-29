@@ -9,6 +9,7 @@ use super::accepted_task_cost::{
 use super::environment_observation::AccountObserveOutcomeKind;
 use super::*;
 use crate::selection::OutcomeResult;
+use anyhow::ensure;
 
 #[cfg(target_os = "linux")]
 use coding_agent_manager_lib::account_authority::{
@@ -532,7 +533,9 @@ pub(super) fn configure_coordinator_dispatch_budget<'a>(
             coordinators.push(assignment);
         } else if assignment.role == AgentRole::Worker {
             direct_workers.push(assignment);
-        } else if assignment.role == AgentRole::Researcher {
+        } else if assignment.role == AgentRole::Researcher
+            || super::sharded_exploration::is_shard(assignment)
+        {
             researchers.push(assignment);
         }
     }
@@ -561,6 +564,15 @@ pub(super) fn configure_coordinator_dispatch_budget<'a>(
     };
     for assignment in researchers.into_iter().chain(direct_workers) {
         add(&assignment.id, assignment.role, assignment.id.clone())?;
+        if super::sharded_exploration::is_shard(assignment) {
+            for index in 0..review_lens_count {
+                add(
+                    &assignment.id,
+                    AgentRole::Auditor,
+                    review_lens_auditor_id(assignment, index),
+                )?;
+            }
+        }
     }
     for coordinator in coordinators {
         // The managed source and continuation use the same task identity.
@@ -726,11 +738,12 @@ fn refresh_coordinator_dispatch_budget(
     )
 }
 
-struct SchedulerProgress {
+struct SchedulerProgress<'contract> {
     indexed_outcomes: Vec<Option<AssignmentExecutionOutcome>>,
     plan_revisions: Vec<super::dynamic_replan::PlanRevision>,
     prepared_preclaim_decisions: Option<Vec<PreclaimDecision>>,
     prepared_preclaim_evidence: Option<PreclaimRunEvidence>,
+    contract_first: Option<&'contract contract_first::ContractFirst>,
     health_breaker: SwarmHealthCircuitBreaker,
     budget_prevented_dispatch: bool,
     budget_denied_assignment_indices: BTreeSet<usize>,
@@ -740,7 +753,7 @@ struct SchedulerProgress {
     budget_degradation: BudgetDegradationController,
 }
 
-impl SchedulerProgress {
+impl SchedulerProgress<'_> {
     #[cfg(test)]
     fn new(assignment_count: usize, max_concurrent_children: usize) -> Self {
         Self::new_with_selection_state(
@@ -763,6 +776,7 @@ impl SchedulerProgress {
             plan_revisions: Vec::new(),
             prepared_preclaim_decisions: None,
             prepared_preclaim_evidence: None,
+            contract_first: None,
             health_breaker: SwarmHealthCircuitBreaker::default(),
             budget_prevented_dispatch: false,
             budget_denied_assignment_indices: BTreeSet::new(),
@@ -2027,6 +2041,7 @@ struct CollectedAssignmentOutcomes {
     usage_samples: Vec<RoleUsageSample>,
     usage_incomplete: bool,
     orchestrator_reports: Vec<OrchestratorReviewReport>,
+    shard_coverage: Option<Box<super::sharded_exploration::ShardCoverage>>,
     escalation_ledger: super::escalation::RunEscalationLedger,
     plan_revisions: Vec<super::dynamic_replan::PlanRevision>,
     gate_denials: Vec<GateDenial>,
@@ -2437,6 +2452,25 @@ struct DynamicReplanWaveEvaluation {
     escalation_ingestion_failed: bool,
 }
 
+fn should_pause_for_human(
+    failed: bool,
+    contract: Option<&contract_first::ContractFirst>,
+    contract_pause_safe: bool,
+    ledger: &super::escalation::RunEscalationLedger,
+) -> bool {
+    ledger.has_awaiting_human()
+        && (!failed
+            || (contract_pause_safe
+                && contract.is_some_and(|contract| {
+                    ledger.records().iter().any(|record| {
+                        matches!(
+                            record.state,
+                            super::escalation::EscalationDispositionState::AwaitingHuman { .. }
+                        ) && record.proposal.requests_contract_revision(contract)
+                    })
+                })))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_live_o2_dynamic_replan_wave(
     completed_wave_indices: &BTreeSet<usize>,
@@ -2554,6 +2588,20 @@ fn evaluate_live_o2_dynamic_replan_wave(
     let mut ordinal = 0usize;
     for record in pending_records {
         let proposal = &record.proposal;
+        if let Some(contract) = progress.contract_first {
+            if proposal.requests_contract_revision(contract) && controller.revisions().is_empty() {
+                ledger.request_human_decision(
+                    &proposal.proposal_id,
+                    "a frozen contract change requires an authenticated approval and O2 plan revision".into(),
+                )?;
+            } else {
+                ledger.reject(
+                    &proposal.proposal_id,
+                    "contract-first revisions are limited to frozen contract paths requested by implementation lanes; file other follow-up in a fresh run".into(),
+                )?;
+            }
+            continue;
+        }
         if primary_worktree_target {
             ledger.request_human_decision(
                 &proposal.proposal_id,
@@ -2817,6 +2865,19 @@ fn schedule_preclaim_decision(
     fallback_evidence: Option<&PreclaimRunEvidence>,
     index: usize,
 ) -> Result<PreclaimDecision> {
+    if let Some(wave) = context.worktree_creation.contract_wave() {
+        let assignment = &context.plan.assignments[index];
+        wave.commands(&assignment.id)?;
+        ensure!(
+            !context.existing_ids.contains(&assignment.id),
+            "contract wave assignment '{}' requires a fresh managed worktree",
+            assignment.id
+        );
+        contract_first::enforce_read_only(
+            &assignment.assigned_paths,
+            wave.frozen_paths(&assignment.id),
+        )?;
+    }
     if let Some(decision) = progress.prepared_preclaim_decision(index)? {
         if decision.assignment_id != context.plan.assignments[index].id {
             bail!("prepared pre-claim decision assignment binding changed");
@@ -4982,6 +5043,7 @@ fn build_supervisor_final_report(
             accepted: success,
         }),
         primary_base_snapshot: primary_base_snapshot.map(PrimaryBaseSnapshotSummary::from),
+        shard_coverage: collected.shard_coverage,
         assigned_paths: plan
             .assignments
             .iter()
@@ -5633,6 +5695,14 @@ fn write_scheduler_evidence(
     {
         write_researcher_schemas(initialization.artifact_writer)?;
     }
+    if initialization
+        .plan
+        .assignments
+        .iter()
+        .any(|assignment| assignment.role == AgentRole::Auditor)
+    {
+        super::schema_artifacts::write_exploration_auditor_schemas(initialization.artifact_writer)?;
+    }
     write_codex_worker_schema(
         initialization.artifact_writer,
         Path::new("schemas/worker-report.codex-output.schema.json"),
@@ -5951,8 +6021,27 @@ fn prepare_supervisor_run(
         options.runtime,
         plan_metadata.execution_target.as_ref(),
     )?;
+    if plan_metadata.contract_first.is_some() {
+        ensure!(
+            execution_runtime == SupervisorExecutionRuntime::Verified
+                && matches!(worktree_creation, SupervisorWorktreeCreation::Bound(_))
+                && !options.allow_dirty_primary,
+            "contract_first requires a verified clean managed-worktree run"
+        );
+        ensure!(
+            super::owner_checks::captured_binding().is_none()
+                && assignment_metadata.parent_validation.is_none(),
+            "contract_first uses its own candidate-bound checks"
+        );
+    }
     let runtime = options.runtime;
     let repo = discover_repo_root(&options.repo)?;
+    super::sharded_exploration::validate_launch(
+        &repo,
+        &plan_metadata,
+        options,
+        execution_runtime == SupervisorExecutionRuntime::Verified,
+    )?;
     super::prior_input::require_binding_repo(&repo)?;
     super::runtime_executables::require_binding_repo_run(&repo, &options.run_id)?;
     super::runtime_executables::validate_plan(&plan, options)?;
@@ -5979,6 +6068,10 @@ fn prepare_supervisor_run(
         options.run_id.clone(),
         "mars-supervise",
     )?;
+    if plan_metadata.shard_manifest.is_some() && worktree_creation.primary_base_snapshot().is_some()
+    {
+        bail!("sharded exploration cannot use a primary worktree snapshot");
+    }
     if let Some(record) = worktree_creation.primary_base_snapshot() {
         if record.run_id != options.run_id.as_str() || options.allow_dirty_primary {
             bail!("primary base snapshot requires its bound run and explicit snapshot admission");
@@ -6121,12 +6214,15 @@ fn prepare_supervisor_run(
     )?;
     let max_concurrent_children = admission_policy_input.resolved_bound;
     resolve_preselection_objective_profile(&repo, &mut plan_metadata)?;
-    let assignment_shapes = AssignmentSelectionShapes::validate(
+    let mut assignment_shapes = AssignmentSelectionShapes::validate(
         &plan,
         &validated_scheduler_assignment_schedule(&plan, &plan_metadata)?,
         plan_metadata.resolved_routing_policy.as_ref(),
     )?
     .with_researcher_source_inputs(&assignment_metadata.source_inputs);
+    // Freeze launch authority for an approved O1 revision alongside the initial Worker roles.
+    assignment_shapes.contract_revision = plan_metadata.contract_first.is_some()
+        && plan.assignments.len() < plan.max_child_assignments;
     let mut selector_plan = plan.clone();
     selector_plan.assignments = selector_plan
         .assignments
@@ -6235,6 +6331,12 @@ fn prepare_supervisor_run(
             budget_ledger.report()?,
         )
         .with_inbox_pr_source_head(worktree_creation.expected_inbox_pr_source_head()),
+    )?;
+    super::sharded_exploration::write_authenticated_manifest(
+        &repo,
+        &mut artifact_writer,
+        &options.run_id,
+        plan_metadata.shard_manifest.as_deref(),
     )?;
     let run_dir = artifact_writer.run_dir().to_path_buf();
     let dirs = RunDirs::for_writer(&artifact_writer);
@@ -8709,7 +8811,7 @@ fn terminal_publishable(
                 == Some(&inspection.changed_paths)
             && inspection.changed_paths.iter().all(|path| {
                 assignment.phase == AssignmentPhase::Execution
-                    && assignment.role != AgentRole::Researcher
+                    && !matches!(assignment.role, AgentRole::Researcher | AgentRole::Auditor)
                     && assignment
                         .assigned_paths
                         .iter()
@@ -10764,6 +10866,7 @@ fn freeze_selected_secondary_managed_launch_bindings(
     } else {
         None
     };
+    let child_runtime = resolved_runtime(AgentRole::ChildOrchestrator)?;
     for runtime in [
         SupervisorRuntime::Grok,
         SupervisorRuntime::GeminiCli,
@@ -10775,7 +10878,8 @@ fn freeze_selected_secondary_managed_launch_bindings(
                 .iter()
                 .any(|assignment| assignment.runtime == Some(runtime))
                 && nested_runtime != Some(runtime)
-                && auditor_runtime != Some(runtime))
+                && auditor_runtime != Some(runtime)
+                && child_runtime != Some(runtime))
         {
             continue;
         }
@@ -11403,6 +11507,15 @@ fn persist_supervisor_predispatch_failure(
         message: finding_message,
         paths: Vec::new(),
     });
+    let mut success = false;
+    super::sharded_exploration::record_shard_coverage(
+        plan_metadata.shard_manifest.as_deref(),
+        &mut collected.shard_coverage,
+        &collected.orchestrator_reports,
+        &collected.candidate_inspections,
+        &mut collected.findings,
+        &mut success,
+    );
     let mut final_report = build_supervisor_final_report(SupervisorFinalReportConstruction {
         plan,
         runtime_model_catalog,
@@ -11415,7 +11528,7 @@ fn persist_supervisor_predispatch_failure(
         report_run_dir,
         runtime: options.runtime,
         execution_runtime: SupervisorExecutionRuntime::NonpublishableSimulation,
-        success: false,
+        success,
         run_budget_report: Some(run_budget_report.clone()),
         budget_degradations: Vec::new(),
         assignment_effort_bindings: Vec::new(),
@@ -11932,7 +12045,42 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             progress.budget_degradation.policy.this_run_run_dir = Some(run_dir.clone());
             progress.install_preclaim_decisions(preclaim_decisions)?;
             progress.prepared_preclaim_evidence = Some(preclaim_evidence);
-            let mut wave_pending: BTreeSet<usize> = (0..plan.assignments.len()).collect();
+            progress.contract_first = plan_metadata.contract_first.as_deref();
+            let contract_index = plan_metadata
+                .contract_first
+                .as_ref()
+                .map(|contract| {
+                    plan.assignments
+                        .iter()
+                        .position(|assignment| assignment.id == contract.contract_wave)
+                        .context("validated contract wave assignment is missing")
+                })
+                .transpose()?;
+            let contract_cleanliness = if contract_index.is_some() {
+                match worktree_creation {
+                    SupervisorWorktreeCreation::Bound(cleanliness) => Some(cleanliness),
+                    _ => bail!("contract wave requires a bound repository cleanliness capability"),
+                }
+            } else {
+                None
+            };
+            let mut contract_wave = plan_metadata
+                .contract_first
+                .as_ref()
+                .map(|contract| {
+                    let primary_head = current_head_oid(&repo)?;
+                    Ok::<_, anyhow::Error>(contract_first::WaveExecution {
+                        base: primary_head,
+                        primary_head,
+                        plan: contract,
+                        mode: contract_first::WaveMode::Freeze,
+                    })
+                })
+                .transpose()?;
+            let mut wave_pending: BTreeSet<usize> = contract_index.map_or_else(
+                || (0..plan.assignments.len()).collect(),
+                |index| BTreeSet::from([index]),
+            );
             let mut scheduler_result = Ok(());
             loop {
                 let completed_wave_indices = wave_pending.clone();
@@ -11950,7 +12098,12 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                         dirs: &dirs,
                         execution_runtime,
                         execution_target: plan_metadata.execution_target.as_ref(),
-                        worktree_creation,
+                        worktree_creation: match (contract_cleanliness, contract_wave.as_ref()) {
+                            (Some(cleanliness), Some(wave)) => {
+                                SupervisorWorktreeCreation::ContractWave(cleanliness, wave)
+                            }
+                            _ => worktree_creation,
+                        },
                         manager: &manager,
                         existing_ids: &existing_ids,
                         sync_store,
@@ -11982,6 +12135,38 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                         )
                     }
                 };
+                if let Some((wave, index)) = contract_wave.as_mut().zip(contract_index) {
+                    if wave.mode == contract_first::WaveMode::Freeze {
+                        let next_base = wave_result.and_then(|()| {
+                            let outcome = progress.indexed_outcomes[index].as_ref()
+                                .filter(|outcome| assignment_outcome_succeeded(outcome))
+                                .context("contract wave did not earn acceptance; implementation lanes were withheld")?;
+                            ensure!(
+                                outcome.escalation_proposals.is_empty()
+                                    && outcome.report.as_ref().is_some_and(|report| report.escalation_proposals.is_empty()),
+                                "contract wave raised an unresolved escalation"
+                            );
+                            contract_first::freeze(
+                                &shared_artifacts, &repo, wave, &wave.plan.contract_wave,
+                                "reports/contract-freeze.json", outcome,
+                            )
+                        });
+                        match next_base {
+                            Ok(base) => {
+                                wave.base = base;
+                                wave.mode = contract_first::WaveMode::Implementation;
+                                wave_pending = (0..plan.assignments.len())
+                                    .filter(|candidate| *candidate != index)
+                                    .collect();
+                                continue;
+                            }
+                            Err(error) => {
+                                scheduler_result = Err(error);
+                                break;
+                            }
+                        }
+                    }
+                }
                 let Some(controller) = dynamic_controller.as_mut() else {
                     scheduler_result = wave_result;
                     break;
@@ -12409,7 +12594,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     }
     let environment_failures =
         aggregate_environment_failures(&collected.command_records, &collected.orchestrator_reports);
-    let failed = run_result.is_err()
+    let mut success = !(run_result.is_err()
         || !release_errors.is_empty()
         || !semantic_release_errors.is_empty()
         || collected.assignment_execution_failed
@@ -12420,12 +12605,34 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         || breaker_tripped
         || field_guide_mutation_failed
         || !environment_failures.is_empty()
-        || collected.orchestrator_reports.iter().any(report_failed);
-    let success = !failed;
+        || collected.orchestrator_reports.iter().any(report_failed));
+    super::sharded_exploration::record_shard_coverage(
+        plan_metadata.shard_manifest.as_deref(),
+        &mut collected.shard_coverage,
+        &collected.orchestrator_reports,
+        &collected.candidate_inspections,
+        &mut collected.findings,
+        &mut success,
+    );
     let (report_plan_file, report_run_dir) =
         supervisor_report_paths(&repo, &options.plan_file, &run_dir, &options.run_id);
     let usage_complete = !collected.usage_incomplete;
-    let awaiting_human = !failed && collected.escalation_ledger.has_awaiting_human();
+    let contract_pause_safe = run_result.is_ok()
+        && release_errors.is_empty()
+        && semantic_release_errors.is_empty()
+        && !budget_prevented_dispatch
+        && !budget_accounting_failed
+        && !collected.external_containment_failed
+        && !final_primary_integrity_failed
+        && !breaker_tripped
+        && !field_guide_mutation_failed
+        && environment_failures.is_empty();
+    let awaiting_human = should_pause_for_human(
+        !success,
+        plan_metadata.contract_first.as_deref(),
+        contract_pause_safe,
+        &collected.escalation_ledger,
+    );
     // Same-run continuation requires the ordinary clean primary base. End a
     // snapshot run at this boundary so new work must bind a new capture.
     let pause_eligible = awaiting_human && primary_base_snapshot.is_none();
@@ -12434,7 +12641,6 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             collected.usage_samples.clone(),
             collected.candidate_inspections.clone(),
             collected.command_records.clone(),
-            collected.selection_decisions.clone(),
             collected.preclaim_parked_assignment_ids.clone(),
             collected.findings.clone(),
             collected.gate_denials.clone(),
@@ -12549,7 +12755,6 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             paused_usage_samples,
             paused_candidate_inspections,
             paused_command_records,
-            paused_selection_decisions,
             paused_preclaim_parked_assignment_ids,
             paused_prior_findings,
             paused_prior_gate_denials,
@@ -12581,7 +12786,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 .as_ref()
                 .and_then(|budget| budget.max_duration_seconds)
                 .or(plan_metadata.run_budget_max_duration_seconds);
-            let paused_state = PausedAwaitingHumanRunState {
+            let mut paused_state = PausedAwaitingHumanRunState {
                 schema_version: PAUSED_AWAITING_HUMAN_STATE_VERSION,
                 run_id: final_report.run_id.as_str().to_string(),
                 plan: plan.clone(),
@@ -12605,7 +12810,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 usage_samples: paused_usage_samples,
                 candidate_inspections: paused_candidate_inspections,
                 command_records: paused_command_records,
-                selection_decisions: paused_selection_decisions,
+                selection_decisions: Vec::new(),
                 prior_findings: paused_prior_findings,
                 prior_gate_denials: paused_prior_gate_denials,
                 prior_gate_correction_outcomes: paused_prior_gate_correction_outcomes,
@@ -12616,16 +12821,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 preclaim_parked_assignment_ids: paused_preclaim_parked_assignment_ids,
             };
             let rel_path = paused_awaiting_human_state_path(final_report.plan_revisions.len());
-            let mut paused_bytes = serde_json::to_vec_pretty(&paused_state)
-                .context("serialize paused awaiting-human run state")?;
-            paused_bytes.push(b'\n');
-            if paused_bytes.len() > MAX_SUPERVISOR_REPORT_BYTES {
-                bail!(
-                    "paused awaiting-human state {} exceeds {} byte limit",
-                    rel_path.display(),
-                    MAX_SUPERVISOR_REPORT_BYTES
-                );
-            }
+            let paused_bytes = paused_state.encode_checkpoint(&rel_path)?;
             let paused_state_sha256 = crate::artifacts::state_auth::sha256_hex(&paused_bytes);
             artifact_writer.write_bytes(
                 &rel_path,
@@ -12761,6 +12957,51 @@ pub(super) struct PausedAwaitingHumanRunState {
     pub(super) preclaim_parked_assignment_ids: BTreeSet<String>,
 }
 
+impl PausedAwaitingHumanRunState {
+    fn encode_checkpoint(&mut self, path: &Path) -> Result<Vec<u8>> {
+        // Every selector event includes its full normalized input. Store the
+        // replay history once, at the top level of the authenticated pause.
+        if let Some(execution) = self
+            .paused_report
+            .role_economics_profile
+            .as_mut()
+            .and_then(|profile| profile.execution.as_mut())
+            .filter(|execution| !execution.selection_decisions.is_empty())
+        {
+            ensure!(
+                self.selection_decisions.is_empty()
+                    || self.selection_decisions == execution.selection_decisions,
+                "paused report selector history disagrees with resume state"
+            );
+            self.selection_decisions = std::mem::take(&mut execution.selection_decisions);
+        }
+        let mut bytes =
+            serde_json::to_vec(self).context("serialize paused awaiting-human run state")?;
+        bytes.push(b'\n');
+        ensure!(
+            bytes.len() <= MAX_SUPERVISOR_REPORT_BYTES,
+            "paused awaiting-human state {} exceeds {} byte limit",
+            path.display(),
+            MAX_SUPERVISOR_REPORT_BYTES
+        );
+        Ok(bytes)
+    }
+
+    fn restore_report_selection_history(&mut self) {
+        if let Some(execution) = self
+            .paused_report
+            .role_economics_profile
+            .as_mut()
+            .and_then(|profile| profile.execution.as_mut())
+        {
+            // Older pauses already carry a complete embedded report.
+            if execution.selection_decisions.is_empty() {
+                execution.selection_decisions = std::mem::take(&mut self.selection_decisions);
+            }
+        }
+    }
+}
+
 pub(super) fn inspect_paused_awaiting_human_runtime(
     repo: &Path,
     run_id: &RunId,
@@ -12866,7 +13107,7 @@ fn finalize_paused_run_from_rejections_with_retention(
         );
     }
     let mut artifact_writer = ArtifactRunWriter::reopen_unfinalized(repo, &pause.artifact)?;
-    let paused_state = load_verified_paused_awaiting_human_state(
+    let mut paused_state = load_verified_paused_awaiting_human_state(
         &artifact_writer,
         run_id,
         pause,
@@ -12898,40 +13139,23 @@ fn finalize_paused_run_from_rejections_with_retention(
         );
     }
 
+    paused_state.restore_report_selection_history();
     let mut report = paused_state.paused_report;
     report.escalation_records = ledger.records();
     report.findings = paused_state.prior_findings;
-    let publishable = terminal_publishable(
-        true,
-        paused_state.runtime,
-        paused_state.execution_runtime,
+    let manifest = super::sharded_exploration::read_paused_manifest(
+        repo,
+        &artifact_writer,
         &paused_state.plan,
-        &report.orchestrator_reports,
+        &report,
+    )?;
+    apply_paused_rejection_outcome(
+        manifest.as_deref(),
+        &mut report,
+        &paused_state.plan,
+        paused_state.execution_runtime,
         &paused_state.candidate_inspections,
-    ) && report.release_errors.is_empty()
-        && report.semantic_release_errors.is_empty()
-        && report.environment_failures.is_empty()
-        && report.breaker_trip.is_none();
-    report.success = true;
-    report.publishable = publishable;
-    report.accepted = publishable;
-    report.rejected = false;
-    report.status = ReviewStatus::Succeeded;
-    report.run_lifecycle = SupervisorRunLifecycle::Finalized;
-    report.remaining_risk = if publishable {
-        "none".to_string()
-    } else {
-        nonpublishable_success_guidance(report.runtime)
-            .0
-            .to_string()
-    };
-    report.next_safe_action = if publishable {
-        "review the finalized run report and merge approved worktrees".to_string()
-    } else {
-        nonpublishable_success_guidance(report.runtime)
-            .1
-            .to_string()
-    };
+    );
 
     let mut orchestration_journal = initialize_orchestration_event_journal(repo, run_id, None);
     if let Some(journal) = orchestration_journal.as_mut() {
@@ -12966,6 +13190,60 @@ fn finalize_paused_run_from_rejections_with_retention(
         Some((repo, &paused_state.created_worktree_incarnations)),
         retention,
     )
+}
+
+pub(super) fn apply_paused_rejection_outcome(
+    manifest: Option<&crate::sharding::ShardManifest>,
+    report: &mut SupervisorFinalReport,
+    plan: &SupervisorPlan,
+    execution_runtime: SupervisorExecutionRuntime,
+    inspections: &BTreeMap<String, SupervisorCandidateInspection>,
+) {
+    let mut success = true;
+    super::sharded_exploration::record_shard_coverage(
+        manifest,
+        &mut report.shard_coverage,
+        &report.orchestrator_reports,
+        inspections,
+        &mut report.findings,
+        &mut success,
+    );
+    let publishable = terminal_publishable(
+        success,
+        report.runtime,
+        execution_runtime,
+        plan,
+        &report.orchestrator_reports,
+        inspections,
+    ) && report.release_errors.is_empty()
+        && report.semantic_release_errors.is_empty()
+        && report.environment_failures.is_empty()
+        && report.breaker_trip.is_none();
+    report.success = success;
+    report.publishable = publishable;
+    report.accepted = publishable;
+    report.rejected = !success;
+    report.status = if success {
+        ReviewStatus::Succeeded
+    } else {
+        ReviewStatus::Failed
+    };
+    report.run_lifecycle = SupervisorRunLifecycle::Finalized;
+    let (risk, action) = if publishable {
+        (
+            "none",
+            "review the finalized run report and merge approved worktrees",
+        )
+    } else if success {
+        nonpublishable_success_guidance(report.runtime)
+    } else {
+        (
+            "sharded exploration coverage is incomplete",
+            "inspect shard_coverage and rerun the exploration with complete shard evidence",
+        )
+    };
+    report.remaining_risk = risk.to_string();
+    report.next_safe_action = action.to_string();
 }
 
 /// Resumes a paused `AwaitingHuman` Run in the exact same Run after authenticated
@@ -13105,7 +13383,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         artifact_writer.bind_supervisor_invocation_runtime(invocation_root)?;
     }
     let manager = WorktreeManager::new(&repo).with_supervisor_root(supervisor_worktree_root);
-    let _primary_cleanliness = snapshot.verify_primary_binding(&repo, &manager)?;
+    let primary_cleanliness = snapshot.verify_primary_binding(&repo, &manager)?;
     snapshot.verify_completed_worktrees(&manager)?;
     super::prior_input::require_binding_repo(&repo)?;
     super::runtime_executables::require_binding_repo_run(&repo, &run_id)?;
@@ -13132,6 +13410,15 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     let runtime_model_catalog = runtime_model_catalog
         .map_err(|failure| anyhow!("runtime model catalog unavailable on resume: {failure:?}"))?;
 
+    let archived_plan: Value = serde_json::from_slice(&artifact_writer.read_authenticated(
+        Path::new("assignments/supervisor-plan.json"),
+        MAX_SUPERVISOR_REPORT_BYTES,
+    )?)?;
+    let contract = archived_plan
+        .get("contract_first")
+        .cloned()
+        .map(serde_json::from_value::<Box<contract_first::ContractFirst>>)
+        .transpose()?;
     let mut plan = paused_state.plan.clone();
     let mut requested_plan = paused_state.requested_plan.clone();
     let mut assignment_schedule = paused_state.assignment_schedule.clone();
@@ -13186,6 +13473,12 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         coverage_gaps: paused_state.plan_coverage_gaps.clone(),
         assignment_schedule: assignment_schedule.clone(),
         dynamic_o1_expansion: Some(paused_state.dynamic_o1_expansion.clone()),
+        shard_manifest: super::sharded_exploration::read_paused_manifest(
+            &repo,
+            &artifact_writer,
+            &plan,
+            &paused_state.paused_report,
+        )?,
         ..SupervisorPlanMetadata::default()
     };
 
@@ -13207,12 +13500,13 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         .collect::<BTreeSet<_>>();
     let assessment_runtime =
         preclaim_assessment_runtime(runtime, execution_runtime, worktree_creation);
-    let preclaim_evidence = supervisor_preclaim_run_evidence(&repo, runtime, assessment_runtime);
+    let mut assignment_metadata = AssignmentMetadata::new();
 
     // Apply all authenticated operator decisions for AwaitingHuman proposals.
     let mut approved_triggers = Vec::new();
     let mut approved_assignments = Vec::new();
     let mut approval_tokens = Vec::new();
+    let mut approved_contract_runtime = None;
     let next_round = dynamic_controller.next_revision_number()?;
     let mut known_ids = dynamic_controller.tracked_assignment_ids();
     let mut ordinal = 0usize;
@@ -13239,6 +13533,29 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                     decision,
                     &known_ids,
                 )?;
+                if let Some(contract) = &contract {
+                    ensure!(
+                        record.proposal.requests_contract_revision(contract)
+                            && approved_assignments.is_empty(),
+                        "approve exactly one frozen contract revision at a time"
+                    );
+                    dynamic_replan::validate_contract_revision_scope(
+                        &synthesized.assigned_paths,
+                        &contract.frozen_contract_paths,
+                    )?;
+                    let choice = paused_state
+                        .selection_decisions
+                        .iter()
+                        .find(|event| {
+                            event.assignment_id.is_none() && event.role == synthesized.role
+                        })
+                        .and_then(|event| event.provenance.choice.as_ref())
+                        .context("approved contract revision has no frozen launch selection")?;
+                    approved_contract_runtime = Some(runtime_from_name(&choice.candidate.runtime)?);
+                    assignment_metadata
+                        .contract_check_assignments
+                        .insert(synthesized.id.clone());
+                }
                 known_ids.insert(synthesized.id.clone());
                 approval_tokens.push(decision.approval_evidence_token());
                 approved_triggers.push(proposal_id.clone());
@@ -13251,7 +13568,14 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     let mut candidate_plan = plan.clone();
     candidate_plan
         .assignments
-        .extend(approved_assignments.clone());
+        .extend(approved_assignments.iter().cloned().map(|mut assignment| {
+            // The frozen selector choice binds execution only. The revision ledger
+            // records the canonical synthesized assignment.
+            if let Some(runtime) = approved_contract_runtime {
+                assignment.runtime = Some(runtime);
+            }
+            assignment
+        }));
     super::runtime_executables::validate_plan(&candidate_plan, &options)?;
     super::grok_acp_qualification::archive_and_admit(
         &mut artifact_writer,
@@ -13317,6 +13641,26 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         }
     };
 
+    let approved_contract_revision_id = if contract.is_some() {
+        let [approved] = admitted_assignments.as_slice() else {
+            bail!("contract resume requires exactly one approved revision assignment");
+        };
+        Some(approved.id.clone())
+    } else {
+        None
+    };
+    let revision_wave = contract
+        .as_ref()
+        .zip(approved_contract_revision_id.as_deref())
+        .map(|(contract, approved)| {
+            contract_first::resume_revision(&artifact_writer, &repo, contract, approved)
+        })
+        .transpose()?;
+    let worktree_creation = match revision_wave.as_ref() {
+        Some(wave) => SupervisorWorktreeCreation::ContractWave(&primary_cleanliness, wave),
+        None => worktree_creation,
+    };
+
     let start_index = plan.assignments.len();
     let added_checkpoint_entries: Vec<DynamicAssignmentCheckpointEntry> = admitted_assignments
         .iter()
@@ -13339,7 +13683,11 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         .policy
         .initial_selector_decisions = paused_state.selection_decisions.clone();
     progress.budget_degradation.policy.this_run_run_dir = Some(run_dir.clone());
-    progress.prepared_preclaim_evidence = Some(preclaim_evidence);
+    progress.prepared_preclaim_evidence = Some(
+        supervisor_preclaim_run_evidence(&repo, runtime, assessment_runtime)
+            .with_assignment_metadata(&assignment_metadata),
+    );
+    progress.contract_first = contract.as_deref();
     // Mark prior completed Wave 0 assignments as already completed so dependency
     // edges referencing Wave 0 prerequisites evaluate as Ready without re-running them.
     let prior_reports_by_id: BTreeMap<&str, &OrchestratorReviewReport> = paused_state
@@ -13368,7 +13716,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         &prior_assignment_ids,
     )?;
     let mut wave_pending = BTreeSet::new();
-    let cloned_for_requested = admitted_assignments.clone();
+    let execution_assignments = candidate_plan.assignments.split_off(start_index);
     let applied_revision = apply_admitted_o1_plan_revision(
         &mut plan,
         &mut assignment_schedule,
@@ -13376,11 +13724,11 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         &mut wave_pending,
         super::dynamic_replan::DynamicO1AdmissionOutcome::Admitted {
             revision: admitted_revision,
-            admitted_assignments,
+            admitted_assignments: execution_assignments,
         },
     )?
     .context("admitted human-approved revision missing after apply")?;
-    requested_plan.assignments.extend(cloned_for_requested);
+    requested_plan.assignments.extend(admitted_assignments);
 
     checkpoint_writer.plan_revision_admitted(&applied_revision, &added_checkpoint_entries)?;
     super::messaging_bridge::admit_dynamic_o1_messaging_identities(
@@ -13444,7 +13792,6 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     collected.plan_revisions = snapshot.plan_revisions.clone();
 
     let consultant = SupervisorConsultantPlan::default();
-    let assignment_metadata = AssignmentMetadata::new();
     let mut dynamic_escalation_failed = false;
 
     let scheduler_result = {
@@ -13552,6 +13899,35 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                     )
                 }
             };
+            if let Some((wave, approved)) = revision_wave
+                .as_ref()
+                .zip(approved_contract_revision_id.as_deref())
+                .filter(|_| wave_result.is_ok())
+            {
+                let revision_outcome = completed_wave_indices
+                    .iter()
+                    .find(|&&index| plan.assignments[index].id == approved)
+                    .and_then(|&index| progress.indexed_outcomes[index].as_ref())
+                    .filter(|outcome| assignment_outcome_succeeded(outcome));
+                if let Some(outcome) = revision_outcome {
+                    let refreeze_result = contract_first::freeze(
+                        &shared_artifacts,
+                        &repo,
+                        wave,
+                        approved,
+                        &format!(
+                            "reports/contract-refreeze-{}.json",
+                            applied_revision.revision
+                        ),
+                        outcome,
+                    )
+                    .and_then(|_| manager.supersede_frozen_contract(run_id.as_str(), wave.base));
+                    if let Err(error) = refreeze_result {
+                        scheduler_result = Err(error);
+                        break;
+                    }
+                }
+            }
             let wave_aborted = completed_wave_indices.iter().any(|idx| {
                 progress
                     .indexed_outcomes
@@ -13767,7 +14143,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     };
     let environment_failures =
         aggregate_environment_failures(&collected.command_records, &collected.orchestrator_reports);
-    let failed = run_result.is_err()
+    let mut wave_success = !(run_result.is_err()
         || !release_errors.is_empty()
         || !semantic_release_errors.is_empty()
         || collected.assignment_execution_failed
@@ -13778,16 +14154,30 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         || breaker_tripped
         || field_guide_mutation_failed
         || !environment_failures.is_empty()
-        || collected.orchestrator_reports.iter().any(report_failed);
-    let success = !failed;
+        || collected.orchestrator_reports.iter().any(report_failed));
+    if revision_wave.is_some() {
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Warning,
+            message: "The reviewed contract revision requires a fresh implementation run. Earlier lanes were checked against the previous freeze.".into(),
+            paths: Vec::new(),
+        });
+    }
+    super::sharded_exploration::record_shard_coverage(
+        plan_metadata.shard_manifest.as_deref(),
+        &mut collected.shard_coverage,
+        &collected.orchestrator_reports,
+        &collected.candidate_inspections,
+        &mut collected.findings,
+        &mut wave_success,
+    );
     let usage_complete = !collected.usage_incomplete;
-    let pause_again = !failed && collected.escalation_ledger.has_awaiting_human();
+    let success = wave_success && revision_wave.is_none();
+    let pause_again = wave_success && collected.escalation_ledger.has_awaiting_human();
     let pause_again_inputs = pause_again.then(|| {
         (
             collected.usage_samples.clone(),
             collected.candidate_inspections.clone(),
             collected.command_records.clone(),
-            collected.selection_decisions.clone(),
             collected.preclaim_parked_assignment_ids.clone(),
             collected.findings.clone(),
             collected.gate_denials.clone(),
@@ -13886,7 +14276,6 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             paused_usage_samples,
             paused_candidate_inspections,
             paused_command_records,
-            paused_selection_decisions,
             paused_preclaim_parked_assignment_ids,
             paused_prior_findings,
             paused_prior_gate_denials,
@@ -13917,7 +14306,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 .as_ref()
                 .and_then(|budget| budget.max_duration_seconds)
                 .or(paused_state.effective_max_duration_seconds);
-            let next_paused = PausedAwaitingHumanRunState {
+            let mut next_paused = PausedAwaitingHumanRunState {
                 schema_version: PAUSED_AWAITING_HUMAN_STATE_VERSION,
                 run_id: final_report.run_id.as_str().to_string(),
                 plan,
@@ -13938,7 +14327,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 usage_samples: paused_usage_samples,
                 candidate_inspections: paused_candidate_inspections,
                 command_records: paused_command_records,
-                selection_decisions: paused_selection_decisions,
+                selection_decisions: Vec::new(),
                 prior_findings: paused_prior_findings,
                 prior_gate_denials: paused_prior_gate_denials,
                 prior_gate_correction_outcomes: paused_prior_gate_correction_outcomes,
@@ -13949,15 +14338,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 preclaim_parked_assignment_ids: paused_preclaim_parked_assignment_ids,
             };
             let rel_path = paused_awaiting_human_state_path(final_report.plan_revisions.len());
-            let mut bytes = serde_json::to_vec_pretty(&next_paused)?;
-            bytes.push(b'\n');
-            if bytes.len() > MAX_SUPERVISOR_REPORT_BYTES {
-                bail!(
-                    "paused awaiting-human state {} exceeds {} byte limit",
-                    rel_path.display(),
-                    MAX_SUPERVISOR_REPORT_BYTES
-                );
-            }
+            let bytes = next_paused.encode_checkpoint(&rel_path)?;
             let sha = crate::artifacts::state_auth::sha256_hex(&bytes);
             artifact_writer.write_bytes(
                 &rel_path,
@@ -15969,6 +16350,156 @@ mod selection_policy_tests {
             plan,
             frozen,
         ))
+    }
+
+    #[test]
+    fn contract_first_pause_checkpoint_stays_well_below_the_size_limit() -> Result<()> {
+        use super::super::escalation::{EscalationProposalKind, RunEscalationLedger};
+
+        let loaded = plan_api::parse_supervisor_plan_with_consultant(
+            &json!({
+                "task": "Freeze the shared interface and implement both consumers",
+                "max_child_assignments": 4,
+                "assignments": [
+                    {"id": "freeze", "phase": "execution", "role": "worker",
+                     "role_category": "non_delegating_terminal_worker", "assigned_paths": ["api"]},
+                    {"id": "left", "phase": "execution", "role": "worker",
+                     "role_category": "non_delegating_terminal_worker", "assigned_paths": ["left"]},
+                    {"id": "right", "phase": "execution", "role": "worker",
+                     "role_category": "non_delegating_terminal_worker", "assigned_paths": ["right"]}
+                ],
+                "contract_first": {
+                    "contract_wave": "freeze",
+                    "frozen_contract_paths": ["api"],
+                    "contract_checks": [["true"]],
+                    "parallel_impl_wave": {"left": [["true"]], "right": [["true"]]}
+                }
+            })
+            .to_string(),
+        )?;
+        let (catalog, _, mut decisions, _, policy) = automatic_selection_fixture()?;
+        // Model a freeze and two implementation lanes, with the failing lane
+        // stopped before review. Retain real selector input and score evidence.
+        for (role, ids) in [
+            (AgentRole::Worker, &["freeze", "left", "right"][..]),
+            (AgentRole::Auditor, &["freeze", "left"][..]),
+        ] {
+            let template = decisions
+                .iter()
+                .find(|event| event.role == role)
+                .context("missing selector fixture for role")?
+                .clone();
+            decisions.extend(ids.iter().map(|id| SupervisorSelectionEvent {
+                assignment_id: Some((*id).into()),
+                ..template.clone()
+            }));
+        }
+        let run_id = RunId::new("contract-first-pause-size")?;
+        let mut escalation = RunEscalationLedger::new();
+        escalation.ingest_idempotent(EscalationProposal {
+            proposal_id: "revise-api".into(),
+            origin_assignment_id: "left".into(),
+            origin_role: AgentRole::Worker,
+            kind: EscalationProposalKind::ArchitectureConflict,
+            summary: "The shared API needs a recoverable error".into(),
+            evidence: vec!["The right lane failed its contract check".into()],
+            suggested_paths: vec!["api".into()],
+            blocking: true,
+        })?;
+        escalation.request_human_decision("revise-api", "Approve the API revision?".into())?;
+        let runtime = SupervisorRuntime::Codex;
+        let directory = tempfile::tempdir()?;
+        let admission = SupervisorAdmissionPolicyInput::resolve(
+            directory.path(),
+            2,
+            SupervisorAdmissionConfig::default(),
+            SupervisorAdmissionConfig::default(),
+        )?;
+        let mut construction =
+            super::decomposition_tests::test_report_construction(&loaded.plan, run_id.clone());
+        construction.runtime = runtime;
+        construction.execution_runtime = SupervisorExecutionRuntime::Verified;
+        construction.runtime_model_catalog = Some(&catalog);
+        construction.max_concurrent_children = 2;
+        construction.admission_policy_input = admission.clone();
+        construction.success = false;
+        construction.run_budget_report =
+            Some(RunBudgetLedger::new(RunBudgetLimits::default())?.report()?);
+        construction.collected.escalation_ledger = escalation;
+        construction.collected.selection_decisions = decisions.clone();
+        construction.collected.orchestrator_reports = ["freeze", "left", "right"]
+            .into_iter()
+            .map(accepted_review_report)
+            .collect();
+        let reports = &mut construction.collected.orchestrator_reports;
+        reports[1].escalation_proposals = construction
+            .collected
+            .escalation_ledger
+            .records()
+            .into_iter()
+            .map(|record| record.proposal)
+            .collect();
+        reports[2].status = ReviewStatus::Failed;
+        reports[2].accepted = false;
+        let mut report = build_supervisor_final_report(construction);
+        report.run_lifecycle = SupervisorRunLifecycle::Resumable;
+        assert_eq!(report.escalation_records.len(), 1);
+        let mut state = PausedAwaitingHumanRunState {
+            schema_version: PAUSED_AWAITING_HUMAN_STATE_VERSION,
+            run_id: run_id.as_str().into(),
+            requested_plan: loaded.plan.clone(),
+            plan: loaded.plan,
+            dynamic_o1_expansion: Default::default(),
+            run_budget_config: Default::default(),
+            run_budget_max_duration_seconds: None,
+            effective_max_duration_seconds: None,
+            operator_pricing: None,
+            assignment_schedule: loaded.plan_metadata.assignment_schedule,
+            runtime,
+            execution_runtime: SupervisorExecutionRuntime::Verified,
+            max_concurrent_children: 2,
+            admission_policy_input: admission,
+            resolved_routing_policy: Some(policy),
+            plan_coverage_gaps: Vec::new(),
+            paused_report: report.clone(),
+            usage_samples: Vec::new(),
+            candidate_inspections: BTreeMap::new(),
+            command_records: Vec::new(),
+            selection_decisions: Vec::new(),
+            prior_findings: Vec::new(),
+            prior_gate_denials: Vec::new(),
+            prior_gate_correction_outcomes: Vec::new(),
+            prior_pre_action_review_metrics: Vec::new(),
+            budget_degradations: Vec::new(),
+            assignment_effort_bindings: Vec::new(),
+            created_worktree_incarnations: Vec::new(),
+            preclaim_parked_assignment_ids: BTreeSet::new(),
+        };
+        let path = paused_awaiting_human_state_path(0);
+        let legacy = serde_json::to_vec_pretty(&PausedAwaitingHumanRunState {
+            selection_decisions: decisions.clone(),
+            ..state.clone()
+        })?;
+        let bytes = state.encode_checkpoint(&path)?;
+        eprintln!(
+            "contract-first pause size: {} bytes (previous encoding: {} bytes)",
+            bytes.len(),
+            legacy.len(),
+        );
+        assert!(
+            bytes.len() < MAX_SUPERVISOR_REPORT_BYTES / 2,
+            "contract-first pause is {} bytes (previous encoding: {} bytes)",
+            bytes.len(),
+            legacy.len(),
+        );
+        let mut decoded: PausedAwaitingHumanRunState = serde_json::from_slice(&bytes)?;
+        assert_eq!(decoded.selection_decisions, decisions);
+        decoded.restore_report_selection_history();
+        assert!(decoded.paused_report == report);
+        let mut old: PausedAwaitingHumanRunState = serde_json::from_slice(&legacy)?;
+        old.restore_report_selection_history();
+        assert!(old.paused_report == report);
+        Ok(())
     }
 
     pub(super) fn automatic_provenance() -> Result<crate::selection::SelectionProvenance> {
@@ -22433,6 +22964,44 @@ mod run_scoped_replan_scheduler_tests {
     use crate::supervise::escalation::{
         EscalationProposal, EscalationProposalKind, RunEscalationLedger,
     };
+
+    #[test]
+    fn contract_first_scheduler_pauses_failed_lane_only_for_safe_frozen_revision() -> Result<()> {
+        let contract = contract_first::ContractFirst {
+            contract_wave: "freeze".into(),
+            parallel_impl_wave: BTreeMap::from([("lane".into(), vec![vec!["true".into()]])]),
+            frozen_contract_paths: vec!["checks".into()],
+            contract_checks: vec![vec!["true".into()]],
+            discover_semantic_contracts: false,
+        };
+        let mut ledger = RunEscalationLedger::new();
+        ledger.ingest_idempotent(EscalationProposal {
+            proposal_id: "revision-needed".into(),
+            origin_assignment_id: "lane".into(),
+            origin_role: AgentRole::Worker,
+            kind: EscalationProposalKind::ArchitectureConflict,
+            summary: "The frozen check needs a new case".into(),
+            evidence: Vec::new(),
+            suggested_paths: vec!["checks/case.sh".into()],
+            blocking: true,
+        })?;
+        assert!(!should_pause_for_human(
+            true,
+            Some(&contract),
+            true,
+            &ledger
+        ));
+        ledger.request_human_decision("revision-needed", "Approve the changed case".into())?;
+        assert!(should_pause_for_human(true, Some(&contract), true, &ledger));
+        assert!(!should_pause_for_human(
+            true,
+            Some(&contract),
+            false,
+            &ledger
+        ));
+        assert!(!should_pause_for_human(true, None, true, &ledger));
+        Ok(())
+    }
 
     fn minimal_assignment(id: &str, paths: &[&str]) -> OrchestratorAssignment {
         serde_json::from_value(serde_json::json!({

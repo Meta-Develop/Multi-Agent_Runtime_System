@@ -428,6 +428,7 @@ pub(super) fn validate_supervisor_plan_in_repo(
                     );
                 }
             }
+            AgentRole::Auditor if metadata.shard_manifest.is_some() => {}
             AgentRole::Worker => {
                 if assignment.role_category != Some(RoleCategory::NonDelegatingTerminalWorker) {
                     bail!(
@@ -542,6 +543,22 @@ pub(super) fn validate_supervisor_plan_in_repo(
         }
     }
     validate_generated_follow_up_plan(&plan, &mut metadata)?;
+    contract_first::validate(&plan, &mut metadata)?;
+    if let Some((contract, repo)) = metadata
+        .contract_first
+        .as_ref()
+        .filter(|config| config.discover_semantic_contracts)
+        .zip(repo)
+    {
+        let lanes = plan
+            .assignments
+            .iter()
+            .filter(|assignment| contract.parallel_impl_wave.contains_key(&assignment.id))
+            .map(|assignment| (assignment.id.clone(), assignment.assigned_paths.clone()))
+            .collect();
+        metadata.contract_semantic_hints =
+            crate::semantic_coord::suggest_contract_paths(repo, &lanes);
+    }
     validate_orchestrator_assignment_collisions(
         &plan.assignments,
         &metadata.assignment_schedule,
@@ -592,6 +609,7 @@ pub(super) fn validate_supervisor_plan_in_repo(
 
     validate_assignment_decision_refs_for_repo(&plan.assignments, repo)?;
     assignment_shape::validate_assignment_shapes(&plan, &metadata)?;
+    super::sharded_exploration::validate_plan(&plan, &metadata, repo)?;
     Ok((plan, metadata))
 }
 

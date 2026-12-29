@@ -6,9 +6,13 @@ import {
   useState,
   type FormEvent,
 } from 'react'
-import { useInRouterContext, useLocation } from 'react-router-dom'
+import { Link, useInRouterContext, useLocation } from 'react-router-dom'
+import { CircleAlert, Loader2, RefreshCw, TriangleAlert } from 'lucide-react'
 import { OverviewContext } from '@/App'
 import PageHeader from '@/components/PageHeader'
+import { Alert, AlertDescription, Badge, Button } from '@/components/ui'
+import type { BadgeProps } from '@/components/ui/badge'
+import { cn } from '@/lib/utils'
 import {
   BROKERED_PROVIDER,
   checkVmCamReadiness,
@@ -18,6 +22,7 @@ import {
 } from '@/lib/vmCamReadiness'
 import SessionsActions from './SessionsActions'
 import SessionsEvidence from './SessionsEvidence'
+import { WorkbenchOrganization } from './LiveOrganization'
 import SessionsSetup from './SessionsSetup'
 import {
   taskTemplate,
@@ -55,6 +60,14 @@ import {
   type StartRequest,
   type SessionBinding,
 } from '@/lib/sessions'
+
+const stateVariant: Record<SessionRun['state'], BadgeProps['variant']> = {
+  running: 'accent',
+  exited: 'ok',
+  failed: 'danger',
+  stopped: 'secondary',
+  unknown: 'warn',
+}
 
 function restore() {
   try {
@@ -102,6 +115,11 @@ function SessionsPage({
   const { setSession, setEvidence } = useContext(OverviewContext)
   const [routes, setRoutes] = useState<RouteDiscovery | null>(null)
   const [route, setRoute] = useState('')
+  const inRouter = useInRouterContext()
+  const [topologyConnection, setTopologyConnection] = useState<{
+    route: string
+    binding: SessionBinding | null
+  }>()
   const [connected, setConnected] = useState(false)
   const [saved] = useState(() => {
     const restored = restore()
@@ -191,49 +209,65 @@ function SessionsPage({
     if (error) errorFocus.current?.focus()
   }, [error])
 
-  const accept = useCallback((response: SessionResponse, replace = false) => {
-    setConfirmCancel(null)
-    setPreferenceWarning(response.route_preference_saved === false)
-    setConnected(true)
-    setCapabilities(response.capabilities)
-    setRuns((old) => {
-      const incoming = response.runs
-        .map((next) => {
-          const prior = old.find((r) => r.run_id === next.run_id)
-          const pin = attemptPin.current
-          if (
-            (prior &&
-              (prior.attempt > next.attempt ||
-                (prior.attempt === next.attempt &&
-                  prior.native_run_id &&
-                  next.native_run_id &&
-                  prior.native_run_id !== next.native_run_id) ||
-                (prior.attempt === next.attempt &&
-                  (prior.observed_at ?? -1) > (next.observed_at ?? -1)))) ||
-            (pin?.run_id === next.run_id &&
-              pin.issue &&
-              !sameIssueSnapshot(pin.issue, next.issue)) ||
-            (pin?.run_id === next.run_id &&
-              (pin.attempt > next.attempt ||
-                (pin.attempt === next.attempt &&
-                  next.native_run_id &&
-                  pin.native_run_id !== next.native_run_id)))
-          )
-            return prior
-          return next
-        })
-        .filter((r): r is SessionRun => !!r)
-      return [
-        ...incoming,
-        ...old.filter(
-          (r) =>
-            !incoming.some((n) => n.run_id === r.run_id) &&
-            (!replace || r.run_id === selectedRef.current),
-        ),
-      ]
-    })
-    setObservedAt(new Date().toISOString())
-  }, [])
+  const accept = useCallback(
+    (response: SessionResponse, replace = false) => {
+      setConfirmCancel(null)
+      setPreferenceWarning(response.route_preference_saved === false)
+      setConnected(true)
+      setCapabilities(response.capabilities)
+      setTopologyConnection((previous) => {
+        if (!response.capabilities.topology) return undefined
+        const binding = validSessionBinding(response.binding)
+          ? response.binding
+          : null
+        if (
+          previous?.route === route &&
+          ((!previous.binding && !binding) ||
+            sameSessionBinding(previous.binding, binding))
+        )
+          return previous
+        return { route, binding }
+      })
+      setRuns((old) => {
+        const incoming = response.runs
+          .map((next) => {
+            const prior = old.find((r) => r.run_id === next.run_id)
+            const pin = attemptPin.current
+            if (
+              (prior &&
+                (prior.attempt > next.attempt ||
+                  (prior.attempt === next.attempt &&
+                    prior.native_run_id &&
+                    next.native_run_id &&
+                    prior.native_run_id !== next.native_run_id) ||
+                  (prior.attempt === next.attempt &&
+                    (prior.observed_at ?? -1) > (next.observed_at ?? -1)))) ||
+              (pin?.run_id === next.run_id &&
+                pin.issue &&
+                !sameIssueSnapshot(pin.issue, next.issue)) ||
+              (pin?.run_id === next.run_id &&
+                (pin.attempt > next.attempt ||
+                  (pin.attempt === next.attempt &&
+                    next.native_run_id &&
+                    pin.native_run_id !== next.native_run_id)))
+            )
+              return prior
+            return next
+          })
+          .filter((r): r is SessionRun => !!r)
+        return [
+          ...incoming,
+          ...old.filter(
+            (r) =>
+              !incoming.some((n) => n.run_id === r.run_id) &&
+              (!replace || r.run_id === selectedRef.current),
+          ),
+        ]
+      })
+      setObservedAt(new Date().toISOString())
+    },
+    [route],
+  )
 
   // Discovery only lists registered choices. Even a remembered WSL route must
   // be explicitly connected; mounting never executes in a distribution.
@@ -609,71 +643,75 @@ function SessionsPage({
         title="Sessions"
         description="Start and observe persistent MARS work on the operator workbench. Reconnect after closing this window; remote runs continue independently."
       />
-      <section className="panel mb-4 p-5" aria-label="Session connection">
-        <label className="block text-sm">
-          Session route
-          <select
-            className="field mt-1"
-            value={route}
-            disabled={busy}
-            onChange={(event) => {
-              generation.current += 1
-              verifiedBinding.current = null
-              setRoute(event.target.value)
-              setConnected(false)
-              setCapabilities(null)
-              setRuns([])
-              setObservedAt(null)
-              setNextAfter(null)
-              setLoadedPages(0)
-              setConfirmCancel(null)
-              setError(null)
-            }}
-          >
-            <option value="">Choose a route</option>
-            {routes?.routes.map((choice) => (
-              <option key={choice.route.handle} value={choice.route.handle}>
-                {choice.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <div className="mt-3 flex gap-2">
-          <button
-            className="btn btn-primary"
-            disabled={busy || !route}
-            onClick={() => void connect()}
-          >
-            Connect route
-          </button>
-          <button
-            className="btn"
-            disabled={busy}
-            onClick={() =>
-              void perform(async () => {
+      <section
+        className="panel mb-4 space-y-3 p-4"
+        aria-label="Session connection"
+      >
+        <div className="flex flex-wrap items-end gap-2">
+          <label className="min-w-0 flex-1 basis-60 text-xs font-medium text-ink-muted">
+            Session route
+            <select
+              className="field mt-1 h-9"
+              value={route}
+              disabled={busy}
+              onChange={(event) => {
+                generation.current += 1
                 verifiedBinding.current = null
+                setRoute(event.target.value)
                 setConnected(false)
                 setCapabilities(null)
                 setRuns([])
                 setObservedAt(null)
-                setRoute('')
-                const result = await discoverSessionRoutes()
-                if (alive.current) {
-                  setRoutes(result)
-                  setRoute(
-                    result.routes.some(
-                      (choice) =>
-                        choice.route.handle === result.selected?.handle,
+                setNextAfter(null)
+                setLoadedPages(0)
+                setConfirmCancel(null)
+                setError(null)
+              }}
+            >
+              <option value="">Choose a route</option>
+              {routes?.routes.map((choice) => (
+                <option key={choice.route.handle} value={choice.route.handle}>
+                  {choice.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="flex gap-2">
+            <Button
+              variant="primary"
+              disabled={busy || !route}
+              onClick={() => void connect()}
+            >
+              Connect route
+            </Button>
+            <Button
+              disabled={busy}
+              onClick={() =>
+                void perform(async () => {
+                  verifiedBinding.current = null
+                  setConnected(false)
+                  setCapabilities(null)
+                  setRuns([])
+                  setObservedAt(null)
+                  setRoute('')
+                  const result = await discoverSessionRoutes()
+                  if (alive.current) {
+                    setRoutes(result)
+                    setRoute(
+                      result.routes.some(
+                        (choice) =>
+                          choice.route.handle === result.selected?.handle,
+                      )
+                        ? result.selected!.handle
+                        : '',
                     )
-                      ? result.selected!.handle
-                      : '',
-                  )
-                }
-              })
-            }
-          >
-            Discover routes
-          </button>
+                  }
+                })
+              }
+            >
+              Discover routes
+            </Button>
+          </div>
         </div>
         {(() => {
           const selectedChoice = routes?.routes.find(
@@ -704,7 +742,13 @@ function SessionsPage({
             />
           )
         })()}
-        <p className="mt-3 text-sm" role="status">
+        <p
+          className={cn(
+            'flex items-center gap-2 border-t border-border-subtle pt-3 text-sm font-medium before:size-1.5 before:shrink-0 before:rounded-full before:bg-current',
+            connected ? 'text-ok' : error ? 'text-danger' : 'text-ink-muted',
+          )}
+          role="status"
+        >
           {connected
             ? 'Connected'
             : error
@@ -712,7 +756,7 @@ function SessionsPage({
               : 'Not connected — choose a route and connect.'}
         </p>
         {routes && (
-          <p className="mt-2 text-sm">
+          <p className="tnum text-xs leading-5 text-ink-muted">
             {routes.routes.some((choice) => choice.route_kind === 'lima')
               ? 'Local Lima'
               : 'Local WSL'}
@@ -721,7 +765,7 @@ function SessionsPage({
             workbench installation.
           </p>
         )}
-        <p className="mt-2 text-sm">
+        <p className="text-xs leading-5 text-ink-muted">
           {(() => {
             const selectedKind = routes?.routes.find(
               (choice) => choice.route.handle === route,
@@ -741,10 +785,10 @@ function SessionsPage({
           repository, and state directory. Pending starts cannot be replayed
           through another route.
         </p>
-        <p className="mt-2 text-sm">
+        <p className="text-xs leading-5 text-ink-muted">
           Setup:{' '}
           <a
-            className="underline"
+            className="text-ink underline underline-offset-2"
             href="https://github.com/Meta-Develop/Multi-Agent_Runtime_System/blob/main/apps/desktop/docs/SESSIONS.md"
             target="_blank"
             rel="noreferrer"
@@ -753,7 +797,7 @@ function SessionsPage({
           </a>
           ,{' '}
           <a
-            className="underline"
+            className="text-ink underline underline-offset-2"
             href="https://github.com/Meta-Develop/Multi-Agent_Runtime_System/blob/main/docs/PACKAGING.md"
             target="_blank"
             rel="noreferrer"
@@ -762,7 +806,7 @@ function SessionsPage({
           </a>{' '}
           and{' '}
           <a
-            className="underline"
+            className="text-ink underline underline-offset-2"
             href="https://github.com/Meta-Develop/Multi-Agent_Runtime_System/blob/main/docs/OPERATOR_QUICKSTART.md"
             target="_blank"
             rel="noreferrer"
@@ -773,78 +817,102 @@ function SessionsPage({
         </p>
       </section>
       {preferenceWarning && (
-        <p className="notice notice-warn mb-4" role="status">
-          The exchange completed, but the route preference could not be saved.
-        </p>
+        <Alert variant="warn" className="mb-4" role="status">
+          <TriangleAlert />
+          <AlertDescription>
+            The exchange completed, but the route preference could not be saved.
+          </AlertDescription>
+        </Alert>
       )}
       {unresolvedAction && (
-        <p className="notice notice-warn mb-4" role="status">
-          An action result or its recovery storage is uncertain. New submissions
-          are disabled. Reconnect the original run and investigate with
-          authenticated operator tools; no action is replayed.
-        </p>
+        <Alert variant="warn" className="mb-4" role="status">
+          <TriangleAlert />
+          <AlertDescription>
+            An action result or its recovery storage is uncertain. New
+            submissions are disabled. Reconnect the original run and investigate
+            with authenticated operator tools; no action is replayed.
+          </AlertDescription>
+        </Alert>
       )}
       {storageError && (
-        <p className="notice notice-danger mb-4" role="alert">
-          {storageError}
-        </p>
+        <Alert variant="danger" className="mb-4" role="alert">
+          <CircleAlert />
+          <AlertDescription>{storageError}</AlertDescription>
+        </Alert>
       )}
       {error && (
-        <div
+        <Alert
           ref={errorFocus}
           tabIndex={-1}
-          className="notice notice-danger mb-4"
+          variant="danger"
+          className="mb-4 focus:outline-none focus-visible:outline-none"
           role="alert"
         >
-          <p>
-            {error.code}: {error.message}
-          </p>
-          {error.persistence && (
-            <p>
-              Service persistence incomplete at {error.persistence.stage}:{' '}
-              {error.persistence.error}. Execution saved:{' '}
-              {error.persistence.execution_saved === true
-                ? 'Yes'
-                : 'Unconfirmed'}
-              .
+          <CircleAlert />
+          <AlertDescription>
+            <p className="font-medium text-ink">
+              {error.code}: {error.message}
             </p>
-          )}
-          {error.ambiguous && (
-            <p>
-              Keep the original request ID. Refresh or reconnect; an error does
-              not prove the run stopped.
-            </p>
-          )}
-          {error.run_id && (
-            <button
-              className="btn mt-2"
-              disabled={busy}
-              onClick={() => {
-                const id = error.run_id
-                if (id) {
-                  select(id)
-                  void perform(async () =>
-                    accept(await send({ command: 'status', run_id: id })),
-                  )
-                }
-              }}
-            >
-              Check run {error.run_id}
-            </button>
-          )}
-        </div>
+            {error.persistence && (
+              <p>
+                Service persistence incomplete at {error.persistence.stage}:{' '}
+                {error.persistence.error}. Execution saved:{' '}
+                {error.persistence.execution_saved === true
+                  ? 'Yes'
+                  : 'Unconfirmed'}
+                .
+              </p>
+            )}
+            {error.ambiguous && (
+              <p>
+                Keep the original request ID. Refresh or reconnect; an error
+                does not prove the run stopped.
+              </p>
+            )}
+            {error.run_id && (
+              <Button
+                size="sm"
+                className="mt-2"
+                disabled={busy}
+                onClick={() => {
+                  const id = error.run_id
+                  if (id) {
+                    select(id)
+                    void perform(async () =>
+                      accept(await send({ command: 'status', run_id: id })),
+                    )
+                  }
+                }}
+              >
+                Check run {error.run_id}
+              </Button>
+            )}
+          </AlertDescription>
+        </Alert>
       )}
       {busy && (
-        <p className="mb-4 text-sm text-ink-muted" role="status">
+        <p
+          className="mb-4 flex items-center gap-2 text-sm text-ink-muted"
+          role="status"
+        >
+          <Loader2 className="size-4 animate-spin" aria-hidden />
           Contacting workbench…
         </p>
       )}
       {pending && (
-        <section className="notice notice-warn mb-6" aria-label="Pending start">
-          <h2 className="font-semibold">Start acknowledgement pending</h2>
-          <p className="break-all text-sm">Request ID: {pending.request_id}</p>
+        <section
+          className="mb-4 space-y-1.5 rounded-control border border-warn/40 bg-warn/8 px-4 py-3"
+          aria-label="Pending start"
+        >
+          <h2 className="flex items-center gap-2 text-sm font-semibold">
+            <TriangleAlert className="size-4 text-warn" aria-hidden />
+            Start acknowledgement pending
+          </h2>
+          <p className="tnum break-all font-mono text-xs">
+            Request ID: {pending.request_id}
+          </p>
           {'scope' in pending && pending.scope && (
-            <p className="text-sm whitespace-pre-wrap break-words">
+            <p className="whitespace-pre-wrap break-words text-sm leading-5">
               Scoped issue task: {pending.scope.task}
               <br />
               Paths: {pending.scope.paths.join(', ')}
@@ -874,8 +942,9 @@ function SessionsPage({
             The remote run may already exist. Recover this exact request before
             starting other work.
           </p>
-          <button
-            className="btn mt-3"
+          <Button
+            size="sm"
+            className="mt-3"
             disabled={
               busy ||
               !connected ||
@@ -887,21 +956,27 @@ function SessionsPage({
             }
           >
             Reconnect pending start
-          </button>
+          </Button>
         </section>
       )}
       <div className="grid items-start gap-6 xl:grid-cols-[minmax(18rem,1fr)_minmax(20rem,1.4fr)]">
         <div className="space-y-6">
-          <section className="panel p-5" aria-labelledby="start-session">
-            <h2 id="start-session" className="text-lg font-semibold">
+          <section
+            className="panel space-y-4 p-4"
+            aria-labelledby="start-session"
+          >
+            <h2
+              id="start-session"
+              className="text-[15px] leading-6 font-semibold tracking-[-0.01em]"
+            >
               Start a session
             </h2>
             <div
-              className="mt-4 space-y-3"
+              className="space-y-3 border-b border-border-subtle pb-4"
               role="group"
               aria-label="Reusable task template"
             >
-              <label className="block text-sm">
+              <label className="block text-xs font-medium text-ink-muted">
                 Reusable template
                 <select
                   className="field mt-1"
@@ -922,7 +997,7 @@ function SessionsPage({
                   ))}
                 </select>
               </label>
-              <p className="text-sm text-ink-muted">
+              <p className="text-xs leading-relaxed text-ink-subtle">
                 {template?.description ?? 'Use the ordinary Sessions inputs.'} A
                 template is reusable; each deliberate Start session creates a
                 normal MARS run instance. The selected route owns the configured
@@ -930,19 +1005,22 @@ function SessionsPage({
                 and acceptance remain in this run.
               </p>
               {template?.guidance && (
-                <p className="text-sm" aria-label="Template instructions">
+                <p
+                  className="text-[13px] leading-relaxed"
+                  aria-label="Template instructions"
+                >
                   {template.guidance}
                 </p>
               )}
-              <p className="text-xs text-ink-muted">
+              <p className="text-xs leading-relaxed text-ink-subtle">
                 Only the template choice can be remembered in app storage
                 outside the target repository. Goals and issue inputs are not
                 template preferences. Pending starts use normal session
                 recovery.
               </p>
               <div className="flex flex-wrap gap-2">
-                <button
-                  className="btn"
+                <Button
+                  size="sm"
                   disabled={busy || !template}
                   onClick={() => {
                     try {
@@ -958,9 +1036,9 @@ function SessionsPage({
                   }}
                 >
                   Remember template choice
-                </button>
-                <button
-                  className="btn"
+                </Button>
+                <Button
+                  size="sm"
                   disabled={busy}
                   onClick={() => {
                     try {
@@ -976,7 +1054,7 @@ function SessionsPage({
                   }}
                 >
                   Forget template preference
-                </button>
+                </Button>
               </div>
               {templateNotice && (
                 <p role="status" className="text-sm">
@@ -984,7 +1062,7 @@ function SessionsPage({
                 </p>
               )}
             </div>
-            <form className="mt-4 space-y-4" onSubmit={start}>
+            <form className="space-y-4" onSubmit={start}>
               <fieldset
                 disabled={
                   busy ||
@@ -996,7 +1074,7 @@ function SessionsPage({
                 }
                 className="space-y-4"
               >
-                <label className="block text-sm">
+                <label className="block text-xs font-medium text-ink-muted">
                   Work source
                   <select
                     className="field mt-1"
@@ -1013,7 +1091,7 @@ function SessionsPage({
                   </select>
                 </label>
                 {mode === 'task' ? (
-                  <label className="block text-sm">
+                  <label className="block text-xs font-medium text-ink-muted">
                     Task
                     <textarea
                       className="field mt-1 min-h-32"
@@ -1029,7 +1107,7 @@ function SessionsPage({
                   </label>
                 ) : (
                   <>
-                    <label className="block text-sm">
+                    <label className="block text-xs font-medium text-ink-muted">
                       GitHub owner
                       <input
                         className="field mt-1"
@@ -1042,7 +1120,7 @@ function SessionsPage({
                         required
                       />
                     </label>
-                    <label className="block text-sm">
+                    <label className="block text-xs font-medium text-ink-muted">
                       Repository
                       <input
                         className="field mt-1"
@@ -1055,7 +1133,7 @@ function SessionsPage({
                         required
                       />
                     </label>
-                    <label className="block text-sm">
+                    <label className="block text-xs font-medium text-ink-muted">
                       Issue number
                       <input
                         className="field mt-1"
@@ -1071,7 +1149,7 @@ function SessionsPage({
                         required
                       />
                     </label>
-                    <label className="flex items-start gap-2 text-sm">
+                    <label className="flex items-start gap-2 text-sm leading-5">
                       <input
                         type="checkbox"
                         checked={scopedIssue}
@@ -1084,7 +1162,7 @@ function SessionsPage({
                     </label>
                     {scopedIssue && (
                       <div className="space-y-3">
-                        <label className="block text-sm">
+                        <label className="block text-xs font-medium text-ink-muted">
                           Issue implementation task
                           <textarea
                             className="field mt-1"
@@ -1095,7 +1173,7 @@ function SessionsPage({
                             }}
                           />
                         </label>
-                        <label className="block text-sm">
+                        <label className="block text-xs font-medium text-ink-muted">
                           Issue tracked paths (one per line, 1–16)
                           <textarea
                             className="field mt-1"
@@ -1106,7 +1184,7 @@ function SessionsPage({
                             }}
                           />
                         </label>
-                        <label className="block text-sm">
+                        <label className="block text-xs font-medium text-ink-muted">
                           Issue verification target
                           <input
                             className="field mt-1"
@@ -1127,7 +1205,7 @@ function SessionsPage({
                           saved locally with the original request for recovery;
                           omit secrets.
                         </p>
-                        <label className="flex items-start gap-2 text-sm">
+                        <label className="flex items-start gap-2 text-sm leading-5">
                           <input
                             type="checkbox"
                             checked={scopeConfirmed}
@@ -1149,7 +1227,7 @@ function SessionsPage({
                 )}
                 {limaRoute && (
                   <div className="space-y-2" data-testid="host-broker">
-                    <label className="flex items-start gap-2 text-sm">
+                    <label className="flex items-start gap-2 text-sm leading-5">
                       <input
                         type="checkbox"
                         checked={brokered}
@@ -1164,16 +1242,16 @@ function SessionsPage({
                     </label>
                     {brokered && (
                       <>
-                        <button
+                        <Button
                           type="button"
-                          className="btn"
+                          size="sm"
                           disabled={brokerChecking}
                           onClick={() => {
                             void checkBroker()
                           }}
                         >
                           Check host broker readiness
-                        </button>
+                        </Button>
                         <p className="text-xs" role="note">
                           {brokerChecking
                             ? 'Checking host account, catalog and Lima route…'
@@ -1193,8 +1271,9 @@ function SessionsPage({
                     )}
                   </div>
                 )}
-                <button
-                  className="btn btn-primary"
+                <Button
+                  variant="primary"
+                  size="sm"
                   disabled={
                     !connected ||
                     !inputValid ||
@@ -1204,12 +1283,18 @@ function SessionsPage({
                   type="submit"
                 >
                   Start session
-                </button>
+                </Button>
               </fieldset>
             </form>
           </section>
-          <section className="panel p-5" aria-labelledby="capabilities">
-            <h2 id="capabilities" className="font-semibold">
+          <section
+            className="panel space-y-4 p-4"
+            aria-labelledby="capabilities"
+          >
+            <h2
+              id="capabilities"
+              className="text-sm font-semibold tracking-tight"
+            >
               Workbench capabilities
             </h2>
             {!capabilities ? (
@@ -1217,70 +1302,89 @@ function SessionsPage({
                 Unavailable until connected.
               </p>
             ) : (
-              <dl className="mt-3 space-y-2 text-sm">
-                <div>
-                  <dt className="inline font-medium">Start: </dt>
-                  <dd className="inline">
+              <dl className="mt-3 divide-y divide-border-subtle rounded-control border border-border-subtle text-sm">
+                <div className="grid grid-cols-[minmax(6rem,9rem)_minmax(0,1fr)] gap-x-3 px-3 py-1.5">
+                  <dt className="text-xs font-medium text-ink-muted">
+                    Start:{' '}
+                  </dt>
+                  <dd className="min-w-0 break-words">
                     {capabilities.start
                       ? 'Operator task or scoped issue'
                       : 'Unavailable'}
                   </dd>
                 </div>
-                <div>
-                  <dt className="inline font-medium">Cancel: </dt>
-                  <dd className="inline">
+                <div className="grid grid-cols-[minmax(6rem,9rem)_minmax(0,1fr)] gap-x-3 px-3 py-1.5">
+                  <dt className="text-xs font-medium text-ink-muted">
+                    Cancel:{' '}
+                  </dt>
+                  <dd className="min-w-0 break-words">
                     {capabilities.cancel
                       ? 'Verified run unit and its cgroup only'
                       : 'Unavailable'}
                   </dd>
                 </div>
-                <div>
-                  <dt className="inline font-medium">Live correction: </dt>
-                  <dd className="inline">
+                <div className="grid grid-cols-[minmax(6rem,9rem)_minmax(0,1fr)] gap-x-3 px-3 py-1.5">
+                  <dt className="text-xs font-medium text-ink-muted">
+                    Live correction:{' '}
+                  </dt>
+                  <dd className="min-w-0 break-words">
                     {capabilities.correction
                       ? 'Native support; refreshed eligible process evidence required'
                       : 'Unavailable'}
                   </dd>
                 </div>
-                <div>
-                  <dt className="inline font-medium">Retry: </dt>
-                  <dd className="inline">
+                <div className="grid grid-cols-[minmax(6rem,9rem)_minmax(0,1fr)] gap-x-3 px-3 py-1.5">
+                  <dt className="text-xs font-medium text-ink-muted">
+                    Retry:{' '}
+                  </dt>
+                  <dd className="min-w-0 break-words">
                     {capabilities.retry
                       ? 'Safe finalization only; requires authenticated checkpoint'
                       : 'Unavailable'}
                   </dd>
                 </div>
-                <div>
-                  <dt className="inline font-medium">Review: </dt>
-                  <dd className="inline">
+                <div className="grid grid-cols-[minmax(6rem,9rem)_minmax(0,1fr)] gap-x-3 px-3 py-1.5">
+                  <dt className="text-xs font-medium text-ink-muted">
+                    Review:{' '}
+                  </dt>
+                  <dd className="min-w-0 break-words">
                     {capabilities.review
                       ? 'Evidence-only re-audit; never apply authorization'
                       : 'Unavailable'}
                   </dd>
                 </div>
-                <div>
-                  <dt className="inline font-medium">Publication: </dt>
-                  <dd className="inline">Unavailable</dd>
+                <div className="grid grid-cols-[minmax(6rem,9rem)_minmax(0,1fr)] gap-x-3 px-3 py-1.5">
+                  <dt className="text-xs font-medium text-ink-muted">
+                    Publication:{' '}
+                  </dt>
+                  <dd className="min-w-0 break-words">Unavailable</dd>
                 </div>
               </dl>
             )}
           </section>
         </div>
-        <section className="panel p-5" aria-labelledby="remote-sessions">
-          <div className="flex items-center justify-between gap-3">
-            <h2 id="remote-sessions" className="text-lg font-semibold">
+        <section
+          className="panel space-y-4 p-4"
+          aria-labelledby="remote-sessions"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+            <h2
+              id="remote-sessions"
+              className="text-[15px] leading-6 font-semibold tracking-[-0.01em]"
+            >
               Workbench sessions
             </h2>
-            <button
-              className="btn"
+            <Button
+              size="sm"
               disabled={busy || !route}
               onClick={() => void connect()}
             >
+              <RefreshCw />
               Refresh sessions
-            </button>
+            </Button>
             {nextAfter && (
-              <button
-                className="btn"
+              <Button
+                size="sm"
                 disabled={busy || !connected || loadedPages >= 10}
                 onClick={() =>
                   void perform(async () => {
@@ -1296,7 +1400,7 @@ function SessionsPage({
                 }
               >
                 Load more sessions
-              </button>
+              </Button>
             )}
             {nextAfter && loadedPages >= 10 && (
               <p className="text-sm">
@@ -1304,12 +1408,12 @@ function SessionsPage({
               </p>
             )}
           </div>
-          <p className="mt-2 text-sm text-ink-muted">
+          <p className="text-xs leading-relaxed text-ink-subtle">
             Run instances · Select the real run to inspect its attempts and
             acceptance. A failed attempt stays attached to that run.
           </p>
           {observedAt && (
-            <p className="mt-2 text-xs text-ink-muted">
+            <p className="text-xs leading-relaxed text-ink-subtle">
               Last observed locally:{' '}
               <time dateTime={observedAt}>
                 {new Date(observedAt).toLocaleString()}
@@ -1318,7 +1422,7 @@ function SessionsPage({
             </p>
           )}
           <form
-            className="mt-4 flex items-end gap-2"
+            className="flex items-end gap-2"
             onSubmit={(e) => {
               e.preventDefault()
               if (connected && RUN_ID.test(reconnectId)) {
@@ -1336,7 +1440,7 @@ function SessionsPage({
               }
             }}
           >
-            <label className="min-w-0 flex-1 text-sm">
+            <label className="min-w-0 flex-1 text-xs font-medium text-ink-muted">
               Run ID
               <input
                 className="field mt-1"
@@ -1345,15 +1449,16 @@ function SessionsPage({
                 onChange={(e) => setReconnectId(e.target.value)}
               />
             </label>
-            <button
-              className="btn"
+            <Button
+              size="sm"
               disabled={busy || !connected || !RUN_ID.test(reconnectId)}
+              type="submit"
             >
               Reconnect run
-            </button>
+            </Button>
           </form>
           {runs.length === 0 && !busy && (
-            <p className="notice notice-empty mt-4">
+            <p className="rounded-control border border-dashed border-border-strong px-4 py-6 text-center text-sm text-ink-muted">
               {error
                 ? 'Sessions could not be loaded.'
                 : !connected
@@ -1367,11 +1472,13 @@ function SessionsPage({
               reconnect this run to inspect its native attempt.
             </p>
           )}
-          <ul className="mt-4 space-y-2" aria-label="Sessions">
+          <ul className="space-y-2" aria-label="Sessions">
             {runs.map((run) => (
               <li key={run.run_id}>
-                <button
-                  className="btn w-full flex-wrap justify-between gap-2 text-left"
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-auto w-full flex-wrap justify-between gap-2 py-1.5 text-left whitespace-normal aria-pressed:border-ink aria-pressed:bg-surface-raised"
                   aria-pressed={run.run_id === selected}
                   disabled={busy || !connected}
                   onClick={() => {
@@ -1389,21 +1496,26 @@ function SessionsPage({
                   <span className="break-all font-mono text-xs">
                     {run.run_id}
                   </span>
-                  <span className="chip">{run.state}</span>
-                </button>
+                  <Badge variant={stateVariant[run.state]}>{run.state}</Badge>
+                </Button>
               </li>
             ))}
           </ul>
           {chosen && (
             <article
-              className="mt-5 border-t border-border-subtle pt-4"
+              className="mt-5 space-y-3 border-t border-border-subtle pt-4"
               aria-label="Session details"
             >
-              <h3 className="break-all font-mono text-sm font-semibold">
-                {chosen.run_id}
-              </h3>
-              <p className="mt-2 font-medium">{runOutcome(chosen)}</p>
-              <p className="mt-2 break-all text-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="break-all font-mono text-sm font-semibold">
+                  {chosen.run_id}
+                </h3>
+                <Badge variant={stateVariant[chosen.state]}>
+                  {chosen.state}
+                </Badge>
+              </div>
+              <p className="mt-2 text-sm font-medium">{runOutcome(chosen)}</p>
+              <p className="tnum mt-2 break-all text-xs leading-5 text-ink-muted">
                 Native attempt:{' '}
                 {chosen.native_run_id ?? 'Not provided by service'} ·
                 observation: {chosen.freshness ?? 'freshness not provided'}
@@ -1438,12 +1550,51 @@ function SessionsPage({
                 </p>
               )}
               {chosen.enrichment_discarded === 'observation_changed' && (
-                <p className="notice notice-warn mt-2 text-sm">
-                  Native enrichment was superseded by another observation.
-                  Refresh current status before acting.
-                </p>
+                <Alert variant="warn" className="mt-2">
+                  <TriangleAlert />
+                  <AlertDescription>
+                    Native enrichment was superseded by another observation.
+                    Refresh current status before acting.
+                  </AlertDescription>
+                </Alert>
               )}
               <SessionsEvidence run={chosen} />
+              {topologyConnection?.route === route ? (
+                <div className="mt-4">
+                  <WorkbenchOrganization
+                    run={chosen}
+                    route={route}
+                    binding={topologyConnection.binding}
+                    connected={connected}
+                  />
+                </div>
+              ) : (
+                <section className="surface-well mt-4 p-3">
+                  <h2 className="text-[13px] font-semibold">
+                    Live Organization
+                  </h2>
+                  <p className="mt-1 text-sm text-ink-muted">
+                    This Workbench service does not advertise live topology.{' '}
+                    {inRouter ? (
+                      <Link
+                        className="text-accent underline"
+                        to="/organization"
+                      >
+                        Open the organization monitor
+                      </Link>
+                    ) : (
+                      <a
+                        className="text-accent underline"
+                        href="#/organization"
+                      >
+                        Open the organization monitor
+                      </a>
+                    )}{' '}
+                    to inspect a Local Repository, Lima Guest, or Scope HTTP
+                    source.
+                  </p>
+                </section>
+              )}
               {chosen.issue && (
                 <p className="mt-2 break-all text-sm">
                   Verified public GitHub snapshot:{' '}
@@ -1462,65 +1613,82 @@ function SessionsPage({
                 </p>
               )}
               {chosen.persistence && !chosen.persistence.saved && (
-                <p className="notice notice-warn mt-2">
-                  Service persistence incomplete at {chosen.persistence.stage}:{' '}
-                  {chosen.persistence.error}. Execution saved:{' '}
-                  {chosen.persistence.execution_saved === true
-                    ? 'yes'
-                    : 'unconfirmed'}
-                  . Preserve this run and investigate before another submission.
-                </p>
+                <Alert variant="warn" className="mt-2">
+                  <TriangleAlert />
+                  <AlertDescription>
+                    Service persistence incomplete at {chosen.persistence.stage}
+                    : {chosen.persistence.error}. Execution saved:{' '}
+                    {chosen.persistence.execution_saved === true
+                      ? 'yes'
+                      : 'unconfirmed'}
+                    . Preserve this run and investigate before another
+                    submission.
+                  </AlertDescription>
+                </Alert>
               )}
               {chosen.terminal &&
                 chosen.mars.final_report_exists !== true &&
                 !chosen.mars.resume_gate_denial && (
-                  <p className="notice notice-warn mt-2">
-                    Service ended without an authenticated final report.
-                    Checkpoint denial reason is unavailable in this service
-                    projection. Investigate authenticated native status with
-                    operator tools; never resume an unverifiable checkpoint.
-                  </p>
+                  <Alert variant="warn" className="mt-2">
+                    <TriangleAlert />
+                    <AlertDescription>
+                      Service ended without an authenticated final report.
+                      Checkpoint denial reason is unavailable in this service
+                      projection. Investigate authenticated native status with
+                      operator tools; never resume an unverifiable checkpoint.
+                    </AlertDescription>
+                  </Alert>
                 )}
-              <dl className="mt-3 space-y-2 text-sm">
-                <div>
-                  <dt className="inline font-medium">Work: </dt>
-                  <dd className="inline">
+              <dl className="mt-3 divide-y divide-border-subtle rounded-control border border-border-subtle text-sm">
+                <div className="grid grid-cols-[minmax(6rem,9rem)_minmax(0,1fr)] gap-x-3 px-3 py-1.5">
+                  <dt className="text-xs font-medium text-ink-muted">Work: </dt>
+                  <dd className="min-w-0 break-words">
                     {chosen.kind} · attempt {chosen.attempt}
                   </dd>
                 </div>
-                <div>
-                  <dt className="inline font-medium">Service: </dt>
-                  <dd className="inline">
+                <div className="grid grid-cols-[minmax(6rem,9rem)_minmax(0,1fr)] gap-x-3 px-3 py-1.5">
+                  <dt className="text-xs font-medium text-ink-muted">
+                    Service:{' '}
+                  </dt>
+                  <dd className="min-w-0 break-words">
                     {chosen.active_state ?? 'unavailable'} /{' '}
                     {chosen.sub_state ?? 'unavailable'} · result{' '}
                     {chosen.service_result ?? 'unavailable'}
                   </dd>
                 </div>
-                <div>
-                  <dt className="inline font-medium">Exit facts: </dt>
-                  <dd className="inline">
+                <div className="grid grid-cols-[minmax(6rem,9rem)_minmax(0,1fr)] gap-x-3 px-3 py-1.5">
+                  <dt className="text-xs font-medium text-ink-muted">
+                    Exit facts:{' '}
+                  </dt>
+                  <dd className="min-w-0 break-words">
                     wait code {chosen.exec_main_code ?? 'unavailable'}, status{' '}
                     {chosen.exec_main_status ?? 'unavailable'}
                   </dd>
                 </div>
-                <div>
-                  <dt className="inline font-medium">Submission exit: </dt>
-                  <dd className="inline">
+                <div className="grid grid-cols-[minmax(6rem,9rem)_minmax(0,1fr)] gap-x-3 px-3 py-1.5">
+                  <dt className="text-xs font-medium text-ink-muted">
+                    Submission exit:{' '}
+                  </dt>
+                  <dd className="min-w-0 break-words">
                     {chosen.submission_exit_code ?? 'unavailable'} (submission
                     is not task completion)
                   </dd>
                 </div>
-                <div>
-                  <dt className="inline font-medium">MARS status: </dt>
-                  <dd className="inline">
+                <div className="grid grid-cols-[minmax(6rem,9rem)_minmax(0,1fr)] gap-x-3 px-3 py-1.5">
+                  <dt className="text-xs font-medium text-ink-muted">
+                    MARS status:{' '}
+                  </dt>
+                  <dd className="min-w-0 break-words">
                     {chosen.mars.available
                       ? (chosen.mars.lifecycle ?? 'available')
                       : `unavailable${chosen.mars.command_exit_code != null ? ` (query exit ${chosen.mars.command_exit_code})` : ''}`}
                   </dd>
                 </div>
-                <div>
-                  <dt className="inline font-medium">Source final report: </dt>
-                  <dd className="inline">
+                <div className="grid grid-cols-[minmax(6rem,9rem)_minmax(0,1fr)] gap-x-3 px-3 py-1.5">
+                  <dt className="text-xs font-medium text-ink-muted">
+                    Source final report:{' '}
+                  </dt>
+                  <dd className="min-w-0 break-words">
                     {chosen.mars.runtime === 'fake'
                       ? 'Simulated — task success unavailable'
                       : chosen.mars.source_report_success === true
@@ -1533,11 +1701,14 @@ function SessionsPage({
                 </div>
                 {(['created_at', 'started_at', 'finished_at'] as const).map(
                   (field, i) => (
-                    <div key={field}>
-                      <dt className="inline font-medium">
+                    <div
+                      key={field}
+                      className="grid grid-cols-[minmax(6rem,9rem)_minmax(0,1fr)] gap-x-3 px-3 py-1.5"
+                    >
+                      <dt className="text-xs font-medium text-ink-muted">
                         {['Created', 'Started', 'Finished'][i]}:{' '}
                       </dt>
-                      <dd className="inline">
+                      <dd className="min-w-0 break-words">
                         {chosen[field] ? (
                           <time dateTime={chosen[field]}>
                             {new Date(chosen[field]).toLocaleString()}
@@ -1589,8 +1760,9 @@ function SessionsPage({
                     Cancellation does not undo side effects.
                   </p>
                   <div className="mt-3 flex gap-2">
-                    <button
-                      className="btn btn-danger"
+                    <Button
+                      variant="destructive"
+                      size="sm"
                       disabled={
                         busy ||
                         !connected ||
@@ -1625,9 +1797,9 @@ function SessionsPage({
                       }}
                     >
                       Confirm cancellation
-                    </button>
-                    <button
-                      className="btn"
+                    </Button>
+                    <Button
+                      size="sm"
                       disabled={busy}
                       ref={keepButton}
                       onClick={() => {
@@ -1638,13 +1810,15 @@ function SessionsPage({
                       }}
                     >
                       Keep running
-                    </button>
+                    </Button>
                   </div>
                 </div>
               ) : (
-                <button
+                <Button
                   ref={cancelButton}
-                  className="btn btn-danger mt-4"
+                  variant="destructive"
+                  size="sm"
+                  className="mt-4"
                   disabled={
                     busy ||
                     !connected ||
@@ -1662,7 +1836,7 @@ function SessionsPage({
                   }
                 >
                   Cancel session
-                </button>
+                </Button>
               )}
               {capabilities && (
                 <SessionsActions
@@ -1686,11 +1860,14 @@ function SessionsPage({
                 />
               )}
               {chosen.state === 'unknown' && (
-                <p className="notice notice-warn mt-3">
-                  The service cannot verify dispatch or the unit result.
-                  Investigate with operator tools; this screen will not relaunch
-                  it.
-                </p>
+                <Alert variant="warn" className="mt-3">
+                  <TriangleAlert />
+                  <AlertDescription>
+                    The service cannot verify dispatch or the unit result.
+                    Investigate with operator tools; this screen will not
+                    relaunch it.
+                  </AlertDescription>
+                </Alert>
               )}
             </article>
           )}

@@ -186,7 +186,7 @@ export default function SelectedAccountObservation({
       >
         Check selected account access for {providerId}
       </button>
-      <p className="mt-2 text-sm text-ink-muted" role="status">
+      <p className="mt-2 text-[13px] text-ink-muted" role="status">
         {checking
           ? 'Checking the selected account…'
           : failed
@@ -196,7 +196,7 @@ export default function SelectedAccountObservation({
               : `Observed ${accountId} at ${result.observedAt}. Auth: ${outcomeLabel(result.auth?.outcome)}. Models: ${outcomeLabel(result.models?.outcome)}. Quota: ${outcomeLabel(result.quota?.outcome)}.`}
       </p>
       <p
-        className="mt-2 text-sm text-ink-muted"
+        className="mt-2 text-[13px] text-ink-muted"
         data-testid="vm-execution-readiness"
       >
         {vm !== null
@@ -220,7 +220,7 @@ export default function SelectedAccountObservation({
         Check VM execution readiness for {providerId}
       </button>
       {(vmChecking || vmFailed) && (
-        <p className="mt-2 text-sm text-ink-muted">
+        <p className="mt-2 text-[13px] text-ink-muted">
           {vmChecking
             ? 'Checking host account, catalog and Lima route…'
             : 'VM readiness could not be checked. Nothing was started.'}
@@ -228,19 +228,19 @@ export default function SelectedAccountObservation({
       )}
       {result !== null && catalog !== undefined && (
         <>
-          <p className="mt-2 text-sm text-ink-muted">
+          <p className="mt-2 text-[13px] text-ink-muted">
             {catalog.provenance?.stale
               ? 'Catalog metadata is stale; model access is unknown.'
               : 'Model advertisement and authentication metadata alone do not establish access.'}
           </p>
-          <p className="mt-2 text-sm text-ink-muted">
+          <p className="mt-2 text-[13px] text-ink-muted">
             Catalog source: {catalogSource(catalog)}.
             {catalog.provenance?.fetchedAt != null &&
               ` Fetched at ${catalog.provenance.fetchedAt}.`}
             {catalog.provenance?.principalBinding == null &&
               ' Source account binding is unknown.'}
           </p>
-          <ul className="mt-2 text-sm">
+          <ul className="mt-2 text-[13px]">
             {catalog.models.map((model) => (
               <li key={model.modelId}>
                 {model.modelId}: {modelAccess(model, catalog, result.binding)}

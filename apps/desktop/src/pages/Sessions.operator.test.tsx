@@ -1,4 +1,5 @@
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -7,6 +8,8 @@ import {
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, expect, it, vi } from 'vitest'
+import { invoke } from '@tauri-apps/api/core'
+import { WorkbenchOrganization } from './LiveOrganization'
 import SessionsActions from './SessionsActions'
 import SessionsEvidence from './SessionsEvidence'
 import fixture from '@/lib/sessions.operator.fixture.json'
@@ -409,4 +412,85 @@ it('retains the exact correction across transport uncertainty and replays only a
   expect(
     screen.getByText(/Dispatch bookkeeping remains uncertain/),
   ).toHaveTextContent('Correction acknowledged by native evidence.')
+})
+
+it('polls topology without requesting status or changing the armed correction generation', async () => {
+  vi.useFakeTimers()
+  const send = vi.fn<(request: SessionRequest) => Promise<SessionResponse>>()
+  const native = live.native_run_id
+  vi.mocked(invoke).mockResolvedValue({
+    binding,
+    topology: {
+      run_id: live.run_id,
+      native_run_id: native,
+      attempt: live.attempt,
+      topology: {
+        schema_version: 1,
+        projection: 'workbench',
+        key: { repo: 'fixture', family: 'o2', run: native },
+        lifecycle: 'running',
+        observed_at: new Date().toISOString(),
+        observed_coordination_depth: 0,
+        revision: 'fixture',
+        root_task_summary: null,
+        nodes: [],
+        waves: [],
+        reviews: [],
+        coverage: {
+          truncated: false,
+          omitted_nodes: 0,
+          omitted_waves: 0,
+          omitted_reviews: 0,
+          unavailable_sources: [],
+        },
+      },
+    },
+  })
+  try {
+    render(
+      <>
+        <WorkbenchOrganization
+          route="route-fixture"
+          run={live}
+          binding={binding}
+          connected
+        />
+        {controls(live, send)}
+      </>,
+    )
+    fireEvent.change(
+      screen.getByRole('combobox', { name: 'Correction assignment' }),
+      { target: { value: 'worker-1' } },
+    )
+    fireEvent.change(screen.getByRole('textbox', { name: 'Correction text' }), {
+      target: { value: 'Preserve authorized paths.' },
+    })
+    const confirm = screen.getByRole('checkbox', {
+      name: /Confirm correction to/,
+    })
+    fireEvent.click(confirm)
+    const generation = live.correction_target?.snapshot_generation
+    expect(generation).toBe(live.snapshot_generation)
+    expect(confirm).toBeChecked()
+    await act(async () => vi.advanceTimersByTimeAsync(4200))
+    expect(vi.mocked(invoke).mock.calls).toEqual(
+      Array.from({ length: 3 }, () => [
+        'session_request',
+        {
+          route: { handle: 'route-fixture' },
+          binding,
+          request: {
+            command: 'topology',
+            run_id: live.run_id,
+            attempt: live.attempt,
+          },
+        },
+      ]),
+    )
+    expect(confirm).toBeChecked()
+    expect(screen.getByText(new RegExp(generation ?? '^never$'))).toBeVisible()
+    expect(send).not.toHaveBeenCalled()
+  } finally {
+    vi.useRealTimers()
+  }
 })

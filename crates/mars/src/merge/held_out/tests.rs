@@ -265,3 +265,53 @@ fn held_out_missing_relative_programs_are_unknown_but_target_exit_127_is_failed(
     assert_eq!(observation.exit_code, Some(127));
     Ok(())
 }
+
+#[test]
+fn contract_first_check_refuses_cancelled_or_missing_commands() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let cancellation = ProcessCancellation::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let observation = run_workspace_contract_check(
+        workspace.path(),
+        &["./missing-contract-check".into()],
+        deadline,
+        &cancellation,
+    );
+    assert_eq!(observation.status, CommandObservationStatus::Unknown);
+    cancellation.cancel();
+    let observation = run_workspace_contract_check(
+        workspace.path(),
+        &["/bin/true".into()],
+        deadline,
+        &cancellation,
+    );
+    assert_eq!(observation.status, CommandObservationStatus::Unknown);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn contract_first_check_runs_in_the_lane_and_observes_failure() -> Result<()> {
+    skip_without_containment!(ok);
+    let workspace = tempfile::tempdir()?;
+    fs::write(workspace.path().join("contract.txt"), "frozen")?;
+    let cancellation = ProcessCancellation::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let check = |expected: &str| {
+        run_workspace_contract_check(
+            workspace.path(),
+            &[
+                "sh".into(),
+                "-c".into(),
+                "[ \"$(cat contract.txt)\" = \"$1\" ]".into(),
+                "check".into(),
+                expected.into(),
+            ],
+            deadline,
+            &cancellation,
+        )
+    };
+    assert_eq!(check("frozen").status, CommandObservationStatus::Passed);
+    assert_eq!(check("drifted").status, CommandObservationStatus::Failed);
+    Ok(())
+}

@@ -276,6 +276,9 @@ pub struct RuntimePoolState {
     /// 10_000 = full window remaining). `None` preserves unadjusted scarcity scoring.
     #[serde(default)]
     pub reset_remaining_basis_points: Option<u16>,
+    /// Forecast fraction of total quota to be consumed before reset, in basis points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_burn_before_reset_basis_points: Option<u16>,
     pub observed_consumption_units: u64,
     pub marginal_cost_microunits: u64,
     /// Explicit exhaustion observation. Unbounded metered pools remain false.

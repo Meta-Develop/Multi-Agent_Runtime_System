@@ -24,6 +24,7 @@ pub mod consult;
 #[doc(hidden)]
 pub mod containment_probe;
 pub mod credential_relay;
+pub mod credential_relay_bridge;
 pub mod darwin_vm;
 pub mod decision_claim;
 pub mod decision_provider;
@@ -82,6 +83,7 @@ pub mod scope;
 pub mod secret_lifecycle;
 pub mod selection;
 pub mod semantic_coord;
+mod sharding;
 pub(crate) mod shared_quota_cli;
 pub mod steering;
 pub mod supervise;

@@ -3824,6 +3824,7 @@ fn supervisor_traceability_reports_missing_changes_and_diff_binding() {
         0,
     );
     let metadata = SupervisorPlanMetadata {
+        shard_manifest: None,
         bounded_code_change: None,
         operator_pricing: None,
         applied_depth_decision: None,
@@ -3858,6 +3859,8 @@ fn supervisor_traceability_reports_missing_changes_and_diff_binding() {
         generated_follow_up: None,
         path_proposal: Default::default(),
         router: SupervisorRouterConfig::default(),
+        contract_first: None,
+        contract_semantic_hints: Vec::new(),
         dynamic_o1_expansion: None,
         task_routing_assessment: None,
         normal_intake_selection: None,
@@ -3896,6 +3899,7 @@ fn supervisor_traceability_reports_missing_changes_and_diff_binding() {
 fn supervisor_traceability_binds_ordinary_success_to_observed_paths_and_diff() {
     let plan = injected_multi_plan(vec![injected_named_assignment("child-a", "src/a.rs")], 0);
     let metadata = SupervisorPlanMetadata {
+        shard_manifest: None,
         bounded_code_change: None,
         operator_pricing: None,
         applied_depth_decision: None,
@@ -3922,6 +3926,8 @@ fn supervisor_traceability_binds_ordinary_success_to_observed_paths_and_diff() {
         generated_follow_up: None,
         path_proposal: Default::default(),
         router: SupervisorRouterConfig::default(),
+        contract_first: None,
+        contract_semantic_hints: Vec::new(),
         dynamic_o1_expansion: None,
         task_routing_assessment: None,
         normal_intake_selection: None,
@@ -4085,6 +4091,7 @@ fn admitted_nested_assignment_retains_ordinary_pipeline_and_acceptance_evidence(
         diff_oid: "3333333333333333333333333333333333333333".to_string(),
     };
     let metadata = SupervisorPlanMetadata {
+        shard_manifest: None,
         bounded_code_change: None,
         operator_pricing: None,
         objective_profile: None,
@@ -4106,6 +4113,8 @@ fn admitted_nested_assignment_retains_ordinary_pipeline_and_acceptance_evidence(
         generated_follow_up: None,
         path_proposal: Default::default(),
         router: SupervisorRouterConfig::default(),
+        contract_first: None,
+        contract_semantic_hints: Vec::new(),
         dynamic_o1_expansion: None,
         task_routing_assessment: None,
         normal_intake_selection: None,

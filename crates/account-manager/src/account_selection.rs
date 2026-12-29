@@ -287,6 +287,9 @@ pub struct AccountCandidateUsage {
     /// Provider-published window label (for example `5h`, `7d`, `1m`, `30d`).
     pub window_label: Option<String>,
     pub resets_at: Option<OffsetDateTime>,
+    pub manual_resets_at: Option<OffsetDateTime>,
+    pub learned_burn_rate_per_hour: Option<f64>,
+    pub burn_rate_samples: u32,
     pub throttled_until: Option<OffsetDateTime>,
     /// Whether usage beyond 100% remains available (paid overage).
     pub has_overage: bool,
@@ -306,6 +309,9 @@ impl AccountCandidateUsage {
             utilization: None,
             window_label: None,
             resets_at: None,
+            manual_resets_at: None,
+            learned_burn_rate_per_hour: None,
+            burn_rate_samples: 0,
             throttled_until: None,
             has_overage: false,
             soft_threshold: None,
@@ -329,7 +335,9 @@ pub struct RankedAccount {
     pub eligibility: AccountEligibility,
     pub is_selected: bool,
     pub utilization: Option<f32>,
+    /// Earliest upcoming reset, or the reported reset for blocked recovery sorting.
     pub resets_at: Option<OffsetDateTime>,
+    pub manual_resets_at: Option<OffsetDateTime>,
     pub throttled_until: Option<OffsetDateTime>,
     /// Burn-down boost applied for surplus quota about to expire (0 when none).
     pub burn_down_boost: f64,
@@ -403,19 +411,28 @@ pub fn parse_window_duration_seconds(label: &str) -> Option<i64> {
     count.checked_mul(unit_seconds)
 }
 
-/// Fraction of the window that remains until `resets_at`, clamped to
-/// `0.0..=1.0`, or `None` when the reset time is unknown.
-fn reset_remaining_fraction(
-    resets_at: Option<OffsetDateTime>,
-    window: Duration,
+fn burn_down_boost(
+    candidate: &AccountCandidateUsage,
+    remaining: f64,
+    resets_at: OffsetDateTime,
     now: OffsetDateTime,
-) -> Option<f64> {
-    let remaining = (resets_at? - now).as_seconds_f64();
-    let total = window.as_seconds_f64();
-    if total <= 0.0 {
-        return None;
+) -> f64 {
+    let window = window_duration_from_label(candidate.window_label.as_deref());
+    let remaining_secs = (resets_at - now).as_seconds_f64().max(0.0);
+    let reset_remaining = (remaining_secs / window.as_seconds_f64()).clamp(0.0, 1.0);
+    let mut expected_burn = reset_remaining;
+    if let Some(rate) = candidate
+        .learned_burn_rate_per_hour
+        .filter(|rate| rate.is_finite() && *rate >= 0.0 && candidate.burn_rate_samples > 0)
+    {
+        let samples = f64::from(candidate.burn_rate_samples);
+        let weight = samples / (samples + 3.0);
+        let learned_expected_burn = (rate * (remaining_secs / 3600.0)).clamp(0.0, 1.0);
+        expected_burn = (1.0 - weight) * reset_remaining + weight * learned_expected_burn;
     }
-    Some((remaining / total).clamp(0.0, 1.0))
+    let waste = (remaining - expected_burn).max(0.0);
+    let urgency = -(-2.5 * waste / reset_remaining.max(0.01)).exp_m1();
+    (BURN_DOWN_WEIGHT * waste * urgency).clamp(0.0, BURN_DOWN_WEIGHT)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -437,9 +454,10 @@ enum Tier {
 ///    above 90% utilization (used only when nothing healthier is eligible).
 ///
 /// Within the healthy tier the score is remaining quota plus an expiring-quota
-/// burn-down boost: when the remaining fraction exceeds the fraction of the
-/// window left until reset, the surplus will be lost at reset, so the boost
-/// grows with that surplus and with how imminent the reset is. Ties break by
+/// burn-down boost for quota projected to go unused before the next reset.
+/// Expected usage blends the fraction of the window left with observed burn
+/// velocity when samples are available. The boost grows with projected waste
+/// and with how imminent the reset is. Ties break by
 /// sooner reset, lower utilization, the currently selected account, then
 /// account id.
 pub fn rank_accounts(
@@ -455,12 +473,20 @@ pub fn rank_accounts(
             .filter(|value| value.is_finite())
             .map(|value| value.max(0.0));
         let throttled_until = candidate.throttled_until.filter(|until| *until > now);
+        let future_manual_reset = candidate.manual_resets_at.filter(|reset| *reset > now);
+        let effective_reset = candidate
+            .resets_at
+            .filter(|reset| *reset > now)
+            .into_iter()
+            .chain(future_manual_reset)
+            .min();
         let mut ranked = RankedAccount {
             account_id: candidate.account_id.clone(),
             eligibility: AccountEligibility::Eligible,
             is_selected: candidate.is_selected,
             utilization,
-            resets_at: candidate.resets_at,
+            resets_at: effective_reset.or(candidate.resets_at),
+            manual_resets_at: candidate.manual_resets_at,
             throttled_until,
             burn_down_boost: 0.0,
             near_exhaustion: false,
@@ -502,6 +528,7 @@ pub fn rank_accounts(
             .map_or(f64::from(NEAR_EXHAUSTION_UTILIZATION), |soft| {
                 soft.min(f64::from(NEAR_EXHAUSTION_UTILIZATION))
             });
+        ranked.resets_at = effective_reset;
         let tier = match utilization {
             None => Tier::Unknown,
             Some(value) if crate::account_limits::widen_utilization(value) >= near_threshold => {
@@ -512,17 +539,9 @@ pub fn rank_accounts(
         ranked.near_exhaustion = tier == Tier::NearExhaustion;
         if let Some(value) = utilization {
             let remaining = f64::from((1.0 - value).clamp(0.0, 1.0));
-            let reset_remaining = reset_remaining_fraction(
-                candidate.resets_at,
-                window_duration_from_label(candidate.window_label.as_deref()),
-                now,
-            );
-            let boost = match reset_remaining {
-                Some(reset_remaining) if remaining > reset_remaining => {
-                    (remaining - reset_remaining) * (1.0 - reset_remaining) * BURN_DOWN_WEIGHT
-                }
-                _ => 0.0,
-            };
+            let boost = effective_reset.map_or(0.0, |reset| {
+                burn_down_boost(candidate, remaining, reset, now)
+            });
             ranked.burn_down_boost = boost;
             ranked.score = remaining + boost;
         }

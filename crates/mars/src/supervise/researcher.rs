@@ -218,13 +218,18 @@ fn read_researcher_report_inner(
 }
 
 pub(super) fn enforce_researcher_zero_diff(report: &mut OrchestratorReviewReport) {
-    if report.role == AgentRole::Researcher && !report.files_changed.is_empty() {
+    if matches!(report.role, AgentRole::Researcher | AgentRole::Auditor)
+        && !report.files_changed.is_empty()
+    {
         report.status = ReviewStatus::Failed;
         report.accepted = false;
         report.rejected = true;
         report.findings.push(Finding {
             severity: FindingSeverity::Error,
-            message: "read-only researcher changed the observed candidate".to_string(),
+            message: format!(
+                "read-only {} changed the observed candidate",
+                report.role.as_str()
+            ),
             paths: report.files_changed.clone(),
         });
     }
@@ -244,8 +249,8 @@ pub(super) fn verify_researcher_command_evidence(
         TurnTerminalStatus,
     };
 
-    if report.role != AgentRole::Researcher {
-        bail!("researcher command evidence requires a researcher report");
+    if !matches!(report.role, AgentRole::Researcher | AgentRole::Auditor) {
+        bail!("read-only command evidence requires a researcher or auditor report");
     }
     let Some(evidence) = evidence else {
         bail!("researcher command execution transcript is unavailable");

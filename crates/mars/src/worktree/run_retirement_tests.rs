@@ -447,6 +447,7 @@ fn run_retirement_rejects_same_oid_symbolic_ref_substitution_on_both_refs() -> R
             branch_created_by_mars: true,
             base_oid: head_oid.to_string(),
             created_branch_oid: head_oid.to_string(),
+            frozen_contract: None,
             created_branch_ref_stamp: capture_loose_branch_ref_stamp(&repo, branch)?,
             created_branch_reflog_first_line: read_branch_reflog_lines_bounded(&repo, branch)?
                 .and_then(|lines| lines.into_iter().last()),
@@ -963,6 +964,7 @@ fn run_retirement_refuses_deleting_branch_checked_out_in_primary_worktree() -> R
         branch_created_by_mars: true,
         base_oid: head_oid.to_string(),
         created_branch_oid: head_oid.to_string(),
+        frozen_contract: None,
         created_branch_ref_stamp: branch_stamp.clone(),
         created_branch_reflog_first_line: branch_reflog_first_line,
         created_at_unix_nanos: None,
@@ -3633,5 +3635,62 @@ fn target_only_gc_recovers_interrupted_target_quarantine_and_dry_run_preserves_i
         registry.target_quarantines.is_empty(),
         "target quarantine journal must be cleared after recovery"
     );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn contract_first_run_retirement_removes_the_only_frozen_base_ref() -> Result<()> {
+    let (_temp, repo_path, repo, original) = init_test_repo()?;
+    let parent = repo.find_commit(original)?;
+    let signature = Signature::now("Test Author", "test@example.com")?;
+    let frozen = repo.commit(
+        None,
+        &signature,
+        &signature,
+        "freeze",
+        &parent.tree()?,
+        &[&parent],
+    )?;
+    let manager = WorktreeManager::new(&repo_path);
+    let (lane, incarnation) = manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+        agent_id: "implementation".into(),
+        branch: None,
+        base: Some(frozen.to_string()),
+        worktree_root: None,
+    })?;
+    {
+        let lease = manager.acquire_write_execution_lease(&lane.name)?;
+        manager.bind_frozen_contract(
+            &lease,
+            FrozenContractBase {
+                run_id: "contract-run".into(),
+                commit: frozen.to_string(),
+                primary_head: original.to_string(),
+                paths: vec!["README.md".into()],
+                superseded: false,
+            },
+        )?;
+    }
+    assert_eq!(
+        crate::git_repository::open(&lane.path)?.head()?.target(),
+        Some(frozen)
+    );
+    assert_eq!(repo.head()?.target(), Some(original));
+    let retired = manager.retire_run_lane(RunLaneRetirementRequest {
+        incarnation,
+        integration_ref: None,
+    })?;
+    assert_eq!(
+        retired.status,
+        RunLaneRetirementStatus::Retired,
+        "{retired:?}"
+    );
+    assert!(!lane.path.exists());
+    assert_eq!(repo.head()?.target(), Some(original));
+    assert!(!repo
+        .references()?
+        .filter_map(std::result::Result::ok)
+        .any(|reference| reference.target() == Some(frozen)));
     Ok(())
 }

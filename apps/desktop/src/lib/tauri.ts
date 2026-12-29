@@ -5,10 +5,13 @@ import type {
   AccountObserveResult,
   AccountSelectionMode,
   AuthKind,
+  DependencyStatus,
+  InstallItemResult,
   LaunchedProcess,
   LaunchOperationStatus,
   LoginAccountBinding,
   LoginStatus,
+  ManualResetOverride,
   ProviderAccountList,
   ProviderAccountUsage,
   ProviderDescriptor,
@@ -68,6 +71,25 @@ export function accountAuthorityState(): Promise<AccountAuthorityState> {
 
 export function listProviders(): Promise<ProviderDescriptor[]> {
   return invoke<ProviderDescriptor[]>('list_providers')
+}
+
+export function listDependencies(): Promise<DependencyStatus[]> {
+  return invoke<DependencyStatus[]>('list_dependencies')
+}
+
+export function installDependency(
+  targetId: string,
+): Promise<InstallItemResult> {
+  return invoke<InstallItemResult>('install_dependency', { targetId })
+}
+
+/** Install the given dependency ids, or every missing auto-installable one. */
+export function installMissingDependencies(
+  targetIds?: string[],
+): Promise<InstallItemResult[]> {
+  return invoke<InstallItemResult[]>('install_missing_dependencies', {
+    targetIds: targetIds ?? null,
+  })
 }
 
 export function listAccounts(
@@ -180,6 +202,37 @@ export function refreshAccountUsage(
 ): Promise<ProviderAccountUsage[]> {
   return invoke<ProviderAccountUsage[]>('refresh_account_usage', {
     providerId: providerId ?? null,
+  })
+}
+
+export function listResetOverrides(
+  providerId?: string,
+): Promise<ManualResetOverride[]> {
+  return invoke<ManualResetOverride[]>('list_reset_overrides', {
+    providerId: providerId ?? null,
+  })
+}
+
+export function setResetOverride(input: {
+  providerId: string
+  accountId?: string | null
+  resetsAt: string
+  note?: string | null
+}): Promise<ManualResetOverride> {
+  return invoke<ManualResetOverride>('set_reset_override', {
+    ...input,
+    accountId: input.accountId ?? null,
+    note: input.note ?? null,
+  })
+}
+
+export function clearResetOverride(
+  providerId: string,
+  accountId?: string | null,
+): Promise<boolean> {
+  return invoke<boolean>('clear_reset_override', {
+    providerId,
+    accountId: accountId ?? null,
   })
 }
 

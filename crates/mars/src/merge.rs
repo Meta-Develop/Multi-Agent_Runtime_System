@@ -2876,6 +2876,24 @@ pub(crate) fn capture_exact_base_worktree_with_write_lease(
     write_lease: &ManagedWorktreeWriteLease,
     base: Oid,
 ) -> Result<ExactBaseWorktreeSnapshot> {
+    capture_guarded_exact_base_worktree(
+        repo,
+        agent_id,
+        claimed_paths,
+        write_lease,
+        base,
+        |_| Ok(()),
+    )
+}
+
+pub(crate) fn capture_guarded_exact_base_worktree(
+    repo: &Path,
+    agent_id: &str,
+    claimed_paths: &[PathBuf],
+    write_lease: &ManagedWorktreeWriteLease,
+    base: Oid,
+    check_paths: impl FnOnce(&[PathBuf]) -> Result<()>,
+) -> Result<ExactBaseWorktreeSnapshot> {
     let repo_root = discover_primary_repo_root(repo)?;
     let manager = WorktreeManager::new(&repo_root);
     manager.verify_write_execution_lease(agent_id, write_lease)?;
@@ -2898,6 +2916,7 @@ pub(crate) fn capture_exact_base_worktree_with_write_lease(
         .into_iter()
         .map(|change| change.path)
         .collect::<Vec<_>>();
+    check_paths(&changed_paths)?;
     let claimed = normalize_claim_paths(claimed_paths.to_vec())?;
     let unclaimed = unclaimed_paths(&changed_paths, &claimed);
     if !unclaimed.is_empty() {
@@ -2936,12 +2955,14 @@ fn collect_agent_result_from_verified_record(
         .with_context(|| format!("failed to open agent worktree {}", record.path.display()))?;
 
     let claimed_paths = normalize_claim_paths(options.claimed_paths)?;
+    let frozen_contract = WorktreeManager::new(&repo_root).frozen_contract_base(record)?;
     let snapshot = capture_consistent_candidate_snapshot(
         &primary_repo,
         &agent_repo,
         record,
         repo_root,
         local_git,
+        frozen_contract.as_ref(),
     )?;
     let snapshot_tree = snapshot.snapshot_tree;
     let metadata = snapshot.metadata;
@@ -3456,7 +3477,30 @@ fn recapture_candidate_snapshot_entries(
         .transpose()
         .context("candidate agent head is invalid")?;
     let base = collection_base_oid(&candidate.metadata)?;
+    let worktree = WorktreeRecord {
+        name: candidate.metadata.agent_id.clone(),
+        path: candidate.metadata.worktree_path.clone(),
+        branch: candidate.metadata.branch.clone(),
+    };
+    let frozen_contract = WorktreeManager::new(&candidate.metadata.primary_repo_root)
+        .frozen_contract_base(&worktree)?;
     let captured = capture_matching_decomposition_snapshot(local_git, |local_git| {
+        if let Some(contract) = &frozen_contract {
+            let primary = candidate
+                .metadata
+                .primary_head
+                .as_deref()
+                .context("frozen contract merge target has no HEAD")?;
+            return project_frozen_contract_candidate(
+                &agent_repo,
+                &worktree.path,
+                Oid::from_str(primary)?,
+                agent_head,
+                contract,
+                local_git,
+            )
+            .map(Some);
+        }
         snapshot_worktree_candidate_from_base_with_local_git_options(
             &agent_repo,
             &candidate.metadata.worktree_path,
@@ -4093,6 +4137,7 @@ fn capture_consistent_candidate_snapshot(
     record: &WorktreeRecord,
     primary_repo_root: PathBuf,
     local_git: MergeLocalGitOptions,
+    frozen_contract: Option<&crate::worktree::FrozenContractBase>,
 ) -> Result<CandidateRepositorySnapshot> {
     capture_two_matching(|| {
         capture_candidate_snapshot_once(
@@ -4101,6 +4146,7 @@ fn capture_consistent_candidate_snapshot(
             record,
             primary_repo_root.clone(),
             local_git,
+            frozen_contract,
         )
     })
 }
@@ -4132,23 +4178,41 @@ fn capture_candidate_snapshot_once(
     record: &WorktreeRecord,
     primary_repo_root: PathBuf,
     local_git: MergeLocalGitOptions,
+    frozen_contract: Option<&crate::worktree::FrozenContractBase>,
 ) -> Result<Option<CandidateRepositorySnapshot>> {
     let before = capture_candidate_boundary(primary_repo, agent_repo)?;
-    let metadata = metadata_from_heads(
+    let mut metadata = metadata_from_heads(
         primary_repo,
         record,
         primary_repo_root,
         before.primary_head,
         before.agent_head,
     )?;
-    let base_oid = collection_base_oid(&metadata)?;
-    let mut captured = snapshot_worktree_candidate_from_base_with_local_git_options(
-        agent_repo,
-        &record.path,
-        before.agent_head,
-        base_oid,
-        local_git,
-    )?;
+    let mut captured = if let Some(contract) = frozen_contract {
+        let primary = before
+            .primary_head
+            .context("contract merge target has no HEAD")?;
+        let captured = project_frozen_contract_candidate(
+            agent_repo,
+            &record.path,
+            primary,
+            before.agent_head,
+            contract,
+            local_git,
+        )?;
+        // The projected tree and patch are both evaluated against this HEAD.
+        metadata.merge_base = Some(primary.to_string());
+        metadata.base_matches_primary = Some(true);
+        captured
+    } else {
+        snapshot_worktree_candidate_from_base_with_local_git_options(
+            agent_repo,
+            &record.path,
+            before.agent_head,
+            collection_base_oid(&metadata)?,
+            local_git,
+        )?
+    };
     preserve_untracked_change_kinds(&before.worktree_status, &mut captured.changes)?;
     let after = capture_candidate_boundary(primary_repo, agent_repo)?;
     if before != after {
@@ -4536,6 +4600,9 @@ fn snapshot_worktree_candidate_from_base_with_index_and_local_git_options(
 include!("merge/part2.rs");
 include!("merge/part3.rs");
 
+mod frozen_contract;
+use frozen_contract::project_frozen_contract_candidate;
+pub(crate) use frozen_contract::verify_frozen_checkout;
 pub(crate) mod held_out;
 
 #[cfg(test)]

@@ -75,6 +75,7 @@ fn pool(runtime: &str, pressure: u16) -> RuntimePoolState {
         entitlement_remaining_units: 100,
         pool_pressure_basis_points: pressure,
         reset_remaining_basis_points: None,
+        expected_burn_before_reset_basis_points: None,
         observed_consumption_units: 0,
         marginal_cost_microunits: 0,
         exhausted: false,
@@ -3648,6 +3649,22 @@ fn reset_remaining_basis_points_out_of_range_is_rejected() {
 }
 
 #[test]
+fn expected_burn_before_reset_basis_points_out_of_range_is_rejected() -> anyhow::Result<()> {
+    let mut input = base_input();
+    let receipt = loaded_policy_test_receipt()?;
+    input.pools[0].expected_burn_before_reset_basis_points = Some(10_001);
+    for routing in [None, Some(&receipt)] {
+        let result = select_with_loaded_routing_policy(&input, &[], routing);
+        assert!(matches!(
+            result,
+            Err(SelectionError::InvalidInput(message))
+                if message.contains("expected_burn_before_reset_basis_points")
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn reset_aware_scarcity_scales_bounded_pools_and_never_discounts_exhausted() {
     let mut p = pool("codex", 0);
     p.entitlement_capacity_units = 100;
@@ -4647,6 +4664,7 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
         entitlement_remaining_units: 0,
         pool_pressure_basis_points: pressure_bp,
         reset_remaining_basis_points: reset_bp,
+        expected_burn_before_reset_basis_points: None,
         observed_consumption_units: 0,
         marginal_cost_microunits: 0,
         exhausted: false,
@@ -4916,6 +4934,7 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
                 entitlement_remaining_units: 0,
                 pool_pressure_basis_points: 0,
                 reset_remaining_basis_points: None,
+                expected_burn_before_reset_basis_points: None,
                 observed_consumption_units: 0,
                 marginal_cost_microunits: 0,
                 exhausted: false,
@@ -5545,6 +5564,7 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
                 entitlement_remaining_units: 0,
                 pool_pressure_basis_points: 0,
                 reset_remaining_basis_points: None,
+                expected_burn_before_reset_basis_points: None,
                 observed_consumption_units: 0,
                 marginal_cost_microunits: 0,
                 exhausted: false,
@@ -7735,8 +7755,7 @@ fn subscription_execution_cost_applies_reset_horizon_once_and_fails_safe() -> an
 }
 
 #[test]
-fn expiring_quota_burndown_prefers_expiring_antigravity_across_worker_researcher_and_auditor(
-) -> anyhow::Result<()> {
+fn expiring_quota_burndown_prefers_expiring_antigravity_for_leaf_tasks() -> anyhow::Result<()> {
     let make_input = |task_class: &str, authority: AuthorityRole| {
         let mut input = base_input();
         input.task = TaskProfile {
@@ -7806,6 +7825,7 @@ fn expiring_quota_burndown_prefers_expiring_antigravity_across_worker_researcher
         expiring_agy.entitlement_capacity_units = 100;
         expiring_agy.entitlement_remaining_units = 36;
         expiring_agy.reset_remaining_basis_points = Some(92);
+        expiring_agy.expected_burn_before_reset_basis_points = Some(500);
 
         // Codex and Claude: fresh non-expiring subscription pools.
         let mut fresh_codex = pool("codex", 1_000);
@@ -7855,10 +7875,18 @@ fn expiring_quota_burndown_prefers_expiring_antigravity_across_worker_researcher
     let index = compiler
         .compile(schema_id, &mut schemas)
         .expect("compile schema");
-    let worker_wire = serde_json::to_value(&worker_decision)?;
+    let mut worker_wire = serde_json::to_value(&worker_decision)?;
     schemas
         .validate(&worker_wire, index)
         .unwrap_or_else(|error| panic!("burndown provenance rejected by strict schema: {error:#}"));
+    let forecast =
+        &mut worker_wire["runtime_operations"][0]["expected_burn_before_reset_basis_points"];
+    assert_eq!(*forecast, 500);
+    *forecast = serde_json::Value::Null;
+    assert!(schemas.validate(&worker_wire, index).is_ok());
+    worker_wire["runtime_operations"][0]["expected_burn_before_reset_basis_points"] =
+        serde_json::json!(10_001);
+    assert!(schemas.validate(&worker_wire, index).is_err());
 
     let mut receipt = loaded_policy_test_receipt()?;
     receipt.role = "worker".to_string();
@@ -7893,12 +7921,11 @@ fn expiring_quota_burndown_prefers_expiring_antigravity_across_worker_researcher
         auditor_choice.reason,
         ChoiceReason::StrongestNoEvidenceJudgmentFallback
     );
-    assert_eq!(auditor_choice.candidate.runtime, "antigravity");
-    assert_eq!(auditor_choice.candidate.model, "gemini-4-neon-high");
+    assert_eq!(auditor_choice.candidate.runtime, "codex");
+    assert_eq!(auditor_choice.candidate.model, "gpt-6.3-astra");
     assert_eq!(auditor_choice.candidate.effort, ReasoningEffort::Xhigh);
 
-    // When Antigravity only offers a non-frontier model (strength_rank < 45),
-    // it must NOT displace frontier codex/claude in strong_gate_fallback.
+    // Model strength remains decisive for evidence-free auditor selection.
     let mut non_frontier_auditor = auditor_input.clone();
     non_frontier_auditor.catalogs[0]
         .models
@@ -8007,6 +8034,13 @@ fn exhausted_pool_at_zero_reset_has_zero_burndown_and_stays_ineligible() -> anyh
     exhausted.reset_remaining_basis_points = Some(0);
     assert_eq!(super::selector::expiring_quota_burndown_bp(&exhausted)?, 0);
 
+    let empty = RuntimePoolState {
+        exhausted: false,
+        pool_pressure_basis_points: 0,
+        ..exhausted.clone()
+    };
+    assert_eq!(super::selector::expiring_quota_burndown_bp(&empty)?, 0);
+
     // Explicitly exhausted pool with non-zero remaining units also gets 0.
     let mut explicitly_exhausted = exhausted.clone();
     explicitly_exhausted.entitlement_remaining_units = 36;
@@ -8020,6 +8054,19 @@ fn exhausted_pool_at_zero_reset_has_zero_burndown_and_stays_ineligible() -> anyh
     let mut metered = configured_pool("codex", Some(PoolKind::Metered), false);
     metered.reset_remaining_basis_points = Some(92);
     assert_eq!(super::selector::expiring_quota_burndown_bp(&metered)?, 0);
+
+    let mut non_windowed = configured_pool("codex", Some(PoolKind::PrepaidCredits), true);
+    non_windowed
+        .pool_reference
+        .as_mut()
+        .expect("configured pool")
+        .window = ResetWindow::None;
+    non_windowed.reset_remaining_basis_points = Some(0);
+    non_windowed.expected_burn_before_reset_basis_points = Some(0);
+    assert_eq!(
+        super::selector::expiring_quota_burndown_bp(&non_windowed)?,
+        0
+    );
 
     // Invalid entitlement (remaining > capacity) returns InvalidInput.
     let mut invalid_pool = pool("antigravity", 0);
@@ -8119,6 +8166,245 @@ fn on_pace_and_fresh_pools_receive_zero_burndown_discount() -> anyhow::Result<()
                 .is_none(),
             "zero burn-down discount must be omitted from JSON for backward wire compatibility"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn expiring_quota_curve_responds_to_forecast_and_reset_horizon() -> anyhow::Result<()> {
+    use super::selector::expiring_quota_burndown_bp;
+
+    let mut state = configured_pool("codex", Some(PoolKind::SubscriptionIncluded), true);
+    state.pool_pressure_basis_points = 2_000;
+    state.entitlement_remaining_units = 80;
+    state.reset_remaining_basis_points = Some(5_000);
+    let fallback = expiring_quota_burndown_bp(&state)?;
+    assert_eq!(fallback, 5_276);
+
+    for forecast in [8_000, 9_000] {
+        state.expected_burn_before_reset_basis_points = Some(forecast);
+        assert_eq!(expiring_quota_burndown_bp(&state)?, 0);
+    }
+    state.expected_burn_before_reset_basis_points = Some(2_000);
+    let slow_burn = expiring_quota_burndown_bp(&state)?;
+    assert!(slow_burn > fallback);
+
+    state.reset_remaining_basis_points = Some(3_000);
+    let sooner = expiring_quota_burndown_bp(&state)?;
+    assert!(sooner > slow_burn && sooner < 9_950);
+
+    state.reset_remaining_basis_points = Some(60);
+    assert_eq!(expiring_quota_burndown_bp(&state)?, 9_950);
+    state.reset_remaining_basis_points = None;
+    assert_eq!(expiring_quota_burndown_bp(&state)?, 0);
+    Ok(())
+}
+
+#[test]
+fn expiring_quota_preserves_quality_gates_and_penalties_in_both_scoring_paths() -> anyhow::Result<()>
+{
+    let mut input = base_input();
+    input.task.risk = RiskLevel::Critical;
+    let mut objective = crate::objective_profile::default_objective_profile();
+    objective.tradeoffs.monetary_cost_percent = 80;
+    objective.tradeoffs.retry_rework_percent = 10;
+    objective.tradeoffs.human_review_percent = 10;
+    input.resolved_objective_profile.profile = objective.binding()?;
+    let task_class = input.task.task_class.as_str();
+    let worker = input.task.authority_role;
+    let high = &[ReasoningEffort::High];
+    input.catalogs = vec![
+        catalog(
+            "codex",
+            "codex-0.179.0",
+            task_class,
+            worker,
+            &[("gpt-6.3-astra", high, true)],
+        ),
+        catalog(
+            "antigravity",
+            "agy-1.0.0",
+            task_class,
+            worker,
+            &[
+                ("gemini-4-neon-high", high, true),
+                ("gemini-4-carbon-medium", high, false),
+            ],
+        ),
+    ];
+    let mut expiring = pool("antigravity", 2_000);
+    expiring.entitlement_remaining_units = 80;
+    expiring.reset_remaining_basis_points = Some(5);
+    expiring.expected_burn_before_reset_basis_points = Some(1_000);
+    expiring.marginal_cost_microunits = 50_000;
+    input.pools = vec![pool("codex", 0), expiring];
+    let unreliable = CandidateKey {
+        runtime: "antigravity".into(),
+        account_id: None,
+        model: "gemini-4-neon-high".into(),
+        effort: ReasoningEffort::High,
+    };
+    let prior = input
+        .priors
+        .models
+        .iter_mut()
+        .find(|prior| prior.runtime == unreliable.runtime && prior.model == unreliable.model)
+        .expect("Neon prior");
+    let fit = prior
+        .class_fit
+        .iter_mut()
+        .find(|fit| fit.task_class == input.task.task_class && fit.effort == unreliable.effort)
+        .expect("Neon class fit");
+    fit.sample_size = 20;
+    input.signals.prior_failed_choices = vec![unreliable.clone()];
+    input.signals.retry_count = 10;
+    input.outcomes.push(OutcomeRecord {
+        pricing: Vec::new(),
+        attempt_id: "critical-omission".into(),
+        task: input.task.clone(),
+        assignment_shape_identity: None,
+        candidate: unreliable.clone(),
+        result: OutcomeResult::Rejected,
+        failure_class: Some(FailureClass::ModelQuality),
+        quality_failure_mode: Some(QualityFailureMode::Omission),
+        execution_cost_microunits: 10_000,
+        review_cost_microunits: 1_000,
+        rework_cost_microunits: 2_000,
+        rereview_cost_microunits: 0,
+        environment_cost_microunits: 0,
+        environment_failures: Vec::new(),
+        fixed_cause_relaunch: None,
+    });
+
+    let mut on_pace = input.clone();
+    on_pace.pools[1].expected_burn_before_reset_basis_points = Some(8_000);
+    let receipt = loaded_policy_test_receipt()?;
+    for routing in [None, Some(&receipt)] {
+        let decision = select_with_loaded_routing_policy(&input, &[], routing)?;
+        assert_eq!(
+            decision
+                .choice
+                .as_ref()
+                .expect("reliable choice")
+                .candidate
+                .model,
+            "gpt-6.3-astra"
+        );
+        let blocked = decision
+            .candidate_set
+            .iter()
+            .find(|candidate| candidate.candidate.model == "gemini-4-carbon-medium")
+            .expect("below-floor model");
+        assert!(!blocked.eligible && blocked.score.is_none());
+        assert!(blocked
+            .ineligibility_reasons
+            .iter()
+            .any(|reason| reason.code == IneligibilityCode::TaskShapeNotAdvertised));
+
+        let baseline = select_with_loaded_routing_policy(&on_pace, &[], routing)?;
+        let score_for = |decision: &SelectionProvenance| {
+            decision
+                .candidate_set
+                .iter()
+                .find(|entry| entry.candidate == unreliable && entry.eligible)
+                .and_then(|entry| entry.score.clone())
+                .expect("unreliable model still passes hard floors")
+        };
+        let score = score_for(&decision);
+        let before = score_for(&baseline);
+        let cycle_weight = routing.map_or(1, |receipt| {
+            receipt.frozen.policy.objective.accepted_cycle_cost_weight
+        });
+        let quota_cost = cycle_weight * score.expected_total_cost_per_accepted_task_microunits
+            + score.pool_pressure_cost_microunits
+            + score.entitlement_scarcity_cost_microunits
+            + score.observed_consumption_cost_microunits
+            + score.pool_opportunity_cost_microunits
+            + score.marginal_cost_microunits;
+        assert!(score.retry_cost_microunits > 0 && score.trait_risk_cost_microunits > 0);
+        assert!(score.retry_rework_adjustment_microunits > 0);
+        assert!(score.human_review_adjustment_microunits > 0);
+        assert_eq!(
+            score.total_adjustment_microunits,
+            before.total_adjustment_microunits
+        );
+        assert_eq!(before.expiring_quota_burndown_discount_microunits, 0);
+        assert_eq!(
+            score.expiring_quota_burndown_discount_microunits,
+            quota_cost * 9_950 / 10_000
+        );
+        assert_eq!(
+            before.total_score_microunits - score.total_score_microunits,
+            score.expiring_quota_burndown_discount_microunits
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn expiring_subscription_upgrades_routine_task_from_cheaper_metered_pool() -> anyhow::Result<()> {
+    let mut input = base_input();
+    input.task.risk = RiskLevel::Low;
+    input.task.boundedness = Boundedness::TightlyBounded;
+    let task_class = input.task.task_class.as_str();
+    let worker = input.task.authority_role;
+    let high = &[ReasoningEffort::High];
+    input.catalogs = vec![
+        catalog(
+            "codex",
+            "codex-0.179.0",
+            task_class,
+            worker,
+            &[("gpt-6.3-astra", high, true), ("gpt-5.6-luna", high, false)],
+        ),
+        catalog(
+            "deepseek",
+            "deepseek-1.0.0",
+            task_class,
+            worker,
+            &[("deepseek-chat", high, false)],
+        ),
+    ];
+    let mut subscription = configured_pool("codex", Some(PoolKind::SubscriptionIncluded), true);
+    subscription
+        .pool_reference
+        .as_mut()
+        .expect("configured pool")
+        .window = ResetWindow::RollingHours { hours: 168 };
+    subscription.entitlement_remaining_units = 80;
+    subscription.pool_pressure_basis_points = 2_000;
+    subscription.reset_remaining_basis_points = Some(60);
+    subscription.expected_burn_before_reset_basis_points = Some(1_000);
+    subscription.marginal_cost_microunits = 100_000;
+    let mut metered = configured_pool("deepseek", Some(PoolKind::Metered), false);
+    metered.marginal_cost_microunits = 30_000;
+    input.quota_source = subscription.pool_reference.clone();
+    input.pools = vec![subscription, metered];
+
+    let mut on_pace = input.clone();
+    on_pace.pools[0].expected_burn_before_reset_basis_points = Some(8_000);
+    let receipt = loaded_policy_test_receipt()?;
+    for routing in [None, Some(&receipt)] {
+        let control = select_with_loaded_routing_policy(&on_pace, &[], routing)?;
+        assert_eq!(
+            control.choice.expect("on-pace choice").candidate.runtime,
+            "deepseek"
+        );
+        let decision = select_with_loaded_routing_policy(&input, &[], routing)?;
+        let best = decision.choice.expect("expiring subscription choice");
+        assert_eq!(best.candidate.model, "gpt-6.3-astra");
+        let score_for = |model: &str| {
+            decision
+                .candidate_set
+                .iter()
+                .find(|entry| entry.candidate.model == model && entry.eligible)
+                .and_then(|entry| entry.score.as_ref())
+                .expect("eligible model score")
+        };
+        assert!(best.total_score_microunits < score_for("gpt-5.6-luna").total_score_microunits);
+        let metered = score_for("deepseek-chat");
+        assert_eq!(metered.expiring_quota_burndown_discount_microunits, 0);
+        assert!(best.total_score_microunits * 2 < metered.total_score_microunits);
     }
     Ok(())
 }

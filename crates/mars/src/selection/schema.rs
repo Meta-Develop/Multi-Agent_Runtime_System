@@ -208,7 +208,11 @@ fn runtime_pool_state() -> Value {
     with_optional_property(
         with_optional_property(
             with_optional_property(
-                runtime_pool_state_required(),
+                with_optional_property(
+                    runtime_pool_state_required(),
+                    "expected_burn_before_reset_basis_points",
+                    nullable(basis_points()),
+                ),
                 "account_id",
                 nullable(nonempty_string()),
             ),
@@ -1093,6 +1097,10 @@ mod tests {
                             "expiring_quota_burndown_discount_microunits",
                             "pool_opportunity_cost_microunits",
                         ][..]
+                    } else if path == "$/properties/provenance/properties/normalized_input/properties/pools/items"
+                        || path == "$/properties/provenance/properties/runtime_operations/items"
+                    {
+                        &["expected_burn_before_reset_basis_points"][..]
                     } else if path == "$/properties/provenance/properties/normalized_input/properties/signals" {
                         &["prior_failed_choices", "review_author_runtime"][..]
                     } else if path == priors_path {

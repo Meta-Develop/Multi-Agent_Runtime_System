@@ -1,6 +1,7 @@
 //! Parent-owned argv validation of an already captured candidate.
 use super::*;
 use crate::process_runner::{run_process_cancellable, ProcessCancellation};
+use anyhow::ensure;
 use std::time::Instant;
 mod cargo_dependencies;
 pub(crate) use cargo_dependencies::CargoDependencies;
@@ -206,6 +207,87 @@ pub(crate) fn run_check(
     observation
 }
 
+/// Execute plan-owned argv with the lane as its working directory. Build output
+/// goes into private scratch; the candidate and its Git metadata are read-only.
+pub(crate) fn run_workspace_contract_check(
+    workspace: &Path,
+    argv: &[String],
+    deadline: Instant,
+    cancellation: &ProcessCancellation,
+) -> CommandObservation {
+    let result = (|| -> Result<CommandObservation> {
+        let (program, args) = argv.split_first().context("contract check argv is empty")?;
+        ensure!(!cancellation.is_cancelled(), "contract check was cancelled");
+        let scratch = tempfile::Builder::new()
+            .prefix("mars-contract-check-")
+            .tempdir()?;
+        let environment_root = scratch.path().join("environment");
+        let mut environment = validation_command_environment(&environment_root)?;
+        environment.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            path_environment_value(&environment_root.join("target"))?,
+        );
+        validate_relative_program(program, workspace, &environment)?;
+        let profile = command_profile(
+            StrictOfflineWorkspaceProfile::read_only(workspace)
+                .with_writable_artifact_root(&environment_root)
+                .with_isolated_host_view()
+                .with_public_system_directories()?,
+            program,
+        );
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "contract check deadline expired");
+        let output = run_process_cancellable(
+            ProcessSpec::direct(
+                "contract check",
+                program,
+                args,
+                workspace,
+                VALIDATION_CAPTURE_LIMIT_BYTES,
+            )
+            .with_side_effect_confinement(SideEffectConfinementProfile::StrictOfflineWorkspace(
+                profile,
+            ))
+            .with_environment(EnvironmentMode::ClearAndSet(environment))
+            .with_stdin(StdinMode::Null)
+            .with_timeout(Some(remaining.min(CANDIDATE_VALIDATION_PROCESS_TIMEOUT))),
+            cancellation,
+        )?;
+        require_verified_process_output(
+            "contract check",
+            &output,
+            SideEffectConfinementProfileKind::StrictOfflineWorkspace,
+        )?;
+        let completed = !output.timed_out
+            && !cancellation.is_cancelled()
+            && Instant::now() < deadline
+            && output.process_error.is_none()
+            && output.stdin_error.is_none();
+        let status = match output.status {
+            Some(status) if completed && status.success() => CommandObservationStatus::Passed,
+            Some(_) if completed => CommandObservationStatus::Failed,
+            _ => CommandObservationStatus::Unknown,
+        };
+        let redactor = validation_diagnostics_redactor(&environment_root).with_private_value(
+            "contract-worktree",
+            workspace.to_string_lossy().into_owned(),
+        );
+        Ok(CommandObservation {
+            status,
+            materialized_tree: None,
+            exit_code: output.status.and_then(|status| status.code()),
+            timed_out: output.timed_out,
+            duration_ms: output.duration_ms(),
+            message: candidate_validation_message(&output, &redactor),
+        })
+    })();
+    result.unwrap_or_else(|_| {
+        CommandObservation::unknown(
+            "contract check could not be run with verified workspace confinement",
+        )
+    })
+}
+
 fn ensure_no_cargo_dependencies(dependencies: Option<&CargoDependencies>) -> Result<()> {
     if dependencies.is_some() {
         bail!("non-Cargo check cannot expose Cargo inputs");
@@ -213,7 +295,7 @@ fn ensure_no_cargo_dependencies(dependencies: Option<&CargoDependencies>) -> Res
     Ok(())
 }
 
-fn public_program_path(path: &Path) -> bool {
+pub(crate) fn public_program_path(path: &Path) -> bool {
     ["/bin", "/usr/bin", "/nix/store"]
         .iter()
         .any(|root| path.starts_with(root) && Path::new(root).is_dir())

@@ -385,6 +385,12 @@ separate, manual-only and unsigned.
 
 ## macOS embedded Linux VM distribution (Phase 5v-a contracts)
 
+**P0 status.** Lima is the macOS P0 prerequisite. Desktop onboarding
+will install Lima alongside provider CLIs and automatically provision a
+MARS-managed Linux VM. A host credential and proxy relay will keep long-lived
+credentials on the host. The embedded `Virtualization.framework` contracts
+below are deferred optional work outside P0 delivery and release gates.
+
 The embedded macOS containment architecture runs one headless,
 native-architecture Linux micro-VM per admitted invocation via Apple
 `Virtualization.framework` (`aarch64` first; `x86_64` separately qualified).

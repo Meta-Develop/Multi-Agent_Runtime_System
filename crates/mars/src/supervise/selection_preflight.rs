@@ -18,6 +18,8 @@ pub struct FrozenRoleSelectionInput {
 pub struct FrozenSupervisorSelectionInputs {
     pub schema_version: u32,
     pub plan_sha256: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub contract_revision: bool,
     pub roles: BTreeMap<AgentRole, FrozenRoleSelectionInput>,
     #[serde(default)]
     pub unavailable: BTreeMap<AgentRole, String>,
@@ -541,7 +543,7 @@ pub fn evaluate_supervisor_selection_preflight(
     if frozen.schema_version != 1 || frozen.plan_sha256 != plan_digest(plan)? {
         bail!("selection preflight snapshot version or plan digest does not match");
     }
-    let roles = required_selector_roles(plan);
+    let roles = required_selector_roles_with_contract_revision(plan, frozen.contract_revision);
     if roles.len().saturating_add(plan.review_lenses.len()) > MAX_PREFLIGHT_ENTRIES {
         bail!("selection preflight exceeds the diagnostic entry limit");
     }
@@ -799,6 +801,7 @@ pub fn supervisor_selection_preflight_file(
         None => FrozenSupervisorSelectionInputs {
             schema_version: 1,
             plan_sha256: plan_digest(&plan)?,
+            contract_revision: false,
             roles: BTreeMap::new(),
             unavailable: BTreeMap::new(),
             launch_accounts: BTreeMap::new(),

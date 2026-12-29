@@ -1,16 +1,21 @@
 //! Integration tests for FR-5 quota observation, Claude LaunchTool switching,
 //! FR-9 reasoning budget precedence, and live relay header quota capture.
 
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::{response::IntoResponse, Router};
+use axum::Router;
 use coding_agent_manager_lib::model::{
-    AuthKind, QuotaSource, ReasoningBudgetConfig, ReasoningEffort, RelaySettings, RouteRule,
-    StoredAccountMaterial, StoredAccountMetadata, StoredAccountState,
+    AuthKind, QuotaSnapshot, QuotaSource, ReasoningBudgetConfig, ReasoningEffort, RelaySettings,
+    RouteRule, StoredAccountMaterial, StoredAccountMetadata, StoredAccountState,
 };
+use coding_agent_manager_lib::paths::usage_ledger_path;
 use coding_agent_manager_lib::providers::claude_code::ClaudeCodeAdapter;
 use coding_agent_manager_lib::providers::codex_cli::{
     parse_codex_rate_limits_lines, CodexCliAdapter,
@@ -24,10 +29,14 @@ use coding_agent_manager_lib::relay::{
     translate_request, AdapterQuotaSource, CoreTranslator, RelayConfig, RelayServer, RelayTarget,
     RoutedRelayTarget, TranslationContext, WireFormat,
 };
+use coding_agent_manager_lib::reset_override::{
+    ManualResetOverride, ResetOverrideSource, ResetOverrideStore,
+};
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 
 fn fixed_time() -> OffsetDateTime {
     OffsetDateTime::parse("2026-12-20T00:00:00Z", &Rfc3339).expect("fixed timestamp")
@@ -617,6 +626,212 @@ async fn routed_relay_captures_rate_limit_headers_and_applies_fr9_defaults_and_o
     let _ = server.stop().await;
     primary_task.abort();
     secondary_task.abort();
+}
+
+#[tokio::test]
+async fn live_relay_releases_exhaustion_and_429_cooldown_after_manual_reset() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_upstream = Arc::clone(&hits);
+    let app = Router::new().route(
+        "/work/v1/chat/completions",
+        post(move || {
+            let hits = Arc::clone(&hits_for_upstream);
+            async move {
+                if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [
+                            ("retry-after", "3600"),
+                            ("x-ratelimit-limit-requests", "100"),
+                            ("x-ratelimit-remaining-requests", "0"),
+                            ("x-ratelimit-reset-requests", "3600s"),
+                        ],
+                    )
+                        .into_response();
+                }
+                relay_quota_test_completion("work")
+            }
+        }),
+    );
+    let (upstream, upstream_task) = start_relay_quota_test_upstream(app).await;
+    let dir = tempfile::tempdir().expect("reset store directory");
+    let cache = Arc::new(ObservedQuotaCache::with_persistence(usage_ledger_path(
+        dir.path(),
+    )));
+    let server = start_manual_reset_test_relay(upstream, &["work"], &cache).await;
+    let before = OffsetDateTime::now_utc();
+
+    let initial = request_manual_reset_test_relay(&server).await;
+    assert_eq!(initial.status(), StatusCode::TOO_MANY_REQUESTS);
+    let boundary = OffsetDateTime::now_utc();
+    let snapshots = cache.snapshots_for_account_incarnation_at("codex-cli", "work", None, boundary);
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].utilization, 1.0);
+    assert!(cache.is_throttled_at("codex-cli", "work", boundary));
+    assert_eq!(
+        request_manual_reset_test_relay(&server).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Write an announcement with a boundary after the observed 429, already
+    // passed by the time the relay loads it. No wall-clock wait is needed.
+    announce_manual_reset(dir.path(), "work", before, boundary);
+    let recovered = request_manual_reset_test_relay(&server).await;
+    assert_eq!(recovered.status(), StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(!cache.is_throttled_at("codex-cli", "work", boundary));
+    assert!(cache
+        .snapshots_for_account_incarnation_at("codex-cli", "work", None, boundary)
+        .is_empty());
+
+    server.stop().await.expect("stop relay");
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn live_relay_prefers_account_with_expiring_manual_reset() {
+    let app = Router::new()
+        .route(
+            "/fresh/v1/chat/completions",
+            post(|| async { relay_quota_test_completion("fresh") }),
+        )
+        .route(
+            "/work/v1/chat/completions",
+            post(|| async { relay_quota_test_completion("work") }),
+        );
+    let (upstream, upstream_task) = start_relay_quota_test_upstream(app).await;
+    let dir = tempfile::tempdir().expect("reset store directory");
+    let cache = Arc::new(ObservedQuotaCache::with_persistence(usage_ledger_path(
+        dir.path(),
+    )));
+    let now = OffsetDateTime::now_utc();
+    cache.record_all(
+        "codex-cli",
+        [("fresh", 0.05), ("work", 0.45)].map(|(account, utilization)| QuotaSnapshot {
+            account_id: account.to_owned(),
+            model: None,
+            utilization,
+            window_label: Some("5h".to_owned()),
+            resets_at: Some((now + Duration::hours(5)).format(&Rfc3339).expect("reset")),
+            captured_at: now.format(&Rfc3339).expect("capture"),
+            source: QuotaSource::Header,
+            account_incarnation: None,
+        }),
+    );
+    let server = start_manual_reset_test_relay(upstream, &["fresh", "work"], &cache).await;
+    let initial: Value = request_manual_reset_test_relay(&server)
+        .await
+        .json()
+        .await
+        .expect("initial upstream response");
+    assert_eq!(initial["choices"][0]["message"]["content"], "fresh");
+
+    announce_manual_reset(dir.path(), "work", now, now + Duration::minutes(15));
+    let expiring: Value = request_manual_reset_test_relay(&server)
+        .await
+        .json()
+        .await
+        .expect("expiring upstream response");
+    assert_eq!(expiring["choices"][0]["message"]["content"], "work");
+
+    server.stop().await.expect("stop relay");
+    upstream_task.abort();
+}
+
+fn relay_quota_test_completion(account: &str) -> Response {
+    let body = json!({
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "model": "upstream",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": account}, "finish_reason": "stop"}]
+    });
+    ([("content-type", "application/json")], body.to_string()).into_response()
+}
+
+async fn start_relay_quota_test_upstream(app: Router) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let addr = listener.local_addr().expect("upstream address");
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve upstream");
+    });
+    (addr, task)
+}
+
+async fn start_manual_reset_test_relay(
+    upstream: SocketAddr,
+    accounts: &[&str],
+    cache: &Arc<ObservedQuotaCache>,
+) -> RelayServer {
+    let targets = accounts
+        .iter()
+        .map(|account| {
+            let target = RelayTarget::new(
+                &format!("http://{upstream}/{account}/"),
+                WireFormat::OpenAiChatCompletions,
+            )
+            .expect("upstream target");
+            RoutedRelayTarget::new("codex-cli", *account, target).expect("routed target")
+        })
+        .collect();
+    RelayServer::start_routed(
+        RelayConfig {
+            bind_address: "127.0.0.1".to_owned(),
+            port: 0,
+            auth_token: None,
+        },
+        vec![RouteRule {
+            match_model: "*".to_owned(),
+            provider_id: "codex-cli".to_owned(),
+            target_model: "upstream".to_owned(),
+            max_utilization: None,
+            reasoning_budget: None,
+        }],
+        targets,
+        Arc::new(AdapterQuotaSource::new(Arc::clone(cache))),
+        Arc::new(CoreTranslator),
+    )
+    .await
+    .expect("start routed relay")
+}
+
+async fn request_manual_reset_test_relay(server: &RelayServer) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            server.status().port
+        ))
+        .json(&json!({
+            "model": "work",
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .send()
+        .await
+        .expect("relay request")
+}
+
+fn announce_manual_reset(
+    dir: &Path,
+    account: &str,
+    announced: OffsetDateTime,
+    boundary: OffsetDateTime,
+) {
+    ResetOverrideStore::load(dir)
+        .expect("reset override store")
+        .set_override(
+            ManualResetOverride {
+                provider_id: "codex-cli".to_owned(),
+                account_id: Some(account.to_owned()),
+                resets_at: boundary.format(&Rfc3339).expect("reset boundary"),
+                created_at: announced.format(&Rfc3339).expect("announcement time"),
+                source: ResetOverrideSource::Manual,
+                note: None,
+            },
+            announced,
+        )
+        .expect("save reset override");
 }
 
 #[tokio::test]

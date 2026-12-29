@@ -80,8 +80,10 @@ class DesktopLockWorkflowTests(unittest.TestCase):
         source = WORKFLOW.read_text(encoding="utf-8")
         lock_job = job_text(source, "desktop-lock")
         rust_job = job_text(source, "rust")
-        self.assertIn("needs: desktop-lock", rust_job)
-        self.assertNotIn("needs: desktop-lock", job_text(source, "frontend"))
+        self.assertIn("needs: [changes, desktop-lock]", rust_job)
+        frontend_needs = [line.strip() for line in job_text(source, "frontend").splitlines()
+                          if line.startswith("    needs:")]
+        self.assertEqual(frontend_needs, ["needs: changes"])
         self.assertIn(
             "python3 scripts/ci/check_desktop_lockfile.py --parse-only", lock_job
         )

@@ -8,8 +8,31 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { Script } from 'node:vm';
 
 const fixture = `
-  window.calls=[]; window.streams=[]; window.apiFailure=false; window.invalidInventory=false;
+  window.calls=[]; window.topologyCalls=[]; window.streams=[];
+  window.topologySnapshot=(revision, admitted=false)=>{
+    const node=(id, role, parent_id, task_summary, wave=0)=>({
+      id, role, parent_id, task_summary, wave, attempt:1, status:'running', elapsed_ms:7000,
+      assigned_paths:['apps/scope-ui/src/topology.mjs'],
+      selection:{runtime:'codex',model:'gpt-6.2-sol',reasoning_effort:'medium',provenance:{model:'observed'}},
+      usage:{input_tokens:100, cost_usd:0.042, completeness:'partial'},
+    });
+    return {
+      schema_version:1, projection:'local', revision,
+      key:{repo:'repo / 日本',family:'o2',run:'durable & exact'},
+      nodes:[node('root','root',null,'Coordinate work'), node('research','researcher','root','<img src=x onerror=alert(1)>'),
+        ...(admitted?[node('audit','auditor','root','Review evidence',1)]:[])],
+      waves:admitted?[{revision:1, status:'admitted', node_ids:['audit']}]:[],
+      reviews:admitted?[{reviewer_node_id:'audit', subject_node_id:'research', outcome:'approve', evidence:'observed'}]:[],
+      coverage:{truncated:false, unavailable_sources:[]},
+    };
+  };
+ window.apiFailure=false; window.invalidInventory=false;
   window.fetch=async(url,options)=>{
+    if(url.endsWith('/topology')) {
+      topologyCalls.push(url);
+      if(!window.initialTopology) return {ok:false,status:404};
+      return {ok:true,status:200,json:async()=>window.initialTopology};
+    }
     if(url!=='/api/projects') throw Error('Unexpected fixture request: '+url);
     calls.push({url,options}); return {ok:!apiFailure,status:apiFailure?503:200,json:async()=>invalidInventory?{}:{projects:[
       {id:'repo / 日本',path:'/fixture/repo',runs:[{family:'o2',run:'durable & exact',event_count:2}]},
@@ -20,6 +43,9 @@ const fixture = `
       if(url!=='/api/stream' && !url.startsWith('/api/stream?')) throw Error('Unexpected fixture stream: '+url);
       this.url=url;this.sequence=0;streams.push(this);queueMicrotask(()=>this.onopen?.());
     }
+    listeners={};
+    addEventListener(name,listener){this.listeners[name]=listener;}
+    emitTopology(snapshot){this.listeners.topology?.({data:JSON.stringify(snapshot)});}
     close(){this.closed=true;}
   };
   window.emit=(status,id=String(++streams.at(-1).sequence),identity={})=>streams.at(-1).onmessage({lastEventId:id,data:JSON.stringify({repo:'repo / 日本',family:'o2',run:'durable & exact',node:'worker-with-a-very-long-identifier-0123456789',role:'worker',kind:'status',ts:'2026-11-30T04:00:00Z',payload:{status},...identity})});
@@ -161,7 +187,7 @@ test('shipped Scope entry renders live mobile runs, exact routes and failures', 
       await evaluate(`{const e=document.getElementById(${JSON.stringify(id)});e.value=${JSON.stringify(value)};e.dispatchEvent(new Event('change'));}`);
     }
     assert.equal(await evaluate('streams.slice(0,-1).every(s=>s.closed)'), true);
-    assert.equal(await evaluate('streams.at(-1).url'), '/api/stream?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact');
+    assert.equal(await evaluate('streams.at(-1).url'), '/api/stream?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact&topology=1');
     await evaluate('emit("running", "1")');
     await until('document.querySelector("#treeSummary").textContent.includes("running")');
     const oldStreamCount = await evaluate('streams.length');
@@ -202,6 +228,27 @@ test('shipped Scope entry renders live mobile runs, exact routes and failures', 
     await evaluate('emit("accepted", "1")');
     await until('document.querySelector("#treeSummary li[data-status=accepted]")');
     assert.match(await evaluate('document.querySelector("#statusMessage").textContent'), /Partial history.*stale/);
+    await evaluate('window.initialTopology=topologySnapshot("initial"); document.querySelector("#refreshProjects").click()');
+    await until('!document.querySelector("#topologyPanel").hidden');
+    assert.equal(await evaluate('topologyCalls.at(-1)'), '/api/runs/repo%20%2F%20%E6%97%A5%E6%9C%AC/o2/durable%20%26%20exact/topology');
+    assert.match(await evaluate('document.querySelector("#treeSummary").textContent'), /researcher.*codex · gpt-6.2-sol/);
+    await evaluate(`document.querySelector('[data-node-id="research"]').click()`);
+    assert.match(await evaluate('document.querySelector("#topologyInspector").textContent'), /Researcher.*gpt-6.2-sol.*observed.*\$0.042/);
+    assert.equal(await evaluate('document.querySelector("#topologyPanel img")'), null);
+    assert.equal(await evaluate('document.querySelector("#topologyInspector").textContent.includes("<img src=x onerror=alert(1)>")'), true);
+    await evaluate(`document.querySelector('[data-branch-id="root"]').open=false`);
+    await evaluate('streams.at(-1).emitTopology(topologySnapshot("wave1", true))');
+    assert.equal(await evaluate(`document.querySelector('[data-branch-id="root"]').open`), false);
+    assert.equal(await evaluate(`document.querySelector('[data-node-id="research"]').getAttribute('aria-pressed')`), 'true');
+    assert.match(await evaluate('document.querySelector("#waveAnnouncement").textContent'), /Wave 1 admitted/);
+    await evaluate('document.querySelector("#topologyInspector button").click()');
+    assert.equal(await evaluate(`document.querySelector('[data-branch-id="root"]').open`), true);
+    assert.match(await evaluate('document.querySelector("#topologyInspector").textContent'), /Review evidence/);
+    await evaluate(`emit("running", "1"); emit("running","2"); const slider=document.querySelector("#scrubber"); slider.value=1; slider.dispatchEvent(new Event("input"))`);
+    assert.equal(await evaluate('document.querySelector("#topologyPanel").hidden'), true);
+    assert.match(await evaluate('document.querySelector("#treeSummary").textContent'), /worker-with-/);
+    await evaluate('document.querySelector("#jumpToLive").click()');
+    assert.equal(await evaluate('document.querySelector("#topologyPanel").hidden'), false);
     // Exact return runs the complete shipped application again, preserving all three identities.
     const exactUrl = new URL(exact, url).href;
     assert.equal(await evaluate('location.href'), exactUrl, 'selection already replaced the current URL');
@@ -218,7 +265,7 @@ test('shipped Scope entry renders live mobile runs, exact routes and failures', 
     assert.equal(await evaluate('location.href'), exactUrl);
     assert.equal(await evaluate('window.previousDocument'), undefined);
     assert.equal(await evaluate('calls.length'), 1);
-    assert.equal(await evaluate('streams[0].url'), '/api/stream?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact');
+    assert.equal(await evaluate('streams[0].url'), '/api/stream?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact&topology=1');
     for (const [id, value] of [['projectSelect', 'repo / 日本'], ['familySelect', 'o2'], ['runSelect', 'durable & exact']]) {
       assert.equal(await evaluate(`document.getElementById(${JSON.stringify(id)}).value`), value);
     }

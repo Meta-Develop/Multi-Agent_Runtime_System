@@ -350,6 +350,15 @@ export type AccountEligibility =
   | 'limit-reached'
   | 'limit-unverifiable'
 
+export interface ManualResetOverride {
+  providerId: string
+  accountId: string | null
+  resetsAt: string
+  createdAt: string
+  source: 'manual'
+  note: string | null
+}
+
 /** One registered account with its rank and verified usage. */
 export interface RankedAccountUsage {
   accountId: string
@@ -366,6 +375,11 @@ export interface RankedAccountUsage {
   isSelected: boolean
   /** RFC 3339 end of an observed 429 cooldown, when active. */
   throttledUntil: string | null
+  effectiveResetsAt?: string | null
+  manualResetOverride?: ManualResetOverride | null
+  learnedBurnRatePerHour?: number | null
+  burnRateSamples?: number
+  burnDownBoost?: number
   /** Verified, non-expired snapshots only; empty means no signal. */
   quota: QuotaSnapshot[]
   /** The latest refresh probe for this account failed. */
@@ -475,4 +489,35 @@ export interface ProviderAccountUsage {
   totalsByUnit?: UnitTotal[]
   /** Every account's exhaustion warnings. */
   warnings?: ExhaustionWarning[]
+  providerResetOverride?: ManualResetOverride | null
+  resetOverrides?: ManualResetOverride[]
+}
+
+export type DependencyCategory = 'providerCli' | 'hostPrerequisite'
+
+/** Live detection of a provider CLI or host prerequisite the installer knows. */
+export interface DependencyStatus {
+  /** Matches the provider id for provider CLIs (e.g. `codex-cli`). */
+  id: string
+  displayName: string
+  category: DependencyCategory
+  installed: boolean
+  canAutoInstall: boolean
+  /** Exact command the installer runs; shown verbatim in the UI. */
+  installCommandDisplay: string | null
+  /** Set only when `canAutoInstall` is false. */
+  manualNote: string | null
+  resolvedPath: string | null
+}
+
+export interface InstallItemResult {
+  id: string
+  displayName: string
+  commandDisplay: string
+  succeeded: boolean
+  installedAfter: boolean
+  exitCode: number | null
+  /** Bounded combined stdout/stderr. */
+  outputSummary: string
+  error: string | null
 }

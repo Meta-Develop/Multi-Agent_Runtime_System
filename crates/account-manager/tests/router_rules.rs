@@ -14,9 +14,13 @@ use coding_agent_manager_lib::model::{
     ProviderQuotaList, QuotaListError, QuotaListErrorKind, QuotaListOutcome, QuotaSnapshot,
     QuotaSource, RouteRule,
 };
+use coding_agent_manager_lib::quota_cache::ObservedQuotaCache;
 use coding_agent_manager_lib::relay::{
     CoreTranslator, RelayConfig, RelayQuotaSource, RelayServer, RelayTarget, RelayUpstreamAuth,
     RoutedRelayTarget, WireFormat,
+};
+use coding_agent_manager_lib::reset_override::{
+    ManualResetOverride, ResetOverrideSource, ResetOverrideStore,
 };
 use coding_agent_manager_lib::router::{
     validate_rules, RouteAccount, RouteError, RouteRuleField, RouterState,
@@ -115,6 +119,141 @@ fn failed(provider: &str) -> ProviderQuotaList {
             },
         },
     }
+}
+
+#[test]
+fn router_uses_manual_reset_and_learned_velocity_and_drops_pre_reset_inputs() {
+    let dir = tempfile::tempdir().expect("directory");
+    let mut overrides = ResetOverrideStore::load(dir.path()).expect("store");
+    let start = OffsetDateTime::now_utc();
+    let boundary = start + Duration::minutes(15);
+    overrides
+        .set_override(
+            ManualResetOverride {
+                provider_id: "provider".to_owned(),
+                account_id: Some("work".to_owned()),
+                resets_at: boundary.format(&Rfc3339).expect("reset"),
+                created_at: start.format(&Rfc3339).expect("created"),
+                source: ResetOverrideSource::Manual,
+                note: None,
+            },
+            start,
+        )
+        .expect("override");
+    let rules = [rule("*", "provider", "upstream")];
+    let accounts = [account("provider", "fresh"), account("provider", "work")];
+    let reset = (start + Duration::hours(5))
+        .format(&Rfc3339)
+        .expect("provider reset");
+    let work = QuotaSnapshot {
+        captured_at: start.format(&Rfc3339).expect("capture"),
+        ..snapshot("work", None, 0.45, Some(&reset))
+    };
+    let fresh = QuotaSnapshot {
+        account_id: "fresh".to_owned(),
+        utilization: 0.05,
+        ..work.clone()
+    };
+    let quotas = [available("provider", vec![fresh, work.clone()])];
+    let mut router = RouterState::default();
+    assert_eq!(
+        router
+            .select_next(&rules, &accounts, &quotas, "inbound", 0, start)
+            .expect("default selection")
+            .account_id,
+        "fresh"
+    );
+    assert_eq!(
+        router
+            .select_next_excluding_with_overrides(
+                &rules,
+                &accounts,
+                &quotas,
+                "inbound",
+                0,
+                start,
+                &HashSet::new(),
+                Some(&overrides),
+                None,
+            )
+            .expect("burn down")
+            .account_id,
+        "work"
+    );
+
+    let cache = ObservedQuotaCache::new();
+    for minutes in (1..=9).rev() {
+        cache.record_all(
+            "provider",
+            [QuotaSnapshot {
+                utilization: 0.45 - (minutes - 1) as f32 * 0.05,
+                captured_at: (start - Duration::minutes(minutes))
+                    .format(&Rfc3339)
+                    .expect("capture"),
+                ..work.clone()
+            }],
+        );
+    }
+    assert_eq!(
+        router
+            .select_next_excluding_with_overrides(
+                &rules,
+                &accounts,
+                &quotas,
+                "inbound",
+                0,
+                start,
+                &HashSet::new(),
+                Some(&overrides),
+                Some(&cache),
+            )
+            .expect("fast work account has no expiring surplus")
+            .account_id,
+        "fresh"
+    );
+
+    let old = router
+        .select_next_excluding_with_overrides(
+            &rules,
+            &accounts,
+            &quotas,
+            "inbound",
+            0,
+            start,
+            &HashSet::new(),
+            Some(&overrides),
+            None,
+        )
+        .expect("work selected");
+    router.record_rate_limit(&old, boundary + Duration::hours(3));
+    let work_only = [accounts[1].clone()];
+    assert!(router
+        .select_next(&rules, &work_only, &quotas, "inbound", 0, boundary)
+        .is_err());
+    let stale_full = [available(
+        "provider",
+        vec![QuotaSnapshot {
+            utilization: 1.0,
+            ..work
+        }],
+    )];
+    assert_eq!(
+        router
+            .select_next_excluding_with_overrides(
+                &rules,
+                &work_only,
+                &stale_full,
+                "inbound",
+                0,
+                boundary,
+                &HashSet::new(),
+                Some(&overrides),
+                None,
+            )
+            .expect("stale quota and throttle dropped")
+            .account_id,
+        "work"
+    );
 }
 
 #[test]

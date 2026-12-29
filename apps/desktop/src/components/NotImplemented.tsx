@@ -1,3 +1,5 @@
+import { Hourglass } from 'lucide-react'
+
 interface NotImplementedProps {
   /** Requirement id from `docs/SPEC.md`, e.g. `FR-6`. */
   requirement: string
@@ -13,11 +15,19 @@ export default function NotImplemented({
   children,
 }: NotImplementedProps) {
   return (
-    <div className="notice notice-empty p-6">
-      <p className="text-xs font-mono tracking-wide text-ink-muted uppercase">
-        Not implemented — {requirement}
-      </p>
-      <div className="mt-2 text-sm text-ink-muted">{children}</div>
+    <div className="flex items-start gap-3 rounded-control bg-surface-sunken/60 px-3.5 py-3">
+      <Hourglass
+        aria-hidden="true"
+        className="mt-0.5 size-3.5 shrink-0 text-ink-subtle"
+      />
+      <div className="min-w-0">
+        <p className="font-mono text-[11px] tracking-wide text-ink-subtle uppercase">
+          Not implemented — {requirement}
+        </p>
+        <div className="mt-1 text-[13px] leading-5 text-ink-muted">
+          {children}
+        </div>
+      </div>
     </div>
   )
 }
