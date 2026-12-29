@@ -347,7 +347,11 @@ pub use accepted_task_cost::{
 mod environment_observation;
 mod outcome_history;
 mod prior_input;
-pub(crate) use prior_input::{FrozenOperatorPriorData, OperatorPriorDataGuard};
+#[cfg(test)]
+pub(crate) use prior_input::bind_test_effective_priors;
+pub(crate) use prior_input::{
+    effective_prior_dataset, FrozenOperatorPriorData, OperatorPriorDataGuard,
+};
 pub(crate) mod deepseek_qualification;
 pub(crate) mod grok_acp_qualification;
 mod runtime_executables;

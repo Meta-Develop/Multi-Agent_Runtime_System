@@ -85,8 +85,12 @@ use claude_switch::SwitchFault;
 /// therefore always produces this id.
 const ON_DISK_ACCOUNT_ID: &str = "claude-code-on-disk";
 
-/// Auxiliary model the pinned native Claude client may request beside the
-/// selected primary. Single source for the guest broker and the host VM relay.
+/// DEPRECATED (pending Wave 2B mars adapter switch; not a `#[deprecated]`
+/// attribute only because the MARS adapter's call sites would then fail
+/// `clippy -D warnings`). Legacy hardcoded auxiliary slug, kept only so the MARS Claude adapter keeps
+/// compiling until it switches to the catalog-designated auxiliary model.
+/// Nothing inside this crate may use it; derive the auxiliary model from the
+/// live catalog with [`managed_auxiliary_model_id_from_catalog`].
 pub const CLAUDE_MANAGED_AUXILIARY_MODEL: &str = "claude-haiku-4-5-20251001";
 
 #[cfg(test)]
@@ -2203,7 +2207,6 @@ fn read_managed_claude_model_catalog_dir(
     Ok(freshest.map(|(_, obs)| obs))
 }
 
-#[cfg(unix)]
 fn is_valid_claude_cached_model_id(model: &str) -> bool {
     !model.is_empty()
         && model.len() <= 128
@@ -2219,6 +2222,53 @@ fn is_known_claude_observed_effort(effort: &str) -> bool {
         effort,
         "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
     )
+}
+
+/// Identify the optional auxiliary model of a native Claude model catalog purely
+/// from catalog attributes: an `overflow`-section entry that advertises neither
+/// thinking nor effort levels. Returns `None` when no entry (or more than one
+/// entry, which would be ambiguous) qualifies; never falls back to a slug.
+pub fn managed_auxiliary_model_id_from_catalog(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() as u64 > MAX_CLAUDE_MODEL_CATALOG_BYTES {
+        return None;
+    }
+    let root: Value = serde_json::from_slice(bytes).ok()?;
+    let models = root
+        .get("catalog")?
+        .get("config")?
+        .get("models")?
+        .as_array()?;
+    let mut found: Option<&str> = None;
+    for entry in models {
+        let Some(entry) = entry.as_object() else {
+            continue;
+        };
+        if entry.get("section").and_then(Value::as_str) != Some("overflow") {
+            continue;
+        }
+        let thinking_type = entry
+            .get("thinking")
+            .and_then(|thinking| thinking.get("type"))
+            .and_then(Value::as_str);
+        let has_efforts = entry
+            .get("thinking")
+            .and_then(|thinking| thinking.get("effort_options"))
+            .and_then(Value::as_array)
+            .is_some_and(|options| !options.is_empty())
+            || entry
+                .get("runtime")
+                .and_then(|runtime| runtime.get("effort_levels"))
+                .and_then(Value::as_array)
+                .is_some_and(|levels| !levels.is_empty());
+        if !matches!(thinking_type, None | Some("none")) || has_efforts {
+            continue;
+        }
+        let id = entry.get("id").and_then(Value::as_str)?;
+        if !is_valid_claude_cached_model_id(id) || found.replace(id).is_some() {
+            return None;
+        }
+    }
+    found.map(str::to_owned)
 }
 
 #[cfg(unix)]
@@ -4584,6 +4634,45 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn auxiliary_model_is_identified_from_catalog_attributes_only() {
+        let aux = |value: &serde_json::Value| {
+            managed_auxiliary_model_id_from_catalog(value.to_string().as_bytes())
+        };
+        // Present: the overflow non-thinking entry, whatever its slug.
+        assert_eq!(
+            aux(&native_catalog_fixture()).as_deref(),
+            Some("claude-haiku-4-5-20251001")
+        );
+        let mut renamed = native_catalog_fixture();
+        renamed["catalog"]["config"]["models"][1]["id"] = "claude-aux-renamed".into();
+        assert_eq!(aux(&renamed).as_deref(), Some("claude-aux-renamed"));
+        // Absent: no overflow entry means None, never a hardcoded fallback.
+        let mut none = native_catalog_fixture();
+        none["catalog"]["config"]["models"]
+            .as_array_mut()
+            .unwrap()
+            .remove(1);
+        assert_eq!(aux(&none), None);
+        // An overflow entry that thinks or has efforts is not auxiliary.
+        let mut thinking = native_catalog_fixture();
+        thinking["catalog"]["config"]["models"][1]["thinking"] = serde_json::json!({
+            "type": "effort", "effort_options": [{"id": "low"}]
+        });
+        assert_eq!(aux(&thinking), None);
+        // Ambiguous designation fails closed.
+        let mut two = native_catalog_fixture();
+        let extra = serde_json::json!({
+            "id": "claude-aux-two", "section": "overflow", "thinking": {"type": "none"}
+        });
+        two["catalog"]["config"]["models"]
+            .as_array_mut()
+            .unwrap()
+            .push(extra);
+        assert_eq!(aux(&two), None);
+        assert_eq!(managed_auxiliary_model_id_from_catalog(b"not json"), None);
     }
 
     #[cfg(unix)]

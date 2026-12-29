@@ -23,7 +23,6 @@ use super::vm_bridge::{
 };
 use super::{authority_id_for, AuthorityContext, SelectedAccountBinding, StoredAccountRegistry};
 use crate::model::{AuthKind, StoredAccountMaterial};
-use crate::providers::claude_code::CLAUDE_MANAGED_AUXILIARY_MODEL;
 use crate::relay::RelayServer;
 use crate::storage::Secret;
 
@@ -168,10 +167,15 @@ fn relay_models(catalog: &VmCamCatalog) -> Result<Vec<String>, VmRelayError> {
     if models.is_empty() {
         return Err(VmRelayError::NoSelectableModel);
     }
-    // The pinned native client may issue this auxiliary request alongside the
-    // selected primary. This allowlist does not validate auxiliary request shape:
-    // it relies on the guest broker to reject Haiku requests with tools.
-    models.push(CLAUDE_MANAGED_AUXILIARY_MODEL.into());
+    // The pinned native client may issue an auxiliary request alongside the
+    // selected primary, but only the model the live catalog designated. This
+    // allowlist does not validate auxiliary request shape: it relies on the guest
+    // broker to reject auxiliary requests with tools.
+    if let Some(auxiliary) = catalog.auxiliary_model_id() {
+        if !models.iter().any(|model| model == auxiliary) {
+            models.push(auxiliary.to_owned());
+        }
+    }
     Ok(models)
 }
 

@@ -249,6 +249,9 @@ pub fn select_critical_independent_auditor(
     )
 }
 
+/// Fail-closed detail when no codex auditor candidates exist in the active priors.
+pub(crate) const NO_AUDITOR_PRIORS_DETAIL: &str = "no independent-auditor candidates: the active selector priors list no codex models; supply operator priors with --prior-data";
+
 /// Select a critical independent auditor using explicit trusted CLI version
 /// evidence. Missing or unparseable CLI version fails closed for version-gated
 /// models.
@@ -256,8 +259,11 @@ pub fn select_critical_independent_auditor_with_cli_version(
     available_models: &BTreeSet<String>,
     cli_version: Option<&str>,
 ) -> Result<SelectionProvenance> {
-    let priors = selection::built_in_prior_dataset()
-        .context("load built-in selector priors for independent auditor")?;
+    let priors = crate::supervise::effective_prior_dataset()
+        .context("load selector priors for independent auditor")?;
+    if !priors.models.iter().any(|prior| prior.runtime == "codex") {
+        bail!(NO_AUDITOR_PRIORS_DETAIL);
+    }
     let task = TaskProfile {
         task_class: INDEPENDENT_AUDITOR_TASK_CLASS.to_string(),
         risk: RiskLevel::Critical,
@@ -1690,6 +1696,49 @@ mod tests {
             authenticated.blocker_kinds,
             vec!["policy_unavailable".to_string()]
         );
+    }
+
+    #[test]
+    fn independent_auditor_candidates_follow_bound_operator_priors() {
+        let mut priors = selection::built_in_prior_dataset().expect("built-in priors");
+        let kept = priors
+            .models
+            .iter()
+            .find(|prior| prior.runtime == "codex")
+            .expect("a codex prior")
+            .model
+            .clone();
+        priors
+            .models
+            .retain(|prior| prior.runtime != "codex" || prior.model == kept);
+        let _bound =
+            crate::supervise::bind_test_effective_priors(priors).expect("bind operator priors");
+        let available = [kept.clone(), "gpt-not-in-operator-priors".to_string()]
+            .into_iter()
+            .collect();
+        let decision = select_critical_independent_auditor_with_cli_version(&available, None)
+            .expect("selection over operator priors");
+        let candidates = decision
+            .normalized_input
+            .catalogs
+            .iter()
+            .flat_map(|catalog| catalog.models.iter().map(|model| model.model.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(candidates, vec![kept]);
+    }
+
+    #[test]
+    fn independent_auditor_without_codex_priors_demands_operator_priors() {
+        let mut priors = selection::built_in_prior_dataset().expect("built-in priors");
+        priors.models.retain(|prior| prior.runtime != "codex");
+        let _bound =
+            crate::supervise::bind_test_effective_priors(priors).expect("bind operator priors");
+        let error = select_critical_independent_auditor_with_cli_version(
+            &["gpt-6.1-sol".to_string()].into_iter().collect(),
+            Some("0.169.1"),
+        )
+        .expect_err("no candidates must fail closed");
+        assert!(error.to_string().contains("--prior-data"), "{error}");
     }
 
     #[test]

@@ -61,7 +61,22 @@ pub struct VmCamCatalog {
     pub binding: SelectedAccountBinding,
     pub observed_at: String,
     pub models: ModelsObservation,
+    /// Optional catalog-designated auxiliary model the pinned native client may
+    /// request beside the selected primary. Never defaulted to a hardcoded slug.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auxiliary_model_id: Option<String>,
     pub sha256: String,
+}
+
+/// Same shape rules as selectable model ids: non-empty, bounded, ASCII
+/// alphanumeric start, then alphanumerics or `-._:` (no whitespace/control).
+fn is_valid_auxiliary_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b':'))
 }
 
 impl VmCamCatalog {
@@ -76,6 +91,27 @@ impl VmCamCatalog {
                     && model.access != super::ModelAccessOutcome::Unavailable
             })
             .map(|model| model.model_id.as_str())
+    }
+
+    /// Catalog-designated auxiliary model, if the live catalog designated one.
+    pub fn auxiliary_model_id(&self) -> Option<&str> {
+        self.auxiliary_model_id.as_deref()
+    }
+
+    /// Designate (or clear) the auxiliary model and re-seal the digest.
+    pub fn with_auxiliary_model_id(
+        mut self,
+        auxiliary_model_id: Option<String>,
+    ) -> Result<Self, VmCamError> {
+        if auxiliary_model_id
+            .as_deref()
+            .is_some_and(|id| !is_valid_auxiliary_model_id(id))
+        {
+            return Err(VmCamError::CatalogBinding);
+        }
+        self.auxiliary_model_id = auxiliary_model_id;
+        self.sha256 = self.digest()?;
+        Ok(self)
     }
 
     pub fn from_observation(
@@ -104,6 +140,7 @@ impl VmCamCatalog {
             binding: binding.clone(),
             observed_at: observation.observed_at.clone(),
             models,
+            auxiliary_model_id: None,
             sha256: String::new(),
         };
         catalog.sha256 = catalog.digest()?;
@@ -121,6 +158,10 @@ impl VmCamCatalog {
             || self.authority_id.is_empty()
             || self.authority_id != authority_id
             || self.binding != *binding
+            || self
+                .auxiliary_model_id
+                .as_deref()
+                .is_some_and(|id| !is_valid_auxiliary_model_id(id))
             || self.sha256 != self.digest()?
         {
             return Err(VmCamError::CatalogBinding);
@@ -128,8 +169,8 @@ impl VmCamCatalog {
         validate_catalog_models(&self.models, binding, &self.observed_at)
     }
 
-    fn digest(&self) -> Result<String, VmCamError> {
-        let bytes = serde_json::to_vec(&(
+    pub(super) fn digest(&self) -> Result<String, VmCamError> {
+        let mut bytes = serde_json::to_vec(&(
             "mars-vm-cam-catalog-v1",
             self.schema_version,
             &self.authority_id,
@@ -138,6 +179,12 @@ impl VmCamCatalog {
             &self.models,
         ))
         .map_err(|_| VmCamError::CatalogBinding)?;
+        // Appended only when designated so catalogs without one keep their digest.
+        if let Some(id) = &self.auxiliary_model_id {
+            bytes.extend(
+                serde_json::to_vec(&("auxiliary", id)).map_err(|_| VmCamError::CatalogBinding)?,
+            );
+        }
         // Leave room for framing and the digest itself in the authority ceiling.
         if bytes.len() > MAX_RESPONSE_BYTES / 2 {
             return Err(VmCamError::CatalogUnobserved);

@@ -207,8 +207,41 @@ pub(super) fn bind_test_priors_without_runtime(
     }))))
 }
 
+/// Bind explicit effective priors on the current thread for tests outside
+/// `supervise` (for example inbox candidate lookup).
+#[cfg(test)]
+pub(crate) fn bind_test_effective_priors(priors: PriorDataset) -> Result<OperatorPriorDataGuard> {
+    let effective = EffectivePriorSnapshot {
+        priors,
+        capability_policy: default_model_capability_policy(),
+    };
+    let raw = serde_json::to_vec(&effective)?;
+    let sha256 = crate::artifacts::state_auth::sha256_hex(&raw);
+    let provenance = selection::OperatorPriorDataProvenance {
+        relative_path: "test-effective-priors.json".to_string(),
+        raw_sha256: sha256.clone(),
+        effective_sha256: sha256,
+    };
+    Ok(install(Some(Arc::new(BoundPriorData {
+        repo: PathBuf::from("fixture-repo"),
+        raw,
+        effective,
+        provenance,
+    }))))
+}
+
 pub(crate) fn current_priors() -> Option<PriorDataset> {
     captured_binding().map(|binding| binding.effective.priors.clone())
+}
+
+/// Operator-bound priors when `--prior-data` is active, else the built-in
+/// dataset. Callers that build candidate sets must use this, never the
+/// built-in dataset directly.
+pub(crate) fn effective_prior_dataset() -> Result<PriorDataset> {
+    match current_priors() {
+        Some(priors) => Ok(priors),
+        None => Ok(selection::built_in_prior_dataset()?),
+    }
 }
 
 pub(crate) fn current_capability_policy() -> Option<ModelCapabilityPolicy> {

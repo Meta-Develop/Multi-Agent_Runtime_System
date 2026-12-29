@@ -285,3 +285,68 @@ fn binding_digest_matches_the_doctor_contract() {
     );
     assert_eq!(vm_binding_sha256("authority", &binding), expected);
 }
+
+#[test]
+fn relay_admits_only_selectable_models_without_a_designated_auxiliary() {
+    let data = tempfile::tempdir().unwrap();
+    let registry = registry_with_selected_account(data.path());
+    let (_session, binding) = open_host_session(&registry, CLAUDE_CODE, "egress").unwrap();
+    let plain = catalog(&registry, &binding);
+    assert_eq!(plain.auxiliary_model_id(), None);
+    assert_eq!(relay_models(&plain).unwrap(), vec!["claude-fixture"]);
+}
+
+#[test]
+fn relay_admits_the_catalog_designated_auxiliary_without_duplicates() {
+    let data = tempfile::tempdir().unwrap();
+    let registry = registry_with_selected_account(data.path());
+    let (_session, binding) = open_host_session(&registry, CLAUDE_CODE, "egress").unwrap();
+    let plain = catalog(&registry, &binding);
+    let with_aux = plain
+        .clone()
+        .with_auxiliary_model_id(Some("claude-aux-fixture".into()))
+        .unwrap();
+    assert_eq!(with_aux.auxiliary_model_id(), Some("claude-aux-fixture"));
+    assert_ne!(with_aux.sha256, plain.sha256);
+    with_aux
+        .validate(&authority_id_for(registry.metadata_path()), &binding)
+        .unwrap();
+    assert_eq!(
+        relay_models(&with_aux).unwrap(),
+        vec!["claude-fixture", "claude-aux-fixture"]
+    );
+    let already_selectable = plain
+        .with_auxiliary_model_id(Some("claude-fixture".into()))
+        .unwrap();
+    assert_eq!(
+        relay_models(&already_selectable).unwrap(),
+        vec!["claude-fixture"]
+    );
+}
+
+#[test]
+fn catalog_refuses_malformed_or_unsealed_auxiliary_model_ids() {
+    let data = tempfile::tempdir().unwrap();
+    let registry = registry_with_selected_account(data.path());
+    let (_session, binding) = open_host_session(&registry, CLAUDE_CODE, "egress").unwrap();
+    let plain = catalog(&registry, &binding);
+    for bad in ["", " claude", "claude aux", "claude\n", "-claude", "a/b"] {
+        assert!(
+            plain
+                .clone()
+                .with_auxiliary_model_id(Some(bad.into()))
+                .is_err(),
+            "{bad:?}"
+        );
+    }
+    let mut tampered = plain.clone();
+    tampered.auxiliary_model_id = Some("claude-injected".into());
+    assert!(tampered
+        .validate(&authority_id_for(registry.metadata_path()), &binding)
+        .is_err());
+    tampered.auxiliary_model_id = Some("bad id".into());
+    tampered.sha256 = tampered.digest().unwrap();
+    assert!(tampered
+        .validate(&authority_id_for(registry.metadata_path()), &binding)
+        .is_err());
+}
