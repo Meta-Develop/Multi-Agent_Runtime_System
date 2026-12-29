@@ -7668,13 +7668,6 @@ enum DirectLooseHead<'a> {
     IncompleteOrUnrecognized,
 }
 
-fn is_shared_common_ref(ref_name: &str) -> bool {
-    ref_name.starts_with("refs/")
-        && !ref_name.starts_with("refs/worktree/")
-        && !ref_name.starts_with("refs/bisect/")
-        && !ref_name.starts_with("refs/rewritten/")
-}
-
 fn parse_complete_loose_head(bytes: &[u8], object_format: git2::ObjectFormat) -> DirectLooseHead<'_> {
     // Require a trailing newline so a concurrent non-atomic write (such as
     // libgit2's `git_worktree_add` creating an empty or partially flushed
@@ -7783,15 +7776,6 @@ fn inspect_linked_worktree_targets_branch(
                 DirectLooseHead::Symbolic(sym_target) => {
                     if sym_target == target_ref {
                         return Ok(true);
-                    }
-                    if is_shared_common_ref(sym_target) {
-                        return symref_chain_targets_branch(
-                            repo,
-                            Some(sym_target.to_string()),
-                            target_ref,
-                            &label,
-                            action,
-                        );
                     }
                     break;
                 }

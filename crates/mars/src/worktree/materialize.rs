@@ -1097,9 +1097,6 @@ fn write_new_atomic_file_nofollow(
 ) -> Result<()> {
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let final_path = dir.join(file_name);
-    if path_exists_nofollow(&final_path)? {
-        bail!("file already exists: {}", final_path.display());
-    }
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let temp_name = format!(
         ".mars-wt-meta.{}.{}.{seq}.tmp",
@@ -1111,7 +1108,7 @@ fn write_new_atomic_file_nofollow(
         let _ = fs::remove_file(&temp_path);
         return Err(error);
     }
-    if let Err(error) = fs::rename(&temp_path, &final_path) {
+    if let Err(error) = fs::hard_link(&temp_path, &final_path) {
         let _ = fs::remove_file(&temp_path);
         return Err(error).with_context(|| {
             format!(
@@ -1120,6 +1117,12 @@ fn write_new_atomic_file_nofollow(
             )
         });
     }
+    fs::remove_file(&temp_path).with_context(|| {
+        format!(
+            "failed to remove temporary worktree metadata file {}",
+            temp_path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -2072,6 +2075,56 @@ mod tests {
         assert!(
             !tree_dir.exists(),
             "invalidate_cached_base_tree must delete cache once build lock is available"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_new_atomic_file_nofollow_refuses_overwrite_and_cleans_temp_file() {
+        let temp = TempDir::new().expect("tempdir");
+        let dir = temp.path();
+
+        write_new_atomic_file_nofollow(dir, "HEAD", b"ref: refs/heads/original\n", 0o644)
+            .expect("initial atomic publish must succeed");
+        assert_eq!(
+            fs::read_to_string(dir.join("HEAD")).expect("read initial HEAD"),
+            "ref: refs/heads/original\n"
+        );
+        let entries_after_create: Vec<_> = fs::read_dir(dir)
+            .expect("read dir after create")
+            .map(|entry| entry.expect("dir entry").file_name())
+            .collect();
+        assert_eq!(
+            entries_after_create,
+            vec![std::ffi::OsString::from("HEAD")],
+            "successful publish must not leave temporary files behind"
+        );
+
+        let err =
+            write_new_atomic_file_nofollow(dir, "HEAD", b"ref: refs/heads/overwrite\n", 0o644)
+                .expect_err("atomic publish must refuse to overwrite existing target");
+        let is_already_exists = err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::AlreadyExists)
+        });
+        assert!(
+            is_already_exists,
+            "expected AlreadyExists error from no-replace hard_link, got: {err:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("HEAD")).expect("read preserved HEAD"),
+            "ref: refs/heads/original\n",
+            "existing target contents must be preserved"
+        );
+        let entries_after_conflict: Vec<_> = fs::read_dir(dir)
+            .expect("read dir after conflict")
+            .map(|entry| entry.expect("dir entry").file_name())
+            .collect();
+        assert_eq!(
+            entries_after_conflict,
+            vec![std::ffi::OsString::from("HEAD")],
+            "failed publish must remove temporary file"
         );
     }
 }
