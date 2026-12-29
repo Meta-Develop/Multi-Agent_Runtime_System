@@ -115,7 +115,10 @@ impl KernelLockTelemetryClass {
             || name == ".claims-snapshot.lock"
         {
             Self::SnapshotMetadata
-        } else if name.contains("worktree-lease") || name.starts_with("lease-") {
+        } else if (name.starts_with("managed-worktree-") && name.ends_with(".execution.lock"))
+            || name.contains("worktree-lease")
+            || name.starts_with("lease-")
+        {
             Self::WorktreeLease
         } else {
             Self::Other
@@ -7448,5 +7451,37 @@ fn kernel_lock_telemetry_tracks_wait_hold_contention_and_timeout() -> Result<()>
         .approx_percentile_us(95)
         .is_some());
     assert!(delta.total.acquisitions >= delta.managed_worktrees.acquisitions);
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn kernel_lock_telemetry_classifies_real_managed_worktree_lease_names() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = SafeRoot::open_or_create(temp.path().join("lease-telemetry-root"))?;
+    let nonce = "a".repeat(64);
+    let lease_name =
+        crate::worktree::managed_worktree_lease_name_for_test("lane-alpha", 7, &nonce)?;
+    assert_eq!(
+        KernelLockTelemetryClass::classify(&lease_name),
+        KernelLockTelemetryClass::WorktreeLease,
+        "real managed_worktree_lease_name output must classify as worktree_lease: {}",
+        lease_name.to_string_lossy()
+    );
+
+    let before = kernel_lock_telemetry_snapshot();
+    let lock = KernelStateLock::acquire_direct(&root, &lease_name)?;
+    drop(lock);
+    let delta = kernel_lock_telemetry_snapshot().delta_since(&before);
+    assert!(
+        delta.worktree_lease.acquisitions >= 1,
+        "expected worktree_lease acquisition for real lease file {}",
+        lease_name.to_string_lossy()
+    );
+    assert!(
+        delta.worktree_lease.hold.count >= 1,
+        "expected worktree_lease hold sample for real lease file {}",
+        lease_name.to_string_lossy()
+    );
     Ok(())
 }

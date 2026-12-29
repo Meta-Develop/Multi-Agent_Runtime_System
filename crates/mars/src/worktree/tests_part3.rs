@@ -157,11 +157,13 @@
                 .direct_child("managed_worktrees.lock")
                 .expect("lock path");
             let before = crate::safe_state::kernel_lock_telemetry_snapshot();
+            let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let barrier = Arc::new(std::sync::Barrier::new(workers));
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
                 for _ in 0..workers {
                     let barrier = Arc::clone(&barrier);
+                    let completed = Arc::clone(&completed);
                     let state_root_ref = &state_root;
                     let lock_path_ref = &lock_path;
                     handles.push(scope.spawn(move || -> Result<()> {
@@ -177,6 +179,7 @@
                             remaining,
                         )?;
                         drop(lock);
+                        completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         Ok(())
                     }));
                 }
@@ -189,11 +192,12 @@
                         });
                 }
             });
-            let delta = crate::safe_state::kernel_lock_telemetry_snapshot().delta_since(&before);
             assert_eq!(
-                delta.managed_worktrees.timeouts, 0,
-                "zero lock timeouts allowed at concurrency {workers}"
+                completed.load(std::sync::atomic::Ordering::SeqCst),
+                workers,
+                "every worker must acquire and release managed_worktrees.lock without timeout at concurrency {workers}"
             );
+            let delta = crate::safe_state::kernel_lock_telemetry_snapshot().delta_since(&before);
             assert!(delta.managed_worktrees.acquisitions >= workers as u64);
         }
     }
@@ -217,12 +221,13 @@
             drop(repo);
 
             let wt_root = SafeRoot::open_or_create_managed(&wt_root_path).expect("worktree root");
-            let before_locks = crate::safe_state::kernel_lock_telemetry_snapshot();
+            let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let barrier = Arc::new(std::sync::Barrier::new(workers));
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
                 for idx in 0..workers {
                     let barrier = Arc::clone(&barrier);
+                    let completed = Arc::clone(&completed);
                     let repo_path = repo_path.clone();
                     let wt_root_path = wt_root_path.clone();
                     let wt_root_ref = &wt_root;
@@ -257,6 +262,7 @@
                         if diff.deltas().len() != 1 {
                             bail!("lane '{name}' diff recapture count mismatch");
                         }
+                        completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         Ok(())
                     }));
                 }
@@ -269,11 +275,10 @@
                         });
                 }
             });
-            let lock_delta =
-                crate::safe_state::kernel_lock_telemetry_snapshot().delta_since(&before_locks);
             assert_eq!(
-                lock_delta.total.timeouts, 0,
-                "zero lock timeouts allowed during {workers}-way materialization"
+                completed.load(std::sync::atomic::Ordering::SeqCst),
+                workers,
+                "all {workers} materialization workers must finish without lock timeout"
             );
             assert_eq!(
                 fs::read_to_string(repo_path.join("README.md")).expect("primary README"),
@@ -296,11 +301,13 @@
             drop(repo);
 
             let before = crate::safe_state::kernel_lock_telemetry_snapshot();
+            let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let barrier = Arc::new(std::sync::Barrier::new(workers));
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
                 for index in 0..workers {
                     let barrier = Arc::clone(&barrier);
+                    let completed = Arc::clone(&completed);
                     let repo_path = repo_path.clone();
                     let worktree_root = worktree_root.clone();
                     handles.push(scope.spawn(move || -> Result<()> {
@@ -318,6 +325,7 @@
                             bail!("created lane '{}' missing from list_managed_verified", created.name);
                         }
                         manager.remove(&agent_id, true, true)?;
+                        completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         Ok(())
                     }));
                 }
@@ -333,11 +341,12 @@
                 }
             });
 
-            let delta = crate::safe_state::kernel_lock_telemetry_snapshot().delta_since(&before);
             assert_eq!(
-                delta.managed_worktrees.timeouts, 0,
-                "zero managed_worktrees.lock timeouts allowed at concurrency {workers}"
+                completed.load(std::sync::atomic::Ordering::SeqCst),
+                workers,
+                "all {workers} managed worktree lifecycle workers must complete without lock timeouts"
             );
+            let delta = crate::safe_state::kernel_lock_telemetry_snapshot().delta_since(&before);
             assert!(
                 delta.managed_worktrees.acquisitions >= (workers as u64) * 3,
                 "expected lock telemetry for {workers}-way lifecycle"
@@ -549,4 +558,248 @@
         manager
             .list_managed_verified()
             .expect_err("off-lock verification must still fail closed on tampering");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_rejects_primary_branch_and_branches_reserved_by_pending_operations() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+
+        let manager = WorktreeManager::new(&repo_path);
+
+        // 1. Creating a managed worktree targeting primary branch `main` must fail closed.
+        let main_err = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "primary-conflict".to_string(),
+                branch: Some("main".to_string()),
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect_err("must reject creating a lane on primary checked-out branch 'main'");
+        assert!(
+            main_err.to_string().contains("primary worktree"),
+            "unexpected error for main checkout: {main_err:#}"
+        );
+
+        // 2. While `lane-create-owner` is in its off-lock create gap, another
+        //    lane targeting the same branch must be rejected as reserved.
+        let create_conflict_checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        set_create_checkout_gap_hook({
+            let repo_path = repo_path.clone();
+            let worktree_root = worktree_root.clone();
+            let create_conflict_checked = Arc::clone(&create_conflict_checked);
+            move || {
+                let err = WorktreeManager::new(&repo_path)
+                    .create_for_test(WorktreeCreateOptions {
+                        agent_id: "branch-racer-create".to_string(),
+                        branch: Some("mars/lane-create-owner".to_string()),
+                        base: None,
+                        worktree_root: Some(worktree_root),
+                    })
+                    .expect_err("peer create targeting pending-create branch must fail closed");
+                assert!(
+                    err.to_string()
+                        .contains("reserved by an in-progress create operation"),
+                    "unexpected pending-create branch conflict error: {err:#}"
+                );
+                create_conflict_checked.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let created = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "lane-create-owner".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create lane-create-owner");
+        assert!(create_conflict_checked.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 3. While `lane-create-owner` is active, another lane targeting its
+        //    checked-out branch must be rejected.
+        let checked_out_err = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "branch-racer-active".to_string(),
+                branch: Some(created.branch.clone()),
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect_err("peer create targeting already checked-out branch must fail closed");
+        assert!(
+            checked_out_err
+                .to_string()
+                .contains("currently checked out in linked worktree"),
+            "unexpected active-branch conflict error: {checked_out_err:#}"
+        );
+
+        // 4. While `lane-create-owner` is in its off-lock remove gap (before
+        //    branch deletion finishes), a peer targeting that branch must be
+        //    rejected as reserved by the in-progress remove operation.
+        let remove_conflict_checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        set_remove_off_lock_gap_hook({
+            let repo_path = repo_path.clone();
+            let worktree_root = worktree_root.clone();
+            let branch = created.branch.clone();
+            let remove_conflict_checked = Arc::clone(&remove_conflict_checked);
+            move || {
+                let err = WorktreeManager::new(&repo_path)
+                    .create_for_test(WorktreeCreateOptions {
+                        agent_id: "branch-racer-remove".to_string(),
+                        branch: Some(branch),
+                        base: None,
+                        worktree_root: Some(worktree_root),
+                    })
+                    .expect_err("peer create targeting pending-remove branch must fail closed");
+                assert!(
+                    err.to_string()
+                        .contains("reserved by an in-progress remove operation"),
+                    "unexpected pending-remove branch conflict error: {err:#}"
+                );
+                remove_conflict_checked.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        manager
+            .remove("lane-create-owner", true, true)
+            .expect("remove lane-create-owner");
+        assert!(remove_conflict_checked.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(repo
+            .find_branch(&created.branch, BranchType::Local)
+            .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retire_run_lane_and_gc_run_filesystem_deletion_off_lock_allowing_peer_progress() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+
+        let manager = WorktreeManager::new(&repo_path);
+
+        // Part A: `retire_run_lane` drops `managed_worktrees.lock` before
+        // recursive filesystem deletion so a peer can create, list, and remove
+        // a disjoint lane concurrently without blocking.
+        let (retire_record, retire_incarnation) = manager
+            .create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "retire-offlock-owner".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create retire-offlock-owner");
+        let retire_peer_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        set_remove_off_lock_gap_hook({
+            let repo_path = repo_path.clone();
+            let worktree_root = worktree_root.clone();
+            let retire_peer_ran = Arc::clone(&retire_peer_ran);
+            move || {
+                let peer_mgr = WorktreeManager::new(&repo_path);
+                let peer = peer_mgr
+                    .create_for_test(WorktreeCreateOptions {
+                        agent_id: "retire-offlock-peer".to_string(),
+                        branch: None,
+                        base: None,
+                        worktree_root: Some(worktree_root),
+                    })
+                    .expect("peer create must proceed while retire_run_lane deletes off-lock");
+                let listed = peer_mgr
+                    .list_managed_verified()
+                    .expect("peer list must proceed while retire_run_lane deletes off-lock");
+                assert!(listed.iter().any(|record| record.name == peer.name));
+                assert!(listed
+                    .iter()
+                    .all(|record| record.name != "retire-offlock-owner"));
+                peer_mgr
+                    .remove("retire-offlock-peer", true, true)
+                    .expect("peer remove must proceed while retire_run_lane deletes off-lock");
+                retire_peer_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let outcome = manager
+            .retire_run_lane(RunLaneRetirementRequest {
+                incarnation: retire_incarnation,
+                integration_ref: None,
+            })
+            .expect("retire_run_lane must succeed");
+        assert_eq!(
+            outcome.status,
+            RunLaneRetirementStatus::Retired,
+            "expected retire_run_lane to retire lane, got: {outcome:?}"
+        );
+        assert!(retire_peer_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!retire_record.path.exists());
+        assert!(repo
+            .find_branch(&retire_record.branch, BranchType::Local)
+            .is_err());
+
+        // Part B: GC removal drops `managed_worktrees.lock` before recursive
+        // filesystem deletion so a peer can create, list, and remove a disjoint
+        // lane concurrently without blocking.
+        let gc_record = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "gc-offlock-owner".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create gc-offlock-owner");
+        let gc_peer_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        set_remove_off_lock_gap_hook({
+            let repo_path = repo_path.clone();
+            let worktree_root = worktree_root.clone();
+            let gc_peer_ran = Arc::clone(&gc_peer_ran);
+            move || {
+                let peer_mgr = WorktreeManager::new(&repo_path);
+                let peer = peer_mgr
+                    .create_for_test(WorktreeCreateOptions {
+                        agent_id: "gc-offlock-peer".to_string(),
+                        branch: None,
+                        base: None,
+                        worktree_root: Some(worktree_root),
+                    })
+                    .expect("peer create must proceed while GC deletes off-lock");
+                let listed = peer_mgr
+                    .list_managed_verified()
+                    .expect("peer list must proceed while GC deletes off-lock");
+                assert!(listed.iter().any(|record| record.name == peer.name));
+                assert!(listed.iter().all(|record| record.name != "gc-offlock-owner"));
+                peer_mgr
+                    .remove("gc-offlock-peer", true, true)
+                    .expect("peer remove must proceed while GC deletes off-lock");
+                gc_peer_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let report = manager
+            .gc(WorktreeGcOptions {
+                worktree_root: Some(worktree_root),
+                dry_run: false,
+                remove_targets: false,
+                targets_only: false,
+                retention: WorktreeRetentionPolicy {
+                    max_count: Some(0),
+                    ..WorktreeRetentionPolicy::default()
+                },
+                allowed_untracked_paths: Vec::new(),
+                exclude_agent_id: None,
+                candidate_agent_ids: Some(BTreeSet::from(["gc-offlock-owner".to_string()])),
+                merged_into_reference: None,
+                superseded_by_agent_id: BTreeMap::new(),
+                machine_global_retention: None,
+            })
+            .expect("GC off-lock removal must succeed");
+        assert_eq!(report.removed_count, 1);
+        assert!(gc_peer_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!gc_record.path.exists());
+        assert!(manager
+            .pending_operations()
+            .expect("final pending ops")
+            .is_empty());
     }

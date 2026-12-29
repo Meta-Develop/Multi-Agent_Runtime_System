@@ -15,19 +15,20 @@
 use crate::safe_state::{KernelStateLock, SafeRoot};
 use anyhow::{bail, Context, Result};
 use git2::{
-    BranchType, Config, ErrorCode, FileMode, IndexEntry, IndexTime, Oid, Repository, Tree,
-    WorktreeAddOptions,
+    BranchType, Config, ErrorCode, FileMode, IndexEntry, IndexTime, ObjectFormat, ObjectType, Oid,
+    Repository, Tree, WorktreeAddOptions,
 };
 use serde::Serialize;
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Mutex, OnceLock,
     },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(unix)]
@@ -44,6 +45,7 @@ const BASE_READY_MARKER: &str = ".mars-base-ready";
 const MAX_CACHED_BASE_TREES: usize = 4;
 const MAX_CACHED_BASE_ENTRIES: usize = 32_768;
 const MAX_CACHED_BASE_BYTES: u64 = 256 * 1024 * 1024;
+const STALE_BUILD_DIR_MAX_AGE_SECS: u64 = 600;
 const MATERIALIZATION_MODE_ENV: &str = "MARS_WORKTREE_MATERIALIZATION_MODE";
 
 /// Configured strategy for materializing a newly staged managed worktree.
@@ -136,27 +138,27 @@ pub fn worktree_materialization_telemetry_snapshot() -> WorktreeMaterializationT
     MATERIALIZATION_TELEMETRY.snapshot()
 }
 
-/// Devices (`st_dev`) already observed to reject CoW/reflink cloning so
-/// subsequent worktree creations skip re-probing and go straight to portable checkout.
-fn non_reflink_devices() -> &'static Mutex<BTreeSet<u64>> {
-    static DEVICES: OnceLock<Mutex<BTreeSet<u64>>> = OnceLock::new();
-    DEVICES.get_or_init(|| Mutex::new(BTreeSet::new()))
+/// Devices (`st_dev`) already probed for CoW/reflink support (`true` =
+/// supported, `false` = unsupported) so subsequent creations skip re-probing.
+fn probed_reflink_devices() -> &'static Mutex<BTreeMap<u64, bool>> {
+    static DEVICES: OnceLock<Mutex<BTreeMap<u64, bool>>> = OnceLock::new();
+    DEVICES.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn device_known_non_reflink(device: u64) -> bool {
-    let guard = match non_reflink_devices().lock() {
+fn device_reflink_capability(device: u64) -> Option<bool> {
+    let guard = match probed_reflink_devices().lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    guard.contains(&device)
+    guard.get(&device).copied()
 }
 
-fn mark_device_non_reflink(device: u64) {
-    let mut guard = match non_reflink_devices().lock() {
+fn record_device_reflink_capability(device: u64, supported: bool) {
+    let mut guard = match probed_reflink_devices().lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    guard.insert(device);
+    guard.insert(device, supported);
 }
 
 pub(crate) fn configured_materialization_mode() -> WorktreeMaterializationMode {
@@ -182,6 +184,16 @@ pub(crate) fn materialize_staged_worktree(
     use_relative_paths: bool,
     mode: WorktreeMaterializationMode,
 ) -> Result<WorktreeMaterializationBackend> {
+    // Enforce single-checkout branch isolation before invoking either backend
+    // (reflink or portable) so neither path can check out a branch already
+    // checked out in primary (`main`, etc.) or another linked worktree.
+    super::ensure_branch_not_checked_out_elsewhere(
+        repo,
+        branch_name,
+        None,
+        "worktree materialization",
+    )?;
+
     if mode != WorktreeMaterializationMode::PortableGitWorktree && !use_relative_paths {
         let bypass_device_cache = mode == WorktreeMaterializationMode::ReflinkCachedBase;
         match try_materialize_reflink_worktree(
@@ -253,6 +265,20 @@ enum ReflinkAttempt {
     Fallback,
 }
 
+#[cfg(unix)]
+enum ReflinkPopulateOutcome {
+    Materialized,
+    UnsupportedFilesystem,
+    CorruptedCache(String),
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct ReflinkRollbackState {
+    created_staging_dir: bool,
+    created_metadata_dir: bool,
+}
+
 #[derive(Debug, Clone)]
 struct PlainTreeFile {
     relative_path: PathBuf,
@@ -275,7 +301,8 @@ fn try_materialize_reflink_worktree(
         return Ok(ReflinkAttempt::Fallback);
     }
     let root_device = worktree_root.identity().device;
-    if !bypass_device_cache && device_known_non_reflink(root_device) {
+    let cached_capability = device_reflink_capability(root_device);
+    if !bypass_device_cache && cached_capability == Some(false) {
         return Ok(ReflinkAttempt::Fallback);
     }
 
@@ -295,6 +322,18 @@ fn try_materialize_reflink_worktree(
         return Ok(ReflinkAttempt::Fallback);
     }
 
+    // Fast 1-byte reflink capability probe on the worktree root filesystem
+    // BEFORE building a full base cache so non-reflink filesystems (ext4/tmpfs)
+    // skip unnecessary cache construction entirely.
+    if bypass_device_cache || cached_capability != Some(true) {
+        let supported = probe_reflink_support(worktree_root)?;
+        record_device_reflink_capability(root_device, supported);
+        if !supported {
+            return Ok(ReflinkAttempt::Fallback);
+        }
+    }
+
+    let tree_hex = tree.id().to_string();
     let cache_dir = ensure_cached_base_tree(repo, worktree_root, tree.id(), &files)?;
     let metadata_root_path = repo.commondir().join("worktrees");
     fs::create_dir_all(&metadata_root_path).with_context(|| {
@@ -315,6 +354,7 @@ fn try_materialize_reflink_worktree(
     }
 
     let filemode = effective_core_filemode(repo)?;
+    let mut rollback = ReflinkRollbackState::default();
     let result = populate_reflink_worktree_inner(
         repo,
         &cache_dir,
@@ -325,16 +365,28 @@ fn try_materialize_reflink_worktree(
         &tree,
         &files,
         filemode,
+        &mut rollback,
     );
     match result {
-        Ok(ReflinkAttempt::Materialized) => Ok(ReflinkAttempt::Materialized),
-        Ok(ReflinkAttempt::Fallback) => {
-            mark_device_non_reflink(root_device);
-            cleanup_failed_reflink_attempt(staging_path, &metadata_dir);
+        Ok(ReflinkPopulateOutcome::Materialized) => Ok(ReflinkAttempt::Materialized),
+        Ok(ReflinkPopulateOutcome::UnsupportedFilesystem) => {
+            record_device_reflink_capability(root_device, false);
+            cleanup_failed_reflink_attempt(staging_path, &metadata_dir, &rollback);
+            Ok(ReflinkAttempt::Fallback)
+        }
+        Ok(ReflinkPopulateOutcome::CorruptedCache(reason)) => {
+            tracing::warn!(
+                worktree = name,
+                tree = %tree_hex,
+                reason = %reason,
+                "discarding corrupted base cache and falling back to portable Git checkout"
+            );
+            invalidate_cached_base_tree(worktree_root, &tree_hex);
+            cleanup_failed_reflink_attempt(staging_path, &metadata_dir, &rollback);
             Ok(ReflinkAttempt::Fallback)
         }
         Err(error) => {
-            cleanup_failed_reflink_attempt(staging_path, &metadata_dir);
+            cleanup_failed_reflink_attempt(staging_path, &metadata_dir, &rollback);
             Err(error)
         }
     }
@@ -354,9 +406,38 @@ fn try_materialize_reflink_worktree(
 }
 
 #[cfg(unix)]
-fn cleanup_failed_reflink_attempt(staging_path: &Path, metadata_dir: &Path) {
-    let _ = fs::remove_dir_all(staging_path);
-    let _ = fs::remove_dir_all(metadata_dir);
+fn cleanup_failed_reflink_attempt(
+    staging_path: &Path,
+    metadata_dir: &Path,
+    rollback: &ReflinkRollbackState,
+) {
+    if rollback.created_staging_dir {
+        let _ = fs::remove_dir_all(staging_path);
+    }
+    if rollback.created_metadata_dir {
+        let _ = fs::remove_dir_all(metadata_dir);
+    }
+}
+
+#[cfg(unix)]
+fn probe_reflink_support(worktree_root: &SafeRoot) -> Result<bool> {
+    let src_name = worktree_root.random_direct_child_name(".mars-reflink-probe-src")?;
+    let dst_name = worktree_root.random_direct_child_name(".mars-reflink-probe-dst")?;
+    let src_path = worktree_root.direct_child(&src_name)?;
+    let dst_path = worktree_root.direct_child(&dst_name)?;
+    let write_res = write_new_private_or_regular_file(&src_path, b"x", 0o600);
+    if let Err(error) = write_res {
+        let _ = fs::remove_file(&src_path);
+        return Err(error);
+    }
+    let outcome = reflink_regular_file_nofollow(&src_path, &dst_path, 0o600);
+    let _ = fs::remove_file(&dst_path);
+    let _ = fs::remove_file(&src_path);
+    match outcome {
+        Ok(ReflinkFileOutcome::Cloned) => Ok(true),
+        Ok(ReflinkFileOutcome::Unsupported) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(unix)]
@@ -371,21 +452,26 @@ fn populate_reflink_worktree_inner(
     tree: &Tree<'_>,
     files: &[PlainTreeFile],
     filemode: bool,
-) -> Result<ReflinkAttempt> {
+    rollback: &mut ReflinkRollbackState,
+) -> Result<ReflinkPopulateOutcome> {
     fs::create_dir(staging_path).with_context(|| {
         format!(
             "failed to create staged worktree directory {}",
             staging_path.display()
         )
     })?;
+    rollback.created_staging_dir = true;
     fs::create_dir(metadata_dir).with_context(|| {
         format!(
             "failed to create Git worktree metadata directory {}",
             metadata_dir.display()
         )
     })?;
+    rollback.created_metadata_dir = true;
 
     // Write linked worktree Git metadata matching libgit2's `repo.worktree()` layout.
+    // Write `HEAD` last so concurrent `repo.worktrees()` enumerators observe a
+    // complete metadata directory once `HEAD` becomes visible.
     let canonical_staging = fs::canonicalize(staging_path).with_context(|| {
         format!(
             "failed to canonicalize staged worktree directory {}",
@@ -399,6 +485,11 @@ fn populate_reflink_worktree_inner(
         )
     })?;
     write_new_private_or_regular_file(&canonical_metadata.join("commondir"), b"../..\n", 0o644)?;
+    write_new_private_or_regular_file(
+        &canonical_metadata.join("locked"),
+        b"initializing\n",
+        0o644,
+    )?;
     let mut gitdir_bytes = canonical_staging
         .join(".git")
         .as_os_str()
@@ -406,21 +497,16 @@ fn populate_reflink_worktree_inner(
         .to_vec();
     gitdir_bytes.push(b'\n');
     write_new_private_or_regular_file(&canonical_metadata.join("gitdir"), &gitdir_bytes, 0o644)?;
+    let mut dot_git_bytes = b"gitdir: ".to_vec();
+    dot_git_bytes.extend_from_slice(canonical_metadata.as_os_str().as_bytes());
+    dot_git_bytes.push(b'\n');
+    write_new_private_or_regular_file(&canonical_staging.join(".git"), &dot_git_bytes, 0o644)?;
     let head_bytes = format!("ref: refs/heads/{branch_name}\n");
     write_new_private_or_regular_file(
         &canonical_metadata.join("HEAD"),
         head_bytes.as_bytes(),
         0o644,
     )?;
-    write_new_private_or_regular_file(
-        &canonical_metadata.join("locked"),
-        b"initializing\n",
-        0o644,
-    )?;
-    let mut dot_git_bytes = b"gitdir: ".to_vec();
-    dot_git_bytes.extend_from_slice(canonical_metadata.as_os_str().as_bytes());
-    dot_git_bytes.push(b'\n');
-    write_new_private_or_regular_file(&canonical_staging.join(".git"), &dot_git_bytes, 0o644)?;
 
     // Clone all tracked files from the immutable cached base tree via CoW/reflink.
     let mut created_dirs = BTreeSet::<PathBuf>::new();
@@ -437,13 +523,23 @@ fn populate_reflink_worktree_inner(
         } else {
             0o644
         };
-        match reflink_regular_file_nofollow(&src, &dst, mode)? {
-            ReflinkFileOutcome::Cloned => {}
-            ReflinkFileOutcome::Unsupported => return Ok(ReflinkAttempt::Fallback),
+        match reflink_regular_file_nofollow(&src, &dst, mode) {
+            Ok(ReflinkFileOutcome::Cloned) => {}
+            Ok(ReflinkFileOutcome::Unsupported) => {
+                return Ok(ReflinkPopulateOutcome::UnsupportedFilesystem);
+            }
+            Err(error) => {
+                return Ok(ReflinkPopulateOutcome::CorruptedCache(format!(
+                    "failed to clone cached base file {}: {error:#}",
+                    file.relative_path.display()
+                )));
+            }
         }
     }
 
-    // Build exact stat-populated Git index matching `tree` and the cloned files.
+    // Build exact stat-populated Git index matching `tree` and the cloned files,
+    // verifying every cloned file's actual bytes against `blob_oid` first so a
+    // corrupted or tampered base cache can never be indexed as clean.
     let linked_repo = crate::git_repository::open(&canonical_staging).with_context(|| {
         format!(
             "failed to open reflink-materialized worktree {}",
@@ -456,14 +552,15 @@ fn populate_reflink_worktree_inner(
     index.clear()?;
     for file in files {
         let dst = canonical_staging.join(&file.relative_path);
-        let metadata = fs::symlink_metadata(&dst)
-            .with_context(|| format!("failed to stat cloned worktree file {}", dst.display()))?;
-        if !metadata.file_type().is_file() {
-            bail!(
-                "reflink-materialized file is not a regular file: {}",
-                dst.display()
-            );
-        }
+        let metadata = match verify_cloned_file_blob_oid(&dst, file.blob_oid)? {
+            ClonedBlobVerification::Verified(metadata) => metadata,
+            ClonedBlobVerification::Mismatch(reason) => {
+                return Ok(ReflinkPopulateOutcome::CorruptedCache(format!(
+                    "{} ({reason})",
+                    file.relative_path.display()
+                )));
+            }
+        };
         let entry = IndexEntry {
             ctime: IndexTime::new(
                 i32::try_from(metadata.ctime()).unwrap_or(0),
@@ -490,7 +587,9 @@ fn populate_reflink_worktree_inner(
         .write_tree_to(repo)
         .context("failed to verify reflink worktree index tree")?;
     if written_tree != tree.id() {
-        bail!("reflink worktree index tree does not match target commit tree");
+        return Ok(ReflinkPopulateOutcome::CorruptedCache(
+            "reflink worktree index tree does not match target commit tree".to_string(),
+        ));
     }
     index
         .write()
@@ -503,11 +602,61 @@ fn populate_reflink_worktree_inner(
     worktree
         .validate()
         .with_context(|| format!("reflink worktree '{name}' failed Git validation"))?;
-    Ok(ReflinkAttempt::Materialized)
+    Ok(ReflinkPopulateOutcome::Materialized)
+}
+
+#[cfg(unix)]
+enum ClonedBlobVerification {
+    Verified(fs::Metadata),
+    Mismatch(String),
+}
+
+#[cfg(unix)]
+fn verify_cloned_file_blob_oid(path: &Path, expected_oid: Oid) -> Result<ClonedBlobVerification> {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            return Ok(ClonedBlobVerification::Mismatch(format!(
+                "cannot open cloned file: {error}"
+            )));
+        }
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to fstat cloned worktree file {}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Ok(ClonedBlobVerification::Mismatch(
+            "cloned entry is not a regular file".to_string(),
+        ));
+    }
+    if metadata.len() > MAX_CACHED_BASE_BYTES {
+        return Ok(ClonedBlobVerification::Mismatch(format!(
+            "cloned file size {} exceeds base cache byte bound",
+            metadata.len()
+        )));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read cloned worktree file {}", path.display()))?;
+    let observed_oid = Oid::hash_object(ObjectType::Blob, &bytes)
+        .with_context(|| format!("failed to hash cloned worktree file {}", path.display()))?;
+    if observed_oid != expected_oid {
+        return Ok(ClonedBlobVerification::Mismatch(format!(
+            "expected blob {expected_oid}, observed {observed_oid}"
+        )));
+    }
+    Ok(ClonedBlobVerification::Verified(metadata))
 }
 
 #[cfg(unix)]
 fn repository_eligible_for_reflink(repo: &Repository) -> Result<bool> {
+    if repo.object_format() != ObjectFormat::Sha1 {
+        return Ok(false);
+    }
     let config = repo.config()?.snapshot()?;
     if config_bool_opt(&config, "core.autocrlf")? == Some(true) {
         return Ok(false);
@@ -545,6 +694,45 @@ fn config_bool_opt(config: &Config, name: &str) -> Result<Option<bool>> {
 }
 
 #[cfg(unix)]
+fn is_hfs_ignorable_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00AD | 0x200C..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x206A..=0x206F | 0xFEFF
+    )
+}
+
+#[cfg(unix)]
+fn is_ntfs_git_short_name(component: &str) -> bool {
+    let before_ext = component.split('.').next().unwrap_or(component);
+    let Some((stem, suffix)) = before_ext.split_once('~') else {
+        return false;
+    };
+    if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let lower_stem = stem.to_ascii_lowercase();
+    lower_stem.starts_with("gi")
+}
+
+#[cfg(unix)]
+fn is_suspicious_git_component(name: &str) -> bool {
+    if name.chars().any(is_hfs_ignorable_char) {
+        return true;
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return true;
+    }
+    // Strip NTFS alternate data stream suffixes and trailing dots/spaces before
+    // matching case-insensitive `.git*` and NTFS 8.3 short-name aliases.
+    let before_stream = name.split(':').next().unwrap_or(name);
+    let trimmed = before_stream.trim_end_matches(['.', ' ']);
+    trimmed.eq_ignore_ascii_case(".git")
+        || trimmed.eq_ignore_ascii_case(".gitattributes")
+        || trimmed.eq_ignore_ascii_case(".gitmodules")
+        || is_ntfs_git_short_name(trimmed)
+}
+
+#[cfg(unix)]
 fn collect_plain_tree_files(
     repo: &Repository,
     root_tree: &Tree<'_>,
@@ -565,9 +753,7 @@ fn collect_plain_tree_files(
             if name_str.is_empty()
                 || name_str == "."
                 || name_str == ".."
-                || name_str == ".git"
-                || name_str == ".gitattributes"
-                || name_str == ".gitmodules"
+                || is_suspicious_git_component(name_str)
                 || name_str.contains('/')
                 || name_str.contains('\\')
                 || name_str.contains('\0')
@@ -640,9 +826,14 @@ fn ensure_cached_base_tree(
         return Ok(target_dir);
     }
 
+    // Remove any crashed `build-{tree_hex}-*` staging remnants now that we
+    // exclusively hold `.build-{tree_hex}.lock`.
+    cleanup_stale_build_dirs_for_tree(&cache_root, &tree_hex);
+
     // Build into a private staging sibling before atomic publish so concurrent
     // readers never observe a half-populated cache directory.
-    let temp_name = cache_root.random_direct_child_name("build")?;
+    let temp_prefix = format!("build-{tree_hex}");
+    let temp_name = cache_root.random_direct_child_name(&temp_prefix)?;
     let temp_reserved = cache_root.reserve_direct_child_directory(&temp_name)?;
     let temp_path = temp_reserved.path().to_path_buf();
     let populate_result = (|| -> Result<()> {
@@ -655,18 +846,25 @@ fn ensure_cached_base_tree(
             }
             let blob = repo.find_blob(file.blob_oid)?;
             let mode = if file.executable { 0o755 } else { 0o644 };
-            write_new_private_or_regular_file(
-                &temp_path.join(&file.relative_path),
-                blob.content(),
-                mode,
-            )?;
+            write_new_durable_file(&temp_path.join(&file.relative_path), blob.content(), mode)?;
         }
+        // Fsync all populated subdirectories and the staging root before
+        // publishing the ready marker atomically.
+        for rel_dir in &created_dirs {
+            sync_dir_nofollow(&temp_path.join(rel_dir))?;
+        }
+        sync_dir_nofollow(&temp_path)?;
         let marker = format!("tree={tree_hex}\nfiles={}\n", files.len());
-        write_new_private_or_regular_file(
-            &temp_path.join(BASE_READY_MARKER),
-            marker.as_bytes(),
-            0o644,
-        )?;
+        let marker_tmp = temp_path.join(format!("{BASE_READY_MARKER}.tmp"));
+        let marker_final = temp_path.join(BASE_READY_MARKER);
+        write_new_durable_file(&marker_tmp, marker.as_bytes(), 0o644)?;
+        fs::rename(&marker_tmp, &marker_final).with_context(|| {
+            format!(
+                "failed to publish base cache ready marker {}",
+                marker_final.display()
+            )
+        })?;
+        sync_dir_nofollow(&temp_path)?;
         Ok(())
     })();
     drop(temp_reserved);
@@ -685,11 +883,53 @@ fn ensure_cached_base_tree(
             target_dir.display()
         )
     })?;
+    sync_dir_nofollow(cache_root.path())?;
     MATERIALIZATION_TELEMETRY
         .cache_builds
         .fetch_add(1, Ordering::Relaxed);
     prune_excess_cached_base_trees(&cache_root, &tree_hex);
     Ok(target_dir)
+}
+
+#[cfg(unix)]
+fn invalidate_cached_base_tree(worktree_root: &SafeRoot, tree_hex: &str) {
+    let Ok(cache_root_path) = worktree_root.direct_child(BASE_CACHE_DIR_NAME) else {
+        return;
+    };
+    let Ok(cache_root) = SafeRoot::open_existing(&cache_root_path) else {
+        return;
+    };
+    let lock_name = format!(".build-{tree_hex}.lock");
+    let _build_lock = KernelStateLock::acquire_direct(&cache_root, &lock_name).ok();
+    let Ok(target_dir) = cache_root.direct_child(tree_hex) else {
+        return;
+    };
+    let _ = fs::remove_file(target_dir.join(BASE_READY_MARKER));
+    let _ = fs::remove_dir_all(&target_dir);
+    let _ = sync_dir_nofollow(cache_root.path());
+}
+
+#[cfg(unix)]
+fn cleanup_stale_build_dirs_for_tree(cache_root: &SafeRoot, tree_hex: &str) {
+    let prefix = format!("build-{tree_hex}-");
+    let Ok(entries) = fs::read_dir(cache_root.path()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(&prefix) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_dir() {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -725,19 +965,52 @@ fn prune_excess_cached_base_trees(cache_root: &SafeRoot, keep_tree_hex: &str) {
     let Ok(entries) = fs::read_dir(cache_root.path()) else {
         return;
     };
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
     let mut cached = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
+        let path = entry.path();
+        if name_str.starts_with("build-") {
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.file_type().is_dir() {
+                    let mtime_secs = u64::try_from(meta.mtime()).unwrap_or(0);
+                    let is_aged =
+                        now_secs.saturating_sub(mtime_secs) >= STALE_BUILD_DIR_MAX_AGE_SECS;
+                    if is_aged {
+                        let _ = fs::remove_dir_all(&path);
+                    } else if let Some(rest) = name_str.strip_prefix("build-") {
+                        if let Some((other_tree, _)) = rest.split_once('-') {
+                            if other_tree.len() == 40
+                                && other_tree.bytes().all(|byte| byte.is_ascii_hexdigit())
+                                && other_tree != keep_tree_hex
+                            {
+                                let other_lock = format!(".build-{other_tree}.lock");
+                                if let Ok(_guard) = KernelStateLock::acquire_direct_with_timeout(
+                                    cache_root,
+                                    &other_lock,
+                                    Duration::ZERO,
+                                ) {
+                                    let _ = fs::remove_dir_all(&path);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         if name_str.len() != 40 || !name_str.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             continue;
         }
         if name_str == keep_tree_hex {
             continue;
         }
-        let path = entry.path();
         if let Ok(meta) = fs::symlink_metadata(&path) {
             if meta.file_type().is_dir() {
                 cached.push((meta.mtime(), path));
@@ -792,6 +1065,16 @@ fn create_relative_dir_chain_nofollow(base: &Path, relative: &Path) -> Result<()
 
 #[cfg(unix)]
 fn write_new_private_or_regular_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    write_new_file_with_sync(path, bytes, mode, false)
+}
+
+#[cfg(unix)]
+fn write_new_durable_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    write_new_file_with_sync(path, bytes, mode, true)
+}
+
+#[cfg(unix)]
+fn write_new_file_with_sync(path: &Path, bytes: &[u8], mode: u32, sync: bool) -> Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -803,7 +1086,23 @@ fn write_new_private_or_regular_file(path: &Path, bytes: &[u8], mode: u32) -> Re
         .with_context(|| format!("failed to write file {}", path.display()))?;
     file.set_permissions(fs::Permissions::from_mode(mode))
         .with_context(|| format!("failed to set mode on {}", path.display()))?;
+    if sync {
+        file.sync_all()
+            .with_context(|| format!("failed to fsync file {}", path.display()))?;
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+fn sync_dir_nofollow(dir: &Path) -> Result<()> {
+    let handle = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .with_context(|| format!("failed to open directory {} for fsync", dir.display()))?;
+    handle
+        .sync_all()
+        .with_context(|| format!("failed to fsync directory {}", dir.display()))
 }
 
 #[cfg(unix)]
@@ -1131,5 +1430,372 @@ mod tests {
             .expect("stat symlink")
             .file_type()
             .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_refuses_branch_already_checked_out_in_primary_or_linked_worktree() {
+        let (temp, repo_path, commit_oid) = init_fixture_repo(&[
+            ("README.md", "# Branch Guard Test\n", false),
+            ("src/lib.rs", "pub fn guarded() -> u32 { 7 }\n", false),
+        ]);
+        let repo = Repository::open(&repo_path).expect("open repo");
+        let commit = repo.find_commit(commit_oid).expect("find commit");
+        let wt_root_path = temp.path().join("worktrees");
+        let wt_root = SafeRoot::open_or_create_managed(&wt_root_path).expect("worktree root");
+
+        // 1. Both reflink and portable modes must reject checking out `main`
+        //    (already checked out in the primary worktree).
+        for (label, mode) in [
+            (
+                "reflink-main",
+                WorktreeMaterializationMode::ReflinkCachedBase,
+            ),
+            (
+                "portable-main",
+                WorktreeMaterializationMode::PortableGitWorktree,
+            ),
+        ] {
+            let stage_parent = wt_root_path.join(format!("stage-{label}"));
+            fs::create_dir_all(&stage_parent).expect("create stage parent");
+            let staging_path = stage_parent.join(label);
+            let error = materialize_staged_worktree(
+                &repo,
+                &wt_root,
+                label,
+                "main",
+                commit_oid,
+                &staging_path,
+                false,
+                mode,
+            )
+            .expect_err("must reject primary checked-out branch 'main'");
+            assert!(
+                error.to_string().contains("primary worktree"),
+                "unexpected error for {label}: {error:#}"
+            );
+            assert!(
+                !staging_path.exists(),
+                "staging path must remain absent after rejecting 'main'"
+            );
+        }
+
+        // 2. Materialize one linked worktree on `mars/occupied`, then verify
+        //    both backends refuse checking out `mars/occupied` in a second lane.
+        repo.branch("mars/occupied", &commit, false)
+            .expect("create occupied branch");
+        let stage_first = wt_root_path.join("stage-first");
+        fs::create_dir_all(&stage_first).expect("create first stage");
+        materialize_staged_worktree(
+            &repo,
+            &wt_root,
+            "lane-first",
+            "mars/occupied",
+            commit_oid,
+            &stage_first.join("lane-first"),
+            false,
+            WorktreeMaterializationMode::ReflinkCachedBase,
+        )
+        .expect("first checkout on mars/occupied");
+
+        for (label, mode) in [
+            (
+                "reflink-dup",
+                WorktreeMaterializationMode::ReflinkCachedBase,
+            ),
+            (
+                "portable-dup",
+                WorktreeMaterializationMode::PortableGitWorktree,
+            ),
+        ] {
+            let stage_dup = wt_root_path.join(format!("stage-{label}"));
+            fs::create_dir_all(&stage_dup).expect("create dup stage");
+            let error = materialize_staged_worktree(
+                &repo,
+                &wt_root,
+                label,
+                "mars/occupied",
+                commit_oid,
+                &stage_dup.join(label),
+                false,
+                mode,
+            )
+            .expect_err("must reject branch already checked out in linked worktree");
+            assert!(
+                error.to_string().contains("linked worktree 'lane-first'"),
+                "unexpected error for {label}: {error:#}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_detects_tampered_base_cache_and_recovers_exact_tree_via_portable_fallback() {
+        let original_lib = "pub fn integrity() -> u32 { 42 }\n";
+        let (temp, repo_path, commit_oid) = init_fixture_repo(&[
+            ("README.md", "# Integrity Test\n", false),
+            ("src/lib.rs", original_lib, false),
+        ]);
+        let repo = Repository::open(&repo_path).expect("open repo");
+        let commit = repo.find_commit(commit_oid).expect("find commit");
+        let tree_hex = commit.tree_id().to_string();
+        let wt_root_path = temp.path().join("worktrees");
+        let wt_root = SafeRoot::open_or_create_managed(&wt_root_path).expect("worktree root");
+
+        // Directly verify blob SHA-1 validation rejects tampered bytes on all filesystems.
+        let expected_blob_oid =
+            Oid::hash_object(ObjectType::Blob, original_lib.as_bytes()).expect("hash expected");
+        let probe_file = temp.path().join("blob-verify-probe.rs");
+        fs::write(&probe_file, original_lib).expect("write original probe");
+        assert!(matches!(
+            verify_cloned_file_blob_oid(&probe_file, expected_blob_oid).expect("verify ok"),
+            ClonedBlobVerification::Verified(_)
+        ));
+        fs::write(&probe_file, "TAMPERED BYTES\n").expect("tamper probe");
+        assert!(matches!(
+            verify_cloned_file_blob_oid(&probe_file, expected_blob_oid).expect("verify mismatch"),
+            ClonedBlobVerification::Mismatch(_)
+        ));
+
+        // Materialize lane 1 to populate `.mars-base-cache/<tree_hex>` when reflink is supported.
+        repo.branch("mars/lane-one", &commit, false)
+            .expect("create lane-one branch");
+        let stage_one = wt_root_path.join("stage-one");
+        fs::create_dir_all(&stage_one).expect("stage-one");
+        let backend_one = materialize_staged_worktree(
+            &repo,
+            &wt_root,
+            "lane-one",
+            "mars/lane-one",
+            commit_oid,
+            &stage_one.join("lane-one"),
+            false,
+            WorktreeMaterializationMode::ReflinkCachedBase,
+        )
+        .expect("materialize lane-one");
+
+        if backend_one == WorktreeMaterializationBackend::ReflinkCachedBase {
+            let cache_tree_dir = wt_root_path.join(BASE_CACHE_DIR_NAME).join(&tree_hex);
+            let cached_file = cache_tree_dir.join("src/lib.rs");
+            assert!(
+                cached_file.is_file(),
+                "reflink materialization must populate base cache"
+            );
+            // Tamper with the cached base file without touching the ready marker.
+            fs::write(&cached_file, "TAMPERED BASE CACHE CONTENT\n")
+                .expect("tamper cached base file");
+
+            repo.branch("mars/lane-two", &commit, false)
+                .expect("create lane-two branch");
+            let stage_two = wt_root_path.join("stage-two");
+            fs::create_dir_all(&stage_two).expect("stage-two");
+            let lane_two_path = stage_two.join("lane-two");
+            let backend_two = materialize_staged_worktree(
+                &repo,
+                &wt_root,
+                "lane-two",
+                "mars/lane-two",
+                commit_oid,
+                &lane_two_path,
+                false,
+                WorktreeMaterializationMode::ReflinkCachedBase,
+            )
+            .expect("tampered base cache must recover cleanly via portable fallback");
+            assert_eq!(
+                backend_two,
+                WorktreeMaterializationBackend::PortableGitWorktree,
+                "tampered base cache must trigger portable fallback"
+            );
+            assert_eq!(
+                fs::read_to_string(lane_two_path.join("src/lib.rs")).expect("read lane-two file"),
+                original_lib,
+                "lane-two must never receive tampered base cache bytes"
+            );
+            let linked = Repository::open(&lane_two_path).expect("open lane-two");
+            assert!(
+                linked.statuses(None).expect("lane-two status").is_empty(),
+                "recovered lane-two must be clean"
+            );
+            assert!(
+                !cache_tree_dir.join(BASE_READY_MARKER).exists(),
+                "corrupted base cache must be invalidated after mismatch"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_falls_back_on_case_insensitive_hfs_and_ntfs_git_aliases() {
+        for suspicious in [
+            ".git",
+            ".GIT",
+            ".Git",
+            ".GitModules",
+            ".GITATTRIBUTES",
+            "GIT~1",
+            "git~1",
+            "gitmod~1",
+            "gitatt~1",
+            "gi7eba~1",
+            ".git.",
+            ".git ",
+            ".git::$DATA",
+            ".git\u{200c}",
+            ".git\u{202e}",
+            ".git\u{feff}",
+        ] {
+            assert!(
+                is_suspicious_git_component(suspicious),
+                "expected '{suspicious}' to be rejected as a suspicious .git alias"
+            );
+        }
+        for benign in [
+            ".gitignore",
+            "src",
+            "lib.rs",
+            "git_repository.rs",
+            "Cargo.toml",
+        ] {
+            assert!(
+                !is_suspicious_git_component(benign),
+                "normal component '{benign}' must remain eligible"
+            );
+        }
+
+        // Build trees directly in Git ODB containing `sub/.GIT/config` and
+        // `sub/.GitModules` so the test is independent of host FS case-sensitivity.
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        fs::create_dir_all(&repo_path).expect("repo dir");
+        let mut opts = RepositoryInitOptions::new();
+        opts.initial_head("main").expect("initial head");
+        let repo = Repository::init_opts(&repo_path, &opts).expect("init repo");
+        let sig = Signature::now("mars test", "mars-test@example.invalid").expect("sig");
+
+        let config_blob = repo.blob(b"[core]\n").expect("config blob");
+        let modules_blob = repo.blob(b"[submodule \"x\"]\n").expect("modules blob");
+        let readme_blob = repo.blob(b"# Alias test\n").expect("readme blob");
+
+        let mut git_dir_builder = repo.treebuilder(None).expect("git dir builder");
+        git_dir_builder
+            .insert("config", config_blob, i32::from(FileMode::Blob))
+            .expect("insert config");
+        let git_dir_oid = git_dir_builder.write().expect("write git dir tree");
+
+        // Write the `sub` tree directly to ODB as raw Git tree bytes (just as a
+        // crafted fetched commit would) so libgit2's local treebuilder name
+        // guard does not block constructing the `sub/.GIT/config` and
+        // `sub/.GitModules` test fixture on case-insensitive hosts.
+        let mut sub_raw = Vec::new();
+        sub_raw.extend_from_slice(b"40000 .GIT\0");
+        sub_raw.extend_from_slice(git_dir_oid.as_bytes());
+        sub_raw.extend_from_slice(b"100644 .GitModules\0");
+        sub_raw.extend_from_slice(modules_blob.as_bytes());
+        let sub_oid = repo
+            .odb()
+            .expect("open odb")
+            .write(ObjectType::Tree, &sub_raw)
+            .expect("write raw sub tree");
+
+        let mut root_builder = repo.treebuilder(None).expect("root builder");
+        root_builder
+            .insert("README.md", readme_blob, i32::from(FileMode::Blob))
+            .expect("insert README");
+        root_builder
+            .insert("sub", sub_oid, i32::from(FileMode::Tree))
+            .expect("insert sub");
+        let root_tree_oid = root_builder.write().expect("write root tree");
+        let root_tree = repo.find_tree(root_tree_oid).expect("find root tree");
+
+        assert!(
+            collect_plain_tree_files(&repo, &root_tree)
+                .expect("collect plain tree files")
+                .is_none(),
+            "tree containing sub/.GIT/config and sub/.GitModules must fall back to portable checkout"
+        );
+
+        let commit_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "alias tree", &root_tree, &[])
+            .expect("commit alias tree");
+        let commit = repo.find_commit(commit_oid).expect("find commit");
+        repo.branch("mars/lane-alias", &commit, false)
+            .expect("create alias branch");
+
+        let wt_root_path = temp.path().join("worktrees");
+        let wt_root = SafeRoot::open_or_create_managed(&wt_root_path).expect("wt root");
+        let stage_dir = wt_root_path.join("stage-alias");
+        fs::create_dir_all(&stage_dir).expect("stage dir");
+        let staging_path = stage_dir.join("lane-alias");
+
+        let outcome = materialize_staged_worktree(
+            &repo,
+            &wt_root,
+            "lane-alias",
+            "mars/lane-alias",
+            commit_oid,
+            &staging_path,
+            false,
+            WorktreeMaterializationMode::ReflinkCachedBase,
+        );
+        // On some libgit2 builds / platforms portable checkout itself may refuse
+        // `.GIT`, which is also safe; what is mandatory is that the reflink
+        // backend NEVER succeeds on a suspicious `.GIT` tree.
+        if let Ok(backend) = outcome {
+            assert_eq!(
+                backend,
+                WorktreeMaterializationBackend::PortableGitWorktree,
+                "reflink backend must never materialize trees with .GIT / .GitModules"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reflink_rollback_preserves_preexisting_metadata_dir_on_already_exists() {
+        let (temp, repo_path, commit_oid) =
+            init_fixture_repo(&[("README.md", "# Rollback Test\n", false)]);
+        let repo = Repository::open(&repo_path).expect("open repo");
+        let commit = repo.find_commit(commit_oid).expect("find commit");
+        let tree = commit.tree().expect("tree");
+        let files = collect_plain_tree_files(&repo, &tree)
+            .expect("collect files")
+            .expect("plain files");
+
+        let preexisting_meta = temp.path().join("preexisting-meta");
+        fs::create_dir_all(&preexisting_meta).expect("create preexisting meta");
+        let sentinel = preexisting_meta.join("other-owner-sentinel");
+        fs::write(&sentinel, "do not delete\n").expect("write sentinel");
+
+        let staging_path = temp.path().join("rollback-stage");
+        let cache_dir = temp.path().join("unused-cache");
+        let mut rollback = ReflinkRollbackState::default();
+        let err = populate_reflink_worktree_inner(
+            &repo,
+            &cache_dir,
+            &preexisting_meta,
+            &staging_path,
+            "lane-collision",
+            "mars/lane-collision",
+            &tree,
+            &files,
+            true,
+            &mut rollback,
+        );
+        assert!(err.is_err(), "existing metadata dir must fail create_dir");
+        assert!(rollback.created_staging_dir);
+        assert!(
+            !rollback.created_metadata_dir,
+            "rollback must record that metadata_dir was NOT created by this attempt"
+        );
+
+        cleanup_failed_reflink_attempt(&staging_path, &preexisting_meta, &rollback);
+        assert!(
+            !staging_path.exists(),
+            "staging dir created by this attempt must be cleaned up"
+        );
+        assert!(
+            sentinel.is_file(),
+            "pre-existing metadata_dir belonging to another process must NOT be deleted on rollback"
+        );
     }
 }

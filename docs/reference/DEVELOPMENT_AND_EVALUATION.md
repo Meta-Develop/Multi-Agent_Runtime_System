@@ -252,20 +252,26 @@ To eliminate coarse `managed_worktrees.lock` serialization bottlenecks under
 high-fanout agent workloads while preserving primary-worktree isolation,
 authenticated state integrity, and crash-safe quarantine recovery:
 
-- **Two-phase `create` and `remove` with per-incarnation leases:**
-  - `create` persists `CreateIntent` / `CreatePrepared` and acquires the
-    per-incarnation `ManagedWorktreeCreateLease` under a brief global lock,
-    runs worktree materialization and cleanliness checks off-lock, and
-    re-acquires the global lock only for authenticated state publication.
-    Redundant back-to-back primary cleanliness scans and repeated snapshot
-    re-opens inside Phase 1 are eliminated.
-  - Explicit `remove(force=true)` atomically quarantines the worktree and Git
-    metadata directories (`renameat`) under a brief global lock while holding
-    the per-incarnation `ManagedWorktreeRemovalLease`, releases
-    `managed_worktrees.lock`, performs recursive tree deletion of both
-    quarantined directories and optional transactional branch deletion
-    off-lock, and commits final record/operation retirement in a single brief
-    Phase 2 lock acquisition. Recovery skips busy off-lock removals for
+- **Two-phase `create`, `remove`, `retire_run_lane`, and GC removal with per-incarnation leases:**
+  - `create` rejects branches already checked out in the primary or any linked
+    worktree as well as branches named by any in-flight `create` or `remove`
+    operation in `registry.operations`, persists `CreateIntent` /
+    `CreatePrepared`, and acquires the per-incarnation
+    `ManagedWorktreeCreateLease` under a brief global lock; runs worktree
+    materialization and cleanliness checks off-lock; and re-acquires the global
+    lock only for authenticated state publication. Redundant back-to-back
+    primary cleanliness scans and repeated snapshot re-opens inside Phase 1 are
+    eliminated.
+  - Explicit `remove(force=true)`, `retire_run_lane`, and apply-mode GC removal
+    (both full worktree removal and target-only cleanup) all keep
+    `managed_worktrees.lock` narrow: slow preflight scans run off-lock under
+    the per-incarnation `ManagedWorktreeRemovalLease`, Phase 1 atomically
+    quarantines the worktree and Git metadata directories (`renameat`) under a
+    brief global lock and persists `MetadataQuarantined`, recursive tree
+    deletion and post-quarantine inspection run off-lock while the pending
+    remove operation still reserves its branch name against concurrent creates,
+    and Phase 2 commits final branch cleanup and record/operation retirement
+    under a brief global lock. Recovery skips busy off-lock removals for
     unrelated lanes while failing closed on duplicate same-lane removal; a
     crash during off-lock deletion drops the OS lease and resumes idempotently
     from `MetadataQuarantined`.
@@ -283,33 +289,47 @@ authenticated state integrity, and crash-safe quarantine recovery:
     fully validating the active terminal snapshot and HMAC chain.
   - `KernelStateLock` uses bounded exponential retry backoff (200 us up to
     10 ms, clipped to the remaining deadline) and lock-free atomic wait/hold
-    latency histograms.
+    latency histograms, classifying real `managed-worktree-*.execution.lock`
+    lease files under `worktree_lease`.
 - **CoW/reflink cached-base worktree materialization with portable fallback:**
   - Controlled by `MARS_WORKTREE_MATERIALIZATION_MODE` (`auto`, `reflink`, or
-    `portable`; default `auto`). For plain regular-file trees without symlinks,
-    submodules, CRLF conversion, or `.gitattributes`, MARS populates an
-    immutable base cache under `<worktree_root>/.mars-base-cache/<tree_oid>/`
-    exclusively from Git's ODB (never reading or mutating the primary checkout,
-    bounded to 4 cached trees), clones files with strict no-follow semantics
-    (`FICLONE` on Linux btrfs/xfs/bcachefs, `clonefile(CLONE_NOFOLLOW)` on
-    macOS APFS), and builds a stat-populated Git index so `git status`,
-    `git diff`, and patch/commit recapture behave identically to `git worktree`.
-  - Unsupported filesystems (e.g., ext4/tmpfs) fall back transparently to
-    portable libgit2 checkout and cache the non-reflink device ID to avoid
-    re-probing.
+    `portable`; default `auto`). Before populating a base cache, MARS runs a
+    1-byte reflink capability probe on the worktree root filesystem and caches
+    the result per device (`st_dev`) so non-reflink filesystems (e.g.,
+    ext4/tmpfs) skip base-cache construction and go directly to portable
+    libgit2 checkout.
+  - For plain SHA-1 regular-file trees without symlinks, submodules, CRLF
+    conversion, `.gitattributes`, or case-insensitive / HFS+ / NTFS `.git*`
+    path aliases, MARS populates an immutable base cache under
+    `<worktree_root>/.mars-base-cache/<tree_oid>/` exclusively from Git's ODB
+    (never reading or mutating the primary checkout, bounded to 4 cached trees,
+    with per-file and directory `fsync` before atomic ready-marker publish and
+    stale `build-*` directory cleanup), clones files with strict no-follow
+    semantics (`FICLONE` on Linux btrfs/xfs/bcachefs, `clonefile(CLONE_NOFOLLOW)`
+    on macOS APFS), verifies every cloned file's Git blob SHA-1 against
+    `blob_oid` before indexing (discarding the cache and falling back to
+    portable checkout on any mismatch), and writes a stat-populated Git index
+    so `git status`, `git diff`, and patch/commit recapture behave identically
+    to `git worktree`.
 - **Calibrated `auto` concurrency ceiling:**
-  - `SupervisorConcurrencyPolicy::Auto` now defaults to
-    `DEFAULT_AUTO_CONCURRENCY_CEILING = 8` (raised from 4) while remaining
-    independent of raw CPU core count and still composed downstream with
-    `provider_inflight_limit`, measured host RAM/FD/disk guardrails
+  - `SupervisorConcurrencyPolicy::Auto` uses an entrypoint ceiling of
+    `DEFAULT_AUTO_CONCURRENCY_CEILING = 8` (raised from 4, independent of raw
+    CPU core count). It acts strictly as an upper bound (never a fixed
+    minimum): downstream admission preflight composes it via `min(...)` with
+    `provider_inflight_limit` (conservative default 4 unless configured), live
+    quota bounds, measured host RAM/FD/disk guardrails
     (`HostProcessCapacity::supervisor_resources`), and the swarm-health circuit
     breaker.
-- **Target & verified concurrency envelope:**
-  - Deterministic concurrency stress tests verify 8, 16, and 32 concurrent
-    disjoint managed-worktree lifecycles (`create` -> `list_managed_verified`
-    -> `remove(force=true, delete_branch=true)`) with zero lock timeouts, plus
-    fault-injection recovery tests for simulated crashes between Phase 1
-    reservation and Phase 2 activation and during off-lock removal.
+- **Verification scope vs. measured Criterion baselines:**
+  - Deterministic concurrency stress tests exercise 8, 16, and 32 concurrent
+    disjoint managed-worktree admission/materialization/lifecycle threads
+    without lock timeouts, plus fault-injection and off-lock progress tests for
+    `create`, `remove`, `retire_run_lane`, and GC removal.
+  - Post-#1282 host Criterion benchmark numbers must be measured and recorded
+    separately per host/filesystem via `cargo bench --locked --bench coordination`
+    and `cargo bench --locked --bench envelope`; the numbers below remain the
+    historical pre-#1282 Linux ext4 baseline until a post-#1282 host run is
+    recorded.
 
 **Historical pre-#1282 measured host baseline (2026-09-22):** `cargo bench --locked --bench coordination`
 on Linux x86_64, `rustc 1.94.1 (e408947bf 2026-03-25)`, ext4 tempfile fixtures,

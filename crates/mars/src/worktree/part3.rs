@@ -1334,7 +1334,7 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 fn set_remove_off_lock_gap_hook(hook: impl FnOnce() + 'static) {
     REMOVE_OFF_LOCK_GAP_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
@@ -1961,6 +1961,22 @@ fn managed_worktree_lease_name(name: &str, incarnation: &ManagedIncarnation) -> 
         "managed-worktree-{name}-{}-{}.execution.lock",
         incarnation.generation, incarnation.nonce
     )))
+}
+
+#[cfg(test)]
+pub(crate) fn managed_worktree_lease_name_for_test(
+    name: &str,
+    generation: u64,
+    nonce: &str,
+) -> Result<OsString> {
+    managed_worktree_lease_name(
+        name,
+        &ManagedIncarnation {
+            generation,
+            nonce: nonce.to_string(),
+            active: true,
+        },
+    )
 }
 
 fn normalize_managed_registry(
@@ -4165,6 +4181,587 @@ fn execute_owned_explicit_remove(
         .remove(&quarantined_operation.name);
     store.save(&lock, &mut registry)?;
     Ok(())
+}
+
+/// Two-phase off-lock run-lane retirement matching `execute_owned_explicit_remove`:
+/// - Phase 1 (brief lock): re-verify lease, binding, claims, and fast boundary
+///   invariants, persist `RemovePrepared` -> `WorktreeQuarantined` ->
+///   `MetadataQuarantined` with atomic `renameat` quarantine, and release
+///   `managed_worktrees.lock` while retaining the per-incarnation removal lease.
+/// - Off-lock heavy I/O: inspect quarantined trees for late nested repos /
+///   private metadata and recursively delete both quarantined directories.
+/// - Phase 2 (brief lock): re-acquire `managed_worktrees.lock`, revalidate the
+///   exact operation and incarnation, run transactional branch deletion with
+///   `branch_delete_attempted` journaling, and commit final retirement.
+#[allow(clippy::too_many_arguments)]
+fn execute_owned_run_retirement_remove(
+    repo: &Repository,
+    store: &ManagedWorktreeRegistryStore,
+    binding: &ManagedWorktreeBinding,
+    expected_branch_oid: Oid,
+    eligibility: RunRetirementBranchEligibility,
+    target_snapshot: ManagedGcTargetSnapshot,
+    claim_owner_agent_id: Option<String>,
+    retiring_branch_ref_stamp: BranchRefStamp,
+    removal_lease: &ManagedWorktreeRemovalLease,
+) -> Result<RemoveRecoveryOutcome> {
+    let worktree_quarantine = deterministic_remove_quarantine_path(
+        &binding.root,
+        "worktree",
+        &binding.name,
+        &binding.path_identity,
+    );
+    let metadata_root = store.repository.common_dir.join("worktrees");
+    let metadata_quarantine = deterministic_remove_quarantine_path(
+        &metadata_root,
+        "metadata",
+        &binding.name,
+        &binding.metadata_dir_identity,
+    );
+
+    // Phase 1 (brief lock): atomic quarantine of worktree & metadata directories.
+    let (quarantined_operation, worktree_quarantine_identity, metadata_quarantine_identity) = {
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        store.verify_removal_lease_current(&lock, removal_lease)?;
+        store.verify_authenticated_registry(&lock, &registry)?;
+        if registry.operations.contains_key(&binding.name) {
+            return Ok(RemoveRecoveryOutcome::AbortedPreserved {
+                reason: RunLanePreservationReason::PendingOperationPresent,
+                detail: "lane acquired a pending managed worktree operation before quarantine"
+                    .to_string(),
+            });
+        }
+        if registry.records.get(&binding.name) != Some(binding) {
+            return Ok(RemoveRecoveryOutcome::AbortedPreserved {
+                reason: RunLanePreservationReason::IncarnationMismatch,
+                detail: "managed worktree binding changed before run retirement quarantine"
+                    .to_string(),
+            });
+        }
+        if registry.operations.len() >= MAX_MANAGED_OPERATIONS {
+            bail!("managed worktree registry has no remaining operation capacity");
+        }
+        let path_exists = path_entry_exists(&binding.path)?;
+        let quarantine_exists = path_entry_exists(&worktree_quarantine)?;
+        let prepared_quarantine = path_exists
+            && quarantine_exists
+            && prepared_bound_directory_quarantine(
+                &binding.root,
+                &binding.path,
+                &worktree_quarantine,
+                &binding.path_identity,
+            )?;
+        if !path_exists || (quarantine_exists && !prepared_quarantine) {
+            bail!(
+                "run retirement '{}' worktree state is inconsistent before quarantine",
+                binding.name
+            );
+        }
+        let metadata_exists = path_entry_exists(&binding.metadata_dir)?;
+        let metadata_quarantine_exists = path_entry_exists(&metadata_quarantine)?;
+        if !metadata_exists || metadata_quarantine_exists {
+            bail!(
+                "run retirement '{}' metadata state is inconsistent before quarantine",
+                binding.name
+            );
+        }
+        if let Some(foreign_reason) = inspect_foreign_worktree_lock(repo, binding)? {
+            return Ok(RemoveRecoveryOutcome::AbortedPreserved {
+                reason: RunLanePreservationReason::ForeignWorktreeLock,
+                detail: foreign_reason,
+            });
+        }
+        if local_branch_oid(repo, &binding.branch)? != Some(expected_branch_oid) {
+            return Ok(RemoveRecoveryOutcome::AbortedPreserved {
+                reason: RunLanePreservationReason::BranchTipMoved,
+                detail: format!(
+                    "managed branch '{}' changed before run retirement quarantine",
+                    binding.branch
+                ),
+            });
+        }
+        let mut operation = ManagedWorktreeOperation {
+            kind: ManagedWorktreeOperationKind::Remove,
+            relative_paths: false,
+            phase: ManagedWorktreeOperationPhase::RemovePrepared,
+            name: binding.name.clone(),
+            root: binding.root.clone(),
+            root_identity: binding.root_identity.clone(),
+            path: binding.path.clone(),
+            prepared_path_identity: Some(binding.path_identity.clone()),
+            staging_root: None,
+            staging_root_identity: None,
+            staging_path: None,
+            staged_path_identity: None,
+            staged_metadata: None,
+            branch: binding.branch.clone(),
+            base_oid: binding.base_oid.clone(),
+            branch_preexisting_oid: None,
+            branch_ownership: ManagedBranchOwnership::CreatedByMars,
+            owned_branch_oid: Some(binding.created_branch_oid.clone()),
+            created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+            created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
+            binding: Some(binding.clone()),
+            delete_branch: true,
+            force: true,
+            expected_branch_oid: Some(expected_branch_oid.to_string()),
+            gc_dirtiness_checksum: None,
+            removal_safety: Some(ManagedRemovalSafety::RunRetirement {
+                target: target_snapshot.clone(),
+                eligibility: eligibility.clone(),
+                claim_owner_agent_id: claim_owner_agent_id.clone(),
+                retiring_branch_ref_stamp: Some(retiring_branch_ref_stamp.clone()),
+                branch_delete_attempted: false,
+            }),
+            worktree_quarantine_path: Some(worktree_quarantine.clone()),
+            worktree_quarantine_identity: None,
+            metadata_quarantine_path: Some(metadata_quarantine.clone()),
+            metadata_quarantine_identity: None,
+        };
+        registry
+            .operations
+            .insert(binding.name.clone(), operation.clone());
+        store.save(&lock, &mut registry)?;
+
+        let claims_guard = try_lock_gc_claims_or_absent_guard(repo)?;
+        let claim_active = claims_guard.claims().iter().any(|claim| {
+            claim.agent_id == binding.name
+                || claim_owner_agent_id
+                    .as_deref()
+                    .is_some_and(|owner| claim.agent_id == owner)
+        });
+        if claim_active {
+            claims_guard.verify()?;
+            return abort_prepared_run_retirement(
+                repo,
+                store,
+                &lock,
+                &mut registry,
+                binding,
+                &worktree_quarantine,
+                prepared_quarantine,
+                (
+                    RunLanePreservationReason::ActiveClaim,
+                    "managed worktree lane acquired an active durable path claim before quarantine"
+                        .to_string(),
+                ),
+            );
+        }
+        let boundary_target = gc_target_if_present(&binding.path)?;
+        if let Err(error) = ensure_gc_target_snapshot_matches(
+            &binding.name,
+            &target_snapshot,
+            boundary_target.as_ref(),
+        ) {
+            claims_guard.verify()?;
+            return abort_prepared_run_retirement(
+                repo,
+                store,
+                &lock,
+                &mut registry,
+                binding,
+                &worktree_quarantine,
+                prepared_quarantine,
+                (
+                    RunLanePreservationReason::TargetLiveOrUnknown,
+                    error.to_string(),
+                ),
+            );
+        }
+        ensure_removal_worktree_lock(repo, binding)?;
+        let quarantine_result = quarantine_bound_directory(
+            &binding.root,
+            &binding.path,
+            &worktree_quarantine,
+            &binding.path_identity,
+        );
+        let worktree_quarantine_identity =
+            finish_with_neutral_claim_lock_verification(quarantine_result, claims_guard.verify())?;
+        operation.phase = ManagedWorktreeOperationPhase::WorktreeQuarantined;
+        operation.worktree_quarantine_identity = Some(worktree_quarantine_identity.clone());
+        registry
+            .operations
+            .insert(operation.name.clone(), operation.clone());
+        store.save(&lock, &mut registry)?;
+
+        verify_metadata_binding_after_worktree_removal(&store.repository, binding)?;
+        if let Some(detail) = inspect_worktree_metadata_private_state(&binding.metadata_dir)? {
+            bail!("{detail}");
+        }
+        ensure_removal_worktree_lock(repo, binding)?;
+        let metadata_quarantine_identity = quarantine_bound_directory(
+            &metadata_root,
+            &binding.metadata_dir,
+            &metadata_quarantine,
+            &binding.metadata_dir_identity,
+        )?;
+        operation.phase = ManagedWorktreeOperationPhase::MetadataQuarantined;
+        operation.metadata_quarantine_identity = Some(metadata_quarantine_identity.clone());
+        registry
+            .operations
+            .insert(operation.name.clone(), operation.clone());
+        store.save(&lock, &mut registry)?;
+        (
+            operation,
+            worktree_quarantine_identity,
+            metadata_quarantine_identity,
+        )
+    };
+    run_remove_off_lock_gap_hook();
+
+    // Off-lock heavy I/O: post-quarantine inspection and recursive deletion of
+    // both quarantined trees while `managed_worktrees.lock` is free.
+    ensure_original_binding_absent(&binding.path, "worktree")?;
+    ensure_original_binding_absent(&binding.metadata_dir, "metadata")?;
+    if let Some(detail) = inspect_quarantined_worktree_nested_repositories(
+        &binding.root,
+        &worktree_quarantine,
+        &worktree_quarantine_identity,
+        true,
+    )? {
+        bail!("{detail}");
+    }
+    if let Some(detail) = inspect_quarantined_metadata_private_state(
+        &metadata_root,
+        &metadata_quarantine,
+        &metadata_quarantine_identity,
+    )? {
+        bail!("{detail}");
+    }
+    remove_quarantined_bound_directory(
+        &binding.root,
+        &worktree_quarantine,
+        &worktree_quarantine_identity,
+    )?;
+    remove_quarantined_bound_directory(
+        &metadata_root,
+        &metadata_quarantine,
+        &metadata_quarantine_identity,
+    )?;
+
+    // Phase 2 (brief lock): revalidate exact operation/incarnation, commit
+    // transactional branch deletion with `branch_delete_attempted`, and retire.
+    let lock = store.lock()?;
+    let mut registry = store.load(&lock)?;
+    store.verify_removal_lease_current(&lock, removal_lease)?;
+    if registry.operations.get(&quarantined_operation.name) != Some(&quarantined_operation) {
+        bail!(
+            "run retirement operation '{}' changed during off-lock quarantine deletion",
+            quarantined_operation.name
+        );
+    }
+    ensure_original_binding_absent(&binding.path, "worktree")?;
+    ensure_original_binding_absent(&binding.metadata_dir, "metadata")?;
+    if path_entry_exists(&worktree_quarantine)? || path_entry_exists(&metadata_quarantine)? {
+        bail!(
+            "run retirement operation '{}' quarantine directory reappeared before finalization",
+            quarantined_operation.name
+        );
+    }
+    let mut operation = quarantined_operation;
+    operation.phase = ManagedWorktreeOperationPhase::MetadataDeleted;
+    let mut mark_delete_attempted = || -> Result<()> {
+        if let Some(ManagedRemovalSafety::RunRetirement {
+            branch_delete_attempted,
+            ..
+        }) = operation.removal_safety.as_mut()
+        {
+            *branch_delete_attempted = true;
+        }
+        registry
+            .operations
+            .insert(operation.name.clone(), operation.clone());
+        store.save(&lock, &mut registry)
+    };
+    compare_and_delete_run_retirement_branch(
+        repo,
+        binding,
+        expected_branch_oid,
+        &eligibility,
+        Some(&retiring_branch_ref_stamp),
+        true,
+        "managed run lane retirement",
+        &mut mark_delete_attempted,
+    )?;
+    registry.records.remove(&operation.name);
+    registry.operations.remove(&operation.name);
+    registry.target_quarantines.remove(&operation.name);
+    store.save(&lock, &mut registry)?;
+    Ok(RemoveRecoveryOutcome::Completed)
+}
+
+/// Two-phase off-lock GC removal matching `execute_owned_explicit_remove`:
+/// - Phase 1 (brief lock): verify lease/binding/target/claims, atomically
+///   quarantine worktree & metadata directories, persist `MetadataQuarantined`,
+///   and drop `managed_worktrees.lock` while keeping `removal_lease`.
+/// - Off-lock heavy I/O: inspect quarantined payload for late nested repos /
+///   private metadata and recursively delete both quarantined directories.
+/// - Phase 2 (brief lock): revalidate operation/incarnation and commit final
+///   record/operation retirement.
+#[allow(clippy::too_many_arguments)]
+fn execute_owned_gc_remove(
+    repo: &Repository,
+    store: &ManagedWorktreeRegistryStore,
+    binding: &ManagedWorktreeBinding,
+    expected_branch_oid: Oid,
+    removal_lease: &ManagedWorktreeRemovalLease,
+    dirtiness: ManagedGcDirtinessSnapshot,
+    target_snapshot: ManagedGcTargetSnapshot,
+    held_claims: Option<&LockedClaimsSnapshot>,
+) -> Result<RemoveRecoveryOutcome> {
+    let worktree_quarantine = deterministic_remove_quarantine_path(
+        &binding.root,
+        "worktree",
+        &binding.name,
+        &binding.path_identity,
+    );
+    let metadata_root = store.repository.common_dir.join("worktrees");
+    let metadata_quarantine = deterministic_remove_quarantine_path(
+        &metadata_root,
+        "metadata",
+        &binding.name,
+        &binding.metadata_dir_identity,
+    );
+
+    // Phase 1 (brief lock): atomic quarantine of worktree & metadata directories.
+    let (quarantined_operation, worktree_quarantine_identity, metadata_quarantine_identity) = {
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        store.verify_removal_lease_current(&lock, removal_lease)?;
+        store.verify_authenticated_registry(&lock, &registry)?;
+        if registry.operations.contains_key(&binding.name)
+            || registry.records.get(&binding.name) != Some(binding)
+        {
+            return Ok(RemoveRecoveryOutcome::DeferredPreserved {
+                detail: format!(
+                    "managed worktree '{}' state changed before GC quarantine",
+                    binding.name
+                ),
+            });
+        }
+        if registry.operations.len() >= MAX_MANAGED_OPERATIONS {
+            bail!("managed worktree registry has no remaining operation capacity");
+        }
+        let path_exists = path_entry_exists(&binding.path)?;
+        let quarantine_exists = path_entry_exists(&worktree_quarantine)?;
+        let prepared_quarantine = path_exists
+            && quarantine_exists
+            && prepared_bound_directory_quarantine(
+                &binding.root,
+                &binding.path,
+                &worktree_quarantine,
+                &binding.path_identity,
+            )?;
+        if !path_exists || (quarantine_exists && !prepared_quarantine) {
+            bail!(
+                "GC remove operation '{}' requires intact worktree source before quarantine",
+                binding.name
+            );
+        }
+        let metadata_exists = path_entry_exists(&binding.metadata_dir)?;
+        let metadata_quarantine_exists = path_entry_exists(&metadata_quarantine)?;
+        if !metadata_exists || metadata_quarantine_exists {
+            bail!(
+                "GC remove operation '{}' metadata state is inconsistent before quarantine",
+                binding.name
+            );
+        }
+        verify_recovering_branch(repo, binding, Some(expected_branch_oid), false, true)?;
+        let boundary_target = gc_target_if_present(&binding.path)?;
+        if ensure_gc_target_snapshot_matches(
+            &binding.name,
+            &target_snapshot,
+            boundary_target.as_ref(),
+        )
+        .is_err()
+        {
+            return Ok(RemoveRecoveryOutcome::AbortedPreserved {
+                reason: RunLanePreservationReason::TargetLiveOrUnknown,
+                detail: format!(
+                    "GC remove operation '{}' target identity changed before quarantine",
+                    binding.name
+                ),
+            });
+        }
+        let retry_owner = binding
+            .name
+            .rsplit_once(".attempt-")
+            .map(|(owner, _)| owner);
+        let claim_matches = |claims: &[crate::sync::PathClaim]| {
+            claims.iter().any(|claim| {
+                claim.agent_id == binding.name
+                    || retry_owner.is_some_and(|owner| claim.agent_id == owner)
+            })
+        };
+        let mut local_claims_guard: Option<LockedClaimsSnapshot> = None;
+        let claim_active = if let Some(snapshot) = held_claims {
+            claim_matches(snapshot.claims())
+        } else {
+            let snapshot = try_lock_gc_claims_or_absent_guard(repo)?;
+            let active = claim_matches(snapshot.claims());
+            local_claims_guard = Some(snapshot);
+            active
+        };
+        if claim_active {
+            if let Some(snapshot) = local_claims_guard.take() {
+                snapshot.verify()?;
+            }
+            return Ok(RemoveRecoveryOutcome::AbortedPreserved {
+                reason: RunLanePreservationReason::ActiveClaim,
+                detail: format!(
+                    "GC removal '{}' aborted because lane or retry owner holds an active durable path claim",
+                    binding.name
+                ),
+            });
+        }
+
+        let mut operation = ManagedWorktreeOperation {
+            kind: ManagedWorktreeOperationKind::Remove,
+            relative_paths: false,
+            phase: ManagedWorktreeOperationPhase::RemovePrepared,
+            name: binding.name.clone(),
+            root: binding.root.clone(),
+            root_identity: binding.root_identity.clone(),
+            path: binding.path.clone(),
+            prepared_path_identity: Some(binding.path_identity.clone()),
+            staging_root: None,
+            staging_root_identity: None,
+            staging_path: None,
+            staged_path_identity: None,
+            staged_metadata: None,
+            branch: binding.branch.clone(),
+            base_oid: binding.base_oid.clone(),
+            branch_preexisting_oid: None,
+            branch_ownership: if binding.branch_created_by_mars {
+                ManagedBranchOwnership::CreatedByMars
+            } else {
+                ManagedBranchOwnership::Preexisting
+            },
+            owned_branch_oid: binding
+                .branch_created_by_mars
+                .then(|| binding.created_branch_oid.clone()),
+            created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+            created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
+            binding: Some(binding.clone()),
+            delete_branch: false,
+            force: true,
+            expected_branch_oid: Some(expected_branch_oid.to_string()),
+            gc_dirtiness_checksum: None,
+            removal_safety: Some(ManagedRemovalSafety::GarbageCollection {
+                dirtiness,
+                target: target_snapshot,
+            }),
+            worktree_quarantine_path: Some(worktree_quarantine.clone()),
+            worktree_quarantine_identity: None,
+            metadata_quarantine_path: Some(metadata_quarantine.clone()),
+            metadata_quarantine_identity: None,
+        };
+        registry
+            .operations
+            .insert(binding.name.clone(), operation.clone());
+        store.save(&lock, &mut registry)?;
+
+        ensure_removal_worktree_lock(repo, binding)?;
+        let quarantine_result = quarantine_bound_directory(
+            &binding.root,
+            &binding.path,
+            &worktree_quarantine,
+            &binding.path_identity,
+        );
+        let worktree_quarantine_identity = if let Some(snapshot) = local_claims_guard.take() {
+            finish_with_neutral_claim_lock_verification(quarantine_result, snapshot.verify())?
+        } else {
+            quarantine_result?
+        };
+        operation.phase = ManagedWorktreeOperationPhase::WorktreeQuarantined;
+        operation.worktree_quarantine_identity = Some(worktree_quarantine_identity.clone());
+        registry
+            .operations
+            .insert(operation.name.clone(), operation.clone());
+        store.save(&lock, &mut registry)?;
+
+        verify_metadata_binding_after_worktree_removal(&store.repository, binding)?;
+        if let Some(detail) = inspect_worktree_metadata_private_state(&binding.metadata_dir)? {
+            return Ok(RemoveRecoveryOutcome::DeferredPreserved { detail });
+        }
+        ensure_removal_worktree_lock(repo, binding)?;
+        let metadata_quarantine_identity = quarantine_bound_directory(
+            &metadata_root,
+            &binding.metadata_dir,
+            &metadata_quarantine,
+            &binding.metadata_dir_identity,
+        )?;
+        operation.phase = ManagedWorktreeOperationPhase::MetadataQuarantined;
+        operation.metadata_quarantine_identity = Some(metadata_quarantine_identity.clone());
+        registry
+            .operations
+            .insert(operation.name.clone(), operation.clone());
+        store.save(&lock, &mut registry)?;
+        (
+            operation,
+            worktree_quarantine_identity,
+            metadata_quarantine_identity,
+        )
+    };
+    run_remove_off_lock_gap_hook();
+
+    // Off-lock heavy I/O: post-quarantine inspection and recursive deletion of
+    // both quarantined trees while `managed_worktrees.lock` is free.
+    ensure_original_binding_absent(&binding.path, "worktree")?;
+    ensure_original_binding_absent(&binding.metadata_dir, "metadata")?;
+    if let Some(detail) = inspect_quarantined_worktree_nested_repositories(
+        &binding.root,
+        &worktree_quarantine,
+        &worktree_quarantine_identity,
+        true,
+    )? {
+        return Ok(RemoveRecoveryOutcome::DeferredPreserved { detail });
+    }
+    if let Some(detail) = inspect_quarantined_metadata_private_state(
+        &metadata_root,
+        &metadata_quarantine,
+        &metadata_quarantine_identity,
+    )? {
+        return Ok(RemoveRecoveryOutcome::DeferredPreserved { detail });
+    }
+    remove_quarantined_bound_directory(
+        &binding.root,
+        &worktree_quarantine,
+        &worktree_quarantine_identity,
+    )?;
+    remove_quarantined_bound_directory(
+        &metadata_root,
+        &metadata_quarantine,
+        &metadata_quarantine_identity,
+    )?;
+
+    // Phase 2 (brief lock): revalidate exact operation/incarnation and commit
+    // final record/operation retirement.
+    let lock = store.lock()?;
+    let mut registry = store.load(&lock)?;
+    store.verify_removal_lease_current(&lock, removal_lease)?;
+    if registry.operations.get(&quarantined_operation.name) != Some(&quarantined_operation) {
+        bail!(
+            "GC remove operation '{}' changed during off-lock quarantine deletion",
+            quarantined_operation.name
+        );
+    }
+    ensure_original_binding_absent(&binding.path, "worktree")?;
+    ensure_original_binding_absent(&binding.metadata_dir, "metadata")?;
+    if path_entry_exists(&worktree_quarantine)? || path_entry_exists(&metadata_quarantine)? {
+        bail!(
+            "GC remove operation '{}' quarantine directory reappeared before finalization",
+            quarantined_operation.name
+        );
+    }
+    registry.records.remove(&quarantined_operation.name);
+    registry.operations.remove(&quarantined_operation.name);
+    registry
+        .target_quarantines
+        .remove(&quarantined_operation.name);
+    store.save(&lock, &mut registry)?;
+    Ok(RemoveRecoveryOutcome::Completed)
 }
 
 fn recover_failed_create<T>(
@@ -6638,6 +7235,12 @@ fn head_ref_chain_targets_branch(
     )
 }
 
+fn is_mars_remove_quarantine_worktree_entry(name: &str) -> bool {
+    name.starts_with(".mars-remove-")
+        || name.starts_with(".mars-delete-")
+        || name.starts_with(".maco-delete-")
+}
+
 fn ensure_branch_not_checked_out_elsewhere(
     repo: &Repository,
     branch: &str,
@@ -6665,18 +7268,55 @@ fn ensure_branch_not_checked_out_elsewhere(
             .with_context(|| {
                 format!("linked worktree name at index {idx} was missing before {action}")
             })?;
-        if exclude_worktree_name == Some(wt_name) {
+        if exclude_worktree_name == Some(wt_name)
+            || is_mars_remove_quarantine_worktree_entry(wt_name)
+        {
             continue;
         }
-        let wt = repo.find_worktree(wt_name).with_context(|| {
-            format!("failed to open linked worktree '{wt_name}' before {action}")
-        })?;
-        let wt_repo = Repository::open_from_worktree(&wt).with_context(|| {
-            format!("failed to open repository for linked worktree '{wt_name}' before {action}")
-        })?;
-        let wt_head = wt_repo.find_reference("HEAD").with_context(|| {
-            format!("failed to inspect HEAD of linked worktree '{wt_name}' before {action}")
-        })?;
+        let wt = match repo.find_worktree(wt_name) {
+            Ok(wt) => wt,
+            Err(error)
+                if error.code() == ErrorCode::NotFound
+                    && !path_entry_exists(&repo.commondir().join("worktrees").join(wt_name))? =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to open linked worktree '{wt_name}' before {action}")
+                });
+            }
+        };
+        let wt_repo = match Repository::open_from_worktree(&wt) {
+            Ok(wt_repo) => wt_repo,
+            Err(error)
+                if error.code() == ErrorCode::NotFound
+                    && !path_entry_exists(&repo.commondir().join("worktrees").join(wt_name))? =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to open repository for linked worktree '{wt_name}' before {action}"
+                    )
+                });
+            }
+        };
+        let wt_head = match wt_repo.find_reference("HEAD") {
+            Ok(wt_head) => wt_head,
+            Err(error)
+                if error.code() == ErrorCode::NotFound
+                    && !path_entry_exists(&repo.commondir().join("worktrees").join(wt_name))? =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to inspect HEAD of linked worktree '{wt_name}' before {action}")
+                });
+            }
+        };
         let label = format!("linked worktree '{wt_name}'");
         if head_ref_chain_targets_branch(&wt_repo, &wt_head, &target_ref, &label, action)? {
             bail!(
@@ -6716,6 +7356,9 @@ where
             .with_context(|| {
                 format!("linked worktree name at index {idx} was missing before {action}")
             })?;
+        if is_mars_remove_quarantine_worktree_entry(wt_name) {
+            continue;
+        }
         worktree_names.insert(wt_name.to_string());
     }
 
@@ -6758,6 +7401,9 @@ where
             .with_context(|| {
                 format!("linked worktree name at index {idx} was missing before {action}")
             })?;
+        if is_mars_remove_quarantine_worktree_entry(wt_name) {
+            continue;
+        }
         post_lock_names.insert(wt_name.to_string());
     }
     if post_lock_names != worktree_names {

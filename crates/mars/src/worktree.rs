@@ -3254,6 +3254,27 @@ impl WorktreeManager {
         if registry.operations.contains_key(&name) {
             bail!("managed worktree '{name}' already has an in-progress registry operation");
         }
+        // Reject any branch currently reserved by an in-flight create or remove
+        // operation (e.g. a peer undergoing off-lock branch cleanup or checkout)
+        // AND reject branches already checked out in primary or another linked
+        // worktree before invoking either materialization backend.
+        if let Some(conflicting) = registry
+            .operations
+            .values()
+            .find(|operation| operation.branch == branch_name)
+        {
+            bail!(
+                "branch '{branch_name}' is reserved by an in-progress {} operation for managed worktree '{}'",
+                managed_operation_kind_label(conflicting.kind),
+                conflicting.name
+            );
+        }
+        ensure_branch_not_checked_out_elsewhere(
+            &repo,
+            &branch_name,
+            None,
+            "managed worktree creation",
+        )?;
         if registry.records.len() >= MAX_MANAGED_RECORDS {
             bail!("managed worktree registry has no remaining record capacity");
         }
@@ -3672,6 +3693,12 @@ impl WorktreeManager {
             reserved.verify(&root)?;
             let _branch_guard = lock_branch_reference(&repo, &branch_name)?;
             verify_local_branch_oid(&repo, &branch_name, branch_oid)?;
+            ensure_branch_not_checked_out_elsewhere(
+                &repo,
+                &branch_name,
+                None,
+                "managed worktree creation",
+            )?;
             if let CreationCleanliness::Snapshot(snapshot) = cleanliness {
                 cleanliness.require_clean_for_repository(&registry_store.repository)?;
                 self.materialize_snapshot_worktree(&staging_path, snapshot, Some(&branch_name))?;
@@ -3860,91 +3887,100 @@ impl WorktreeManager {
         let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
         let preflight_claims = SyncStore::query_snapshot(repo_path)?;
         let registry_store = ManagedWorktreeRegistryStore::open(&repo)?;
-        let registry_lock = registry_store.lock()?;
-        let mut registry = registry_store.load(&registry_lock)?;
-        let matching_pending_retirement = registry.operations.get(&name).is_some_and(|op| {
-            matches!(
-                op.removal_safety.as_ref(),
-                Some(ManagedRemovalSafety::RunRetirement { .. })
-            ) && op.owned_branch_oid.as_deref()
-                == Some(request.incarnation.created_branch_oid.as_str())
-        }) && registry_store
-            .active_incarnation(&registry_lock, &name)
-            .is_ok_and(|inc| {
-                inc.active
-                    && inc.generation == request.incarnation.generation
-                    && inc.nonce == request.incarnation.nonce
-            });
-        recover_pending_operations_with_claims(
-            &repo,
-            &registry_store,
-            &registry_lock,
-            &mut registry,
-            None,
-        )?;
+        // Step 1 (brief lock): recover pending operations, validate binding +
+        // incarnation, and acquire the per-incarnation removal lease, then
+        // immediately drop `managed_worktrees.lock` before slow preflight scans.
+        let (binding, removal_lease) = {
+            let registry_lock = registry_store.lock()?;
+            let mut registry = registry_store.load(&registry_lock)?;
+            let matching_pending_retirement = registry.operations.get(&name).is_some_and(|op| {
+                matches!(
+                    op.removal_safety.as_ref(),
+                    Some(ManagedRemovalSafety::RunRetirement { .. })
+                ) && op.owned_branch_oid.as_deref()
+                    == Some(request.incarnation.created_branch_oid.as_str())
+            }) && registry_store
+                .active_incarnation(&registry_lock, &name)
+                .is_ok_and(|inc| {
+                    inc.active
+                        && inc.generation == request.incarnation.generation
+                        && inc.nonce == request.incarnation.nonce
+                });
+            recover_pending_operations_with_claims(
+                &repo,
+                &registry_store,
+                &registry_lock,
+                &mut registry,
+                None,
+            )?;
 
-        if matching_pending_retirement
-            && !registry.operations.contains_key(&name)
-            && !registry.records.contains_key(&name)
-        {
-            return Ok(RunLaneRetirementOutcome::retired(name));
-        }
-        if registry.operations.contains_key(&name) {
-            return Ok(RunLaneRetirementOutcome::preserved(
-                name,
-                RunLanePreservationReason::PendingOperationPresent,
-                "lane has a pending managed worktree operation",
-            ));
-        }
-        let Some(binding) = registry.records.get(&name).cloned() else {
-            return Ok(RunLaneRetirementOutcome::preserved(
-                name,
-                RunLanePreservationReason::NotRegistered,
-                "managed worktree lane is not registered",
-            ));
-        };
-        if !binding.branch_created_by_mars {
-            return Ok(RunLaneRetirementOutcome::preserved(
-                name,
-                RunLanePreservationReason::BranchNotOwnedByMars,
-                "managed worktree branch predates MARS or has unknown ownership",
-            ));
-        }
-        let current_incarnation = registry_store.active_incarnation(&registry_lock, &name)?;
-        let incarnation_matches = current_incarnation.active
-            && current_incarnation.generation == request.incarnation.generation
-            && current_incarnation.nonce == request.incarnation.nonce
-            && binding.created_branch_oid == request.incarnation.created_branch_oid;
-        if !incarnation_matches {
-            return Ok(RunLaneRetirementOutcome::preserved(
-                name,
-                RunLanePreservationReason::IncarnationMismatch,
-                "current authenticated worktree incarnation does not match creation-time run binding",
-            ));
-        }
-
-        let removal_lease =
-            match registry_store.try_acquire_worktree_removal_lease(&registry_lock, &name) {
-                Ok(lease) => lease,
-                Err(error) if is_active_lease_error(&error) => {
-                    return Ok(RunLaneRetirementOutcome::preserved(
-                        name,
-                        RunLanePreservationReason::ActiveLease,
-                        error.to_string(),
-                    ));
-                }
-                Err(error) => return Err(error),
+            if matching_pending_retirement
+                && !registry.operations.contains_key(&name)
+                && !registry.records.contains_key(&name)
+            {
+                return Ok(RunLaneRetirementOutcome::retired(name));
+            }
+            if registry.operations.contains_key(&name) {
+                return Ok(RunLaneRetirementOutcome::preserved(
+                    name,
+                    RunLanePreservationReason::PendingOperationPresent,
+                    "lane has a pending managed worktree operation",
+                ));
+            }
+            let Some(binding) = registry.records.get(&name).cloned() else {
+                return Ok(RunLaneRetirementOutcome::preserved(
+                    name,
+                    RunLanePreservationReason::NotRegistered,
+                    "managed worktree lane is not registered",
+                ));
             };
-        if removal_lease.incarnation_generation != request.incarnation.generation
-            || removal_lease.incarnation_nonce != request.incarnation.nonce
-        {
-            return Ok(RunLaneRetirementOutcome::preserved(
-                name,
-                RunLanePreservationReason::IncarnationMismatch,
-                "acquired removal lease incarnation does not match creation-time run binding",
-            ));
-        }
+            if !binding.branch_created_by_mars {
+                return Ok(RunLaneRetirementOutcome::preserved(
+                    name,
+                    RunLanePreservationReason::BranchNotOwnedByMars,
+                    "managed worktree branch predates MARS or has unknown ownership",
+                ));
+            }
+            let current_incarnation = registry_store.active_incarnation(&registry_lock, &name)?;
+            let incarnation_matches = current_incarnation.active
+                && current_incarnation.generation == request.incarnation.generation
+                && current_incarnation.nonce == request.incarnation.nonce
+                && binding.created_branch_oid == request.incarnation.created_branch_oid;
+            if !incarnation_matches {
+                return Ok(RunLaneRetirementOutcome::preserved(
+                    name,
+                    RunLanePreservationReason::IncarnationMismatch,
+                    "current authenticated worktree incarnation does not match creation-time run binding",
+                ));
+            }
 
+            let removal_lease =
+                match registry_store.try_acquire_worktree_removal_lease(&registry_lock, &name) {
+                    Ok(lease) => lease,
+                    Err(error) if is_active_lease_error(&error) => {
+                        return Ok(RunLaneRetirementOutcome::preserved(
+                            name,
+                            RunLanePreservationReason::ActiveLease,
+                            error.to_string(),
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                };
+            if removal_lease.incarnation_generation != request.incarnation.generation
+                || removal_lease.incarnation_nonce != request.incarnation.nonce
+            {
+                return Ok(RunLaneRetirementOutcome::preserved(
+                    name,
+                    RunLanePreservationReason::IncarnationMismatch,
+                    "acquired removal lease incarnation does not match creation-time run binding",
+                ));
+            }
+            (binding, removal_lease)
+        };
+
+        // Step 2 (off-lock): run slow cleanliness, nested-repository, target
+        // liveness, and branch eligibility scans while `managed_worktrees.lock`
+        // is free and this lane is protected by `removal_lease`.
         let claim_owner_agent_id = request
             .incarnation
             .claim_owner_agent_id
@@ -4048,20 +4084,6 @@ impl WorktreeManager {
             }
         };
 
-        let worktree_quarantine_path = deterministic_remove_quarantine_path(
-            &binding.root,
-            "worktree",
-            &binding.name,
-            &binding.path_identity,
-        );
-        let metadata_root = registry_store.repository.common_dir.join("worktrees");
-        let metadata_quarantine_path = deterministic_remove_quarantine_path(
-            &metadata_root,
-            "metadata",
-            &binding.name,
-            &binding.metadata_dir_identity,
-        );
-
         if let Err(ownership_error) = verify_created_branch_ownership_continuity(
             &repo,
             &binding,
@@ -4083,58 +4105,57 @@ impl WorktreeManager {
                 "managed branch loose ref is absent (e.g. packed) so branch continuity cannot be proved; preserving lane",
             ));
         };
-        let operation = ManagedWorktreeOperation {
-            kind: ManagedWorktreeOperationKind::Remove,
-            relative_paths: false,
-            phase: ManagedWorktreeOperationPhase::RemovePrepared,
-            name: binding.name.clone(),
-            root: binding.root.clone(),
-            root_identity: binding.root_identity.clone(),
-            path: binding.path.clone(),
-            prepared_path_identity: Some(binding.path_identity.clone()),
-            staging_root: None,
-            staging_root_identity: None,
-            staging_path: None,
-            staged_path_identity: None,
-            staged_metadata: None,
-            branch: binding.branch.clone(),
-            base_oid: binding.base_oid.clone(),
-            branch_preexisting_oid: None,
-            branch_ownership: ManagedBranchOwnership::CreatedByMars,
-            owned_branch_oid: Some(binding.created_branch_oid.clone()),
-            created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
-            created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
-            binding: Some(binding.clone()),
-            delete_branch: true,
-            force: true,
-            expected_branch_oid: Some(expected_branch_oid.to_string()),
-            gc_dirtiness_checksum: None,
-            removal_safety: Some(ManagedRemovalSafety::RunRetirement {
-                target: target_snapshot,
-                eligibility,
-                claim_owner_agent_id,
-                retiring_branch_ref_stamp: Some(retiring_branch_ref_stamp),
-                branch_delete_attempted: false,
-            }),
-            worktree_quarantine_path: Some(worktree_quarantine_path),
-            worktree_quarantine_identity: None,
-            metadata_quarantine_path: Some(metadata_quarantine_path),
-            metadata_quarantine_identity: None,
-        };
-        registry
-            .operations
-            .insert(binding.name.clone(), operation.clone());
-        registry_store.save(&registry_lock, &mut registry)?;
-        let outcome = recover_remove_operation_with_lease_and_claims(
+
+        // Re-check target snapshot and liveness AFTER slow scans before entering
+        // Phase 1 quarantine.
+        let post_scan_target = gc_target_if_present(&verified.path)?;
+        if let Err(error) = ensure_gc_target_snapshot_matches(
+            &binding.name,
+            &target_snapshot,
+            post_scan_target.as_ref(),
+        ) {
+            return Ok(RunLaneRetirementOutcome::preserved(
+                name,
+                RunLanePreservationReason::TargetLiveOrUnknown,
+                error.to_string(),
+            ));
+        }
+        if let Some(target) = post_scan_target.as_ref() {
+            match target_liveness(target) {
+                #[cfg(target_os = "linux")]
+                WorktreeTargetLiveness::Clear => {}
+                #[cfg(target_os = "linux")]
+                WorktreeTargetLiveness::Live(_) => {
+                    return Ok(RunLaneRetirementOutcome::preserved(
+                        name,
+                        RunLanePreservationReason::TargetLiveOrUnknown,
+                        "managed worktree target directory became live after scans",
+                    ));
+                }
+                WorktreeTargetLiveness::Unknown(_) => {
+                    return Ok(RunLaneRetirementOutcome::preserved(
+                        name,
+                        RunLanePreservationReason::TargetLiveOrUnknown,
+                        "managed worktree target liveness became unknown after scans",
+                    ));
+                }
+            }
+        }
+
+        // Step 3 (two-phase off-lock removal): brief lock quarantine ->
+        // off-lock recursive deletion -> brief lock branch delete + commit.
+        let outcome = execute_owned_run_retirement_remove(
             &repo,
             &registry_store,
-            &registry_lock,
-            &mut registry,
-            operation,
-            Some(&removal_lease),
-            None,
-            target_liveness,
+            &binding,
+            expected_branch_oid,
+            eligibility,
+            target_snapshot,
+            claim_owner_agent_id,
+            retiring_branch_ref_stamp,
+            &removal_lease,
         )?;
+        drop(removal_lease);
         match outcome {
             RemoveRecoveryOutcome::Completed => Ok(RunLaneRetirementOutcome::retired(name)),
             RemoveRecoveryOutcome::AbortedPreserved { reason, detail } => {
@@ -4766,16 +4787,17 @@ impl WorktreeManager {
                 entries: Vec::new(),
             };
 
+            enum GcPreflightLease {
+                DryRunActive,
+                DryRunClear,
+                ApplyActive,
+                ApplyHeld(ManagedWorktreeRemovalLease),
+            }
+
             let mut registered_names = BTreeSet::new();
-            let (
-                registry_store,
-                registry_lock,
-                mut registry,
-                dry_run_incarnations,
-                preserved_by_retirement,
-            ) = if options.dry_run {
+            let (registry_store, repository_binding, scoped_bindings) = if options.dry_run {
                 let maybe_store = ManagedWorktreeRegistryStore::open_existing(&repo)?;
-                let (registry, incarnations) = match maybe_store.as_ref() {
+                let (registry, dry_run_incarnations) = match maybe_store.as_ref() {
                     Some(store) => match store.load_existing_read_only_with_incarnations()? {
                         Some((registry, incarnations)) => (registry, incarnations),
                         None => (store.empty_registry(), BTreeMap::new()),
@@ -4792,63 +4814,138 @@ impl WorktreeManager {
                         BTreeMap::new(),
                     ),
                 };
-                (maybe_store, None, registry, incarnations, BTreeSet::new())
-            } else {
-                let store = ManagedWorktreeRegistryStore::open(&repo)?;
-                let lock = store.lock()?;
-                let mut registry = store.load(&lock)?;
-                recover_pending_target_quarantines(
+                let repository_binding = maybe_store
+                    .as_ref()
+                    .map(|store| store.repository.clone())
+                    .unwrap_or_else(|| registry.repository.clone());
+                validate_retry_supersession_authorities(
                     &repo,
-                    &store,
-                    &lock,
-                    &mut registry,
-                    candidate_agent_ids.as_ref(),
-                    &target_liveness,
+                    &repository_binding,
+                    &registry,
+                    &superseded_by_agent_id,
                 )?;
-                let preserved = if options.targets_only {
-                    recover_pending_operations_skipping_removals_with_claims(
+                for name in registry.records.keys().chain(registry.operations.keys()) {
+                    registered_names.insert(name.clone());
+                }
+                let mut scoped = Vec::with_capacity(registry.records.len());
+                for binding in registry.records.into_values() {
+                    if registry.operations.contains_key(&binding.name)
+                        || registry.target_quarantines.contains_key(&binding.name)
+                    {
+                        continue;
+                    }
+                    let lease = match maybe_store.as_ref() {
+                        Some(store)
+                            if store.worktree_has_active_execution_lease_from_incarnations(
+                                &dry_run_incarnations,
+                                &binding.name,
+                            )? =>
+                        {
+                            GcPreflightLease::DryRunActive
+                        }
+                        _ => GcPreflightLease::DryRunClear,
+                    };
+                    scoped.push((binding, false, lease));
+                }
+                (maybe_store, repository_binding, scoped)
+            } else {
+                // Phase 0 (brief lock): recover pending target quarantines and
+                // operations, validate retry supersession authorities, and
+                // acquire per-incarnation removal leases for candidate lanes,
+                // then immediately release `managed_worktrees.lock` before slow
+                // scans and recursive deletions.
+                let store = ManagedWorktreeRegistryStore::open(&repo)?;
+                let repository_binding = store.repository.clone();
+                let scoped = {
+                    let lock = store.lock()?;
+                    let mut registry = store.load(&lock)?;
+                    recover_pending_target_quarantines(
                         &repo,
                         &store,
                         &lock,
                         &mut registry,
-                        None,
+                        candidate_agent_ids.as_ref(),
+                        &target_liveness,
                     )?;
-                    BTreeSet::new()
-                } else {
-                    recover_pending_operations_returning_preserved_with_claims(
+                    let preserved = if options.targets_only {
+                        recover_pending_operations_skipping_removals_with_claims(
+                            &repo,
+                            &store,
+                            &lock,
+                            &mut registry,
+                            None,
+                        )?;
+                        BTreeSet::new()
+                    } else {
+                        recover_pending_operations_returning_preserved_with_claims(
+                            &repo,
+                            &store,
+                            &lock,
+                            &mut registry,
+                            None,
+                        )?
+                    };
+                    validate_retry_supersession_authorities(
                         &repo,
-                        &store,
-                        &lock,
-                        &mut registry,
-                        None,
-                    )?
+                        &repository_binding,
+                        &registry,
+                        &superseded_by_agent_id,
+                    )?;
+                    for name in registry.records.keys().chain(registry.operations.keys()) {
+                        registered_names.insert(name.clone());
+                    }
+                    let mut scoped = Vec::with_capacity(registry.records.len());
+                    for binding in registry.records.values().cloned() {
+                        if preserved.contains(&binding.name) {
+                            scoped.push((binding, true, GcPreflightLease::ApplyActive));
+                            continue;
+                        }
+                        if registry.operations.contains_key(&binding.name)
+                            || registry.target_quarantines.contains_key(&binding.name)
+                        {
+                            continue;
+                        }
+                        if candidate_agent_ids
+                            .as_ref()
+                            .is_some_and(|ids| !ids.contains(&binding.name))
+                        {
+                            continue;
+                        }
+                        if restrict_to_requested_root && binding.root != worktree_root {
+                            continue;
+                        }
+                        let retry_owner_claim_active = binding
+                            .name
+                            .rsplit_once(".attempt-")
+                            .is_some_and(|(owner, _)| active_claims.contains(owner));
+                        if exclude_agent_id.as_deref() == Some(binding.name.as_str())
+                            || active_claims.contains(&binding.name)
+                            || retry_owner_claim_active
+                        {
+                            scoped.push((binding, false, GcPreflightLease::ApplyActive));
+                            continue;
+                        }
+                        let lease =
+                            match store.try_acquire_worktree_removal_lease(&lock, &binding.name) {
+                                Ok(lease) => GcPreflightLease::ApplyHeld(lease),
+                                Err(error) if is_active_lease_error(&error) => {
+                                    GcPreflightLease::ApplyActive
+                                }
+                                Err(error) => {
+                                    return Err(error)
+                                        .context("failed to inspect managed worktree lease")
+                                }
+                            };
+                        scoped.push((binding, false, lease));
+                    }
+                    scoped
                 };
-                (
-                    Some(store),
-                    Some(lock),
-                    registry,
-                    BTreeMap::new(),
-                    preserved,
-                )
+                (Some(store), repository_binding, scoped)
             };
-            let repository_binding = registry_store
-                .as_ref()
-                .map(|store| store.repository.clone())
-                .unwrap_or_else(|| registry.repository.clone());
-            validate_retry_supersession_authorities(
-                &repo,
-                &repository_binding,
-                &registry,
-                &superseded_by_agent_id,
-            )?;
-            for name in registry.records.keys() {
-                registered_names.insert(name.clone());
-            }
 
             let mut candidates = Vec::new();
-            let bindings = registry.records.values().cloned().collect::<Vec<_>>();
-            for binding in bindings {
-                if preserved_by_retirement.contains(&binding.name) {
+            for (binding, preserved_by_retirement_flag, preflight_lease) in scoped_bindings {
+                if preserved_by_retirement_flag {
                     report.considered_count = report
                         .considered_count
                         .checked_add(1)
@@ -4871,11 +4968,6 @@ impl WorktreeManager {
                         gate_denial: None,
                         retention_operation_id: None,
                     });
-                    continue;
-                }
-                if registry.operations.contains_key(&binding.name)
-                    || registry.target_quarantines.contains_key(&binding.name)
-                {
                     continue;
                 }
                 if candidate_agent_ids
@@ -4948,16 +5040,8 @@ impl WorktreeManager {
                     }
                     None => true,
                 };
-                let removal_lease = if options.dry_run {
-                    let has_active_lease = match registry_store.as_ref() {
-                        Some(store) => store
-                            .worktree_has_active_execution_lease_from_incarnations(
-                                &dry_run_incarnations,
-                                &binding.name,
-                            )?,
-                        None => false,
-                    };
-                    if has_active_lease {
+                let removal_lease = match preflight_lease {
+                    GcPreflightLease::DryRunActive | GcPreflightLease::ApplyActive => {
                         report.protected_count = report
                             .protected_count
                             .checked_add(1)
@@ -4978,41 +5062,8 @@ impl WorktreeManager {
                         });
                         continue;
                     }
-                    None
-                } else {
-                    let store = registry_store
-                        .as_ref()
-                        .context("apply GC missing managed registry store")?;
-                    let lock = registry_lock
-                        .as_ref()
-                        .context("apply GC missing managed registry lock")?;
-                    match store.try_acquire_worktree_removal_lease(lock, &binding.name) {
-                        Ok(lease) => Some(lease),
-                        Err(error) if is_active_lease_error(&error) => {
-                            report.protected_count = report
-                                .protected_count
-                                .checked_add(1)
-                                .context("worktree GC protected count overflowed")?;
-                            report.entries.push(WorktreeGcEntry {
-                                name: binding.name,
-                                branch: Some(binding.branch),
-                                path: verified.path,
-                                status: WorktreeGcStatus::Protected,
-                                reason: WorktreeGcReason::ActiveLease,
-                                target_path: None,
-                                target_liveness: None,
-                                apparent_worktree_bytes: None,
-                                apparent_target_bytes: None,
-                                untracked_paths: Vec::new(),
-                                gate_denial: None,
-                                retention_operation_id: None,
-                            });
-                            continue;
-                        }
-                        Err(error) => {
-                            return Err(error).context("failed to inspect managed worktree lease")
-                        }
-                    }
+                    GcPreflightLease::DryRunClear => None,
+                    GcPreflightLease::ApplyHeld(lease) => Some(lease),
                 };
                 if !options.targets_only
                     && inspect_nested_repositories_and_submodules(
@@ -5316,14 +5367,9 @@ impl WorktreeManager {
                     let store = registry_store
                         .as_ref()
                         .context("apply GC missing managed registry store")?;
-                    let lock = registry_lock
-                        .as_ref()
-                        .context("apply GC missing managed registry lock")?;
                     let removal = remove_gc_candidate(
                         &repo,
                         store,
-                        lock,
-                        &mut registry,
                         &candidate,
                         boundary_target.as_ref(),
                         WorktreeGcRemovalChecks {
@@ -5548,107 +5594,151 @@ impl WorktreeManager {
                                 "target",
                                 &boundary_target.identity,
                             );
-                            // Journal target-only quarantine intent durably BEFORE
-                            // renaming `target/` so an interrupted cleanup or failed
-                            // lock verification can be recovered on the next apply GC.
+                            // Phase 1 (brief lock): journal target quarantine
+                            // intent and atomically quarantine `target/`, then
+                            // release `managed_worktrees.lock` before slow
+                            // recursive deletion.
                             let store = registry_store
                                 .as_ref()
                                 .context("apply target GC missing managed registry store")?;
-                            let lock = registry_lock
+                            let removal_lease = candidate
+                                .removal_lease
                                 .as_ref()
-                                .context("apply target GC missing managed registry lock")?;
-                            registry.target_quarantines.insert(
-                                candidate.binding.name.clone(),
-                                ManagedTargetQuarantineRecord {
-                                    lane_name: candidate.binding.name.clone(),
-                                    worktree_path: candidate.binding.path.clone(),
-                                    worktree_identity: Some(
-                                        candidate.binding.path_identity.clone(),
-                                    ),
-                                    target_path: boundary_target.path.clone(),
-                                    quarantine_path: target_quarantine_path.clone(),
-                                    target_identity: boundary_target.identity.clone(),
-                                },
-                            );
-                            store.save(lock, &mut registry)?;
-                            // Acquire a short-lived non-blocking claims guard right before
-                            // quarantining the target directory (after slow dirtiness and
-                            // nested-repo scans), then explicitly drop `target_claim_guard`
-                            // BEFORE recursive deletion so unrelated claim heartbeats
-                            // cannot time out.
-                            let target_claim_guard = try_lock_gc_claims_or_absent_guard(&repo)?;
-                            let target_retry_owner = candidate
-                                .binding
-                                .name
-                                .rsplit_once(".attempt-")
-                                .map(|(owner, _)| owner);
-                            let target_claim_active =
-                                target_claim_guard.claims().iter().any(|claim| {
-                                    claim.agent_id == candidate.binding.name
-                                        || target_retry_owner
-                                            .is_some_and(|owner| claim.agent_id == owner)
-                                });
-                            if target_claim_active {
-                                let verify_result = target_claim_guard.verify();
-                                drop(target_claim_guard);
-                                verify_result?;
-                                registry.target_quarantines.remove(&candidate.binding.name);
-                                store.save(lock, &mut registry)?;
-                                add_gc_candidate_protection(
-                                    &mut report,
-                                    &candidate,
-                                    WorktreeGcReason::ActiveClaim,
-                                    Some(boundary_target.path.clone()),
-                                    None,
-                                    candidate.untracked_paths.clone(),
-                                )?;
-                                continue;
+                                .context("apply target GC candidate lacks removal authority")?;
+                            enum TargetQuarantinePhase1 {
+                                Quarantined(FileIdentity),
+                                ActiveClaim,
+                                TargetIdentityChanged,
                             }
-                            let quarantine_step = (|| -> Result<Option<FileIdentity>> {
-                                if !worktree_gc_target_identity_is_current(&boundary_target) {
-                                    return Ok(None);
+                            let phase1 = {
+                                let lock = store.lock()?;
+                                let mut registry = store.load(&lock)?;
+                                store.verify_removal_lease_current(&lock, removal_lease)?;
+                                if registry.records.get(&candidate.binding.name)
+                                    != Some(&candidate.binding)
+                                    || registry.operations.contains_key(&candidate.binding.name)
+                                    || registry
+                                        .target_quarantines
+                                        .contains_key(&candidate.binding.name)
+                                {
+                                    TargetQuarantinePhase1::TargetIdentityChanged
+                                } else {
+                                    registry.target_quarantines.insert(
+                                        candidate.binding.name.clone(),
+                                        ManagedTargetQuarantineRecord {
+                                            lane_name: candidate.binding.name.clone(),
+                                            worktree_path: candidate.binding.path.clone(),
+                                            worktree_identity: Some(
+                                                candidate.binding.path_identity.clone(),
+                                            ),
+                                            target_path: boundary_target.path.clone(),
+                                            quarantine_path: target_quarantine_path.clone(),
+                                            target_identity: boundary_target.identity.clone(),
+                                        },
+                                    );
+                                    store.save(&lock, &mut registry)?;
+                                    let target_claim_guard =
+                                        try_lock_gc_claims_or_absent_guard(&repo)?;
+                                    let target_retry_owner = candidate
+                                        .binding
+                                        .name
+                                        .rsplit_once(".attempt-")
+                                        .map(|(owner, _)| owner);
+                                    let target_claim_active =
+                                        target_claim_guard.claims().iter().any(|claim| {
+                                            claim.agent_id == candidate.binding.name
+                                                || target_retry_owner
+                                                    .is_some_and(|owner| claim.agent_id == owner)
+                                        });
+                                    if target_claim_active {
+                                        let verify_result = target_claim_guard.verify();
+                                        drop(target_claim_guard);
+                                        verify_result?;
+                                        registry.target_quarantines.remove(&candidate.binding.name);
+                                        store.save(&lock, &mut registry)?;
+                                        TargetQuarantinePhase1::ActiveClaim
+                                    } else {
+                                        let quarantine_step =
+                                            (|| -> Result<Option<FileIdentity>> {
+                                                if !worktree_gc_target_identity_is_current(
+                                                    &boundary_target,
+                                                ) {
+                                                    return Ok(None);
+                                                }
+                                                // Propagate any quarantine error without clearing the
+                                                // durable journal record, because
+                                                // `quarantine_bound_directory` can fail AFTER renaming
+                                                // (e.g. during parent sync).
+                                                let identity = quarantine_bound_directory(
+                                                    &candidate.binding.path,
+                                                    &boundary_target.path,
+                                                    &target_quarantine_path,
+                                                    &boundary_target.identity,
+                                                )?;
+                                                Ok(Some(identity))
+                                            })();
+                                        let quarantined_identity =
+                                            finish_with_neutral_claim_lock_verification(
+                                                quarantine_step,
+                                                target_claim_guard.verify(),
+                                            )?;
+                                        drop(target_claim_guard);
+                                        match quarantined_identity {
+                                            Some(identity) => {
+                                                TargetQuarantinePhase1::Quarantined(identity)
+                                            }
+                                            None => {
+                                                registry
+                                                    .target_quarantines
+                                                    .remove(&candidate.binding.name);
+                                                store.save(&lock, &mut registry)?;
+                                                TargetQuarantinePhase1::TargetIdentityChanged
+                                            }
+                                        }
+                                    }
                                 }
-                                // Propagate any quarantine error without clearing the
-                                // durable journal record, because `quarantine_bound_directory`
-                                // can fail AFTER renaming (e.g. during parent sync).
-                                let identity = quarantine_bound_directory(
-                                    &candidate.binding.path,
-                                    &boundary_target.path,
-                                    &target_quarantine_path,
-                                    &boundary_target.identity,
-                                )?;
-                                Ok(Some(identity))
-                            })();
-                            let quarantined_identity = finish_with_neutral_claim_lock_verification(
-                                quarantine_step,
-                                target_claim_guard.verify(),
-                            )?;
-                            drop(target_claim_guard);
-                            let Some(quarantined_identity) = quarantined_identity else {
-                                registry.target_quarantines.remove(&candidate.binding.name);
-                                store.save(lock, &mut registry)?;
-                                add_gc_candidate_protection(
-                                    &mut report,
-                                    &candidate,
-                                    WorktreeGcReason::TargetIdentityChanged,
-                                    Some(boundary_target.path.clone()),
-                                    Some(target_identity_changed_evidence()),
-                                    candidate.untracked_paths.clone(),
-                                )?;
-                                continue;
                             };
-                            // Post-quarantine nested-repo inspection and recursive
-                            // deletion run AFTER `claims.lock` has been dropped.
-                            // Retain the durable journal record if a late nested repo
-                            // is discovered inside the quarantined payload.
+                            let quarantined_identity = match phase1 {
+                                TargetQuarantinePhase1::Quarantined(identity) => identity,
+                                TargetQuarantinePhase1::ActiveClaim => {
+                                    add_gc_candidate_protection(
+                                        &mut report,
+                                        &candidate,
+                                        WorktreeGcReason::ActiveClaim,
+                                        Some(boundary_target.path.clone()),
+                                        None,
+                                        candidate.untracked_paths.clone(),
+                                    )?;
+                                    continue;
+                                }
+                                TargetQuarantinePhase1::TargetIdentityChanged => {
+                                    add_gc_candidate_protection(
+                                        &mut report,
+                                        &candidate,
+                                        WorktreeGcReason::TargetIdentityChanged,
+                                        Some(boundary_target.path.clone()),
+                                        Some(target_identity_changed_evidence()),
+                                        candidate.untracked_paths.clone(),
+                                    )?;
+                                    continue;
+                                }
+                            };
+                            // Off-lock heavy I/O: post-quarantine nested-repo
+                            // inspection and recursive deletion of `target/`
+                            // run with both `claims.lock` and
+                            // `managed_worktrees.lock` dropped.
                             match inspect_and_remove_quarantined_target(
                                 &candidate.binding.path,
                                 &target_quarantine_path,
                                 &quarantined_identity,
                             )? {
                                 QuarantinedTargetRemovalOutcome::Removed => {
+                                    // Phase 2 (brief lock): clear durable target quarantine record.
+                                    let lock = store.lock()?;
+                                    let mut registry = store.load(&lock)?;
+                                    store.verify_removal_lease_current(&lock, removal_lease)?;
                                     registry.target_quarantines.remove(&candidate.binding.name);
-                                    store.save(lock, &mut registry)?;
+                                    store.save(&lock, &mut registry)?;
                                 }
                                 QuarantinedTargetRemovalOutcome::Preserved { .. } => {
                                     add_gc_candidate_protection(
@@ -5729,14 +5819,39 @@ impl WorktreeManager {
             }
 
             if !options.targets_only && candidate_agent_ids.is_none() {
-                prune_unregistered_worktree_directories(
-                    &repo,
-                    &worktree_root,
-                    &registered_names,
-                    options.dry_run,
-                    options.machine_global_retention.as_ref(),
-                    &mut report,
-                )?;
+                if options.dry_run {
+                    prune_unregistered_worktree_directories(
+                        &repo,
+                        &worktree_root,
+                        &registered_names,
+                        true,
+                        options.machine_global_retention.as_ref(),
+                        &mut report,
+                    )?;
+                } else {
+                    // Refresh registered/in-flight lane names under a brief lock
+                    // so concurrent peer creations are never misclassified as
+                    // unregistered orphans.
+                    let store = registry_store
+                        .as_ref()
+                        .context("apply GC orphan prune missing managed registry store")?;
+                    let lock = store.lock()?;
+                    let registry = store.load(&lock)?;
+                    let current_registered = registry
+                        .records
+                        .keys()
+                        .chain(registry.operations.keys())
+                        .cloned()
+                        .collect::<BTreeSet<_>>();
+                    prune_unregistered_worktree_directories(
+                        &repo,
+                        &worktree_root,
+                        &current_registered,
+                        false,
+                        options.machine_global_retention.as_ref(),
+                        &mut report,
+                    )?;
+                }
             }
             Ok(report)
         })();
