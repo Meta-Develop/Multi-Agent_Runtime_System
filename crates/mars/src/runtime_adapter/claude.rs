@@ -5000,6 +5000,8 @@ mod tests {
         unbound_broker_binding()
             .with_requested_model(CLAUDE_MANAGED_PRIMARY_MODEL)
             .unwrap()
+            .with_auxiliary_model(TEST_CLAUDE_AUXILIARY_MODEL)
+            .unwrap()
     }
 
     pub(super) fn unbound_broker_binding() -> ClaudeBrokerBinding {
@@ -5011,10 +5013,6 @@ mod tests {
             9_999_999,
             ClaudeTransportAuthMode::BareApiKey,
         )
-        .unwrap()
-        .with_requested_model(CLAUDE_MANAGED_PRIMARY_MODEL)
-        .unwrap()
-        .with_auxiliary_model(TEST_CLAUDE_AUXILIARY_MODEL)
         .unwrap()
     }
 

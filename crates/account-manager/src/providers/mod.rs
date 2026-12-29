@@ -515,6 +515,15 @@ pub trait ProviderAdapter: Send + Sync {
     ) -> Result<CategoryObservation<ModelsObservation>> {
         Ok(observe::models_category_default())
     }
+
+    /// Catalog-designated auxiliary model of a managed account, derived only
+    /// from catalog attributes. Fail-safe: `None` unless the provider can prove one.
+    fn managed_auxiliary_model_id_for_account(
+        &self,
+        _account: &StoredAccountMetadata,
+    ) -> Option<String> {
+        None
+    }
 }
 
 /// Spawn an adapter-declared provider process for a selected account.

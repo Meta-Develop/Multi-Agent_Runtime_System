@@ -1393,10 +1393,13 @@ this authored worker runtime and role category. Direct workers must explicitly
 declare `role_category: non_delegating_terminal_worker`; a `role: worker` alone
 is rejected. Unspecified control roles use the selected `--runtime codex`.
 
-`--prior-data` is **optional**, including with a positional plan. Omit it for
-this `grok-4.6` / `xhigh` example: the supervisor adds the bundled terminal
-economics to the base selector priors. An error's contextual `Usage:` line
-can include supplied options; use `--help` to establish the contract.
+`--prior-data` supplies the operator-owned selector evidence. The shipped
+baseline is empty: production adds no synthetic or bundled terminal economics
+for `grok-4.6` / `xhigh` or any other model, so supply a dated `--prior-data`
+snapshot naming the models you intend to select. The same flag is accepted by
+`mars inbox run`, `watch` and `intake` to supply independent-auditor priors.
+An error's contextual `Usage:` line can include supplied options; use `--help`
+to establish the contract.
 If extending the evidence for a new model, `--prior-data` must name a regular,
 non-symlink file **relative to the target repository**. It contains strict JSON
 `OperatorPriorSnapshot` version 1: `schema_version`, `dataset_id`, `revision`,

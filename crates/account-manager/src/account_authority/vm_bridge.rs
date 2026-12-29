@@ -315,7 +315,35 @@ impl VmCamSession {
 
     fn catalog_before_deadline(&self, deadline: Instant) -> Result<VmCamCatalog, VmCamError> {
         let observation = self.observe(vec![ObserveCategory::Models], deadline)?;
-        VmCamCatalog::from_observation(&self.context.authority_id, &self.binding, &observation)
+        let catalog = VmCamCatalog::from_observation(
+            &self.context.authority_id,
+            &self.binding,
+            &observation,
+        )?;
+        // Only the managed Claude Code catalog can designate an auxiliary model, and
+        // only through its own attributes; any failure leaves it unset.
+        if self.binding.provider_id != "claude-code" {
+            return Ok(catalog);
+        }
+        let (_lease, account) = self
+            .context
+            .registry
+            .acquire_selected_use_snapshot_with_deadline(&self.binding, deadline)
+            .map_err(|_| VmCamError::AuthorityUnavailable)?;
+        let auxiliary = self
+            .context
+            .adapters
+            .get(&self.binding.provider_id)
+            .map(|adapter| adapter.managed_auxiliary_model_id_for_account(&account))
+            .or_else(|| {
+                self.context.fallback_find.then(|| {
+                    crate::providers::find(&self.binding.provider_id).and_then(|adapter| {
+                        adapter.managed_auxiliary_model_id_for_account(&account)
+                    })
+                })
+            })
+            .flatten();
+        catalog.with_auxiliary_model_id(auxiliary)
     }
 
     pub fn readiness(&self) -> Result<VmCamReadiness, VmCamError> {

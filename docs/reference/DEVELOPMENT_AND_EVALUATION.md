@@ -1016,7 +1016,8 @@ the test-only sample
 fields, duplicate models, and malformed dates or evidence are refused.
 This feature requires Unix component-wise path confinement (including WSL);
 native Windows refuses `--prior-data` and continuation of a run containing
-prior data. Legacy runs without prior data retain their existing behavior.
+prior data. Runs without prior data use the empty production baseline described
+below: no model is admitted until the operator supplies `--prior-data`.
 
 The shipped baseline
 ([`priors-baseline.json`](../../crates/mars/src/selection/data/priors-baseline.json))
@@ -1027,9 +1028,11 @@ No model, generation, or runtime is pinned in the product. Operators supply
 legacy-strict authorization; unknown models fail closed until an active
 operator policy, routing policy, or measured prior admits them.
 
-The snapshot may add or update dated model priors. Bundled objective
-calibration, model prohibitions, role and long-context vetoes, and judgment
-effort floors remain binding. A newly advertised model needs both a dated
+The snapshot supplies the dated model priors and capability overlays; the
+empty baseline contributes none. Bundled objective calibration, role and
+long-context vetoes, and judgment effort floors remain binding, while model
+admission and any model prohibitions come only from the operator snapshot and
+capability overlays. A newly advertised model needs both a dated
 prior and an eligible operator capability row before execution admission;
 unknown models receive no inferred quality, cost, or authority. This source is
 operator-declared prior evidence, distinct from MARS's authenticated

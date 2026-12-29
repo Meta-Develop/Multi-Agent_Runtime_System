@@ -350,3 +350,73 @@ fn catalog_refuses_malformed_or_unsealed_auxiliary_model_ids() {
         .validate(&authority_id_for(registry.metadata_path()), &binding)
         .is_err());
 }
+
+fn write_managed_claude_catalog(home: &Path, aux: bool) {
+    let dir = home.join("cache/model-catalog");
+    fs::create_dir_all(&dir).unwrap();
+    let mut models = vec![serde_json::json!({
+        "id": "claude-main-fixture",
+        "section": "main",
+        "thinking": {
+            "type": "effort",
+            "effort_options": [{"id": "low"}, {"id": "high"}]
+        },
+        "runtime": {"effort_levels": ["low", "high"], "default_effort": "high"}
+    })];
+    if aux {
+        models.push(serde_json::json!({
+            "id": "claude-aux-from-cache",
+            "section": "overflow",
+            "thinking": {"type": "none"}
+        }));
+    }
+    let catalog = serde_json::json!({
+        "version": 2,
+        "fetchedAt": 1_797_889_531_499i64,
+        "catalog": {"surface": "cc", "config": {"models": models}}
+    });
+    fs::write(
+        dir.join("managed.json"),
+        serde_json::to_vec(&catalog).unwrap(),
+    )
+    .unwrap();
+}
+
+fn production_catalog(data: &Path, home_dir: &Path, aux: bool) -> VmCamCatalog {
+    let registry = registry_with_selected_account(data);
+    let home = private_home(data);
+    write_managed_claude_catalog(&home, aux);
+    let binding = registry.selected_binding(CLAUDE_CODE).unwrap().unwrap();
+    let adapter =
+        providers::claude_code::ClaudeCodeAdapter::with_home(home_dir).with_data_dir(data);
+    let context = Arc::new(
+        AuthorityContext::new(StoredAccountRegistry::new(registry.metadata_path()))
+            .without_registry_fallback()
+            .with_adapter(Arc::new(adapter)),
+    );
+    prepare_session("egress", context, binding)
+        .unwrap()
+        .catalog()
+        .unwrap()
+}
+
+#[test]
+fn production_catalog_designates_the_auxiliary_from_the_managed_cache_end_to_end() {
+    let data = tempfile::tempdir().unwrap();
+    let ambient = tempfile::tempdir().unwrap();
+    let catalog = production_catalog(data.path(), ambient.path(), true);
+    assert_eq!(catalog.auxiliary_model_id(), Some("claude-aux-from-cache"));
+    assert_eq!(
+        relay_models(&catalog).unwrap(),
+        vec!["claude-main-fixture", "claude-aux-from-cache"]
+    );
+}
+
+#[test]
+fn production_catalog_leaves_the_auxiliary_unset_without_a_designating_cache_entry() {
+    let data = tempfile::tempdir().unwrap();
+    let ambient = tempfile::tempdir().unwrap();
+    let catalog = production_catalog(data.path(), ambient.path(), false);
+    assert_eq!(catalog.auxiliary_model_id(), None);
+    assert_eq!(relay_models(&catalog).unwrap(), vec!["claude-main-fixture"]);
+}

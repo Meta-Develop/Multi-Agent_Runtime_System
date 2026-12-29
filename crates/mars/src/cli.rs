@@ -5535,6 +5535,7 @@ impl InboxCommand {
             }
             InboxSubcommand::Run(args) => {
                 let repo = args.repo.clone();
+                let _prior_data_guard = bind_inbox_prior_data(&repo, args.prior_data.as_deref())?;
                 let resolved = resolve_run_id_for_run(
                     &repo,
                     RunArtifactFamily::Inbox,
@@ -5564,11 +5565,15 @@ impl InboxCommand {
                 }
                 Ok(())
             }
-            InboxSubcommand::Intake(args) => run_inbox_intake_controller(
-                args,
-                crate::pr_intake::produce_repository_pr_intake,
-                print_query_report,
-            ),
+            InboxSubcommand::Intake(args) => {
+                let _prior_data_guard =
+                    bind_inbox_prior_data(&args.repo, args.prior_data.as_deref())?;
+                run_inbox_intake_controller(
+                    args,
+                    crate::pr_intake::produce_repository_pr_intake,
+                    print_query_report,
+                )
+            }
             InboxSubcommand::Status(args) => {
                 let report = inbox::inbox_status(args.repo, RunId::new(&args.run_id)?)?;
                 print_query_report(&report, args.json)
@@ -5599,6 +5604,8 @@ impl InboxCommand {
                 Ok(())
             }
             InboxSubcommand::Watch(args) => {
+                let _prior_data_guard =
+                    bind_inbox_prior_data(&args.repo, args.prior_data.as_deref())?;
                 let report = inbox::watch_inbox(InboxWatchOptions {
                     repo: args.repo,
                     poll_seconds: args.poll_seconds,
@@ -5624,6 +5631,17 @@ impl InboxCommand {
             InboxSubcommand::Artifacts(command) => command.run(RunArtifactFamily::Inbox),
         }
     }
+}
+
+/// Bind operator priors for the lifetime of an inbox command so independent
+/// auditor selection sees the same dataset as `supervise --prior-data`.
+fn bind_inbox_prior_data(
+    repo: &Path,
+    prior_data: Option<&Path>,
+) -> Result<Option<supervise::OperatorPriorDataGuard>> {
+    prior_data
+        .map(|path| supervise::bind_operator_prior_data(repo, path))
+        .transpose()
 }
 
 fn inbox_intake_options(args: &IntakeInboxArgs) -> Result<InboxRunOptions> {
@@ -6079,6 +6097,10 @@ struct RunInboxArgs {
     /// Absolute operator-owned GitHub review policy file outside the source repository.
     #[arg(long)]
     review_policy_file: Option<PathBuf>,
+    /// Repository-relative strict versioned operator prior/capability snapshot used to select
+    /// the independent auditor.
+    #[arg(long, value_name = "REPO_RELATIVE_FILE")]
+    prior_data: Option<PathBuf>,
     /// Codex-compatible executable to invoke. Omit for deterministic local fake mode.
     #[arg(long)]
     codex_bin: Option<PathBuf>,
@@ -6107,6 +6129,10 @@ struct IntakeInboxArgs {
     /// Codex-compatible executable used for catalog loading and the independent audit.
     #[arg(long)]
     codex_bin: Option<PathBuf>,
+    /// Repository-relative strict versioned operator prior/capability snapshot used to select
+    /// the independent auditor.
+    #[arg(long, value_name = "REPO_RELATIVE_FILE")]
+    prior_data: Option<PathBuf>,
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
@@ -6200,6 +6226,10 @@ struct WatchInboxArgs {
     /// Absolute operator-owned GitHub review policy file outside the source repository.
     #[arg(long)]
     review_policy_file: Option<PathBuf>,
+    /// Repository-relative strict versioned operator prior/capability snapshot used to select
+    /// the independent auditor.
+    #[arg(long, value_name = "REPO_RELATIVE_FILE")]
+    prior_data: Option<PathBuf>,
     /// Codex-compatible executable to invoke. Omit for deterministic local fake mode.
     #[arg(long)]
     codex_bin: Option<PathBuf>,
@@ -9425,6 +9455,99 @@ mod cli_integration_tests {
         assert_eq!(args.run_id, "inbox-run-1");
         assert_eq!(args.item_index, 2);
         assert_eq!(args.grant_file, PathBuf::from("/tmp/grant.json"));
+    }
+
+    #[test]
+    fn inbox_auditor_commands_parse_prior_data() {
+        let run = inbox_run_args(&["mars", "inbox", "run", "--prior-data", "priors.json"]);
+        assert_eq!(run.prior_data, Some(PathBuf::from("priors.json")));
+        assert_eq!(inbox_run_args(&["mars", "inbox", "run"]).prior_data, None);
+
+        let watch = Cli::try_parse_from([
+            "mars",
+            "inbox",
+            "watch",
+            "--once",
+            "--prior-data",
+            "priors.json",
+        ])
+        .expect("inbox watch --prior-data should parse");
+        let Command::Inbox(InboxCommand {
+            command: InboxSubcommand::Watch(watch),
+        }) = watch.command
+        else {
+            panic!("expected inbox watch command");
+        };
+        assert_eq!(watch.prior_data, Some(PathBuf::from("priors.json")));
+
+        let intake = Cli::try_parse_from([
+            "mars",
+            "inbox",
+            "intake",
+            "--pr",
+            "7",
+            "--prior-data",
+            "priors.json",
+        ])
+        .expect("inbox intake --prior-data should parse");
+        let Command::Inbox(InboxCommand {
+            command: InboxSubcommand::Intake(intake),
+        }) = intake.command
+        else {
+            panic!("expected inbox intake command");
+        };
+        assert_eq!(intake.prior_data, Some(PathBuf::from("priors.json")));
+    }
+
+    #[test]
+    fn binding_inbox_prior_data_supplies_independent_auditor_priors_for_its_scope() -> Result<()> {
+        const MODEL: &str = "operator-auditor-fixture";
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo)?;
+        git2::Repository::init(&repo)?;
+
+        assert!(bind_inbox_prior_data(&repo, None)?.is_none());
+        let base = supervise::effective_prior_dataset()?;
+        assert!(!base.models.iter().any(|prior| prior.model == MODEL));
+        let mut prior = base
+            .models
+            .first()
+            .cloned()
+            .context("baseline prior row to derive the fixture from")?;
+        prior.runtime = "codex".to_string();
+        prior.model = MODEL.to_string();
+        prior.observed_on = base.published_on.clone();
+        prior.source_id = "operator-auditor-fixture".to_string();
+        prior.prior_scope = "operator dated prior for inbox auditor binding test".to_string();
+        let snapshot = serde_json::json!({
+            "schema_version": 1,
+            "dataset_id": "operator-inbox-auditor-test",
+            "revision": format!("{}+operator-inbox-auditor-test", base.revision),
+            "published_on": base.published_on,
+            "models": [prior],
+            "capability_policy": {
+                "id": "operator-inbox-auditor-capability-test",
+                "version": 1,
+                "source": "operator-owned fixture",
+                "models": []
+            }
+        });
+        std::fs::write(repo.join("priors.json"), serde_json::to_vec(&snapshot)?)?;
+
+        {
+            let guard = bind_inbox_prior_data(&repo, Some(Path::new("priors.json")))?;
+            assert!(guard.is_some());
+            let bound = supervise::effective_prior_dataset()?;
+            assert!(bound
+                .models
+                .iter()
+                .any(|prior| prior.runtime == "codex" && prior.model == MODEL));
+        }
+        let restored = supervise::effective_prior_dataset()?;
+        assert!(!restored.models.iter().any(|prior| prior.model == MODEL));
+        assert!(bind_inbox_prior_data(&repo, Some(Path::new("missing.json"))).is_err());
+        Ok(())
     }
 
     fn inbox_run_args(argv: &[&str]) -> RunInboxArgs {

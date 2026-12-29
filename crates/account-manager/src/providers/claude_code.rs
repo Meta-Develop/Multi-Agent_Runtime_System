@@ -1506,12 +1506,36 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             let home = self.managed_oauth_home(account)?;
             match read_managed_claude_model_catalog_dir(&home) {
                 Ok(None) => Ok(CategoryObservation::unknown()),
-                Ok(Some(models)) => Ok(CategoryObservation::observed(models)),
+                Ok(Some((models, _))) => Ok(CategoryObservation::observed(models)),
                 Err(message) => Ok(CategoryObservation::failed(ObservationError {
                     kind: ObservationErrorKind::ConfigRead,
                     message: message.to_string(),
                 })),
             }
+        }
+    }
+
+    fn managed_auxiliary_model_id_for_account(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Option<String> {
+        if account.provider_id != self.id()
+            || !account_id_is_safe(&account.id)
+            || account.state != StoredAccountState::Complete
+            || account.auth_kind != AuthKind::OAuth
+            || account.material != StoredAccountMaterial::VendorHome
+        {
+            return None;
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+        #[cfg(unix)]
+        {
+            let home = self.managed_oauth_home(account).ok()?;
+            let (_, bytes) = read_managed_claude_model_catalog_dir(&home).ok()??;
+            managed_auxiliary_model_id_from_catalog(&bytes)
         }
     }
 
@@ -2110,17 +2134,17 @@ pub fn parse_claude_oauth_usage_snapshots(
     Ok((snapshots, extra_usage_enabled))
 }
 
-#[cfg(unix)]
 const MAX_CLAUDE_MODEL_CATALOG_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(unix)]
 const MAX_CLAUDE_MODEL_CATALOG_FILES: usize = 64;
-#[cfg(unix)]
+#[cfg_attr(not(unix), allow(dead_code))]
 const MAX_CLAUDE_MODEL_CATALOG_MODELS: usize = 512;
 
 #[cfg(unix)]
 fn read_managed_claude_model_catalog_dir(
     managed_home: &Path,
-) -> std::result::Result<Option<crate::account_authority::ModelsObservation>, &'static str> {
+) -> std::result::Result<Option<(crate::account_authority::ModelsObservation, Vec<u8>)>, &'static str>
+{
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -2157,7 +2181,7 @@ fn read_managed_claude_model_catalog_dir(
     }
     json_paths.sort();
 
-    let mut freshest: Option<(i64, crate::account_authority::ModelsObservation)> = None;
+    let mut freshest: Option<(i64, crate::account_authority::ModelsObservation, Vec<u8>)> = None;
     for path in json_paths {
         let meta = fs::symlink_metadata(&path)
             .map_err(|_| "managed Claude Code model catalog cache failed no-follow inspection")?;
@@ -2191,12 +2215,12 @@ fn read_managed_claude_model_catalog_dir(
         let rank = fetched_at_ms.unwrap_or(i64::MIN);
         if freshest
             .as_ref()
-            .is_none_or(|(best_rank, _)| rank >= *best_rank)
+            .is_none_or(|(best_rank, _, _)| rank >= *best_rank)
         {
-            freshest = Some((rank, observation));
+            freshest = Some((rank, observation, bytes));
         }
     }
-    Ok(freshest.map(|(_, obs)| obs))
+    Ok(freshest.map(|(_, obs, bytes)| (obs, bytes)))
 }
 
 fn is_valid_claude_cached_model_id(model: &str) -> bool {
@@ -4576,7 +4600,6 @@ mod tests {
         assert!(matches!(failed.outcome, ObservationOutcome::Failed { .. }));
     }
 
-    #[cfg(unix)]
     /// The catalog shape Claude Code 2.1 writes, reduced to one model of each kind and
     /// carrying the neighbouring fields that observation must ignore.
     fn native_catalog_fixture() -> serde_json::Value {
