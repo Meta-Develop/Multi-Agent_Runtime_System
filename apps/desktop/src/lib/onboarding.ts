@@ -93,9 +93,9 @@ export const HOST_SETUP_GUIDES: Record<HostPlatform, HostSetupGuide> = {
       {
         id: 'macos-guest-cli-login',
         title: 'Authenticate CLI runtimes inside the guest VM',
-        command: 'limactl shell --workdir / mars-linux -- codex login',
+        command: 'limactl shell --workdir / mars-runtime -- codex login',
         detail:
-          'Use `limactl shell --workdir / mars-linux -- <cli-login>` for mount-free guest CLI authentication (`mars-macos-run.py` forwards `mars` subcommands only).',
+          'Use `limactl shell --workdir / mars-runtime -- <cli-login>` for mount-free guest CLI authentication (`mars-macos-run.py` forwards `mars` subcommands only; existing `mars-linux` VMs remain supported).',
       },
     ],
   },
@@ -233,8 +233,11 @@ export function supportsGuiOAuth(
   )
 }
 
-export function macosGuestCliCommand(cliLoginCommand: string): string {
-  return `limactl shell --workdir / mars-linux -- ${cliLoginCommand}`
+export function macosGuestCliCommand(
+  cliLoginCommand: string,
+  vmName = 'mars-runtime',
+): string {
+  return `limactl shell --workdir / ${vmName} -- ${cliLoginCommand}`
 }
 
 export function missingHostPrerequisites(

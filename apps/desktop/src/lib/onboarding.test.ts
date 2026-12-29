@@ -46,7 +46,7 @@ describe('onboarding helpers', () => {
       'python3 scripts/macos/mars-macos-setup.py --plan',
       null,
       'python3 scripts/macos/mars-macos-run.py --execute --repo /home/<linux-user>/repo -- doctor --repo .',
-      'limactl shell --workdir / mars-linux -- codex login',
+      'limactl shell --workdir / mars-runtime -- codex login',
     ])
     expect(mac.steps[0]?.detail).toMatch(/read-only prerequisite detection/i)
     expect(mac.steps[0]?.detail).toMatch(/mars setup/)
@@ -148,6 +148,9 @@ describe('onboarding helpers', () => {
     expect(providerOnboardingGuide('toString')).toBeNull()
     expect(providerOnboardingGuide('__proto__')).toBeNull()
     expect(macosGuestCliCommand('codex login')).toBe(
+      'limactl shell --workdir / mars-runtime -- codex login',
+    )
+    expect(macosGuestCliCommand('codex login', 'mars-linux')).toBe(
       'limactl shell --workdir / mars-linux -- codex login',
     )
   })

@@ -77,7 +77,7 @@ No real prices ship with that template.
 Start with `mars setup detect` (or `mars setup --json detect`) for an automatic,
 read-only prerequisite check on Linux, macOS and Windows. It inspects the
 systemd user session, cgroup v2 delegation, Git and provider CLIs on Linux;
-Git, `limactl` and the `mars-linux` Lima record on macOS without starting the
+Git, `limactl` and the `mars-runtime` (or legacy `mars-linux`) Lima record on macOS without starting the
 VM or the VM bridge; and the system `wsl.exe` and WSL2 distribution on Windows
 without starting a distribution. It records `DetectPrerequisites` in the
 first-run checkpoint with numbered remedies, including any required OS
