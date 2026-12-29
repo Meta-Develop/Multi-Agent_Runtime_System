@@ -2508,12 +2508,15 @@ Example `usage --json` account entry:
 authenticated `DecisionStore` to machine-checkable source-code comments using
 the language-agnostic syntax `MARS_DECISION_REF(question_key=resolution)`.
 
-Supported comment forms include `//`, `///`, `//!`, `/* ... */`, `#`, `--`,
-and `<!-- ... -->` across Rust, Python, TypeScript/JavaScript, Go, shell, YAML,
-SQL, and HTML/Markdown comments. String literals and fenced Markdown examples
-are ignored. Malformed directives (missing `(...)`, missing `=resolution`,
-empty key/resolution, padded whitespace, or invalid `question_key` characters)
-fail closed.
+Supported comment forms include `//`, `///`, `//!`, `/* ... */` (including
+nested Rust block comments), `#`, `--`, `{- ... -}`, and `<!-- ... -->` across
+Rust, Python, TypeScript/JavaScript, Go/C-family, shell, YAML, SQL, Haskell,
+and HTML/Markdown comments. Multi-line string literals (Rust normal/raw strings,
+Python triple-quoted strings, JS/TS template literals) and fenced Markdown
+examples are ignored; English apostrophes in YAML/HTML/Haskell/prose do not
+swallow trailing comments. Malformed directives (missing `(...)`, missing
+`=resolution`, empty key/resolution, padded whitespace, or invalid
+`question_key` characters) fail closed.
 
 ```rust
 // MARS_DECISION_REF(api.transport=http_v2)
@@ -2526,8 +2529,8 @@ def connect():
     pass
 ```
 
-Verify citations statically across a repository (or selected repo-relative
-paths) in CI, build scripts, or post-work checks:
+Verify citations statically across Git-tracked files (or strict repo-relative
+`--paths` targets) in CI, build scripts, or post-work checks:
 
 ```bash
 mars decision verify --repo .
@@ -2539,12 +2542,13 @@ mars decision status --repo . --json
 When a repository contains zero citations and no `DecisionStore`,
 `mars decision verify` passes cleanly without creating any state. When one or
 more citations exist, a missing store, unknown `question_key`, open/superseded
-claim, malformed syntax, or stale resolution mismatch exits non-zero and
-reports exact repository-relative `path:line` locations without leaking host
-paths.
+claim, malformed syntax, stale resolution mismatch, or invalid/missing
+`--paths` argument exits non-zero and reports exact repository-relative
+`path:line` locations without leaking host paths.
 
-Claim, resolve, reconcile, and supersede design decisions with automatic
-downstream invalidation propagation:
+Claim, resolve, reconcile, supersede, and recompute downstream invalidations
+(with optional JSON artifact persistence for follow-up candidates and
+`RunEscalationLedger` records):
 
 ```bash
 mars decision claim --repo . \
@@ -2558,15 +2562,34 @@ mars decision resolve --repo . \
   --resolution http_v2 \
   --module api
 
-mars decision supersede --repo . \
+mars decision reconcile --repo . \
   --question-key api.transport \
   --assignment planner-reconcile \
   --resolution grpc_v3 \
-  --module api \
+  --emit-follow-up-queue .agents/temp/decision-follow-ups.json \
+  --emit-escalations .agents/temp/decision-escalations.json \
+  --json
+
+mars decision supersede --repo . \
+  --question-key api.transport \
+  --assignment planner-reconcile \
+  --resolution quic_v4 \
+  --json
+
+# Read-only recomputation from saved DecisionStore without mutating state:
+mars decision invalidations --repo . \
+  --question-key api.transport \
+  --emit-follow-up-queue .agents/temp/decision-follow-ups.json \
+  --emit-escalations .agents/temp/decision-escalations.json \
   --json
 ```
 
-Resolving or superseding a decision automatically scans tracked source files
-citing that `question_key`, emits a bounded `DecisionInvalidationReport` of
-stale `path:line` targets, and generates deterministic bounded follow-up
-candidates and blocking `EscalationProposal` inputs for dependent lanes.
+Omitting `--module`/`--symbol`/`--topic` on `mars decision reconcile` or
+`mars decision supersede --resolution <res>` preserves the previous active
+record's `DecisionScope`. Resolving, reconciling, or superseding a decision
+scans Git-tracked source files citing that `question_key` and emits a bounded
+`DecisionPropagationReport` (with explicit `truncated` flags when site, target,
+follow-up, or escalation caps apply). If a propagation scan fails after
+persisting a decision update, `mars decision invalidations` recomputes the
+report and optional follow-up/escalation artifacts cleanly without mutating
+store state.

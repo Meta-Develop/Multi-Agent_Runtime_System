@@ -14,7 +14,7 @@ use crate::{
         parse_decision_ref_cli, verify_source_decision_citations, DecisionRef, DecisionRefError,
         SourceCitationVerificationReport,
     },
-    decision_store::DecisionStore,
+    decision_store::{DecisionPropagationReport, DecisionStore},
     hierarchy_ledger::{is_coordinator_role_label, observe_hierarchy, ObservedHierarchyNode},
     inbox::{
         self, InboxMachineGlobalInput, InboxPermissionMode, InboxRunOptions, InboxScanOptions,
@@ -8300,19 +8300,73 @@ impl DecisionCommand {
                     scope,
                     supervise::AgentRole::Supervisor,
                 )?;
+                emit_decision_propagation_artifacts(
+                    &resolved.propagation,
+                    args.emit_follow_up_queue.as_deref(),
+                    args.emit_escalations.as_deref(),
+                )?;
                 if args.json {
                     println!("{}", serde_json::to_string_pretty(&resolved)?);
                 } else {
                     println!(
-                        "resolved decision {}={} (assignment={}, stale_citations={}, follow_ups={}, escalations={})",
+                        "resolved decision {}={} (assignment={}, stale_citations={}, follow_ups={}, escalations={}{})",
                         resolved.record.question_key(),
                         resolved.record.resolution(),
                         resolved.record.deciding_assignment(),
                         resolved.propagation.invalidation.total_stale_citations,
                         resolved.propagation.follow_up_candidates.len(),
                         resolved.propagation.escalation_proposals.len(),
+                        if resolved.propagation.truncated {
+                            ", truncated"
+                        } else {
+                            ""
+                        },
                     );
                     for path in &resolved.propagation.invalidation.target_paths {
+                        println!("  invalidated: {path}");
+                    }
+                }
+                Ok(())
+            }
+            DecisionSubcommand::Reconcile(args) => {
+                let store = DecisionStore::open(&args.repo)?;
+                let scope =
+                    build_optional_cli_decision_scope(args.modules, args.symbols, args.topics)?;
+                let reconciled = store.reconcile_decision(
+                    &args.question_key,
+                    &args.assignment,
+                    &args.resolution,
+                    scope,
+                    supervise::AgentRole::Supervisor,
+                )?;
+                emit_decision_propagation_artifacts(
+                    &reconciled.propagation,
+                    args.emit_follow_up_queue.as_deref(),
+                    args.emit_escalations.as_deref(),
+                )?;
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&reconciled)?);
+                } else {
+                    println!(
+                        "reconciled decision {} (previous={}, new={}, assignment={}, stale_citations={}, follow_ups={}, escalations={}{})",
+                        reconciled.outcome.question_key,
+                        reconciled
+                            .outcome
+                            .previous_resolution
+                            .as_deref()
+                            .unwrap_or("<none>"),
+                        reconciled.outcome.new_resolution,
+                        reconciled.outcome.record.deciding_assignment(),
+                        reconciled.propagation.invalidation.total_stale_citations,
+                        reconciled.propagation.follow_up_candidates.len(),
+                        reconciled.propagation.escalation_proposals.len(),
+                        if reconciled.propagation.truncated {
+                            ", truncated"
+                        } else {
+                            ""
+                        },
+                    );
+                    for path in &reconciled.propagation.invalidation.target_paths {
                         println!("  invalidated: {path}");
                     }
                 }
@@ -8321,12 +8375,9 @@ impl DecisionCommand {
             DecisionSubcommand::Supersede(args) => {
                 let store = DecisionStore::open(&args.repo)?;
                 let scope = match args.resolution.as_deref() {
-                    Some(_) => Some(build_cli_decision_scope(
-                        &args.question_key,
-                        args.modules,
-                        args.symbols,
-                        args.topics,
-                    )?),
+                    Some(_) => {
+                        build_optional_cli_decision_scope(args.modules, args.symbols, args.topics)?
+                    }
                     None => None,
                 };
                 let superseded = store.supersede_decision(
@@ -8336,11 +8387,16 @@ impl DecisionCommand {
                     scope,
                     supervise::AgentRole::Supervisor,
                 )?;
+                emit_decision_propagation_artifacts(
+                    &superseded.propagation,
+                    args.emit_follow_up_queue.as_deref(),
+                    args.emit_escalations.as_deref(),
+                )?;
                 if args.json {
                     println!("{}", serde_json::to_string_pretty(&superseded)?);
                 } else {
                     println!(
-                        "superseded decision {} (previous={}, new={}, stale_citations={}, follow_ups={}, escalations={})",
+                        "superseded decision {} (previous={}, new={}, stale_citations={}, follow_ups={}, escalations={}{})",
                         superseded.outcome.question_key,
                         superseded
                             .outcome
@@ -8355,8 +8411,55 @@ impl DecisionCommand {
                         superseded.propagation.invalidation.total_stale_citations,
                         superseded.propagation.follow_up_candidates.len(),
                         superseded.propagation.escalation_proposals.len(),
+                        if superseded.propagation.truncated {
+                            ", truncated"
+                        } else {
+                            ""
+                        },
                     );
                     for path in &superseded.propagation.invalidation.target_paths {
+                        println!("  invalidated: {path}");
+                    }
+                }
+                Ok(())
+            }
+            DecisionSubcommand::Invalidations(args) => {
+                let Some(store) = DecisionStore::open_existing(&args.repo)? else {
+                    bail!(
+                        "no authenticated DecisionStore exists in repository for question '{}'",
+                        args.question_key
+                    );
+                };
+                let propagation = store.recompute_invalidation_for_question(
+                    &args.question_key,
+                    supervise::AgentRole::Supervisor,
+                )?;
+                emit_decision_propagation_artifacts(
+                    &propagation,
+                    args.emit_follow_up_queue.as_deref(),
+                    args.emit_escalations.as_deref(),
+                )?;
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&propagation)?);
+                } else {
+                    println!(
+                        "decision invalidations {} (current={}, stale_citations={}, follow_ups={}, escalations={}{})",
+                        propagation.invalidation.question_key,
+                        propagation
+                            .invalidation
+                            .new_resolution
+                            .as_deref()
+                            .unwrap_or("<none>"),
+                        propagation.invalidation.total_stale_citations,
+                        propagation.follow_up_candidates.len(),
+                        propagation.escalation_proposals.len(),
+                        if propagation.truncated {
+                            ", truncated"
+                        } else {
+                            ""
+                        },
+                    );
+                    for path in &propagation.invalidation.target_paths {
                         println!("  invalidated: {path}");
                     }
                 }
@@ -8368,7 +8471,7 @@ impl DecisionCommand {
 
 #[derive(Debug, Subcommand)]
 enum DecisionSubcommand {
-    /// Statically verify source-code MARS_DECISION_REF(question_key=resolution) citations.
+    /// Statically verify source-code `MARS_DECISION_REF(question_key=resolution)` citations.
     Verify(DecisionVerifyArgs),
     /// Inspect existing authenticated design-decision claims and records without creating state.
     Status(DecisionStatusArgs),
@@ -8376,8 +8479,12 @@ enum DecisionSubcommand {
     Claim(DecisionClaimArgs),
     /// Resolve an open design decision and emit downstream invalidation targets for stale citations.
     Resolve(DecisionResolveArgs),
+    /// Reconcile an existing design decision to a new resolution and emit downstream invalidation targets.
+    Reconcile(DecisionReconcileArgs),
     /// Supersede or reconcile an existing design decision and emit downstream invalidation targets.
     Supersede(DecisionSupersedeArgs),
+    /// Recompute downstream invalidation targets, follow-ups, and escalations without mutating state.
+    Invalidations(DecisionInvalidationsArgs),
 }
 
 #[derive(Debug, Args)]
@@ -8445,6 +8552,46 @@ struct DecisionResolveArgs {
     /// Topic scope key. Repeat for multiple topics.
     #[arg(long = "topic")]
     topics: Vec<String>,
+    /// Optional JSON output path to persist bounded FollowUp candidates.
+    #[arg(long = "emit-follow-up-queue")]
+    emit_follow_up_queue: Option<PathBuf>,
+    /// Optional JSON output path to persist RunEscalationLedger records.
+    #[arg(long = "emit-escalations")]
+    emit_escalations: Option<PathBuf>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DecisionReconcileArgs {
+    /// Repository path.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Stable question key to reconcile.
+    #[arg(long = "question-key")]
+    question_key: String,
+    /// Assignment identifier performing the reconciliation.
+    #[arg(long)]
+    assignment: String,
+    /// New authoritative resolution string.
+    #[arg(long)]
+    resolution: String,
+    /// Optional replacement module scope key. Omit all scope flags to preserve the active scope.
+    #[arg(long = "module")]
+    modules: Vec<String>,
+    /// Optional replacement symbol scope key. Omit all scope flags to preserve the active scope.
+    #[arg(long = "symbol")]
+    symbols: Vec<String>,
+    /// Optional replacement topic scope key. Omit all scope flags to preserve the active scope.
+    #[arg(long = "topic")]
+    topics: Vec<String>,
+    /// Optional JSON output path to persist bounded FollowUp candidates.
+    #[arg(long = "emit-follow-up-queue")]
+    emit_follow_up_queue: Option<PathBuf>,
+    /// Optional JSON output path to persist RunEscalationLedger records.
+    #[arg(long = "emit-escalations")]
+    emit_escalations: Option<PathBuf>,
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
@@ -8464,15 +8611,40 @@ struct DecisionSupersedeArgs {
     /// Optional replacement resolution. When omitted, the decision is marked superseded.
     #[arg(long)]
     resolution: Option<String>,
-    /// Module scope key for the replacement record. Repeat for multiple modules.
+    /// Module scope key for the replacement record. Omit all scope flags to preserve the active scope.
     #[arg(long = "module")]
     modules: Vec<String>,
-    /// Symbol scope key for the replacement record. Repeat for multiple symbols.
+    /// Symbol scope key for the replacement record. Omit all scope flags to preserve the active scope.
     #[arg(long = "symbol")]
     symbols: Vec<String>,
-    /// Topic scope key for the replacement record. Repeat for multiple topics.
+    /// Topic scope key for the replacement record. Omit all scope flags to preserve the active scope.
     #[arg(long = "topic")]
     topics: Vec<String>,
+    /// Optional JSON output path to persist bounded FollowUp candidates.
+    #[arg(long = "emit-follow-up-queue")]
+    emit_follow_up_queue: Option<PathBuf>,
+    /// Optional JSON output path to persist RunEscalationLedger records.
+    #[arg(long = "emit-escalations")]
+    emit_escalations: Option<PathBuf>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DecisionInvalidationsArgs {
+    /// Repository path.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Stable question key whose downstream invalidations should be recomputed.
+    #[arg(long = "question-key")]
+    question_key: String,
+    /// Optional JSON output path to persist bounded FollowUp candidates.
+    #[arg(long = "emit-follow-up-queue")]
+    emit_follow_up_queue: Option<PathBuf>,
+    /// Optional JSON output path to persist RunEscalationLedger records.
+    #[arg(long = "emit-escalations")]
+    emit_escalations: Option<PathBuf>,
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
@@ -8488,6 +8660,116 @@ fn build_cli_decision_scope(
         topics.push(question_key.to_string());
     }
     DecisionScope::new(modules, symbols, topics).map_err(Into::into)
+}
+
+fn build_optional_cli_decision_scope(
+    modules: Vec<String>,
+    symbols: Vec<String>,
+    topics: Vec<String>,
+) -> Result<Option<DecisionScope>> {
+    if modules.is_empty() && symbols.is_empty() && topics.is_empty() {
+        return Ok(None);
+    }
+    DecisionScope::new(modules, symbols, topics)
+        .map(Some)
+        .map_err(Into::into)
+}
+
+fn emit_decision_propagation_artifacts(
+    propagation: &DecisionPropagationReport,
+    follow_up_path: Option<&Path>,
+    escalations_path: Option<&Path>,
+) -> Result<()> {
+    if let Some(path) = follow_up_path {
+        let payload = serde_json::json!({
+            "version": 1,
+            "question_key": propagation.invalidation.question_key,
+            "previous_resolution": propagation.invalidation.previous_resolution,
+            "new_resolution": propagation.invalidation.new_resolution,
+            "deciding_assignment": propagation.invalidation.deciding_assignment,
+            "truncated": propagation.invalidation.truncated || propagation.follow_up_candidates_truncated,
+            "follow_up_candidates": propagation.follow_up_candidates,
+        });
+        write_json_artifact_no_symlink(path, &payload)?;
+    }
+    if let Some(path) = escalations_path {
+        let mut ledger = supervise::escalation::RunEscalationLedger::new();
+        let ingested_proposal_ids = ledger.ingest_decision_invalidation(
+            &propagation.invalidation,
+            supervise::AgentRole::Supervisor,
+        )?;
+        let payload = serde_json::json!({
+            "version": 1,
+            "question_key": propagation.invalidation.question_key,
+            "previous_resolution": propagation.invalidation.previous_resolution,
+            "new_resolution": propagation.invalidation.new_resolution,
+            "deciding_assignment": propagation.invalidation.deciding_assignment,
+            "truncated": propagation.invalidation.truncated || propagation.escalation_proposals_truncated,
+            "ingested_proposal_ids": ingested_proposal_ids,
+            "escalation_records": ledger.records(),
+        });
+        write_json_artifact_no_symlink(path, &payload)?;
+    }
+    Ok(())
+}
+
+fn write_json_artifact_no_symlink(path: &Path, value: &impl Serialize) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            bail!(
+                "refusing to write decision propagation artifact to symlink or directory '{}'",
+                path.display()
+            );
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(meta) = std::fs::symlink_metadata(parent) {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing to write decision propagation artifact through symlinked parent '{}'",
+                        parent.display()
+                    );
+                }
+            } else {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "failed to create parent directory for decision propagation artifact '{}'",
+                        path.display()
+                    )
+                })?;
+            }
+        }
+    }
+    let encoded = serde_json::to_string_pretty(value)
+        .context("failed to serialize decision propagation artifact as JSON")?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path).with_context(|| {
+        format!(
+            "failed to open decision propagation artifact '{}' for writing",
+            path.display()
+        )
+    })?;
+    use std::io::Write as _;
+    file.write_all(encoded.as_bytes()).with_context(|| {
+        format!(
+            "failed to write decision propagation artifact '{}'",
+            path.display()
+        )
+    })?;
+    file.write_all(b"\n").with_context(|| {
+        format!(
+            "failed to finish writing decision propagation artifact '{}'",
+            path.display()
+        )
+    })?;
+    Ok(())
 }
 
 fn execute_decision_verify(

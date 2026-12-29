@@ -156,8 +156,18 @@ impl DecisionFollowUpCandidate {
 pub fn decision_invalidation_follow_up_candidates(
     report: &DecisionInvalidationReport,
 ) -> Result<Vec<DecisionFollowUpCandidate>> {
+    Ok(decision_invalidation_follow_up_candidates_with_truncation(report)?.0)
+}
+
+/// Converts a [`DecisionInvalidationReport`] into bounded, deterministic
+/// [`DecisionFollowUpCandidate`] records together with a `truncated` flag that
+/// is `true` whenever input truncation, the [`MAX_DECISION_FOLLOW_UP_CANDIDATES`]
+/// cap, or the per-candidate stale-site cap drops items.
+pub fn decision_invalidation_follow_up_candidates_with_truncation(
+    report: &DecisionInvalidationReport,
+) -> Result<(Vec<DecisionFollowUpCandidate>, bool)> {
     if report.targets.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), report.truncated));
     }
     let _ = DecisionRef::new(&report.question_key)
         .context("decision invalidation report carries an invalid question_key")?;
@@ -188,11 +198,13 @@ pub fn decision_invalidation_follow_up_candidates(
     }
 
     let mut candidates = Vec::new();
+    let mut truncated = report.truncated;
     for (_group, mut paths) in grouped_paths {
         paths.sort();
         paths.dedup();
         for chunk in paths.chunks(MAX_DECISION_FOLLOW_UP_PATHS_PER_CANDIDATE) {
             if candidates.len() >= MAX_DECISION_FOLLOW_UP_CANDIDATES {
+                truncated = true;
                 break;
             }
             let mut hash_inputs: Vec<&[u8]> = vec![
@@ -231,6 +243,7 @@ pub fn decision_invalidation_follow_up_candidates(
                 if let Some(sites) = sites_by_path.get(path_str) {
                     for site in sites {
                         if stale_sites.len() >= MAX_DECISION_FOLLOW_UP_SITES_PER_CANDIDATE {
+                            truncated = true;
                             break;
                         }
                         stale_sites.push(site.clone());
@@ -267,12 +280,9 @@ pub fn decision_invalidation_follow_up_candidates(
             candidate.validate()?;
             candidates.push(candidate);
         }
-        if candidates.len() >= MAX_DECISION_FOLLOW_UP_CANDIDATES {
-            break;
-        }
     }
 
-    Ok(candidates)
+    Ok((candidates, truncated))
 }
 
 fn decision_invalidation_group_key(path: &Path) -> String {
@@ -8535,9 +8545,16 @@ mod tests {
             "planner-reconcile",
             &many,
         );
-        let bounded = decision_invalidation_follow_up_candidates(&big_report)
-            .expect("bounded follow-up candidates");
+        let (bounded, truncated) =
+            decision_invalidation_follow_up_candidates_with_truncation(&big_report)
+                .expect("bounded follow-up candidates");
         assert_eq!(bounded.len(), MAX_DECISION_FOLLOW_UP_CANDIDATES);
+        assert!(truncated, "truncation above 16 candidates must be signaled");
+        assert!(
+            !decision_invalidation_follow_up_candidates_with_truncation(&report)
+                .expect("small report")
+                .1
+        );
     }
 
     #[test]

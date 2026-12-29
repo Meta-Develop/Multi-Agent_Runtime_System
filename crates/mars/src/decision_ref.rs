@@ -13,24 +13,37 @@ use crate::{
         DecisionRegistry, MAX_DECISION_QUESTION_KEY_BYTES, MAX_DECISION_RESOLUTION_BYTES,
     },
     decision_store::DecisionStore,
-    safe_state::BoundedRegularReader,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(any(not(unix), test))]
+use std::fs;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    ffi::{OsStr, OsString},
+    fs::File,
+    io::{BufRead, BufReader},
     path::{Component, Path, PathBuf},
+};
+#[cfg(unix)]
+use std::{
+    ffi::CString,
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        io::{AsRawFd, FromRawFd, RawFd},
+    },
 };
 use thiserror::Error;
 
 /// Canonical source comment citation marker.
 pub const SOURCE_CITATION_MARKER: &str = "MARS_DECISION_REF";
-/// Maximum byte length of one scanned source file (1 MiB).
-pub const MAX_SOURCE_CITATION_FILE_BYTES: u64 = 1024 * 1024;
-/// Maximum total bytes read across one repository citation scan (32 MiB).
-pub const MAX_SOURCE_CITATION_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum byte length of one scanned source line (64 KiB).
+pub const MAX_SOURCE_CITATION_LINE_BYTES: usize = 64 * 1024;
+/// Maximum byte length of one scanned text source file (16 MiB).
+pub const MAX_SOURCE_CITATION_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum total text bytes read across one repository citation scan (256 MiB).
+pub const MAX_SOURCE_CITATION_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum number of source files read in one citation scan.
-pub const MAX_SOURCE_CITATION_FILES: usize = 8_192;
+pub const MAX_SOURCE_CITATION_FILES: usize = 32_768;
 /// Maximum number of parsed citations collected in one scan.
 pub const MAX_SOURCE_CITATIONS: usize = 4_096;
 /// Maximum directory traversal depth during a bounded no-follow scan.
@@ -40,23 +53,39 @@ pub const MAX_DECISION_INVALIDATION_SITES: usize = 512;
 /// Maximum grouped target paths retained in one invalidation report.
 pub const MAX_DECISION_INVALIDATION_TARGET_PATHS: usize = 128;
 
-const IGNORED_SOURCE_DIRS: &[&str] = &[
+/// Directories always skipped during working-tree walks or path filters at any depth.
+const ALWAYS_IGNORED_SOURCE_DIRS: &[&str] = &[
     ".git",
     ".maco",
     ".mars",
     ".agents",
     ".worktrees",
-    "target",
     "node_modules",
     "__pycache__",
     ".venv",
-    "venv",
     ".tox",
     ".mypy_cache",
     ".pytest_cache",
     ".next",
-    ".cache",
 ];
+
+/// Directories skipped only at repository root during working-tree walks or
+/// path filters so legitimate nested paths such as `src/target/` remain scanned.
+const ROOT_ONLY_IGNORED_SOURCE_DIRS: &[&str] = &["target", "venv", ".cache"];
+
+/// Internal VCS/control directories skipped even if present in a Git index.
+const TRACKED_INTERNAL_IGNORED_DIRS: &[&str] = &[".git", ".maco", ".mars", ".agents", ".worktrees"];
+
+/// Policy controlling how explicit `paths_filter` entries are validated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanFilterPolicy {
+    /// Strict CLI/operator mode: every explicit filter path must exist, must
+    /// not target an ignored directory, and must not name or traverse a symlink.
+    Strict,
+    /// Post-work candidate diff mode: deleted (`NotFound`) paths, symlinks,
+    /// and ignored entries from a diff are skipped without following links.
+    AllowDeleted,
+}
 
 /// Checked citation of one resolved [`DecisionRecord`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,7 +407,6 @@ pub struct SourceCitationScanSummary {
     pub scanned_bytes: u64,
     pub skipped_symlinks: usize,
     pub skipped_binary_files: usize,
-    pub skipped_oversized_files: usize,
     pub skipped_ignored_entries: usize,
 }
 
@@ -467,20 +495,26 @@ pub struct DecisionInvalidationReport {
 }
 
 /// Scans source files under `repo_path` without following symlinks and within
-/// MARS's per-file and total byte/file bounds.
+/// MARS's streaming per-line, per-file, and total byte/file bounds.
+///
+/// Explicit `paths_filter` entries are validated strictly (missing, ignored, or
+/// symlinked targets fail closed). Use [`scan_source_decision_citations_with_policy`]
+/// with [`ScanFilterPolicy::AllowDeleted`] for post-work diff verification.
 pub fn scan_source_decision_citations(
     repo_path: impl AsRef<Path>,
     paths_filter: Option<&[PathBuf]>,
 ) -> Result<SourceCitationScanReport> {
+    scan_source_decision_citations_with_policy(repo_path, paths_filter, ScanFilterPolicy::Strict)
+}
+
+/// Scans source files under `repo_path` using the requested [`ScanFilterPolicy`].
+pub fn scan_source_decision_citations_with_policy(
+    repo_path: impl AsRef<Path>,
+    paths_filter: Option<&[PathBuf]>,
+    filter_policy: ScanFilterPolicy,
+) -> Result<SourceCitationScanReport> {
     let root = repo_path.as_ref();
-    let root_meta = fs::symlink_metadata(root).map_err(|_| DecisionRefError::SourceScanFailed {
-        message: "repository scan root is not reachable".to_string(),
-    })?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return Err(DecisionRefError::SourceScanFailed {
-            message: "repository scan root must be a real directory, not a symlink".to_string(),
-        });
-    }
+    let root_dir = open_root_dir_no_follow(root)?;
 
     let mut report = SourceCitationScanReport::default();
     let mut visited_files = BTreeSet::new();
@@ -488,48 +522,88 @@ pub fn scan_source_decision_citations(
     match paths_filter {
         Some(paths) => {
             for raw_path in paths {
-                let Some(rel_path) = normalize_scan_filter_path(raw_path)? else {
-                    report.summary.skipped_ignored_entries =
-                        report.summary.skipped_ignored_entries.saturating_add(1);
-                    continue;
+                let normalized = match normalize_scan_filter_path_checked(raw_path)? {
+                    NormalizedFilterPath::Active(rel_path) => rel_path,
+                    NormalizedFilterPath::Ignored(rel_path) => match filter_policy {
+                        ScanFilterPolicy::Strict => {
+                            return Err(DecisionRefError::InvalidScanPath {
+                                path: format_repo_rel_path(&rel_path),
+                            });
+                        }
+                        ScanFilterPolicy::AllowDeleted => {
+                            report.summary.skipped_ignored_entries =
+                                report.summary.skipped_ignored_entries.saturating_add(1);
+                            continue;
+                        }
+                    },
                 };
-                if rel_path.as_os_str().is_empty() {
-                    walk_source_directory(root, Path::new(""), 0, &mut visited_files, &mut report)?;
+                if normalized.as_os_str().is_empty() {
+                    scan_repository_root(&root_dir, root, &mut visited_files, &mut report)?;
                     continue;
                 }
-                let full_path = root.join(&rel_path);
-                let metadata = match fs::symlink_metadata(&full_path) {
-                    Ok(meta) => meta,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => {
+                match open_relative_entry_no_follow(&root_dir, root, &normalized) {
+                    Ok(OpenedRelativeEntry::Directory(dir)) => {
+                        let initial_depth = normalized.components().count();
+                        walk_source_directory_no_follow(
+                            &dir,
+                            root,
+                            &normalized,
+                            initial_depth,
+                            &mut visited_files,
+                            &mut report,
+                        )?;
+                    }
+                    Ok(OpenedRelativeEntry::File(file)) => {
+                        scan_opened_source_file(
+                            file,
+                            &normalized,
+                            &mut visited_files,
+                            &mut report,
+                        )?;
+                    }
+                    Err(RelativeOpenError::NotFound) => match filter_policy {
+                        ScanFilterPolicy::Strict => {
+                            return Err(DecisionRefError::InvalidScanPath {
+                                path: format_repo_rel_path(&normalized),
+                            });
+                        }
+                        ScanFilterPolicy::AllowDeleted => continue,
+                    },
+                    Err(RelativeOpenError::Symlink) => match filter_policy {
+                        ScanFilterPolicy::Strict => {
+                            return Err(DecisionRefError::InvalidScanPath {
+                                path: format_repo_rel_path(&normalized),
+                            });
+                        }
+                        ScanFilterPolicy::AllowDeleted => {
+                            report.summary.skipped_symlinks =
+                                report.summary.skipped_symlinks.saturating_add(1);
+                            continue;
+                        }
+                    },
+                    Err(RelativeOpenError::NotDirectory)
+                    | Err(RelativeOpenError::UnsupportedEntryType)
+                    | Err(RelativeOpenError::InvalidComponent) => match filter_policy {
+                        ScanFilterPolicy::Strict => {
+                            return Err(DecisionRefError::InvalidScanPath {
+                                path: format_repo_rel_path(&normalized),
+                            });
+                        }
+                        ScanFilterPolicy::AllowDeleted => continue,
+                    },
+                    Err(RelativeOpenError::Io) => {
                         return Err(DecisionRefError::SourceScanFailed {
                             message: format!(
                                 "failed to inspect repository-relative path '{}'",
-                                format_repo_rel_path(&rel_path)
+                                format_repo_rel_path(&normalized)
                             ),
                         });
                     }
-                };
-                if metadata.file_type().is_symlink() {
-                    report.summary.skipped_symlinks =
-                        report.summary.skipped_symlinks.saturating_add(1);
-                    continue;
-                }
-                if metadata.is_dir() {
-                    walk_source_directory(root, &rel_path, 0, &mut visited_files, &mut report)?;
-                } else if metadata.is_file() {
-                    scan_single_source_file(
-                        root,
-                        &rel_path,
-                        &metadata,
-                        &mut visited_files,
-                        &mut report,
-                    )?;
                 }
             }
         }
         None => {
-            walk_source_directory(root, Path::new(""), 0, &mut visited_files, &mut report)?;
+            scan_repository_root(&root_dir, root, &mut visited_files, &mut report)?;
         }
     }
 
@@ -538,25 +612,37 @@ pub fn scan_source_decision_citations(
     Ok(report)
 }
 
-/// Scans tracked regular files listed in the repository's Git index using
-/// bounded, no-follow worktree reads.
-pub fn scan_tracked_source_decision_citations(
-    repo_path: impl AsRef<Path>,
-) -> Result<SourceCitationScanReport> {
-    let repository = crate::git_repository::discover(repo_path.as_ref()).map_err(|_| {
-        DecisionRefError::SourceScanFailed {
-            message: "failed to discover Git repository for tracked citation scan".to_string(),
+fn scan_repository_root(
+    root_dir: &OpenedDirHandle,
+    root_path: &Path,
+    visited_files: &mut BTreeSet<String>,
+    report: &mut SourceCitationScanReport,
+) -> Result<()> {
+    if let Ok(repository) = git2::Repository::open(root_path) {
+        if repository.workdir().is_some() {
+            if let Ok(index) = repository.index() {
+                if !index.is_empty() {
+                    return scan_git_index_files(
+                        root_dir,
+                        root_path,
+                        &index,
+                        visited_files,
+                        report,
+                    );
+                }
+            }
         }
-    })?;
-    let Some(workdir) = repository.workdir() else {
-        return Ok(SourceCitationScanReport::default());
-    };
-    let index = repository
-        .index()
-        .map_err(|_| DecisionRefError::SourceScanFailed {
-            message: "failed to open Git index for tracked citation scan".to_string(),
-        })?;
+    }
+    walk_source_directory_no_follow(root_dir, root_path, Path::new(""), 0, visited_files, report)
+}
 
+fn scan_git_index_files(
+    root_dir: &OpenedDirHandle,
+    root_path: &Path,
+    index: &git2::Index,
+    visited_files: &mut BTreeSet<String>,
+    report: &mut SourceCitationScanReport,
+) -> Result<()> {
     let mut tracked_paths = BTreeSet::new();
     for entry in index.iter() {
         // Only scan regular file mode entries (0o100644 / 0o100755); skip symlinks and gitlinks.
@@ -569,19 +655,28 @@ pub fn scan_tracked_source_decision_citations(
         tracked_paths.insert(PathBuf::from(path_str));
     }
 
-    let mut report = SourceCitationScanReport::default();
-    let mut visited_files = BTreeSet::new();
     for raw_path in tracked_paths {
-        let Some(rel_path) = normalize_scan_filter_path(&raw_path)? else {
+        let Some(rel_path) = normalize_tracked_index_path(&raw_path)? else {
             report.summary.skipped_ignored_entries =
                 report.summary.skipped_ignored_entries.saturating_add(1);
             continue;
         };
-        let full_path = workdir.join(&rel_path);
-        let metadata = match fs::symlink_metadata(&full_path) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {
+        if rel_path.as_os_str().is_empty() {
+            continue;
+        }
+        match open_relative_entry_no_follow(root_dir, root_path, &rel_path) {
+            Ok(OpenedRelativeEntry::File(file)) => {
+                scan_opened_source_file(file, &rel_path, visited_files, report)?;
+            }
+            Ok(OpenedRelativeEntry::Directory(_))
+            | Err(RelativeOpenError::NotFound)
+            | Err(RelativeOpenError::NotDirectory)
+            | Err(RelativeOpenError::UnsupportedEntryType) => continue,
+            Err(RelativeOpenError::Symlink) => {
+                report.summary.skipped_symlinks = report.summary.skipped_symlinks.saturating_add(1);
+                continue;
+            }
+            Err(RelativeOpenError::InvalidComponent) | Err(RelativeOpenError::Io) => {
                 return Err(DecisionRefError::SourceScanFailed {
                     message: format!(
                         "failed to inspect tracked path '{}'",
@@ -589,21 +684,35 @@ pub fn scan_tracked_source_decision_citations(
                     ),
                 });
             }
-        };
-        if metadata.file_type().is_symlink() {
-            report.summary.skipped_symlinks = report.summary.skipped_symlinks.saturating_add(1);
-            continue;
-        }
-        if metadata.is_file() {
-            scan_single_source_file(
-                workdir,
-                &rel_path,
-                &metadata,
-                &mut visited_files,
-                &mut report,
-            )?;
         }
     }
+
+    Ok(())
+}
+
+/// Scans tracked regular files listed in the repository's Git index using
+/// bounded, no-follow streaming worktree reads.
+pub fn scan_tracked_source_decision_citations(
+    repo_path: impl AsRef<Path>,
+) -> Result<SourceCitationScanReport> {
+    let repository = crate::git_repository::discover(repo_path.as_ref()).map_err(|_| {
+        DecisionRefError::SourceScanFailed {
+            message: "failed to discover Git repository for tracked citation scan".to_string(),
+        }
+    })?;
+    let Some(workdir) = repository.workdir() else {
+        return Ok(SourceCitationScanReport::default());
+    };
+    let root_dir = open_root_dir_no_follow(workdir)?;
+    let index = repository
+        .index()
+        .map_err(|_| DecisionRefError::SourceScanFailed {
+            message: "failed to open Git index for tracked citation scan".to_string(),
+        })?;
+
+    let mut report = SourceCitationScanReport::default();
+    let mut visited_files = BTreeSet::new();
+    scan_git_index_files(&root_dir, workdir, &index, &mut visited_files, &mut report)?;
 
     report.citations.sort();
     report.malformed.sort();
@@ -616,7 +725,7 @@ pub fn scan_tracked_source_decision_citations(
 ///
 /// Zero citations in a repository without a store returns a clean passing report
 /// without creating a store. Missing store state when citations exist fails
-/// closed.
+/// closed. Explicit `paths_filter` entries are checked strictly.
 pub fn verify_source_decision_citations(
     repo_path: impl AsRef<Path>,
     paths_filter: Option<&[PathBuf]>,
@@ -625,6 +734,7 @@ pub fn verify_source_decision_citations(
         repo_path.as_ref(),
         repo_path.as_ref(),
         paths_filter,
+        ScanFilterPolicy::Strict,
     )
 }
 
@@ -634,8 +744,10 @@ pub fn verify_source_decision_citations_in_worktree(
     worktree_path: impl AsRef<Path>,
     store_repo_path: impl AsRef<Path>,
     paths_filter: Option<&[PathBuf]>,
+    filter_policy: ScanFilterPolicy,
 ) -> Result<SourceCitationVerificationReport> {
-    let scan = scan_source_decision_citations(worktree_path, paths_filter)?;
+    let scan =
+        scan_source_decision_citations_with_policy(worktree_path, paths_filter, filter_policy)?;
     if scan.citations.is_empty() && scan.malformed.is_empty() {
         return Ok(SourceCitationVerificationReport {
             verified: true,
@@ -947,90 +1059,152 @@ pub fn parse_source_decision_citations_in_str(
 ) -> (Vec<SourceDecisionCitation>, Vec<MalformedSourceCitation>) {
     let mut citations = Vec::new();
     let mut malformed = Vec::new();
+    let mut lexer = FileCitationLexer::new(repo_relative_path);
 
-    if is_markdown_path(repo_relative_path) {
-        scan_markdown_comments(repo_relative_path, content, &mut citations, &mut malformed);
-        return (citations, malformed);
-    }
-
-    let is_rust = is_rust_path(repo_relative_path);
-    let mut state = LineLexerState::Normal;
     for (line_idx, raw_line) in content.lines().enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let line_number = line_idx.saturating_add(1);
-        let segments = extract_comment_segments(line, is_rust, &mut state);
-        for segment in segments {
-            extract_citations_from_comment(
-                repo_relative_path,
-                line_number,
-                segment.text,
-                segment.col_start_1based,
-                segment.skip_backticks,
-                &mut citations,
-                &mut malformed,
-            );
-        }
+        lexer.scan_line(
+            repo_relative_path,
+            line_number,
+            line,
+            &mut citations,
+            &mut malformed,
+        );
     }
 
     (citations, malformed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceLanguage {
+    Markdown,
+    Rust,
+    JsTs,
+    Python,
+    CStyle,
+    HtmlXml,
+    Yaml,
+    HashConfig,
+    DashComment,
+    Generic,
+}
+
+impl SourceLanguage {
+    fn from_path(path: &str) -> Self {
+        let lower = path.to_ascii_lowercase();
+        let file_name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+        if matches!(
+            file_name,
+            "dockerfile" | "makefile" | "gnumakefile" | "justfile" | "cmakelists.txt"
+        ) {
+            return Self::HashConfig;
+        }
+        let ext = file_name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+        match ext {
+            "md" | "markdown" => Self::Markdown,
+            "rs" => Self::Rust,
+            "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" => Self::JsTs,
+            "py" | "pyi" | "pyw" => Self::Python,
+            "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "go" | "java" | "kt" | "kts"
+            | "swift" | "cs" | "scala" | "zig" | "dart" | "proto" | "css" | "scss" | "less"
+            | "jsonc" => Self::CStyle,
+            "html" | "htm" | "xml" | "svg" | "xhtml" | "vue" | "svelte" => Self::HtmlXml,
+            "yaml" | "yml" => Self::Yaml,
+            "toml" | "sh" | "bash" | "zsh" | "fish" | "rb" | "pl" | "pm" | "r" | "nix" | "mk"
+            | "cmake" | "tf" | "hcl" | "ini" | "cfg" | "conf" | "env" | "dockerfile" => {
+                Self::HashConfig
+            }
+            "sql" | "lua" | "hs" | "lhs" => Self::DashComment,
+            _ => Self::Generic,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineLexerState {
     Normal,
-    CBlockComment,
+    BlockComment { depth: usize, skip_backticks: bool },
     HtmlBlockComment,
+    HaskellBlockComment { depth: usize },
+    RustDoubleString,
     RustRawString { hashes: usize },
+    JsTemplateLiteral,
+    RawBacktickString,
+    PythonTripleString { quote: u8 },
 }
 
-struct CommentSegment<'a> {
-    text: &'a str,
-    col_start_1based: usize,
-    skip_backticks: bool,
+struct FileCitationLexer {
+    language: SourceLanguage,
+    state: LineLexerState,
+    markdown_fence: Option<(u8, usize)>,
+    markdown_in_html_comment: bool,
 }
 
-fn is_markdown_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".md") || lower.ends_with(".markdown")
-}
+impl FileCitationLexer {
+    fn new(path: &str) -> Self {
+        Self {
+            language: SourceLanguage::from_path(path),
+            state: LineLexerState::Normal,
+            markdown_fence: None,
+            markdown_in_html_comment: false,
+        }
+    }
 
-fn is_rust_path(path: &str) -> bool {
-    path.to_ascii_lowercase().ends_with(".rs")
-}
+    fn scan_line(
+        &mut self,
+        path: &str,
+        line_number: usize,
+        line: &str,
+        citations: &mut Vec<SourceDecisionCitation>,
+        malformed: &mut Vec<MalformedSourceCitation>,
+    ) {
+        if self.language == SourceLanguage::Markdown {
+            self.scan_markdown_line(path, line_number, line, citations, malformed);
+            return;
+        }
+        let segments = extract_comment_segments(line, self.language, &mut self.state);
+        for segment in segments {
+            extract_citations_from_comment(
+                path,
+                line_number,
+                segment.text,
+                segment.col_start_1based,
+                segment.skip_backticks,
+                citations,
+                malformed,
+            );
+        }
+    }
 
-fn scan_markdown_comments(
-    path: &str,
-    content: &str,
-    citations: &mut Vec<SourceDecisionCitation>,
-    malformed: &mut Vec<MalformedSourceCitation>,
-) {
-    let mut active_fence: Option<(u8, usize)> = None;
-    let mut in_html_comment = false;
-
-    for (line_idx, raw_line) in content.lines().enumerate() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let line_number = line_idx.saturating_add(1);
-
-        if !in_html_comment {
+    fn scan_markdown_line(
+        &mut self,
+        path: &str,
+        line_number: usize,
+        line: &str,
+        citations: &mut Vec<SourceDecisionCitation>,
+        malformed: &mut Vec<MalformedSourceCitation>,
+    ) {
+        if !self.markdown_in_html_comment {
             if let Some((fence_char, fence_len)) = parse_markdown_fence(line) {
-                match active_fence {
+                match self.markdown_fence {
                     None => {
-                        active_fence = Some((fence_char, fence_len));
-                        continue;
+                        self.markdown_fence = Some((fence_char, fence_len));
+                        return;
                     }
                     Some((open_char, open_len))
                         if open_char == fence_char
                             && fence_len >= open_len
                             && line.trim().bytes().all(|byte| byte == fence_char) =>
                     {
-                        active_fence = None;
-                        continue;
+                        self.markdown_fence = None;
+                        return;
                     }
-                    Some(_) => continue,
+                    Some(_) => return,
                 }
             }
-            if active_fence.is_some() {
-                continue;
+            if self.markdown_fence.is_some() {
+                return;
             }
         }
 
@@ -1039,7 +1213,7 @@ fn scan_markdown_comments(
             let Some(rest) = line.get(cursor..) else {
                 break;
             };
-            if in_html_comment {
+            if self.markdown_in_html_comment {
                 if let Some(end_offset) = rest.find("-->") {
                     if let Some(seg) = rest.get(..end_offset) {
                         extract_citations_from_comment(
@@ -1053,7 +1227,7 @@ fn scan_markdown_comments(
                         );
                     }
                     cursor = cursor.saturating_add(end_offset).saturating_add(3);
-                    in_html_comment = false;
+                    self.markdown_in_html_comment = false;
                 } else {
                     extract_citations_from_comment(
                         path,
@@ -1068,12 +1242,18 @@ fn scan_markdown_comments(
                 }
             } else if let Some(start_offset) = rest.find("<!--") {
                 cursor = cursor.saturating_add(start_offset).saturating_add(4);
-                in_html_comment = true;
+                self.markdown_in_html_comment = true;
             } else {
                 break;
             }
         }
     }
+}
+
+struct CommentSegment<'a> {
+    text: &'a str,
+    col_start_1based: usize,
+    skip_backticks: bool,
 }
 
 fn parse_markdown_fence(line: &str) -> Option<(u8, usize)> {
@@ -1088,7 +1268,7 @@ fn parse_markdown_fence(line: &str) -> Option<(u8, usize)> {
 
 fn extract_comment_segments<'a>(
     line: &'a str,
-    is_rust: bool,
+    language: SourceLanguage,
     state: &mut LineLexerState,
 ) -> Vec<CommentSegment<'a>> {
     let mut segments = Vec::new();
@@ -1097,6 +1277,32 @@ fn extract_comment_segments<'a>(
 
     while i < bytes.len() {
         match *state {
+            LineLexerState::RustDoubleString => {
+                let mut closed = false;
+                while i < bytes.len() {
+                    match bytes.get(i) {
+                        Some(&b'\\') => {
+                            if i.saturating_add(1) < bytes.len() {
+                                i = i.saturating_add(2);
+                            } else {
+                                i = bytes.len();
+                            }
+                        }
+                        Some(&b'"') => {
+                            i = i.saturating_add(1);
+                            *state = LineLexerState::Normal;
+                            closed = true;
+                            break;
+                        }
+                        _ => {
+                            i = i.saturating_add(1);
+                        }
+                    }
+                }
+                if !closed {
+                    break;
+                }
+            }
             LineLexerState::RustRawString { hashes } => {
                 if let Some(end_idx) = find_rust_raw_string_end(bytes, i, hashes) {
                     *state = LineLexerState::Normal;
@@ -1105,26 +1311,180 @@ fn extract_comment_segments<'a>(
                     break;
                 }
             }
-            LineLexerState::CBlockComment => {
-                let Some(rest) = line.get(i..) else {
+            LineLexerState::JsTemplateLiteral => {
+                let mut closed = false;
+                while i < bytes.len() {
+                    match bytes.get(i) {
+                        Some(&b'\\') => {
+                            i = i.saturating_add(2);
+                        }
+                        Some(&b'`') => {
+                            i = i.saturating_add(1);
+                            *state = LineLexerState::Normal;
+                            closed = true;
+                            break;
+                        }
+                        _ => {
+                            i = i.saturating_add(1);
+                        }
+                    }
+                }
+                if !closed {
                     break;
-                };
-                if let Some(end_offset) = rest.find("*/") {
-                    if let Some(seg) = rest.get(..end_offset) {
+                }
+            }
+            LineLexerState::RawBacktickString => {
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes.get(i) == Some(&b'`') {
+                        i = i.saturating_add(1);
+                        *state = LineLexerState::Normal;
+                        closed = true;
+                        break;
+                    }
+                    i = i.saturating_add(1);
+                }
+                if !closed {
+                    break;
+                }
+            }
+            LineLexerState::PythonTripleString { quote } => {
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes.get(i) == Some(&b'\\') {
+                        i = i.saturating_add(2);
+                        continue;
+                    }
+                    if bytes.get(i) == Some(&quote)
+                        && bytes.get(i.saturating_add(1)) == Some(&quote)
+                        && bytes.get(i.saturating_add(2)) == Some(&quote)
+                    {
+                        i = i.saturating_add(3);
+                        *state = LineLexerState::Normal;
+                        closed = true;
+                        break;
+                    }
+                    i = i.saturating_add(1);
+                }
+                if !closed {
+                    break;
+                }
+            }
+            LineLexerState::BlockComment {
+                mut depth,
+                skip_backticks,
+            } => {
+                let seg_start = i;
+                if language == SourceLanguage::Rust {
+                    let mut closed = false;
+                    while i < bytes.len() {
+                        if bytes.get(i) == Some(&b'/')
+                            && bytes.get(i.saturating_add(1)) == Some(&b'*')
+                        {
+                            depth = depth.saturating_add(1);
+                            i = i.saturating_add(2);
+                            continue;
+                        }
+                        if bytes.get(i) == Some(&b'*')
+                            && bytes.get(i.saturating_add(1)) == Some(&b'/')
+                        {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                if let Some(seg) = line.get(seg_start..i) {
+                                    segments.push(CommentSegment {
+                                        text: seg,
+                                        col_start_1based: seg_start.saturating_add(1),
+                                        skip_backticks,
+                                    });
+                                }
+                                i = i.saturating_add(2);
+                                *state = LineLexerState::Normal;
+                                closed = true;
+                                break;
+                            }
+                            i = i.saturating_add(2);
+                            continue;
+                        }
+                        i = i.saturating_add(1);
+                    }
+                    if !closed {
+                        *state = LineLexerState::BlockComment {
+                            depth,
+                            skip_backticks,
+                        };
+                        if let Some(rest) = line.get(seg_start..) {
+                            segments.push(CommentSegment {
+                                text: rest,
+                                col_start_1based: seg_start.saturating_add(1),
+                                skip_backticks,
+                            });
+                        }
+                        break;
+                    }
+                } else {
+                    let Some(rest) = line.get(i..) else {
+                        break;
+                    };
+                    if let Some(end_offset) = rest.find("*/") {
+                        if let Some(seg) = rest.get(..end_offset) {
+                            segments.push(CommentSegment {
+                                text: seg,
+                                col_start_1based: i.saturating_add(1),
+                                skip_backticks,
+                            });
+                        }
+                        i = i.saturating_add(end_offset).saturating_add(2);
+                        *state = LineLexerState::Normal;
+                    } else {
                         segments.push(CommentSegment {
-                            text: seg,
+                            text: rest,
                             col_start_1based: i.saturating_add(1),
+                            skip_backticks,
+                        });
+                        break;
+                    }
+                }
+            }
+            LineLexerState::HaskellBlockComment { mut depth } => {
+                let seg_start = i;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes.get(i) == Some(&b'{') && bytes.get(i.saturating_add(1)) == Some(&b'-')
+                    {
+                        depth = depth.saturating_add(1);
+                        i = i.saturating_add(2);
+                        continue;
+                    }
+                    if bytes.get(i) == Some(&b'-') && bytes.get(i.saturating_add(1)) == Some(&b'}')
+                    {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            if let Some(seg) = line.get(seg_start..i) {
+                                segments.push(CommentSegment {
+                                    text: seg,
+                                    col_start_1based: seg_start.saturating_add(1),
+                                    skip_backticks: false,
+                                });
+                            }
+                            i = i.saturating_add(2);
+                            *state = LineLexerState::Normal;
+                            closed = true;
+                            break;
+                        }
+                        i = i.saturating_add(2);
+                        continue;
+                    }
+                    i = i.saturating_add(1);
+                }
+                if !closed {
+                    *state = LineLexerState::HaskellBlockComment { depth };
+                    if let Some(rest) = line.get(seg_start..) {
+                        segments.push(CommentSegment {
+                            text: rest,
+                            col_start_1based: seg_start.saturating_add(1),
                             skip_backticks: false,
                         });
                     }
-                    i = i.saturating_add(end_offset).saturating_add(2);
-                    *state = LineLexerState::Normal;
-                } else {
-                    segments.push(CommentSegment {
-                        text: rest,
-                        col_start_1based: i.saturating_add(1),
-                        skip_backticks: false,
-                    });
                     break;
                 }
             }
@@ -1151,99 +1511,325 @@ fn extract_comment_segments<'a>(
                     break;
                 }
             }
-            LineLexerState::Normal => {
-                let Some(&byte) = bytes.get(i) else {
-                    break;
-                };
-                // Rust raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
-                if is_rust {
+            LineLexerState::Normal => match language {
+                SourceLanguage::HtmlXml => {
+                    let Some(rest) = line.get(i..) else {
+                        break;
+                    };
+                    if let Some(start_offset) = rest.find("<!--") {
+                        i = i.saturating_add(start_offset).saturating_add(4);
+                        *state = LineLexerState::HtmlBlockComment;
+                    } else {
+                        break;
+                    }
+                }
+                SourceLanguage::Rust => {
+                    let Some(&byte) = bytes.get(i) else {
+                        break;
+                    };
                     if let Some((after_open, hashes)) = match_rust_raw_string_start(bytes, i) {
                         *state = LineLexerState::RustRawString { hashes };
                         i = after_open;
                         continue;
                     }
-                }
-                // Double-quoted string literal
-                if byte == b'"' {
-                    i = skip_quoted_literal(bytes, i, b'"');
-                    continue;
-                }
-                // Backtick-quoted string / template literal
-                if byte == b'`' {
-                    i = skip_quoted_literal(bytes, i, b'`');
-                    continue;
-                }
-                // Single-quoted string or Rust char literal
-                if byte == b'\'' {
-                    if is_rust {
-                        i = skip_rust_char_literal_or_lifetime(bytes, i);
-                    } else {
-                        i = skip_quoted_literal(bytes, i, b'\'');
+                    if byte == b'"' {
+                        *state = LineLexerState::RustDoubleString;
+                        i = i.saturating_add(1);
+                        continue;
                     }
-                    continue;
-                }
-                // `//` line comment
-                if byte == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'/') {
-                    let is_doc = is_rust
-                        && matches!(bytes.get(i.saturating_add(2)), Some(&b'/') | Some(&b'!'));
-                    let start = i.saturating_add(2);
-                    if let Some(rest) = line.get(start..) {
-                        segments.push(CommentSegment {
-                            text: rest,
-                            col_start_1based: start.saturating_add(1),
+                    if byte == b'\'' {
+                        i = skip_rust_char_literal_or_lifetime(line, i);
+                        continue;
+                    }
+                    if byte == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'/') {
+                        let is_doc =
+                            matches!(bytes.get(i.saturating_add(2)), Some(&b'/') | Some(&b'!'));
+                        let start = i.saturating_add(2);
+                        if let Some(rest) = line.get(start..) {
+                            segments.push(CommentSegment {
+                                text: rest,
+                                col_start_1based: start.saturating_add(1),
+                                skip_backticks: is_doc,
+                            });
+                        }
+                        break;
+                    }
+                    if byte == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'*') {
+                        let is_doc = matches!(bytes.get(i.saturating_add(2)), Some(&b'!'))
+                            || (bytes.get(i.saturating_add(2)) == Some(&b'*')
+                                && !matches!(
+                                    bytes.get(i.saturating_add(3)),
+                                    Some(&b'/') | Some(&b'*')
+                                ));
+                        *state = LineLexerState::BlockComment {
+                            depth: 1,
                             skip_backticks: is_doc,
-                        });
+                        };
+                        i = i.saturating_add(2);
+                        continue;
                     }
-                    break;
+                    i = i.saturating_add(1);
                 }
-                // `/*` block comment
-                if byte == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'*') {
-                    *state = LineLexerState::CBlockComment;
-                    i = i.saturating_add(2);
-                    continue;
-                }
-                // `<!--` HTML/XML comment
-                if bytes.get(i..i.saturating_add(4)) == Some(b"<!--") {
-                    *state = LineLexerState::HtmlBlockComment;
-                    i = i.saturating_add(4);
-                    continue;
-                }
-                // `--` SQL / Lua / Haskell line comment (must be followed by whitespace, '-', or EOL)
-                if byte == b'-'
-                    && bytes.get(i.saturating_add(1)) == Some(&b'-')
-                    && matches!(
-                        bytes.get(i.saturating_add(2)),
-                        None | Some(&b' ') | Some(&b'\t') | Some(&b'-')
-                    )
-                {
-                    let start = i.saturating_add(2);
-                    if let Some(rest) = line.get(start..) {
-                        segments.push(CommentSegment {
-                            text: rest,
-                            col_start_1based: start.saturating_add(1),
+                SourceLanguage::JsTs => {
+                    let Some(&byte) = bytes.get(i) else {
+                        break;
+                    };
+                    if byte == b'`' {
+                        *state = LineLexerState::JsTemplateLiteral;
+                        i = i.saturating_add(1);
+                        continue;
+                    }
+                    if byte == b'"' || byte == b'\'' {
+                        i = skip_quoted_literal(bytes, i, byte, true);
+                        continue;
+                    }
+                    if byte == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'/') {
+                        let start = i.saturating_add(2);
+                        if let Some(rest) = line.get(start..) {
+                            segments.push(CommentSegment {
+                                text: rest,
+                                col_start_1based: start.saturating_add(1),
+                                skip_backticks: false,
+                            });
+                        }
+                        break;
+                    }
+                    if byte == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'*') {
+                        *state = LineLexerState::BlockComment {
+                            depth: 1,
                             skip_backticks: false,
-                        });
+                        };
+                        i = i.saturating_add(2);
+                        continue;
                     }
-                    break;
+                    i = i.saturating_add(1);
                 }
-                // `#` line comment (Python, Shell, YAML, TOML, Ruby, Nix, Makefile, etc.)
-                if !is_rust && byte == b'#' {
-                    let start = i.saturating_add(1);
-                    if let Some(rest) = line.get(start..) {
-                        segments.push(CommentSegment {
-                            text: rest,
-                            col_start_1based: start.saturating_add(1),
+                SourceLanguage::Python => {
+                    let Some(&byte) = bytes.get(i) else {
+                        break;
+                    };
+                    if (byte == b'"' || byte == b'\'')
+                        && bytes.get(i.saturating_add(1)) == Some(&byte)
+                        && bytes.get(i.saturating_add(2)) == Some(&byte)
+                    {
+                        *state = LineLexerState::PythonTripleString { quote: byte };
+                        i = i.saturating_add(3);
+                        continue;
+                    }
+                    if byte == b'"' || byte == b'\'' {
+                        i = skip_quoted_literal(bytes, i, byte, true);
+                        continue;
+                    }
+                    if byte == b'#' {
+                        let start = i.saturating_add(1);
+                        if let Some(rest) = line.get(start..) {
+                            segments.push(CommentSegment {
+                                text: rest,
+                                col_start_1based: start.saturating_add(1),
+                                skip_backticks: false,
+                            });
+                        }
+                        break;
+                    }
+                    i = i.saturating_add(1);
+                }
+                SourceLanguage::CStyle => {
+                    let Some(&byte) = bytes.get(i) else {
+                        break;
+                    };
+                    if byte == b'`' {
+                        *state = LineLexerState::RawBacktickString;
+                        i = i.saturating_add(1);
+                        continue;
+                    }
+                    if byte == b'"' || byte == b'\'' {
+                        i = skip_quoted_literal(bytes, i, byte, true);
+                        continue;
+                    }
+                    if byte == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'/') {
+                        let start = i.saturating_add(2);
+                        if let Some(rest) = line.get(start..) {
+                            segments.push(CommentSegment {
+                                text: rest,
+                                col_start_1based: start.saturating_add(1),
+                                skip_backticks: false,
+                            });
+                        }
+                        break;
+                    }
+                    if byte == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'*') {
+                        *state = LineLexerState::BlockComment {
+                            depth: 1,
                             skip_backticks: false,
-                        });
+                        };
+                        i = i.saturating_add(2);
+                        continue;
                     }
-                    break;
+                    i = i.saturating_add(1);
                 }
-                i = i.saturating_add(1);
-            }
+                SourceLanguage::Yaml | SourceLanguage::HashConfig => {
+                    let Some(&byte) = bytes.get(i) else {
+                        break;
+                    };
+                    if byte == b'"' {
+                        i = skip_closed_single_line_quote(bytes, i, b'"', true);
+                        continue;
+                    }
+                    if byte == b'\'' {
+                        if is_apostrophe_or_prime(bytes, i) {
+                            i = i.saturating_add(1);
+                        } else {
+                            let allow_escape = language == SourceLanguage::HashConfig;
+                            i = skip_closed_single_line_quote(bytes, i, b'\'', allow_escape);
+                        }
+                        continue;
+                    }
+                    if byte == b'#' {
+                        let start = i.saturating_add(1);
+                        if let Some(rest) = line.get(start..) {
+                            segments.push(CommentSegment {
+                                text: rest,
+                                col_start_1based: start.saturating_add(1),
+                                skip_backticks: false,
+                            });
+                        }
+                        break;
+                    }
+                    i = i.saturating_add(1);
+                }
+                SourceLanguage::DashComment => {
+                    let Some(&byte) = bytes.get(i) else {
+                        break;
+                    };
+                    if byte == b'"' {
+                        i = skip_closed_single_line_quote(bytes, i, b'"', true);
+                        continue;
+                    }
+                    if byte == b'\'' {
+                        if is_apostrophe_or_prime(bytes, i) {
+                            i = i.saturating_add(1);
+                        } else {
+                            i = skip_closed_single_line_quote(bytes, i, b'\'', true);
+                        }
+                        continue;
+                    }
+                    if byte == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'*') {
+                        *state = LineLexerState::BlockComment {
+                            depth: 1,
+                            skip_backticks: false,
+                        };
+                        i = i.saturating_add(2);
+                        continue;
+                    }
+                    if byte == b'{' && bytes.get(i.saturating_add(1)) == Some(&b'-') {
+                        *state = LineLexerState::HaskellBlockComment { depth: 1 };
+                        i = i.saturating_add(2);
+                        continue;
+                    }
+                    if byte == b'-'
+                        && bytes.get(i.saturating_add(1)) == Some(&b'-')
+                        && matches!(
+                            bytes.get(i.saturating_add(2)),
+                            None | Some(&b' ') | Some(&b'\t') | Some(&b'-')
+                        )
+                    {
+                        let start = i.saturating_add(2);
+                        if let Some(rest) = line.get(start..) {
+                            segments.push(CommentSegment {
+                                text: rest,
+                                col_start_1based: start.saturating_add(1),
+                                skip_backticks: false,
+                            });
+                        }
+                        break;
+                    }
+                    i = i.saturating_add(1);
+                }
+                SourceLanguage::Generic | SourceLanguage::Markdown => {
+                    let Some(&byte) = bytes.get(i) else {
+                        break;
+                    };
+                    if byte == b'"' {
+                        i = skip_closed_single_line_quote(bytes, i, b'"', true);
+                        continue;
+                    }
+                    if byte == b'`' {
+                        i = skip_closed_single_line_quote(bytes, i, b'`', false);
+                        continue;
+                    }
+                    if byte == b'\'' {
+                        if is_apostrophe_or_prime(bytes, i) {
+                            i = i.saturating_add(1);
+                        } else {
+                            i = skip_closed_single_line_quote(bytes, i, b'\'', true);
+                        }
+                        continue;
+                    }
+                    if byte == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'/') {
+                        let start = i.saturating_add(2);
+                        if let Some(rest) = line.get(start..) {
+                            segments.push(CommentSegment {
+                                text: rest,
+                                col_start_1based: start.saturating_add(1),
+                                skip_backticks: false,
+                            });
+                        }
+                        break;
+                    }
+                    if byte == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'*') {
+                        *state = LineLexerState::BlockComment {
+                            depth: 1,
+                            skip_backticks: false,
+                        };
+                        i = i.saturating_add(2);
+                        continue;
+                    }
+                    if bytes.get(i..i.saturating_add(4)) == Some(b"<!--") {
+                        *state = LineLexerState::HtmlBlockComment;
+                        i = i.saturating_add(4);
+                        continue;
+                    }
+                    if byte == b'-'
+                        && bytes.get(i.saturating_add(1)) == Some(&b'-')
+                        && matches!(
+                            bytes.get(i.saturating_add(2)),
+                            None | Some(&b' ') | Some(&b'\t') | Some(&b'-')
+                        )
+                    {
+                        let start = i.saturating_add(2);
+                        if let Some(rest) = line.get(start..) {
+                            segments.push(CommentSegment {
+                                text: rest,
+                                col_start_1based: start.saturating_add(1),
+                                skip_backticks: false,
+                            });
+                        }
+                        break;
+                    }
+                    if byte == b'#' {
+                        let start = i.saturating_add(1);
+                        if let Some(rest) = line.get(start..) {
+                            segments.push(CommentSegment {
+                                text: rest,
+                                col_start_1based: start.saturating_add(1),
+                                skip_backticks: false,
+                            });
+                        }
+                        break;
+                    }
+                    i = i.saturating_add(1);
+                }
+            },
         }
     }
 
     segments
+}
+
+fn is_apostrophe_or_prime(bytes: &[u8], i: usize) -> bool {
+    i.checked_sub(1)
+        .and_then(|idx| bytes.get(idx))
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
 }
 
 fn match_rust_raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
@@ -1293,13 +1879,18 @@ fn find_rust_raw_string_end(bytes: &[u8], start: usize, hashes: usize) -> Option
     None
 }
 
-fn skip_quoted_literal(bytes: &[u8], start: usize, quote: u8) -> usize {
+fn skip_quoted_literal(
+    bytes: &[u8],
+    start: usize,
+    quote: u8,
+    allow_backslash_escape: bool,
+) -> usize {
     let mut i = start.saturating_add(1);
     while i < bytes.len() {
         let Some(&byte) = bytes.get(i) else {
             break;
         };
-        if byte == b'\\' && quote != b'`' {
+        if allow_backslash_escape && byte == b'\\' {
             i = i.saturating_add(2);
             continue;
         }
@@ -1311,10 +1902,45 @@ fn skip_quoted_literal(bytes: &[u8], start: usize, quote: u8) -> usize {
     bytes.len()
 }
 
-fn skip_rust_char_literal_or_lifetime(bytes: &[u8], start: usize) -> usize {
+/// Skips a single-line quoted literal only when a matching closing quote
+/// appears on the same line; otherwise treats the opening quote as prose text
+/// (e.g. an English apostrophe) so trailing comments are never swallowed.
+fn skip_closed_single_line_quote(
+    bytes: &[u8],
+    start: usize,
+    quote: u8,
+    allow_backslash_escape: bool,
+) -> usize {
+    let mut i = start.saturating_add(1);
+    while i < bytes.len() {
+        let Some(&byte) = bytes.get(i) else {
+            break;
+        };
+        if allow_backslash_escape && byte == b'\\' {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if byte == quote {
+            // In YAML single-quoted strings, `''` escapes a literal single quote.
+            if !allow_backslash_escape
+                && quote == b'\''
+                && bytes.get(i.saturating_add(1)) == Some(&b'\'')
+            {
+                i = i.saturating_add(2);
+                continue;
+            }
+            return i.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    start.saturating_add(1)
+}
+
+fn skip_rust_char_literal_or_lifetime(line: &str, start: usize) -> usize {
+    let bytes = line.as_bytes();
     let next = start.saturating_add(1);
     if bytes.get(next) == Some(&b'\\') {
-        // Escaped char literal like `'\''`, `'\n'`, `'\x7f'`, `'\u{1f600}'`.
+        // Escaped char literal like `'\''`, `'\\'`, `'\n'`, `'\x7f'`, `'\u{1f600}'`.
         let mut cursor = next.saturating_add(2);
         while cursor < bytes.len() && cursor <= start.saturating_add(14) {
             if bytes.get(cursor) == Some(&b'\'') {
@@ -1324,13 +1950,14 @@ fn skip_rust_char_literal_or_lifetime(bytes: &[u8], start: usize) -> usize {
         }
         return start.saturating_add(1);
     }
-    // Single-character literal `'x'` (up to 4 UTF-8 bytes)
-    let mut cursor = next.saturating_add(1);
-    while cursor <= start.saturating_add(5) && cursor < bytes.len() {
-        if bytes.get(cursor) == Some(&b'\'') {
-            return cursor.saturating_add(1);
+    // Single-character literal `'x'`: exactly one UTF-8 scalar followed by `'`.
+    if let Some(ch) = line.get(next..).and_then(|rest| rest.chars().next()) {
+        if ch != '\'' && ch != '\n' && ch != '\r' {
+            let close = next.saturating_add(ch.len_utf8());
+            if bytes.get(close) == Some(&b'\'') {
+                return close.saturating_add(1);
+            }
         }
-        cursor = cursor.saturating_add(1);
     }
     // Lifetime such as `'a` or `'static`: advance past the leading `'`.
     start.saturating_add(1)
@@ -1510,8 +2137,360 @@ fn extract_citations_from_comment(
     }
 }
 
-fn walk_source_directory(
-    root: &Path,
+#[cfg(unix)]
+type OpenedDirHandle = File;
+
+#[cfg(not(unix))]
+type OpenedDirHandle = PathBuf;
+
+enum OpenedRelativeEntry {
+    File(File),
+    Directory(OpenedDirHandle),
+}
+
+#[derive(Debug)]
+enum RelativeOpenError {
+    NotFound,
+    Symlink,
+    NotDirectory,
+    UnsupportedEntryType,
+    InvalidComponent,
+    Io,
+}
+
+enum NormalizedFilterPath {
+    Active(PathBuf),
+    Ignored(PathBuf),
+}
+
+fn is_ignored_dir_component(name: &str, is_root_component: bool) -> bool {
+    ALWAYS_IGNORED_SOURCE_DIRS.contains(&name)
+        || (is_root_component && ROOT_ONLY_IGNORED_SOURCE_DIRS.contains(&name))
+}
+
+#[cfg(unix)]
+fn open_root_dir_no_follow(root: &Path) -> Result<OpenedDirHandle> {
+    let c_root = CString::new(root.as_os_str().as_bytes()).map_err(|_| {
+        DecisionRefError::SourceScanFailed {
+            message: "repository scan root contains an invalid NUL byte".to_string(),
+        }
+    })?;
+    // SAFETY: `c_root` is NUL-terminated and flags open an existing directory without following a leaf symlink.
+    let fd = unsafe {
+        libc::open(
+            c_root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        let message = if err.raw_os_error() == Some(libc::ELOOP)
+            || err.raw_os_error() == Some(libc::ENOTDIR)
+        {
+            "repository scan root must be a real directory, not a symlink".to_string()
+        } else {
+            "repository scan root is not reachable".to_string()
+        };
+        return Err(DecisionRefError::SourceScanFailed { message });
+    }
+    // SAFETY: `fd` is a newly opened owned descriptor.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+    // SAFETY: `file` is valid and `stat` is initialized.
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut stat) } != 0
+        || (stat.st_mode & libc::S_IFMT) != libc::S_IFDIR
+    {
+        return Err(DecisionRefError::SourceScanFailed {
+            message: "repository scan root must be a real directory, not a symlink".to_string(),
+        });
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_root_dir_no_follow(root: &Path) -> Result<OpenedDirHandle> {
+    let root_meta = fs::symlink_metadata(root).map_err(|_| DecisionRefError::SourceScanFailed {
+        message: "repository scan root is not reachable".to_string(),
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(DecisionRefError::SourceScanFailed {
+            message: "repository scan root must be a real directory, not a symlink".to_string(),
+        });
+    }
+    Ok(root.to_path_buf())
+}
+
+#[cfg(unix)]
+fn open_direct_child_entry_no_follow(
+    parent_fd: RawFd,
+    name: &OsStr,
+) -> std::result::Result<OpenedRelativeEntry, RelativeOpenError> {
+    let c_name = CString::new(name.as_bytes()).map_err(|_| RelativeOpenError::InvalidComponent)?;
+    // SAFETY: `stat` is zero-initialized and `c_name` is a valid NUL-terminated component name.
+    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe {
+        libc::fstatat(
+            parent_fd,
+            c_name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let err = std::io::Error::last_os_error();
+        return Err(classify_unix_open_error(err));
+    }
+
+    match stat.st_mode & libc::S_IFMT {
+        libc::S_IFLNK => Err(RelativeOpenError::Symlink),
+        libc::S_IFDIR => {
+            // SAFETY: `parent_fd` is held; `c_name` is a single component; `O_NOFOLLOW | O_DIRECTORY` refuses symlinks and non-dirs.
+            let fd = unsafe {
+                libc::openat(
+                    parent_fd,
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(classify_unix_open_error(std::io::Error::last_os_error()));
+            }
+            // SAFETY: `fd` is a newly opened owned descriptor.
+            let dir = unsafe { File::from_raw_fd(fd) };
+            let mut opened_stat = unsafe { std::mem::zeroed::<libc::stat>() };
+            if unsafe { libc::fstat(dir.as_raw_fd(), &mut opened_stat) } != 0 {
+                return Err(RelativeOpenError::Io);
+            }
+            if (opened_stat.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                || opened_stat.st_dev != stat.st_dev
+                || opened_stat.st_ino != stat.st_ino
+            {
+                return Err(RelativeOpenError::UnsupportedEntryType);
+            }
+            Ok(OpenedRelativeEntry::Directory(dir))
+        }
+        libc::S_IFREG => {
+            // SAFETY: `parent_fd` is held; `c_name` is a single component; `O_NOFOLLOW | O_NONBLOCK` refuses symlinks and FIFO hangs.
+            let fd = unsafe {
+                libc::openat(
+                    parent_fd,
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                )
+            };
+            if fd < 0 {
+                return Err(classify_unix_open_error(std::io::Error::last_os_error()));
+            }
+            // SAFETY: `fd` is a newly opened owned descriptor.
+            let file = unsafe { File::from_raw_fd(fd) };
+            let mut opened_stat = unsafe { std::mem::zeroed::<libc::stat>() };
+            if unsafe { libc::fstat(file.as_raw_fd(), &mut opened_stat) } != 0 {
+                return Err(RelativeOpenError::Io);
+            }
+            if (opened_stat.st_mode & libc::S_IFMT) != libc::S_IFREG
+                || opened_stat.st_dev != stat.st_dev
+                || opened_stat.st_ino != stat.st_ino
+            {
+                return Err(RelativeOpenError::UnsupportedEntryType);
+            }
+            Ok(OpenedRelativeEntry::File(file))
+        }
+        _ => Err(RelativeOpenError::UnsupportedEntryType),
+    }
+}
+
+#[cfg(unix)]
+fn classify_unix_open_error(error: std::io::Error) -> RelativeOpenError {
+    match error.raw_os_error() {
+        Some(libc::ENOENT) => RelativeOpenError::NotFound,
+        Some(libc::ELOOP) => RelativeOpenError::Symlink,
+        Some(libc::ENOTDIR) => RelativeOpenError::NotDirectory,
+        _ => RelativeOpenError::Io,
+    }
+}
+
+#[cfg(unix)]
+fn open_relative_entry_no_follow(
+    root_dir: &OpenedDirHandle,
+    _root_path: &Path,
+    rel_path: &Path,
+) -> std::result::Result<OpenedRelativeEntry, RelativeOpenError> {
+    let mut parts = Vec::new();
+    for component in rel_path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part),
+            _ => return Err(RelativeOpenError::InvalidComponent),
+        }
+    }
+    if parts.is_empty() {
+        return Err(RelativeOpenError::InvalidComponent);
+    }
+
+    let mut current_dir: Option<File> = None;
+    for (idx, part) in parts.iter().enumerate() {
+        let parent_fd = current_dir
+            .as_ref()
+            .map_or(root_dir.as_raw_fd(), AsRawFd::as_raw_fd);
+        let entry = open_direct_child_entry_no_follow(parent_fd, part)?;
+        let is_final = idx.saturating_add(1) == parts.len();
+        if is_final {
+            return Ok(entry);
+        }
+        match entry {
+            OpenedRelativeEntry::Directory(next_dir) => {
+                current_dir = Some(next_dir);
+            }
+            OpenedRelativeEntry::File(_) => return Err(RelativeOpenError::NotDirectory),
+        }
+    }
+    Err(RelativeOpenError::InvalidComponent)
+}
+
+#[cfg(not(unix))]
+fn open_relative_entry_no_follow(
+    _root_dir: &OpenedDirHandle,
+    root_path: &Path,
+    rel_path: &Path,
+) -> std::result::Result<OpenedRelativeEntry, RelativeOpenError> {
+    let mut current = root_path.to_path_buf();
+    let mut parts = Vec::new();
+    for component in rel_path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part),
+            _ => return Err(RelativeOpenError::InvalidComponent),
+        }
+    }
+    if parts.is_empty() {
+        return Err(RelativeOpenError::InvalidComponent);
+    }
+    for (idx, part) in parts.iter().enumerate() {
+        current.push(part);
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(RelativeOpenError::NotFound);
+            }
+            Err(_) => return Err(RelativeOpenError::Io),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(RelativeOpenError::Symlink);
+        }
+        let is_final = idx.saturating_add(1) == parts.len();
+        if !is_final {
+            if !meta.is_dir() {
+                return Err(RelativeOpenError::NotDirectory);
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            return Ok(OpenedRelativeEntry::Directory(current));
+        }
+        if meta.is_file() {
+            let file = File::open(&current).map_err(|_| RelativeOpenError::Io)?;
+            let opened_meta = file.metadata().map_err(|_| RelativeOpenError::Io)?;
+            if !opened_meta.is_file() {
+                return Err(RelativeOpenError::UnsupportedEntryType);
+            }
+            return Ok(OpenedRelativeEntry::File(file));
+        }
+        return Err(RelativeOpenError::UnsupportedEntryType);
+    }
+    Err(RelativeOpenError::InvalidComponent)
+}
+
+#[cfg(unix)]
+struct OwnedDirStream(*mut libc::DIR);
+
+#[cfg(unix)]
+impl Drop for OwnedDirStream {
+    fn drop(&mut self) {
+        // SAFETY: stream was opened by `fdopendir` and is closed once on drop.
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn clear_scan_errno() -> std::io::Result<()> {
+    // SAFETY: `__errno_location` returns the calling thread's errno slot.
+    unsafe { *libc::__errno_location() = 0 };
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn clear_scan_errno() -> std::io::Result<()> {
+    // SAFETY: `__error` returns the calling thread's errno slot.
+    unsafe { *libc::__error() = 0 };
+    Ok(())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn clear_scan_errno() -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "directory iteration errno reset is unsupported on this platform",
+    ))
+}
+
+#[cfg(unix)]
+fn list_dir_entry_names_no_follow(dir: &OpenedDirHandle) -> std::io::Result<Vec<OsString>> {
+    // SAFETY: `dir` is held and `c"."` is NUL-terminated.
+    let stream_fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if stream_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fdopendir` takes ownership of `stream_fd` on success.
+    let raw_stream = unsafe { libc::fdopendir(stream_fd) };
+    if raw_stream.is_null() {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so we still own `stream_fd`.
+        unsafe { libc::close(stream_fd) };
+        return Err(err);
+    }
+    let stream = OwnedDirStream(raw_stream);
+    let mut entries = Vec::new();
+    loop {
+        clear_scan_errno()?;
+        // SAFETY: `stream.0` remains open until `stream` drops.
+        let raw = unsafe { libc::readdir(stream.0) };
+        if raw.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                return Err(err);
+            }
+            break;
+        }
+        // SAFETY: `d_name` is a NUL-terminated C string inside the returned dirent.
+        let name = unsafe { std::ffi::CStr::from_ptr((*raw).d_name.as_ptr()) };
+        let name_bytes = name.to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        entries.push(OsString::from_vec(name_bytes.to_vec()));
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+#[cfg(not(unix))]
+fn list_dir_entry_names_no_follow(dir: &OpenedDirHandle) -> std::io::Result<Vec<OsString>> {
+    let mut entries = Vec::new();
+    for entry_result in fs::read_dir(dir)? {
+        let entry = entry_result?;
+        entries.push(entry.file_name());
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+fn walk_source_directory_no_follow(
+    dir: &OpenedDirHandle,
+    _root_path: &Path,
     rel_dir: &Path,
     depth: usize,
     visited_files: &mut BTreeSet<String>,
@@ -1523,33 +2502,17 @@ fn walk_source_directory(
             limit: MAX_SOURCE_SCAN_DEPTH as u64,
         });
     }
-    let dir_path = if rel_dir.as_os_str().is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(rel_dir)
-    };
-    let read_dir = fs::read_dir(&dir_path).map_err(|_| DecisionRefError::SourceScanFailed {
-        message: format!(
-            "failed to read repository directory '{}'",
-            format_repo_rel_path(rel_dir)
-        ),
-    })?;
-
-    let mut entries = Vec::new();
-    for entry_result in read_dir {
-        let entry = entry_result.map_err(|_| DecisionRefError::SourceScanFailed {
+    let entries =
+        list_dir_entry_names_no_follow(dir).map_err(|_| DecisionRefError::SourceScanFailed {
             message: format!(
-                "failed to read directory entry under '{}'",
+                "failed to read repository directory '{}'",
                 format_repo_rel_path(rel_dir)
             ),
         })?;
-        entries.push(entry.file_name());
-    }
-    entries.sort();
 
     for name in entries {
         if let Some(name_str) = name.to_str() {
-            if IGNORED_SOURCE_DIRS.contains(&name_str) {
+            if is_ignored_dir_component(name_str, depth == 0) {
                 report.summary.skipped_ignored_entries =
                     report.summary.skipped_ignored_entries.saturating_add(1);
                 continue;
@@ -1560,49 +2523,109 @@ fn walk_source_directory(
         } else {
             rel_dir.join(&name)
         };
-        let child_full = root.join(&child_rel);
-        let metadata = match fs::symlink_metadata(&child_full) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {
+        #[cfg(unix)]
+        let opened = open_direct_child_entry_no_follow(dir.as_raw_fd(), &name);
+        #[cfg(not(unix))]
+        let opened = open_relative_entry_no_follow(dir, _root_path, &child_rel);
+
+        match opened {
+            Ok(OpenedRelativeEntry::Directory(child_dir)) => {
+                walk_source_directory_no_follow(
+                    &child_dir,
+                    _root_path,
+                    &child_rel,
+                    depth.saturating_add(1),
+                    visited_files,
+                    report,
+                )?;
+            }
+            Ok(OpenedRelativeEntry::File(child_file)) => {
+                scan_opened_source_file(child_file, &child_rel, visited_files, report)?;
+            }
+            Err(RelativeOpenError::Symlink) => {
+                report.summary.skipped_symlinks = report.summary.skipped_symlinks.saturating_add(1);
+            }
+            Err(RelativeOpenError::NotFound)
+            | Err(RelativeOpenError::NotDirectory)
+            | Err(RelativeOpenError::UnsupportedEntryType) => {}
+            Err(RelativeOpenError::InvalidComponent) | Err(RelativeOpenError::Io) => {
                 return Err(DecisionRefError::SourceScanFailed {
                     message: format!("failed to inspect '{}'", format_repo_rel_path(&child_rel)),
                 });
             }
-        };
-        if metadata.file_type().is_symlink() {
-            report.summary.skipped_symlinks = report.summary.skipped_symlinks.saturating_add(1);
-            continue;
-        }
-        if metadata.is_dir() {
-            walk_source_directory(
-                root,
-                &child_rel,
-                depth.saturating_add(1),
-                visited_files,
-                report,
-            )?;
-        } else if metadata.is_file() {
-            scan_single_source_file(root, &child_rel, &metadata, visited_files, report)?;
         }
     }
     Ok(())
 }
 
-fn scan_single_source_file(
-    root: &Path,
+enum BoundedLineRead {
+    Eof,
+    Line { bytes_consumed: usize },
+    LineTooLong,
+    BinaryNul,
+}
+
+fn read_bounded_line(
+    reader: &mut BufReader<File>,
+    line_buf: &mut Vec<u8>,
+    max_line_bytes: usize,
+) -> std::io::Result<BoundedLineRead> {
+    line_buf.clear();
+    let mut bytes_consumed = 0usize;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            if bytes_consumed == 0 {
+                return Ok(BoundedLineRead::Eof);
+            }
+            if line_buf.last() == Some(&b'\r') {
+                line_buf.pop();
+            }
+            if line_buf.len() > max_line_bytes {
+                return Ok(BoundedLineRead::LineTooLong);
+            }
+            return Ok(BoundedLineRead::Line { bytes_consumed });
+        }
+        let nl_pos = chunk.iter().position(|byte| *byte == b'\n');
+        let take_len = nl_pos.map_or(chunk.len(), |pos| pos.saturating_add(1));
+        let Some(slice) = chunk.get(..take_len) else {
+            return Ok(BoundedLineRead::Eof);
+        };
+        if slice.contains(&0) {
+            reader.consume(take_len);
+            return Ok(BoundedLineRead::BinaryNul);
+        }
+        let payload_len = match nl_pos {
+            Some(pos) => pos,
+            None => slice.len(),
+        };
+        if line_buf.len().saturating_add(payload_len) > max_line_bytes.saturating_add(1) {
+            reader.consume(take_len);
+            return Ok(BoundedLineRead::LineTooLong);
+        }
+        line_buf.extend_from_slice(&slice[..payload_len]);
+        reader.consume(take_len);
+        bytes_consumed = bytes_consumed.saturating_add(take_len);
+        if nl_pos.is_some() {
+            if line_buf.last() == Some(&b'\r') {
+                line_buf.pop();
+            }
+            if line_buf.len() > max_line_bytes {
+                return Ok(BoundedLineRead::LineTooLong);
+            }
+            return Ok(BoundedLineRead::Line { bytes_consumed });
+        }
+    }
+}
+
+fn scan_opened_source_file(
+    file: File,
     rel_path: &Path,
-    metadata: &fs::Metadata,
     visited_files: &mut BTreeSet<String>,
     report: &mut SourceCitationScanReport,
 ) -> Result<()> {
     let normalized = format_repo_rel_path(rel_path);
     if !visited_files.insert(normalized.clone()) {
-        return Ok(());
-    }
-    if metadata.len() > MAX_SOURCE_CITATION_FILE_BYTES {
-        report.summary.skipped_oversized_files =
-            report.summary.skipped_oversized_files.saturating_add(1);
         return Ok(());
     }
     if report.summary.scanned_files >= MAX_SOURCE_CITATION_FILES {
@@ -1612,86 +2635,155 @@ fn scan_single_source_file(
         });
     }
 
-    let bytes = match BoundedRegularReader::read_relative_optional(
-        root,
-        rel_path,
-        MAX_SOURCE_CITATION_FILE_BYTES,
-    ) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok(()),
-        Err(error) => {
-            let rendered = format!("{error:#}");
-            if rendered.contains("exceeds") || rendered.contains("too large") {
-                report.summary.skipped_oversized_files =
-                    report.summary.skipped_oversized_files.saturating_add(1);
-                return Ok(());
-            }
-            if rendered.contains("symbolic link") || rendered.contains("symlink") {
-                report.summary.skipped_symlinks = report.summary.skipped_symlinks.saturating_add(1);
-                return Ok(());
-            }
-            return Err(DecisionRefError::SourceScanFailed {
-                message: format!("failed to read repository-relative file '{normalized}'"),
-            });
-        }
-    };
+    let mut reader = BufReader::with_capacity(8 * 1024, file);
+    let initial = reader
+        .fill_buf()
+        .map_err(|_| DecisionRefError::SourceScanFailed {
+            message: format!("failed to read repository-relative file '{normalized}'"),
+        })?;
+    if initial.is_empty() {
+        report.summary.scanned_files = report.summary.scanned_files.saturating_add(1);
+        return Ok(());
+    }
+    if initial.contains(&0) {
+        report.summary.skipped_binary_files = report.summary.skipped_binary_files.saturating_add(1);
+        return Ok(());
+    }
 
-    let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    let new_total = report.summary.scanned_bytes.saturating_add(byte_len);
-    if new_total > MAX_SOURCE_CITATION_TOTAL_BYTES {
-        return Err(DecisionRefError::ScanBoundExceeded {
-            bound: "scanned total bytes",
-            limit: MAX_SOURCE_CITATION_TOTAL_BYTES,
-        });
+    let mut lexer = FileCitationLexer::new(&normalized);
+    let mut line_buf = Vec::with_capacity(1024);
+    let mut file_bytes: u64 = 0;
+    let mut line_number: usize = 0;
+    let mut file_citations = Vec::new();
+    let mut file_malformed = Vec::new();
+
+    loop {
+        let step = read_bounded_line(&mut reader, &mut line_buf, MAX_SOURCE_CITATION_LINE_BYTES)
+            .map_err(|_| DecisionRefError::SourceScanFailed {
+                message: format!("failed to read repository-relative file '{normalized}'"),
+            })?;
+        match step {
+            BoundedLineRead::Eof => break,
+            BoundedLineRead::BinaryNul => {
+                report.summary.skipped_binary_files =
+                    report.summary.skipped_binary_files.saturating_add(1);
+                return Ok(());
+            }
+            BoundedLineRead::LineTooLong => {
+                return Err(DecisionRefError::ScanBoundExceeded {
+                    bound: "source line bytes",
+                    limit: MAX_SOURCE_CITATION_LINE_BYTES as u64,
+                });
+            }
+            BoundedLineRead::Line { bytes_consumed } => {
+                file_bytes =
+                    file_bytes.saturating_add(u64::try_from(bytes_consumed).unwrap_or(u64::MAX));
+                if file_bytes > MAX_SOURCE_CITATION_FILE_BYTES {
+                    return Err(DecisionRefError::ScanBoundExceeded {
+                        bound: "source file bytes",
+                        limit: MAX_SOURCE_CITATION_FILE_BYTES,
+                    });
+                }
+                if report.summary.scanned_bytes.saturating_add(file_bytes)
+                    > MAX_SOURCE_CITATION_TOTAL_BYTES
+                {
+                    return Err(DecisionRefError::ScanBoundExceeded {
+                        bound: "scanned total bytes",
+                        limit: MAX_SOURCE_CITATION_TOTAL_BYTES,
+                    });
+                }
+                let Ok(line_str) = std::str::from_utf8(&line_buf) else {
+                    report.summary.skipped_binary_files =
+                        report.summary.skipped_binary_files.saturating_add(1);
+                    return Ok(());
+                };
+                line_number = line_number.saturating_add(1);
+                lexer.scan_line(
+                    &normalized,
+                    line_number,
+                    line_str,
+                    &mut file_citations,
+                    &mut file_malformed,
+                );
+                let next_count = report
+                    .citations
+                    .len()
+                    .saturating_add(report.malformed.len())
+                    .saturating_add(file_citations.len())
+                    .saturating_add(file_malformed.len());
+                if next_count > MAX_SOURCE_CITATIONS {
+                    return Err(DecisionRefError::ScanBoundExceeded {
+                        bound: "citation count",
+                        limit: MAX_SOURCE_CITATIONS as u64,
+                    });
+                }
+            }
+        }
     }
 
     report.summary.scanned_files = report.summary.scanned_files.saturating_add(1);
-    report.summary.scanned_bytes = new_total;
-
-    if bytes.contains(&0) {
-        report.summary.skipped_binary_files = report.summary.skipped_binary_files.saturating_add(1);
-        return Ok(());
-    }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        report.summary.skipped_binary_files = report.summary.skipped_binary_files.saturating_add(1);
-        return Ok(());
-    };
-
-    let (parsed, bad) = parse_source_decision_citations_in_str(&normalized, text);
-    let next_count = report
-        .citations
-        .len()
-        .saturating_add(parsed.len())
-        .saturating_add(report.malformed.len())
-        .saturating_add(bad.len());
-    if next_count > MAX_SOURCE_CITATIONS {
-        return Err(DecisionRefError::ScanBoundExceeded {
-            bound: "citation count",
-            limit: MAX_SOURCE_CITATIONS as u64,
-        });
-    }
-    report.citations.extend(parsed);
-    report.malformed.extend(bad);
+    report.summary.scanned_bytes = report.summary.scanned_bytes.saturating_add(file_bytes);
+    report.citations.extend(file_citations);
+    report.malformed.extend(file_malformed);
     Ok(())
 }
 
-fn normalize_scan_filter_path(path: &Path) -> Result<Option<PathBuf>> {
+fn normalize_scan_filter_path_checked(path: &Path) -> Result<NormalizedFilterPath> {
     if path.is_absolute() {
         return Err(DecisionRefError::InvalidScanPath {
             path: "<absolute-path-rejected>".to_string(),
         });
     }
     let mut normalized = PathBuf::new();
+    let mut ignored = false;
+    let mut component_idx = 0usize;
     for component in path.components() {
         match component {
             Component::CurDir => {}
             Component::Normal(part) => {
                 if let Some(part_str) = part.to_str() {
-                    if IGNORED_SOURCE_DIRS.contains(&part_str) {
-                        return Ok(None);
+                    if is_ignored_dir_component(part_str, component_idx == 0) {
+                        ignored = true;
                     }
                 }
                 normalized.push(part);
+                component_idx = component_idx.saturating_add(1);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(DecisionRefError::InvalidScanPath {
+                    path: "<non-repo-relative-path-rejected>".to_string(),
+                });
+            }
+        }
+    }
+    if ignored {
+        Ok(NormalizedFilterPath::Ignored(normalized))
+    } else {
+        Ok(NormalizedFilterPath::Active(normalized))
+    }
+}
+
+fn normalize_tracked_index_path(path: &Path) -> Result<Option<PathBuf>> {
+    if path.is_absolute() {
+        return Err(DecisionRefError::InvalidScanPath {
+            path: "<absolute-path-rejected>".to_string(),
+        });
+    }
+    let mut normalized = PathBuf::new();
+    let mut component_idx = 0usize;
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                if component_idx == 0 {
+                    if let Some(part_str) = part.to_str() {
+                        if TRACKED_INTERNAL_IGNORED_DIRS.contains(&part_str) {
+                            return Ok(None);
+                        }
+                    }
+                }
+                normalized.push(part);
+                component_idx = component_idx.saturating_add(1);
             }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(DecisionRefError::InvalidScanPath {
@@ -1843,9 +2935,109 @@ mod tests {
         assert_eq!(md_citations[0].resolution, "active_v2");
     }
 
+    #[test]
+    fn parser_tracks_multiline_strings_nested_comments_and_apostrophes() {
+        // 1. Rust multi-line normal string: citation inside ignored, trailing comment after close IS parsed.
+        let rust_multiline = concat!(
+            "let msg = \"line 1\n",
+            "// MARS_DECISION_REF(ignored=inside_rust_multiline)\n",
+            "end\"; // MARS_DECISION_REF(k=v)\n",
+            "let escaped = \"quote \\\"\n",
+            "// MARS_DECISION_REF(ignored=after_escaped_quote)\n",
+            "done\"; // MARS_DECISION_REF(k2=v2)\n",
+            "/* outer /* inner */ still comment MARS_DECISION_REF(nested=ok) */\n",
+            "fn lifetimes<'a, 'b>(x: &'a str, y: &'b str) -> char { '\"' } // MARS_DECISION_REF(lt=ok)\n",
+        );
+        let (rust_citations, rust_malformed) =
+            parse_source_decision_citations_in_str("src/multiline.rs", rust_multiline);
+        assert!(rust_malformed.is_empty(), "{rust_malformed:?}");
+        let rust_pairs: Vec<(&str, &str, usize)> = rust_citations
+            .iter()
+            .map(|c| (c.question_key.as_str(), c.resolution.as_str(), c.line))
+            .collect();
+        assert_eq!(
+            rust_pairs,
+            vec![
+                ("k", "v", 3),
+                ("k2", "v2", 6),
+                ("nested", "ok", 7),
+                ("lt", "ok", 8),
+            ]
+        );
+
+        // 2. Python triple-quoted strings (""" and '''): citations inside ignored, trailing comment parsed.
+        let py_multiline = concat!(
+            "doc = \"\"\"\n",
+            "# MARS_DECISION_REF(ignored=in_triple_double)\n",
+            "\"\"\"  # MARS_DECISION_REF(py.double=ok)\n",
+            "doc2 = '''\n",
+            "# MARS_DECISION_REF(ignored=in_triple_single)\n",
+            "'''  # MARS_DECISION_REF(py.single=ok)\n",
+        );
+        let (py_citations, py_malformed) =
+            parse_source_decision_citations_in_str("scripts/app.py", py_multiline);
+        assert!(py_malformed.is_empty(), "{py_malformed:?}");
+        let py_pairs: Vec<(&str, &str, usize)> = py_citations
+            .iter()
+            .map(|c| (c.question_key.as_str(), c.resolution.as_str(), c.line))
+            .collect();
+        assert_eq!(
+            py_pairs,
+            vec![("py.double", "ok", 3), ("py.single", "ok", 6)]
+        );
+
+        // 3. JS/TS multi-line template literals: citations inside ignored, trailing comment parsed.
+        let ts_multiline = concat!(
+            "const tmpl = `line 1\n",
+            "// MARS_DECISION_REF(ignored=in_js_template)\n",
+            "end`; // MARS_DECISION_REF(ts.template=ok)\n",
+        );
+        let (ts_citations, ts_malformed) =
+            parse_source_decision_citations_in_str("web/app.ts", ts_multiline);
+        assert!(ts_malformed.is_empty(), "{ts_malformed:?}");
+        assert_eq!(ts_citations.len(), 1);
+        assert_eq!(ts_citations[0].question_key, "ts.template");
+        assert_eq!(ts_citations[0].resolution, "ok");
+        assert_eq!(ts_citations[0].line, 3);
+
+        // 4. YAML / HTML / Haskell apostrophes do NOT swallow trailing citations.
+        let yaml = concat!(
+            "msg: don't  # MARS_DECISION_REF(k=old)\n",
+            "note: it's fine # MARS_DECISION_REF(k2=v2)\n",
+            "quoted: 'keep # MARS_DECISION_REF(ignored=in_yaml_str)' # MARS_DECISION_REF(k3=v3)\n",
+        );
+        let (yaml_citations, yaml_malformed) =
+            parse_source_decision_citations_in_str("deploy/config.yaml", yaml);
+        assert!(yaml_malformed.is_empty(), "{yaml_malformed:?}");
+        let yaml_pairs: Vec<(&str, &str, usize)> = yaml_citations
+            .iter()
+            .map(|c| (c.question_key.as_str(), c.resolution.as_str(), c.line))
+            .collect();
+        assert_eq!(
+            yaml_pairs,
+            vec![("k", "old", 1), ("k2", "v2", 2), ("k3", "v3", 3)]
+        );
+
+        let html = "<p>It's working and don't break</p> <!-- MARS_DECISION_REF(html.ok=v1) -->\n";
+        let (html_citations, html_malformed) =
+            parse_source_decision_citations_in_str("web/index.html", html);
+        assert!(html_malformed.is_empty(), "{html_malformed:?}");
+        assert_eq!(html_citations.len(), 1);
+        assert_eq!(html_citations[0].question_key, "html.ok");
+        assert_eq!(html_citations[0].resolution, "v1");
+
+        let haskell = "let x' = don't -- MARS_DECISION_REF(hs.ok=v1)\n";
+        let (hs_citations, hs_malformed) =
+            parse_source_decision_citations_in_str("src/Main.hs", haskell);
+        assert!(hs_malformed.is_empty(), "{hs_malformed:?}");
+        assert_eq!(hs_citations.len(), 1);
+        assert_eq!(hs_citations[0].question_key, "hs.ok");
+        assert_eq!(hs_citations[0].resolution, "v1");
+    }
+
     #[cfg(unix)]
     #[test]
-    fn scanner_ignores_symlinks_binary_oversized_and_protected_dirs() {
+    fn scanner_ignores_symlinks_binary_and_root_ignored_dirs_but_scans_nested_target() {
         use std::os::unix::fs::symlink;
 
         let (_temp, repo) = init_repo();
@@ -1853,12 +3045,17 @@ mod tests {
         let secret_file = outside.path().join("outside.rs");
         fs::write(&secret_file, "// MARS_DECISION_REF(secret.key=leaked)\n").expect("write secret");
 
-        fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        fs::create_dir_all(repo.join("src/target")).expect("mkdir src/target");
         fs::write(
             repo.join("src/good.rs"),
             "// MARS_DECISION_REF(api.transport=http_v2)\n",
         )
         .expect("write good");
+        fs::write(
+            repo.join("src/target/nested.rs"),
+            "// MARS_DECISION_REF(nested.target=scanned)\n",
+        )
+        .expect("write nested target");
         symlink(&secret_file, repo.join("src/link.rs")).expect("symlink file");
         symlink(outside.path(), repo.join("src/link_dir")).expect("symlink dir");
 
@@ -1869,13 +3066,8 @@ mod tests {
         )
         .expect("write binary");
 
-        // Oversized file > MAX_SOURCE_CITATION_FILE_BYTES
-        let mut oversized = vec![b'a'; (MAX_SOURCE_CITATION_FILE_BYTES as usize) + 64];
-        oversized.extend_from_slice(b"\n// MARS_DECISION_REF(big.key=ignored)\n");
-        fs::write(repo.join("src/huge.rs"), oversized).expect("write oversized");
-
-        // Ignored directories
-        for dir in [".maco", ".agents", "target"] {
+        // Root-level ignored directories
+        for dir in [".maco", ".agents", "target", "venv", ".cache"] {
             fs::create_dir_all(repo.join(dir)).expect("mkdir ignored");
             fs::write(
                 repo.join(dir).join("ignored.rs"),
@@ -1886,17 +3078,218 @@ mod tests {
 
         let scan = scan_source_decision_citations(&repo, None).expect("scan repo");
         assert!(scan.malformed.is_empty());
-        assert_eq!(scan.citations.len(), 1);
-        assert_eq!(scan.citations[0].path, "src/good.rs");
-        assert_eq!(scan.citations[0].question_key, "api.transport");
+        let found: Vec<(&str, &str)> = scan
+            .citations
+            .iter()
+            .map(|c| (c.path.as_str(), c.question_key.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("src/good.rs", "api.transport"),
+                ("src/target/nested.rs", "nested.target"),
+            ]
+        );
         assert_eq!(scan.summary.skipped_symlinks, 2);
         assert_eq!(scan.summary.skipped_binary_files, 1);
-        assert_eq!(scan.summary.skipped_oversized_files, 1);
-        assert!(scan.summary.skipped_ignored_entries >= 4);
+        assert!(scan.summary.skipped_ignored_entries >= 5);
+
+        // Strict --paths must reject missing paths, root-ignored paths, and symlink parents.
+        assert!(matches!(
+            scan_source_decision_citations(&repo, Some(&[PathBuf::from("nonexistent.rs")])),
+            Err(DecisionRefError::InvalidScanPath { .. })
+        ));
+        assert!(matches!(
+            scan_source_decision_citations(&repo, Some(&[PathBuf::from("target/ignored.rs")])),
+            Err(DecisionRefError::InvalidScanPath { .. })
+        ));
+        assert!(matches!(
+            scan_source_decision_citations(
+                &repo,
+                Some(&[PathBuf::from("src/link_dir/outside.rs")])
+            ),
+            Err(DecisionRefError::InvalidScanPath { .. })
+        ));
+        assert!(matches!(
+            scan_source_decision_citations(&repo, Some(&[PathBuf::from("src/link.rs")])),
+            Err(DecisionRefError::InvalidScanPath { .. })
+        ));
+        // Strict --paths allows legitimate nested src/target/nested.rs.
+        let nested_scan =
+            scan_source_decision_citations(&repo, Some(&[PathBuf::from("src/target/nested.rs")]))
+                .expect("nested src/target path must be accepted");
+        assert_eq!(nested_scan.citations.len(), 1);
+        assert_eq!(nested_scan.citations[0].question_key, "nested.target");
+
+        // Post-work AllowDeleted policy skips deleted paths and symlinks without following them.
+        let diff_scan = scan_source_decision_citations_with_policy(
+            &repo,
+            Some(&[
+                PathBuf::from("deleted_in_diff.rs"),
+                PathBuf::from("src/link_dir/outside.rs"),
+                PathBuf::from("src/good.rs"),
+            ]),
+            ScanFilterPolicy::AllowDeleted,
+        )
+        .expect("allow-deleted scan must succeed");
+        assert_eq!(diff_scan.citations.len(), 1);
+        assert_eq!(diff_scan.citations[0].path, "src/good.rs");
+        assert_eq!(diff_scan.summary.skipped_symlinks, 1);
+    }
+
+    #[test]
+    fn scanner_scans_multi_mib_source_files_and_fails_closed_on_bounds() {
+        let (_temp, repo) = init_repo();
+        fs::create_dir_all(repo.join("src")).expect("mkdir src");
+
+        // > 1 MiB source file (1.5+ MiB) MUST be scanned, never silently skipped.
+        let mut large_source = String::with_capacity(1_800_000);
+        for idx in 0..45_000usize {
+            large_source.push_str(&format!("pub const LINE_{idx}: usize = {idx};\n"));
+        }
+        large_source.push_str("// MARS_DECISION_REF(large.file=scanned_v1)\n");
+        assert!(large_source.len() > 1_500_000);
+        fs::write(repo.join("src/large.rs"), &large_source).expect("write large file");
+
+        let scan = scan_source_decision_citations(&repo, None).expect("scan >1 MiB source file");
+        assert!(scan.malformed.is_empty());
+        assert_eq!(scan.citations.len(), 1);
+        assert_eq!(scan.citations[0].path, "src/large.rs");
+        assert_eq!(scan.citations[0].question_key, "large.file");
+        assert_eq!(scan.citations[0].resolution, "scanned_v1");
+
+        // A text line exceeding MAX_SOURCE_CITATION_LINE_BYTES fails closed.
+        let long_line = "a".repeat(MAX_SOURCE_CITATION_LINE_BYTES + 128);
+        fs::write(repo.join("src/long_line.rs"), long_line).expect("write long line");
+        assert!(matches!(
+            scan_source_decision_citations(&repo, Some(&[PathBuf::from("src/long_line.rs")])),
+            Err(DecisionRefError::ScanBoundExceeded {
+                bound: "source line bytes",
+                ..
+            })
+        ));
+        fs::remove_file(repo.join("src/long_line.rs")).expect("cleanup long_line");
+
+        // A text source file exceeding MAX_SOURCE_CITATION_FILE_BYTES fails closed (not skipped).
+        let line_chunk = "pub const PAD: &str = \"0123456789abcdef0123456789abcdef\";\n";
+        let repeat_count = (MAX_SOURCE_CITATION_FILE_BYTES as usize / line_chunk.len()) + 32;
+        let oversized_text = line_chunk.repeat(repeat_count);
+        fs::write(repo.join("src/oversized.rs"), oversized_text).expect("write oversized text");
+        assert!(matches!(
+            scan_source_decision_citations(&repo, Some(&[PathBuf::from("src/oversized.rs")])),
+            Err(DecisionRefError::ScanBoundExceeded {
+                bound: "source file bytes",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn mars_repository_self_verifies_source_citations_including_large_files() {
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = crate_dir
+            .parent()
+            .and_then(Path::parent)
+            .expect("mars workspace root");
+
+        // Verify cli.rs, decision_ref.rs, and the full crates/mars/src tree (including >1 MiB files).
+        let src_report = verify_source_decision_citations(
+            repo_root,
+            Some(&[
+                PathBuf::from("crates/mars/src/cli.rs"),
+                PathBuf::from("crates/mars/src/decision_ref.rs"),
+                PathBuf::from("crates/mars/src"),
+            ]),
+        )
+        .expect("self-verify crates/mars/src");
+        assert!(
+            src_report.verified,
+            "unexpected citation failures in crates/mars/src: {:?}",
+            src_report.failures
+        );
+        assert!(
+            src_report.summary.scanned_files >= 20,
+            "expected crates/mars/src scan to traverse real source files"
+        );
+
+        // Also verify full tracked repository scan fits comfortably within bounds.
+        let full_report =
+            verify_source_decision_citations(repo_root, None).expect("self-verify full repo");
+        assert!(
+            full_report.verified,
+            "unexpected citation failures in MARS repo: {:?}",
+            full_report.failures
+        );
+        assert!(
+            full_report.summary.scanned_bytes > 32 * 1024 * 1024,
+            "expected full repo scan to cover MARS's >32 MiB tracked tree (scanned {} bytes)",
+            full_report.summary.scanned_bytes
+        );
+    }
+
+    #[test]
+    fn verify_source_citations_against_registry_covers_all_states() {
+        let scan = SourceCitationScanReport {
+            citations: vec![SourceDecisionCitation {
+                path: "src/api.rs".to_string(),
+                line: 2,
+                column: 4,
+                question_key: "api.transport".to_string(),
+                resolution: "http_v2".to_string(),
+            }],
+            malformed: Vec::new(),
+            summary: SourceCitationScanSummary::default(),
+        };
+
+        // 1. Missing store fails closed.
+        let missing = verify_source_decision_citations_against_registry(&scan, None);
+        assert!(!missing.verified);
+        assert_eq!(
+            missing.failures[0].kind,
+            SourceCitationFailureKind::StoreMissing
+        );
+
+        // 2. Open claim fails closed.
+        let registry = DecisionRegistry::new();
+        registry
+            .claim_open("api.transport", "Which transport?", "planner-a")
+            .expect("claim open");
+        let open = verify_source_decision_citations_against_registry(&scan, Some(&registry));
+        assert!(!open.verified);
+        assert_eq!(
+            open.failures[0].kind,
+            SourceCitationFailureKind::ClaimNotResolved {
+                status: DecisionClaimStatus::Open
+            }
+        );
+
+        // 3. Matching resolved record passes.
+        registry
+            .resolve_claim("api.transport", "planner-a", "http_v2", test_scope())
+            .expect("resolve");
+        let pass = verify_source_decision_citations_against_registry(&scan, Some(&registry));
+        assert!(pass.verified);
+        assert_eq!(pass.valid_citations, 1);
+
+        // 4. Stale resolution fails closed.
+        let mut stale_scan = scan.clone();
+        stale_scan.citations[0].resolution = "http_v1".to_string();
+        let stale = verify_source_decision_citations_against_registry(&stale_scan, Some(&registry));
+        assert!(!stale.verified);
+        assert_eq!(
+            stale.failures[0].kind,
+            SourceCitationFailureKind::ResolutionMismatch {
+                current_resolution: "http_v2".to_string()
+            }
+        );
     }
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "creating the repository key needs Linux"
+    )]
     fn verify_source_citations_handles_zero_missing_pass_stale_and_open_cases() {
         let (_temp, repo) = init_repo();
         fs::create_dir_all(repo.join("src")).expect("mkdir src");

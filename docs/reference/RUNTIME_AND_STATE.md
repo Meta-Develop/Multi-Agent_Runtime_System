@@ -942,20 +942,33 @@ Repository-wide architectural design decisions are persisted in the
 Git-common `authenticated-decision-registry-v1` snapshot namespace via
 `DecisionStore`, shared across primary and linked agent worktrees. Contradictory
 resolutions over overlapping `DecisionScope` keys fail closed before persist.
+Open claims enforce owning-assignment checks across `resolve_claim`,
+`supersede_claim`, `reconcile_decision`, and `supersede_decision`, and
+reconciling or superseding an active record without explicit scope flags
+preserves its previous `DecisionScope`.
 
 Beyond plan-time (`decision_refs`) and merge-arbitration checks, source files
 may embed machine-checkable citations in comments using
 `MARS_DECISION_REF(question_key=resolution)`. The static scanner
 (`scan_source_decision_citations` / `verify_source_decision_citations`) enforces
-MARS's bounded, no-follow file-reading invariants:
+MARS's bounded, streaming, no-follow file-reading invariants:
 
-- Symlinks (directory or file), binary/non-UTF-8 files, oversized files
-  (> 1 MiB), and ignored VCS/build/agent directories (`.git`, `.maco`, `.mars`,
-  `.agents`, `.worktrees`, `target`, `node_modules`, Python caches/venvs) are
-  never followed or treated as citations.
-- Total scanned files (8,192), total scanned bytes (32 MiB), directory depth
-  (64), and parsed citation count (4,096) are strictly bounded and fail closed
-  if exceeded.
+- Full repository scans enumerate Git-tracked regular files from the repository
+  index when present (falling back to a descriptor-bound no-follow directory
+  walk on empty-index/non-Git directories), so untracked build output is not
+  read while legitimate nested tracked directories such as `src/target/` remain
+  scanned.
+- Every path component is opened without following symlinks (`O_NOFOLLOW` /
+  descriptor checks); explicit CLI `--paths` entries are validated strictly
+  (missing, root-ignored, or symlinked targets/parents fail closed), while
+  post-work candidate diff verification uses `ScanFilterPolicy::AllowDeleted`
+  so deleted files in a diff do not trigger false failures.
+- Binary/non-UTF-8 files (detected via NUL bytes or invalid UTF-8) and symlinks
+  are skipped without following links. Text files are read through a streaming
+  line reader bounded at 64 KiB per line, 16 MiB per text file, 256 MiB total
+  text bytes, 32,768 files, directory depth 64, and 4,096 parsed citations;
+  exceeding any bound fails closed rather than silently skipping large source
+  files.
 - All verification failures and invalidation reports emit normalized
   repository-relative paths and 1-based line numbers, never absolute host paths.
 - Repositories with zero citations and no `DecisionStore` pass cleanly without
@@ -965,28 +978,44 @@ MARS's bounded, no-follow file-reading invariants:
 
 `post_work_verification::check_candidate` automatically verifies
 `MARS_DECISION_REF(question_key=resolution)` citations across every modified or
-added file in an execution candidate's worktree against the repository's
+added file in an execution candidate's worktree (both with and without a
+deferred post-work verification contract) against the repository's
 authenticated `DecisionStore`. Any malformed, unresolved, unknown, or stale
 citation rejects the candidate before parent review. `mars decision verify`
-(with worktree-bounded `--repo` and `--paths` options) is also recognized as a
-deterministic verification check command in post-work verification.
+(with worktree-bounded `--repo` and existing non-symlink `--paths` options) is
+also recognized as a deterministic verification check command in post-work
+verification.
 
-### Automatic reconciliation propagation and downstream invalidation
+### Downstream invalidation propagation and recovery
 
 When an existing decision is resolved, reconciled, or superseded through
 `DecisionStore` (`resolve_claim_with_propagation`, `reconcile_decision`,
-`supersede_decision`) or the CLI (`mars decision resolve` /
-`mars decision supersede`), MARS scans tracked regular files in the repository's
-Git index for citations of that `question_key` whose resolution is now stale
-(or all citations when superseded without replacement) and emits:
+`supersede_decision`) or the CLI (`mars decision resolve` / `reconcile` /
+`supersede`), MARS scans Git-tracked regular files for citations of that
+`question_key` whose resolution is now stale (or all citations when superseded
+without replacement) and emits a `DecisionPropagationReport` containing:
 
-- A bounded `DecisionInvalidationReport` listing stale `path:line` sites, old
-  vs. new resolution, and sorted grouped target paths.
+- A bounded `DecisionInvalidationReport` listing stale `path:line` sites (up to
+  512 sites / 128 target paths), old vs. new resolution, and sorted grouped
+  target paths.
 - Deterministic, single-generation bounded `DecisionFollowUpCandidate` items
-  (`follow_up_queue::decision_invalidation_follow_up_candidates`) carrying the
-  reconciled `DecisionRef` and scoped repo-relative paths.
+  (`follow_up_queue::decision_invalidation_follow_up_candidates_with_truncation`,
+  capped at 16 candidates) carrying the reconciled `DecisionRef` and scoped
+  repo-relative paths, optionally persisted via `--emit-follow-up-queue <path>`.
 - Deterministic, blocking `EscalationProposal` inputs
-  (`supervise::escalation::decision_invalidation_escalation_proposals` and
-  `RunEscalationLedger::ingest_decision_invalidation`) with kind
-  `architecture_conflict` so dependent lanes automatically receive targeted
-  update work.
+  (`supervise::escalation::decision_invalidation_escalation_proposals_with_truncation`,
+  capped at 16 proposals) with kind `architecture_conflict`, ingestible into
+  `RunEscalationLedger` via `RunEscalationLedger::ingest_decision_invalidation`
+  (and optionally persisted as ledger records via `--emit-escalations <path>`).
+- Explicit `truncated`, `follow_up_candidates_truncated`, and
+  `escalation_proposals_truncated` booleans whenever any bound truncates output.
+
+Read-only recovery is provided by `DecisionStore::recompute_invalidation_for_question`
+and `mars decision invalidations --repo <path> --question-key <key>`, which
+recompute the full propagation report and optional follow-up/escalation
+artifacts from the persisted `DecisionStore` without mutating state. During
+non-simulation supervisor runs, the scheduler also snapshots existing
+`DecisionStore` resolutions before waves and invokes
+`RunEscalationLedger::ingest_decision_invalidation` if a decision transitions
+mid-run with stale tracked citations so blocking escalation records are
+captured in the run's escalation ledger.

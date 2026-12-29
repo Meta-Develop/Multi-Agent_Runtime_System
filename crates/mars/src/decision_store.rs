@@ -18,16 +18,20 @@ use crate::{
     },
     authenticated_snapshot::{AuthenticatedSnapshot, AuthenticatedSnapshotStore, SnapshotSpec},
     decision_claim::{
-        detect_decision_contradictions, DecisionClaim, DecisionReconciliationOutcome,
-        DecisionRecord, DecisionRegistry, DecisionRegistrySnapshot, DecisionScope,
-        DecisionSupersessionOutcome,
+        detect_decision_contradictions, DecisionClaim, DecisionClaimStatus,
+        DecisionReconciliationOutcome, DecisionRecord, DecisionRegistry, DecisionRegistrySnapshot,
+        DecisionScope, DecisionSupersessionOutcome,
     },
-    decision_ref::{collect_tracked_decision_invalidation_report, DecisionInvalidationReport},
-    follow_up_queue::decision_invalidation_follow_up_candidates,
+    decision_ref::{
+        collect_tracked_decision_invalidation_report, DecisionInvalidationReport, DecisionRef,
+    },
+    follow_up_queue::decision_invalidation_follow_up_candidates_with_truncation,
     safe_state::SafeRoot,
     state_journal::JournalSpec,
     supervise::{
-        escalation::{decision_invalidation_escalation_proposals, EscalationProposal},
+        escalation::{
+            decision_invalidation_escalation_proposals_with_truncation, EscalationProposal,
+        },
         AgentRole,
     },
 };
@@ -41,7 +45,10 @@ use std::path::{Path, PathBuf};
 pub struct DecisionPropagationReport {
     pub invalidation: DecisionInvalidationReport,
     pub follow_up_candidates: Vec<DecisionFollowUpCandidate>,
+    pub follow_up_candidates_truncated: bool,
     pub escalation_proposals: Vec<EscalationProposal>,
+    pub escalation_proposals_truncated: bool,
+    pub truncated: bool,
 }
 
 /// Result of resolving an open claim together with downstream invalidation propagation.
@@ -316,6 +323,7 @@ impl DecisionStore {
     }
 
     /// Reconciles an existing claim or resolved record to a new resolution,
+    /// preserving the previous active record's scope when `scope` is `None`,
     /// persists the contradiction-checked snapshot, and automatically emits
     /// downstream invalidation targets, bounded follow-up candidates, and
     /// escalation proposals for tracked source files carrying stale citations.
@@ -324,7 +332,7 @@ impl DecisionStore {
         question_key: impl AsRef<str>,
         deciding_assignment: impl AsRef<str>,
         new_resolution: impl AsRef<str>,
-        scope: DecisionScope,
+        scope: Option<DecisionScope>,
         origin_role: AgentRole,
     ) -> Result<DecisionReconciliationWithPropagation> {
         let question_key = question_key.as_ref().to_string();
@@ -391,6 +399,73 @@ impl DecisionStore {
         })
     }
 
+    /// Read-only propagation recomputation for a persisted decision question.
+    ///
+    /// Inspects the saved `DecisionStore` snapshot without mutating state and
+    /// recomputes the [`DecisionPropagationReport`] for `question_key` so
+    /// operators and supervisors can recover cleanly if a prior propagation
+    /// scan failed after persisting a decision update.
+    pub fn recompute_invalidation_for_question(
+        &self,
+        question_key: impl AsRef<str>,
+        origin_role: AgentRole,
+    ) -> Result<DecisionPropagationReport> {
+        let normalized_key = DecisionRef::new(question_key.as_ref())
+            .context("invalid decision question_key for invalidation recomputation")?
+            .question_key()
+            .to_string();
+        let snapshot = self.load_registry()?.snapshot()?;
+        let claim = snapshot
+            .claims
+            .iter()
+            .find(|claim| claim.question_key() == normalized_key);
+        let record = snapshot
+            .records
+            .iter()
+            .rev()
+            .find(|record| record.question_key() == normalized_key);
+
+        if claim.is_none() && record.is_none() {
+            bail!(
+                "decision question key '{}' is not registered in DecisionStore",
+                normalized_key
+            );
+        }
+
+        let (new_resolution, deciding_assignment) = match (claim, record) {
+            (Some(claim), _)
+                if matches!(
+                    claim.status(),
+                    DecisionClaimStatus::Open | DecisionClaimStatus::Superseded
+                ) =>
+            {
+                (None, claim.owning_assignment().to_string())
+            }
+            (_, Some(record)) => (
+                Some(record.resolution().to_string()),
+                record.deciding_assignment().to_string(),
+            ),
+            (Some(claim), None) => (
+                claim.resolution().map(str::to_string),
+                claim.owning_assignment().to_string(),
+            ),
+            (None, None) => {
+                bail!(
+                    "decision question key '{}' is not registered in DecisionStore",
+                    normalized_key
+                );
+            }
+        };
+
+        self.propagate_invalidation_for_decision(
+            &normalized_key,
+            None,
+            new_resolution.as_deref(),
+            &deciding_assignment,
+            origin_role,
+        )
+    }
+
     /// Queries tracked source files citing `question_key` whose resolution is
     /// stale relative to `new_resolution` (or all citing files when
     /// `new_resolution` is `None`) and constructs bounded downstream
@@ -410,13 +485,20 @@ impl DecisionStore {
             new_resolution,
             deciding_assignment,
         )?;
-        let follow_up_candidates = decision_invalidation_follow_up_candidates(&invalidation)?;
-        let escalation_proposals =
-            decision_invalidation_escalation_proposals(&invalidation, origin_role)?;
+        let (follow_up_candidates, follow_up_candidates_truncated) =
+            decision_invalidation_follow_up_candidates_with_truncation(&invalidation)?;
+        let (escalation_proposals, escalation_proposals_truncated) =
+            decision_invalidation_escalation_proposals_with_truncation(&invalidation, origin_role)?;
+        let truncated = invalidation.truncated
+            || follow_up_candidates_truncated
+            || escalation_proposals_truncated;
         Ok(DecisionPropagationReport {
             invalidation,
             follow_up_candidates,
+            follow_up_candidates_truncated,
             escalation_proposals,
+            escalation_proposals_truncated,
+            truncated,
         })
     }
 
@@ -961,16 +1043,38 @@ mod tests {
             )
             .expect("initial resolve");
 
-        // Reconcile to http_v2: client.rs and runner.rs become stale; fresh.rs already matches.
+        // Reconcile to http_v2 with scope=None (preserving prior scope):
+        // client.rs and runner.rs become stale; fresh.rs already matches.
         let reconciled = store
             .reconcile_decision(
                 "api.transport",
                 "planner-reconcile",
                 "http_v2",
-                scope(&["api"], &[], &[]),
+                None,
                 AgentRole::ChildOrchestrator,
             )
             .expect("reconcile decision");
+        assert_eq!(
+            reconciled.outcome.record.scope(),
+            &scope(&["api"], &[], &[])
+        );
+
+        // Read-only invalidations recomputation matches reconciled propagation without mutating state.
+        let recomputed = store
+            .recompute_invalidation_for_question("api.transport", AgentRole::ChildOrchestrator)
+            .expect("recompute invalidations");
+        assert_eq!(
+            recomputed.invalidation.target_paths,
+            reconciled.propagation.invalidation.target_paths
+        );
+        assert_eq!(
+            recomputed.follow_up_candidates,
+            reconciled.propagation.follow_up_candidates
+        );
+        assert_eq!(
+            recomputed.escalation_proposals,
+            reconciled.propagation.escalation_proposals
+        );
         assert_eq!(
             reconciled.outcome.previous_resolution.as_deref(),
             Some("http_v1")

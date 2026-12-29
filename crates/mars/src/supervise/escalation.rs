@@ -665,8 +665,19 @@ pub fn decision_invalidation_escalation_proposals(
     report: &DecisionInvalidationReport,
     origin_role: AgentRole,
 ) -> Result<Vec<EscalationProposal>> {
+    Ok(decision_invalidation_escalation_proposals_with_truncation(report, origin_role)?.0)
+}
+
+/// Converts a [`DecisionInvalidationReport`] into bounded, deterministic
+/// [`EscalationProposal`] inputs together with a `truncated` flag that is
+/// `true` whenever input truncation, the [`MAX_DECISION_ESCALATION_PROPOSALS`]
+/// cap, or the per-proposal evidence cap drops items.
+pub fn decision_invalidation_escalation_proposals_with_truncation(
+    report: &DecisionInvalidationReport,
+    origin_role: AgentRole,
+) -> Result<(Vec<EscalationProposal>, bool)> {
     if report.targets.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), report.truncated));
     }
     if report.question_key.trim().is_empty() {
         bail!("decision invalidation report question_key must not be empty");
@@ -691,11 +702,13 @@ pub fn decision_invalidation_escalation_proposals(
     }
 
     let mut proposals = Vec::new();
+    let mut truncated = report.truncated;
     for (_group, mut paths) in grouped_paths {
         paths.sort();
         paths.dedup();
         for chunk in paths.chunks(MAX_DECISION_ESCALATION_PATHS_PER_PROPOSAL) {
             if proposals.len() >= MAX_DECISION_ESCALATION_PROPOSALS {
+                truncated = true;
                 break;
             }
             let path_strings: Vec<String> = chunk
@@ -737,6 +750,7 @@ pub fn decision_invalidation_escalation_proposals(
                 if let Some(sites) = sites_by_path.get(path_str.as_str()) {
                     for (line, cited) in sites {
                         if evidence.len() >= MAX_DECISION_ESCALATION_EVIDENCE_ITEMS {
+                            truncated = true;
                             break;
                         }
                         evidence.push(format!(
@@ -787,12 +801,9 @@ pub fn decision_invalidation_escalation_proposals(
             proposal.validate()?;
             proposals.push(proposal);
         }
-        if proposals.len() >= MAX_DECISION_ESCALATION_PROPOSALS {
-            break;
-        }
     }
 
-    Ok(proposals)
+    Ok((proposals, truncated))
 }
 
 fn decision_escalation_group_key(path: &Path) -> String {
@@ -1151,6 +1162,37 @@ mod tests {
         assert_eq!(ids_first, ids_second);
         assert_eq!(ledger.records().len(), 2);
         assert!(ledger.has_unresolved());
+
+        // Truncation above MAX_DECISION_ESCALATION_PROPOSALS (16) is explicitly signaled.
+        let many: Vec<SourceDecisionCitation> = (0..32)
+            .map(|idx| SourceDecisionCitation {
+                path: format!("src/mod_{idx:02}/file.rs"),
+                line: 1,
+                column: 1,
+                question_key: "api.transport".to_string(),
+                resolution: "http_v1".to_string(),
+            })
+            .collect();
+        let big_report = build_decision_invalidation_report(
+            "api.transport",
+            Some("http_v1"),
+            Some("http_v2"),
+            "o1-reconcile",
+            &many,
+        );
+        let (bounded, truncated) = decision_invalidation_escalation_proposals_with_truncation(
+            &big_report,
+            AgentRole::ChildOrchestrator,
+        )?;
+        assert_eq!(bounded.len(), MAX_DECISION_ESCALATION_PROPOSALS);
+        assert!(truncated, "truncation above 16 proposals must be signaled");
+        assert!(
+            !decision_invalidation_escalation_proposals_with_truncation(
+                &report,
+                AgentRole::ChildOrchestrator
+            )?
+            .1
+        );
         Ok(())
     }
 

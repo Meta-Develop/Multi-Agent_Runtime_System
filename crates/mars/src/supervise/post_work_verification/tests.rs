@@ -1852,6 +1852,100 @@ fn mars_decision_verify_is_recognized_as_a_deterministic_check() {
         &fixture.repo,
         0
     ));
+    assert!(
+        !is_real_check(
+            &words(&[
+                "mars",
+                "decision",
+                "verify",
+                "--repo",
+                ".",
+                "--paths",
+                "nonexistent"
+            ]),
+            &fixture.repo,
+            0
+        ),
+        "mars decision verify --paths nonexistent must not pass as a vacuous check"
+    );
+    assert!(
+        !is_real_check(
+            &words(&[
+                "mars",
+                "decision",
+                "verify",
+                "--repo",
+                ".",
+                "--paths=nonexistent"
+            ]),
+            &fixture.repo,
+            0
+        ),
+        "mars decision verify --paths=nonexistent must not pass as a vacuous check"
+    );
+}
+
+#[test]
+fn no_contract_candidate_check_enforces_decision_citations_and_allows_deleted_files() {
+    let fixture = fixture();
+    let plan = lower(&fixture.repo, SCRIPT, "Make scripts/deploy.sh quieter.");
+    let mut execution = plan.assignments.last().expect("execution Worker").clone();
+    execution.notes = None;
+    assert_eq!(declaration(&execution).expect("valid notes"), None);
+
+    let candidate_for = |changed: &[&str]| SupervisorCandidateInspection {
+        binding: CandidateValidationBinding {
+            version: 1,
+            agent_id: execution.id.clone(),
+            primary_head: None,
+            agent_head: None,
+            merge_base: None,
+            diff_oid: "2".repeat(40),
+        },
+        changed_paths: paths(changed),
+    };
+
+    // 1. Clean candidate without citations passes the no-contract branch.
+    let mut clean_report = injected_child_report(&execution);
+    let clean_candidate = candidate_for(&["tools/report.py"]);
+    assert!(check_candidate_without_contract(
+        Some(&fixture.repo),
+        &fixture.repo,
+        Some(&clean_candidate),
+        &mut clean_report,
+    ));
+    assert!(!clean_report.rejected);
+
+    // 2. Deleted file in candidate diff passes cleanly under AllowDeleted policy.
+    let mut deleted_report = injected_child_report(&execution);
+    let deleted_candidate = candidate_for(&["tools/removed_in_diff.py"]);
+    assert!(check_candidate_without_contract(
+        Some(&fixture.repo),
+        &fixture.repo,
+        Some(&deleted_candidate),
+        &mut deleted_report,
+    ));
+    assert!(!deleted_report.rejected);
+
+    // 3. Malformed citation rejects the candidate and records a blocking finding.
+    fs::write(
+        fixture.repo.join("tools/report.py"),
+        "# MARS_DECISION_REF(api.transport)\nprint('report')\n",
+    )
+    .expect("write malformed citation");
+    let mut rejected_report = injected_child_report(&execution);
+    let bad_candidate = candidate_for(&["tools/report.py"]);
+    assert!(!check_candidate_without_contract(
+        Some(&fixture.repo),
+        &fixture.repo,
+        Some(&bad_candidate),
+        &mut rejected_report,
+    ));
+    assert!(rejected_report.rejected && !rejected_report.accepted);
+    assert!(rejected_report
+        .findings
+        .iter()
+        .any(|finding| finding.message.contains("tools/report.py:1")));
 }
 
 #[test]
