@@ -645,8 +645,8 @@ describe('Dashboard quota visibility', () => {
 
   it('warns when a launch-tool provider has stored accounts but none selected', async () => {
     const launchProvider = provider(
-      'gemini-cli',
-      'Gemini CLI',
+      'antigravity-cli',
+      'Antigravity CLI',
       'experimental',
       ['launch-tool'],
     )
@@ -672,7 +672,7 @@ describe('Dashboard quota visibility', () => {
 
     const status = await screen.findByRole('list', { name: 'Adapter status' })
     expect(status).toHaveTextContent(
-      'Gemini CLI has stored accounts but none is selected for app launch.',
+      'Antigravity CLI has stored accounts but none is selected for app launch.',
     )
     expect(status).not.toHaveTextContent('Codex CLI has stored accounts')
   })
@@ -763,17 +763,18 @@ describe('Dashboard quota visibility', () => {
     render(<Dashboard />, { wrapper: MemoryRouter })
 
     const summary = await screen.findByRole('region', {
-      name: 'Account authority',
+      name: /Local credential store/,
     })
     expect(
       await within(summary).findByText(/Affected providers \(6\)/),
     ).toHaveTextContent(providers.map((item) => item.displayName).join(', '))
     expect(
-      screen.getAllByRole('heading', { name: 'Account authority' }),
+      screen.getAllByRole('heading', { name: /Local credential store/ }),
     ).toHaveLength(1)
+    expect(within(summary).getByText('Not set up')).toBeVisible()
     expect(
       within(summary).getByRole('link', {
-        name: 'Settings → Account authority',
+        name: 'Settings → Local credential store',
       }),
     ).toHaveAttribute('href', '/settings')
     expect(
@@ -793,9 +794,7 @@ describe('Dashboard quota visibility', () => {
     )
     expect(screen.getByText(message, { exact: false })).not.toBeVisible()
 
-    await user.click(
-      within(summary).getByText('Account authority technical details'),
-    )
+    await user.click(within(summary).getByText('Technical details'))
     expect(
       within(summary).getByText(/Last completed check 12: setup-required/),
     ).toBeVisible()
@@ -893,7 +892,9 @@ describe('Dashboard quota visibility', () => {
       within(card).getByText(/current remaining quota is unverified/i),
     ).toBeVisible()
     expect(within(card).getByText(/Source: local-file/)).toBeVisible()
-    const summary = screen.getByRole('region', { name: 'Account authority' })
+    const summary = screen.getByRole('region', {
+      name: /Local credential store/,
+    })
     expect(
       within(summary).getByText(/Affected providers \(1\)/),
     ).toHaveTextContent(blocked.displayName)
@@ -918,9 +919,7 @@ describe('Dashboard quota visibility', () => {
     expect(
       within(retainedCard).queryByRole('progressbar'),
     ).not.toBeInTheDocument()
-    await user.click(
-      within(summary).getByText('Account authority technical details'),
-    )
+    await user.click(within(summary).getByText('Technical details'))
     expect(within(summary).getAllByRole('listitem')).toHaveLength(1)
   })
 
@@ -950,7 +949,7 @@ describe('Dashboard quota visibility', () => {
     await user.click(screen.getByRole('button', { name: 'List' }))
     expect(screen.getByRole('list', { name: 'Quota list' })).toBeVisible()
     expect(
-      screen.getAllByRole('heading', { name: 'Account authority' }),
+      screen.getAllByRole('heading', { name: /Local credential store/ }),
     ).toHaveLength(1)
     expect(screen.getAllByRole('article')).toHaveLength(PROVIDERS.length)
   })
@@ -1021,7 +1020,13 @@ describe('Dashboard quota visibility', () => {
     expect(
       await screen.findByRole('list', { name: 'Quota grid' }),
     ).toBeVisible()
-    expect(screen.getByText('Account authority is ready.')).toBeVisible()
+    // Once healthy, the local credential store notice is completely hidden.
+    expect(
+      screen.queryByRole('heading', { name: /Local credential store/ }),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('Account authority is ready.'),
+    ).not.toBeInTheDocument()
     expect(screen.queryByText(/Affected providers/)).not.toBeInTheDocument()
     expect(
       screen.queryByText(/Install the managed authority connection/),
@@ -1060,10 +1065,10 @@ describe('Dashboard quota visibility', () => {
     render(<Dashboard />, { wrapper: MemoryRouter })
     const affected = await screen.findByText(/Affected providers \(2\)/)
     expect(affected).toHaveTextContent('Claude Code, Codex CLI')
-    const summary = screen.getByRole('region', { name: 'Account authority' })
-    await user.click(
-      within(summary).getByText('Account authority technical details'),
-    )
+    const summary = screen.getByRole('region', {
+      name: /Local credential store/,
+    })
+    await user.click(within(summary).getByText('Technical details'))
     const diagnostics = within(summary).getAllByRole('listitem')
     expect(diagnostics).toHaveLength(2)
     expect(diagnostics[0]).toHaveTextContent(
@@ -1216,7 +1221,7 @@ describe('Dashboard native account authority errors', () => {
   })
 
   it.each(['setup-required', 'invalid-configuration', 'unavailable'] as const)(
-    'groups typed native %s rejections and recovers through Retry account authority',
+    'groups typed native %s rejections and recovers through Retry connection',
     async (state) => {
       const user = userEvent.setup()
       let recovered = false
@@ -1248,17 +1253,19 @@ describe('Dashboard native account authority errors', () => {
       })
       render(<Dashboard />, { wrapper: MemoryRouter })
       expect(
-        await screen.findByText(/Account authority state could not be checked/),
+        await screen.findByText(/Could not check the local credential store/),
       ).toBeVisible()
       await waitFor(() =>
         expect(
-          screen.getByRole('button', { name: 'Retry account authority' }),
+          screen.getByRole('button', { name: 'Retry connection' }),
         ).toBeEnabled(),
       )
-      const summary = screen.getByRole('region', { name: 'Account authority' })
+      const summary = screen.getByRole('region', {
+        name: /Local credential store/,
+      })
       expect(
         within(summary).getByRole('link', {
-          name: 'Settings → Account authority',
+          name: 'Settings → Local credential store',
         }),
       ).toHaveAttribute('href', '/settings')
       expect(screen.queryByText(/Affected providers/)).not.toBeInTheDocument()
@@ -1269,9 +1276,7 @@ describe('Dashboard native account authority errors', () => {
         screen.queryByText(/No accounts are listed/),
       ).not.toBeInTheDocument()
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-      await user.click(
-        within(summary).getByText('Account authority technical details'),
-      )
+      await user.click(within(summary).getByText('Technical details'))
       const diagnostic = within(summary).getByRole('listitem')
       expect(diagnostic).toHaveTextContent(
         `account-authority-unavailable (${state})`,
@@ -1286,12 +1291,12 @@ describe('Dashboard native account authority errors', () => {
       expect(screen.queryByText(/Last completed check/)).not.toBeInTheDocument()
 
       recovered = true
-      await user.click(
-        screen.getByRole('button', { name: 'Retry account authority' }),
+      await user.click(screen.getByRole('button', { name: 'Retry connection' }))
+      await waitFor(() =>
+        expect(
+          screen.queryByRole('heading', { name: /Local credential store/ }),
+        ).not.toBeInTheDocument(),
       )
-      expect(
-        await screen.findByText('Account authority is ready.'),
-      ).toBeVisible()
       expect(
         await screen.findByRole('article', {
           name: `${accountLabel(CLAUDE_PROVIDER)} quota`,
@@ -1301,7 +1306,7 @@ describe('Dashboard native account authority errors', () => {
         screen.queryByText(cause.message, { exact: false }),
       ).not.toBeInTheDocument()
       expect(
-        screen.queryByText(/Account authority state could not be checked/),
+        screen.queryByText(/Could not check the local credential store/),
       ).not.toBeInTheDocument()
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
       expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([
@@ -1325,7 +1330,7 @@ const PROVIDERS: ProviderDescriptor[] = [
   CODEX_PROVIDER,
   provider('cursor', 'Cursor', 'planned'),
   provider('grok-cli', 'Grok CLI'),
-  provider('gemini-cli', 'Gemini CLI'),
+  provider('antigravity-cli', 'Antigravity CLI'),
 ]
 
 function provider(

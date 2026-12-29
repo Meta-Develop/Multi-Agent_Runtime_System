@@ -19,7 +19,6 @@ const ACCOUNT_ID_MAX_LENGTH = 128
 
 /** Providers that can import an API key from a native parent-process variable. */
 const PARENT_API_KEY_ENV: Readonly<Record<string, string>> = {
-  'gemini-cli': 'GEMINI_API_KEY',
   'vibe-cli': 'MISTRAL_API_KEY',
 }
 
@@ -28,8 +27,8 @@ const COPILOT_TOKEN_ENV = ['COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN']
 
 /**
  * Adds a stored account for one adapter. The nickname is the account id.
- * OAuth adapters use the core login lifecycle. Gemini and Mistral Vibe can
- * also import GEMINI_API_KEY / MISTRAL_API_KEY from the native parent process.
+ * OAuth adapters use the core login lifecycle. Mistral Vibe can also import
+ * MISTRAL_API_KEY from the native parent process.
  * GitHub Copilot imports a token from the native parent process here (the
  * OAuth device flow prints its code in a terminal: `mars account add copilot`).
  * Every added account joins the provider's multi-account usage ranking. This
@@ -204,21 +203,6 @@ function addFlow(provider: ProviderDescriptor): {
   submitLabel: string
   submitHint: ReactNode
 } {
-  if (provider.id === 'gemini-cli') {
-    return {
-      heading: `Sign in to ${provider.displayName}`,
-      steps: [
-        <>
-          Finish Google sign-in in the browser that opens, then return here.
-          This window never takes a password.
-        </>,
-      ],
-      submitLabel: `Sign in to ${provider.displayName}`,
-      submitHint:
-        'The browser completes Google sign-in. This window never takes a password.',
-    }
-  }
-
   if (provider.id === 'antigravity-cli') {
     return {
       heading: `Sign in to ${provider.displayName}`,

@@ -595,7 +595,7 @@ describe('analytics pure helpers', () => {
         snapshots: [],
       },
       {
-        providerId: 'gemini',
+        providerId: 'antigravity-cli',
         planLabel: null,
         outcome: {
           kind: 'failed',
@@ -624,7 +624,7 @@ describe('analytics pure helpers', () => {
         message: 'No quota signal observed for this provider.',
       },
       {
-        providerId: 'gemini',
+        providerId: 'antigravity-cli',
         kind: 'failed',
         message: 'quota cache unreadable',
       },

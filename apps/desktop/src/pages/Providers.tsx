@@ -272,7 +272,9 @@ export default function Providers() {
     ])
     if (!mounted.current || generation !== detection.current) return
     if (providerResult.status === 'fulfilled') {
-      setProviders(providerResult.value)
+      setProviders(
+        providerResult.value.filter((provider) => provider.id !== 'gemini-cli'),
+      )
       setError(null)
     } else {
       setError(String(providerResult.reason))
@@ -280,7 +282,7 @@ export default function Providers() {
     setDependencies(
       dependencyResult.status === 'fulfilled' &&
         Array.isArray(dependencyResult.value)
-        ? dependencyResult.value
+        ? dependencyResult.value.filter((dep) => dep.id !== 'gemini-cli')
         : null,
     )
     setRefreshing(false)
@@ -512,15 +514,13 @@ export default function Providers() {
                       </span>
                     </td>
                     <td className="space-y-1 py-2.5 text-xs">
-                      {(canGuiOAuth || provider.id === 'gemini-cli') && (
+                      {canGuiOAuth && (
                         <div>
                           <Link
                             to={`/accounts?provider=${encodeURIComponent(provider.id)}`}
                             className="font-medium text-ink underline decoration-border-strong underline-offset-4 hover:decoration-ink"
                           >
-                            {canGuiOAuth
-                              ? 'Sign in (GUI OAuth)'
-                              : 'Manage accounts'}
+                            Sign in (GUI OAuth)
                           </Link>
                         </div>
                       )}

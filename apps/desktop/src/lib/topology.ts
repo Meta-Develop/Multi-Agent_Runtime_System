@@ -141,9 +141,11 @@ export type ScopeSourceInput =
     }
   | { kind: 'scope_http'; base_url: string }
 
+export type ScopeSourceKind = ScopeSourceInput['kind']
+
 export interface ScopeSourceHandle {
   source_id: string
-  kind: ScopeSourceInput['kind']
+  kind: ScopeSourceKind
   label: string
 }
 
@@ -160,11 +162,57 @@ export interface ScopeRunsResponse {
   runs: ScopeRunSummary[]
 }
 
+export interface WatchedProject {
+  path: string
+  name: string
+}
+
+export interface DiscoveredProject {
+  project_id: string
+  name: string
+  location_label: string
+  source_kind: ScopeSourceKind
+  path: string
+  watched: boolean
+  run_count: number
+  active_count: number
+}
+
+export interface DiscoveredRun extends ScopeRunSummary {
+  source_id: string
+  source_kind: ScopeSourceKind
+  source_label: string
+  project_id: string
+  project_name: string
+}
+
+export interface DiscoveredRunsResponse {
+  projects: DiscoveredProject[]
+  runs: DiscoveredRun[]
+  warnings: string[]
+}
+
 export interface WorkbenchTopologyResult {
   run_id: string
   native_run_id: string
   attempt: number
   topology: RunTopologySnapshot
+}
+
+export function discoverScopeRuns() {
+  return invoke<DiscoveredRunsResponse>('scope_discover_runs')
+}
+
+export function listWatchedProjects() {
+  return invoke<WatchedProject[]>('scope_list_projects')
+}
+
+export function addWatchedProject(repoPath: string) {
+  return invoke<WatchedProject>('scope_add_project', { repoPath })
+}
+
+export function removeWatchedProject(repoPath: string) {
+  return invoke<WatchedProject[]>('scope_remove_project', { repoPath })
 }
 
 export function openScopeSource(source: ScopeSourceInput) {

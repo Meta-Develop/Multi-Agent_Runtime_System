@@ -1,6 +1,8 @@
 /// <reference types="vite/client" />
 import { useEffect, useState } from 'react'
-import AccountAuthorityNotice from '@/components/AccountAuthorityNotice'
+import AccountAuthorityNotice, {
+  CREDENTIAL_STORE_STATUS_LABEL,
+} from '@/components/AccountAuthorityNotice'
 import PageHeader from '@/components/PageHeader'
 import NotImplemented from '@/components/NotImplemented'
 import {
@@ -15,8 +17,10 @@ import {
   ThemeToggle,
 } from '@/components/ui'
 import {
+  accountAuthorityState,
   cliInstallStatus,
   installBundledCliToPath,
+  type AccountAuthorityState,
   type CliInstallStatus,
 } from '@/lib/tauri'
 import { useThemePreference, type ThemePreference } from '@/lib/theme'
@@ -213,6 +217,86 @@ function MarsCliSection() {
   )
 }
 
+function LocalCredentialStoreSection() {
+  const [state, setState] = useState<AccountAuthorityState | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    Promise.resolve()
+      .then(accountAuthorityState)
+      .then(
+        (value) => {
+          if (active) setState(value)
+        },
+        () => {
+          if (active) setFailed(true)
+        },
+      )
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  async function checkConnection() {
+    setLoading(true)
+    setFailed(false)
+    try {
+      setState(await accountAuthorityState())
+    } catch {
+      setFailed(true)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const isHealthy = !failed && state?.state === 'ready'
+
+  return (
+    <>
+      <AccountAuthorityNotice
+        state={state}
+        loading={loading}
+        failed={failed}
+        onRetry={() => void checkConnection()}
+      />
+      {isHealthy && (
+        <Card
+          role="region"
+          aria-labelledby="local-credential-store-row-heading"
+        >
+          <CardContent className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+            <div className="min-w-0">
+              <h2
+                id="local-credential-store-row-heading"
+                className="text-[13px] leading-5 font-semibold"
+              >
+                Local credential store
+              </h2>
+              <p className="text-xs leading-5 text-ink-muted" role="status">
+                {loading
+                  ? 'Checking connection…'
+                  : `${CREDENTIAL_STORE_STATUS_LABEL[state.state]} · Last check #${state.checkGeneration}`}
+              </p>
+            </div>
+            <Button
+              size="sm"
+              disabled={loading}
+              onClick={() => void checkConnection()}
+            >
+              Check connection
+            </Button>
+          </CardContent>
+        </Card>
+      )}
+    </>
+  )
+}
+
 export default function Settings() {
   const theme = useThemePreference()
   return (
@@ -240,7 +324,7 @@ export default function Settings() {
         </Card>
 
         <div className="grid gap-4">
-          <AccountAuthorityNotice />
+          <LocalCredentialStoreSection />
           <Card role="region" aria-labelledby="storage-heading">
             <CardHeader>
               <CardTitle id="storage-heading">
