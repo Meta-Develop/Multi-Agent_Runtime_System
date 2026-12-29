@@ -14,14 +14,18 @@ Scope UI tests run for every change. For a fast-tier PR, the Rust job checks
 formatting, all locked targets, and Clippy with warnings denied when Rust,
 Cargo, toolchain, or Rust CI inputs changed. For other changes, the job logs
 the decision and succeeds without installing the toolchain or restoring a cache.
+Both the fast Rust checks and the MSRV build treat `README.md`, `docs/`,
+`.github/SECURITY.md`, and other repository files used by Rust targets as inputs.
+Changes limited to `.github/REQUIRED_CHECKS.md` or Scope UI source skip both.
 
 Account Manager runs frontend and release checks on Ubuntu for desktop app,
 Account Manager, Workbench script, and release metadata changes. In fast mode,
 changes to the desktop shell, Account Manager crates, Workbench scripts, or
 Rust and lockfile inputs select the desktop lockfile check and both Rust modes
-on Ubuntu. Frontend-only edits under `apps/desktop/src/` run only the Account
-Manager frontend job. The supply-chain audit and MSRV build each run when
-their own inputs change.
+on Ubuntu. The same Rust checks run for shared desktop fixtures that Rust
+embeds. Other frontend source edits under `apps/desktop/src/` run only the
+Account Manager frontend job. The supply-chain audit and MSRV build each run
+when their own inputs change.
 
 All four workflows use [the shared path classifier](scripts/ci_change_scope.py).
 It compares the PR merge checkout with its first parent and verifies that both
@@ -35,11 +39,13 @@ classification.
 
 ## Tier 2 · Full validation
 
-Pushes to `main` and tags and manual dispatches run full validation. The existing
-weekly supply-chain schedule runs the full audit. Add `ci:full` to a PR to run
-all four workflows in full on that PR. Full Account Manager validation runs the
-frontend and desktop lockfile checks and both Rust modes on Ubuntu, macOS, and
-Windows. Adding or removing the label triggers a new classification.
+Pushes to `main` and tags and manual dispatches run full validation. On `main`,
+the Account Manager, supply-chain, and MSRV workflows ignore pushes that only
+change `maco-coordination.json`. The existing weekly supply-chain schedule runs
+the full audit. Add `ci:full` to a PR to run all four workflows in full on that
+PR. Full Account Manager validation runs the frontend and desktop lockfile
+checks and both Rust modes on Ubuntu, macOS, and Windows. Adding or removing
+the label triggers a new classification.
 
 Changes to the Nix flake, Nix packaging workflow and helpers, or Linux shard
 definitions and wrappers also select full Rust CI. In full mode, the Rust gate

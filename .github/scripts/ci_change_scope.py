@@ -26,11 +26,31 @@ FULL_RUST_FILES = {
 }
 DESKTOP_APP = "apps/desktop/"
 DESKTOP_SHELL = DESKTOP_APP + "src-tauri/"
-RUST_DIRS = (
+DESKTOP_RUST_FILES = {
+    "apps/desktop/src/lib/sessions.fixture.json",
+    "apps/desktop/src/lib/sessions.operator.fixture.json",
+    "apps/desktop/src/lib/sessions.pages.fixture.json",
+    "scripts/tests/fixtures/prepared_route.py",
+    "scripts/wsl/mars-wsl-setup.ps1",
+}
+# Rust targets embed or read files from these paths as well as Rust source.
+RUST_INPUT_DIRS = (
     "crates/",
     DESKTOP_SHELL,
+    "docs/",
     "schemas/",
+    "scripts/workbench/",
     "scripts/wsl/",
+)
+RUST_INPUT_FILES = DESKTOP_RUST_FILES | {
+    "README.md",
+    ".github/SECURITY.md",
+    "packaging/darwin-vm/image.nix",
+    "scripts/darwin-vm/sign-darwin-vm-manifest.sh",
+    "scripts/operator/diagnose-grok-launch.sh",
+    "scripts/operator/run-mixed-codex-grok.sh",
+}
+RUST_CI_DIRS = (
     ".github/workflows/",
     ".github/scripts/",
     "scripts/ci/",
@@ -50,7 +70,7 @@ ACCOUNT_FRONTEND_FILES = ACCOUNT_SHARED_FILES | {
     "scripts/ci/verify_workbench_release.py",
     "scripts/tests/test_workbench_release.py",
 }
-ACCOUNT_RUST_FILES = ACCOUNT_SHARED_FILES | {
+ACCOUNT_RUST_FILES = ACCOUNT_SHARED_FILES | DESKTOP_RUST_FILES | {
     "Cargo.toml",
     "Cargo.lock",
     "apps/desktop/rust-toolchain.toml",
@@ -89,7 +109,10 @@ def classify_paths(paths: list[str]) -> dict[str, bool]:
         name = path.rsplit("/", 1)[-1]
         toolchain = name.startswith("rust-toolchain")
         cargo_config = path.startswith(".cargo/")
-        rust_inputs = name.endswith(".rs") or name in CARGO_FILES or toolchain or cargo_config
+        rust_inputs = (
+            name.endswith(".rs") or name in CARGO_FILES or toolchain or cargo_config
+            or path in RUST_INPUT_FILES or path.startswith(RUST_INPUT_DIRS)
+        )
         account_core = path.startswith(ACCOUNT_CORE_DIRS)
         workbench = path.startswith("scripts/workbench/")
 
@@ -97,7 +120,7 @@ def classify_paths(paths: list[str]) -> dict[str, bool]:
             path in FULL_RUST_FILES or name in {"flake.nix", "flake.lock"}
             or path.startswith("packaging/darwin-vm/")
         )
-        scope["run_rust_fast"] |= rust_inputs or path.startswith(RUST_DIRS) or name in RUST_CONFIG_NAMES
+        scope["run_rust_fast"] |= rust_inputs or path.startswith(RUST_CI_DIRS) or name in RUST_CONFIG_NAMES
         scope["run_account_manager_frontend"] |= (
             path in ACCOUNT_FRONTEND_FILES or workbench or path.startswith((DESKTOP_APP, "account-manager/"))
         )

@@ -29,6 +29,17 @@ REQUIRED = {
     "issue-118-msrv.yml": ("msrv", "Cargo.toml rust-version"),
 }
 MERGE, BASE, HEAD = "1" * 40, "2" * 40, "3" * 40
+RUST_STRING = r'(?:r#*)?"[^"\\\n]+"#*'
+MANIFEST_ENV = r'env\s*!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)'
+MANIFEST_CONCAT = (
+    rf'concat\s*!\s*\(\s*(?P<manifest>{MANIFEST_ENV}\s*,)?'
+    rf'(?P<parts>\s*{RUST_STRING}(?:\s*,\s*{RUST_STRING})*)\s*,?\s*\)'
+)
+RUST_INCLUDE = re.compile(r'\binclude_(?:str|bytes)\s*!')
+INCLUDE_ARGS = re.compile(
+    rf'\s*[(\[{{]\s*(?:(?P<literal>{RUST_STRING})|{MANIFEST_CONCAT})\s*,?\s*[)\]}}]'
+)
+LITERAL_JOIN = rf'\s*\.\s*join\s*\(\s*{RUST_STRING}\s*,?\s*\)'
 
 
 def enabled(scope):
@@ -42,17 +53,39 @@ def pr_event(base=BASE, head=HEAD, labels=()):
     }}
 
 
+def rust_strings(expression):
+    return [literal.split('"')[1] for literal in re.findall(RUST_STRING, expression)]
+
+
+def manifest_reads(source):
+    for concat in re.finditer(MANIFEST_CONCAT, source):
+        if concat["manifest"]:
+            yield Path("".join(rust_strings(concat["parts"])).lstrip("/"))
+    for joins in re.findall(rf'{MANIFEST_ENV}\s*\)+((?:{LITERAL_JOIN})+)', source):
+        yield Path(*rust_strings(joins))
+    # Some tests bind the manifest directory to a local before joining paths.
+    for binding in re.finditer(rf'\blet (\w+)\s*=\s*[\w:]+\(\s*{MANIFEST_ENV}\s*\)\s*;', source):
+        body = source[binding.end():].split("\n}", 1)[0]
+        for joins in re.findall(rf'\b{binding[1]}((?:{LITERAL_JOIN})+)', body):
+            yield Path(*rust_strings(joins))
+
+
 class PathScopeTests(unittest.TestCase):
     def test_path_decisions(self):
         rust = {"run_rust_fast"}
+        rust_and_msrv = rust | {"run_msrv"}
         cases = [
-            (["docs/architecture.md", "README.md"], set()),
+            ([".github/REQUIRED_CHECKS.md"], set()),
             (["apps/scope-ui/src/main.js"], set()),
+            (["README.md"], rust_and_msrv),
+            (["docs/architecture.md"], rust_and_msrv),
+            ([".github/SECURITY.md"], rust_and_msrv),
             (["apps/scope-ui/src/main.js", "apps/desktop/src/App.tsx"], {ACCOUNT_FRONTEND}),
             (["apps/scope-ui/src/main.js", "apps/desktop/src/App.tsx",
-              "crates/mars/src/scope/placeholder.html"], rust | {ACCOUNT_FRONTEND}),
+              "crates/mars/src/scope/placeholder.html"], rust_and_msrv | {ACCOUNT_FRONTEND}),
             (["apps/scope-ui/src/main.js", "apps/desktop/src/App.tsx",
-              "crates/mars/src/scope/server.rs"], rust | {ACCOUNT_FRONTEND, "run_msrv"}),
+              "crates/mars/src/scope/server.rs"], rust_and_msrv | {ACCOUNT_FRONTEND}),
+            (["apps/desktop/src/lib/sessions.fixture.json"], rust_and_msrv | {ACCOUNT_FRONTEND, ACCOUNT_RUST}),
             (["account-manager/frontend.ts"], {ACCOUNT_FRONTEND, ACCOUNT_RUST, "run_supply_chain"}),
             (["crates/coding-agent-manager/src/lib.rs"], FULL - {"full_mode", ACCOUNT_FRONTEND}),
             (["crates/account-manager/src/lib.rs"], FULL - {"full_mode", ACCOUNT_FRONTEND}),
@@ -66,7 +99,7 @@ class PathScopeTests(unittest.TestCase):
             (["apps/scope-ui/package-lock.json"], {"run_supply_chain"}),
             (["some/nested/package.json"], {"run_supply_chain"}),
             ([".github/workflows/ci.yml"], rust),
-            (["schemas/contract-first-v1.schema.json"], rust),
+            (["schemas/contract-first-v1.schema.json"], rust_and_msrv),
             ([".github/workflows/account-manager.yml"], rust | {ACCOUNT_FRONTEND, ACCOUNT_RUST}),
             ([".github/workflows/supply-chain.yml"], rust | {"run_supply_chain"}),
             ([".github/workflows/issue-118-msrv.yml"], rust | {"run_msrv"}),
@@ -80,6 +113,44 @@ class PathScopeTests(unittest.TestCase):
         for paths, expected in cases:
             with self.subTest(paths=paths):
                 self.assertEqual(enabled(SCOPE.classify_paths(paths)), expected)
+
+    def test_rust_file_dependencies_select_ci(self):
+        # Git covers both workspaces and any new members without walking build outputs.
+        paths = subprocess.check_output(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.rs"],
+            cwd=ROOT,
+        )
+        sources = [ROOT / os.fsdecode(path) for path in paths.split(b"\0") if path]
+        self.assertTrue(sources)
+        for source in sources:
+            if not source.is_file():
+                continue
+            contents = source.read_text(encoding="utf-8")
+            manifest_dir = next(parent for parent in source.parents if (parent / "Cargo.toml").is_file())
+            for include in RUST_INCLUDE.finditer(contents):
+                with self.subTest(source=source.relative_to(ROOT), line=contents.count("\n", 0, include.start()) + 1):
+                    args = INCLUDE_ARGS.match(contents, include.end())
+                    self.assertIsNotNone(args, "Extend the CI dependency scan for this Rust include")
+                    path = "".join(rust_strings(args["literal"] or args["parts"]))
+                    target = manifest_dir / path.lstrip("/") if args["manifest"] else source.parent / path
+                    path = Path(os.path.normpath(target)).relative_to(ROOT).as_posix()
+                    scope = SCOPE.classify_paths([path])
+                    self.assertTrue(scope["run_rust_fast"], path)
+                    self.assertTrue(scope["run_msrv"], path)
+                    if source.is_relative_to(ROOT / "apps/desktop/src-tauri"):
+                        self.assertTrue(scope[ACCOUNT_RUST], path)
+            for reference in manifest_reads(contents):
+                if reference.parts[:1] != ("..",):
+                    continue
+                target = Path(os.path.normpath(manifest_dir / reference))
+                # Runtime probes of the checkout root and generated Cargo output are not inputs.
+                if target in (ROOT, ROOT / "target"):
+                    continue
+                path = target.relative_to(ROOT).as_posix()
+                if target.is_dir():
+                    path += "/"
+                with self.subTest(source=source.relative_to(ROOT), path=path):
+                    self.assertTrue(SCOPE.classify_paths([path])["run_rust_fast"])
 
     def test_account_manager_frontend_and_rust_inputs(self):
         paths_by_scope = (
@@ -130,9 +201,8 @@ class PathScopeTests(unittest.TestCase):
         parents = f"{MERGE} {BASE} {HEAD}\n".encode("ascii")
         cases = [
             (pr_event(labels=["ci:full"]), [], FULL),
-            (pr_event(labels=["other"]), [parents, b"docs/guide.md\0"], set()),
-            (pr_event(), [parents, b"docs/spaces\nquoted.md\0crates/mars/src/lib.rs\0"],
-             {"run_rust_fast", "run_msrv"}),
+            (pr_event(labels=["other"]), [parents, b".github/REQUIRED_CHECKS.md\0"], set()),
+            (pr_event(), [parents, b"docs/spaces\nquoted.md\0"], {"run_rust_fast", "run_msrv"}),
             (pr_event(), [parents, b""], FULL),
             (pr_event(), [parents, b"docs/incomplete.md"], FULL),
             (pr_event(), [b""], FULL),
@@ -164,10 +234,10 @@ class PathScopeTests(unittest.TestCase):
             origin = temp / "source.git"
             subprocess.run(["git", "init", "--quiet", "--bare", str(origin)], check=True)
             commits = [
-                ("topic", 1, "", "M 100644 inline Cargo.lock\ndata 1\nx\n"),
+                ("topic", 1, "", "M 100644 inline README.md\ndata 1\nx\n"),
                 ("base", 2, "from :1\n", "M 100644 inline base-only.rs\ndata 1\nx\n"),
-                ("topic", 3, "from :1\n", "R Cargo.lock docs/old.lock\n"),
-                ("merge-result", 4, "from :2\nmerge :3\n", "R Cargo.lock docs/old.lock\n"),
+                ("topic", 3, "from :1\n", "R README.md README.old\n"),
+                ("merge-result", 4, "from :2\nmerge :3\n", "R README.md README.old\n"),
             ]
             stream = "".join(
                 f"commit refs/heads/{branch}\nmark :{mark}\n"
@@ -192,7 +262,7 @@ class PathScopeTests(unittest.TestCase):
                         **os.environ, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_SHA": merge,
                         "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output),
                     }, check=True, capture_output=True, text=True)
-                    expected = FULL - {"full_mode"} if depth == 2 else FULL
+                    expected = {"run_rust_fast", "run_msrv"} if depth == 2 else FULL
                     self.assertEqual(set(output.read_text().splitlines()), {
                         f"{name}={'true' if name in expected else 'false'}" for name in FULL
                     })
@@ -226,7 +296,10 @@ class WorkflowScopeTests(unittest.TestCase):
                 self.assertEqual(triggers["pull_request"], {
                     "types": ["opened", "synchronize", "reopened", "labeled", "unlabeled"],
                 })
-                self.assertEqual(triggers["push"], {"branches": ["main"], "tags": ["**"]})
+                push = {"branches": ["main"], "tags": ["**"]}
+                if filename != "ci.yml":
+                    push["paths-ignore"] = ["maco-coordination.json"]
+                self.assertEqual(triggers["push"], push)
                 self.assertIn("workflow_dispatch", triggers)
                 self.assertEqual("schedule" in triggers, filename == "supply-chain.yml")
         self.assertCountEqual(found, contexts)
