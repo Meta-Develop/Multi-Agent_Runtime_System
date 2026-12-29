@@ -42,6 +42,10 @@ use std::os::unix::io::AsRawFd;
 
 const BASE_CACHE_DIR_NAME: &str = ".mars-base-cache";
 const BASE_READY_MARKER: &str = ".mars-base-ready";
+#[cfg(unix)]
+const REFLINK_PROBE_SRC_PREFIX: &str = "mars-reflink-probe-src";
+#[cfg(unix)]
+const REFLINK_PROBE_DST_PREFIX: &str = "mars-reflink-probe-dst";
 const MAX_CACHED_BASE_TREES: usize = 4;
 const MAX_CACHED_BASE_ENTRIES: usize = 32_768;
 const MAX_CACHED_BASE_BYTES: u64 = 256 * 1024 * 1024;
@@ -421,8 +425,8 @@ fn cleanup_failed_reflink_attempt(
 
 #[cfg(unix)]
 fn probe_reflink_support(worktree_root: &SafeRoot) -> Result<bool> {
-    let src_name = worktree_root.random_direct_child_name(".mars-reflink-probe-src")?;
-    let dst_name = worktree_root.random_direct_child_name(".mars-reflink-probe-dst")?;
+    let src_name = worktree_root.random_direct_child_name(REFLINK_PROBE_SRC_PREFIX)?;
+    let dst_name = worktree_root.random_direct_child_name(REFLINK_PROBE_DST_PREFIX)?;
     let src_path = worktree_root.direct_child(&src_name)?;
     let dst_path = worktree_root.direct_child(&dst_name)?;
     let write_res = write_new_private_or_regular_file(&src_path, b"x", 0o600);
@@ -436,6 +440,9 @@ fn probe_reflink_support(worktree_root: &SafeRoot) -> Result<bool> {
     match outcome {
         Ok(ReflinkFileOutcome::Cloned) => Ok(true),
         Ok(ReflinkFileOutcome::Unsupported) => Ok(false),
+        Ok(ReflinkFileOutcome::SourceCorrupted(reason)) => {
+            bail!("reflink probe source file became unreadable: {reason}")
+        }
         Err(error) => Err(error),
     }
 }
@@ -528,11 +535,19 @@ fn populate_reflink_worktree_inner(
             Ok(ReflinkFileOutcome::Unsupported) => {
                 return Ok(ReflinkPopulateOutcome::UnsupportedFilesystem);
             }
-            Err(error) => {
+            Ok(ReflinkFileOutcome::SourceCorrupted(reason)) => {
                 return Ok(ReflinkPopulateOutcome::CorruptedCache(format!(
-                    "failed to clone cached base file {}: {error:#}",
+                    "cached base file {} is unreadable or missing: {reason}",
                     file.relative_path.display()
                 )));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to clone cached base file {} into staged worktree",
+                        file.relative_path.display()
+                    )
+                });
             }
         }
     }
@@ -826,7 +841,7 @@ fn ensure_cached_base_tree(
         return Ok(target_dir);
     }
 
-    // Remove any crashed `build-{tree_hex}-*` staging remnants now that we
+    // Remove any crashed `.build-{tree_hex}.*.tmp` staging remnants now that we
     // exclusively hold `.build-{tree_hex}.lock`.
     cleanup_stale_build_dirs_for_tree(&cache_root, &tree_hex);
 
@@ -900,7 +915,11 @@ fn invalidate_cached_base_tree(worktree_root: &SafeRoot, tree_hex: &str) {
         return;
     };
     let lock_name = format!(".build-{tree_hex}.lock");
-    let _build_lock = KernelStateLock::acquire_direct(&cache_root, &lock_name).ok();
+    let Ok(_build_lock) =
+        KernelStateLock::acquire_direct_with_timeout(&cache_root, &lock_name, Duration::ZERO)
+    else {
+        return;
+    };
     let Ok(target_dir) = cache_root.direct_child(tree_hex) else {
         return;
     };
@@ -911,7 +930,7 @@ fn invalidate_cached_base_tree(worktree_root: &SafeRoot, tree_hex: &str) {
 
 #[cfg(unix)]
 fn cleanup_stale_build_dirs_for_tree(cache_root: &SafeRoot, tree_hex: &str) {
-    let prefix = format!("build-{tree_hex}-");
+    let prefix = format!(".build-{tree_hex}.");
     let Ok(entries) = fs::read_dir(cache_root.path()) else {
         return;
     };
@@ -920,7 +939,7 @@ fn cleanup_stale_build_dirs_for_tree(cache_root: &SafeRoot, tree_hex: &str) {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with(&prefix) {
+        if !name_str.starts_with(&prefix) || !name_str.ends_with(".tmp") {
             continue;
         }
         let path = entry.path();
@@ -976,7 +995,7 @@ fn prune_excess_cached_base_trees(cache_root: &SafeRoot, keep_tree_hex: &str) {
             continue;
         };
         let path = entry.path();
-        if name_str.starts_with("build-") {
+        if name_str.starts_with(".build-") && name_str.ends_with(".tmp") {
             if let Ok(meta) = fs::symlink_metadata(&path) {
                 if meta.file_type().is_dir() {
                     let mtime_secs = u64::try_from(meta.mtime()).unwrap_or(0);
@@ -984,8 +1003,11 @@ fn prune_excess_cached_base_trees(cache_root: &SafeRoot, keep_tree_hex: &str) {
                         now_secs.saturating_sub(mtime_secs) >= STALE_BUILD_DIR_MAX_AGE_SECS;
                     if is_aged {
                         let _ = fs::remove_dir_all(&path);
-                    } else if let Some(rest) = name_str.strip_prefix("build-") {
-                        if let Some((other_tree, _)) = rest.split_once('-') {
+                    } else if let Some(rest) = name_str
+                        .strip_prefix(".build-")
+                        .and_then(|rest| rest.strip_suffix(".tmp"))
+                    {
+                        if let Some((other_tree, _)) = rest.split_once('.') {
                             if other_tree.len() == 40
                                 && other_tree.bytes().all(|byte| byte.is_ascii_hexdigit())
                                 && other_tree != keep_tree_hex
@@ -1118,6 +1140,54 @@ fn path_exists_nofollow(path: &Path) -> Result<bool> {
 enum ReflinkFileOutcome {
     Cloned,
     Unsupported,
+    SourceCorrupted(String),
+}
+
+#[cfg(unix)]
+fn is_source_cache_corruption_io_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound | ErrorKind::PermissionDenied
+    ) || matches!(
+        error.raw_os_error(),
+        Some(libc::ENOENT)
+            | Some(libc::EACCES)
+            | Some(libc::EPERM)
+            | Some(libc::ELOOP)
+            | Some(libc::EISDIR)
+            | Some(libc::ENOTDIR)
+    )
+}
+
+#[cfg(unix)]
+fn open_verified_reflink_source(src: &Path) -> Result<std::result::Result<fs::File, String>> {
+    let src_file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(src)
+    {
+        Ok(file) => file,
+        Err(error) if is_source_cache_corruption_io_error(&error) => {
+            return Ok(Err(format!(
+                "cannot open cached base file {}: {error}",
+                src.display()
+            )));
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to open cached base file {}", src.display()));
+        }
+    };
+    let src_meta = src_file
+        .metadata()
+        .with_context(|| format!("failed to inspect cached base file {}", src.display()))?;
+    if !src_meta.file_type().is_file() {
+        return Ok(Err(format!(
+            "cached base entry is not a regular file: {}",
+            src.display()
+        )));
+    }
+    Ok(Ok(src_file))
 }
 
 #[cfg(unix)]
@@ -1130,15 +1200,10 @@ fn reflink_regular_file_nofollow(src: &Path, dst: &Path, mode: u32) -> Result<Re
     // Linux FICLONE ioctl number (`_IOW(0x94, 9, int)` = 0x40049409).
     const FICLONE: libc::c_ulong = 0x4004_9409;
 
-    let src_file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(src)
-        .with_context(|| format!("failed to open cached base file {}", src.display()))?;
-    let src_meta = src_file.metadata()?;
-    if !src_meta.file_type().is_file() {
-        bail!("cached base entry is not a regular file: {}", src.display());
-    }
+    let src_file = match open_verified_reflink_source(src)? {
+        Ok(file) => file,
+        Err(reason) => return Ok(ReflinkFileOutcome::SourceCorrupted(reason)),
+    };
     let dst_file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1183,11 +1248,10 @@ fn reflink_regular_file_nofollow(src: &Path, dst: &Path, mode: u32) -> Result<Re
             -> libc::c_int;
     }
 
-    let src_meta = fs::symlink_metadata(src)
-        .with_context(|| format!("failed to inspect cached base file {}", src.display()))?;
-    if !src_meta.file_type().is_file() {
-        bail!("cached base entry is not a regular file: {}", src.display());
-    }
+    let _src_file = match open_verified_reflink_source(src)? {
+        Ok(file) => file,
+        Err(reason) => return Ok(ReflinkFileOutcome::SourceCorrupted(reason)),
+    };
     let src_cstr = CString::new(src.as_os_str().as_bytes())
         .context("cached base source path contains interior NUL")?;
     let dst_cstr = CString::new(dst.as_os_str().as_bytes())
@@ -1223,6 +1287,26 @@ fn reflink_regular_file_nofollow(src: &Path, dst: &Path, mode: u32) -> Result<Re
             | Some(libc::EACCES)
     ) {
         return Ok(ReflinkFileOutcome::Unsupported);
+    }
+    if matches!(
+        raw,
+        Some(libc::ENOENT) | Some(libc::ELOOP) | Some(libc::EISDIR)
+    ) {
+        match fs::symlink_metadata(src) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Ok(ReflinkFileOutcome::SourceCorrupted(format!(
+                    "cached base entry is no longer a regular file: {}",
+                    src.display()
+                )));
+            }
+            Err(src_err) if is_source_cache_corruption_io_error(&src_err) => {
+                return Ok(ReflinkFileOutcome::SourceCorrupted(format!(
+                    "cached base file {} disappeared during clone: {src_err}",
+                    src.display()
+                )));
+            }
+            _ => {}
+        }
     }
     Err(error).with_context(|| {
         format!(
@@ -1796,6 +1880,160 @@ mod tests {
         assert!(
             sentinel.is_file(),
             "pre-existing metadata_dir belonging to another process must NOT be deleted on rollback"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_reflink_temp_names_use_single_dot_mars_prefix() {
+        let temp = TempDir::new().expect("tempdir");
+        let wt_root_path = temp.path().join("worktrees");
+        let wt_root = SafeRoot::open_or_create_managed(&wt_root_path).expect("wt root");
+
+        let src_name = wt_root
+            .random_direct_child_name(REFLINK_PROBE_SRC_PREFIX)
+            .expect("src temp name");
+        let dst_name = wt_root
+            .random_direct_child_name(REFLINK_PROBE_DST_PREFIX)
+            .expect("dst temp name");
+        let src_str = src_name.to_str().expect("utf-8 src name");
+        let dst_str = dst_name.to_str().expect("utf-8 dst name");
+
+        assert!(
+            src_str.starts_with(".mars-reflink-probe-src.") && src_str.ends_with(".tmp"),
+            "unexpected src probe name: {src_str}"
+        );
+        assert!(
+            dst_str.starts_with(".mars-reflink-probe-dst.") && dst_str.ends_with(".tmp"),
+            "unexpected dst probe name: {dst_str}"
+        );
+        assert!(
+            !src_str.starts_with("..") && !dst_str.starts_with(".."),
+            "probe temp names must not have a double leading dot"
+        );
+        assert!(super::super::is_reserved_worktree_root_child(&src_name));
+        assert!(super::super::is_reserved_worktree_root_child(&dst_name));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_stale_build_dirs_removes_dot_build_tmp_dirs_and_preserves_lock_files() {
+        let temp = TempDir::new().expect("tempdir");
+        let cache_root_path = temp.path().join(BASE_CACHE_DIR_NAME);
+        let cache_root = SafeRoot::open_or_create_managed(&cache_root_path).expect("cache root");
+
+        let tree_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tree_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let stale_a = cache_root_path.join(format!(".build-{tree_a}.123-456.tmp"));
+        fs::create_dir_all(&stale_a).expect("create stale dir A");
+        fs::write(stale_a.join("partial.txt"), "partial\n").expect("write partial file A");
+        let lock_a_name = format!(".build-{tree_a}.lock");
+        drop(KernelStateLock::acquire_direct(&cache_root, &lock_a_name).expect("create lock A"));
+        let lock_a = cache_root_path.join(&lock_a_name);
+
+        let stale_b = cache_root_path.join(format!(".build-{tree_b}.789-012.tmp"));
+        fs::create_dir_all(&stale_b).expect("create stale dir B");
+        fs::write(stale_b.join("partial.txt"), "partial\n").expect("write partial file B");
+        let lock_b_name = format!(".build-{tree_b}.lock");
+        drop(KernelStateLock::acquire_direct(&cache_root, &lock_b_name).expect("create lock B"));
+        let lock_b = cache_root_path.join(&lock_b_name);
+
+        cleanup_stale_build_dirs_for_tree(&cache_root, tree_a);
+        assert!(
+            !stale_a.exists(),
+            "stale .build-<tree_a>.*.tmp directory must be removed"
+        );
+        assert!(
+            lock_a.is_file(),
+            ".build-<tree_a>.lock regular lock file must be preserved"
+        );
+        assert!(
+            stale_b.is_dir(),
+            "cleanup for tree_a must not delete unrelated tree_b stale directory"
+        );
+
+        prune_excess_cached_base_trees(&cache_root, tree_a);
+        assert!(
+            !stale_b.exists(),
+            "prune must remove unlocked stale .build-<tree_b>.*.tmp directory"
+        );
+        assert!(
+            lock_a.is_file() && lock_b.is_file(),
+            "prune must preserve .build-<tree>.lock regular lock files"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reflink_source_corruption_classification_and_lock_guarded_invalidation() {
+        let temp = TempDir::new().expect("tempdir");
+        let wt_root_path = temp.path().join("worktrees");
+        let wt_root = SafeRoot::open_or_create_managed(&wt_root_path).expect("wt root");
+
+        // 1. Missing source file is classified as SourceCorrupted.
+        let missing_src = temp.path().join("missing-cache-file");
+        let dst_missing = temp.path().join("dst-missing");
+        let missing_outcome = reflink_regular_file_nofollow(&missing_src, &dst_missing, 0o644)
+            .expect("missing src must return SourceCorrupted outcome");
+        assert!(matches!(
+            missing_outcome,
+            ReflinkFileOutcome::SourceCorrupted(_)
+        ));
+
+        // 2. Symlink source file is classified as SourceCorrupted.
+        let real_src = temp.path().join("real-cache-file");
+        fs::write(&real_src, "hello\n").expect("write real src");
+        let symlink_src = temp.path().join("symlink-cache-file");
+        std::os::unix::fs::symlink(&real_src, &symlink_src).expect("create symlink src");
+        let dst_symlink = temp.path().join("dst-symlink");
+        let symlink_outcome = reflink_regular_file_nofollow(&symlink_src, &dst_symlink, 0o644)
+            .expect("symlink src must return SourceCorrupted outcome");
+        assert!(matches!(
+            symlink_outcome,
+            ReflinkFileOutcome::SourceCorrupted(_)
+        ));
+
+        // 3. Destination write errors (e.g., EEXIST / destination failure) must
+        //    return Err (NOT SourceCorrupted) so the healthy base cache is NOT discarded.
+        let existing_dst = temp.path().join("existing-dst");
+        fs::write(&existing_dst, "already here\n").expect("write existing dst");
+        let dst_err = reflink_regular_file_nofollow(&real_src, &existing_dst, 0o644);
+        assert!(
+            !matches!(dst_err, Ok(ReflinkFileOutcome::SourceCorrupted(_))),
+            "destination failure must never be classified as SourceCorrupted"
+        );
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(
+                dst_err.is_err(),
+                "already-existing destination must fail as a destination error"
+            );
+        }
+
+        // 4. `invalidate_cached_base_tree` must NOT delete the cache if the
+        //    per-tree build lock cannot be acquired.
+        let tree_hex = "cccccccccccccccccccccccccccccccccccccccc";
+        let cache_root_path = wt_root_path.join(BASE_CACHE_DIR_NAME);
+        let cache_root = SafeRoot::open_or_create_managed(&cache_root_path).expect("cache root");
+        let tree_dir = cache_root_path.join(tree_hex);
+        fs::create_dir_all(&tree_dir).expect("create cached tree dir");
+        fs::write(tree_dir.join(BASE_READY_MARKER), "tree=ok\n").expect("write ready marker");
+        fs::write(tree_dir.join("README.md"), "# cached\n").expect("write cached file");
+
+        let lock_name = format!(".build-{tree_hex}.lock");
+        let held_lock =
+            KernelStateLock::acquire_direct(&cache_root, &lock_name).expect("acquire build lock");
+        invalidate_cached_base_tree(&wt_root, tree_hex);
+        assert!(
+            tree_dir.join(BASE_READY_MARKER).is_file() && tree_dir.join("README.md").is_file(),
+            "invalidate_cached_base_tree must not delete cache while build lock is held"
+        );
+        drop(held_lock);
+
+        invalidate_cached_base_tree(&wt_root, tree_hex);
+        assert!(
+            !tree_dir.exists(),
+            "invalidate_cached_base_tree must delete cache once build lock is available"
         );
     }
 }

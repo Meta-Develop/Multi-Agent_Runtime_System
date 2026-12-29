@@ -265,12 +265,14 @@ authenticated state integrity, and crash-safe quarantine recovery:
   - Explicit `remove(force=true)`, `retire_run_lane`, and apply-mode GC removal
     (both full worktree removal and target-only cleanup) all keep
     `managed_worktrees.lock` narrow: slow preflight scans run off-lock under
-    the per-incarnation `ManagedWorktreeRemovalLease`, Phase 1 atomically
-    quarantines the worktree and Git metadata directories (`renameat`) under a
-    brief global lock and persists `MetadataQuarantined`, recursive tree
-    deletion and post-quarantine inspection run off-lock while the pending
-    remove operation still reserves its branch name against concurrent creates,
-    and Phase 2 commits final branch cleanup and record/operation retirement
+    the per-incarnation `ManagedWorktreeRemovalLease`, Phase 1 re-validates
+    cleanliness/dirtiness and retirement branch invariants at the quarantine
+    boundary, atomically quarantines the worktree and Git metadata directories
+    (`renameat`) under a brief global lock, and persists `MetadataQuarantined`;
+    recursive tree deletion and post-quarantine inspection run off-lock while
+    the pending remove operation still reserves its branch name against
+    concurrent creates; and Phase 2 verifies the branch is not checked out
+    elsewhere and commits final branch cleanup and record/operation retirement
     under a brief global lock. Recovery skips busy off-lock removals for
     unrelated lanes while failing closed on duplicate same-lane removal; a
     crash during off-lock deletion drops the OS lease and resumes idempotently
@@ -304,7 +306,7 @@ authenticated state integrity, and crash-safe quarantine recovery:
     `<worktree_root>/.mars-base-cache/<tree_oid>/` exclusively from Git's ODB
     (never reading or mutating the primary checkout, bounded to 4 cached trees,
     with per-file and directory `fsync` before atomic ready-marker publish and
-    stale `build-*` directory cleanup), clones files with strict no-follow
+    stale `.build-*.tmp` directory cleanup), clones files with strict no-follow
     semantics (`FICLONE` on Linux btrfs/xfs/bcachefs, `clonefile(CLONE_NOFOLLOW)`
     on macOS APFS), verifies every cloned file's Git blob SHA-1 against
     `blob_oid` before indexing (discarding the cache and falling back to

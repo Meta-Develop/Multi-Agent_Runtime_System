@@ -803,3 +803,464 @@
             .expect("final pending ops")
             .is_empty());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_and_reserved_child_check_skip_leftover_reflink_probe_temp_files() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+        let _root_guard = SafeRoot::open_or_create_managed(&worktree_root).expect("wt root");
+
+        // Names exceed MAX_AGENT_ID_BYTES (64), matching real `random_temp_name` output.
+        let leftover_src =
+            ".mars-reflink-probe-src.12345678901234567890-98765432109876543210.tmp";
+        let leftover_dst =
+            ".mars-reflink-probe-dst.12345678901234567890-98765432109876543210.tmp";
+        assert!(leftover_src.len() > MAX_AGENT_ID_BYTES);
+        assert!(is_reserved_worktree_root_child(leftover_src));
+        assert!(is_reserved_worktree_root_child(leftover_dst));
+        assert!(!is_reserved_worktree_root_child(
+            "..mars-reflink-probe-src.123-456.tmp"
+        ));
+
+        let src_path = worktree_root.join(leftover_src);
+        let dst_path = worktree_root.join(leftover_dst);
+        fs::write(&src_path, b"x").expect("write leftover src probe");
+        fs::write(&dst_path, b"x").expect("write leftover dst probe");
+
+        let mut report = WorktreeGcReport {
+            dry_run: true,
+            remove_targets: false,
+            targets_only: false,
+            max_age_seconds: None,
+            max_count: None,
+            max_total_bytes: None,
+            allowed_untracked_paths: Vec::new(),
+            considered_count: 0,
+            removed_count: 0,
+            protected_count: 0,
+            retained_count: 0,
+            target_removed_count: 0,
+            orphan_removed_count: 0,
+            apparent_considered_bytes: 0,
+            estimated_reclaimable_bytes: 0,
+            estimated_reclaimed_bytes: 0,
+            entries: Vec::new(),
+        };
+        prune_unregistered_worktree_directories(
+            &repo,
+            &worktree_root,
+            &BTreeSet::new(),
+            true,
+            None,
+            &mut report,
+        )
+        .expect("orphan GC scan must skip leftover .mars-reflink-probe-*.tmp files");
+        assert_eq!(report.orphan_removed_count, 0);
+        assert!(report.entries.is_empty());
+        assert!(src_path.is_file() && dst_path.is_file());
+
+        let manager = WorktreeManager::new(&repo_path);
+        let gc_report = manager
+            .gc(WorktreeGcOptions {
+                worktree_root: Some(worktree_root),
+                dry_run: true,
+                remove_targets: false,
+                targets_only: false,
+                retention: WorktreeRetentionPolicy::default(),
+                allowed_untracked_paths: Vec::new(),
+                exclude_agent_id: None,
+                candidate_agent_ids: None,
+                merged_into_reference: None,
+                superseded_by_agent_id: BTreeMap::new(),
+                machine_global_retention: None,
+            })
+            .expect("WorktreeManager::gc must skip leftover .mars-reflink-probe-*.tmp files");
+        assert_eq!(gc_report.orphan_removed_count, 0);
+        assert!(src_path.is_file() && dst_path.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compare_and_delete_local_branch_refuses_branch_checked_out_elsewhere() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        let oid = commit_readme(&repo).expect("initial commit");
+        let commit = repo.find_commit(oid).expect("find commit");
+        repo.branch("mars/checked-out-guard", &commit, false)
+            .expect("create guarded branch");
+
+        // Primary worktree checked out on branch -> must refuse deletion and preserve branch.
+        repo.set_head("refs/heads/mars/checked-out-guard")
+            .expect("point primary HEAD at guarded branch");
+        let primary_err = compare_and_delete_local_branch(
+            &repo,
+            "mars/checked-out-guard",
+            oid,
+            false,
+            "managed worktree removal",
+        )
+        .expect_err("must refuse deleting branch checked out in primary worktree");
+        repo.set_head("refs/heads/main")
+            .expect("restore primary HEAD");
+        assert!(
+            primary_err.to_string().contains("primary worktree"),
+            "unexpected primary checkout error: {primary_err:#}"
+        );
+        assert!(repo
+            .find_branch("mars/checked-out-guard", BranchType::Local)
+            .is_ok());
+
+        // Linked worktree checked out on branch -> must refuse deletion and preserve branch.
+        let linked_path = temp.path().join("linked-wt");
+        let branch_ref = repo
+            .find_branch("mars/checked-out-guard", BranchType::Local)
+            .expect("reopen branch")
+            .into_reference();
+        let mut add_opts = git2::WorktreeAddOptions::new();
+        add_opts.reference(Some(&branch_ref));
+        repo.worktree("linked-guard", &linked_path, Some(&add_opts))
+            .expect("add linked worktree");
+        let linked_err = compare_and_delete_local_branch(
+            &repo,
+            "mars/checked-out-guard",
+            oid,
+            false,
+            "managed worktree removal",
+        )
+        .expect_err("must refuse deleting branch checked out in linked worktree");
+        assert!(
+            linked_err
+                .to_string()
+                .contains("linked worktree 'linked-guard'"),
+            "unexpected linked checkout error: {linked_err:#}"
+        );
+        assert!(repo
+            .find_branch("mars/checked-out-guard", BranchType::Local)
+            .is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retire_run_lane_preserves_lane_when_dirtiness_or_branch_state_changes_after_preflight() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        let base_oid = commit_readme(&repo).expect("initial commit");
+
+        let manager = WorktreeManager::new(&repo_path);
+
+        // 1. Untracked file created after preflight before quarantine -> preserved as DirtyWorktree.
+        let (untracked_lane, untracked_inc) = manager
+            .create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "retire-late-untracked".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create retire-late-untracked");
+        let late_file = untracked_lane.path.join("late-untracked.txt");
+        set_remove_pre_quarantine_hook({
+            let late_file = late_file.clone();
+            move || {
+                fs::write(&late_file, "unsaved work\n").expect("write late untracked file");
+            }
+        });
+        let outcome = manager
+            .retire_run_lane(RunLaneRetirementRequest {
+                incarnation: untracked_inc,
+                integration_ref: None,
+            })
+            .expect("retire_run_lane must fail closed without error");
+        assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(outcome.reason, Some(RunLanePreservationReason::DirtyWorktree));
+        assert!(late_file.is_file(), "late untracked file must be preserved");
+        assert!(repo
+            .find_branch(&untracked_lane.branch, BranchType::Local)
+            .is_ok());
+        assert!(manager.pending_operations().expect("pending").is_empty());
+
+        // 2. Modified tracked file after preflight before quarantine -> preserved as DirtyWorktree.
+        let (modified_lane, modified_inc) = manager
+            .create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "retire-late-modified".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create retire-late-modified");
+        let tracked_readme = modified_lane.path.join("README.md");
+        set_remove_pre_quarantine_hook({
+            let tracked_readme = tracked_readme.clone();
+            move || {
+                fs::write(&tracked_readme, "# modified after preflight\n")
+                    .expect("modify tracked file");
+            }
+        });
+        let outcome = manager
+            .retire_run_lane(RunLaneRetirementRequest {
+                incarnation: modified_inc,
+                integration_ref: None,
+            })
+            .expect("retire_run_lane must fail closed on late tracked edit");
+        assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(outcome.reason, Some(RunLanePreservationReason::DirtyWorktree));
+        assert_eq!(
+            fs::read_to_string(&tracked_readme).expect("read preserved edit"),
+            "# modified after preflight\n"
+        );
+        assert!(repo
+            .find_branch(&modified_lane.branch, BranchType::Local)
+            .is_ok());
+        assert!(manager.pending_operations().expect("pending").is_empty());
+
+        // 3. Branch checked out elsewhere after preflight before quarantine -> preserved.
+        let (checked_out_lane, checked_out_inc) = manager
+            .create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "retire-late-checkout".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create retire-late-checkout");
+        set_remove_pre_quarantine_hook({
+            let repo_path = repo_path.clone();
+            let branch = checked_out_lane.branch.clone();
+            move || {
+                let r = crate::git_repository::open(&repo_path).expect("reopen repo");
+                r.set_head(&format!("refs/heads/{branch}"))
+                    .expect("point primary HEAD at retiring branch");
+            }
+        });
+        let outcome = manager
+            .retire_run_lane(RunLaneRetirementRequest {
+                incarnation: checked_out_inc,
+                integration_ref: None,
+            })
+            .expect("retire_run_lane must preserve when branch checked out elsewhere");
+        repo.set_head("refs/heads/main")
+            .expect("restore primary HEAD to main");
+        assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(
+            outcome.reason,
+            Some(RunLanePreservationReason::BranchCheckedOutElsewhere)
+        );
+        assert!(checked_out_lane.path.is_dir());
+        assert!(repo
+            .find_branch(&checked_out_lane.branch, BranchType::Local)
+            .is_ok());
+        assert!(manager.pending_operations().expect("pending").is_empty());
+
+        // 4. Integration ref reset after preflight so branch is no longer an ancestor -> preserved.
+        let (merged_lane, merged_inc) = manager
+            .create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "retire-late-unmerged".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root),
+            })
+            .expect("create retire-late-unmerged");
+        let lane_repo = crate::git_repository::open(&merged_lane.path).expect("open lane repo");
+        let lane_tip = commit_descendant(&lane_repo, "README.md", "# lane commit\n")
+            .expect("commit on lane");
+        repo.reference(
+            "refs/heads/integration-target",
+            lane_tip,
+            true,
+            "simulate merged integration ref",
+        )
+        .expect("create integration ref");
+        set_remove_pre_quarantine_hook({
+            let repo_path = repo_path.clone();
+            move || {
+                let r = crate::git_repository::open(&repo_path).expect("reopen repo");
+                r.reference(
+                    "refs/heads/integration-target",
+                    base_oid,
+                    true,
+                    "rewind integration ref after preflight",
+                )
+                .expect("rewind integration ref");
+            }
+        });
+        let outcome = manager
+            .retire_run_lane(RunLaneRetirementRequest {
+                incarnation: merged_inc,
+                integration_ref: Some("refs/heads/integration-target".to_string()),
+            })
+            .expect("retire_run_lane must preserve when integration ref rewinds");
+        assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(
+            outcome.reason,
+            Some(RunLanePreservationReason::IntegrationRefInvalidOrNotAncestor)
+        );
+        assert!(merged_lane.path.is_dir());
+        assert!(repo
+            .find_branch(&merged_lane.branch, BranchType::Local)
+            .is_ok());
+        assert!(manager.pending_operations().expect("pending").is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gc_preserves_lane_when_dirtiness_appears_after_preflight() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+
+        let manager = WorktreeManager::new(&repo_path);
+
+        // 1. Untracked file created after preflight before quarantine -> GC preserves lane.
+        let untracked_lane = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "gc-late-untracked".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create gc-late-untracked");
+        let late_file = untracked_lane.path.join("late-gc-untracked.txt");
+        set_remove_pre_quarantine_hook({
+            let late_file = late_file.clone();
+            move || {
+                fs::write(&late_file, "unsaved gc work\n").expect("write late untracked file");
+            }
+        });
+        let report = manager
+            .gc(WorktreeGcOptions {
+                worktree_root: Some(worktree_root.clone()),
+                dry_run: false,
+                remove_targets: false,
+                targets_only: false,
+                retention: WorktreeRetentionPolicy {
+                    max_count: Some(0),
+                    ..WorktreeRetentionPolicy::default()
+                },
+                allowed_untracked_paths: Vec::new(),
+                exclude_agent_id: None,
+                candidate_agent_ids: Some(BTreeSet::from(["gc-late-untracked".to_string()])),
+                merged_into_reference: None,
+                superseded_by_agent_id: BTreeMap::new(),
+                machine_global_retention: None,
+            })
+            .expect("GC must fail closed and preserve dirty lane");
+        assert_eq!(report.removed_count, 0);
+        assert_eq!(report.protected_count, 1);
+        assert!(late_file.is_file(), "late untracked file must be preserved");
+        assert!(manager.pending_operations().expect("pending").is_empty());
+
+        // 2. Tracked file modified after preflight before quarantine -> GC preserves lane.
+        let modified_lane = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "gc-late-modified".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create gc-late-modified");
+        let tracked_readme = modified_lane.path.join("README.md");
+        set_remove_pre_quarantine_hook({
+            let tracked_readme = tracked_readme.clone();
+            move || {
+                fs::write(&tracked_readme, "# edited before gc quarantine\n")
+                    .expect("modify tracked file");
+            }
+        });
+        let report = manager
+            .gc(WorktreeGcOptions {
+                worktree_root: Some(worktree_root),
+                dry_run: false,
+                remove_targets: false,
+                targets_only: false,
+                retention: WorktreeRetentionPolicy {
+                    max_count: Some(0),
+                    ..WorktreeRetentionPolicy::default()
+                },
+                allowed_untracked_paths: Vec::new(),
+                exclude_agent_id: None,
+                candidate_agent_ids: Some(BTreeSet::from(["gc-late-modified".to_string()])),
+                merged_into_reference: None,
+                superseded_by_agent_id: BTreeMap::new(),
+                machine_global_retention: None,
+            })
+            .expect("GC must fail closed on late tracked modification");
+        assert_eq!(report.removed_count, 0);
+        assert_eq!(report.protected_count, 1);
+        assert_eq!(
+            fs::read_to_string(&tracked_readme).expect("read preserved tracked file"),
+            "# edited before gc quarantine\n"
+        );
+        assert!(manager.pending_operations().expect("pending").is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_remove_refuses_to_delete_branch_checked_out_elsewhere() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+
+        let manager = WorktreeManager::new(&repo_path);
+        let lane = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "explicit-branch-guard".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root),
+            })
+            .expect("create explicit-branch-guard");
+
+        // Part A: Checked out in primary before `remove(..., true, true)` starts -> rejected before quarantine.
+        repo.set_head(&format!("refs/heads/{}", lane.branch))
+            .expect("point primary HEAD at lane branch");
+        let pre_err = manager
+            .remove(&lane.name, true, true)
+            .expect_err("explicit remove must refuse deleting branch checked out in primary");
+        repo.set_head("refs/heads/main")
+            .expect("restore primary HEAD");
+        assert!(
+            pre_err.to_string().contains("primary worktree"),
+            "unexpected pre-quarantine error: {pre_err:#}"
+        );
+        assert!(lane.path.is_dir(), "worktree must remain intact");
+        assert!(repo.find_branch(&lane.branch, BranchType::Local).is_ok());
+        assert!(manager.pending_operations().expect("pending").is_empty());
+
+        // Part B: Checked out in primary during the off-lock deletion gap -> Phase 2 branch deletion refuses and preserves branch.
+        set_remove_off_lock_gap_hook({
+            let repo_path = repo_path.clone();
+            let branch = lane.branch.clone();
+            move || {
+                let r = crate::git_repository::open(&repo_path).expect("reopen repo");
+                r.set_head(&format!("refs/heads/{branch}"))
+                    .expect("point primary HEAD at lane branch during off-lock gap");
+            }
+        });
+        let phase2_err = manager
+            .remove(&lane.name, true, true)
+            .expect_err("explicit remove Phase 2 must refuse deleting branch checked out in primary");
+        repo.set_head("refs/heads/main")
+            .expect("restore primary HEAD");
+        assert!(
+            phase2_err.to_string().contains("primary worktree"),
+            "unexpected Phase 2 branch guard error: {phase2_err:#}"
+        );
+        assert!(
+            repo.find_branch(&lane.branch, BranchType::Local).is_ok(),
+            "branch checked out in primary must be preserved"
+        );
+    }

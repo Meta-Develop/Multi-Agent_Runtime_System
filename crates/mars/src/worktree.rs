@@ -4154,6 +4154,7 @@ impl WorktreeManager {
             claim_owner_agent_id,
             retiring_branch_ref_stamp,
             &removal_lease,
+            target_liveness,
         )?;
         drop(removal_lease);
         match outcome {
@@ -4315,6 +4316,14 @@ impl WorktreeManager {
                 delete_branch,
             )?,
         };
+        if delete_branch {
+            ensure_branch_not_checked_out_elsewhere(
+                &repo,
+                &binding.branch,
+                Some(&binding.name),
+                "managed worktree removal",
+            )?;
+        }
         let removal_lease = registry_store
             .try_acquire_worktree_removal_lease(&registry_lock, &name)
             .with_context(|| {

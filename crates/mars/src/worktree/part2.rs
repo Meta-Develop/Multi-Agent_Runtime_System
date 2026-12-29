@@ -1998,6 +1998,7 @@ fn remove_gc_candidate(
         dirtiness,
         target_snapshot,
         checks.held_claims,
+        checks.target_liveness,
     )? {
         RemoveRecoveryOutcome::Completed => Ok(WorktreeGcRemovalOutcome::Removed {
             untracked_paths: final_untracked_paths,
