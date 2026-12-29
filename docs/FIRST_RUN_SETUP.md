@@ -78,7 +78,7 @@ recording decision next to the usual status fields.
 | Platform | Required checks | Advisory checks |
 | --- | --- | --- |
 | Linux | `systemd_user_session` (systemd init, owner-private `/run/user/<uid>`, user manager socket or bus), `cgroup_v2_delegation` (the user manager's delegated cgroup v2 kill/verification controls), `containment_helpers` (trusted root-owned fixed paths), `git` (trusted fixed path) | `provider_cli` (Codex or Claude Code at standard locations, presence only), `filesystem_readiness` (runtime root; DrvFs and state placement hints inside WSL) |
-| macOS (interim) | `git` (trusted macOS executable policy), `linux_vm_tool` (`limactl` at fixed Homebrew paths, presence only) | `linux_vm_record` (stats `<LIMA_HOME or ~/.lima>/<MARS_LIMA_VM or mars-linux>/lima.yaml` and its host-agent PID file; status is never queried), `provider_cli` (CLIs and desktop apps) |
+| macOS (interim) | `git` (trusted macOS executable policy), `linux_vm_tool` (`limactl` at fixed Homebrew paths, presence only) | `linux_vm_record` (stats `<LIMA_HOME or ~/.lima>/<MARS_LIMA_VM or mars-runtime (falling back to existing mars-linux)>/lima.yaml` and its host-agent PID file; status is never queried), `provider_cli` (CLIs and desktop apps) |
 | Windows + WSL2 | `wsl_executable` (the OS system directory's `wsl.exe`, never `PATH`), `wsl2_distribution` (a hidden, contained `wsl.exe --list --verbose`; `MARS_WSL_DISTRO` or the WSL default must be WSL2; nothing is started) | `git` (Git for Windows; checkouts are verified with the guest's Git) |
 
 Detection maps the report to the step outcome. When every required check is
