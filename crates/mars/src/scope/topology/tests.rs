@@ -60,6 +60,208 @@ fn event(node: &str, parent: Option<&str>, role: &str, kind: &str, payload: Valu
         "node": node, "parent": parent, "role": role, "kind": kind, "payload": payload})
 }
 
+fn selection_decision(id: &str, role: &str, attempt: u64, model: &str) -> Value {
+    json!({
+        "assignment_id": id, "role": role, "attempt": attempt,
+        "primary_cause": if attempt > 1 { "retry" } else { "initial" },
+        "provenance": {"status":"selected", "choice": {"candidate": {
+            "runtime":"codex", "model":model, "effort":"high", "account_id":"team-a"
+        }}}
+    })
+}
+
+fn write_selection(f: &Fixture, path: &str, decisions: &[Value]) {
+    f.write(
+        path,
+        &json!({"schema":"mars.launch_selection_receipt.v1","decisions":decisions}),
+    );
+}
+
+#[test]
+fn initial_scheduler_selection_overrides_configured_defaults() {
+    let f = Fixture::new();
+    f.write(
+        "assignments/supervisor-plan.json",
+        &json!({"assignments":[{"id":"worker","role":"worker"}], "role_models": {
+            "worker":{"runtime":"claude-code","model":"configured","reasoning_effort":"low"}
+        }}),
+    );
+    write_selection(
+        &f,
+        "selection-decisions/assignments/worker/initial.json",
+        &[selection_decision("worker", "worker", 0, "picked")],
+    );
+
+    let snapshot = f.snapshot(Projection::Local, None);
+    let worker = node(&snapshot, "worker");
+    assert_eq!(worker["attempt"], 1);
+    let selection = &worker["selection"];
+    assert_eq!(selection["runtime"], "codex");
+    assert_eq!(selection["model"], "picked");
+    assert_eq!(selection["reasoning_effort"], "high");
+    assert_eq!(selection["account_id"], "team-a");
+    for key in ["runtime", "model", "reasoning_effort"] {
+        assert_eq!(selection["provenance"][key], "selected");
+    }
+}
+
+#[test]
+fn scheduler_receipt_applies_only_the_target_role() {
+    let f = Fixture::new();
+    f.write(
+        "assignments/supervisor-plan.json",
+        &json!({"assignments":[
+            {"id":"lead","role":"child_orchestrator","worker_assignments":[{"id":"worker","role":"worker"}]},
+            {"id":"audit","role":"auditor"}
+        ]}),
+    );
+    write_selection(
+        &f,
+        "selection-decisions/assignments/lead/initial.json",
+        &[
+            selection_decision("lead", "child_orchestrator", 0, "lead-model"),
+            selection_decision("lead", "worker", 0, "other-worker-model"),
+            selection_decision("lead", "auditor", 0, "other-audit-model"),
+        ],
+    );
+    let mut worker = selection_decision("worker", "worker", 1, "worker-model");
+    worker["parent_assignment_id"] = json!("lead");
+    write_selection(
+        &f,
+        "selection-decisions/nested/lead/worker/attempt-1.json",
+        &[worker],
+    );
+    write_selection(
+        &f,
+        "selection-decisions/assignments/audit/initial.json",
+        &[selection_decision("audit", "auditor", 0, "audit-model")],
+    );
+
+    let snapshot = f.snapshot(Projection::Local, None);
+    for (id, role, model) in [
+        ("lead", "o1", "lead-model"),
+        ("worker", "worker", "worker-model"),
+        ("audit", "auditor", "audit-model"),
+    ] {
+        let assignment = node(&snapshot, id);
+        assert_eq!(assignment["role"], role);
+        assert_eq!(assignment["selection"]["model"], model);
+    }
+}
+
+#[test]
+fn nested_retry_selection_supersedes_the_zero_based_initial_selection() {
+    let f = Fixture::new();
+    f.write(
+        "assignments/supervisor-plan.json",
+        &json!({"assignments":[{"id":"lead","role":"child_orchestrator",
+            "worker_assignments":[{"id":"worker","role":"worker"}]}]}),
+    );
+    write_selection(
+        &f,
+        "selection-decisions/assignments/worker/initial.json",
+        &[selection_decision("worker", "worker", 0, "initial-model")],
+    );
+    let initial = f.snapshot(Projection::Local, None);
+    assert_eq!(
+        node(&initial, "worker")["selection"]["model"],
+        "initial-model"
+    );
+
+    for (attempt, model) in [(1, "nested-initial-model"), (2, "retry-model")] {
+        let mut decision = selection_decision("worker", "worker", attempt, model);
+        decision["parent_assignment_id"] = json!("lead");
+        write_selection(
+            &f,
+            &format!("selection-decisions/nested/lead/worker/attempt-{attempt}.json"),
+            &[decision],
+        );
+        let snapshot = f.snapshot(Projection::Local, None);
+        let worker = node(&snapshot, "worker");
+        assert_eq!(worker["attempt"], attempt);
+        assert_eq!(worker["selection"]["model"], model);
+        assert_eq!(worker["selection"]["provenance"]["model"], "selected");
+    }
+}
+
+#[test]
+fn legacy_queue_retains_parent_links_and_statuses() {
+    let f = Fixture::new();
+    f.raw(
+        "queue.tsv",
+        concat!(
+            "task_id\tdepth\tscope_key\ttask_file\treason\tstatus\tnote\tparent_task_id\torigin\n",
+            "lead\t0\troot\tlead.md\tinitial\tcompleted\t\t\t\n",
+            "worker\t1\tleaf\tworker.md\tfollow-up\tfailed\t\tlead\t\n",
+        ),
+    );
+    f.raw(
+        "STATE.tsv",
+        "key\tvalue\nupdated_at\t2026-12-29T00:00:00Z\ncurrent_phase\tcompleted\n",
+    );
+
+    let snapshot = f.snapshot(Projection::Local, None);
+    assert_eq!(snapshot["lifecycle"], "succeeded");
+    assert_eq!(node(&snapshot, "lead")["status"], "succeeded");
+    let worker = node(&snapshot, "worker");
+    assert_eq!(worker["parent_id"], "lead");
+    assert_eq!(worker["depth"], 1);
+    assert_eq!(worker["status"], "failed");
+
+    f.raw("events/orchestration.jsonl", "");
+    assert_eq!(
+        array(&f.snapshot(Projection::Local, None)["nodes"]).len(),
+        1
+    );
+}
+
+#[test]
+fn external_run_lifecycle_comes_from_its_explicit_root() {
+    let mut f = Fixture::new();
+    f.run = f.repo.path.join(".mars/o2-autopilot/runs/driver-session");
+    let mut events = [
+        event(
+            "driver-root",
+            None,
+            "root",
+            "spawn",
+            json!({"runtime":"claude-code","status":"running"}),
+        ),
+        event(
+            "direct-worker",
+            Some("driver-root"),
+            "worker",
+            "status",
+            json!({"runtime":"codex","status":"completed"}),
+        ),
+        event(
+            "driver-root",
+            None,
+            "root",
+            "status",
+            json!({"runtime":"claude-code","status":"completed"}),
+        ),
+    ];
+    for record in &mut events {
+        record["run"] = json!("driver-session");
+    }
+    f.raw("events/orchestration.jsonl", journal(&events));
+
+    let snapshot = topology(&f.repo, None, "driver-session", Projection::Local, None)
+        .unwrap()
+        .unwrap();
+    let snapshot = serde_json::to_value(snapshot).unwrap();
+    assert_eq!(snapshot["lifecycle"], "succeeded");
+    assert_eq!(array(&snapshot["nodes"]).len(), 2);
+    let root = node(&snapshot, "driver-root");
+    assert_eq!(root["status"], "succeeded");
+    assert!(root["parent_id"].is_null());
+    assert!(root["assignment_id"].is_null());
+    let worker = node(&snapshot, "direct-worker");
+    assert_eq!(worker["parent_id"], "driver-root");
+    assert_eq!(worker["status"], "succeeded");
+}
+
 #[test]
 fn joins_plan_explicit_hierarchy_selection_heartbeat_and_review() {
     let f = Fixture::new();

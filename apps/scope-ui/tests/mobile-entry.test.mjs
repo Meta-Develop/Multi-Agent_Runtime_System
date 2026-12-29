@@ -22,6 +22,7 @@ function node(tag = "") {
     querySelectorAll(selector) {
       const matches = {
         details: child => child.tag === 'details',
+        'li[data-topology-depth]': child => child.tag === 'li' && child.dataset.topologyDepth !== undefined,
         button: child => child.tag === 'button',
         'button[data-node-id]': child => child.tag === 'button' && child.dataset.nodeId,
         'button[aria-pressed="true"]': child => child.tag === 'button' && child.getAttribute('aria-pressed') === 'true',
@@ -137,6 +138,8 @@ test('shipped Scope renders researcher topology as text and retains branch state
 
   const branch = tree.querySelector('details');
   branch.open = false;
+  await branch.dispatchEvent({type:'toggle'});
+  assert.equal(tree.querySelectorAll('li[data-topology-depth]')[1].hidden, true);
   const stream = e.streams[0];
   stream.emitTopology({
     ...initial, revision:'second',
@@ -150,6 +153,7 @@ test('shipped Scope renders researcher topology as text and retains branch state
   assert.ok(texts(button('audit')).includes('Wave 1 · admitted'));
   await inspector.querySelector('button').dispatchEvent({type:'click'});
   assert.equal(tree.querySelector('details').open, true);
+  assert.ok(tree.querySelectorAll('li[data-topology-depth]').every(row => !row.hidden));
   assert.equal(button('audit').getAttribute('aria-pressed'), 'true');
   assert.equal(e.nodes.get('scrubber').max, '0', 'topology events do not advance the numeric cursor');
 
@@ -170,6 +174,52 @@ function emit(stream, status, id = '1', identity = {}) {
   stream.onmessage({lastEventId:id,data:JSON.stringify({repo:'repo / 日本',family:'o2',run:'durable & exact',node:'worker',role:'worker',kind:'status',ts:'2026-11-30T00:00:00Z',payload:{status},...identity})});
 }
 const statuses = e => e.nodes.get('treeSummary').children.filter(n=>n.dataset.status!=='group');
+
+test('shipped Scope renders a 5,000-node orphan chain as a flat list', async () => {
+  const nodes = Array.from({length:5000}, (_, index) => ({
+    id: String(index), parent_id: index === 0 ? 'missing' : String(index - 1),
+    role: 'worker', status: 'succeeded', wave: 0, selection: {}, usage: {},
+  }));
+  const topology = {
+    schema_version:1, projection:'local', revision:'deep',
+    key:{repo:'repo / 日本', family:'o2', run:'durable & exact'},
+    nodes, waves:[], reviews:[], coverage:{},
+  };
+  const e = await entry('?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact', undefined, {topology});
+  const tree = e.nodes.get('topologyTree');
+  assert.equal(tree.children[0].textContent, 'Orphaned nodes');
+  const rows = tree.children[1].children;
+  assert.equal(rows.length, nodes.length);
+  const leaf = rows.at(-1);
+  assert.equal(leaf.hidden, false);
+  assert.equal(leaf.children[0].dataset.nodeId, '4999');
+  assert.equal(leaf.style.marginInlineStart, '4.5rem');
+  assert.equal(leaf.dataset.topologyDepth, '4999');
+  assert.equal(statuses(e).length, nodes.length);
+});
+
+test('shipped Scope keeps workers from events when a legacy run has only an unknown topology root', async () => {
+  const e = await entry('?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact');
+  const stream = e.streams[0];
+  stream.onopen();
+  emit(stream, 'running', '1', {node:'root', role:'root'});
+  emit(stream, 'running', '2', {node:'worker', parent:'root'});
+  const panel = e.nodes.get('topologyPanel');
+  const root = {id:'root', parent_id:null, role:'root', status:'unknown', wave:0, selection:{}, usage:{}};
+  const thin = {
+    schema_version:1, projection:'local', revision:'legacy',
+    key:{repo:'repo / 日本', family:'o2', run:'durable & exact'},
+    nodes:[root], waves:[], reviews:[], coverage:{},
+  };
+  stream.emitTopology(thin);
+  assert.equal(panel.hidden, true);
+  assert.equal(statuses(e).length, 2);
+  assert.ok(statuses(e).some(row => /worker/.test(row.textContent)));
+
+  stream.emitTopology({...thin, revision:'observed', nodes:[{...root, status:'running'}]});
+  assert.equal(panel.hidden, false);
+  assert.equal(statuses(e).length, 1);
+});
 
 test('explicit refresh replaces process-local IDs, graph and replay cursor after restart', async () => {
   const e = await entry('?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact');

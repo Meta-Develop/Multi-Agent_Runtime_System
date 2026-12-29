@@ -1,7 +1,9 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { invoke } from '@tauri-apps/api/core'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import LiveOrganization from './LiveOrganization'
+import LiveOrganization, { WorkbenchOrganization } from './LiveOrganization'
+import OrganizationTree from '@/components/OrganizationTree'
+import type { SessionBinding, SessionRun } from '@/lib/sessions'
 import {
   getScopeTopology,
   requestWorkbenchTopology,
@@ -300,6 +302,120 @@ describe('Live Organization monitor', () => {
     expect(screen.getByRole('status')).toHaveTextContent('Run finished')
     await tick(6000)
     expect(topologyCalls()).toHaveLength(2)
+  })
+
+  it('serializes one final read when the observed Workbench attempt becomes terminal', async () => {
+    const attempt: SessionRun = {
+      run_id: 'logical',
+      native_run_id: key.run,
+      attempt: 1,
+      kind: 'task',
+      state: 'running',
+      terminal: false,
+      mars: { available: true },
+    }
+    const binding: SessionBinding = {
+      route: { kind: 'ssh' },
+      service_id: 's-' + 'a'.repeat(64),
+    }
+    const reply = (lifecycle: RunTopologySnapshot['lifecycle']) => ({
+      binding,
+      topology: {
+        run_id: attempt.run_id,
+        native_run_id: key.run,
+        attempt: attempt.attempt,
+        topology: { ...snapshot(key.run, lifecycle), projection: 'workbench' },
+      },
+    })
+    let finishPending!: (value: ReturnType<typeof reply>) => void
+    let finishFinal!: (value: ReturnType<typeof reply>) => void
+    const pending = new Promise<ReturnType<typeof reply>>((resolve) => {
+      finishPending = resolve
+    })
+    const final = new Promise<ReturnType<typeof reply>>((resolve) => {
+      finishFinal = resolve
+    })
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(reply('running'))
+      .mockReturnValueOnce(pending)
+      .mockReturnValueOnce(final)
+
+    const { rerender } = render(
+      <WorkbenchOrganization
+        route="fixture-ssh"
+        binding={binding}
+        run={attempt}
+        connected
+      />,
+    )
+    await tick(0)
+    expect(screen.getByRole('status')).toHaveTextContent('Live · running')
+    await tick(2000)
+    expect(invoke).toHaveBeenCalledTimes(2)
+
+    const finished = { ...attempt, state: 'exited', terminal: true } as const
+    rerender(
+      <WorkbenchOrganization
+        route="fixture-ssh"
+        binding={binding}
+        run={finished}
+        connected
+      />,
+    )
+    await tick(0)
+    expect(invoke).toHaveBeenCalledTimes(2)
+    await act(async () => finishPending(reply('running')))
+    expect(invoke).toHaveBeenCalledTimes(3)
+
+    // A parent refresh can supply a new binding object for the same service.
+    rerender(
+      <WorkbenchOrganization
+        route="fixture-ssh"
+        binding={{ ...binding }}
+        run={finished}
+        connected
+      />,
+    )
+    await tick(0)
+    await act(async () => finishFinal(reply('succeeded')))
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Run finished · succeeded',
+    )
+    await tick(6000)
+    expect(invoke).toHaveBeenCalledTimes(3)
+  })
+
+  it('renders and filters a 5,000-node chain as flat rows with bounded indentation', () => {
+    const nodes = Array.from({ length: 5000 }, (_, index) =>
+      node(`node-${index}`, {
+        parent_id: index === 0 ? null : `node-${index - 1}`,
+        role: index === 0 ? 'root' : 'worker',
+        wave: index === 4999 ? 1 : 0,
+      }),
+    )
+    const { container } = render(
+      <OrganizationTree
+        snapshot={{ ...snapshot(), nodes, waves: [] }}
+        selectedId="node-4999"
+        onSelect={vi.fn()}
+        now={null}
+        reveal={null}
+      />,
+    )
+    const list = container.querySelector('ul')
+    expect(list?.children).toHaveLength(nodes.length)
+    const leaf = list?.lastElementChild
+    expect(leaf).toHaveAttribute('style', 'margin-inline-start: 4.5rem;')
+    expect(leaf).toHaveTextContent('node-4999 Depth 4999')
+    expect(leaf?.querySelector('button')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+
+    const waves = within(screen.getByRole('group', { name: 'Waves' }))
+    fireEvent.click(waves.getByRole('button', { name: 'Wave 1' }))
+    expect(list?.children).toHaveLength(nodes.length)
+    expect(list?.lastElementChild).toBe(leaf)
   })
 
   it('retains stale observations, refreshes manually when paused, and respects tab visibility', async () => {

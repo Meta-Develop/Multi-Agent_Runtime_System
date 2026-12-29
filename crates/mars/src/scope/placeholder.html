@@ -2816,11 +2816,12 @@ function pageFromLocation(location) {
             failed: "rejected", rejected: "rejected", cancelled: "done", stale: "blocked"
           };
           var orphanIds = new Set();
-          function markOrphan(node) {
+          var stack = topology.orphans.slice();
+          while (stack.length) {
+            var node = stack.pop();
             orphanIds.add(node.id);
-            topology.children.get(node.id).forEach(markOrphan);
+            for (var child of topology.children.get(node.id)) stack.push(child);
           }
-          topology.orphans.forEach(markOrphan);
           topology.nodes.forEach(function (node, index) {
             var parent = topology.parentById.get(node.id) || null;
             nodes.set(node.id, {
@@ -2859,11 +2860,29 @@ function pageFromLocation(location) {
             role.charAt(0).toUpperCase() + role.slice(1);
         }
 
+        function updateTopologyVisibility() {
+          var collapsedDepth = Infinity;
+          for (var item of elements.topologyTree.querySelectorAll("li[data-topology-depth]")) {
+            var depth = Number(item.dataset.topologyDepth);
+            item.hidden = depth > collapsedDepth;
+            if (!item.hidden) {
+              collapsedDepth = state.collapsedNodes.has(item.dataset.nodeId) ? depth : Infinity;
+            }
+          }
+        }
+
         function renderTopologyList(parent, nodes, topology) {
           var list = document.createElement("ul");
           parent.appendChild(list);
-          nodes.forEach(function (node) {
+          var stack = nodes.slice().reverse();
+          var maxIndentDepth = 6;
+          while (stack.length) {
+            const node = stack.pop();
+            var depth = topology.byDepth.get(node.id);
             var item = document.createElement("li");
+            item.dataset.nodeId = node.id;
+            item.dataset.topologyDepth = String(depth);
+            item.style.marginInlineStart = Math.min(depth, maxIndentDepth) * 0.75 + "rem";
             list.appendChild(item);
             var button = document.createElement("button");
             button.className = "topology-node";
@@ -2872,6 +2891,7 @@ function pageFromLocation(location) {
             item.appendChild(button);
             addText(button, "strong", node.id);
             addText(button, "span", " · " + roleLabel(node.role), "topology-" + node.role);
+            if (depth > maxIndentDepth) addText(button, "span", " · Depth " + depth);
             addText(button, "span", node.task_summary ?? (topology.snapshot.projection === "workbench"
               ? "Task summary withheld" : "Task summary unavailable"), "topology-task");
             [topologyApi.formatModelBadge(node.selection), node.status.replaceAll("_", " ")]
@@ -2879,14 +2899,21 @@ function pageFromLocation(location) {
               .forEach(function (label) { addText(button, "span", label, "topology-chip"); });
             button.addEventListener("click", function () { selectTopologyNode(node.id); });
             var children = topology.children.get(node.id);
-            if (!children.length) return;
-            var details = document.createElement("details");
+            if (!children.length) continue;
+            const details = document.createElement("details");
             details.dataset.branchId = node.id;
             details.open = !state.collapsedNodes.has(node.id);
             addText(details, "summary", children.length + (children.length === 1 ? " direct report" : " direct reports"));
             item.appendChild(details);
-            renderTopologyList(details, children, topology);
-          });
+            details.addEventListener("toggle", function () {
+              if (state.renderedTopology !== topology) return;
+              if (details.open === !state.collapsedNodes.has(node.id)) return;
+              if (details.open) state.collapsedNodes.delete(node.id);
+              else state.collapsedNodes.add(node.id);
+              updateTopologyVisibility();
+            });
+            for (var index = children.length - 1; index >= 0; index--) stack.push(children[index]);
+          }
         }
 
         function selectTopologyNode(id, reveal) {
@@ -2901,6 +2928,7 @@ function pageFromLocation(location) {
               var details = byId.get(parent);
               if (details) details.open = true;
             }
+            updateTopologyVisibility();
           }
           renderTopology(topology);
           scheduleAnimationFrame();
@@ -3025,6 +3053,7 @@ function pageFromLocation(location) {
             }
             if (!topology.nodes.length) addText(elements.topologyTree, "p", "No nodes observed.");
             state.renderedTopology = topology;
+            updateTopologyVisibility();
             if (focusedId) {
               Array.from(elements.topologyTree.querySelectorAll("button")).find(function (button) {
                 return button.dataset.nodeId === focusedId;
@@ -3405,7 +3434,7 @@ function pageFromLocation(location) {
         }
 
         function animationIsActive() {
-          return !reducedMotion && !(state.topologyStale && liveTopology()) && Array.from(state.layout.nodes.values()).some(function (node) {
+          return !reducedMotion && !(state.topologyStale && !elements.topologyPanel.hidden) && Array.from(state.layout.nodes.values()).some(function (node) {
             return node.status === "running" || node.status === "queued";
           });
         }
@@ -3429,7 +3458,15 @@ function pageFromLocation(location) {
         function render() {
           var visibleEvents = state.events.slice(0, state.cursor);
           var topology = liveTopology();
-          var graph = topology ? null : buildGraph(visibleEvents);
+          var graph;
+          var root = topology?.roots[0];
+          if (!topology || (topology.nodes.length === 1 && root?.role === "root" && root.status === "unknown")) {
+            graph = buildGraph(visibleEvents);
+            if (topology) {
+              var eventNodes = Array.from(graph.nodes.values()).filter(function (node) { return !node.groupNode; });
+              if (eventNodes.length > 1) topology = null;
+            }
+          }
           elements.topologyPanel.hidden = !topology;
           if (topology) {
             if (state.renderedTopology !== topology) state.topologyLayout = computeLayout(buildTopologyGraph(topology));
@@ -3831,7 +3868,7 @@ function pageFromLocation(location) {
           }
           var topology = liveTopology();
           state.inspectedTopology = null;
-          if (topology) renderTopology(topology);
+          if (topology && !elements.topologyPanel.hidden) renderTopology(topology);
         });
         window.addEventListener("beforeunload", function () {
           state.unloading = true;

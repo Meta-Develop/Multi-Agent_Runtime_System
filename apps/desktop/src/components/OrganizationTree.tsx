@@ -1,13 +1,14 @@
 import { useId, useMemo, useState } from 'react'
 import {
   buildTopologyTree,
+  flattenVisibleTopologyRows,
   formatElapsed,
   formatModelBadge,
   isActiveStatus,
   nodeElapsed,
   topologyLabel,
   type RunTopologySnapshot,
-  type TopologyBranch,
+  type TopologyRow,
   type TopologyRole,
 } from '@/lib/topology'
 
@@ -88,17 +89,7 @@ export function TopologyStatusBadge({
   )
 }
 
-function filterBranches(
-  branches: TopologyBranch[],
-  members: Set<string>,
-): TopologyBranch[] {
-  return branches.flatMap((branch) => {
-    const children = filterBranches(branch.children, members)
-    return children.length || members.has(branch.node.id)
-      ? [{ ...branch, children }]
-      : []
-  })
-}
+const maxIndentDepth = 6
 
 type Props = {
   snapshot: RunTopologySnapshot
@@ -148,13 +139,15 @@ export default function OrganizationTree({
   ) {
     revealPath.add(id)
   }
-  const shownTree =
-    activeWave === null || reveal
-      ? tree
-      : {
-          roots: filterBranches(tree.roots, members),
-          orphans: filterBranches(tree.orphans, members),
-        }
+  const rows = flattenVisibleTopologyRows(
+    tree,
+    activeWave === null || reveal ? null : members,
+    (id) =>
+      revealPath.has(id) ||
+      (expansion.overrides.get(id) ?? expansion.defaultOpen),
+  )
+  const rootRows = rows.filter((row) => !row.isOrphan)
+  const orphanRows = rows.filter((row) => row.isOrphan)
   const models = new Map<string, number>()
   const reviews = new Map<string, number>()
   for (const node of snapshot.nodes) {
@@ -171,106 +164,100 @@ export default function OrganizationTree({
   }
   const { coverage } = snapshot
 
-  function renderBranches(branches: TopologyBranch[], nested = false) {
+  function renderRow({
+    node,
+    depth,
+    hasChildren,
+    isExpanded: isOpen,
+  }: TopologyRow) {
+    const count = reviews.get(node.id) ?? 0
     return (
-      <ul
-        className={
-          nested
-            ? 'ml-3 space-y-2 border-l border-border-subtle pl-3 sm:ml-5'
-            : 'space-y-2'
-        }
+      <li
+        key={node.id}
+        className="relative pt-1"
+        style={{
+          marginInlineStart: `${Math.min(depth, maxIndentDepth) * 0.75}rem`,
+        }}
       >
-        {branches.map(({ node, children }) => {
-          const isOpen =
-            revealPath.has(node.id) ||
-            (expansion.overrides.get(node.id) ?? expansion.defaultOpen)
-          const count = reviews.get(node.id) ?? 0
-          return (
-            <li key={node.id} className="relative pt-1">
-              {nested && (
-                <span
-                  aria-hidden="true"
-                  className="absolute top-7 -left-3 w-3 border-t border-border-subtle"
-                />
+        {depth > 0 && (
+          <span
+            aria-hidden="true"
+            className="absolute top-7 -start-3 w-3 border-t border-border-subtle"
+          />
+        )}
+        <div
+          className={`flex min-w-0 items-start gap-1 rounded-md border p-1 ${selectedId === node.id ? 'border-accent bg-accent/5' : 'border-border-subtle bg-surface-raised'}`}
+        >
+          {hasChildren && (
+            <button
+              type="button"
+              className={topologyButton}
+              aria-label={`${isOpen ? 'Collapse' : 'Expand'} ${node.id}`}
+              aria-expanded={isOpen}
+              onClick={() => {
+                const overrides = new Map([
+                  ...expansion.overrides,
+                  ...[...revealPath].map((id) => [id, true] as const),
+                ])
+                overrides.set(node.id, !isOpen)
+                if (reveal) setWave(null)
+                setExpansion({
+                  ...expansion,
+                  revealSequence: jump?.sequence,
+                  overrides,
+                })
+              }}
+            >
+              {isOpen ? '−' : '+'}
+            </button>
+          )}
+          <button
+            type="button"
+            aria-pressed={selectedId === node.id}
+            onClick={() => onSelect(node.id)}
+            className="min-w-0 flex-1 rounded px-2 py-1 text-left hover:bg-ink/5"
+          >
+            <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <TopologyRoleBadge role={node.role} />{' '}
+              <strong className="min-w-0 text-sm break-all">{node.id}</strong>{' '}
+              {depth > maxIndentDepth && (
+                <span className="rounded bg-surface-sunken px-1.5 py-0.5 text-xs text-ink-muted">
+                  Depth {depth}
+                </span>
               )}
-              <div
-                className={`flex min-w-0 items-start gap-1 rounded-md border p-1 ${selectedId === node.id ? 'border-accent bg-accent/5' : 'border-border-subtle bg-surface-raised'}`}
-              >
-                {children.length > 0 && (
-                  <button
-                    type="button"
-                    className={topologyButton}
-                    aria-label={`${isOpen ? 'Collapse' : 'Expand'} ${node.id}`}
-                    aria-expanded={isOpen}
-                    onClick={() => {
-                      const overrides = new Map([
-                        ...expansion.overrides,
-                        ...[...revealPath].map((id) => [id, true] as const),
-                      ])
-                      overrides.set(node.id, !isOpen)
-                      if (reveal) setWave(null)
-                      setExpansion({
-                        ...expansion,
-                        revealSequence: jump?.sequence,
-                        overrides,
-                      })
-                    }}
-                  >
-                    {isOpen ? '−' : '+'}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  aria-pressed={selectedId === node.id}
-                  onClick={() => onSelect(node.id)}
-                  className="min-w-0 flex-1 rounded px-2 py-1 text-left hover:bg-ink/5"
-                >
-                  <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <TopologyRoleBadge role={node.role} />{' '}
-                    <strong className="min-w-0 text-sm break-all">
-                      {node.id}
-                    </strong>{' '}
-                    <TopologyStatusBadge
-                      status={node.status}
-                      live={now !== null}
-                    />
-                  </span>
-                  <span
-                    className="my-1.5 block truncate text-sm text-ink-muted"
-                    title={node.task_summary ?? undefined}
-                  >
-                    {node.task_summary ??
-                      (snapshot.projection === 'workbench'
-                        ? 'Task summary withheld'
-                        : 'Task summary unavailable')}
-                  </span>
-                  <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-muted">
-                    <span className="rounded bg-surface-sunken px-1.5 py-0.5 font-medium break-all">
-                      {formatModelBadge(node.selection)}
-                    </span>
-                    <span className="rounded bg-surface-sunken px-1.5 py-0.5">
-                      Wave {node.wave} · Attempt {node.attempt}
-                    </span>
-                    <span className="tabular-nums">
-                      {formatElapsed(nodeElapsed(node, snapshot, now))}
-                    </span>
-                    {(count > 0 || node.review_verdict) && (
-                      <span className="rounded bg-surface-sunken px-1.5 py-0.5">
-                        {count > 0 &&
-                          `${count} ${count === 1 ? 'review' : 'reviews'}`}
-                        {count > 0 && node.review_verdict && ' · '}
-                        {node.review_verdict &&
-                          topologyLabel(node.review_verdict)}
-                      </span>
-                    )}
-                  </span>
-                </button>
-              </div>
-              {isOpen && children.length > 0 && renderBranches(children, true)}
-            </li>
-          )
-        })}
-      </ul>
+              <TopologyStatusBadge status={node.status} live={now !== null} />
+            </span>
+            <span
+              className="my-1.5 block truncate text-sm text-ink-muted"
+              title={node.task_summary ?? undefined}
+            >
+              {node.task_summary ??
+                (snapshot.projection === 'workbench'
+                  ? 'Task summary withheld'
+                  : 'Task summary unavailable')}
+            </span>
+            <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-muted">
+              <span className="rounded bg-surface-sunken px-1.5 py-0.5 font-medium break-all">
+                {formatModelBadge(node.selection)}
+              </span>
+              <span className="rounded bg-surface-sunken px-1.5 py-0.5">
+                Wave {node.wave} · Attempt {node.attempt}
+              </span>
+              <span className="tabular-nums">
+                {formatElapsed(nodeElapsed(node, snapshot, now))}
+              </span>
+              {(count > 0 || node.review_verdict) && (
+                <span className="rounded bg-surface-sunken px-1.5 py-0.5">
+                  {count > 0 &&
+                    `${count} ${count === 1 ? 'review' : 'reviews'}`}
+                  {count > 0 && node.review_verdict && ' · '}
+                  {node.review_verdict && topologyLabel(node.review_verdict)}
+                </span>
+              )}
+            </span>
+          </button>
+        </div>
+      </li>
     )
   }
 
@@ -354,16 +341,18 @@ export default function OrganizationTree({
           )
         })}
       </div>
-      {shownTree.roots.length === 0 && shownTree.orphans.length === 0 && (
+      {rows.length === 0 && (
         <p className="text-sm text-ink-muted">No nodes observed.</p>
       )}
-      {renderBranches(shownTree.roots)}
-      {shownTree.orphans.length > 0 && (
+      {rootRows.length > 0 && (
+        <ul className="space-y-2">{rootRows.map(renderRow)}</ul>
+      )}
+      {orphanRows.length > 0 && (
         <div className="space-y-1 rounded-md border border-dashed border-border-subtle p-2">
           <h4 className="text-xs font-semibold text-ink-muted">
             Orphaned nodes
           </h4>
-          {renderBranches(shownTree.orphans)}
+          <ul className="space-y-2">{orphanRows.map(renderRow)}</ul>
         </div>
       )}
     </section>

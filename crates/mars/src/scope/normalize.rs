@@ -1081,6 +1081,15 @@ fn scan_run_events(
         }
     }
 
+    read_fallback_events(target, family, run_id, run_dir).map(|events| (events, None))
+}
+
+pub(super) fn read_fallback_events(
+    target: &RepositoryTarget,
+    family: &str,
+    run_id: &str,
+    run_dir: &Path,
+) -> io::Result<Vec<NormalizedEvent>> {
     let mut events = Vec::new();
     let mut parents = BTreeMap::new();
     let mut roles = BTreeMap::new();
@@ -1142,7 +1151,7 @@ fn scan_run_events(
     read_queue_tsv(&run_dir.join("queue.tsv"), &target.id, run_id, &mut events)?;
     read_escalations(run_dir, &target.id, run_id, &mut events)?;
     ensure_event_limit(&mut events);
-    Ok((events, None))
+    Ok(events)
 }
 
 #[cfg(test)]

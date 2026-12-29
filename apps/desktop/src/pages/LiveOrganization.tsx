@@ -59,23 +59,25 @@ function useTopologyPolling({
   const [observation, setObservation] = useState<Observation>()
   const last = useRef<Observation>(undefined)
   const inFlight = useRef<Promise<RunTopologySnapshot> | null>(null)
+  const finalRead = useRef<{
+    identity: string
+    request?: Promise<RunTopologySnapshot>
+    applied?: boolean
+  }>(undefined)
   const refresh = useRef<() => void>(() => {})
   useEffect(() => {
+    if (finalRead.current?.identity !== identity)
+      finalRead.current = { identity }
+    const final = finalRead.current
     let disposed = false
     let waiting = false
     let timer: number | undefined
     function autoPoll() {
-      return (
-        connected &&
-        live &&
-        !document.hidden &&
-        !terminal &&
-        !(
-          last.current?.identity === identity &&
-          last.current.snapshot &&
-          isTopologyTerminal(last.current.snapshot)
-        )
-      )
+      if (!connected || document.hidden) return false
+      const snapshot =
+        last.current?.identity === identity && last.current.snapshot
+      if (snapshot && isTopologyTerminal(snapshot)) return false
+      return terminal ? !final.applied : live
     }
 
     function schedule(delay: number) {
@@ -100,7 +102,11 @@ function useTopologyPolling({
         waiting = false
         return
       }
-      const request = Promise.resolve().then(read)
+      // Retain a terminal read across effect restarts for the same attempt.
+      const isFinal = terminal && !final.applied
+      const request =
+        (isFinal ? final.request : undefined) ?? Promise.resolve().then(read)
+      if (isFinal) final.request = request
       inFlight.current = request
       let next: Observation
       try {
@@ -122,35 +128,18 @@ function useTopologyPolling({
         waiting = false
       }
       if (disposed) return
+      if (isFinal) {
+        final.applied = true
+        delete final.request
+      }
       last.current = next
       setObservation(next)
       schedule(interval)
     }
 
     refresh.current = () => void load(true)
-    if (
-      connected &&
-      live &&
-      !document.hidden &&
-      (last.current?.identity !== identity || !last.current.snapshot)
-    ) {
-      timer = window.setTimeout(() => void load(terminal), 0)
-    } else {
-      schedule(0)
-    }
-    const handleVisibility = () => {
-      if (
-        !document.hidden &&
-        connected &&
-        live &&
-        terminal &&
-        (last.current?.identity !== identity || !last.current.snapshot)
-      ) {
-        void load(true)
-      } else {
-        schedule(0)
-      }
-    }
+    schedule(0)
+    const handleVisibility = () => schedule(0)
     document.addEventListener('visibilitychange', handleVisibility)
     return () => {
       disposed = true

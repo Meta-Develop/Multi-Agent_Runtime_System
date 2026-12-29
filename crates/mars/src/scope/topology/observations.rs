@@ -20,12 +20,14 @@ const REPORT_LISTS: &[&str] = &[
 ];
 
 impl Graph<'_> {
-    pub(super) fn read_plan(&mut self, path: &Path) {
+    pub(super) fn read_plan(&mut self, path: &Path) -> bool {
         let mut source = Source::new(self.repo_path, path);
         if let Some(document) = source.json("assignments/supervisor-plan.json") {
             self.plan(&document);
         }
+        let missing = source.missing();
         source.finish(&mut self.coverage, "supervisor_plan");
+        missing
     }
 
     fn plan(&mut self, document: &Value) {
@@ -323,14 +325,19 @@ impl Graph<'_> {
         let parent = parent.and_then(|parent| self.id(parent));
         let error = self.summary(field(receipt, &["error"]));
         let Some(node) = self.node(&id) else { return };
-        if node.parent_id.is_none() {
-            node.parent_id = parent;
-        }
-        if !node.advance_attempt(Some(attempt.max(1))) {
+        let attempt = attempt.max(1);
+        if attempt < node.attempt {
             return;
         }
+        let target_role = if node.role == Role::Unknown && parent.is_some() {
+            // Nested launch receipts are written by the worker executor.
+            Role::Worker
+        } else {
+            node.role
+        };
         let decisions = array(&receipt["decisions"]);
-        for value in (!receipt.is_array() && decisions.is_empty())
+        let standalone = !receipt.is_array() && decisions.is_empty();
+        for value in standalone
             .then_some(receipt)
             .into_iter()
             .chain(decisions)
@@ -339,11 +346,19 @@ impl Graph<'_> {
             if field(value, &["assignment_id"]).is_some_and(|id| id != raw_id) {
                 continue;
             }
-            if !node.advance_attempt(number(value, &["attempt"])) {
+            let role = field(value, &["role"]).and_then(Role::from_label);
+            if (!standalone || value.get("role").is_some()) && role != Some(target_role) {
                 continue;
             }
-            if let Some(role) = field(value, &["role"]).and_then(Role::from_label) {
-                node.role = role;
+            // The scheduler uses zero for initial dispatch. Nested receipts
+            // use the enclosing attempt number, which is already one-based.
+            let decision_attempt = number(value, &["attempt"]).unwrap_or(attempt).max(1);
+            if decision_attempt < attempt || !node.advance_attempt(Some(decision_attempt)) {
+                continue;
+            }
+            node.role = target_role;
+            if node.parent_id.is_none() {
+                node.parent_id.clone_from(&parent);
             }
             let provenance = value.get("provenance").unwrap_or(value);
             let choice = provenance
@@ -366,15 +381,47 @@ impl Graph<'_> {
         }
     }
 
-    pub(super) fn read_events(&mut self, path: &Path) {
-        let mut source = Source::new(self.repo_path, path);
-        for event in source.journal("events/orchestration.jsonl") {
-            self.event(&event);
+    pub(super) fn resolve_root(&mut self, events: &[Value]) {
+        let root = events
+            .iter()
+            .filter_map(|event| {
+                let role = field(event, &["role"]).and_then(Role::from_label)?;
+                let parent = event.get("parent").or_else(|| event.get("parent_id"))?;
+                if !matches!(role, Role::Root | Role::O2) || !parent.is_null() {
+                    return None;
+                }
+                let id = self.id(field(event, &["node", "node_id"])?)?;
+                Some((id, role))
+            })
+            .min_by_key(|(id, role)| (id != &self.root, *role != Role::Root));
+        if let Some((id, _)) = root {
+            self.root = id;
         }
-        source.finish(&mut self.coverage, "orchestration_journal");
     }
 
-    fn event(&mut self, event: &Value) {
+    pub(super) fn read_fallback_events(&mut self, repo: &RepositoryTarget, path: &Path) {
+        let Ok(events) = normalize::read_fallback_events(repo, self.family, self.run, path) else {
+            self.coverage.unavailable_sources.push("legacy_events");
+            return;
+        };
+        for event in events {
+            let payload = &event.payload;
+            if payload["synthetic"] == true {
+                continue;
+            }
+            let status = match payload["source"].as_str() {
+                Some("queue.tsv") => status_field(&payload["task"], &["status"]),
+                Some("STATE.tsv") => status_field(&payload["state"], &["status", "current_phase"]),
+                Some("HEARTBEAT.tsv") => status_field(&payload["heartbeat"], &["status", "phase"]),
+                _ => report_status(&payload["report"]),
+            };
+            if let Ok(event) = serde_json::to_value(event) {
+                self.event(&event, status);
+            }
+        }
+    }
+
+    pub(super) fn event(&mut self, event: &Value, status_override: Option<Status>) {
         let Some(kind) = field(event, &["kind"]) else {
             return;
         };
@@ -393,7 +440,7 @@ impl Graph<'_> {
             }
             Some(Status::Running)
         } else {
-            event_status(kind, label, payload)
+            status_override.or_else(|| event_status(kind, label, payload))
         };
         if id == self.root {
             match label {
@@ -469,8 +516,7 @@ impl Graph<'_> {
                 if matches!(kind, "spawn" | "status") {
                     node.selection.merge(payload, Provenance::LaunchRequested);
                 }
-                if (kind == "spawn" || status == Some(Status::Running)) && node.started_at.is_none()
-                {
+                if status == Some(Status::Running) && node.started_at.is_none() {
                     node.started_at = at.clone();
                 }
             }

@@ -281,22 +281,77 @@ export function buildTopologyTree(snapshot: RunTopologySnapshot) {
   }
 
   const visited = new Set<string>()
-  function setDepth(branch: TopologyBranch, depth: number) {
-    visited.add(branch.node.id)
-    branch.depth = depth
-    branch.children = branch.children.filter(
-      (child) => !visited.has(child.node.id),
-    )
-    for (const child of branch.children) setDepth(child, depth + 1)
+  function visit(root: TopologyBranch) {
+    const stack = [root]
+    while (stack.length) {
+      const branch = stack.pop()!
+      visited.add(branch.node.id)
+      branch.children = branch.children.filter(
+        (child) => !visited.has(child.node.id),
+      )
+      for (const child of branch.children) {
+        child.depth = branch.depth + 1
+        stack.push(child)
+      }
+    }
   }
-  for (const root of [...roots, ...orphans]) setDepth(root, 0)
+  for (const root of [...roots, ...orphans]) visit(root)
   // Keep malformed cyclic records visible in the orphan group.
   for (const branch of branches.values()) {
     if (visited.has(branch.node.id)) continue
     orphans.push(branch)
-    setDepth(branch, 0)
+    visit(branch)
   }
   return { roots, orphans }
+}
+
+export interface TopologyRow {
+  node: TopologyNode
+  depth: number
+  hasChildren: boolean
+  isExpanded: boolean
+  isOrphan: boolean
+}
+
+export function flattenVisibleTopologyRows(
+  tree: ReturnType<typeof buildTopologyTree>,
+  members: ReadonlySet<string> | null,
+  isExpanded: (id: string) => boolean,
+): TopologyRow[] {
+  const included = members === null ? null : new Set(members)
+  if (included) {
+    // Find matching nodes' ancestors in reverse order, before checking expansion.
+    const branches = [...tree.roots, ...tree.orphans]
+    for (const branch of branches) {
+      for (const child of branch.children) branches.push(child)
+    }
+    for (const branch of branches.reverse()) {
+      if (branch.children.some((child) => included.has(child.node.id)))
+        included.add(branch.node.id)
+    }
+  }
+
+  const rows: TopologyRow[] = []
+  for (const [roots, isOrphan] of [
+    [tree.roots, false],
+    [tree.orphans, true],
+  ] as const) {
+    const stack = [...roots].reverse()
+    while (stack.length) {
+      const { node, depth, children } = stack.pop()!
+      if (included && !included.has(node.id)) continue
+      const hasChildren = included
+        ? children.some((child) => included.has(child.node.id))
+        : children.length > 0
+      const open = hasChildren && isExpanded(node.id)
+      rows.push({ node, depth, hasChildren, isExpanded: open, isOrphan })
+      if (open) {
+        for (let index = children.length - 1; index >= 0; index--)
+          stack.push(children[index]!)
+      }
+    }
+  }
+  return rows
 }
 
 export function isTopologyTerminal(

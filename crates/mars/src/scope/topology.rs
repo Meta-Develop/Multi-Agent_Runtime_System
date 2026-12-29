@@ -524,12 +524,22 @@ fn observe_run<'a>(
     // Re-read each bounded source independently on every observation. Legacy
     // event cache hits and numeric cursors cannot hide a sidecar-only change.
     let mut graph = Graph::new(run, family, projection, &repo.path);
+    let mut journal = Source::new(&repo.path, path);
+    let events = journal.journal("events/orchestration.jsonl");
+    graph.resolve_root(&events);
     graph.node(&graph.root.clone());
-    graph.read_plan(path);
+    let plan_missing = graph.read_plan(path);
     graph.read_revisions(path);
     graph.read_preclaim(path);
     graph.read_selections(path);
-    graph.read_events(path);
+    let journal_missing = journal.missing();
+    journal.finish(&mut graph.coverage, "orchestration_journal");
+    for event in events {
+        graph.event(&event, None);
+    }
+    if journal_missing && plan_missing {
+        graph.read_fallback_events(repo, path);
+    }
     graph.read_budget(path);
     graph.read_telemetry(path);
     graph.read_heartbeat(path);
@@ -586,7 +596,8 @@ impl<'a> Graph<'a> {
 
     fn id(&self, raw: &str) -> Option<String> {
         valid_id(raw).then(|| {
-            if raw == self.run || (self.family == "o2" && raw == "supervisor") {
+            if self.family == "o2" && self.root == "o2" && (raw == self.run || raw == "supervisor")
+            {
                 self.root.clone()
             } else {
                 raw.to_owned()
@@ -740,7 +751,6 @@ impl<'a> Graph<'a> {
     ) -> Result<RunTopologySnapshot> {
         let root = self.root.clone();
         let family = self.family;
-        self.node(&root);
         for (id, totals) in std::mem::take(&mut self.usage) {
             if let Some(node) = self.nodes.get_mut(&id) {
                 node.usage = totals.finish();

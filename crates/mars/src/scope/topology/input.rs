@@ -99,7 +99,7 @@ impl<'a> Source<'a> {
         }
     }
 
-    pub(super) fn journal(&mut self, path: &str) -> impl Iterator<Item = Value> {
+    pub(super) fn journal(&mut self, path: &str) -> Vec<Value> {
         let bytes = self
             .read(Path::new(path), MAX_JOURNAL_BYTES)
             .unwrap_or_default();
@@ -124,7 +124,7 @@ impl<'a> Source<'a> {
             }
             self.unavailable = true;
         }
-        values.into_iter()
+        values
     }
 
     pub(super) fn names(&mut self, directory: impl AsRef<Path>) -> Vec<String> {
@@ -156,6 +156,10 @@ impl<'a> Source<'a> {
         if !self.seen || self.unavailable {
             coverage.unavailable_sources.push(label);
         }
+    }
+
+    pub(super) fn missing(&self) -> bool {
+        !self.seen && !self.unavailable
     }
 }
 
