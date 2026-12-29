@@ -2315,6 +2315,345 @@ mod recursive_planning_tests {
     }
 
     #[test]
+    fn recursive_stage_depends_on_lowers_binds_and_enforces_subtree_fresh_and_resumed_admission(
+    ) -> Result<()> {
+        let (_temp, repo) = init_repo(&[], &["src"]);
+        let policy = policy_with_tree(&repo, 4, 12);
+        let run_id = RunId::new(RUN)?;
+        let goal = "- Define src/schema.py.\n- Implement src/core.py.";
+
+        let initial_reply = json!({
+            "assignments": [{
+                "id": "root-build",
+                "task": "Plan staged greenfield build.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": [],
+                "new_files": ["src/schema.py", "src/core.py"],
+                "needs_refinement": true
+            }]
+        });
+        let round1_reply = json!({
+            "assignments": [
+                {
+                    "id": "stage-schema",
+                    "task": "Coordinate schema creation.",
+                    "fragment_ids": ["fragment-001"],
+                    "assigned_paths": [],
+                    "new_files": ["src/schema.py"],
+                    "needs_refinement": true
+                },
+                {
+                    "id": "stage-work",
+                    "task": "Coordinate core implementation after schema.",
+                    "fragment_ids": ["fragment-002"],
+                    "assigned_paths": [],
+                    "new_files": ["src/core.py"],
+                    "depends_on": ["stage-schema"],
+                    "needs_refinement": true
+                }
+            ]
+        });
+        let round2_schema_reply = json!({
+            "assignments": [{
+                "id": "leaf-schema",
+                "task": "Create src/schema.py.",
+                "fragment_ids": ["fragment-001"],
+                "assigned_paths": [],
+                "new_files": ["src/schema.py"]
+            }]
+        });
+        let round2_work_reply = json!({
+            "assignments": [{
+                "id": "leaf-core",
+                "task": "Implement src/core.py.",
+                "fragment_ids": ["fragment-002"],
+                "assigned_paths": [],
+                "new_files": ["src/core.py"]
+            }]
+        });
+
+        let mut provider = FakeProvider::new("scripted", CONFIGURED_MODEL);
+        provider.push_json_response(REQUEST, &initial_reply)?;
+        provider.push_json_response("recursive-run-planner-refine-01-root-build", &round1_reply)?;
+        provider.push_json_response(
+            "recursive-run-planner-refine-02-stage-schema",
+            &round2_schema_reply,
+        )?;
+        provider.push_json_response(
+            "recursive-run-planner-refine-02-stage-work",
+            &round2_work_reply,
+        )?;
+
+        #[cfg(target_os = "linux")]
+        let loaded = with_index_inventory_for_test(|| {
+            plan_with_provider_and_refinement(&repo, &run_id, "", goal, &policy, &mut provider, 2)
+        })?;
+        #[cfg(not(target_os = "linux"))]
+        let loaded = {
+            let (loaded, _new_files, _dependencies) = with_index_inventory_for_test(|| {
+                lower_provider_plan_for_live_planner_with_refinement(
+                    &repo,
+                    &run_id,
+                    "",
+                    goal,
+                    &policy,
+                    &mut provider,
+                    2,
+                )
+            })?;
+            loaded
+        };
+
+        // Serialize through the real bound-plan JSON serializer and reload through the real loader.
+        let serialized_text = plan_text(&loaded)?;
+        let archived_plan: Value = serde_json::from_str(&serialized_text)?;
+        #[cfg(target_os = "linux")]
+        let reloaded = load_plan(&repo, run_id.as_str(), &serialized_text)?;
+        #[cfg(not(target_os = "linux"))]
+        let reloaded =
+            plan_api::parse_supervisor_plan_with_consultant_in_repo(&serialized_text, Some(&repo))?;
+
+        let ids = reloaded
+            .plan
+            .assignments
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            vec![
+                "root-build",
+                "stage-schema",
+                "leaf-schema",
+                "stage-work",
+                "leaf-core"
+            ]
+        );
+        // Verify internal Planning stage `stage-work` preserved its `depends_on` through serialization and reload.
+        assert_eq!(
+            reloaded.assignment_metadata.depends_on.get("stage-work"),
+            Some(&vec!["stage-schema".to_string()])
+        );
+        let serialized_assignments = archived_plan
+            .get("assignments")
+            .and_then(Value::as_array)
+            .context("serialized recursive plan missing assignments")?;
+        assert_eq!(
+            serialized_assignments[3].get("depends_on"),
+            Some(&json!(["stage-schema"]))
+        );
+        assert!(archived_plan.get("dependency_waves").is_some());
+
+        let schedule = &reloaded.plan_metadata.assignment_schedule;
+        let accepted = |id: &str, role: AgentRole| AssignmentExecutionOutcome {
+            report: Some(OrchestratorReviewReport {
+                id: id.to_string(),
+                role,
+                assigned_paths: Vec::new(),
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                claim_token: None,
+                semantic_intent_token: None,
+                commands_run: Vec::new(),
+                environment_failures: Vec::new(),
+                files_changed: Vec::new(),
+                validation_results: Vec::new(),
+                findings: Vec::new(),
+                escalation_proposals: Vec::new(),
+                field_guide_entries: Vec::new(),
+                worker_reports: Vec::new(),
+                audit_reports: Vec::new(),
+                review_lens_aggregate: None,
+                decomposition_completions: Vec::new(),
+                licensed_breakage_review: None,
+                generated_follow_up_tasks: Vec::new(),
+                gate_denials: Vec::new(),
+                gate_correction_outcomes: Vec::new(),
+                accepted: true,
+                rejected: false,
+                status: ReviewStatus::Succeeded,
+                remaining_risk: String::new(),
+                next_safe_action: String::new(),
+            }),
+            ..AssignmentExecutionOutcome::default()
+        };
+
+        // Drive BOTH fresh edges (from reloaded plan + metadata) and resumed edges (from archived JSON).
+        let fresh_edges = plan_validation::merged_plan_dependency_edges(
+            &reloaded.plan.assignments,
+            &reloaded.assignment_metadata,
+            None,
+        )?;
+        let resumed_edges = plan_validation::merged_plan_dependency_edges(
+            &reloaded.plan.assignments,
+            &AssignmentMetadata::new(),
+            Some(&archived_plan),
+        )?;
+        for (mode, edges) in [("fresh", fresh_edges), ("resumed", resumed_edges)] {
+            let mut outcomes: Vec<Option<AssignmentExecutionOutcome>> =
+                (0..5).map(|_| None).collect();
+            // Step 1: root-build and stage-schema succeed, leaf-schema has NOT run yet.
+            outcomes[0] = Some(accepted("root-build", AgentRole::ChildOrchestrator));
+            outcomes[1] = Some(accepted("stage-schema", AgentRole::ChildOrchestrator));
+
+            assert_eq!(
+                gate_health::assignment_admission_state_with_plan(
+                    2,
+                    Some(&reloaded.plan),
+                    schedule,
+                    &outcomes,
+                    &[],
+                    &edges,
+                )?,
+                AssignmentAdmissionState::Ready,
+                "{mode}: leaf-schema must be Ready once stage-schema succeeds"
+            );
+            assert_eq!(
+                gate_health::assignment_admission_state_with_plan(
+                    3,
+                    Some(&reloaded.plan),
+                    schedule,
+                    &outcomes,
+                    &[],
+                    &edges,
+                )?,
+                AssignmentAdmissionState::Waiting,
+                "{mode}: stage-work must remain Waiting after stage-schema succeeds until leaf-schema succeeds"
+            );
+            assert_eq!(
+                gate_health::assignment_admission_state_with_plan(
+                    4,
+                    Some(&reloaded.plan),
+                    schedule,
+                    &outcomes,
+                    &[],
+                    &edges,
+                )?,
+                AssignmentAdmissionState::Waiting,
+                "{mode}: leaf-core must remain Waiting until leaf-schema succeeds"
+            );
+            // Only leaf-schema (index 2) is selectable while leaf-schema is incomplete.
+            let pending_after_stage_schema: BTreeSet<usize> = [2, 3, 4].into_iter().collect();
+            assert_eq!(
+                scheduler::select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+                    &pending_after_stage_schema,
+                    schedule,
+                    &outcomes,
+                    &reloaded.plan,
+                    std::iter::empty(),
+                    &[],
+                    &edges,
+                )?,
+                Some(2),
+                "{mode}: scheduler must admit leaf-schema before stage-work/leaf-core"
+            );
+            assert_eq!(
+                scheduler::select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+                    &BTreeSet::from([3, 4]),
+                    schedule,
+                    &outcomes,
+                    &reloaded.plan,
+                    [2].into_iter(),
+                    &[],
+                    &edges,
+                )?,
+                None,
+                "{mode}: neither stage-work nor leaf-core may run concurrently with leaf-schema"
+            );
+
+            // Descendant inheritance guard: even if stage-work already had an accepted outcome
+            // while leaf-schema is still incomplete, leaf-core MUST still wait.
+            let hypothetical: Vec<Option<AssignmentExecutionOutcome>> = vec![
+                Some(accepted("root-build", AgentRole::ChildOrchestrator)),
+                Some(accepted("stage-schema", AgentRole::ChildOrchestrator)),
+                None,
+                Some(accepted("stage-work", AgentRole::ChildOrchestrator)),
+                None,
+            ];
+            assert_eq!(
+                gate_health::assignment_admission_state_with_plan(
+                    4,
+                    Some(&reloaded.plan),
+                    schedule,
+                    &hypothetical,
+                    &[],
+                    &edges,
+                )?,
+                AssignmentAdmissionState::Waiting,
+                "{mode}: leaf-core must inherit stage-work's wait on leaf-schema"
+            );
+
+            // Step 2: once leaf-schema succeeds, stage-work becomes Ready; after stage-work succeeds, leaf-core becomes Ready.
+            outcomes[2] = Some(accepted("leaf-schema", AgentRole::Worker));
+            assert_eq!(
+                gate_health::assignment_admission_state_with_plan(
+                    3,
+                    Some(&reloaded.plan),
+                    schedule,
+                    &outcomes,
+                    &[],
+                    &edges,
+                )?,
+                AssignmentAdmissionState::Ready,
+                "{mode}: stage-work must become Ready once leaf-schema succeeds"
+            );
+            outcomes[3] = Some(accepted("stage-work", AgentRole::ChildOrchestrator));
+            assert_eq!(
+                gate_health::assignment_admission_state_with_plan(
+                    4,
+                    Some(&reloaded.plan),
+                    schedule,
+                    &outcomes,
+                    &[],
+                    &edges,
+                )?,
+                AssignmentAdmissionState::Ready,
+                "{mode}: leaf-core must become Ready once stage-work and stage-schema subtree succeed"
+            );
+
+            // Step 3: if leaf-schema FAILS after stage-schema succeeded, BOTH stage-work and leaf-core are suppressed.
+            let mut failed_outcomes: Vec<Option<AssignmentExecutionOutcome>> =
+                (0..5).map(|_| None).collect();
+            failed_outcomes[0] = Some(accepted("root-build", AgentRole::ChildOrchestrator));
+            failed_outcomes[1] = Some(accepted("stage-schema", AgentRole::ChildOrchestrator));
+            let mut failed_leaf_schema = accepted("leaf-schema", AgentRole::Worker);
+            failed_leaf_schema.assignment_failed = true;
+            if let Some(report) = failed_leaf_schema.report.as_mut() {
+                report.accepted = false;
+                report.rejected = true;
+                report.status = ReviewStatus::Rejected;
+            }
+            failed_outcomes[2] = Some(failed_leaf_schema);
+            let mut pending_failed: BTreeSet<usize> = [3, 4].into_iter().collect();
+            let mut suppressed = Vec::new();
+            gate_health::suppress_failed_descendants_with_revisions_and_edges(
+                &mut pending_failed,
+                &mut failed_outcomes,
+                &reloaded.plan,
+                schedule,
+                &[],
+                &edges,
+                |assignment, prereq| {
+                    suppressed.push((assignment.id.clone(), prereq.to_string()));
+                    Ok(())
+                },
+            )?;
+            assert!(
+                pending_failed.is_empty(),
+                "{mode}: failed leaf-schema must suppress all downstream work without deadlock"
+            );
+            assert_eq!(
+                suppressed,
+                vec![
+                    ("stage-work".to_string(), "stage-schema".to_string()),
+                    ("leaf-core".to_string(), "stage-work".to_string()),
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn provider_neutral_live_planner_builds_read_only_commands_for_all_supported_runtimes(
     ) -> Result<()> {
         let (_temp, repo) = init_repo(&[("foo.py", "def foo():\n    return 1\n")], &["tests"]);

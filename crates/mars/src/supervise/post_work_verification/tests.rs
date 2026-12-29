@@ -1299,6 +1299,7 @@ fn planned_scope(repo: &Path) -> (Vec<OrchestratorAssignment>, Contract) {
             run_id: "planned-floor".to_string(),
             new_files: words(&["tools/test_report.py"]),
             depends_on: Vec::new(),
+            plan_depends_on: BTreeMap::new(),
             assignment_set_sha256: assignment_set_sha256(std::slice::from_ref(&execution))
                 .expect("assignment set"),
             tag: String::new(),
@@ -1424,6 +1425,7 @@ fn recursive_planned_scope(repo: &Path) -> (SupervisorPlan, Contract, Contract) 
             run_id: "recursive-floor".to_string(),
             new_files: words(new_files),
             depends_on: Vec::new(),
+            plan_depends_on: BTreeMap::new(),
             assignment_set_sha256: set_sha.clone(),
             tag: String::new(),
         }),
@@ -1608,4 +1610,206 @@ fn recursive_planner_plan_passes_attach_validate_bound_execution_and_preclaim() 
     assert_eq!(preclaim[0], (true, true));
     assert_eq!(preclaim[1], (true, true));
     assert_eq!(preclaim[2], (true, true));
+}
+
+#[test]
+fn recursive_planner_preserves_internal_stage_depends_on_in_plan_depends_on() {
+    let fixture = fixture();
+    let (mut plan, _, _) = recursive_planned_scope(&fixture.repo);
+
+    // Add a second Planning stage `stage-work` depending on `root-plan`? No, build
+    // sibling stages: `stage-schema` -> `leaf-report`, `stage-work` (depends_on `stage-schema`) -> `leaf-deploy`.
+    let template_stage = plan.assignments[0].clone();
+    let mut stage_schema = template_stage.clone();
+    stage_schema.id = "stage-schema".to_string();
+    stage_schema.assigned_paths = paths(&["tools/report.py", "tools/test_report.py"]);
+
+    let mut stage_work = template_stage;
+    stage_work.id = "stage-work".to_string();
+    stage_work.assigned_paths = paths(&[SCRIPT]);
+
+    let mut leaf_report = plan.assignments[1].clone();
+    leaf_report.notes = None;
+    let mut leaf_deploy = plan.assignments[2].clone();
+    leaf_deploy.notes = None;
+
+    let mut assignments = vec![stage_schema, leaf_report, stage_work, leaf_deploy];
+    let set_sha = assignment_set_sha256(&assignments).expect("full assignment set sha256");
+    let expected_plan_deps =
+        BTreeMap::from([("stage-work".to_string(), vec!["stage-schema".to_string()])]);
+
+    let make_contract = |assignment: &OrchestratorAssignment, new_files: &[&str]| Contract {
+        paths: assignment
+            .assigned_paths
+            .iter()
+            .map(|p| p.to_str().expect("utf-8").to_string())
+            .collect(),
+        execution_assignment: AssignmentBinding::from_assignment(assignment).expect("binding"),
+        planning_assignment: None,
+        planner: Some(PlannerBinding {
+            run_id: "recursive-stage-deps".to_string(),
+            new_files: words(new_files),
+            depends_on: Vec::new(),
+            plan_depends_on: expected_plan_deps.clone(),
+            assignment_set_sha256: set_sha.clone(),
+            tag: String::new(),
+        }),
+    };
+    let report_contract = make_contract(&assignments[1], &["tools/test_report.py"]);
+    let deploy_contract = make_contract(&assignments[3], &[]);
+    assignments[1].notes = Some(format!(
+        "{PREFIX}{}",
+        json!({"verification_contract": {"kind": KIND, "contract": report_contract}})
+    ));
+    assignments[3].notes = Some(format!(
+        "{PREFIX}{}",
+        json!({"verification_contract": {"kind": KIND, "contract": deploy_contract}})
+    ));
+
+    assert_eq!(
+        bound_execution(&assignments, &report_contract)
+            .expect("leaf-report bound with internal stage depends_on")
+            .id,
+        "leaf-report"
+    );
+    assert_eq!(
+        bound_execution(&assignments, &deploy_contract)
+            .expect("leaf-deploy bound with internal stage depends_on")
+            .id,
+        "leaf-deploy"
+    );
+    let extracted =
+        plan_validation::plan_dependency_map(&assignments).expect("extract plan dependency map");
+    assert_eq!(extracted, expected_plan_deps);
+
+    // Mismatched plan_depends_on across leaves fails closed.
+    let mut mismatched = assignments.clone();
+    let mut altered_contract = deploy_contract.clone();
+    if let Some(planner) = altered_contract.planner.as_mut() {
+        planner.plan_depends_on.clear();
+    }
+    mismatched[3].notes = Some(format!(
+        "{PREFIX}{}",
+        json!({"verification_contract": {"kind": KIND, "contract": altered_contract}})
+    ));
+    assert!(bound_execution(&mismatched, &report_contract).is_err());
+
+    // Tampering with JSON depends_on on internal stage `stage-work` (e.g. clearing to `[]`) fails closed.
+    let schedule = vec![
+        AssignmentScheduleEntry {
+            assignment_id: "stage-schema".to_string(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 0,
+        },
+        AssignmentScheduleEntry {
+            assignment_id: "leaf-report".to_string(),
+            parent_assignment_id: Some("stage-schema".to_string()),
+            depth: 2,
+            flattened_index: 1,
+        },
+        AssignmentScheduleEntry {
+            assignment_id: "stage-work".to_string(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 2,
+        },
+        AssignmentScheduleEntry {
+            assignment_id: "leaf-deploy".to_string(),
+            parent_assignment_id: Some("stage-work".to_string()),
+            depth: 2,
+            flattened_index: 3,
+        },
+    ];
+    let tampered_empty = BTreeMap::from([("stage-work".to_string(), Vec::new())]);
+    assert!(
+        plan_validation::validate_plan_dependency_dag(
+            &assignments,
+            &schedule,
+            Some(&tampered_empty),
+        )
+        .is_err(),
+        "clearing explicit depends_on on a planner-bound internal stage must fail closed"
+    );
+
+    plan.assignments = assignments;
+    validate_plan(&plan).expect("plan validates with internal stage depends_on");
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn attach_planner_with_dependencies_binds_and_authenticates_internal_stage_depends_on() {
+    let fixture = fixture();
+    let (plan, _, _) = recursive_planned_scope(&fixture.repo);
+    let template_stage = plan.assignments[0].clone();
+    let mut stage_schema = template_stage.clone();
+    stage_schema.id = "stage-schema".to_string();
+    stage_schema.assigned_paths = paths(&["tools/report.py", "tools/test_report.py"]);
+
+    let mut stage_work = template_stage;
+    stage_work.id = "stage-work".to_string();
+    stage_work.assigned_paths = paths(&[SCRIPT]);
+
+    let mut leaf_report = plan.assignments[1].clone();
+    leaf_report.notes = None;
+    let mut leaf_deploy = plan.assignments[2].clone();
+    leaf_deploy.notes = None;
+
+    let mut assignments = vec![stage_schema, leaf_report, stage_work, leaf_deploy];
+    let authenticator = crate::artifacts::repository_auth_writer(&fixture.repo)
+        .expect("auth writer")
+        .into_authenticator()
+        .expect("authenticator");
+    let new_files = BTreeMap::from([
+        (
+            "stage-schema".to_string(),
+            vec![PathBuf::from("tools/test_report.py")],
+        ),
+        (
+            "leaf-report".to_string(),
+            vec![PathBuf::from("tools/test_report.py")],
+        ),
+    ]);
+    let dependencies =
+        BTreeMap::from([("stage-work".to_string(), vec!["stage-schema".to_string()])]);
+
+    attach_planner_with_dependencies(
+        &fixture.repo,
+        &authenticator,
+        "recursive-stage-auth",
+        &new_files,
+        &dependencies,
+        &mut assignments,
+    )
+    .expect("attach planner with internal stage depends_on");
+
+    assert!(declaration(&assignments[0])
+        .expect("stage-schema notes")
+        .is_none());
+    assert!(declaration(&assignments[2])
+        .expect("stage-work notes")
+        .is_none());
+    for leaf_idx in [1, 3] {
+        let contract = declaration(&assignments[leaf_idx])
+            .expect("leaf declaration")
+            .expect("leaf contract");
+        authenticate(&fixture.repo, &contract).expect("authentic leaf contract");
+        assert_eq!(
+            contract.planner().expect("planner binding").plan_depends_on,
+            dependencies
+        );
+        assert_eq!(
+            bound_execution(&assignments, &contract)
+                .expect("leaf bound in full plan")
+                .id,
+            assignments[leaf_idx].id
+        );
+    }
+    assert_eq!(
+        plan_validation::plan_dependency_map(&assignments).expect("extracted deps"),
+        dependencies
+    );
 }

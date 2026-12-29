@@ -2680,7 +2680,7 @@ struct SuperviseCommand {
     command: SuperviseSubcommand,
 }
 
-fn emit_supervisor_plan_error(error: anyhow::Error, json: bool) -> Result<()> {
+fn emit_supervisor_plan_error<T>(error: anyhow::Error, json: bool) -> Result<T> {
     if json {
         println!(
             "{}",
@@ -3637,26 +3637,24 @@ fn execute_supervise_plan(
     let max_refinement_rounds = live_planner_max_refinement_rounds
         .unwrap_or(supervise::live_planner::DEFAULT_MAX_REFINEMENT_ROUNDS);
     if max_refinement_rounds > supervise::live_planner::MAX_REFINEMENT_ROUNDS {
-        emit_supervisor_plan_error(
+        return emit_supervisor_plan_error(
             anyhow::anyhow!(
                 "--live-planner-max-refinement-rounds {} exceeds maximum {}",
                 max_refinement_rounds,
                 supervise::live_planner::MAX_REFINEMENT_ROUNDS
             ),
             json,
-        )?;
-        unreachable!("emit_supervisor_plan_error always returns Err");
+        );
     }
     if let Some(runtime) = live_planner_runtime {
         if !supervise::live_planner::is_supported_live_planner_runtime(runtime) {
-            emit_supervisor_plan_error(
+            return emit_supervisor_plan_error(
                 anyhow::anyhow!(
                     "--live-planner-runtime '{}' is unsupported; use codex, claude-code, gemini-cli, or antigravity",
                     runtime.as_str()
                 ),
                 json,
-            )?;
-            unreachable!("emit_supervisor_plan_error always returns Err");
+            );
         }
     }
     let mut _live_planner_guard = None;
@@ -3665,10 +3663,7 @@ fn execute_supervise_plan(
         (Some(task_file), None) => {
             match supervise::supervisor_plan_and_document_from_task_file(&repo, task_file) {
                 Ok(loaded) => loaded,
-                Err(error) => {
-                    emit_supervisor_plan_error(error, json)?;
-                    unreachable!("emit_supervisor_plan_error always returns Err");
-                }
+                Err(error) => return emit_supervisor_plan_error(error, json),
             }
         }
         (None, Some(goal_file)) => {
@@ -3679,10 +3674,7 @@ fn execute_supervise_plan(
                         print_query_report(&preview, json)?;
                         Ok(SupervisePlanOutput::AlreadyPrinted)
                     }
-                    Err(error) => {
-                        emit_supervisor_plan_error(error, json)?;
-                        unreachable!("emit_supervisor_plan_error always returns Err");
-                    }
+                    Err(error) => emit_supervisor_plan_error(error, json),
                 };
             }
             if live_planner {
@@ -3693,25 +3685,16 @@ fn execute_supervise_plan(
                         machine_global_runtime_root_id.clone(),
                     ) {
                         Ok(binding) => binding,
-                        Err(error) => {
-                            emit_supervisor_plan_error(error, json)?;
-                            unreachable!("emit_supervisor_plan_error always returns Err");
-                        }
+                        Err(error) => return emit_supervisor_plan_error(error, json),
                     };
                 resolved_runtime_root_id = Some(retention_root_id.clone());
                 let discovered_repo = match artifacts::discover_repo_root(&repo) {
                     Ok(root) => root,
-                    Err(error) => {
-                        emit_supervisor_plan_error(error, json)?;
-                        unreachable!("emit_supervisor_plan_error always returns Err");
-                    }
+                    Err(error) => return emit_supervisor_plan_error(error, json),
                 };
                 let plan_run_id = match supervise::live_planner::generated_plan_run_id() {
                     Ok(id) => id,
-                    Err(error) => {
-                        emit_supervisor_plan_error(error, json)?;
-                        unreachable!("emit_supervisor_plan_error always returns Err");
-                    }
+                    Err(error) => return emit_supervisor_plan_error(error, json),
                 };
                 use supervise::live_planner::LivePlannerOutcome;
                 match supervise::live_planner::plan_and_bind(
@@ -3742,18 +3725,12 @@ fn execute_supervise_plan(
                         report_needs_owner(&plan_run_id, &question, json)?;
                         return Ok(SupervisePlanOutput::AlreadyPrinted);
                     }
-                    Err(error) => {
-                        emit_supervisor_plan_error(error, json)?;
-                        unreachable!("emit_supervisor_plan_error always returns Err");
-                    }
+                    Err(error) => return emit_supervisor_plan_error(error, json),
                 }
             }
             match supervise::supervisor_plan_and_document_from_goal_spec(&repo, "", &goal_spec) {
                 Ok(loaded) => loaded,
-                Err(error) => {
-                    emit_supervisor_plan_error(error, json)?;
-                    unreachable!("emit_supervisor_plan_error always returns Err");
-                }
+                Err(error) => return emit_supervisor_plan_error(error, json),
             }
         }
         _ => {
@@ -3764,10 +3741,7 @@ fn execute_supervise_plan(
     // conditions so sniff, queue reopen, and other loaders do not.
     let discovered = match artifacts::discover_repo_root(&repo) {
         Ok(root) => root,
-        Err(error) => {
-            emit_supervisor_plan_error(error, json)?;
-            unreachable!("emit_supervisor_plan_error always returns Err");
-        }
+        Err(error) => return emit_supervisor_plan_error(error, json),
     };
     let check_worktree_root = || -> Result<()> {
         let repository = crate::git_repository::open(&discovered)?;
@@ -3795,14 +3769,12 @@ fn execute_supervise_plan(
         Ok(())
     };
     if let Err(error) = check_worktree_root() {
-        emit_supervisor_plan_error(error, json)?;
-        unreachable!("emit_supervisor_plan_error always returns Err");
+        return emit_supervisor_plan_error(error, json);
     }
     if let Err(error) =
         supervise::refuse_writable_plan_static_repository_conditions(&checked_plan, &discovered)
     {
-        emit_supervisor_plan_error(error, json)?;
-        unreachable!("emit_supervisor_plan_error always returns Err");
+        return emit_supervisor_plan_error(error, json);
     }
     if let Some(objective_profile) = objective_profile {
         plan.as_object_mut()
@@ -9133,6 +9105,11 @@ mod peer_capacity_cli_tests {
         let temp = tempfile::tempdir()?;
         let repo = temp.path().join("repo");
         let repository = git2::Repository::init(&repo)?;
+        {
+            let mut config = repository.config()?;
+            config.set_str("user.name", "mars test")?;
+            config.set_str("user.email", "mars-test@example.invalid")?;
+        }
         std::fs::create_dir_all(repo.join("src"))?;
         std::fs::create_dir_all(repo.join("tests"))?;
         std::fs::write(repo.join("README.md"), "# greenfield repo\n")?;
@@ -9239,13 +9216,26 @@ mod peer_capacity_cli_tests {
             assignments[0].get("assigned_paths"),
             Some(&serde_json::json!(["src/schema.py"]))
         );
+        assert_eq!(assignments[0].get("depends_on"), None);
         assert_eq!(
             assignments[1].get("assigned_paths"),
             Some(&serde_json::json!(["src/core.py"]))
         );
         assert_eq!(
+            assignments[1].get("depends_on"),
+            Some(&serde_json::json!(["schema"]))
+        );
+        assert_eq!(
             assignments[2].get("assigned_paths"),
             Some(&serde_json::json!(["tests/test_core.py"]))
+        );
+        assert_eq!(
+            assignments[2].get("depends_on"),
+            Some(&serde_json::json!(["impl"]))
+        );
+        assert_eq!(
+            plan_json.get("dependency_waves"),
+            Some(&serde_json::json!([["schema"], ["impl"], ["tests"]]))
         );
         Ok(())
     }

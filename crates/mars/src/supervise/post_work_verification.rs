@@ -56,6 +56,11 @@ pub(super) struct PlannerBinding {
     /// this assignment in DAG wave order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// Complete validated DAG dependency map across all nodes in the planner's
+    /// plan (including internal `Planning` `ChildOrchestrator` stages as well
+    /// as `Execution` `Worker` leaves), authenticated by `tag`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plan_depends_on: BTreeMap<String, Vec<String>>,
     /// Binds every assignment of the planner's complete plan.
     assignment_set_sha256: String,
     tag: String,
@@ -252,7 +257,12 @@ fn planner_execution<'a>(
     );
     let mut owned = BTreeSet::new();
     let mut execution = None;
-    let mut declared_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut declared_deps: BTreeMap<String, Vec<String>> = planner
+        .plan_depends_on
+        .iter()
+        .filter(|(_, deps)| !deps.is_empty())
+        .map(|(id, deps)| (id.clone(), deps.clone()))
+        .collect();
     for assignment in assignments {
         if assignment.phase != AssignmentPhase::Execution || assignment.role != AgentRole::Worker {
             ensure_valid_planner_internal_node(assignment)?;
@@ -275,12 +285,31 @@ fn planner_execution<'a>(
                 && declared.planner.as_ref().is_some_and(|other| {
                     other.run_id == planner.run_id
                         && other.assignment_set_sha256 == planner.assignment_set_sha256
+                        && other.plan_depends_on == planner.plan_depends_on
                 }),
             "post-work verification scope or declaration differs"
         );
         if let Some(other_planner) = declared.planner.as_ref() {
+            if !other_planner.plan_depends_on.is_empty() {
+                let expected_self_deps = other_planner
+                    .plan_depends_on
+                    .get(&assignment.id)
+                    .cloned()
+                    .unwrap_or_default();
+                ensure!(
+                    other_planner.depends_on == expected_self_deps,
+                    "post-work verification planner depends_on differs from plan_depends_on"
+                );
+            }
             if !other_planner.depends_on.is_empty() {
-                declared_deps.insert(assignment.id.clone(), other_planner.depends_on.clone());
+                if let Some(existing) = declared_deps.get(&assignment.id) {
+                    ensure!(
+                        existing == &other_planner.depends_on,
+                        "post-work verification planner depends_on differs from plan_depends_on"
+                    );
+                } else {
+                    declared_deps.insert(assignment.id.clone(), other_planner.depends_on.clone());
+                }
             }
         }
         ensure!(
@@ -377,7 +406,8 @@ pub(super) fn attach_planner(
 }
 
 /// Bind a validated planner scope (flat or recursive) including authenticated
-/// DAG-ordered `depends_on` edges.
+/// DAG-ordered `depends_on` edges across both internal `Planning`
+/// `ChildOrchestrator` nodes and `Execution` `Worker` leaves.
 pub(super) fn attach_planner_with_dependencies(
     repo: &Path,
     authenticator: &RepositoryAuthenticator,
@@ -387,7 +417,17 @@ pub(super) fn attach_planner_with_dependencies(
     assignments: &mut [OrchestratorAssignment],
 ) -> Result<()> {
     let repository = Repository::open(repo)?;
-    if !dependencies.is_empty() {
+    let normalized_dependencies: BTreeMap<String, Vec<String>> = dependencies
+        .iter()
+        .filter(|(_, deps)| !deps.is_empty())
+        .map(|(id, deps)| {
+            (
+                id.trim().to_string(),
+                deps.iter().map(|dep| dep.trim().to_string()).collect(),
+            )
+        })
+        .collect();
+    if !normalized_dependencies.is_empty() {
         let ordered_ids = assignments
             .iter()
             .map(|assignment| assignment.id.clone())
@@ -395,7 +435,7 @@ pub(super) fn attach_planner_with_dependencies(
         planning::validate_dependency_dag(
             &ordered_ids,
             &BTreeMap::new(),
-            dependencies,
+            &normalized_dependencies,
             true,
             "planner attachment",
         )?;
@@ -423,6 +463,9 @@ pub(super) fn attach_planner_with_dependencies(
                     path.display()
                 );
             }
+            // Internal Planning ChildOrchestrator nodes remain uncontracted in `notes`;
+            // their validated `depends_on` edges are preserved and authenticated in
+            // `plan_depends_on` on every leaf `PlannerBinding`.
             continue;
         }
         let created = new_files
@@ -437,7 +480,7 @@ pub(super) fn attach_planner_with_dependencies(
                 path.display()
             );
         }
-        let depends_on = dependencies
+        let depends_on = normalized_dependencies
             .get(&assignment.id)
             .cloned()
             .unwrap_or_default();
@@ -453,6 +496,7 @@ pub(super) fn attach_planner_with_dependencies(
                 run_id: run_id.to_string(),
                 new_files: created.iter().map(utf8).collect::<Result<_>>()?,
                 depends_on,
+                plan_depends_on: normalized_dependencies.clone(),
                 assignment_set_sha256: assignment_set_sha256.clone(),
                 tag: String::new(),
             }),

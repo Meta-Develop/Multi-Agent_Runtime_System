@@ -364,6 +364,16 @@ pub(super) fn release_assignment_resources_after_completion(
             .is_ok_and(|edges| !edges.is_empty())
 }
 
+pub(super) fn release_assignment_resources_after_completion_with_metadata(
+    plan: &SupervisorPlan,
+    schedule: &[AssignmentScheduleEntry],
+    assignment_metadata: &AssignmentMetadata,
+    max_concurrent_children: usize,
+) -> bool {
+    release_assignment_resources_after_completion(plan, schedule, max_concurrent_children)
+        || !assignment_metadata.depends_on.is_empty()
+}
+
 pub(super) fn semantic_preview_intents_for_assignment(
     assignment_index: usize,
     schedule: &[AssignmentScheduleEntry],
@@ -821,6 +831,20 @@ impl SchedulerProgress<'_> {
                 runtime,
             )?,
         })
+    }
+
+    fn install_plan_dependency_edges(
+        &mut self,
+        plan: &SupervisorPlan,
+        assignment_metadata: &AssignmentMetadata,
+        archived_plan: Option<&Value>,
+    ) -> Result<()> {
+        self.plan_dependency_edges = plan_validation::merged_plan_dependency_edges(
+            &plan.assignments,
+            assignment_metadata,
+            archived_plan,
+        )?;
+        Ok(())
     }
 
     fn install_preclaim_decisions(&mut self, decisions: Vec<PreclaimDecision>) -> Result<()> {
@@ -10834,9 +10858,10 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     let dynamic_expansion_eligible = plan_metadata.dynamic_o1_expansion.is_some()
         && plan_metadata.execution_target.is_none()
         && evidence_only_reaudit.is_none();
-    let release_per_assignment = release_assignment_resources_after_completion(
+    let release_per_assignment = release_assignment_resources_after_completion_with_metadata(
         &plan,
         &assignment_schedule,
+        &assignment_metadata,
         max_concurrent_children,
     ) || dynamic_expansion_eligible;
     let run_result = (|| -> Result<()> {
@@ -10924,6 +10949,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             progress.install_preclaim_decisions(preclaim_decisions)?;
             progress.prepared_preclaim_evidence = Some(preclaim_evidence);
             progress.contract_first = plan_metadata.contract_first.as_deref();
+            progress.install_plan_dependency_edges(&plan, &assignment_metadata, None)?;
             let contract_index = plan_metadata
                 .contract_first
                 .as_ref()
@@ -12566,8 +12592,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             .with_assignment_metadata(&assignment_metadata),
     );
     progress.contract_first = contract.as_deref();
-    progress.plan_dependency_edges =
-        plan_validation::collect_plan_value_dependency_edges(&archived_plan)?;
+    progress.install_plan_dependency_edges(&plan, &assignment_metadata, Some(&archived_plan))?;
     // Mark prior completed Wave 0 assignments as already completed so dependency
     // edges referencing Wave 0 prerequisites evaluate as Ready without re-running them.
     let prior_reports_by_id: BTreeMap<&str, &OrchestratorReviewReport> = paused_state
@@ -20695,6 +20720,197 @@ mod run_scoped_replan_scheduler_tests {
             )?,
             Some(2),
             "tests becomes ready once impl completes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hand_written_depends_on_plan_loads_normalizes_and_enforces_fresh_and_resumed_admission(
+    ) -> Result<()> {
+        let raw_plan = serde_json::json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "task": "Hand-written depends_on end-to-end test",
+            "assignments": [
+                {
+                    "id": "a",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/a.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": []
+                },
+                {
+                    "id": "b",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/b.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": [],
+                    "depends_on": ["a"]
+                }
+            ]
+        })
+        .to_string();
+
+        // Load through the real plan parser (no planner notes).
+        let loaded = plan_api::parse_supervisor_plan_with_consultant(&raw_plan)?;
+        assert!(loaded.plan.assignments.iter().all(|a| a.notes.is_none()));
+        assert_eq!(
+            loaded.assignment_metadata.depends_on.get("b"),
+            Some(&vec!["a".to_string()])
+        );
+        assert!(
+            release_assignment_resources_after_completion_with_metadata(
+                &loaded.plan,
+                &loaded.plan_metadata.assignment_schedule,
+                &loaded.assignment_metadata,
+                1,
+            ),
+            "preserved non-contract depends_on must enable per-assignment resource release"
+        );
+
+        // Normalized plan serialization must preserve hand-written depends_on and dependency_waves.
+        let archived_plan = supervisor_plan_value(
+            &loaded.plan,
+            &loaded.consultant,
+            &loaded.assignment_metadata,
+            &loaded.plan_metadata,
+        )?;
+        let archived_assignments = archived_plan
+            .get("assignments")
+            .and_then(Value::as_array)
+            .context("normalized hand-written plan missing assignments")?;
+        assert_eq!(archived_assignments[0].get("depends_on"), None);
+        assert_eq!(
+            archived_assignments[1].get("depends_on"),
+            Some(&serde_json::json!(["a"]))
+        );
+        assert_eq!(
+            archived_plan.get("dependency_waves"),
+            Some(&serde_json::json!([["a"], ["b"]]))
+        );
+
+        // Fresh scheduler initialization populates plan_dependency_edges without hand-injection.
+        let mut fresh_progress = SchedulerProgress::new(loaded.plan.assignments.len(), 4);
+        fresh_progress.install_plan_dependency_edges(
+            &loaded.plan,
+            &loaded.assignment_metadata,
+            None,
+        )?;
+        let schedule = &loaded.plan_metadata.assignment_schedule;
+        let mut pending: BTreeSet<usize> = [0, 1].into_iter().collect();
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+                &pending,
+                schedule,
+                &fresh_progress.indexed_outcomes,
+                &loaded.plan,
+                std::iter::empty(),
+                &fresh_progress.plan_revisions,
+                &fresh_progress.plan_dependency_edges,
+            )?,
+            Some(0),
+            "only `a` may be admitted in wave 0 on a fresh run"
+        );
+        pending.remove(&0);
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+                &pending,
+                schedule,
+                &fresh_progress.indexed_outcomes,
+                &loaded.plan,
+                [0].into_iter(),
+                &fresh_progress.plan_revisions,
+                &fresh_progress.plan_dependency_edges,
+            )?,
+            None,
+            "`b` must NOT be admitted before `a` succeeds on a fresh run"
+        );
+
+        // Once `a` succeeds, `b` IS admitted.
+        fresh_progress.indexed_outcomes[0] = Some(succeeded_outcome("a"));
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+                &pending,
+                schedule,
+                &fresh_progress.indexed_outcomes,
+                &loaded.plan,
+                std::iter::empty(),
+                &fresh_progress.plan_revisions,
+                &fresh_progress.plan_dependency_edges,
+            )?,
+            Some(1),
+            "`b` must be admitted after `a` succeeds on a fresh run"
+        );
+
+        // If `a` fails, `b` IS suppressed.
+        let mut failed_progress = SchedulerProgress::new(loaded.plan.assignments.len(), 4);
+        failed_progress.install_plan_dependency_edges(
+            &loaded.plan,
+            &loaded.assignment_metadata,
+            None,
+        )?;
+        let mut failed_a = succeeded_outcome("a");
+        failed_a.assignment_failed = true;
+        if let Some(report) = failed_a.report.as_mut() {
+            report.accepted = false;
+            report.rejected = true;
+            report.status = ReviewStatus::Rejected;
+        }
+        failed_progress.indexed_outcomes[0] = Some(failed_a);
+        let mut failed_pending: BTreeSet<usize> = [1].into_iter().collect();
+        let mut suppressed = Vec::new();
+        suppress_failed_descendants_with_revisions_and_edges(
+            &mut failed_pending,
+            &mut failed_progress.indexed_outcomes,
+            &loaded.plan,
+            schedule,
+            &failed_progress.plan_revisions,
+            &failed_progress.plan_dependency_edges,
+            |assignment, prereq| {
+                suppressed.push((assignment.id.clone(), prereq.to_string()));
+                Ok(())
+            },
+        )?;
+        assert!(failed_pending.is_empty());
+        assert_eq!(suppressed, vec![("b".to_string(), "a".to_string())]);
+
+        // Resumed scheduler restores edges from archived_plan even with empty AssignmentMetadata.
+        let mut resumed_progress = SchedulerProgress::new(loaded.plan.assignments.len(), 4);
+        resumed_progress.install_plan_dependency_edges(
+            &loaded.plan,
+            &AssignmentMetadata::new(),
+            Some(&archived_plan),
+        )?;
+        let only_b: BTreeSet<usize> = [1].into_iter().collect();
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+                &only_b,
+                schedule,
+                &resumed_progress.indexed_outcomes,
+                &loaded.plan,
+                std::iter::empty(),
+                &resumed_progress.plan_revisions,
+                &resumed_progress.plan_dependency_edges,
+            )?,
+            None,
+            "`b` must remain blocked on resume before `a` succeeds"
+        );
+        resumed_progress.indexed_outcomes[0] = Some(succeeded_outcome("a"));
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+                &only_b,
+                schedule,
+                &resumed_progress.indexed_outcomes,
+                &loaded.plan,
+                std::iter::empty(),
+                &resumed_progress.plan_revisions,
+                &resumed_progress.plan_dependency_edges,
+            )?,
+            Some(1),
+            "`b` must become ready on resume once `a` succeeded"
         );
         Ok(())
     }

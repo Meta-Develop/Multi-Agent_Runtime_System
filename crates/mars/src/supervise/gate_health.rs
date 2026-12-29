@@ -531,6 +531,49 @@ pub(super) fn assignment_admission_state_with_revisions(
     )
 }
 
+fn ancestor_chain_ids(entry_id: &str, schedule: &[AssignmentScheduleEntry]) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut current = Some(entry_id);
+    while let Some(id) = current {
+        if !seen.insert(id.to_string()) {
+            break;
+        }
+        chain.push(id.to_string());
+        current = schedule
+            .iter()
+            .find(|candidate| candidate.assignment_id == id)
+            .and_then(|candidate| candidate.parent_assignment_id.as_deref());
+    }
+    chain
+}
+
+fn subtree_indices(prereq_index: usize, schedule: &[AssignmentScheduleEntry]) -> Vec<usize> {
+    let mut members = vec![prereq_index];
+    let mut member_ids = BTreeSet::new();
+    if let Some(root) = schedule.get(prereq_index) {
+        member_ids.insert(root.assignment_id.as_str());
+    }
+    loop {
+        let mut added = false;
+        for (idx, candidate) in schedule.iter().enumerate() {
+            if candidate
+                .parent_assignment_id
+                .as_deref()
+                .is_some_and(|parent| member_ids.contains(parent))
+                && member_ids.insert(candidate.assignment_id.as_str())
+            {
+                members.push(idx);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    members
+}
+
 pub(super) fn assignment_admission_state_with_plan(
     index: usize,
     plan: Option<&SupervisorPlan>,
@@ -543,7 +586,35 @@ pub(super) fn assignment_admission_state_with_plan(
         .get(index)
         .context("assignment admission referenced an index outside the validated schedule")?;
     let mut waiting = false;
-    let mut check_prerequisite =
+
+    // A direct parent node only gates on the parent node itself succeeding
+    // (never on its own subtree, which includes `entry`).
+    if let Some(parent_assignment_id) = entry.parent_assignment_id.as_deref() {
+        let parent_index = schedule
+            .iter()
+            .position(|candidate| candidate.assignment_id == parent_assignment_id)
+            .with_context(|| {
+                format!(
+                    "assignment '{}' references missing parent '{}'",
+                    entry.assignment_id, parent_assignment_id
+                )
+            })?;
+        match indexed_outcomes.get(parent_index).and_then(Option::as_ref) {
+            None => waiting = true,
+            Some(outcome) if assignment_outcome_succeeded(outcome) => {}
+            Some(_) => {
+                return Ok(AssignmentAdmissionState::Suppressed {
+                    parent_assignment_id: parent_assignment_id.to_string(),
+                });
+            }
+        }
+    }
+
+    // A `depends_on` or plan-revision prerequisite `P` is satisfied ONLY when
+    // `P` AND every descendant in `P`'s subtree has succeeded. If `P` or any
+    // descendant in `P`'s subtree failed/rejected/parked, `P` suppresses all
+    // dependents (and their descendants via ancestor-chain inheritance).
+    let mut check_prerequisite_subtree =
         |prereq_id: &str, kind: &str| -> Result<Option<AssignmentAdmissionState>> {
             let prereq_index = schedule
                 .iter()
@@ -554,57 +625,74 @@ pub(super) fn assignment_admission_state_with_plan(
                         entry.assignment_id, prereq_id
                     )
                 })?;
-            match indexed_outcomes.get(prereq_index).and_then(Option::as_ref) {
-                None => {
-                    waiting = true;
-                    Ok(None)
-                }
-                Some(outcome) if assignment_outcome_succeeded(outcome) => Ok(None),
-                Some(_) => Ok(Some(AssignmentAdmissionState::Suppressed {
-                    parent_assignment_id: prereq_id.to_string(),
-                })),
+            let members = subtree_indices(prereq_index, schedule);
+            if members.contains(&index) {
+                bail!(
+                    "assignment '{}' cannot depend on {kind} '{}' whose subtree contains it",
+                    entry.assignment_id,
+                    prereq_id
+                );
             }
+            for &member_index in &members {
+                if let Some(outcome) = indexed_outcomes.get(member_index).and_then(Option::as_ref) {
+                    if !assignment_outcome_succeeded(outcome) {
+                        return Ok(Some(AssignmentAdmissionState::Suppressed {
+                            parent_assignment_id: prereq_id.to_string(),
+                        }));
+                    }
+                }
+            }
+            if members.iter().any(|&member_index| {
+                indexed_outcomes
+                    .get(member_index)
+                    .and_then(Option::as_ref)
+                    .is_none()
+            }) {
+                waiting = true;
+            }
+            Ok(None)
         };
 
-    if let Some(parent_assignment_id) = entry.parent_assignment_id.as_deref() {
-        if let Some(suppressed) = check_prerequisite(parent_assignment_id, "parent")? {
-            return Ok(suppressed);
-        }
-    }
+    // Descendants inherit all prerequisite edges declared on any ancestor stage.
+    let ancestor_chain = ancestor_chain_ids(&entry.assignment_id, schedule);
+
     if let Some(plan) = plan {
-        if let Some(assignment) = plan
-            .assignments
-            .get(index)
-            .filter(|assignment| assignment.id == entry.assignment_id)
-            .or_else(|| {
-                plan.assignments
-                    .iter()
-                    .find(|assignment| assignment.id == entry.assignment_id)
-            })
-        {
-            for prereq_id in plan_validation::assignment_depends_on(assignment)? {
-                if let Some(suppressed) = check_prerequisite(&prereq_id, "depends_on prerequisite")?
-                {
-                    return Ok(suppressed);
+        let plan_deps = plan_validation::plan_dependency_map(&plan.assignments)?;
+        for owner_id in &ancestor_chain {
+            if let Some(prereqs) = plan_deps.get(owner_id) {
+                for prereq_id in prereqs {
+                    if let Some(suppressed) =
+                        check_prerequisite_subtree(prereq_id, "depends_on prerequisite")?
+                    {
+                        return Ok(suppressed);
+                    }
                 }
             }
         }
     }
-    for (_, prereq_id) in extra_dependency_edges
-        .iter()
-        .filter(|(dep, _)| dep == &entry.assignment_id)
-    {
-        if let Some(suppressed) = check_prerequisite(prereq_id, "depends_on prerequisite")? {
-            return Ok(suppressed);
+    for owner_id in &ancestor_chain {
+        for (_, prereq_id) in extra_dependency_edges
+            .iter()
+            .filter(|(dep, _)| dep == owner_id)
+        {
+            if let Some(suppressed) =
+                check_prerequisite_subtree(prereq_id, "depends_on prerequisite")?
+            {
+                return Ok(suppressed);
+            }
         }
     }
-    for (_, prereq_id) in plan_revisions
-        .iter()
-        .flat_map(|rev| rev.added_dependency_edges.iter())
-        .filter(|(dep, _)| dep == &entry.assignment_id)
-    {
-        if let Some(suppressed) = check_prerequisite(prereq_id, "plan-revision prerequisite")? {
-            return Ok(suppressed);
+    for owner_id in &ancestor_chain {
+        for (_, prereq_id) in plan_revisions
+            .iter()
+            .flat_map(|rev| rev.added_dependency_edges.iter())
+            .filter(|(dep, _)| dep == owner_id)
+        {
+            if let Some(suppressed) =
+                check_prerequisite_subtree(prereq_id, "plan-revision prerequisite")?
+            {
+                return Ok(suppressed);
+            }
         }
     }
     if waiting {
@@ -1033,6 +1121,188 @@ mod depends_on_admission_tests {
         )
         .expect_err("missing depends_on prerequisite must fail closed");
         assert!(format!("{err:#}").contains("missing depends_on prerequisite"));
+        Ok(())
+    }
+
+    #[test]
+    fn depends_on_subtree_completion_and_descendant_inheritance_gate_and_suppress() -> Result<()> {
+        let plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+            "task": "Subtree completion and descendant inheritance test",
+            "assignments": [
+                {
+                    "id": "stage-schema",
+                    "phase": "planning",
+                    "role": "child_orchestrator",
+                    "role_category": "delegating_coordinator",
+                    "assigned_paths": ["src/a.py", "src/b.py"]
+                },
+                {
+                    "id": "leaf-schema-a",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/a.py"]
+                },
+                {
+                    "id": "leaf-schema-b",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/b.py"]
+                },
+                {
+                    "id": "stage-work",
+                    "phase": "planning",
+                    "role": "child_orchestrator",
+                    "role_category": "delegating_coordinator",
+                    "assigned_paths": ["src/c.py"]
+                },
+                {
+                    "id": "sub-work",
+                    "phase": "planning",
+                    "role": "child_orchestrator",
+                    "role_category": "delegating_coordinator",
+                    "assigned_paths": ["src/c.py"]
+                },
+                {
+                    "id": "leaf-work",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/c.py"]
+                }
+            ]
+        }))?;
+        let schedule = vec![
+            AssignmentScheduleEntry {
+                assignment_id: "stage-schema".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 0,
+            },
+            AssignmentScheduleEntry {
+                assignment_id: "leaf-schema-a".to_string(),
+                parent_assignment_id: Some("stage-schema".to_string()),
+                depth: 2,
+                flattened_index: 1,
+            },
+            AssignmentScheduleEntry {
+                assignment_id: "leaf-schema-b".to_string(),
+                parent_assignment_id: Some("stage-schema".to_string()),
+                depth: 2,
+                flattened_index: 2,
+            },
+            AssignmentScheduleEntry {
+                assignment_id: "stage-work".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 3,
+            },
+            AssignmentScheduleEntry {
+                assignment_id: "sub-work".to_string(),
+                parent_assignment_id: Some("stage-work".to_string()),
+                depth: 2,
+                flattened_index: 4,
+            },
+            AssignmentScheduleEntry {
+                assignment_id: "leaf-work".to_string(),
+                parent_assignment_id: Some("sub-work".to_string()),
+                depth: 3,
+                flattened_index: 5,
+            },
+        ];
+        let edges = vec![("stage-work".to_string(), "stage-schema".to_string())];
+
+        // stage-schema and leaf-schema-a succeed, but leaf-schema-b is still pending.
+        let mut outcomes: Vec<Option<AssignmentExecutionOutcome>> = vec![
+            Some(accepted_outcome("stage-schema")),
+            Some(accepted_outcome("leaf-schema-a")),
+            None,
+            None,
+            None,
+            None,
+        ];
+        assert_eq!(
+            assignment_admission_state_with_plan(
+                3,
+                Some(&plan),
+                &schedule,
+                &outcomes,
+                &[],
+                &edges
+            )?,
+            AssignmentAdmissionState::Waiting
+        );
+        // Even if stage-work and sub-work had accepted outcomes, multi-level descendant leaf-work
+        // inherits stage-work's prerequisite and waits on leaf-schema-b.
+        outcomes[3] = Some(accepted_outcome("stage-work"));
+        outcomes[4] = Some(accepted_outcome("sub-work"));
+        assert_eq!(
+            assignment_admission_state_with_plan(
+                5,
+                Some(&plan),
+                &schedule,
+                &outcomes,
+                &[],
+                &edges
+            )?,
+            AssignmentAdmissionState::Waiting
+        );
+
+        // Once leaf-schema-b succeeds, leaf-work becomes Ready.
+        outcomes[2] = Some(accepted_outcome("leaf-schema-b"));
+        assert_eq!(
+            assignment_admission_state_with_plan(
+                5,
+                Some(&plan),
+                &schedule,
+                &outcomes,
+                &[],
+                &edges
+            )?,
+            AssignmentAdmissionState::Ready
+        );
+
+        // If leaf-schema-b fails while stage-schema and leaf-schema-a succeeded, stage-work,
+        // sub-work, and leaf-work are all suppressed.
+        let mut failed_b = accepted_outcome("leaf-schema-b");
+        failed_b.assignment_failed = true;
+        if let Some(report) = failed_b.report.as_mut() {
+            report.accepted = false;
+            report.rejected = true;
+            report.status = ReviewStatus::Rejected;
+        }
+        let mut failed_outcomes: Vec<Option<AssignmentExecutionOutcome>> = vec![
+            Some(accepted_outcome("stage-schema")),
+            Some(accepted_outcome("leaf-schema-a")),
+            Some(failed_b),
+            None,
+            None,
+            None,
+        ];
+        let mut pending: BTreeSet<usize> = [3, 4, 5].into_iter().collect();
+        let mut suppressed = Vec::new();
+        suppress_failed_descendants_with_revisions_and_edges(
+            &mut pending,
+            &mut failed_outcomes,
+            &plan,
+            &schedule,
+            &[],
+            &edges,
+            |assignment, prereq| {
+                suppressed.push((assignment.id.clone(), prereq.to_string()));
+                Ok(())
+            },
+        )?;
+        assert!(pending.is_empty());
+        assert_eq!(
+            suppressed,
+            vec![
+                ("stage-work".to_string(), "stage-schema".to_string()),
+                ("sub-work".to_string(), "stage-work".to_string()),
+                ("leaf-work".to_string(), "sub-work".to_string()),
+            ]
+        );
         Ok(())
     }
 }

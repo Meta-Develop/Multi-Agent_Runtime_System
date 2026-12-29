@@ -619,6 +619,7 @@ pub(super) fn validate_supervisor_plan_in_repo(
 
 /// Extract declared `depends_on` prerequisite IDs carried by an assignment's
 /// authenticated `post_work_verification` planner binding.
+#[allow(dead_code)]
 pub(super) fn assignment_depends_on(assignment: &OrchestratorAssignment) -> Result<Vec<String>> {
     let Some(contract) = post_work_verification::declaration(assignment)? else {
         return Ok(Vec::new());
@@ -629,14 +630,95 @@ pub(super) fn assignment_depends_on(assignment: &OrchestratorAssignment) -> Resu
         .unwrap_or_default())
 }
 
+/// Extract the full validated `depends_on` map carried by authenticated
+/// `post_work_verification` planner bindings across `assignments`, covering
+/// both internal `Planning` `ChildOrchestrator` nodes (`plan_depends_on`) and
+/// `Execution` `Worker` leaves (`depends_on`).
+pub(super) fn plan_dependency_map(
+    assignments: &[OrchestratorAssignment],
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut deps_by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for assignment in assignments {
+        let Some(contract) = post_work_verification::declaration(assignment)? else {
+            continue;
+        };
+        let Some(planner) = contract.planner() else {
+            continue;
+        };
+        for (dep_id, prereqs) in &planner.plan_depends_on {
+            if prereqs.is_empty() {
+                continue;
+            }
+            if let Some(existing) = deps_by_id.get(dep_id) {
+                if existing != prereqs {
+                    bail!(
+                        "assignment '{}' has conflicting planner plan_depends_on {:?} vs {:?}",
+                        dep_id,
+                        existing,
+                        prereqs
+                    );
+                }
+            } else {
+                deps_by_id.insert(dep_id.clone(), prereqs.clone());
+            }
+        }
+        if !planner.depends_on.is_empty() {
+            if let Some(existing) = deps_by_id.get(&assignment.id) {
+                if existing != &planner.depends_on {
+                    bail!(
+                        "assignment '{}' planner depends_on {:?} differs from plan_depends_on {:?}",
+                        assignment.id,
+                        planner.depends_on,
+                        existing
+                    );
+                }
+            } else {
+                deps_by_id.insert(assignment.id.clone(), planner.depends_on.clone());
+            }
+        }
+    }
+    Ok(deps_by_id)
+}
+
 /// Collect all `(dependent_id, prerequisite_id)` edges declared across `assignments`.
 pub(super) fn plan_dependency_edges(
     assignments: &[OrchestratorAssignment],
 ) -> Result<Vec<(String, String)>> {
     let mut edges = Vec::new();
-    for assignment in assignments {
-        for prereq in assignment_depends_on(assignment)? {
-            edges.push((assignment.id.clone(), prereq));
+    for (dependent_id, prereqs) in plan_dependency_map(assignments)? {
+        for prereq in prereqs {
+            edges.push((dependent_id.clone(), prereq));
+        }
+    }
+    Ok(edges)
+}
+
+/// Merge and deduplicate `(dependent_id, prerequisite_id)` dependency edges
+/// from authenticated planner contracts, preserved `AssignmentMetadata`, and
+/// (on resume) the archived supervisor plan JSON.
+pub(super) fn merged_plan_dependency_edges(
+    assignments: &[OrchestratorAssignment],
+    assignment_metadata: &AssignmentMetadata,
+    archived_plan: Option<&Value>,
+) -> Result<Vec<(String, String)>> {
+    let mut seen = BTreeSet::new();
+    let mut edges = Vec::new();
+    let mut push_edge = |dependent: String, prereq: String| {
+        if seen.insert((dependent.clone(), prereq.clone())) {
+            edges.push((dependent, prereq));
+        }
+    };
+    for (dependent, prereq) in plan_dependency_edges(assignments)? {
+        push_edge(dependent, prereq);
+    }
+    for (dependent, prereqs) in &assignment_metadata.depends_on {
+        for prereq in prereqs {
+            push_edge(dependent.clone(), prereq.clone());
+        }
+    }
+    if let Some(archived_plan) = archived_plan {
+        for (dependent, prereq) in collect_plan_value_dependency_edges(archived_plan)? {
+            push_edge(dependent, prereq);
         }
     }
     Ok(edges)
@@ -658,7 +740,10 @@ pub(super) fn collect_plan_value_dependency_edges(value: &Value) -> Result<Vec<(
                     || format!("assignment '{id}' depends_on must be a string list"),
                 )?;
                 for prereq in deps {
-                    out.push((id.to_string(), prereq));
+                    let trimmed = prereq.trim();
+                    if !trimmed.is_empty() {
+                        out.push((id.to_string(), trimmed.to_string()));
+                    }
                 }
             }
             if let Some(children) = item.get("child_assignments").and_then(Value::as_array) {
@@ -686,17 +771,44 @@ pub(super) fn validate_plan_dependency_dag(
 ) -> Result<Vec<Vec<String>>> {
     let mut combined: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for assignment in assignments {
-        if let Ok(deps) = assignment_depends_on(assignment) {
-            if !deps.is_empty() {
-                combined.insert(assignment.id.clone(), deps);
+        if let Ok(Some(contract)) = post_work_verification::declaration(assignment) {
+            if let Some(planner) = contract.planner() {
+                for (dep_id, prereqs) in &planner.plan_depends_on {
+                    if prereqs.is_empty() {
+                        continue;
+                    }
+                    if let Some(existing) = combined.get(dep_id) {
+                        if existing != prereqs {
+                            bail!(
+                                "assignment '{}' has conflicting planner plan_depends_on {:?} vs {:?}",
+                                dep_id,
+                                existing,
+                                prereqs
+                            );
+                        }
+                    } else {
+                        combined.insert(dep_id.clone(), prereqs.clone());
+                    }
+                }
+                if !planner.depends_on.is_empty() {
+                    if let Some(existing) = combined.get(&assignment.id) {
+                        if existing != &planner.depends_on {
+                            bail!(
+                                "assignment '{}' planner depends_on {:?} differs from plan_depends_on {:?}",
+                                assignment.id,
+                                planner.depends_on,
+                                existing
+                            );
+                        }
+                    } else {
+                        combined.insert(assignment.id.clone(), planner.depends_on.clone());
+                    }
+                }
             }
         }
     }
     if let Some(explicit) = explicit_dependencies {
         for (id, deps) in explicit {
-            if deps.is_empty() {
-                continue;
-            }
             if let Some(existing) = combined.get(id) {
                 if existing != deps {
                     bail!(
@@ -706,7 +818,7 @@ pub(super) fn validate_plan_dependency_dag(
                         existing
                     );
                 }
-            } else {
+            } else if !deps.is_empty() {
                 combined.insert(id.clone(), deps.clone());
             }
         }

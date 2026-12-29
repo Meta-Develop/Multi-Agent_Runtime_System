@@ -4825,7 +4825,7 @@ pub(super) fn supervisor_plan_and_consultant_from_provider_session(
 
     let mut assignments = Vec::new();
     let mut assignment_schedule = Vec::new();
-    let assignment_metadata = AssignmentMetadata::new();
+    let mut assignment_metadata = AssignmentMetadata::new();
     let mut spec_fragment_ids_by_assignment = BTreeMap::new();
     let mut current_fragment_ids = BTreeSet::new();
     let mut actual_max_depth = MIN_SUPERVISOR_DEPTH;
@@ -4840,6 +4840,11 @@ pub(super) fn supervisor_plan_and_consultant_from_provider_session(
             &mut current_fragment_ids,
             &mut actual_max_depth,
         )?;
+    }
+    for (id, deps) in session.assignment_dependencies() {
+        if !deps.is_empty() {
+            assignment_metadata.insert_depends_on(id.clone(), deps.clone());
+        }
     }
     if let Some(frozen) = &resolved_routing_policy {
         validate_provider_routing_limits(&assignments, actual_max_depth, frozen)?;
@@ -4904,6 +4909,13 @@ pub(super) fn supervisor_plan_and_consultant_from_provider_session(
     };
     let (plan, plan_metadata) = validate_supervisor_plan_in_repo(plan, metadata, repo)
         .context("validated provider planning session could not be lowered safely")?;
+    if !assignment_metadata.depends_on.is_empty() {
+        validate_plan_dependency_dag(
+            &plan.assignments,
+            &plan_metadata.assignment_schedule,
+            Some(&assignment_metadata.depends_on),
+        )?;
+    }
     Ok(LoadedSupervisorPlan {
         plan,
         consultant: SupervisorConsultantPlan::default(),
@@ -6540,9 +6552,11 @@ fn collect_raw_assignment_dependencies(value: &Value) -> Result<BTreeMap<String,
                 let deps = serde_json::from_value::<Vec<String>>(depends_on.clone()).with_context(
                     || format!("assignment '{id}' depends_on must be a string list"),
                 )?;
-                if !deps.is_empty() {
-                    out.insert(id.to_string(), deps);
-                }
+                let trimmed = deps
+                    .into_iter()
+                    .map(|dep| dep.trim().to_string())
+                    .collect::<Vec<_>>();
+                out.insert(id.to_string(), trimmed);
             }
             if let Some(children) = item.get("child_assignments").and_then(Value::as_array) {
                 walk(children, out)?;
@@ -6689,6 +6703,11 @@ fn assignment_metadata_from_plan_value(
     for raw_assignment in raw_assignments {
         collect_assignment_metadata(raw_assignment, &assignments_by_id, &mut metadata_by_worker)?;
     }
+    for (id, deps) in plan_validation::plan_dependency_map(&plan.assignments)? {
+        if !deps.is_empty() {
+            metadata_by_worker.insert_depends_on(id, deps);
+        }
+    }
     Ok(metadata_by_worker)
 }
 
@@ -6732,6 +6751,24 @@ fn collect_assignment_metadata(
             metadata_by_worker
                 .source_inputs
                 .insert(assignment.id.clone(), inputs);
+        }
+        if let Some(raw_depends_on) = raw_assignment.get("depends_on") {
+            let deps = serde_json::from_value::<Vec<String>>(raw_depends_on.clone()).with_context(
+                || {
+                    format!(
+                        "assignment '{}' depends_on must be a string list",
+                        assignment.id
+                    )
+                },
+            )?;
+            let trimmed = deps
+                .into_iter()
+                .map(|dep| dep.trim().to_string())
+                .filter(|dep| !dep.is_empty())
+                .collect::<Vec<_>>();
+            if !trimmed.is_empty() {
+                metadata_by_worker.insert_depends_on(assignment.id.clone(), trimmed);
+            }
         }
         if let Some(effort) = raw_assignment.get("reasoning_effort") {
             let effort =
@@ -6899,21 +6936,32 @@ fn supervisor_plan_value_with_depth_evidence(
         .get_mut("assignments")
         .and_then(Value::as_array_mut)
         .context("normalized supervisor plan assignments did not serialize to an array")?;
-    let mut planner_dependencies: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut resolved_dependencies = plan_validation::plan_dependency_map(&plan.assignments)?;
+    for (id, deps) in &assignment_metadata.depends_on {
+        if deps.is_empty() {
+            continue;
+        }
+        if let Some(existing) = resolved_dependencies.get(id) {
+            ensure!(
+                existing == deps,
+                "assignment '{}' metadata depends_on {:?} differs from planner contract {:?}",
+                id,
+                deps,
+                existing
+            );
+        } else {
+            resolved_dependencies.insert(id.clone(), deps.clone());
+        }
+    }
     for (assignment_value, assignment) in assignments.iter_mut().zip(&plan.assignments) {
-        if let Ok(Some(contract)) = post_work_verification::declaration(assignment) {
-            if let Some(planner) = contract.planner() {
-                if !planner.depends_on.is_empty() {
-                    planner_dependencies.insert(assignment.id.clone(), planner.depends_on.clone());
-                    assignment_value
-                        .as_object_mut()
-                        .context("normalized assignment is not an object")?
-                        .insert(
-                            "depends_on".to_string(),
-                            serde_json::to_value(&planner.depends_on)?,
-                        );
-                }
-            }
+        if let Some(deps) = resolved_dependencies
+            .get(&assignment.id)
+            .filter(|deps| !deps.is_empty())
+        {
+            assignment_value
+                .as_object_mut()
+                .context("normalized assignment is not an object")?
+                .insert("depends_on".to_string(), serde_json::to_value(deps)?);
         }
         assignment_executor::serialize_assignment_executor(
             assignment_value,
@@ -7080,11 +7128,11 @@ fn supervisor_plan_value_with_depth_evidence(
         serde_json::to_value(&plan_metadata.assignment_schedule)
             .context("failed to serialize assignment schedule")?,
     );
-    if !planner_dependencies.is_empty() {
+    if !resolved_dependencies.is_empty() {
         let waves = validate_plan_dependency_dag(
             &plan.assignments,
             &plan_metadata.assignment_schedule,
-            Some(&planner_dependencies),
+            Some(&resolved_dependencies),
         )?;
         if !waves.is_empty() {
             object.insert(
