@@ -3662,6 +3662,42 @@ mod antigravity_capture_tests {
     }
 
     #[test]
+    fn antigravity_research_paths_reports_in_workspace_read_only_input_as_workspace_coverage(
+    ) -> Result<()> {
+        let mut fixture = read_only_antigravity_fixture()?;
+        let workspace_source_input = fixture.spec.cwd.join("assigned_input.rs");
+        fs::write(&workspace_source_input, b"pub const ASSIGNED: u32 = 7;\n")?;
+        let workspace_source_input = workspace_source_input.canonicalize()?;
+        fixture.spec = fixture
+            .spec
+            .with_read_only_input_file(&workspace_source_input);
+        let model = fixture.spec.model.as_deref().unwrap_or_default();
+        let response = "{\"status\":\"ok\"}";
+
+        let stream = read_only_antigravity_stream(
+            model,
+            &fixture.spec.cwd,
+            &[
+                &fixture.schema_path,
+                &fixture.read_only_input,
+                &workspace_source_input,
+            ],
+            response,
+        );
+        let run = ExternalAgentRun::from_synthetic_capture(
+            fixture.spec.cwd.clone(),
+            stream,
+            response.as_bytes().to_vec(),
+        );
+        run.verify_antigravity_read_only_evidence(&fixture.spec)?;
+        assert_eq!(
+            run.antigravity_research_paths(&fixture.spec)?,
+            vec![workspace_source_input]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn antigravity_research_paths_rejects_sibling_in_output_schema_directory() -> Result<()> {
         let fixture = read_only_antigravity_fixture()?;
         let model = fixture.spec.model.as_deref().unwrap_or_default();
@@ -7636,17 +7672,20 @@ impl ExternalAgentRun {
                 path,
                 &canonical_spec_cwd,
             )?;
-            if std::fs::canonicalize(&lexical)
-                .is_ok_and(|canonical| authorized_read_only_inputs.contains(&canonical))
-            {
-                continue;
+            match crate::runtime_adapter::antigravity::verify_contained_source_path(
+                path,
+                &canonical_spec_cwd,
+            ) {
+                Ok(contained) => research_paths.push(contained),
+                Err(err) => {
+                    if std::fs::canonicalize(&lexical)
+                        .is_ok_and(|canonical| authorized_read_only_inputs.contains(&canonical))
+                    {
+                        continue;
+                    }
+                    return Err(err);
+                }
             }
-            research_paths.push(
-                crate::runtime_adapter::antigravity::verify_contained_source_path(
-                    path,
-                    &canonical_spec_cwd,
-                )?,
-            );
         }
         Ok(research_paths)
     }

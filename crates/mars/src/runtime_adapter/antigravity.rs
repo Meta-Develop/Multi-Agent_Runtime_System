@@ -1395,16 +1395,16 @@ impl AgentResponseTracker {
 
 fn resolve_final_response(
     response: &str,
-    saw_system_message: bool,
-    last_agent_response: Option<&str>,
+    saw_wakeup_after_agent_response: bool,
+    post_wakeup_agent_response: Option<&str>,
 ) -> String {
-    if saw_system_message {
-        if let Some(last) = last_agent_response
+    if saw_wakeup_after_agent_response {
+        if let Some(post) = post_wakeup_agent_response
             .map(str::trim)
             .filter(|text| !text.is_empty())
         {
-            if response.trim() != last && response.trim_end().ends_with(last) {
-                return last.to_string();
+            if response.trim() != post && response.trim_end().ends_with(post) {
+                return post.to_string();
             }
         }
     }
@@ -1444,8 +1444,9 @@ pub(crate) fn parse_event_stream_with_mode(
     let mut mutated_paths = Vec::new();
     let mut usage = None;
     let mut line_count = 0usize;
-    let mut saw_system_message = false;
-    let mut agent_responses = AgentResponseTracker::default();
+    let mut saw_non_empty_agent_response_before_wakeup = false;
+    let mut saw_wakeup_after_agent_response = false;
+    let mut post_wakeup_responses = AgentResponseTracker::default();
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -1527,7 +1528,7 @@ pub(crate) fn parse_event_stream_with_mode(
                 let has_tool_fields =
                     update.get("tool_name").is_some() || update.get("tool_info").is_some();
                 if step_type != "agent_response" {
-                    agent_responses.on_non_agent_step();
+                    post_wakeup_responses.on_non_agent_step();
                 }
                 match step_type {
                     "user_input" | "agent_response" | "system_message" => {
@@ -1537,13 +1538,24 @@ pub(crate) fn parse_event_stream_with_mode(
                             );
                         }
                         if step_type == "system_message" {
-                            saw_system_message = true;
+                            if saw_non_empty_agent_response_before_wakeup {
+                                saw_wakeup_after_agent_response = true;
+                                post_wakeup_responses = AgentResponseTracker::default();
+                            }
                         } else if step_type == "agent_response" {
-                            agent_responses.record_delta(
-                                update.get("step_index").and_then(Value::as_u64),
-                                update.get("state").and_then(Value::as_str),
-                                update.get("text_delta").and_then(Value::as_str),
-                            );
+                            let text_delta = update.get("text_delta").and_then(Value::as_str);
+                            if !saw_wakeup_after_agent_response
+                                && text_delta.is_some_and(|delta| !delta.trim().is_empty())
+                            {
+                                saw_non_empty_agent_response_before_wakeup = true;
+                            }
+                            if saw_wakeup_after_agent_response {
+                                post_wakeup_responses.record_delta(
+                                    update.get("step_index").and_then(Value::as_u64),
+                                    update.get("state").and_then(Value::as_str),
+                                    text_delta,
+                                );
+                            }
                         }
                     }
                     "tool" => {
@@ -1633,9 +1645,13 @@ pub(crate) fn parse_event_stream_with_mode(
                     .and_then(Value::as_str)
                     .context("Antigravity result event is missing status")?;
                 completed = status == "SUCCESS";
-                let last_agent_response = agent_responses.last_non_empty();
+                let post_wakeup_response = post_wakeup_responses.last_non_empty();
                 final_text = result.get("response").and_then(Value::as_str).map(|resp| {
-                    resolve_final_response(resp, saw_system_message, last_agent_response)
+                    resolve_final_response(
+                        resp,
+                        saw_wakeup_after_agent_response,
+                        post_wakeup_response,
+                    )
                 });
                 usage = parse_result_usage(result)?;
                 result_seen = true;
@@ -2407,6 +2423,57 @@ mod tests {
         )?;
         assert_eq!(
             single_parsed.final_text.as_deref(),
+            Some("Leading note.\n{\"status\":\"succeeded\"}")
+        );
+
+        // system_message BEFORE the first agent_response preserves result.response verbatim.
+        let system_before_first_response_stream = [
+            init_line("conv-sb1", model, cwd),
+            system_step("conv-sb1", 1),
+            agent_step("conv-sb1", 2, "RUNNING", Some("Leading note.\n")),
+            agent_step("conv-sb1", 2, "DONE", None),
+            agent_step("conv-sb1", 4, "RUNNING", Some("{\"status\":\"succeeded\"}")),
+            agent_step("conv-sb1", 4, "DONE", None),
+            result_line(
+                "conv-sb1",
+                "SUCCESS",
+                "Leading note.\n{\"status\":\"succeeded\"}",
+            ),
+        ]
+        .join("\n");
+        let system_before_parsed = parse_event_stream_with_mode(
+            system_before_first_response_stream.as_bytes(),
+            Some(model),
+            AntigravityStreamMode::WritableWorktree,
+        )?;
+        assert_eq!(
+            system_before_parsed.final_text.as_deref(),
+            Some("Leading note.\n{\"status\":\"succeeded\"}")
+        );
+
+        // system_message AFTER the last agent_response (no subsequent agent_response) preserves
+        // result.response verbatim.
+        let system_after_last_response_stream = [
+            init_line("conv-sa1", model, cwd),
+            agent_step("conv-sa1", 2, "RUNNING", Some("Leading note.\n")),
+            agent_step("conv-sa1", 2, "DONE", None),
+            agent_step("conv-sa1", 4, "RUNNING", Some("{\"status\":\"succeeded\"}")),
+            agent_step("conv-sa1", 4, "DONE", None),
+            system_step("conv-sa1", 6),
+            result_line(
+                "conv-sa1",
+                "SUCCESS",
+                "Leading note.\n{\"status\":\"succeeded\"}",
+            ),
+        ]
+        .join("\n");
+        let system_after_parsed = parse_event_stream_with_mode(
+            system_after_last_response_stream.as_bytes(),
+            Some(model),
+            AntigravityStreamMode::WritableWorktree,
+        )?;
+        assert_eq!(
+            system_after_parsed.final_text.as_deref(),
             Some("Leading note.\n{\"status\":\"succeeded\"}")
         );
         Ok(())
