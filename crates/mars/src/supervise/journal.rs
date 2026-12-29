@@ -516,6 +516,72 @@ pub(super) fn record_field_guide_event_strict(
     Ok(())
 }
 
+pub(super) fn record_peer_advisory_event_strict(
+    journal: &mut Option<OrchestrationEventJournal>,
+    writer: &mut ArtifactRunWriter,
+    node: &str,
+    parent: Option<&str>,
+    role: OrchestrationRole,
+    payload: Value,
+) -> Result<()> {
+    let active_journal = journal
+        .as_mut()
+        .context("strict peer-advisory reporting requires an orchestration event journal")?;
+    if !active_journal.is_enabled() {
+        bail!("strict peer-advisory reporting journal is disabled");
+    }
+    active_journal
+        .append(
+            writer,
+            node,
+            parent,
+            role,
+            OrchestrationEventKind::Journal,
+            payload,
+        )
+        .context("failed to append strict peer-advisory event")?;
+    if !active_journal.is_enabled() {
+        bail!("strict peer-advisory reporting journal became disabled");
+    }
+    Ok(())
+}
+
+pub(super) fn record_peer_advisory_chatter_health_event(
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    run_id: &RunId,
+    new_chatter_rejections: usize,
+    metrics: Option<&super::messaging_bridge::PeerAdvisoryRunMetrics>,
+) -> Result<()> {
+    with_supervisor_artifacts(artifacts, |writer, journal| {
+        let channels: Vec<String> = metrics
+            .map(|snapshot| {
+                snapshot
+                    .channels
+                    .iter()
+                    .map(|channel| crate::messaging::redact_host_paths_in_text(channel, &[]))
+                    .collect()
+            })
+            .unwrap_or_default();
+        record_orchestration_event(
+            journal,
+            writer,
+            run_id.as_str(),
+            None,
+            OrchestrationRole::Supervisor,
+            OrchestrationEventKind::Gate,
+            json!({
+                "gate": "peer_advisory_chatter_health",
+                "new_chatter_limit_rejections": new_chatter_rejections,
+                "channels": channels,
+                "total_chatter_limit_rejections": metrics.map_or(new_chatter_rejections, |m| m.chatter_limit_rejections),
+                "total_hygiene_rejections": metrics.map_or(0, |m| m.hygiene_rejections),
+                "total_published_messages": metrics.map_or(0, |m| m.published_messages),
+            }),
+        );
+        Ok(())
+    })
+}
+
 pub(super) fn record_gate_correction_event_strict(
     journal: &mut Option<OrchestrationEventJournal>,
     writer: &mut ArtifactRunWriter,
@@ -584,6 +650,7 @@ pub(super) fn field_guide_injection_payload(
         "field_guide_event_kind": FieldGuideEventKind::PromptInjectionEvidence,
         "prompt_role": prompt_role.canonical_role(),
         "attempt": attempt,
+        "prompt_sha256": prompt.prompt_sha256(),
         "entry_count": prompt.entry_count,
         "line_count": prompt.line_count,
         "rendered_bytes": prompt.rendered_bytes,

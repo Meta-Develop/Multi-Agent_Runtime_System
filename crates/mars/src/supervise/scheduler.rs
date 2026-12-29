@@ -751,6 +751,11 @@ struct SchedulerProgress<'contract> {
     breaker_prevented_admission: bool,
     concurrency: SchedulerConcurrencyTracker,
     budget_degradation: BudgetDegradationController,
+    field_guide_store: Option<FieldGuideStore>,
+    active_field_guide: Option<SupervisorFieldGuidePrompt>,
+    field_guide_propagation: RunFieldGuidePropagationState,
+    field_guide_mutation_failed: bool,
+    field_guide_mutation_errors: Vec<String>,
 }
 
 impl SchedulerProgress<'_> {
@@ -788,7 +793,41 @@ impl SchedulerProgress<'_> {
                 automatic_selection_state,
                 runtime,
             )?,
+            field_guide_store: None,
+            active_field_guide: None,
+            field_guide_propagation: RunFieldGuidePropagationState::default(),
+            field_guide_mutation_failed: false,
+            field_guide_mutation_errors: Vec::new(),
         })
+    }
+
+    fn install_field_guide(
+        &mut self,
+        store: Option<FieldGuideStore>,
+        prompt: SupervisorFieldGuidePrompt,
+    ) {
+        self.field_guide_store = store;
+        self.active_field_guide = Some(prompt);
+    }
+
+    fn active_field_guide<'a>(
+        &'a self,
+        fallback: &'a SupervisorFieldGuidePrompt,
+    ) -> &'a SupervisorFieldGuidePrompt {
+        self.active_field_guide.as_ref().unwrap_or(fallback)
+    }
+
+    fn active_field_guide_for_paths(
+        &self,
+        fallback: &SupervisorFieldGuidePrompt,
+        assigned_paths: &[PathBuf],
+    ) -> Result<SupervisorFieldGuidePrompt> {
+        if !assigned_paths.is_empty() {
+            if let Some(store) = &self.field_guide_store {
+                return SupervisorFieldGuidePrompt::from_store_for_paths(store, assigned_paths);
+            }
+        }
+        Ok(self.active_field_guide(fallback).clone())
     }
 
     fn install_preclaim_decisions(&mut self, decisions: Vec<PreclaimDecision>) -> Result<()> {
@@ -831,6 +870,131 @@ impl SchedulerProgress<'_> {
             run_dir,
         )
     }
+}
+
+fn propagate_completed_assignment_field_guide(
+    context: &AssignmentSchedulerContext<'_, '_>,
+    progress: &mut SchedulerProgress<'_>,
+    completed_succeeded: bool,
+    completed_report: Option<&OrchestratorReviewReport>,
+) {
+    propagate_completed_assignment_field_guide_core(
+        context.plan,
+        &context.options.run_id,
+        context.artifacts,
+        progress,
+        completed_succeeded,
+        completed_report,
+    );
+}
+
+fn propagate_completed_assignment_field_guide_core(
+    plan: &SupervisorPlan,
+    run_id: &RunId,
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    progress: &mut SchedulerProgress<'_>,
+    completed_succeeded: bool,
+    completed_report: Option<&OrchestratorReviewReport>,
+) {
+    if progress.field_guide_mutation_failed {
+        return;
+    }
+    let Some(store) = progress.field_guide_store.clone() else {
+        return;
+    };
+    let Some(report) = completed_report else {
+        return;
+    };
+    if !completed_succeeded
+        || report_failed(report)
+        || !report_has_field_guide_suggestions(report)
+        || progress
+            .field_guide_propagation
+            .contains_assignment(&report.id)
+    {
+        return;
+    }
+    let propagation_result = with_supervisor_artifacts(artifacts, |writer, journal| {
+        let appended = append_accepted_field_guide_drafts_incremental(
+            plan,
+            std::slice::from_ref(report),
+            &mut progress.field_guide_propagation,
+            run_id,
+            Some(&store),
+            journal,
+            writer,
+        )?;
+        if appended == 0 {
+            return Ok(None);
+        }
+        let refreshed = SupervisorFieldGuidePrompt::from_store(&store)
+            .context("failed to refresh authenticated field guide after mid-run append")?;
+        record_field_guide_event_strict(
+            journal,
+            writer,
+            &report.id,
+            Some(run_id.as_str()),
+            OrchestrationRole::Supervisor,
+            json!({
+                "field_guide_event_kind": FieldGuideEventKind::PromptInjectionEvidence,
+                "phase": "intra_run_refresh",
+                "source_assignment_id": report.id,
+                "appended_entry_count": appended,
+                "prompt_sha256": refreshed.prompt_sha256(),
+                "entry_count": refreshed.entry_count,
+                "line_count": refreshed.line_count,
+                "rendered_bytes": refreshed.rendered_bytes,
+                "line_cap": MAX_SUPERVISE_FIELD_GUIDE_LINES,
+                "byte_cap": MAX_SUPERVISE_FIELD_GUIDE_BYTES,
+                "cap_applied": refreshed.cap_applied,
+                "omitted_entry_count": refreshed.omitted_entry_count,
+            }),
+        )?;
+        Ok(Some(refreshed))
+    });
+    match propagation_result {
+        Ok(Some(refreshed)) => {
+            progress.active_field_guide = Some(refreshed);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            progress.field_guide_mutation_failed = true;
+            progress.field_guide_mutation_errors.push(format!(
+                "accepted field-guide suggestions were not fully persisted: {error:#}; do not retry blindly when planned mutation evidence exists"
+            ));
+        }
+    }
+}
+
+pub(super) fn observe_peer_advisory_chatter_health(
+    run_dir: &Path,
+    run_id: &RunId,
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    breaker: &mut SwarmHealthCircuitBreaker,
+) -> Result<Option<CircuitBreakerTrip>> {
+    let new_chatter_rejections =
+        super::messaging_bridge::drain_peer_advisory_chatter_pressure(run_dir)?;
+    if new_chatter_rejections == 0 {
+        return Ok(None);
+    }
+    let metrics = super::messaging_bridge::snapshot_peer_advisory_metrics(run_dir)?;
+    record_peer_advisory_chatter_health_event(
+        artifacts,
+        run_id,
+        new_chatter_rejections,
+        metrics.as_ref(),
+    )?;
+    let mut opened_trip = None;
+    for _ in 0..new_chatter_rejections {
+        if let Some(CircuitBreakerTransition::Opened(trip)) =
+            breaker.observe(SwarmHealthSignal::ClaimAcquisitionDenied)
+        {
+            if opened_trip.is_none() {
+                opened_trip = Some(trip);
+            }
+        }
+    }
+    Ok(opened_trip)
 }
 
 fn is_default_automatic_review_lens_set(
@@ -3339,6 +3503,8 @@ fn run_serial_assignment_schedule_with_gate(
         };
         let worker_gate = active_session.as_ref().map(|gate| gate.coordinator());
         let external_runner = bind_assignment_runner(context.external_runner, worker_gate);
+        let active_field_guide = progress
+            .active_field_guide_for_paths(context.field_guide, &assignment.assigned_paths)?;
         let execution = AssignmentExecutionContext {
             index,
             concurrent_mode: false,
@@ -3366,7 +3532,7 @@ fn run_serial_assignment_schedule_with_gate(
             prepared_semantic_failed: context.prepared_semantic_assignments[index]
                 .assignment_failed,
             assignment_schedule: context.assignment_schedule,
-            field_guide: context.field_guide,
+            field_guide: &active_field_guide,
             serial_semantic_warn_intents: Some(serial_semantic_warn_intents),
             semantic_block_order: None,
             semantic_block_gate: None,
@@ -3414,8 +3580,27 @@ fn run_serial_assignment_schedule_with_gate(
                 progress.circuit_breaker_trip = Some(trip);
             }
         }
+        if let Some(trip) = observe_peer_advisory_chatter_health(
+            context.run_dir,
+            &context.options.run_id,
+            context.artifacts,
+            &mut progress.health_breaker,
+        )? {
+            if progress.circuit_breaker_trip.is_none() {
+                record_breaker_trip(context.artifacts, &context.options.run_id, &trip)?;
+                progress.circuit_breaker_trip = Some(trip);
+            }
+        }
         let abort = stored.requires_scheduler_abort();
         let budget_stopped = stored.budget_dispatch_stopped;
+        let completed_succeeded = assignment_outcome_succeeded(stored);
+        let completed_report = stored.report.clone();
+        propagate_completed_assignment_field_guide(
+            context,
+            progress,
+            completed_succeeded,
+            completed_report.as_ref(),
+        );
         progress.commit_completed_selection_prefix(context.options.runtime, context.run_dir)?;
         monitor_result?;
         if abort || budget_stopped {
@@ -3984,6 +4169,10 @@ fn run_concurrent_assignment_schedule_for_pending(
                     let worker_gate = active_session
                         .as_ref()
                         .map(SchedulerActiveSessionGate::coordinator);
+                    let assignment_field_guide = progress.active_field_guide_for_paths(
+                        context.field_guide,
+                        &assignment.assigned_paths,
+                    )?;
                     #[cfg(all(test, target_os = "linux"))]
                     let cam_observe_fixture = captured_cam_observe_test_harness();
                     let spawn_result = thread::Builder::new().spawn_scoped(scope, move || {
@@ -4061,7 +4250,7 @@ fn run_concurrent_assignment_schedule_for_pending(
                             prepared_semantic_failed: context.prepared_semantic_assignments[index]
                                 .assignment_failed,
                             assignment_schedule: context.assignment_schedule,
-                            field_guide: context.field_guide,
+                            field_guide: &assignment_field_guide,
                             serial_semantic_warn_intents: None,
                             semantic_block_order,
                             semantic_block_gate: semantic_block_order.map(|_| semantic_block_gate),
@@ -4225,6 +4414,8 @@ fn run_concurrent_assignment_schedule_for_pending(
                 |outcome| record_completed_assignment_checkpoint(context, completed_index, outcome),
                 release_assignment,
             ))?;
+            let completed_succeeded = assignment_outcome_succeeded(outcome);
+            let completed_report = outcome.report.clone();
             let was_scheduling = !stop_scheduling;
             if cancel_aborted_concurrent_assignment(outcome, cancellation) {
                 stop_scheduling = true;
@@ -4238,6 +4429,19 @@ fn run_concurrent_assignment_schedule_for_pending(
                         // A breaker trip is a graceful scheduler stop: pending assignments are not
                         // admitted, while already-active children retain their cancellation tokens
                         // and are drained.
+                        progress.breaker_prevented_admission |= !pending.is_empty();
+                        stop_scheduling = true;
+                    }
+                }
+                if let Some(trip) = observe_peer_advisory_chatter_health(
+                    context.run_dir,
+                    &context.options.run_id,
+                    context.artifacts,
+                    &mut progress.health_breaker,
+                )? {
+                    if progress.circuit_breaker_trip.is_none() {
+                        record_breaker_trip(context.artifacts, &context.options.run_id, &trip)?;
+                        progress.circuit_breaker_trip = Some(trip);
                         progress.breaker_prevented_admission |= !pending.is_empty();
                         stop_scheduling = true;
                     }
@@ -4258,6 +4462,12 @@ fn run_concurrent_assignment_schedule_for_pending(
                     stop_scheduling = true;
                 }
             }
+            propagate_completed_assignment_field_guide(
+                context,
+                progress,
+                completed_succeeded,
+                completed_report.as_ref(),
+            );
             if was_scheduling && stop_scheduling {
                 retire_pending_dispatch_owners(
                     context.budget_ledger,
@@ -5982,6 +6192,14 @@ fn write_scheduler_evidence(
         OrchestrationEventKind::Status,
         lifecycle_event_payload("running", None, None),
     );
+    let run_directory = initialization.artifact_writer.run_dir().to_path_buf();
+    super::sharded_exploration::provision_peer_advisory_wave(
+        &run_directory,
+        initialization.plan_metadata,
+        run_id,
+        initialization.orchestration_journal,
+        initialization.artifact_writer,
+    )?;
 
     let baseline = supervisor_primary_worktree_snapshot(
         initialization.repo,
@@ -12162,6 +12380,9 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     let mut circuit_breaker_trip = None;
     let mut breaker_prevented_admission = false;
     let mut achieved_concurrency = AchievedConcurrency::default();
+    let mut field_guide_propagation = RunFieldGuidePropagationState::default();
+    let mut field_guide_mutation_failed_mid_run = false;
+    let mut field_guide_mutation_errors = Vec::new();
     let dynamic_expansion_eligible = plan_metadata.dynamic_o1_expansion.is_some()
         && plan_metadata.execution_target.is_none()
         && evidence_only_reaudit.is_none();
@@ -12255,6 +12476,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             progress.install_preclaim_decisions(preclaim_decisions)?;
             progress.prepared_preclaim_evidence = Some(preclaim_evidence);
             progress.contract_first = plan_metadata.contract_first.as_deref();
+            progress.install_field_guide(field_guide_store_slot.clone(), field_guide.clone());
             let contract_index = plan_metadata
                 .contract_first
                 .as_ref()
@@ -12574,6 +12796,9 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             .append(&mut progress.budget_degradation.assignment_effort_bindings);
         breaker_prevented_admission = progress.breaker_prevented_admission;
         circuit_breaker_trip = progress.circuit_breaker_trip;
+        field_guide_propagation = progress.field_guide_propagation;
+        field_guide_mutation_failed_mid_run = progress.field_guide_mutation_failed;
+        field_guide_mutation_errors = progress.field_guide_mutation_errors;
 
         if dynamic_controller.is_some() {
             collected.escalation_ledger = live_escalation_ledger;
@@ -12776,26 +13001,51 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             paths: Vec::new(),
         });
     }
-    let field_guide_mutation_failed = match append_accepted_field_guide_drafts(
-        &plan,
-        &collected.orchestrator_reports,
-        &options.run_id,
-        field_guide_store_slot.as_ref(),
-        &mut orchestration_journal,
-        &mut artifact_writer,
-    ) {
-        Ok(_) => false,
-        Err(error) => {
-            collected.findings.push(Finding {
-                severity: FindingSeverity::Error,
-                message: format!(
-                    "accepted field-guide suggestions were not fully persisted: {error:#}; do not retry blindly when planned mutation evidence exists"
-                ),
-                paths: Vec::new(),
-            });
-            true
+    for message in field_guide_mutation_errors {
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message,
+            paths: Vec::new(),
+        });
+    }
+    let field_guide_mutation_failed = if field_guide_mutation_failed_mid_run {
+        true
+    } else {
+        match append_accepted_field_guide_drafts_incremental(
+            &plan,
+            &collected.orchestrator_reports,
+            &mut field_guide_propagation,
+            &options.run_id,
+            field_guide_store_slot.as_ref(),
+            &mut orchestration_journal,
+            &mut artifact_writer,
+        ) {
+            Ok(_) => false,
+            Err(error) => {
+                collected.findings.push(Finding {
+                    severity: FindingSeverity::Error,
+                    message: format!(
+                        "accepted field-guide suggestions were not fully persisted: {error:#}; do not retry blindly when planned mutation evidence exists"
+                    ),
+                    paths: Vec::new(),
+                });
+                true
+            }
         }
     };
+    if let Err(error) = record_peer_advisory_run_summary(
+        &run_dir,
+        &options.run_id,
+        &mut orchestration_journal,
+        &mut artifact_writer,
+        &mut collected.findings,
+    ) {
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Warning,
+            message: format!("peer-advisory run summary reporting failed: {error:#}"),
+            paths: Vec::new(),
+        });
+    }
     let autonomy_kpis =
         autonomy_kpi_collector.report(orchestration_journal_observable(&orchestration_journal));
     if let Some(trip) = &mut supervisor_breaker_trip {
@@ -13897,6 +14147,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             .with_assignment_metadata(&assignment_metadata),
     );
     progress.contract_first = contract.as_deref();
+    progress.install_field_guide(Some(field_guide_store.clone()), field_guide.clone());
     // Mark prior completed Wave 0 assignments as already completed so dependency
     // edges referencing Wave 0 prerequisites evaluate as Ready without re-running them.
     let prior_reports_by_id: BTreeMap<&str, &OrchestratorReviewReport> = paused_state
@@ -13911,6 +14162,9 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 report: Some((*prior).clone()),
                 ..AssignmentExecutionOutcome::default()
             });
+            progress
+                .field_guide_propagation
+                .restore_prior_assignment(assignment, prior)?;
         }
     }
     let prior_assignment_ids: BTreeSet<String> = plan
@@ -14330,26 +14584,51 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         autonomy_kpis: autonomy_kpis.clone(),
         recovery_guidance: BREAKER_RECOVERY_GUIDANCE.to_string(),
     });
-    let field_guide_mutation_failed = match append_accepted_field_guide_drafts(
-        &plan,
-        &collected.orchestrator_reports,
-        &run_id,
-        Some(&field_guide_store),
-        &mut orchestration_journal,
-        &mut artifact_writer,
-    ) {
-        Ok(_) => false,
-        Err(error) => {
-            collected.findings.push(Finding {
-                severity: FindingSeverity::Error,
-                message: format!(
-                    "accepted field-guide suggestions were not fully persisted: {error:#}; do not retry blindly when planned mutation evidence exists"
-                ),
-                paths: Vec::new(),
-            });
-            true
+    for message in progress.field_guide_mutation_errors {
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message,
+            paths: Vec::new(),
+        });
+    }
+    let field_guide_mutation_failed = if progress.field_guide_mutation_failed {
+        true
+    } else {
+        match append_accepted_field_guide_drafts_incremental(
+            &plan,
+            &collected.orchestrator_reports,
+            &mut progress.field_guide_propagation,
+            &run_id,
+            Some(&field_guide_store),
+            &mut orchestration_journal,
+            &mut artifact_writer,
+        ) {
+            Ok(_) => false,
+            Err(error) => {
+                collected.findings.push(Finding {
+                    severity: FindingSeverity::Error,
+                    message: format!(
+                        "accepted field-guide suggestions were not fully persisted: {error:#}; do not retry blindly when planned mutation evidence exists"
+                    ),
+                    paths: Vec::new(),
+                });
+                true
+            }
         }
     };
+    if let Err(error) = record_peer_advisory_run_summary(
+        &run_dir,
+        &run_id,
+        &mut orchestration_journal,
+        &mut artifact_writer,
+        &mut collected.findings,
+    ) {
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Warning,
+            message: format!("peer-advisory run summary reporting failed: {error:#}"),
+            paths: Vec::new(),
+        });
+    }
     let environment_failures =
         aggregate_environment_failures(&collected.command_records, &collected.orchestrator_reports);
     let mut wave_success = !(run_result.is_err()
@@ -25219,6 +25498,773 @@ mod run_scoped_replan_scheduler_tests {
             "claude-code lens must look up ClaudeCode pricing rather than primary Codex pricing"
         );
         assert!(!missing_claude_headroom.allows_wave(1));
+        Ok(())
+    }
+
+    #[test]
+    fn intra_run_field_guide_propagates_across_waves_without_finalization_duplicates() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().to_path_buf();
+        git2::Repository::init(&repo)?;
+        let plan: SupervisorPlan = serde_json::from_value(json!({
+            "version": 1,
+            "goal": "Propagate accepted field guide entries from Wave 1 to Wave 2",
+            "assignments": [
+                {
+                    "id": "wave1-parent",
+                    "phase": "execution",
+                    "task": "Discover build cache behavior",
+                    "assigned_paths": ["src/wave1.rs"]
+                },
+                {
+                    "id": "wave2-dependent",
+                    "phase": "execution",
+                    "task": "Use Wave 1 finding without rediscovery",
+                    "depends_on": ["wave1-parent"],
+                    "assigned_paths": ["src/wave2.rs"]
+                }
+            ]
+        }))?;
+        let run_id = RunId::new("intra-run-field-guide-prop")?;
+        let store = FieldGuideStore::open(&repo, FieldGuideLimits::default())?;
+        let initial_prompt = SupervisorFieldGuidePrompt::from_store(&store)?;
+        assert_eq!(initial_prompt.entry_count, 0);
+
+        let mut writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "intra-run-field-guide-test",
+        )?;
+        let mut journal = initialize_orchestration_event_journal(&repo, &run_id, None);
+        let mut kpis = AutonomyKpiCollector::default();
+        let mut progress = SchedulerProgress::new(plan.assignments.len(), 2);
+        progress.install_field_guide(Some(store.clone()), initial_prompt.clone());
+
+        let make_audited_report = |assignment: &OrchestratorAssignment,
+                                   finding: &str,
+                                   context: &str| {
+            let mut report = super::tests::injected_child_report(assignment);
+            report.field_guide_entries.push(FieldGuideEntrySuggestion {
+                finding: finding.to_string(),
+                context: context.to_string(),
+            });
+            report.audit_reports.push(AuditorReport {
+                escalation_proposals: Vec::new(),
+                id: review_lens_auditor_id(assignment, 0),
+                role: AgentRole::Auditor,
+                reviewed_worker_ids: required_auditor_prompt_subject_ids(assignment, &report),
+                reviewed_paths: required_auditor_review_paths(assignment, &report),
+                commands_run: Vec::new(),
+                environment_failures: Vec::new(),
+                validation_results: vec![ValidationResult {
+                    name: "parent auditor validation".to_string(),
+                    status: ReviewStatus::Succeeded,
+                    command: Vec::new(),
+                    message: None,
+                }],
+                findings: Vec::new(),
+                rejection_kind: None,
+                no_further_delegation: Some(true),
+                read_only: true,
+                accepted: true,
+                rejected: false,
+                status: ReviewStatus::Succeeded,
+                remaining_risk: "none".to_string(),
+                next_safe_action: "review".to_string(),
+            });
+            let output_report =
+                serde_json::to_string(&report).expect("serialize test orchestrator report");
+            let sources = ReviewLensRequestSources {
+                child_transcript: "bounded transcript",
+                diff: "bounded diff",
+                output_report: &output_report,
+            };
+            let coverage = supervisor_review_coverage_requirement(assignment, &report);
+            let requests = plan
+                .review_lenses
+                .iter()
+                .map(|lens| build_review_lens_request(lens, sources).expect("build lens request"))
+                .collect::<Vec<_>>();
+            let verdicts = plan
+                .review_lenses
+                .iter()
+                .zip(&requests)
+                .map(|(lens, request)| {
+                    ReviewLensVerdict::for_lens(
+                        lens,
+                        request.request_binding.clone(),
+                        ReviewLensVerdictStatus::Accept,
+                        ReviewLensCoverage {
+                            worker_ids: coverage.worker_ids.clone(),
+                            paths: coverage.paths.clone(),
+                        },
+                        vec![(
+                            ReviewLensEvidenceKind::ModelReview,
+                            format!("verified {}", lens.id),
+                        )],
+                    )
+                    .expect("build verdict")
+                })
+                .collect::<Vec<_>>();
+            report.review_lens_aggregate = Some(
+                aggregate_review_lenses_against_requests(
+                    &plan.review_lenses,
+                    &requests,
+                    plan.review_aggregation_policy,
+                    coverage,
+                    verdicts,
+                )
+                .expect("aggregate review lenses"),
+            );
+            report
+        };
+
+        let wave1_report = make_audited_report(
+            &plan.assignments[0],
+            "Cargo target cache requires offline locked mode",
+            "topic:build-cache",
+        );
+        let wave2_report = make_audited_report(
+            &plan.assignments[1],
+            "Wave 2 confirmed offline build passes",
+            "wave2 verification",
+        );
+
+        {
+            let shared_artifacts = Mutex::new(SharedSupervisorArtifacts {
+                writer: &mut writer,
+                journal: &mut journal,
+                autonomy_kpis: &mut kpis,
+                checkpoint: None,
+            });
+            propagate_completed_assignment_field_guide_core(
+                &plan,
+                &run_id,
+                &shared_artifacts,
+                &mut progress,
+                true,
+                Some(&wave1_report),
+            );
+        }
+        assert!(!progress.field_guide_mutation_failed);
+        assert!(progress
+            .field_guide_propagation
+            .contains_assignment("wave1-parent"));
+
+        // Wave 2 receives the refreshed SupervisorFieldGuidePrompt containing Wave 1's finding.
+        let wave2_prompt = progress.active_field_guide(&initial_prompt).clone();
+        assert_eq!(wave2_prompt.entry_count, 1);
+        assert_ne!(wave2_prompt.prompt_sha256(), initial_prompt.prompt_sha256());
+        assert!(wave2_prompt
+            .section
+            .contains("Cargo target cache requires offline locked mode"));
+        assert!(wave2_prompt.section.contains("topic:build-cache"));
+
+        // End-of-run finalization appends only Wave 2 and never duplicates Wave 1.
+        let final_appended = append_accepted_field_guide_drafts_incremental(
+            &plan,
+            &[wave1_report, wave2_report],
+            &mut progress.field_guide_propagation,
+            &run_id,
+            Some(&store),
+            &mut journal,
+            &mut writer,
+        )?;
+        assert_eq!(final_appended, 1);
+
+        let snapshot = store.snapshot()?;
+        assert_eq!(snapshot.entries().len(), 2);
+        assert_eq!(
+            snapshot.entries()[0].finding(),
+            "Cargo target cache requires offline locked mode"
+        );
+        assert_eq!(
+            snapshot.entries()[1].finding(),
+            "Wave 2 confirmed offline build passes"
+        );
+
+        // Journal contains the intra-run PromptInjectionEvidence refresh with deterministic digest.
+        let journal_text = std::fs::read_to_string(
+            writer
+                .run_dir()
+                .join(crate::orchestration_event::ORCHESTRATION_EVENT_PATH),
+        )?;
+        let events: Vec<crate::orchestration_event::OrchestrationEvent> = journal_text
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?;
+        let refresh_event = events
+            .iter()
+            .find(|event| {
+                event.kind == OrchestrationEventKind::Journal
+                    && event.payload["field_guide_event_kind"]
+                        == json!(FieldGuideEventKind::PromptInjectionEvidence)
+                    && event.payload["phase"] == "intra_run_refresh"
+            })
+            .context("missing intra-run PromptInjectionEvidence event")?;
+        assert_eq!(
+            refresh_event.payload["prompt_sha256"],
+            json!(wave2_prompt.prompt_sha256())
+        );
+        assert_eq!(refresh_event.payload["entry_count"], json!(1));
+        assert_eq!(
+            refresh_event.payload["line_count"],
+            json!(wave2_prompt.line_count)
+        );
+        assert_eq!(
+            refresh_event.payload["rendered_bytes"],
+            json!(wave2_prompt.rendered_bytes)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn field_guide_propagation_state_tracks_appended_waves_and_prompt_sha256_is_deterministic(
+    ) -> Result<()> {
+        let plan: SupervisorPlan = serde_json::from_value(json!({
+            "version": 1,
+            "goal": "Track intra-run field guide propagation state without duplicates",
+            "assignments": [
+                {
+                    "id": "wave1-parent",
+                    "phase": "execution",
+                    "task": "Wave 1",
+                    "assigned_paths": ["src/wave1.rs"]
+                },
+                {
+                    "id": "wave2-dependent",
+                    "phase": "execution",
+                    "task": "Wave 2",
+                    "depends_on": ["wave1-parent"],
+                    "assigned_paths": ["src/wave2.rs"]
+                }
+            ]
+        }))?;
+        let make_audited_report =
+            |assignment: &OrchestratorAssignment, finding: &str, context: &str| {
+                let mut report = super::tests::injected_child_report(assignment);
+                report.field_guide_entries.push(FieldGuideEntrySuggestion {
+                    finding: finding.to_string(),
+                    context: context.to_string(),
+                });
+                report.audit_reports.push(AuditorReport {
+                    escalation_proposals: Vec::new(),
+                    id: review_lens_auditor_id(assignment, 0),
+                    role: AgentRole::Auditor,
+                    reviewed_worker_ids: required_auditor_prompt_subject_ids(assignment, &report),
+                    reviewed_paths: required_auditor_review_paths(assignment, &report),
+                    commands_run: Vec::new(),
+                    environment_failures: Vec::new(),
+                    validation_results: vec![ValidationResult {
+                        name: "parent auditor validation".to_string(),
+                        status: ReviewStatus::Succeeded,
+                        command: Vec::new(),
+                        message: None,
+                    }],
+                    findings: Vec::new(),
+                    rejection_kind: None,
+                    no_further_delegation: Some(true),
+                    read_only: true,
+                    accepted: true,
+                    rejected: false,
+                    status: ReviewStatus::Succeeded,
+                    remaining_risk: "none".to_string(),
+                    next_safe_action: "review".to_string(),
+                });
+                let output_report =
+                    serde_json::to_string(&report).expect("serialize test orchestrator report");
+                let sources = ReviewLensRequestSources {
+                    child_transcript: "bounded transcript",
+                    diff: "bounded diff",
+                    output_report: &output_report,
+                };
+                let coverage = supervisor_review_coverage_requirement(assignment, &report);
+                let requests = plan
+                    .review_lenses
+                    .iter()
+                    .map(|lens| build_review_lens_request(lens, sources).expect("lens request"))
+                    .collect::<Vec<_>>();
+                let verdicts = plan
+                    .review_lenses
+                    .iter()
+                    .zip(&requests)
+                    .map(|(lens, request)| {
+                        ReviewLensVerdict::for_lens(
+                            lens,
+                            request.request_binding.clone(),
+                            ReviewLensVerdictStatus::Accept,
+                            ReviewLensCoverage {
+                                worker_ids: coverage.worker_ids.clone(),
+                                paths: coverage.paths.clone(),
+                            },
+                            vec![(
+                                ReviewLensEvidenceKind::ModelReview,
+                                format!("verified {}", lens.id),
+                            )],
+                        )
+                        .expect("verdict")
+                    })
+                    .collect::<Vec<_>>();
+                report.review_lens_aggregate = Some(
+                    aggregate_review_lenses_against_requests(
+                        &plan.review_lenses,
+                        &requests,
+                        plan.review_aggregation_policy,
+                        coverage,
+                        verdicts,
+                    )
+                    .expect("aggregate"),
+                );
+                report
+            };
+
+        let wave1_report = make_audited_report(
+            &plan.assignments[0],
+            "Wave 1 verified lockfile behavior",
+            "topic:lockfile",
+        );
+        let wave2_report = make_audited_report(
+            &plan.assignments[1],
+            "Wave 2 applied Wave 1 finding",
+            "wave2-context",
+        );
+
+        let mut propagation = RunFieldGuidePropagationState::default();
+        propagation.restore_prior_assignment(&plan.assignments[0], &wave1_report)?;
+        assert!(propagation.contains_assignment("wave1-parent"));
+        assert!(!propagation.contains_assignment("wave2-dependent"));
+        assert_eq!(propagation.appended_entry_count(), 1);
+        assert_eq!(
+            propagation.appended_bytes(),
+            "Wave 1 verified lockfile behavior".len() + "topic:lockfile".len()
+        );
+
+        let empty_prompt = SupervisorFieldGuidePrompt::empty()?;
+        let rendered_wave1 = format!(
+            "{FIELD_GUIDE_PROMPT_HEADER}\nMARS_FIELD_GUIDE_ENTRY_V1|finding_utf8_hex={}|context_utf8_hex={}|date=2026-07-26|source_run=intra-run-prop",
+            crate::field_guide::encode_utf8_lower_hex("Wave 1 verified lockfile behavior"),
+            crate::field_guide::encode_utf8_lower_hex("topic:lockfile")
+        );
+        let mut nonce_1 = || Ok("a".repeat(64));
+        let mut nonce_2 = || Ok("b".repeat(64));
+        let prompt_a = SupervisorFieldGuidePrompt::from_rendered_with_nonce_source(
+            &rendered_wave1,
+            &mut nonce_1,
+        )?;
+        let prompt_b = SupervisorFieldGuidePrompt::from_rendered_with_nonce_source(
+            &rendered_wave1,
+            &mut nonce_2,
+        )?;
+        assert_ne!(
+            prompt_a.section, prompt_b.section,
+            "different framing nonces must produce distinct framed prompt sections"
+        );
+        assert_eq!(
+            prompt_a.prompt_sha256(),
+            prompt_b.prompt_sha256(),
+            "prompt_sha256 must be reproducible and independent of random framing nonces"
+        );
+        assert_eq!(prompt_a.prompt_sha256().len(), 64);
+        assert_ne!(prompt_a.prompt_sha256(), empty_prompt.prompt_sha256());
+
+        // Injection payload includes the exact nonce-free prompt_sha256.
+        let injection_payload =
+            field_guide_injection_payload(SupervisePromptRole::O1ChildOrchestrator, &prompt_a, 1);
+        assert_eq!(
+            injection_payload["prompt_sha256"],
+            json!(prompt_a.prompt_sha256())
+        );
+
+        let mut progress = SchedulerProgress::new(plan.assignments.len(), 2);
+        progress.install_field_guide(None, prompt_a.clone());
+        assert_eq!(
+            progress.active_field_guide(&empty_prompt).prompt_sha256(),
+            prompt_a.prompt_sha256()
+        );
+
+        let all_drafts =
+            accepted_field_guide_drafts(&plan, &[wave1_report.clone(), wave2_report.clone()])?;
+        assert_eq!(all_drafts.len(), 2);
+        let (remaining_drafts, covered, _) = accepted_field_guide_drafts_for_state(
+            &plan,
+            &[wave1_report, wave2_report],
+            &propagation,
+        )?;
+        assert_eq!(remaining_drafts.len(), 1);
+        assert_eq!(
+            remaining_drafts[0].draft.finding(),
+            "Wave 2 applied Wave 1 finding"
+        );
+        assert!(covered.contains("wave2-dependent"));
+        assert!(!covered.contains("wave1-parent"));
+        Ok(())
+    }
+
+    #[test]
+    fn intra_run_field_guide_prompt_sha256_is_nonce_independent() -> Result<()> {
+        let rendered = format!(
+            "{FIELD_GUIDE_PROMPT_HEADER}\nMARS_FIELD_GUIDE_ENTRY_V1|finding_utf8_hex={}|context_utf8_hex={}|date=2026-07-26|source_run=nonce-test-run",
+            crate::field_guide::encode_utf8_lower_hex(
+                "Nonce-free digest remains stable across renders"
+            ),
+            crate::field_guide::encode_utf8_lower_hex("topic:digest-reproducibility")
+        );
+        let mut nonce_a = || Ok("a".repeat(64));
+        let mut nonce_b = || Ok("b".repeat(64));
+        let rendered_a =
+            SupervisorFieldGuidePrompt::from_rendered_with_nonce_source(&rendered, &mut nonce_a)?;
+        let rendered_b =
+            SupervisorFieldGuidePrompt::from_rendered_with_nonce_source(&rendered, &mut nonce_b)?;
+
+        assert_ne!(
+            rendered_a.section, rendered_b.section,
+            "different framing nonces must produce distinct framed prompt sections"
+        );
+        assert_eq!(
+            rendered_a.prompt_sha256(),
+            rendered_b.prompt_sha256(),
+            "same selected entries rendered with different nonces must have identical prompt_sha256"
+        );
+        assert_eq!(rendered_a.prompt_sha256().len(), 64);
+
+        let payload_a =
+            field_guide_injection_payload(SupervisePromptRole::TerminalWorker, &rendered_a, 1);
+        let payload_b =
+            field_guide_injection_payload(SupervisePromptRole::TerminalWorker, &rendered_b, 1);
+        assert_eq!(payload_a["prompt_sha256"], payload_b["prompt_sha256"]);
+        assert_eq!(
+            payload_a["prompt_sha256"],
+            json!(rendered_a.prompt_sha256())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn intra_run_field_guide_store_prompt_sha256_is_nonce_independent() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        let repo = git2::Repository::init(&repo_path)?;
+        std::fs::write(repo_path.join("README.md"), "# Field Guide Nonce Test\n")?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("README.md"))?;
+        index.write()?;
+        let tree_id = index.write_tree()?;
+        let tree = repo.find_tree(tree_id)?;
+        let sig = git2::Signature::now("mars test", "mars-test@example.invalid")?;
+        repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])?;
+        drop(tree);
+        drop(repo);
+
+        let store = FieldGuideStore::open(&repo_path, FieldGuideLimits::default())?;
+        store.append(
+            FieldGuideDraft::new(
+                "Nonce-free digest remains stable across renders",
+                "topic:digest-reproducibility",
+            )?,
+            ParentFieldGuideProvenance::new("2026-07-26", "nonce-test-run")?,
+        )?;
+
+        let mut nonce_a = || Ok("a".repeat(64));
+        let mut nonce_b = || Ok("b".repeat(64));
+        let rendered_a =
+            SupervisorFieldGuidePrompt::from_store_with_nonce_source(&store, &mut nonce_a)?;
+        let rendered_b =
+            SupervisorFieldGuidePrompt::from_store_with_nonce_source(&store, &mut nonce_b)?;
+
+        assert_ne!(
+            rendered_a.section, rendered_b.section,
+            "different framing nonces must produce distinct framed prompt sections"
+        );
+        assert_eq!(
+            rendered_a.prompt_sha256(),
+            rendered_b.prompt_sha256(),
+            "same FieldGuideStore rendered with different nonces must have identical prompt_sha256"
+        );
+        assert_eq!(rendered_a.prompt_sha256().len(), 64);
+
+        let payload_a =
+            field_guide_injection_payload(SupervisePromptRole::TerminalWorker, &rendered_a, 1);
+        let payload_b =
+            field_guide_injection_payload(SupervisePromptRole::TerminalWorker, &rendered_b, 1);
+        assert_eq!(payload_a["prompt_sha256"], payload_b["prompt_sha256"]);
+        assert_eq!(
+            payload_a["prompt_sha256"],
+            json!(rendered_a.prompt_sha256())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn field_guide_propagation_state_preserves_resume_entry_and_byte_bounds() -> Result<()> {
+        let plan: SupervisorPlan = serde_json::from_value(json!({
+            "version": 1,
+            "goal": "Verify resume preserves field-guide run entry and byte counters",
+            "assignments": [
+                {
+                    "id": "wave1-prior",
+                    "phase": "execution",
+                    "task": "Prior wave before pause",
+                    "assigned_paths": ["src/a.rs"]
+                },
+                {
+                    "id": "wave2-resumed",
+                    "phase": "execution",
+                    "task": "Resumed wave after pause",
+                    "depends_on": ["wave1-prior"],
+                    "assigned_paths": ["src/b.rs"]
+                }
+            ]
+        }))?;
+        let make_audited =
+            |assignment: &OrchestratorAssignment, suggestions: Vec<FieldGuideEntrySuggestion>| {
+                let mut report = super::tests::injected_child_report(assignment);
+                report.field_guide_entries = suggestions;
+                report.audit_reports.push(AuditorReport {
+                    escalation_proposals: Vec::new(),
+                    id: review_lens_auditor_id(assignment, 0),
+                    role: AgentRole::Auditor,
+                    reviewed_worker_ids: required_auditor_prompt_subject_ids(assignment, &report),
+                    reviewed_paths: required_auditor_review_paths(assignment, &report),
+                    commands_run: Vec::new(),
+                    environment_failures: Vec::new(),
+                    validation_results: vec![ValidationResult {
+                        name: "parent auditor validation".to_string(),
+                        status: ReviewStatus::Succeeded,
+                        command: Vec::new(),
+                        message: None,
+                    }],
+                    findings: Vec::new(),
+                    rejection_kind: None,
+                    no_further_delegation: Some(true),
+                    read_only: true,
+                    accepted: true,
+                    rejected: false,
+                    status: ReviewStatus::Succeeded,
+                    remaining_risk: "none".to_string(),
+                    next_safe_action: "review".to_string(),
+                });
+                let output_report = serde_json::to_string(&report).expect("serialize report");
+                let sources = ReviewLensRequestSources {
+                    child_transcript: "bounded",
+                    diff: "bounded",
+                    output_report: &output_report,
+                };
+                let coverage = supervisor_review_coverage_requirement(assignment, &report);
+                let requests = plan
+                    .review_lenses
+                    .iter()
+                    .map(|lens| build_review_lens_request(lens, sources).expect("lens request"))
+                    .collect::<Vec<_>>();
+                let verdicts = plan
+                    .review_lenses
+                    .iter()
+                    .zip(&requests)
+                    .map(|(lens, request)| {
+                        ReviewLensVerdict::for_lens(
+                            lens,
+                            request.request_binding.clone(),
+                            ReviewLensVerdictStatus::Accept,
+                            ReviewLensCoverage {
+                                worker_ids: coverage.worker_ids.clone(),
+                                paths: coverage.paths.clone(),
+                            },
+                            vec![(ReviewLensEvidenceKind::ModelReview, "ok".to_string())],
+                        )
+                        .expect("verdict")
+                    })
+                    .collect::<Vec<_>>();
+                report.review_lens_aggregate = Some(
+                    aggregate_review_lenses_against_requests(
+                        &plan.review_lenses,
+                        &requests,
+                        plan.review_aggregation_policy,
+                        coverage,
+                        verdicts,
+                    )
+                    .expect("aggregate"),
+                );
+                report
+            };
+
+        // 1. Entry-count cap preserved across resume: Wave 1 consumed MAX_FIELD_GUIDE_ENTRIES_PER_RUN - 1 entries.
+        let prior_entries: Vec<FieldGuideEntrySuggestion> = (0..MAX_FIELD_GUIDE_ENTRIES_PER_RUN
+            - 1)
+            .map(|idx| FieldGuideEntrySuggestion {
+                finding: format!("prior finding {idx}"),
+                context: format!("ctx-{idx}"),
+            })
+            .collect();
+        let expected_prior_bytes: usize = prior_entries
+            .iter()
+            .map(|s| s.finding.len() + s.context.len())
+            .sum();
+        let wave1_report = make_audited(&plan.assignments[0], prior_entries);
+        let mut restored = RunFieldGuidePropagationState::default();
+        restored.restore_prior_assignment(&plan.assignments[0], &wave1_report)?;
+        assert_eq!(
+            restored.appended_entry_count(),
+            MAX_FIELD_GUIDE_ENTRIES_PER_RUN - 1
+        );
+        assert_eq!(restored.appended_bytes(), expected_prior_bytes);
+
+        // One more entry in Wave 2 fits exactly at the run cap.
+        let wave2_fits = make_audited(
+            &plan.assignments[1],
+            vec![FieldGuideEntrySuggestion {
+                finding: "final allowed".to_string(),
+                context: "ctx-final".to_string(),
+            }],
+        );
+        let (drafts, _, _) = accepted_field_guide_drafts_for_state(
+            &plan,
+            &[wave1_report.clone(), wave2_fits],
+            &restored,
+        )?;
+        assert_eq!(drafts.len(), 1);
+
+        // Two entries in Wave 2 exceed MAX_FIELD_GUIDE_ENTRIES_PER_RUN because Wave 1's count was preserved!
+        let wave2_overflow = make_audited(
+            &plan.assignments[1],
+            vec![
+                FieldGuideEntrySuggestion {
+                    finding: "entry-a".to_string(),
+                    context: "ctx-a".to_string(),
+                },
+                FieldGuideEntrySuggestion {
+                    finding: "entry-b".to_string(),
+                    context: "ctx-b".to_string(),
+                },
+            ],
+        );
+        let err = match accepted_field_guide_drafts_for_state(
+            &plan,
+            &[wave1_report, wave2_overflow],
+            &restored,
+        ) {
+            Err(err) => err,
+            Ok(_) => bail!("resumed wave must enforce preserved run-scoped entry cap"),
+        };
+        assert!(err.to_string().contains("item run bound"));
+
+        // 2. Byte cap preserved across resume (MAX_FIELD_GUIDE_RUN_BYTES = 64 KiB).
+        let heavy_entries: Vec<FieldGuideEntrySuggestion> = (0..16)
+            .map(|idx| FieldGuideEntrySuggestion {
+                finding: "f".repeat(2000),
+                context: format!("c{idx:02}{}", "x".repeat(2000)),
+            })
+            .collect();
+        let heavy_wave1 = make_audited(&plan.assignments[0], heavy_entries);
+        let mut byte_restored = RunFieldGuidePropagationState::default();
+        byte_restored.restore_prior_assignment(&plan.assignments[0], &heavy_wave1)?;
+        assert!(byte_restored.appended_bytes() > 64_000);
+        let wave2_byte_overflow = make_audited(
+            &plan.assignments[1],
+            vec![FieldGuideEntrySuggestion {
+                finding: "y".repeat(2000),
+                context: "z".repeat(2000),
+            }],
+        );
+        let byte_err = match accepted_field_guide_drafts_for_state(
+            &plan,
+            &[heavy_wave1, wave2_byte_overflow],
+            &byte_restored,
+        ) {
+            Err(err) => err,
+            Ok(_) => bail!("resumed wave must enforce preserved run-scoped byte cap"),
+        };
+        assert!(byte_err.to_string().contains("byte run bound"));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn field_guide_propagation_state_retry_refreshes_snapshot_and_updates_digest() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        git2::Repository::init(&repo_path)?;
+
+        let store = FieldGuideStore::open(&repo_path, FieldGuideLimits::default())?;
+        let initial_prompt = SupervisorFieldGuidePrompt::from_store(&store)?;
+        assert_eq!(initial_prompt.entry_count, 0);
+
+        // Attempt 1 uses the initial snapshot without re-reading disk.
+        let attempt_1 = super::assignment_execution::resolve_attempt_field_guide(
+            &repo_path,
+            &[PathBuf::from("crates/mars/src/messaging.rs")],
+            &initial_prompt,
+            1,
+        )?;
+        assert_eq!(attempt_1.prompt_sha256(), initial_prompt.prompt_sha256());
+
+        // While assignment is running attempt 1, a sibling completes and appends a finding.
+        store.append(
+            FieldGuideDraft::new(
+                "Sibling discovered lock ordering in crates/mars/src/messaging.rs",
+                "path:crates/mars/src/messaging.rs",
+            )?,
+            ParentFieldGuideProvenance::new("2026-07-26", "retry-refresh-run")?,
+        )?;
+
+        // Attempt 2 (retry) refreshes from the authenticated store, observes the sibling
+        // finding, and records a new deterministic prompt_sha256.
+        let attempt_2 = super::assignment_execution::resolve_attempt_field_guide(
+            &repo_path,
+            &[PathBuf::from("crates/mars/src/messaging.rs")],
+            &initial_prompt,
+            2,
+        )?;
+        assert_eq!(attempt_2.entry_count, 1);
+        assert_ne!(attempt_2.prompt_sha256(), initial_prompt.prompt_sha256());
+        assert!(attempt_2
+            .section
+            .contains("Sibling discovered lock ordering in crates/mars/src/messaging.rs"));
+
+        let payload_1 =
+            field_guide_injection_payload(SupervisePromptRole::O1ChildOrchestrator, &attempt_1, 1);
+        let payload_2 =
+            field_guide_injection_payload(SupervisePromptRole::O1ChildOrchestrator, &attempt_2, 2);
+        assert_ne!(payload_1["prompt_sha256"], payload_2["prompt_sha256"]);
+        assert_eq!(payload_2["attempt"], json!(2));
+
+        // Path-scoped active prompt helper prioritizes assigned paths cleanly.
+        let mut progress = SchedulerProgress::new(1, 1);
+        progress.install_field_guide(Some(store), initial_prompt.clone());
+        let scoped = progress.active_field_guide_for_paths(
+            &initial_prompt,
+            &[PathBuf::from("crates/mars/src/messaging.rs")],
+        )?;
+        assert_eq!(scoped.prompt_sha256(), attempt_2.prompt_sha256());
+        Ok(())
+    }
+
+    #[test]
+    fn field_guide_propagation_state_retry_helper_preserves_base_when_store_absent() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        git2::Repository::init(&repo_path)?;
+
+        let rendered = format!(
+            "{FIELD_GUIDE_PROMPT_HEADER}\nMARS_FIELD_GUIDE_ENTRY_V1|finding_utf8_hex={}|context_utf8_hex={}|date=2026-07-26|source_run=retry-absent-store",
+            crate::field_guide::encode_utf8_lower_hex("Baseline finding"),
+            crate::field_guide::encode_utf8_lower_hex("path:crates/mars/src/messaging.rs")
+        );
+        let base = SupervisorFieldGuidePrompt::from_rendered(&rendered)?;
+        let retry_prompt = super::assignment_execution::resolve_attempt_field_guide(
+            &repo_path,
+            &[PathBuf::from("crates/mars/src/messaging.rs")],
+            &base,
+            2,
+        )?;
+        assert_eq!(retry_prompt.prompt_sha256(), base.prompt_sha256());
+        let mut progress = SchedulerProgress::new(1, 1);
+        progress.install_field_guide(None, base.clone());
+        let active = progress.active_field_guide_for_paths(
+            &base,
+            &[PathBuf::from("crates/mars/src/messaging.rs")],
+        )?;
+        assert_eq!(active.prompt_sha256(), base.prompt_sha256());
         Ok(())
     }
 }

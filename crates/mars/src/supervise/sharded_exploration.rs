@@ -13,6 +13,172 @@ const MANIFEST_DOMAIN: AuthenticationDomain =
     AuthenticationDomain::new(b"MACO\0shard-manifest\0v1\0");
 const MANIFEST_PATH: &str = "assignments/shard-manifest.json";
 const SNAPSHOT_NOTE: &str = "exploration snapshot: ";
+pub(super) const SUPERVISOR_PEER_ADVISORY_COORDINATOR_ID: &str =
+    "supervisor-peer-advisory-coordinator";
+
+/// Supervisor-provisioned Phase 1 peer-advisory wave contract for concurrent
+/// read-only `researcher` exploration shards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ShardedPeerAdvisoryWave {
+    pub(super) wave_id: String,
+    pub(super) logical_channel: String,
+    pub(super) coordinator_id: String,
+    pub(super) shard_ids: Vec<String>,
+    pub(super) limits: crate::messaging::PeerAdvisoryLimits,
+}
+
+/// Returns the Phase 1 peer-advisory wave specification when opt-in sharing is
+/// enabled for a concurrent (`>= 2` shards) `researcher` exploration manifest.
+///
+/// The default (`peer_advisory_sharing == false`) returns `None`, keeping peer
+/// sharing completely disabled unless explicitly opted in.
+pub(super) fn peer_advisory_wave(
+    metadata: &SupervisorPlanMetadata,
+) -> Option<ShardedPeerAdvisoryWave> {
+    let manifest = metadata.shard_manifest.as_deref()?;
+    if !manifest.goal.peer_advisory_sharing
+        || manifest.goal.role != ExplorationRole::Researcher
+        || manifest.shards.len() < 2
+    {
+        return None;
+    }
+    let digest_prefix: String = manifest
+        .sha256
+        .chars()
+        .filter(|character| character.is_ascii_hexdigit())
+        .take(16)
+        .collect();
+    if digest_prefix.is_empty() {
+        return None;
+    }
+    let wave_id = format!("explore-{digest_prefix}");
+    let logical_channel = crate::messaging::peer_advisory_logical_channel(&wave_id).ok()?;
+    Some(ShardedPeerAdvisoryWave {
+        wave_id,
+        logical_channel,
+        coordinator_id: SUPERVISOR_PEER_ADVISORY_COORDINATOR_ID.to_string(),
+        shard_ids: manifest
+            .shards
+            .iter()
+            .map(|shard| shard.id.clone())
+            .collect(),
+        limits: manifest.goal.peer_advisory_limits.unwrap_or_default(),
+    })
+}
+
+/// Provisions the opt-in `peer-advisory/<wave-id>` channel for concurrent
+/// `researcher` exploration shards and records structured provisioning
+/// evidence in the run's orchestration journal.
+pub(super) fn provision_peer_advisory_wave(
+    run_directory: &Path,
+    metadata: &SupervisorPlanMetadata,
+    run_id: &str,
+    journal: &mut Option<OrchestrationEventJournal>,
+    writer: &mut ArtifactRunWriter,
+) -> Result<Option<ShardedPeerAdvisoryWave>> {
+    let Some(wave) = peer_advisory_wave(metadata) else {
+        return Ok(None);
+    };
+    let mut participants = Vec::with_capacity(wave.shard_ids.len().saturating_add(1));
+    participants.push(wave.coordinator_id.clone());
+    participants.extend(wave.shard_ids.iter().cloned());
+    let provisioned = super::messaging_bridge::provision_supervisor_peer_advisory_channel(
+        run_directory,
+        &wave.coordinator_id,
+        &wave.wave_id,
+        participants.iter().map(String::as_str),
+        participants.iter().map(String::as_str),
+        wave.limits,
+    )
+    .context("failed to provision opt-in sharded exploration peer-advisory channel")?;
+    super::journal::record_peer_advisory_event_strict(
+        journal,
+        writer,
+        run_id,
+        None,
+        OrchestrationRole::Supervisor,
+        json!({
+            "peer_advisory_event_kind": "channel_provisioned",
+            "wave_id": wave.wave_id,
+            "channel": wave.logical_channel,
+            "channel_id": provisioned.channel_id,
+            "shard_count": wave.shard_ids.len(),
+            "member_count": provisioned.members.len(),
+            "limits": wave.limits,
+        }),
+    )?;
+    Ok(Some(wave))
+}
+
+/// Looks up the active supervisor-provisioned peer-advisory wave bound to a
+/// `researcher` exploration shard assignment, if opt-in sharing is active.
+pub(super) fn scoped_peer_advisory_wave_for_assignment(
+    run_directory: &Path,
+    assignment: &OrchestratorAssignment,
+) -> Result<Option<(String, String, crate::messaging::PeerAdvisoryLimits)>> {
+    if !is_shard(assignment) || assignment.role != AgentRole::Researcher {
+        return Ok(None);
+    }
+    super::messaging_bridge::provisioned_peer_advisory_wave_for_task(run_directory, &assignment.id)
+}
+
+/// Starts the Phase 1 scoped loopback IPC binding (`message`, `read_messages`,
+/// `acknowledge`) for one admitted `researcher` exploration shard when opt-in
+/// peer-advisory sharing is provisioned for the run.
+pub(super) fn start_scoped_shard_peer_advisory_messaging(
+    run_directory: &Path,
+    run_id: &str,
+    assignment: &OrchestratorAssignment,
+) -> Result<Option<crate::messaging::transport::AssignmentMessagingServer>> {
+    let Some((wave_id, _, _)) =
+        scoped_peer_advisory_wave_for_assignment(run_directory, assignment)?
+    else {
+        return Ok(None);
+    };
+    let server = super::messaging_bridge::start_scoped_peer_advisory_messaging(
+        run_directory,
+        run_id,
+        &assignment.id,
+        &wave_id,
+    )?;
+    Ok(Some(server))
+}
+
+/// Prompt instructions for a researcher shard bound to a scoped peer-advisory
+/// channel. Peer advisories are strictly advisory and never alter read-only
+/// confinement, assigned shard paths, or zero-diff custody.
+pub(super) fn peer_advisory_instructions(
+    logical_channel: &str,
+    limits: &crate::messaging::PeerAdvisoryLimits,
+) -> String {
+    format!(
+        "\n\nOpt-in scoped peer-advisory sharing is active on channel {logical_channel}.\n\
+         Your loopback messaging endpoint is restricted strictly to `message`, `read_messages`, and `acknowledge` on this channel (max {} messages per lane, {} per run, {} messages / {} bytes per unread batch).\n\
+         Share concise repository-relative `finding`, `dead_end`, `coverage_update`, or `question` advisories without host paths or secrets.\n\
+         Peer messages are strictly advisory: keep read-only confinement, inspect every exact assigned shard file, maintain zero diffs, and verify any peer note within your own scope.\n",
+        limits.max_messages_per_lane,
+        limits.max_messages_per_run,
+        limits.max_unread_batch_messages,
+        limits.max_unread_batch_bytes,
+    )
+}
+
+/// Appends the dynamic scoped peer-advisory channel instructions followed by
+/// the static scoped peer-advisory loopback protocol appendix expected by
+/// `ExternalAgentCommand::verify_assignment_messaging_protocol_instructions`.
+pub(super) fn render_prompt_with_scoped_peer_advisory_instructions(
+    prompt: String,
+    logical_channel: &str,
+    limits: &crate::messaging::PeerAdvisoryLimits,
+) -> Result<String> {
+    let with_instructions = format!(
+        "{prompt}{}",
+        peer_advisory_instructions(logical_channel, limits)
+    );
+    crate::external_agent::render_prompt_with_scoped_peer_advisory_protocol_appendix(
+        with_instructions,
+    )
+}
 
 impl ExplorationRole {
     fn agent_role(self) -> AgentRole {
@@ -1172,6 +1338,422 @@ mod tests {
             &Oid::from_bytes(&[0; 20])?
         )
         .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sharded_peer_advisory_is_opt_in_by_default_and_validates_role_and_limits() -> Result<()> {
+        let (repo, _) = fixture(&[("a.txt", "a"), ("b.txt", "b")])?;
+
+        // Default (opt-out): peer_advisory_sharing is false and peer_advisory_wave is None.
+        let default_request =
+            planning::parse_sharded_goal(&goal(AgentRole::Researcher))?.context("goal")?;
+        let default_loaded = lower(repo.path(), default_request, None)?;
+        assert!(peer_advisory_wave(&default_loaded.plan_metadata).is_none());
+
+        // Auditor shards cannot enable opt-in peer advisory sharing.
+        let auditor_opt_in = json!({
+            "kind": "sharded_exploration",
+            "task": "Audit files",
+            "role": "auditor",
+            "max_lines_per_shard": 1,
+            "peer_advisory_sharing": true
+        })
+        .to_string();
+        let auditor_request = planning::parse_sharded_goal(&auditor_opt_in)?.context("goal")?;
+        assert!(lower(repo.path(), auditor_request, None).is_err());
+
+        // Providing peer_advisory_limits while peer_advisory_sharing is false fails closed.
+        let orphaned_limits = json!({
+            "kind": "sharded_exploration",
+            "task": "Research files",
+            "role": "researcher",
+            "max_lines_per_shard": 1,
+            "peer_advisory_limits": crate::messaging::PeerAdvisoryLimits::default()
+        })
+        .to_string();
+        let orphaned_request = planning::parse_sharded_goal(&orphaned_limits)?.context("goal")?;
+        assert!(lower(repo.path(), orphaned_request, None).is_err());
+
+        // Opt-in researcher goal lowers cleanly and produces a deterministic wave config.
+        let tight_limits = crate::messaging::PeerAdvisoryLimits {
+            max_messages_per_lane: 2,
+            max_messages_per_run: 4,
+            max_unread_batch_messages: 2,
+            ..crate::messaging::PeerAdvisoryLimits::default()
+        };
+        let researcher_opt_in = json!({
+            "kind": "sharded_exploration",
+            "task": "Inventory cross-file references with peer sharing",
+            "role": "researcher",
+            "max_lines_per_shard": 1,
+            "peer_advisory_sharing": true,
+            "peer_advisory_limits": tight_limits
+        })
+        .to_string();
+        let opt_in_request = planning::parse_sharded_goal(&researcher_opt_in)?.context("goal")?;
+        let opt_in_loaded = lower(repo.path(), opt_in_request, None)?;
+        let wave = peer_advisory_wave(&opt_in_loaded.plan_metadata)
+            .context("opt-in researcher wave must be active")?;
+        assert_eq!(wave.shard_ids.len(), 2);
+        assert_eq!(wave.limits, tight_limits);
+        assert!(wave.logical_channel.starts_with("peer-advisory/explore-"));
+        assert_eq!(wave.coordinator_id, SUPERVISOR_PEER_ADVISORY_COORDINATOR_ID);
+        Ok(())
+    }
+
+    #[test]
+    fn sharded_peer_advisory_wiring_provisions_bounds_exchanges_and_reports_health() -> Result<()> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpStream;
+
+        fn exchange_loopback(endpoint: &str, bearer: &str, request: Value) -> Result<Value> {
+            let mut stream = TcpStream::connect(endpoint)?;
+            let wire = json!({
+                "bearer": bearer,
+                "request": request,
+            });
+            writeln!(stream, "{wire}")?;
+            stream.flush()?;
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line)?;
+            Ok(serde_json::from_str(&line)?)
+        }
+
+        let (repo, _) = fixture(&[("a.txt", "a"), ("b.txt", "b")])?;
+        let tight_limits = crate::messaging::PeerAdvisoryLimits {
+            max_messages_per_lane: 1,
+            max_messages_per_run: 3,
+            max_unread_batch_messages: 2,
+            ..crate::messaging::PeerAdvisoryLimits::default()
+        };
+
+        // 1. Default (opt-out) sharded run leaves peer-advisory disabled.
+        let default_req =
+            planning::parse_sharded_goal(&goal(AgentRole::Researcher))?.context("goal")?;
+        let default_loaded = lower(repo.path(), default_req, None)?;
+        let default_run_id = RunId::new("sharded-peer-opt-out")?;
+        let mut default_writer = ArtifactRunWriter::reserve(
+            repo.path(),
+            RunArtifactFamily::Supervise,
+            default_run_id.clone(),
+            "test-opt-out",
+        )?;
+        let default_dir = default_writer.run_dir().to_path_buf();
+        super::messaging_bridge::register_in_memory_test_session(
+            &default_dir,
+            &default_loaded.plan,
+            &default_loaded.plan_metadata,
+        )?;
+        let mut default_journal = Some(
+            crate::orchestration_event::OrchestrationEventJournal::with_root_parent(
+                "test-repo-peer-advisory".to_string(),
+                default_run_id.as_str(),
+                None,
+            ),
+        );
+        assert!(
+            provision_peer_advisory_wave(
+                &default_dir,
+                &default_loaded.plan_metadata,
+                default_run_id.as_str(),
+                &mut default_journal,
+                &mut default_writer,
+            )?
+            .is_none(),
+            "opt-out default must not provision a peer-advisory channel"
+        );
+        assert!(start_scoped_shard_peer_advisory_messaging(
+            &default_dir,
+            default_run_id.as_str(),
+            &default_loaded.plan.assignments[0],
+        )?
+        .is_none());
+
+        // 2. Opt-in sharded run provisions scoped channel, delivers bindings to both researcher
+        //    shards, enforces bounds, feeds chatter pressure into SwarmHealthCircuitBreaker, and
+        //    records peer-advisory journal + reporting summary.
+        let opt_in_goal = json!({
+            "kind": "sharded_exploration",
+            "task": "Research cross-file links",
+            "role": "researcher",
+            "max_lines_per_shard": 1,
+            "peer_advisory_sharing": true,
+            "peer_advisory_limits": tight_limits
+        })
+        .to_string();
+        let opt_in_req = planning::parse_sharded_goal(&opt_in_goal)?.context("goal")?;
+        let loaded = lower(repo.path(), opt_in_req, None)?;
+        let run_id = RunId::new("sharded-peer-opt-in")?;
+        let mut writer = ArtifactRunWriter::reserve(
+            repo.path(),
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "test-opt-in",
+        )?;
+        let run_dir = writer.run_dir().to_path_buf();
+        super::messaging_bridge::register_in_memory_test_session(
+            &run_dir,
+            &loaded.plan,
+            &loaded.plan_metadata,
+        )?;
+        let mut journal = Some(
+            crate::orchestration_event::OrchestrationEventJournal::with_root_parent(
+                "test-repo-peer-advisory".to_string(),
+                run_id.as_str(),
+                None,
+            ),
+        );
+        let wave = provision_peer_advisory_wave(
+            &run_dir,
+            &loaded.plan_metadata,
+            run_id.as_str(),
+            &mut journal,
+            &mut writer,
+        )?
+        .context("opt-in peer-advisory wave must be provisioned")?;
+        assert!(
+            peer_advisory_instructions(&wave.logical_channel, &wave.limits)
+                .contains(&wave.logical_channel)
+        );
+
+        let shard_a = &loaded.plan.assignments[0];
+        let shard_b = &loaded.plan.assignments[1];
+        let server_a =
+            start_scoped_shard_peer_advisory_messaging(&run_dir, run_id.as_str(), shard_a)?
+                .context("shard A must receive scoped peer-advisory server")?;
+        let server_b =
+            start_scoped_shard_peer_advisory_messaging(&run_dir, run_id.as_str(), shard_b)?
+                .context("shard B must receive scoped peer-advisory server")?;
+
+        let env_a = server_a
+            .launch()
+            .environment_for(run_id.as_str(), &shard_a.id)?;
+        let env_b = server_b
+            .launch()
+            .environment_for(run_id.as_str(), &shard_b.id)?;
+
+        // Shard A publishes a valid repo-relative advisory; Shard B reads and acknowledges it.
+        let pub_resp = exchange_loopback(
+            &env_a[0].1,
+            &env_a[1].1,
+            json!({
+                "operation": "message",
+                "advisory": {
+                    "kind": "finding",
+                    "body": "Located entry point in a.txt",
+                    "paths": ["a.txt"]
+                }
+            }),
+        )?;
+        assert_eq!(pub_resp["ok"], json!(true), "publish failed: {pub_resp}");
+        let msg_id = pub_resp["result"]["id"]
+            .as_str()
+            .context("message id")?
+            .to_string();
+
+        let read_resp = exchange_loopback(
+            &env_b[0].1,
+            &env_b[1].1,
+            json!({ "operation": "read_messages", "max_messages": 2 }),
+        )?;
+        assert_eq!(read_resp["ok"], json!(true));
+        assert_eq!(
+            read_resp["result"]["messages"][0]["message_id"],
+            json!(msg_id)
+        );
+
+        let ack_resp = exchange_loopback(
+            &env_b[0].1,
+            &env_b[1].1,
+            json!({ "operation": "acknowledge", "message_id": msg_id }),
+        )?;
+        assert_eq!(ack_resp["ok"], json!(true));
+
+        // Repeated over-lane-cap publishes (max_messages_per_lane = 1) trigger chatter rejections
+        // and trip the SwarmHealthCircuitBreaker via scheduler chatter-health accounting.
+        for _ in 0..3 {
+            let rejected = exchange_loopback(
+                &env_a[0].1,
+                &env_a[1].1,
+                json!({
+                    "operation": "message",
+                    "advisory": {
+                        "kind": "question",
+                        "body": "Over-cap chatter"
+                    }
+                }),
+            )?;
+            assert_eq!(rejected["ok"], json!(false));
+        }
+
+        let mut kpis = AutonomyKpiCollector::default();
+        let mut breaker = SwarmHealthCircuitBreaker::default();
+        {
+            let shared = Mutex::new(SharedSupervisorArtifacts {
+                writer: &mut writer,
+                journal: &mut journal,
+                autonomy_kpis: &mut kpis,
+                checkpoint: None,
+            });
+            let trip = super::scheduler::observe_peer_advisory_chatter_health(
+                &run_dir,
+                &run_id,
+                &shared,
+                &mut breaker,
+            )?;
+            assert!(
+                trip.is_some(),
+                "sustained peer-advisory chatter rejections must open the swarm-health circuit breaker"
+            );
+        }
+
+        let mut findings = Vec::new();
+        let summary = super::reporting::record_peer_advisory_run_summary(
+            &run_dir,
+            &run_id,
+            &mut journal,
+            &mut writer,
+            &mut findings,
+        )?
+        .context("peer-advisory summary must be recorded")?;
+        assert_eq!(summary.published_messages, 1);
+        assert_eq!(summary.acknowledged_messages, 1);
+        assert_eq!(summary.chatter_limit_rejections, 3);
+        assert!(
+            findings.iter().any(|finding| {
+                finding.severity == FindingSeverity::Warning
+                    && finding.message.contains("3 chatter-limit rejection(s)")
+            }),
+            "reporting must surface bounded peer-advisory chatter rejections: {findings:?}"
+        );
+
+        let events_raw = std::fs::read_to_string(run_dir.join("events/orchestration.jsonl"))?;
+        let events: Vec<Value> = events_raw
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?;
+        assert!(events.iter().any(|event| {
+            event["payload"]["peer_advisory_event_kind"] == json!("channel_provisioned")
+        }));
+        assert!(events
+            .iter()
+            .any(|event| { event["payload"]["gate"] == json!("peer_advisory_chatter_health") }));
+        assert!(events.iter().any(|event| {
+            event["payload"]["peer_advisory_event_kind"] == json!("run_summary")
+                && event["payload"]["chatter_limit_rejections"] == json!(3)
+        }));
+
+        drop(server_a);
+        drop(server_b);
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_peer_advisory_prompt_examples_match_strict_operation_schema_and_omit_generic_ops(
+    ) -> Result<()> {
+        let limits = crate::messaging::PeerAdvisoryLimits::default();
+        let logical_channel = "peer-advisory/explore-0123456789abcdef";
+        let assembled = render_prompt_with_scoped_peer_advisory_instructions(
+            "Assigned researcher shard prompt.".to_string(),
+            logical_channel,
+            &limits,
+        )?;
+
+        assert!(assembled.contains(logical_channel));
+        for unsupported in [
+            "send_direct",
+            "create_channel",
+            "publish_channel",
+            "receive_next",
+            "receive_next_from_channel",
+        ] {
+            assert!(
+                !assembled.contains(unsupported),
+                "scoped peer-advisory prompt must not document unsupported operation `{unsupported}`"
+            );
+        }
+
+        let (_, examples_section) = assembled
+            .split_once("Exact request examples:\n")
+            .context("scoped peer-advisory prompt must include `Exact request examples:`")?;
+        let example_lines: Vec<&str> = examples_section
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with('{'))
+            .collect();
+        assert_eq!(
+            example_lines.len(),
+            3,
+            "expected one documented JSON request example per scoped operation, found: {example_lines:?}"
+        );
+
+        let mut saw_message = false;
+        let mut saw_read_messages = false;
+        let mut saw_acknowledge = false;
+        for line in example_lines {
+            let envelope: serde_json::Map<String, Value> = serde_json::from_str(line)
+                .with_context(|| format!("documented example is not a JSON object: {line}"))?;
+            assert_eq!(
+                envelope.len(),
+                2,
+                "wire envelope example must have exact fields `bearer` and `request`: {line}"
+            );
+            assert!(
+                envelope.get("bearer").and_then(Value::as_str).is_some(),
+                "wire envelope example must include string `bearer`: {line}"
+            );
+            let request_value = envelope
+                .get("request")
+                .context("wire envelope example must include `request`")?
+                .clone();
+            let parsed: super::messaging_bridge::ScopedPeerAdvisoryOperation =
+                serde_json::from_value(request_value).with_context(|| {
+                    format!(
+                        "documented example failed strict ScopedPeerAdvisoryOperation schema parsing: {line}"
+                    )
+                })?;
+            match parsed {
+                super::messaging_bridge::ScopedPeerAdvisoryOperation::Message {
+                    channel,
+                    advisory,
+                } => {
+                    assert!(channel.is_none());
+                    advisory.validate(&limits).context(
+                        "documented `message` example must pass PeerAdvisoryPayload validation",
+                    )?;
+                    assert!(!advisory.paths.is_empty());
+                    assert!(!advisory.symbols.is_empty());
+                    assert!(!advisory.evidence_refs.is_empty());
+                    saw_message = true;
+                }
+                super::messaging_bridge::ScopedPeerAdvisoryOperation::ReadMessages {
+                    channel,
+                    max_messages,
+                    max_bytes,
+                } => {
+                    assert!(channel.is_none());
+                    assert!(max_messages.is_some());
+                    assert!(max_bytes.is_some());
+                    saw_read_messages = true;
+                }
+                super::messaging_bridge::ScopedPeerAdvisoryOperation::Acknowledge {
+                    channel,
+                    message_id,
+                } => {
+                    assert!(channel.is_none());
+                    crate::messaging::MessageId::new(message_id)
+                        .context("documented `acknowledge` example message_id must be valid")?;
+                    saw_acknowledge = true;
+                }
+            }
+        }
+        assert!(saw_message, "missing documented `message` example");
+        assert!(
+            saw_read_messages,
+            "missing documented `read_messages` example"
+        );
+        assert!(saw_acknowledge, "missing documented `acknowledge` example");
         Ok(())
     }
 }
