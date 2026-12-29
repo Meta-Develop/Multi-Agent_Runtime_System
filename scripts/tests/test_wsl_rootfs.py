@@ -27,10 +27,14 @@ enabled=true
 options="metadata,umask=077"
 """
 DROP = "etc/systemd/system/user@.service.d/delegate.conf"
-PASSWD = b"root:!:0:0:root:/root:/bin/bash\nmars:!:1000:1000:MARS:/home/mars:/bin/bash\n"
+PASSWD = b"root:!:0:0:root:/root:/bin/bash\nmessagebus:!:81:81:Message bus:/:/bin/false\nmars:!:1000:1000:MARS:/home/mars:/bin/bash\n"
+GROUP = b"root:x:0:\nmessagebus:x:81:\nmars:x:1000:\n"
+OS_RELEASE = b'NAME="MARS WSL Rootfs"\nID=mars-wsl\n'
+NSSWITCH = b"passwd: files\ngroup: files\nhosts: files dns\n"
 SERVICE = b"[Service]\nDelegate=cpu cpuset io memory pids\n"
 META = dict(schema_version=1, package_version="1", source_revision="a" * 40,
-            source_state="clean", arch="x86_64", licenses=["MIT"])
+            source_state="clean", arch="x86_64", default_user="mars",
+            default_uid=1000, default_gid=1000, licenses=["MIT"])
 
 
 class RootfsTests(unittest.TestCase):
@@ -42,17 +46,22 @@ class RootfsTests(unittest.TestCase):
         self.receipt = self.directory / "receipt.json"
 
     def build(self, config=CONF, service=SERVICE, binary=b"mars", extra=(),
-              passwd=PASSWD, binary_path="usr/bin/mars", binary_mode=0o755,
-              binary_uid=0, binary_gid=0, files=()):
+              passwd=PASSWD, group=GROUP, binary_path="usr/bin/mars", binary_mode=0o755,
+              binary_uid=0, binary_gid=0, files=(), file_attrs=None):
+        file_attrs = file_attrs or {}
         raw = io.BytesIO()
         with tarfile.open(fileobj=raw, mode="w") as tar:
             for name, data in [("etc/wsl.conf", config), ("etc/passwd", passwd),
-                               (DROP, service), (binary_path, binary), *files]:
+                               ("etc/group", group), (DROP, service),
+                               (binary_path, binary), *files]:
                 if data is not None:
                     item = tarfile.TarInfo(name)
                     item.size = len(data)
                     if name == binary_path:
                         item.mode, item.uid, item.gid = binary_mode, binary_uid, binary_gid
+                    if name in file_attrs:
+                        for attr, value in file_attrs[name].items():
+                            setattr(item, attr, value)
                     tar.addfile(item, io.BytesIO(data))
             for item in extra:
                 tar.addfile(item)
@@ -105,19 +114,38 @@ class RootfsTests(unittest.TestCase):
                 self.verify()
 
     def test_default_account(self):
+        # Pinned user must be mars (uid 1000, gid 1000), never another user or gid 0.
         self.build(config=CONF.replace(b"default=mars", b"default=guest"),
-                   passwd=PASSWD.replace(b"mars:!:1000", b"guest:!:1200"))
-        self.verify()
+                   passwd=PASSWD.replace(b"mars:!:1000:1000", b"guest:!:1200:1200"),
+                   group=GROUP.replace(b"mars:x:1000:", b"guest:x:1200:"))
+        with self.assertRaisesRegex(ValueError, "default user"):
+            self.verify()
+
         for passwd in [None, b"", PASSWD.replace(b"mars:", b"other:"),
                        PASSWD + b"mars:!:0:0:alias:/root:/bin/bash\n",
-                       PASSWD.replace(b"1000:", b"0:", 1),
-                       PASSWD.replace(b"1000:", b"000:", 1),
+                       PASSWD.replace(b"1000:1000", b"0:1000", 1),
+                       PASSWD.replace(b"1000:1000", b"000:1000", 1),
+                       PASSWD.replace(b"1000:1000", b"1000:0", 1),
+                       PASSWD.replace(b"1000:1000", b"1001:1000", 1),
+                       PASSWD.replace(b"1000:1000", b"1000:1001", 1),
                        PASSWD.replace(b"1000:", b"4294967296:", 1),
                        PASSWD.replace(b"1000:MARS", b"invalid:MARS"),
                        PASSWD.replace(b"1000:", b"invalid:", 1)]:
             with self.subTest(passwd=passwd), self.assertRaisesRegex(ValueError, "passwd|account"):
                 self.build(passwd=passwd)
                 self.verify()
+
+        for group in [None, b"", GROUP.replace(b"mars:x:1000:", b""),
+                      GROUP.replace(b"mars:x:1000:", b"mars:x:0:"),
+                      GROUP.replace(b"mars:x:1000:", b"mars:x:1001:"),
+                      GROUP + b"mars:x:1000:\n",
+                      GROUP.replace(b"root:x:0:", b"root:x:0:mars"),
+                      GROUP.replace(b"mars:x:1000:", b" mars:x:1000:"),
+                      b"bad-line\n"]:
+            with self.subTest(group=group), self.assertRaisesRegex(ValueError, "group|GID 0"):
+                self.build(group=group)
+                self.verify()
+
         self.build(config=CONF.replace(b"default=mars", b"default=alias"),
                    passwd=PASSWD + b"alias:!:0:0:alias:/root:/bin/bash\n")
         self.cli(False)
@@ -163,9 +191,23 @@ class RootfsTests(unittest.TestCase):
 
     def test_dropin_search_paths(self):
         disabled = b"[Service]\nDelegate=no\n"
-        for root in ("run", "usr/lib", "lib"):
-            with self.subTest(root=root):
-                path = DROP.replace("etc/", root + "/")
+        # Lower-priority paths than etc/systemd/system: same-name delegate.conf is
+        # shadowed by etc/systemd/system, early is overridden, late disables.
+        for root in (
+            "nix/var/nix/profiles/default/lib/systemd/system",
+            "etc/systemd/system.attached",
+            "run/systemd/system.control",
+            "run/systemd/system",
+            "run/systemd/system.attached",
+            "run/systemd/generator",
+            "nix/store/00000000000000000000000000000000-systemd-260.1/lib/systemd/system",
+            "usr/local/lib/systemd/system",
+            "usr/lib/systemd/system",
+            "lib/systemd/system",
+            "run/systemd/generator.late",
+        ):
+            with self.subTest(lower_root=root):
+                path = f"{root}/user@.service.d/delegate.conf"
                 self.build(files=[(path, disabled)])
                 self.verify()
                 self.build(files=[(path.replace("delegate", "10-early"), disabled)])
@@ -173,6 +215,39 @@ class RootfsTests(unittest.TestCase):
                 self.build(files=[(path.replace("delegate", "zz-late"), disabled)])
                 with self.assertRaisesRegex(ValueError, "disabled"):
                     self.verify()
+
+        # Higher-priority paths than etc/systemd/system: same-name delegate.conf
+        # shadows etc/systemd/system/user@.service.d/delegate.conf and must fail.
+        for root in (
+            "etc/systemd/system.control",
+            "nix/store/00000000000000000000000000000000-systemd-260.1/etc/systemd/system",
+        ):
+            with self.subTest(higher_root=root):
+                path = f"{root}/user@.service.d/delegate.conf"
+                self.build(files=[(path, disabled)])
+                with self.assertRaisesRegex(ValueError, "disabled"):
+                    self.verify()
+                self.build(files=[(path.replace("delegate", "zz-late"), disabled)])
+                with self.assertRaisesRegex(ValueError, "disabled"):
+                    self.verify()
+
+        # A decoy nix/store/*/etc/systemd/system drop-in cannot rescue a disabled
+        # etc/systemd/system/user@.service.d/delegate.conf.
+        decoy = "nix/store/11111111111111111111111111111111-decoy/etc/systemd/system/user@.service.d/delegate.conf"
+        self.build(service=disabled, files=[(decoy, SERVICE)])
+        with self.assertRaisesRegex(ValueError, "disabled"):
+            self.verify()
+
+        # Symlinked nix/var/nix/profiles/default/lib/systemd/system -> example/systemd/system
+        # must also be traversed so hidden overrides inside example units are caught.
+        store_example = "nix/store/00000000000000000000000000000000-systemd-260.1/example/systemd/system"
+        self.build(
+            files=[(f"{store_example}/user@.service.d/zz-late.conf", disabled)],
+            extra=[self.link("nix/var/nix/profiles/default/lib/systemd/system",
+                             f"../../../../../../../{store_example}")],
+        )
+        with self.assertRaisesRegex(ValueError, "disabled"):
+            self.verify()
 
     def test_dropin_directory_alias(self):
         self.build(files=[("vendor/zz-late.conf", b"[Service]\nDelegate=no\n")],
@@ -255,23 +330,79 @@ class RootfsTests(unittest.TestCase):
             with self.subTest(mode=mode, uid=uid, gid=gid):
                 self.build(binary_mode=mode, binary_uid=uid, binary_gid=gid)
                 self.verify()
-        self.build(config=CONF.replace(b"default=mars", b"default=guest"),
-                   passwd=PASSWD.replace(b"mars:!:1000", b"guest:!:1200"),
-                   binary_mode=0o700, binary_uid=1200)
-        self.verify()
 
     def test_linked_executable_permissions(self):
         link = self.link("usr/bin/mars", "../../nix/store/pkg/bin/mars")
-        group = b"tools:x:42:other,mars\n"
-        for mode, groups in [(0o700, group), (0o701, group), (0o750, b"#" + group)]:
+        extra_group = b"tools:x:42:other,mars\n"
+        for mode, groups in [(0o700, GROUP + extra_group), (0o701, GROUP + extra_group),
+                             (0o750, GROUP + b"#" + extra_group)]:
             with self.subTest(mode=mode, groups=groups), self.assertRaisesRegex(
                     ValueError, "executable"):
                 self.build(binary_path="nix/store/pkg/bin/mars", binary_mode=mode,
-                           binary_gid=42, files=[("etc/group", groups)], extra=[link])
+                           binary_gid=42, group=groups, extra=[link])
                 self.verify()
         self.build(binary_path="nix/store/pkg/bin/mars", binary_mode=0o750,
-                   binary_gid=42, files=[("etc/group", group)], extra=[link])
+                   binary_gid=42, group=GROUP + extra_group, extra=[link])
         self.verify()
+
+    def test_critical_file_and_dir_ownership_and_modes(self):
+        # Valid root:root 0644/0755 files and dirs pass.
+        dirs = []
+        for path in ("etc", "etc/systemd", "etc/systemd/system",
+                     "etc/systemd/system/user@.service.d"):
+            item = tarfile.TarInfo(path)
+            item.type, item.mode, item.uid, item.gid = tarfile.DIRTYPE, 0o755, 0, 0
+            dirs.append(item)
+        self.build(files=[("etc/os-release", OS_RELEASE), ("etc/nsswitch.conf", NSSWITCH)],
+                   extra=dirs)
+        self.verify()
+
+        # Tampered owner or group/world-writable mode on critical files fails closed.
+        for target in ("etc/passwd", "etc/group", "etc/wsl.conf", DROP,
+                       "etc/os-release", "etc/nsswitch.conf"):
+            extra_files = ([("etc/os-release", OS_RELEASE), ("etc/nsswitch.conf", NSSWITCH)]
+                           if target in ("etc/os-release", "etc/nsswitch.conf") else [])
+            for attrs, pattern in [
+                ({"uid": 1000}, "ownership"),
+                ({"gid": 1000}, "ownership"),
+                ({"mode": 0o664}, "writable"),
+                ({"mode": 0o646}, "writable"),
+                ({"mode": 0o666}, "writable"),
+            ]:
+                with self.subTest(file=target, attrs=attrs), self.assertRaisesRegex(
+                        ValueError, pattern):
+                    self.build(files=extra_files, file_attrs={target: attrs})
+                    self.verify()
+
+        # Tampered owner or group/world-writable mode on critical parent dirs fails closed.
+        for parent in ("etc", "etc/systemd", "etc/systemd/system",
+                       "etc/systemd/system/user@.service.d",
+                       "etc/systemd/system.control", "etc/systemd/system.attached"):
+            for attrs, pattern in [
+                ({"uid": 1000}, "ownership"),
+                ({"gid": 1000}, "ownership"),
+                ({"mode": 0o775}, "writable"),
+                ({"mode": 0o757}, "writable"),
+                ({"mode": 0o777}, "writable"),
+            ]:
+                directory = tarfile.TarInfo(parent)
+                directory.type, directory.mode, directory.uid, directory.gid = (
+                    tarfile.DIRTYPE, 0o755, 0, 0
+                )
+                for key, value in attrs.items():
+                    setattr(directory, key, value)
+                with self.subTest(dir=parent, attrs=attrs), self.assertRaisesRegex(
+                        ValueError, pattern):
+                    self.build(extra=[directory])
+                    self.verify()
+
+        # Tampered winning drop-in file fails closed.
+        late = DROP.replace("delegate.conf", "zz-extra.conf")
+        for attrs, pattern in [({"uid": 1000}, "ownership"), ({"mode": 0o664}, "writable")]:
+            with self.subTest(dropin=late, attrs=attrs), self.assertRaisesRegex(
+                    ValueError, pattern):
+                self.build(files=[(late, SERVICE)], file_attrs={late: attrs})
+                self.verify()
 
     def test_directory_permissions(self):
         for path in [".", "usr", "usr/bin", "nix/store", "nix/store/private"]:
@@ -305,7 +436,11 @@ class RootfsTests(unittest.TestCase):
         for key, value in [("archive_sha256", "0" * 64), ("wsl_conf_sha256", "0" * 64),
                            ("schema_version", True), ("licenses", []), ("archive_bytes", 1),
                            ("uncompressed_bytes", 1), ("archive_bytes", 5368709120),
-                           ("uncompressed_bytes", 5368709120)]:
+                           ("uncompressed_bytes", 5368709120),
+                           ("default_user", "guest"), ("default_user", "root"),
+                           ("default_user", None), ("default_uid", 0), ("default_uid", 1001),
+                           ("default_uid", True), ("default_gid", 0), ("default_gid", 1001),
+                           ("default_gid", True)]:
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 self.receipt.write_text(json.dumps({**self.record, key: value}))
                 self.verify()
@@ -328,11 +463,13 @@ class RootfsTests(unittest.TestCase):
         metadata.write_text(json.dumps(META))
         root = self.directory / "root"
         for path, data in [("etc/wsl.conf", CONF), ("etc/passwd", PASSWD),
+                           ("etc/group", GROUP), ("etc/os-release", OS_RELEASE),
+                           ("etc/nsswitch.conf", NSSWITCH),
                            (DROP, SERVICE), ("nix/store/pkg/bin/mars", b"x")]:
             file = root / path
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(data)
-        file.chmod(0o755)
+            file.chmod(0o755 if path.endswith("/mars") else 0o644)
         (root / "usr/bin").mkdir(parents=True)
         (root / "home/mars").mkdir(parents=True)
         # Mirror the derivation's creation modes regardless of the test runner's umask.
@@ -352,6 +489,10 @@ class RootfsTests(unittest.TestCase):
         self.assertEqual(first, self.receipt.read_bytes())
         with tarfile.open(self.archive) as tar:
             self.assertEqual(tar.getmember("home/mars").uid, 1000)
+            for name in ("etc/passwd", "etc/group", "etc/os-release", "etc/nsswitch.conf",
+                         "etc/wsl.conf", DROP):
+                member = tar.getmember(name)
+                self.assertEqual((member.uid, member.gid, member.mode & 0o777), (0, 0, 0o644))
 
 
 if __name__ == "__main__":

@@ -363,6 +363,10 @@
             flakeLockPath = ./flake.lock;
             cargoLockPath = ./Cargo.lock;
           };
+          wsl-rootfs = import ./packaging/wsl-rootfs/image.nix {
+            inherit pkgs lib marsSourceIdentity;
+            marsPackage = mars;
+          };
         });
 
       apps = forEachSystem (system: rec {

@@ -14,16 +14,70 @@ import zlib
 
 LIMIT = 5368709120
 CHUNK = 1024 * 1024
-UNIT_PATHS = ("etc/systemd/system", "run/systemd/system",
-              "usr/lib/systemd/system", "lib/systemd/system")
+EXPECTED_USER = "mars"
+EXPECTED_UID = 1000
+EXPECTED_GID = 1000
+# Precedence matches nixpkgs systemd 260.1 path-lookup.c, plus legacy FHS paths.
+SYSTEM_UNIT_PATHS_HIGH = (
+    "etc/systemd/system.control",
+)
+SYSTEM_UNIT_PATHS_MID = (
+    "etc/systemd/system",
+    "nix/var/nix/profiles/default/lib/systemd/system",
+    "etc/systemd/system.attached",
+    "run/systemd/system.control",
+    "run/systemd/system",
+    "run/systemd/system.attached",
+    "run/systemd/generator",
+)
+SYSTEM_UNIT_PATHS_LOW = (
+    "usr/local/lib/systemd/system",
+    "usr/lib/systemd/system",
+    "lib/systemd/system",
+    "run/systemd/generator.late",
+)
 CONFIG = "etc/wsl.conf"
 PASSWD = "etc/passwd"
 GROUP = "etc/group"
+DELEGATE_CONF = "etc/systemd/system/user@.service.d/delegate.conf"
+OPTIONAL_ROOT_FILES = ("etc/os-release", "etc/nsswitch.conf", "etc/pam.d/systemd-user")
+CRITICAL_DIRS = (
+    "etc",
+    "etc/systemd",
+    "etc/systemd/system",
+    "etc/systemd/system.control",
+    "etc/systemd/system.attached",
+    "etc/systemd/system/user@.service.d",
+    f"etc/systemd/system/user@{EXPECTED_UID}.service.d",
+    "etc/systemd/system/service.d",
+)
 
 
 def check(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def verify_root_safe_item(item, label, *, require_gid_zero=True):
+    check(item.uid == 0 and (not require_gid_zero or item.gid == 0),
+          f"non-root ownership on {label}")
+    check((item.mode & 0o022) == 0,
+          f"group/world-writable permissions on {label}")
+
+
+def verify_root_owned_path(path, entries):
+    item = entries.get(path)
+    check(item is not None, f"missing {path}")
+    verify_root_safe_item(item, path)
+    if "" in entries:
+        verify_root_safe_item(entries[""], ".", require_gid_zero=False)
+    parent_parts = path.split("/")[:-1]
+    for i in range(1, len(parent_parts) + 1):
+        parent = "/".join(parent_parts[:i])
+        parent_item = entries.get(parent)
+        if parent_item is not None:
+            check(parent_item.isdir(), f"non-directory parent: {parent}")
+            verify_root_safe_item(parent_item, parent)
 
 
 def regular(path, limit):
@@ -55,6 +109,7 @@ def account_id(value):
 
 
 def verify_account(user, passwd, group):
+    check(user == EXPECTED_USER, f"unexpected default user: {user}")
     check(passwd and b"\0" not in passwd, "missing or invalid etc/passwd")
     accounts = [line.split(":") for line in passwd.decode("utf-8").split("\n")
                 if line.lstrip().startswith(user + ":")]
@@ -63,16 +118,28 @@ def verify_account(user, passwd, group):
     check(len(fields) == 7 and fields[0] == user, "invalid default account")
     uid, gid = map(account_id, fields[2:4])
     check(uid != 0, "default account has UID 0")
+    check(gid != 0, "default account has GID 0")
+    check(uid == EXPECTED_UID, f"unexpected default account UID: {uid}")
+    check(gid == EXPECTED_GID, f"unexpected default account GID: {gid}")
     groups = {gid}
-    check(b"\0" not in group, "invalid etc/group")
+    check(group and b"\0" not in group, "missing or invalid etc/group")
+    primary_groups = []
     for line in group.decode("utf-8").split("\n"):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        fields = line.split(":")
-        check(len(fields) == 4 and fields[0], "invalid etc/group")
-        if user in fields[3].split(","):
-            groups.add(account_id(fields[2]))
-    return uid, groups
+        gfields = line.split(":")
+        check(len(gfields) == 4 and gfields[0], "invalid etc/group")
+        entry_gid = account_id(gfields[2])
+        if gfields[0].lstrip() == user:
+            check(gfields[0] == user, "invalid etc/group")
+            primary_groups.append(entry_gid)
+        members = [member for member in gfields[3].split(",") if member]
+        if user in members:
+            groups.add(entry_gid)
+    check(len(primary_groups) == 1 and primary_groups[0] == EXPECTED_GID,
+          "missing or invalid default group in etc/group")
+    check(0 not in groups, "default account has GID 0")
+    return user, uid, gid, groups
 
 
 def verify_config(data, passwd, group):
@@ -81,6 +148,7 @@ def verify_config(data, passwd, group):
     user = cfg["user"]["default"]
     check(re.fullmatch(r"[a-z_][a-z0-9_-]*", user) and user != "root",
           "non-root default user required")
+    check(user == EXPECTED_USER, f"unexpected default user: {user}")
     mount = cfg["automount"]
     check(mount["enabled"] == "true", "automount required")
     options = mount["options"]
@@ -118,12 +186,10 @@ def delegate_values(data):
             yield value.lstrip(" \t")
 
 
-def verify_delegation(entries, links, parents, uid, stream):
-    # Resolve directories after the full scan, since aliases can follow their targets.
-    archive_dirs = parents.union(name for name, item in entries.items() if item.isdir())
+def _evaluate_delegation(unit_roots, entries, links, archive_dirs, uid, stream, cache):
     directories = {}
     for units in ((f"user@{uid}.service", "user@.service"), ("service",)):
-        for root in UNIT_PATHS:
+        for root in unit_roots:
             for unit in units:
                 directory = resolve(f"{root}/{unit}.d", links, archive_dirs)
                 # An unreachable alias cannot shadow files in a lower-priority path.
@@ -135,25 +201,32 @@ def verify_delegation(entries, links, parents, uid, stream):
         if directory not in directories or name.startswith(".") or not name.endswith(".conf"):
             continue
         _, candidates = directories[directory]
-        candidates[name] = item
+        candidates[name] = (path, item)
 
     selected = {}
     for unit, candidates in directories.values():
-        for name, item in candidates.items():
-            selected.setdefault(name, (unit, item))
+        for name, (path, item) in candidates.items():
+            selected.setdefault(name, (unit, path, item))
 
     # Read only winning files in archive order to avoid repeated gzip rewinds.
-    files = {}
-    for name, (unit, item) in sorted(selected.items(), key=lambda pair: pair[1][1].offset_data):
+    to_read = [
+        (name, path, item)
+        for name, (_unit, path, item) in selected.items()
+        if path not in cache
+    ]
+    for _name, path, item in sorted(to_read, key=lambda triple: triple[2].offset_data):
         check(item.isfile() and item.size <= 65536, "invalid configuration file")
+        verify_root_owned_path(path, entries)
         stream.seek(item.offset_data)
-        files[name] = (unit, stream.read(item.size))
+        cache[path] = stream.read(item.size)
+
     required = {"cpu", "memory", "pids"}
     controllers = set()
     user_setting = False
-    for name in sorted(files):
-        unit, data = files[name]
-        for value in delegate_values(data):
+    for name in sorted(selected):
+        unit, path, _item = selected[name]
+        verify_root_owned_path(path, entries)
+        for value in delegate_values(cache[path]):
             if value.lower() in ("", "no", "false", "off", "0"):
                 controllers.clear()
                 user_setting = False
@@ -168,6 +241,54 @@ def verify_delegation(entries, links, parents, uid, stream):
             if unit != "service":
                 user_setting = True
     check(user_setting and required <= controllers, "missing or disabled user delegation")
+
+
+def verify_delegation(entries, links, parents, uid, stream):
+    # Resolve directories after the full scan, since aliases can follow their targets.
+    archive_dirs = parents.union(name for name, item in entries.items() if item.isdir())
+    cache = {}
+
+    # Baseline evaluation without any nix/store/* compiled unit dirs ensures a
+    # decoy store path cannot shadow a disabling drop-in under /etc.
+    baseline_roots = SYSTEM_UNIT_PATHS_HIGH + SYSTEM_UNIT_PATHS_MID + SYSTEM_UNIT_PATHS_LOW
+    _evaluate_delegation(baseline_roots, entries, links, archive_dirs, uid, stream, cache)
+
+    # Also evaluate every nix/store/... prefix that carries etc/systemd/system
+    # or lib/systemd/system drop-in dirs in systemd's compiled search slots
+    # (SYSTEM_CONFIG_UNIT_DIR and SYSTEM_DATA_UNIT_DIR).
+    store_prefixes = set()
+    for path in entries.keys() | parents:
+        if not path.startswith("nix/store/"):
+            continue
+        split = path.split("/")
+        if len(split) >= 3:
+            store_prefixes.add("/".join(split[:3]))
+        for marker in ("/etc/systemd/system", "/lib/systemd/system"):
+            idx = path.find(marker)
+            if idx != -1:
+                prefix = path[:idx]
+                if prefix.startswith("nix/store/") and len(prefix) > len("nix/store/"):
+                    store_prefixes.add(prefix)
+
+    unit_dir_names = (f"user@{uid}.service.d", "user@.service.d", "service.d")
+    for prefix in sorted(store_prefixes):
+        store_config = f"{prefix}/etc/systemd/system"
+        store_data = f"{prefix}/lib/systemd/system"
+        has_dropin_dir = any(
+            resolve(f"{root}/{unit_dir}", links, archive_dirs) is not None
+            for root in (store_config, store_data)
+            for unit_dir in unit_dir_names
+        )
+        if not has_dropin_dir:
+            continue
+        roots = (
+            SYSTEM_UNIT_PATHS_HIGH
+            + (store_config,)
+            + SYSTEM_UNIT_PATHS_MID
+            + (store_data,)
+            + SYSTEM_UNIT_PATHS_LOW
+        )
+        _evaluate_delegation(roots, entries, links, archive_dirs, uid, stream, cache)
 
 
 def parts(name):
@@ -269,10 +390,23 @@ def inspect_archive(stream):
         resolve(link, links)
     config = configs.get(CONFIG)
     check(config, "missing wsl.conf")
-    uid, groups = verify_config(config, configs.get(PASSWD), configs.get(GROUP, b""))
+    delegate = entries.get(DELEGATE_CONF)
+    check(delegate is not None and delegate.isfile(), "missing or invalid delegate.conf")
+    user, uid, gid, groups = verify_config(config, configs.get(PASSWD), configs.get(GROUP))
+    for critical in (CONFIG, PASSWD, GROUP, DELEGATE_CONF):
+        verify_root_owned_path(critical, entries)
+    for critical_dir in CRITICAL_DIRS:
+        item = entries.get(critical_dir)
+        if item is not None:
+            verify_root_safe_item(item, critical_dir)
+    for optional_file in OPTIONAL_ROOT_FILES:
+        item = entries.get(optional_file)
+        if item is not None:
+            check(item.isfile(), f"invalid configuration file: {optional_file}")
+            verify_root_owned_path(optional_file, entries)
     verify_binary(entries, links, parents, uid, groups)
     verify_delegation(entries, links, parents, uid, stream.stream)
-    return hashlib.sha256(config).hexdigest()
+    return hashlib.sha256(config).hexdigest(), (user, uid, gid)
 
 
 def verify(archive, receipt):
@@ -282,6 +416,11 @@ def verify(archive, receipt):
           and record["schema_version"] == 1, "invalid receipt schema")
     for field in ("package_version", "source_revision", "source_state", "arch"):
         check(isinstance(record.get(field), str) and record[field], f"invalid {field}")
+    check(record.get("default_user") == EXPECTED_USER, "invalid default_user in receipt")
+    check(type(record.get("default_uid")) is int and record["default_uid"] == EXPECTED_UID,
+          "invalid default_uid in receipt")
+    check(type(record.get("default_gid")) is int and record["default_gid"] == EXPECTED_GID,
+          "invalid default_gid in receipt")
     check(isinstance(record.get("licenses"), list) and record["licenses"], "invalid licenses")
     for field in ("archive_bytes", "uncompressed_bytes"):
         check(type(record.get(field)) is int and 0 < record[field] < LIMIT, f"invalid {field}")
@@ -294,9 +433,12 @@ def verify(archive, receipt):
         source.seek(0)
         with gzip.GzipFile(fileobj=source) as inflated:
             stream = BoundedReader(inflated)
-            config_hash = inspect_archive(stream)
+            config_hash, account_identity = inspect_archive(stream)
             check(stream.size == record["uncompressed_bytes"], "uncompressed size mismatch")
             check(config_hash == record.get("wsl_conf_sha256"), "wsl.conf SHA-256 mismatch")
+            check(account_identity == (record["default_user"], record["default_uid"],
+                                       record["default_gid"]),
+                  "default account mismatch with receipt")
     return digest.hexdigest()
 
 

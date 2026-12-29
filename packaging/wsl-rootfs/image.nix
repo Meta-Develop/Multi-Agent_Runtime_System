@@ -37,18 +37,31 @@ let
     source_revision = marsSourceIdentity.revision;
     source_state = marsSourceIdentity.state;
     arch = pkgs.stdenv.hostPlatform.parsed.cpu.name;
+    default_user = "mars";
+    default_uid = 1000;
+    default_gid = 1000;
     licenses = map licenseRecord packages;
   });
 in
 pkgs.runCommand "mars-wsl-rootfs-${marsPackage.version}" {
   nativeBuildInputs = [ pkgs.python3 pkgs.coreutils ];
   passthru = { inherit closure marsPackage; };
+  meta = {
+    description = "Managed WSL rootfs archive and receipt for MARS";
+    license = lib.licenses.agpl3Plus;
+    platforms = [
+      "x86_64-linux"
+      "aarch64-linux"
+    ];
+  };
 } ''
   set -euo pipefail
+  shopt -s nullglob
   # Staged directories become root-owned and must remain searchable by mars.
   umask 022
   mkdir -p "$out" root/{dev,proc,sys,run,tmp,root,home/mars,nix/store,mnt,sbin,usr/bin,usr/share} \
-    root/etc/{ssl/certs,systemd/system/user@.service.d,dbus-1,pam.d} \
+    root/etc/{ssl/certs,systemd/system/user@.service.d,systemd/user,dbus-1,pam.d} \
+    root/nix/var/nix/profiles/default/lib/systemd \
     root/var/lib/systemd/linger
   chmod 1777 root/tmp
   chmod 0700 root/{root,home/mars}
@@ -63,30 +76,90 @@ pkgs.runCommand "mars-wsl-rootfs-${marsPackage.version}" {
   done
   ln -s usr/bin root/bin
   ln -sf bash root/usr/bin/sh
+  test -x ${marsPackage}/bin/mars
+  test -L root/usr/bin/mars
+
+  test -x ${pkgs.systemd}/lib/systemd/systemd
   ln -s ${pkgs.systemd}/lib/systemd/systemd root/sbin/init
+  test -d ${pkgs.systemd}/lib
   ln -s ${pkgs.systemd}/lib root/usr/lib
+  test -f ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
   ln -s ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt root/etc/ssl/certs/ca-certificates.crt
-  ln -s ${pkgs.dbus}/share/dbus-1/{session,system}.conf root/etc/dbus-1/
+
+  test -f ${pkgs.dbus}/share/dbus-1/session.conf
+  test -f ${pkgs.dbus}/share/dbus-1/system.conf
+  grep -Fq '<user>messagebus</user>' ${pkgs.dbus}/share/dbus-1/system.conf
+  ln -s ${pkgs.dbus}/share/dbus-1/session.conf root/etc/dbus-1/
+  ln -s ${pkgs.dbus}/share/dbus-1/system.conf root/etc/dbus-1/
+  test -d ${pkgs.dbus}/share/dbus-1
   ln -s ${pkgs.dbus}/share/dbus-1 root/usr/share/
+
+  # nixpkgs systemd moves units into $out/example/systemd/{system,user};
+  # patched path-lookup.c searches /nix/var/nix/profiles/default/lib/systemd/system
+  # for system units and /etc/systemd/user for user-manager units.
+  test -d ${pkgs.systemd}/example/systemd/system
+  test -d ${pkgs.systemd}/example/systemd/user
+  ln -s ${pkgs.systemd}/example/systemd/system root/nix/var/nix/profiles/default/lib/systemd/system
+  ln -s ${pkgs.systemd}/example/systemd/user root/nix/var/nix/profiles/default/lib/systemd/user
+  for entry in ${pkgs.systemd}/example/systemd/user/*; do
+    name="$(basename "$entry")"
+    if test -d "$entry" && ! test -L "$entry"; then
+      mkdir -p "root/etc/systemd/user/$name"
+      for child in "$entry"/*; do
+        test -e "$child"
+        ln -s "$child" "root/etc/systemd/user/$name/"
+      done
+    else
+      test -e "$entry"
+      ln -s "$entry" "root/etc/systemd/user/$name"
+    fi
+  done
+
   for manager in system user; do
     units="root/etc/systemd/$manager"
     mkdir -p "$units/sockets.target.wants"
-    for unit in ${pkgs.dbus}/lib/systemd/"$manager"/dbus.{socket,service}; do
+    for unit in ${pkgs.dbus}/etc/systemd/"$manager"/dbus.socket ${pkgs.dbus}/etc/systemd/"$manager"/dbus.service; do
       test -f "$unit"
-      ln -s "$unit" "$units/"
+      ln -sf "$unit" "$units/"
     done
-    ln -s ../dbus.socket "$units/sockets.target.wants/"
+    ln -sf ../dbus.socket "$units/sockets.target.wants/dbus.socket"
   done
-  ln -s ${pkgs.systemd}/lib/systemd/system/multi-user.target root/etc/systemd/system/default.target
+
+  test -f ${pkgs.systemd}/example/systemd/system/multi-user.target
+  ln -s ${pkgs.systemd}/example/systemd/system/multi-user.target root/etc/systemd/system/default.target
+  for unit in multi-user.target basic.target sockets.target sysinit.target user@.service user-runtime-dir@.service systemd-logind.service; do
+    test -f "root/nix/var/nix/profiles/default/lib/systemd/system/$unit"
+  done
+  for unit in default.target basic.target sockets.target dbus.socket dbus.service sockets.target.wants/dbus.socket; do
+    test -f "root/etc/systemd/user/$unit"
+  done
+  for unit in default.target dbus.socket dbus.service sockets.target.wants/dbus.socket; do
+    test -f "root/etc/systemd/system/$unit"
+  done
+
+  test -f ${pkgs.pam}/lib/security/pam_permit.so
+  test -f ${pkgs.systemd}/lib/security/pam_systemd.so
+
   touch root/etc/machine-id root/var/lib/systemd/linger/mars
+  cat > root/etc/os-release <<'EOF'
+  NAME="MARS WSL Rootfs"
+  ID=mars-wsl
+  PRETTY_NAME="MARS WSL Rootfs (${marsPackage.version})"
+  VERSION_ID="${marsPackage.version}"
+  EOF
+  cat > root/etc/nsswitch.conf <<'EOF'
+  passwd: files
+  group: files
+  hosts: files dns
+  EOF
   cat > root/etc/passwd <<'EOF'
   root:!:0:0:root:/root:/bin/bash
-  dbus:!:81:81:Message bus:/:/bin/false
+  messagebus:!:81:81:Message bus:/:/bin/false
   mars:!:1000:1000:MARS:/home/mars:/bin/bash
   EOF
   cat > root/etc/group <<'EOF'
   root:x:0:
-  dbus:x:81:
+  messagebus:x:81:
   mars:x:1000:
   EOF
   cat > root/etc/pam.d/systemd-user <<'EOF'
@@ -106,6 +179,60 @@ pkgs.runCommand "mars-wsl-rootfs-${marsPackage.version}" {
   enabled=true
   options="metadata,umask=077"
   EOF
+  chmod 0644 root/etc/{passwd,group,os-release,nsswitch.conf,wsl.conf,machine-id} \
+    root/etc/pam.d/systemd-user \
+    root/etc/systemd/system/user@.service.d/delegate.conf
+
+  # Fail closed if any staged symlink escapes or dangles inside root/.
+  python3 - root <<'CHECK_PY'
+  import os
+  from pathlib import Path
+  import sys
+
+  root = Path(sys.argv[1]).resolve()
+
+  def check_link(start):
+      rel = start.relative_to(root).as_posix()
+      pending = rel.split("/")[::-1]
+      stack = []
+      hops = 0
+      while pending:
+          part = pending.pop()
+          if part in ("", "."):
+              continue
+          if part == "..":
+              if not stack:
+                  raise SystemExit(f"symlink escapes rootfs: {start}")
+              stack.pop()
+              continue
+          stack.append(part)
+          cur = root.joinpath(*stack)
+          if cur.is_symlink():
+              hops += 1
+              if hops > 40:
+                  raise SystemExit(f"symlink loop: {start}")
+              target = os.readlink(cur)
+              if target.startswith("/"):
+                  stack = []
+                  pending.extend(reversed(target.lstrip("/").split("/")))
+              else:
+                  stack.pop()
+                  pending.extend(reversed(target.split("/")))
+      final = root.joinpath(*stack)
+      if not final.exists():
+          raise SystemExit(f"dangling symlink in rootfs: {start} -> {final}")
+
+  for subtree in ("sbin", "bin", "usr", "etc", "nix/var"):
+      base = root / subtree
+      if base.is_symlink():
+          check_link(base)
+          continue
+      if not base.exists():
+          continue
+      for path in sorted(base.rglob("*")):
+          if path.is_symlink():
+              check_link(path)
+  CHECK_PY
 
   archive="$out/rootfs.tar.gz"
   receipt="$out/receipt.json"
