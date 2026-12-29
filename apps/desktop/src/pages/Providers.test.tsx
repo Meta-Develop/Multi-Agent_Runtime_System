@@ -19,6 +19,7 @@ vi.mock('@/lib/tauri', async () => {
     listDependencies: vi.fn(),
     installDependency: vi.fn(),
     installMissingDependencies: vi.fn(),
+    installBundledCliToPath: vi.fn(),
   }
 })
 
@@ -552,15 +553,15 @@ describe('Providers one-button dependency installer', () => {
         'Install with cargo install --locked --path . --bin mars.',
       ),
     ).toBeInTheDocument()
-    // MARS CLI has no automated installer, so no button for it.
+    // MARS CLI has no automated installer, so no button or Settings detour link for it.
     expect(
       within(panel).queryByRole('button', { name: 'Install MARS CLI' }),
     ).not.toBeInTheDocument()
     expect(
-      within(panel).getByRole('link', {
+      within(panel).queryByRole('link', {
         name: 'Install the bundled MARS CLI in Settings',
       }),
-    ).toHaveAttribute('href', '/settings')
+    ).not.toBeInTheDocument()
 
     await user.click(
       screen.getByRole('button', { name: 'Install missing (1)' }),
@@ -636,5 +637,275 @@ describe('Providers one-button dependency installer', () => {
     ).toBeInTheDocument()
     expect(screen.queryByText(/no tauri/)).not.toBeInTheDocument()
     expect(screen.queryByText(/missing/)).not.toBeInTheDocument()
+  })
+
+  it('lists required Git in Host Prerequisites and includes it in bulk Install missing', async () => {
+    const user = userEvent.setup()
+    const missingGit = dependency({
+      id: 'git',
+      displayName: 'Git',
+      category: 'hostPrerequisite',
+      installCommandDisplay: 'brew install git',
+    })
+    vi.mocked(tauri.listDependencies)
+      .mockResolvedValueOnce([missingGit, MISSING_NODE])
+      .mockResolvedValue([
+        {
+          ...missingGit,
+          installed: true,
+          resolvedPath: '/opt/homebrew/bin/git',
+        },
+        {
+          ...MISSING_NODE,
+          installed: true,
+          resolvedPath: '/opt/homebrew/bin/node',
+        },
+      ])
+    vi.mocked(tauri.installMissingDependencies).mockResolvedValue([
+      installResult({
+        id: 'git',
+        displayName: 'Git',
+        commandDisplay: 'brew install git',
+      }),
+      installResult({
+        id: 'node',
+        displayName: 'Node.js & npm',
+        commandDisplay: 'brew install node',
+      }),
+    ])
+    renderProviders()
+
+    const hostPanel = await screen.findByRole('region', {
+      name: 'Host Prerequisites',
+    })
+    expect(within(hostPanel).getByText('Git')).toBeInTheDocument()
+    expect(within(hostPanel).getByText('brew install git')).toBeInTheDocument()
+
+    await user.click(
+      screen.getByRole('button', { name: 'Install missing (2)' }),
+    )
+    expect(tauri.installMissingDependencies).toHaveBeenCalledExactlyOnceWith([
+      'git',
+      'node',
+    ])
+    expect(await screen.findByText('All installed')).toBeInTheDocument()
+  })
+
+  it('supports 1-click bundled MARS CLI install directly in Host Prerequisites', async () => {
+    const user = userEvent.setup()
+    const bundledMars = dependency({
+      id: 'mars',
+      displayName: 'MARS CLI',
+      category: 'hostPrerequisite',
+      canAutoInstall: true,
+      installCommandDisplay: 'Link bundled mars CLI to user PATH',
+      requiresReplaceConfirmation: false,
+    })
+    vi.mocked(tauri.listDependencies)
+      .mockResolvedValueOnce([bundledMars])
+      .mockResolvedValue([
+        {
+          ...bundledMars,
+          installed: true,
+          resolvedPath: '/Users/example/.local/bin/mars',
+        },
+      ])
+    vi.mocked(tauri.installDependency).mockResolvedValue(
+      installResult({
+        id: 'mars',
+        displayName: 'MARS CLI',
+        commandDisplay: 'Link bundled mars CLI to user PATH',
+      }),
+    )
+    renderProviders()
+
+    const hostPanel = await screen.findByRole('region', {
+      name: 'Host Prerequisites',
+    })
+    expect(
+      within(hostPanel).queryByRole('link', {
+        name: /Install the bundled MARS CLI in Settings/i,
+      }),
+    ).not.toBeInTheDocument()
+
+    await user.click(
+      within(hostPanel).getByRole('button', { name: 'Install MARS CLI' }),
+    )
+    expect(tauri.installDependency).toHaveBeenCalledExactlyOnceWith('mars')
+    expect(tauri.installBundledCliToPath).not.toHaveBeenCalled()
+    expect(
+      await within(hostPanel).findByText('/Users/example/.local/bin/mars'),
+    ).toBeInTheDocument()
+  })
+
+  it('requires explicit inline confirmation before replacing an existing non-bundle mars binary', async () => {
+    const user = userEvent.setup()
+    const conflictingMars = dependency({
+      id: 'mars',
+      displayName: 'MARS CLI',
+      category: 'hostPrerequisite',
+      installed: false,
+      canAutoInstall: false,
+      installCommandDisplay: null,
+      manualNote:
+        'An existing non-bundle mars binary is already at the install path. Confirm replacement to link the bundled CLI.',
+      resolvedPath: '/Users/example/.local/bin/mars',
+      requiresReplaceConfirmation: true,
+    })
+    vi.mocked(tauri.listDependencies)
+      .mockResolvedValueOnce([conflictingMars])
+      .mockResolvedValue([
+        {
+          ...conflictingMars,
+          installed: true,
+          requiresReplaceConfirmation: false,
+          manualNote: null,
+        },
+      ])
+    vi.mocked(tauri.installBundledCliToPath).mockResolvedValue({
+      platform: 'macos',
+      bundledBinaryPath: '/Applications/MARS Desktop.app/Contents/MacOS/mars',
+      bundledAvailable: true,
+      installTargetPath: '/Users/example/.local/bin/mars',
+      installedViaBundle: true,
+      existingNonBundleBinary: false,
+      onPath: true,
+      needsShellPathHint: false,
+      shellPathSnippet: null,
+      detail: 'Linked bundled mars CLI.',
+    })
+    renderProviders()
+
+    const hostPanel = await screen.findByRole('region', {
+      name: 'Host Prerequisites',
+    })
+    // Conflicting mars is not auto-installable in bulk Install missing.
+    expect(
+      screen.queryByRole('button', { name: /Install missing/ }),
+    ).not.toBeInTheDocument()
+
+    await user.click(
+      within(hostPanel).getByRole('button', {
+        name: 'Replace existing mars CLI',
+      }),
+    )
+    expect(tauri.installBundledCliToPath).not.toHaveBeenCalled()
+
+    const dialog = within(hostPanel).getByRole('alertdialog', {
+      name: 'Confirm MARS CLI replacement',
+    })
+    expect(dialog).toHaveTextContent('/Users/example/.local/bin/mars')
+
+    // Cancelling leaves the existing binary untouched.
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    expect(tauri.installBundledCliToPath).not.toHaveBeenCalled()
+
+    // Confirming calls installBundledCliToPath(true) and refreshes.
+    await user.click(
+      within(hostPanel).getByRole('button', {
+        name: 'Replace existing mars CLI',
+      }),
+    )
+    await user.click(
+      within(hostPanel).getByRole('button', { name: 'Confirm replacement' }),
+    )
+    expect(tauri.installBundledCliToPath).toHaveBeenCalledExactlyOnceWith(true)
+    expect(
+      await screen.findByRole('status', { name: 'Install result' }),
+    ).toHaveTextContent('MARS CLI installed')
+    expect(await screen.findByText('All installed')).toBeInTheDocument()
+  })
+
+  it('renders Optional Git Services with connection badges, individual install, and excludes them from bulk Install missing', async () => {
+    const user = userEvent.setup()
+    const installedGh = dependency({
+      id: 'github-cli',
+      displayName: 'GitHub CLI (gh)',
+      category: 'optionalIntegration',
+      installed: true,
+      canAutoInstall: false,
+      installCommandDisplay: null,
+      resolvedPath: '/opt/homebrew/bin/gh',
+      connectionStatus: 'connected',
+      connectionDetail: 'Authenticated with GitHub',
+    })
+    const missingGlab = dependency({
+      id: 'gitlab-cli',
+      displayName: 'GitLab CLI (glab)',
+      category: 'optionalIntegration',
+      installed: false,
+      canAutoInstall: true,
+      installCommandDisplay: 'brew install glab',
+    })
+    vi.mocked(tauri.listDependencies)
+      .mockResolvedValueOnce([MISSING_NODE, installedGh, missingGlab])
+      .mockResolvedValue([
+        MISSING_NODE,
+        installedGh,
+        {
+          ...missingGlab,
+          installed: true,
+          resolvedPath: '/opt/homebrew/bin/glab',
+          connectionStatus: 'not-signed-in',
+          connectionDetail:
+            'Run `glab auth login` to connect GitLab for remote backups and MRs.',
+        },
+      ])
+    vi.mocked(tauri.installDependency).mockResolvedValue(
+      installResult({
+        id: 'gitlab-cli',
+        displayName: 'GitLab CLI (glab)',
+        commandDisplay: 'brew install glab',
+      }),
+    )
+    renderProviders()
+
+    const optionalPanel = await screen.findByRole('region', {
+      name: 'Optional Git Services',
+    })
+    expect(
+      within(optionalPanel).getByText(
+        /MARS runs completely on local Git\. Connect GitHub or GitLab optionally/i,
+      ),
+    ).toBeInTheDocument()
+    expect(
+      within(optionalPanel).getByText('GitHub CLI (gh)'),
+    ).toBeInTheDocument()
+    expect(within(optionalPanel).getByText('Connected')).toBeInTheDocument()
+    expect(
+      within(optionalPanel).getByText('Authenticated with GitHub'),
+    ).toBeInTheDocument()
+    expect(
+      within(optionalPanel).getByText('GitLab CLI (glab)'),
+    ).toBeInTheDocument()
+    expect(within(optionalPanel).getByText('Not installed')).toBeInTheDocument()
+
+    // Bulk Install missing includes ONLY required Node.js, NEVER optional gitlab-cli.
+    expect(
+      screen.getByRole('button', { name: 'Install missing (1)' }),
+    ).toBeInTheDocument()
+    expect(screen.getByText('1 missing')).toBeInTheDocument()
+    const preview = screen.getByRole('region', {
+      name: 'Dependency install preview',
+    })
+    expect(within(preview).queryByText('GitLab CLI (glab)')).toBeNull()
+
+    // Individual install button works for optional GitLab CLI.
+    await user.click(
+      within(optionalPanel).getByRole('button', {
+        name: 'Install GitLab CLI (glab)',
+      }),
+    )
+    expect(tauri.installDependency).toHaveBeenCalledExactlyOnceWith(
+      'gitlab-cli',
+    )
+    expect(
+      await within(optionalPanel).findByText('Not signed in'),
+    ).toBeInTheDocument()
+    expect(
+      within(optionalPanel).getByText(
+        'Run `glab auth login` to connect GitLab for remote backups and MRs.',
+      ),
+    ).toBeInTheDocument()
   })
 })

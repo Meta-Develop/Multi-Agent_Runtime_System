@@ -151,7 +151,17 @@ describe('onboarding helpers', () => {
     )
   })
 
-  it('finds dependencies by exact catalog ID and preserves install order', () => {
+  it('finds dependencies by exact catalog ID, preserves install order, and excludes optional integrations from bulk install', () => {
+    const git: DependencyStatus = {
+      id: 'git',
+      displayName: 'Git',
+      category: 'hostPrerequisite',
+      installed: false,
+      canAutoInstall: true,
+      installCommandDisplay: 'brew install git',
+      manualNote: null,
+      resolvedPath: null,
+    }
     const node: DependencyStatus = {
       id: 'node',
       displayName: 'Node.js & npm',
@@ -169,7 +179,28 @@ describe('onboarding helpers', () => {
       category: 'providerCli',
       installCommandDisplay: 'uv tool install mistral-vibe',
     }
+    const gh: DependencyStatus = {
+      id: 'github-cli',
+      displayName: 'GitHub CLI (gh)',
+      category: 'optionalIntegration',
+      installed: false,
+      canAutoInstall: true,
+      installCommandDisplay: 'brew install gh',
+      manualNote: null,
+      resolvedPath: null,
+    }
+    const glab: DependencyStatus = {
+      id: 'gitlab-cli',
+      displayName: 'GitLab CLI (glab)',
+      category: 'optionalIntegration',
+      installed: false,
+      canAutoInstall: true,
+      installCommandDisplay: 'brew install glab',
+      manualNote: null,
+      resolvedPath: null,
+    }
     const dependencies = [
+      git,
       node,
       {
         ...node,
@@ -179,12 +210,15 @@ describe('onboarding helpers', () => {
       },
       { ...node, id: 'lima', installed: true, resolvedPath: '/bin/limactl' },
       vibe,
+      gh,
+      glab,
     ]
 
     expect(findDependency(dependencies, 'vibe-cli')).toBe(vibe)
     expect(findDependency(dependencies, 'vibe')).toBeUndefined()
     expect(findDependency(dependencies, 'gemini-cli')).toBeUndefined()
-    expect(missingAutoInstallable(dependencies)).toEqual([node, vibe])
+    expect(missingAutoInstallable(dependencies)).toEqual([git, node, vibe])
+    expect(missingAutoInstallable([gh, glab])).toEqual([])
     expect(missingAutoInstallable([])).toEqual([])
   })
 
