@@ -277,6 +277,18 @@
       ]
     },
     {
+      "schema": "run-topology-v1.schema.json",
+      "valid": [
+        "run-topology-v1.valid.json"
+      ],
+      "invalid": [
+        {
+          "path": "run-topology-v1.invalid.json",
+          "expected_error": "$.root_task_summary: type"
+        }
+      ]
+    },
+    {
       "schema": "authenticated-shard-manifest-v1.schema.json",
       "valid": [
         "authenticated-shard-manifest-v1.valid.json"

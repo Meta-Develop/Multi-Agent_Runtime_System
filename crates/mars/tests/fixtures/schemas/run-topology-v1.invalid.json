@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "projection": "workbench",
+  "key": {
+    "repo": "sample-repo",
+    "family": "o2",
+    "run": "run-42"
+  },
+  "revision": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "observed_at": "2026-12-29T00:00:00Z",
+  "lifecycle": "unknown",
+  "observed_coordination_depth": 0,
+  "root_task_summary": "Update the CLI help text",
+  "nodes": [
+    {
+      "id": "o2",
+      "assignment_id": null,
+      "parent_id": null,
+      "role": "o2",
+      "depth": 0,
+      "wave": 0,
+      "attempt": 1,
+      "status": "unknown",
+      "task_summary": null,
+      "assigned_paths": null,
+      "selection": {
+        "runtime": null,
+        "model": null,
+        "reasoning_effort": null,
+        "service_tier": null,
+        "account_id": null,
+        "provenance": {
+          "runtime": "unknown",
+          "model": "unknown",
+          "reasoning_effort": "unknown",
+          "service_tier": "unknown"
+        }
+      },
+      "started_at": null,
+      "finished_at": null,
+      "last_seen_at": null,
+      "elapsed_ms": null,
+      "pid_alive": null,
+      "usage": {
+        "input_tokens": null,
+        "output_tokens": null,
+        "cached_input_tokens": null,
+        "charged_tokens": null,
+        "cost_usd": null,
+        "completeness": "unknown"
+      },
+      "review_verdict": null,
+      "preclaim_disposition": null,
+      "error_summary": null,
+      "orphan": false
+    }
+  ],
+  "waves": [
+    {
+      "revision": 0,
+      "status": "admitted",
+      "node_ids": ["o2"],
+      "trigger_proposal_ids": [],
+      "dependency_edges": [],
+      "rationale_summary": null
+    }
+  ],
+  "reviews": [],
+  "coverage": {
+    "truncated": false,
+    "omitted_nodes": 0,
+    "omitted_waves": 0,
+    "omitted_reviews": 0,
+    "unavailable_sources": [
+      "orchestration_journal",
+      "supervisor_plan",
+      "legacy_events"
+    ]
+  }
+}

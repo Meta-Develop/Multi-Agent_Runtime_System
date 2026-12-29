@@ -1,5 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/run-topology-v1.schema.json",
   "title": "MARS Run Topology Snapshot v1",
   "type": "object",
   "additionalProperties": false,
@@ -687,6 +688,7 @@
           "items": {
             "enum": [
               "orchestration_journal",
+              "legacy_events",
               "supervisor_plan",
               "plan_revisions",
               "selection_decisions",
