@@ -1,4 +1,6 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { invoke } from '@tauri-apps/api/core'
+import { requestWorkbenchTopology } from '@/lib/topology'
 import {
   readPending,
   savePending,
@@ -122,4 +124,63 @@ describe('readPending host_broker validation', () => {
       ).toThrow('invalid pending host broker')
     }
   })
+})
+
+it('requests a topology for the exact Workbench binding and verifies the returned attempt and projection', async () => {
+  const runId = 'wb-' + 'a'.repeat(32)
+  const result = {
+    run_id: runId,
+    native_run_id: 'native-run',
+    attempt: 2,
+    topology: {
+      schema_version: 1,
+      projection: 'workbench',
+      key: { repo: 'repo', family: 'o2', run: 'native-run' },
+      revision: 'rev-1',
+      observed_at: '2026-12-29T00:00:00Z',
+      lifecycle: 'running',
+      observed_coordination_depth: 1,
+      root_task_summary: null,
+      nodes: [],
+      waves: [],
+      reviews: [],
+      coverage: {
+        truncated: false,
+        omitted_nodes: 0,
+        omitted_waves: 0,
+        omitted_reviews: 0,
+        unavailable_sources: [],
+      },
+    },
+  }
+  vi.mocked(invoke).mockResolvedValue({
+    binding: limaBinding,
+    topology: result,
+  })
+  await expect(
+    requestWorkbenchTopology('route', runId, 2, limaBinding, 'native-run'),
+  ).resolves.toEqual(result)
+  expect(invoke).toHaveBeenCalledWith('session_request', {
+    route: { handle: 'route' },
+    binding: limaBinding,
+    request: { command: 'topology', run_id: runId, attempt: 2 },
+  })
+  await expect(
+    requestWorkbenchTopology('route', runId, 1, limaBinding),
+  ).rejects.toThrow('unexpected topology')
+  await expect(
+    requestWorkbenchTopology('route', runId, 2, wslBinding),
+  ).rejects.toThrow('unexpected topology')
+  await expect(
+    requestWorkbenchTopology('route', runId, 2, limaBinding, 'other'),
+  ).rejects.toThrow('unexpected topology')
+  vi.mocked(invoke).mockResolvedValue({
+    topology: {
+      ...result,
+      topology: { ...result.topology, projection: 'local' },
+    },
+  })
+  await expect(requestWorkbenchTopology('route', runId, 2)).rejects.toThrow(
+    'unexpected topology',
+  )
 })

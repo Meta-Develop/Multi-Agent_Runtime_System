@@ -1,3 +1,4 @@
+import type { WorkbenchTopologyResult } from '@/lib/topology'
 import { invoke } from '@tauri-apps/api/core'
 import {
   type HostBrokerSelection,
@@ -14,11 +15,17 @@ export type StartRequest = {
   | { task: string; issue?: never }
   | { issue: Issue; task?: never; scope?: PlanningAnswer }
 )
+export type TopologyRequest = {
+  command: 'topology'
+  run_id: string
+  attempt: number
+}
 export type SessionRequest =
   | StartRequest
   | { command: 'list'; after?: string; limit?: number }
   | { command: 'status' | 'cancel'; run_id: string }
   | { command: 'questions'; run_id: string }
+  | TopologyRequest
   | { command: 'preview'; run_id: string; assignment_id: string }
   | { command: 'retry'; run_id: string; request_id: string }
   | {
@@ -321,7 +328,8 @@ export interface MarsTelemetry {
   output_tokens: string | null
   usage_complete: boolean | null
 }
-export interface Capabilities {
+export interface SessionCapabilities {
+  topology?: string
   start: boolean
   cancel: boolean
   correction: boolean
@@ -333,6 +341,7 @@ export interface Capabilities {
   preview?: boolean
   apply?: boolean
 }
+export type Capabilities = SessionCapabilities
 export type RouteKind = 'ssh' | 'wsl' | 'lima'
 export type SessionBinding = {
   route:
@@ -380,6 +389,7 @@ export function sameSessionBinding(
 export interface SessionResponse {
   runs: SessionRun[]
   capabilities: Capabilities
+  topology?: WorkbenchTopologyResult | null
   questions?: PlanningQuestions | null
   preview?: CandidatePreview | null
   action?: ActionOutcome | null

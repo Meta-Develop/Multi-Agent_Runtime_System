@@ -1521,6 +1521,9 @@ pub fn invoke_handler<R: tauri::Runtime>(
 ) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         crate::session_client::session_request,
+        crate::scope_client::scope_open_source,
+        crate::scope_client::scope_list_runs,
+        crate::scope_client::scope_get_topology,
         crate::session_routes::session_routes,
         crate::session_prepared::session_setup,
         crate::session_prepared::session_wsl_readiness,
@@ -1561,6 +1564,7 @@ pub fn invoke_handler<R: tauri::Runtime>(
 /// The mock-runtime smoke uses this same setup to guard independent first-run navigation.
 pub fn manage_native_states<R: tauri::Runtime>(app: &tauri::App<R>) {
     app.manage(crate::session_routes::SessionState::default());
+    app.manage(crate::scope_client::ScopeSourceRegistry::default());
     app.manage(ManagedLaunchService::lazy());
     app.manage(login_commands::build_lazy_managed_login_service());
 }
