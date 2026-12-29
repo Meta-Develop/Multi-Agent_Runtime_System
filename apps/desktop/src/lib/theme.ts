@@ -14,24 +14,44 @@ export function isThemePreference(value: unknown): value is ThemePreference {
 }
 
 const listeners = new Set<() => void>()
-/** Last preference set in this window; used when storage is restricted. */
+/** Last known preference; used when storage is restricted. */
 let memoryPreference: ThemePreference = 'system'
+let hasUnpersistedPreference = false
 
 function notifyTheme(): void {
   listeners.forEach((listener) => listener())
 }
 
-/** Read the persisted preference; storage may be missing or restricted. */
-export function readThemePreference(): ThemePreference {
+function readStoredThemePreference(event?: StorageEvent): ThemePreference {
   try {
-    const stored = window.localStorage.getItem(THEME_STORAGE_KEY)
-    return isThemePreference(stored) ? stored : 'system'
+    const storage = window.localStorage
+    if (event?.storageArea && event.storageArea !== storage) {
+      return memoryPreference
+    }
+    const stored = storage.getItem(THEME_STORAGE_KEY)
+    memoryPreference = isThemePreference(stored) ? stored : 'system'
+    hasUnpersistedPreference = false
   } catch {
-    return memoryPreference
+    // Keep the last known preference when storage cannot be read.
   }
+  return memoryPreference
+}
+
+/** Read the active preference, including any change that could not be saved. */
+export function readThemePreference(): ThemePreference {
+  return hasUnpersistedPreference
+    ? memoryPreference
+    : readStoredThemePreference()
 }
 
 export const getThemePreference = readThemePreference
+
+function handleStorage(event: StorageEvent): void {
+  if (event.key === null || event.key === THEME_STORAGE_KEY) {
+    applyTheme(readStoredThemePreference(event))
+    notifyTheme()
+  }
+}
 
 /**
  * Subscribe to preference changes (this window and other windows via the
@@ -39,16 +59,12 @@ export const getThemePreference = readThemePreference
  */
 export function subscribeTheme(listener: () => void): () => void {
   listeners.add(listener)
-  const onStorage = (event: StorageEvent) => {
-    if (event.key === null || event.key === THEME_STORAGE_KEY) {
-      applyTheme(readThemePreference())
-      listener()
-    }
-  }
-  window.addEventListener('storage', onStorage)
+  window.addEventListener('storage', handleStorage)
   return () => {
     listeners.delete(listener)
-    window.removeEventListener('storage', onStorage)
+    if (listeners.size === 0) {
+      window.removeEventListener('storage', handleStorage)
+    }
   }
 }
 
@@ -79,8 +95,9 @@ export function setThemePreference(preference: ThemePreference): void {
   memoryPreference = preference
   try {
     window.localStorage.setItem(THEME_STORAGE_KEY, preference)
+    hasUnpersistedPreference = false
   } catch {
-    // Restricted storage: the preference still applies for this window.
+    hasUnpersistedPreference = true
   }
   applyTheme(preference)
   notifyTheme()
@@ -89,7 +106,6 @@ export function setThemePreference(preference: ThemePreference): void {
 /** Apply the persisted preference at startup and return it. */
 export function initTheme(): ThemePreference {
   const preference = readThemePreference()
-  memoryPreference = preference
   applyTheme(preference)
   notifyTheme()
   return preference

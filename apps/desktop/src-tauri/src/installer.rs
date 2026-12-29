@@ -2,8 +2,8 @@
 //!
 //! The front end only ever passes dependency *ids*; every command line is built
 //! here from a fixed catalog, so no arbitrary command string can cross the IPC
-//! boundary. Installers run without elevation, with API/auth environment
-//! variables removed, and under a bounded timeout.
+//! boundary. Installers run without elevation, with an explicit environment
+//! allowlist and a bounded timeout.
 //!
 //! Detection mirrors the binary checks in `crates/account-manager/src/providers` (a provider is
 //! also reported installed there when an official config file exists; this module
@@ -17,8 +17,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(test, windows))]
+use std::time::Instant;
 
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
@@ -30,22 +34,67 @@ const MAX_OUTPUT_CHARS: usize = 2000;
 const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 /// How long to wait for output readers once the child is gone.
 const READER_GRACE: Duration = Duration::from_secs(2);
+#[cfg(windows)]
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Environment variables removed from every installer child process.
-const SCRUBBED_ENV_VARS: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "GEMINI_API_KEY",
-    "XAI_API_KEY",
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
-    "GOOGLE_API_KEY",
-    "MISTRAL_API_KEY",
-    "SSH_AUTH_SOCK",
-    "SSH_AGENT_PID",
-    "SSH_ASKPASS",
-    "GIT_ASKPASS",
+/// Inherited environment needed for platform and package-manager operation.
+/// PATH is set separately to the same augmented search path used for detection.
+const INSTALL_ENV_VARS: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "HOMEBREW_NO_AUTO_UPDATE",
+    "HOMEBREW_PREFIX",
+    "HOMEBREW_CELLAR",
+    "HOMEBREW_REPOSITORY",
+    "UV_CACHE_DIR",
+    "UV_TOOL_DIR",
+    "UV_TOOL_BIN_DIR",
+];
+
+#[cfg(windows)]
+const WINDOWS_INSTALL_ENV_VARS: &[&str] = &[
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "PUBLIC",
+    "SYSTEMDRIVE",
 ];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,13 +168,6 @@ enum InstallKind {
     NpmGlobal(&'static str),
     /// `uv tool install mistral-vibe`.
     Vibe,
-    /// `curl -fsSL <url> | <shell>` on Unix; manual on Windows.
-    ShellScript {
-        shell: &'static str,
-        curl_flags: &'static str,
-        url: &'static str,
-        windows_note: &'static str,
-    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -173,13 +215,9 @@ const CATALOG: &[Spec] = &[
         category: DependencyCategory::ProviderCli,
         binaries: &["agy"],
         macos_only: false,
-        kind: InstallKind::ShellScript {
-            shell: "bash",
-            curl_flags: "-fsSL",
-            url: "https://antigravity.google/cli/install.sh",
-            windows_note:
-                "Install the Antigravity CLI manually; see the Antigravity documentation.",
-        },
+        kind: InstallKind::Manual(
+            "Follow Google's Antigravity CLI setup instructions for your OS at https://antigravity.google/docs/getting-started/?app=antigravity&tab=cli and verify with agy --version.",
+        ),
     },
     Spec {
         id: "vibe-cli",
@@ -211,12 +249,9 @@ const CATALOG: &[Spec] = &[
         category: DependencyCategory::ProviderCli,
         binaries: &["grok"],
         macos_only: false,
-        kind: InstallKind::ShellScript {
-            shell: "sh",
-            curl_flags: "-fsSL",
-            url: "https://x.ai/cli/install.sh",
-            windows_note: "Follow xAI Grok CLI Windows installation docs.",
-        },
+        kind: InstallKind::Manual(
+            "Follow the Grok Build terminal installation instructions for your OS at https://docs.grok.com/build/overview#install and verify with grok --version.",
+        ),
     },
     Spec {
         id: "cursor",
@@ -224,12 +259,9 @@ const CATALOG: &[Spec] = &[
         category: DependencyCategory::ProviderCli,
         binaries: &["cursor-agent", "cursor"],
         macos_only: false,
-        kind: InstallKind::ShellScript {
-            shell: "bash",
-            curl_flags: "-fsSL",
-            url: "https://cursor.com/install",
-            windows_note: "Install Cursor from cursor.com.",
-        },
+        kind: InstallKind::Manual(
+            "Follow the official Cursor Agent CLI setup at https://prod.cursor.com/blog/cli#get-started-with-the-cli, or install the Cursor desktop app from https://cursor.com/download and add the cursor command to PATH.",
+        ),
     },
     // The provider adapter detects the `copilot` binary only (not `gh copilot`),
     // so detection here must match or the UI would hide a needed Install button.
@@ -402,10 +434,7 @@ struct Recipe {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Plan {
     Auto(Recipe),
-    Manual {
-        note: String,
-        display: Option<String>,
-    },
+    Manual(String),
 }
 
 fn simple_recipe(program: &'static str, args: &[&str]) -> Recipe {
@@ -423,10 +452,7 @@ fn simple_recipe(program: &'static str, args: &[&str]) -> Recipe {
 }
 
 fn manual(note: &str) -> Plan {
-    Plan::Manual {
-        note: note.to_string(),
-        display: None,
-    }
+    Plan::Manual(note.to_string())
 }
 
 fn plan_for(spec: &Spec, os: Os, path: &OsStr) -> Plan {
@@ -434,9 +460,7 @@ fn plan_for(spec: &Spec, os: Os, path: &OsStr) -> Plan {
     match spec.kind {
         InstallKind::Manual(note) => manual(note),
         InstallKind::Node => match os {
-            Os::Mac if has("brew") => {
-                Plan::Auto(simple_recipe("brew", &["install", "node"]))
-            }
+            Os::Mac if has("brew") => Plan::Auto(simple_recipe("brew", &["install", "node"])),
             Os::Mac => manual("Install Homebrew or Node.js 22+ from nodejs.org"),
             // winget's OpenJS.NodeJS.LTS is a machine-wide MSI that raises UAC, so it is never automated.
             Os::Windows => manual(
@@ -445,9 +469,7 @@ fn plan_for(spec: &Spec, os: Os, path: &OsStr) -> Plan {
             Os::Linux => manual("Install Node.js 22+ via your Linux package manager or nvm."),
         },
         InstallKind::Lima => match os {
-            Os::Mac if has("brew") => {
-                Plan::Auto(simple_recipe("brew", &["install", "lima"]))
-            }
+            Os::Mac if has("brew") => Plan::Auto(simple_recipe("brew", &["install", "lima"])),
             _ => manual("Install Homebrew first, then run brew install lima."),
         },
         InstallKind::NpmGlobal(package) => {
@@ -459,33 +481,6 @@ fn plan_for(spec: &Spec, os: Os, path: &OsStr) -> Plan {
             Plan::Auto(simple_recipe("uv", &["tool", "install", "mistral-vibe"]))
         }
         InstallKind::Vibe => manual("Install uv and run uv tool install mistral-vibe."),
-        InstallKind::ShellScript {
-            shell,
-            curl_flags,
-            url,
-            windows_note,
-        } => {
-            if os == Os::Windows {
-                return manual(windows_note);
-            }
-            let display = format!("curl {curl_flags} {url} | {shell}");
-            let flag = "-c";
-            if has("curl") && has(shell) {
-                Plan::Auto(Recipe {
-                    program: shell,
-                    args: vec![flag.to_string(), display.clone()],
-                    display,
-                    needs_npm: false,
-                })
-            } else {
-                Plan::Manual {
-                    note: format!(
-                        "Requires curl and {shell} on PATH. Run in a terminal: {display}"
-                    ),
-                    display: Some(display),
-                }
-            }
-        }
     }
 }
 
@@ -510,7 +505,7 @@ fn status_for(spec: &Spec, os: Os, path: &OsStr, node_installable: bool) -> Depe
                 )
             }
         }
-        Plan::Manual { note, display } => (false, display.clone(), Some(note.clone())),
+        Plan::Manual(note) => (false, None, Some(note.clone())),
     };
     DependencyStatus {
         id: spec.id.to_string(),
@@ -542,35 +537,15 @@ pub fn list_dependencies() -> Vec<DependencyStatus> {
 // Execution
 // ---------------------------------------------------------------------------
 
-fn is_secret_env_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    SCRUBBED_ENV_VARS.contains(&upper.as_str())
-        || [
-            "SECRET",
-            "TOKEN",
-            "PASSWORD",
-            "CREDENTIAL",
-            "API_KEY",
-            "ACCESS_KEY",
-            "BW_SESSION",
-        ]
-        .iter()
-        .any(|needle| upper.contains(needle))
-        || upper.ends_with("_AUTH")
-}
-
 fn build_command(program: &Path, args: &[String], path: &OsStr) -> Command {
     let mut command = Command::new(program);
-    command.args(args);
-    for name in SCRUBBED_ENV_VARS {
-        command.env_remove(name);
-    }
-    for (name, _) in std::env::vars_os() {
-        if name.to_str().is_some_and(is_secret_env_name) {
-            command.env_remove(&name);
-        }
-    }
+    let allowed = INSTALL_ENV_VARS.iter();
+    #[cfg(windows)]
+    let allowed = allowed.chain(WINDOWS_INSTALL_ENV_VARS);
     command
+        .args(args)
+        .env_clear()
+        .envs(allowed.filter_map(|&name| std::env::var_os(name).map(|value| (name, value))))
         .env("PATH", path)
         .env("CI", "true")
         .env("NONINTERACTIVE", "1")
@@ -578,9 +553,89 @@ fn build_command(program: &Path, args: &[String], path: &OsStr) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    command.process_group(0);
     command
+}
+
+#[cfg(unix)]
+const INSTALL_SUPERVISOR: &str = r#"
+watch_parent() {
+    # Keep the guard alive through SIGTERM so it can enforce SIGKILL.
+    trap '' TERM
+    if ! IFS= read -r unused; then
+        kill -s TERM -- "-$$"
+        PATH=/usr/bin:/bin:/run/current-system/sw/bin command sleep 1
+        kill -s KILL -- "-$$"
+    fi
+}
+
+exec 4<&0 </dev/null
+# The leader must survive a group TERM during the handoff from the watcher.
+# A caught signal is reset when the installer execs.
+trap ':' TERM
+watch_parent <&4 4<&- 3>&- >/dev/null 2>&1 &
+watcher=$!
+"$@" 4<&- 3>&- &
+wait "$!"
+status=$?
+
+# Reap the watcher and take over its read before Rust tears down the group.
+# Publishing the status separately keeps parent-death protection armed even
+# after the installer itself has exited.
+kill -s KILL "$watcher" 2>/dev/null
+wait "$watcher" 2>/dev/null
+# A dead Rust parent may have closed the status reader during the handoff.
+trap '' PIPE
+printf '%s\n' "$status" >&3 2>/dev/null
+exec 3>&-
+watch_parent <&4 4<&- >/dev/null 2>&1
+"#;
+
+#[cfg(unix)]
+struct UnixContainment {
+    parent_writer: std::io::PipeWriter,
+    status_reader: std::io::PipeReader,
+}
+
+#[cfg(unix)]
+fn supervised_command(
+    program: &Path,
+    args: &[String],
+    path: &OsStr,
+) -> std::io::Result<(Command, UnixContainment)> {
+    // Pass the liveness reader through exec as stdin. The close-on-exec
+    // writer stays in Rust, so even SIGKILL signals EOF.
+    let (parent_reader, parent_writer) = std::io::pipe()?;
+    let (status_reader, status_writer) = std::io::pipe()?;
+    let mut command = build_command(Path::new("/bin/sh"), &[], path);
+    command
+        .args(["-c", INSTALL_SUPERVISOR, "mars-installer"])
+        .arg(program)
+        .args(args)
+        .stdin(Stdio::from(parent_reader))
+        .process_group(0);
+    // SAFETY: The closure owns the descriptor and uses only dup2/fcntl and
+    // errno access before exec. File descriptor 3 is the shell's status channel.
+    unsafe {
+        command.pre_exec(move || {
+            let fd = status_writer.as_raw_fd();
+            let result = if fd == 3 {
+                libc::fcntl(fd, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(fd, 3)
+            };
+            if result == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok((
+        command,
+        UnixContainment {
+            parent_writer,
+            status_reader,
+        },
+    ))
 }
 
 fn spawn_reader<R: Read + Send + 'static>(mut stream: R) -> mpsc::Receiver<Vec<u8>> {
@@ -605,31 +660,6 @@ fn spawn_reader<R: Read + Send + 'static>(mut stream: R) -> mpsc::Receiver<Vec<u
         let _ = sender.send(kept);
     });
     receiver
-}
-
-#[cfg(unix)]
-fn installer_exited(child: &mut Child) -> std::io::Result<bool> {
-    // Leave the group leader unreaped until after the group has been killed.
-    // SAFETY: waitid fills an initialized siginfo_t for this owned child PID.
-    unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        let result = libc::waitid(
-            libc::P_PID,
-            child.id() as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        );
-        if result == 0 {
-            Ok(info.si_pid() != 0)
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    }
-}
-
-#[cfg(windows)]
-fn installer_exited(child: &mut Child) -> std::io::Result<bool> {
-    child.try_wait().map(|status| status.is_some())
 }
 
 #[cfg(windows)]
@@ -800,13 +830,81 @@ struct RunOutcome {
     error: Option<String>,
 }
 
+#[cfg(unix)]
+fn wait_for_installer(
+    child: &mut Child,
+    containment: UnixContainment,
+    timeout: Duration,
+) -> Result<Option<i32>, String> {
+    let UnixContainment {
+        parent_writer,
+        status_reader,
+    } = containment;
+    let result = match spawn_reader(status_reader).recv_timeout(timeout) {
+        Ok(bytes) => std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| text.trim().parse::<u8>().ok())
+            .map(|code| Some(i32::from(code)))
+            .ok_or_else(|| "Installer supervisor exited without a valid exit code".to_string()),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(timeout_error(timeout)),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err("Failed to read installer exit code".to_string())
+        }
+    };
+
+    // Keep the leader unreaped until the whole group has been killed.
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: The child became its own process group leader before exec.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let reaped = child.wait();
+    drop(parent_writer);
+    result.and_then(|code| {
+        reaped
+            .map(|_| code)
+            .map_err(|error| format!("Failed to reap installer: {error}"))
+    })
+}
+
+#[cfg(windows)]
+fn wait_for_installer(
+    child: &mut Child,
+    job: std::os::windows::io::OwnedHandle,
+    timeout: Duration,
+) -> Result<Option<i32>, String> {
+    let deadline = Instant::now() + timeout;
+    let result = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status.code()),
+            Ok(None) if Instant::now() >= deadline => break Err(timeout_error(timeout)),
+            Ok(None) => std::thread::sleep(POLL_INTERVAL),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => break Err(format!("Failed to wait for installer: {error}")),
+        }
+    };
+    drop(job);
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let reaped = child.wait();
+    result.and_then(|code| {
+        reaped
+            .map(|_| code)
+            .map_err(|error| format!("Failed to reap installer: {error}"))
+    })
+}
+
+fn timeout_error(timeout: Duration) -> String {
+    format!("Installation timed out after {}s", timeout.as_secs())
+}
+
 fn run_command(program: &Path, args: &[String], path: &OsStr, timeout: Duration) -> RunOutcome {
-    let mut command = build_command(program, args, path);
     #[cfg(windows)]
-    let spawned = windows::spawn(&mut command);
+    let spawned = windows::spawn(&mut build_command(program, args, path));
     #[cfg(unix)]
-    let spawned = command.spawn().map(|child| (child, ()));
-    let (mut child, _job) = match spawned {
+    let spawned = supervised_command(program, args, path)
+        .and_then(|(mut command, writer)| command.spawn().map(|child| (child, writer)));
+    let (mut child, containment) = match spawned {
         Ok(spawned) => spawned,
         Err(error) => {
             return RunOutcome {
@@ -817,54 +915,21 @@ fn run_command(program: &Path, args: &[String], path: &OsStr, timeout: Duration)
     };
     let stdout = child.stdout.take().map(spawn_reader);
     let stderr = child.stderr.take().map(spawn_reader);
-    let deadline = Instant::now() + timeout;
     let mut outcome = RunOutcome::default();
-    loop {
-        match installer_exited(&mut child) {
-            Ok(true) => break,
-            Ok(false) if Instant::now() >= deadline => {
-                outcome.error = Some(format!(
-                    "Installation timed out after {}s",
-                    timeout.as_secs()
-                ));
-                break;
-            }
-            Ok(false) => std::thread::sleep(POLL_INTERVAL),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => {
-                outcome.error = Some(format!("Failed to wait for installer: {error}"));
-                break;
-            }
-        }
-    }
-
-    // Terminate remaining descendants before collecting output. A descendant
-    // holding a pipe open can outlive even a successful installer.
-    #[cfg(windows)]
-    drop(_job);
-    #[cfg(unix)]
-    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: The child became its own process group leader before exec.
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
-    }
-    if outcome.error.is_some() {
-        let _ = child.kill();
-    }
-    match child.wait() {
-        Ok(status) if outcome.error.is_none() => {
-            outcome.success = status.success();
-            outcome.exit_code = status.code();
-            if !status.success() {
-                outcome.error = Some(match status.code() {
+    // Tear down remaining descendants before collecting output. They can
+    // outlive even a successful installer and keep the output pipes open.
+    match wait_for_installer(&mut child, containment, timeout) {
+        Ok(code) => {
+            outcome.success = code == Some(0);
+            outcome.exit_code = code;
+            if !outcome.success {
+                outcome.error = Some(match code {
                     Some(code) => format!("Installer exited with code {code}"),
                     None => "Installer was terminated by a signal".to_string(),
                 });
             }
         }
-        Err(error) if outcome.error.is_none() => {
-            outcome.error = Some(format!("Failed to reap installer: {error}"));
-        }
-        _ => {}
+        Err(error) => outcome.error = Some(error),
     }
     let collect = |receiver: Option<mpsc::Receiver<Vec<u8>>>| {
         receiver
@@ -957,7 +1022,7 @@ fn install_one(spec: &Spec, os: Os) -> InstallItemResult {
     let plan = plan_for(spec, os, &path);
     let display = match &plan {
         Plan::Auto(recipe) => recipe.display.clone(),
-        Plan::Manual { display, .. } => display.clone().unwrap_or_default(),
+        Plan::Manual(_) => String::new(),
     };
     if resolve_installed(spec, &path).is_some() {
         return InstallItemResult {
@@ -973,7 +1038,7 @@ fn install_one(spec: &Spec, os: Os) -> InstallItemResult {
     }
     let recipe = match plan {
         Plan::Auto(recipe) => recipe,
-        Plan::Manual { note, .. } => return failure(spec, display, note),
+        Plan::Manual(note) => return failure(spec, display, note),
     };
     let program = match find_binary(recipe.program, &path) {
         Some(program) => program,
@@ -982,14 +1047,14 @@ fn install_one(spec: &Spec, os: Os) -> InstallItemResult {
                 spec,
                 display,
                 "npm was not found. Install Node.js & npm first.".to_string(),
-            )
+            );
         }
         None => {
             return failure(
                 spec,
                 display,
                 format!("{} was not found on PATH.", recipe.program),
-            )
+            );
         }
     };
     let outcome = run_command(&program, &recipe.args, &path, INSTALL_TIMEOUT);
@@ -1131,35 +1196,6 @@ mod tests {
     }
 
     #[test]
-    fn secret_env_predicate_strips_secrets_and_keeps_plain_vars() {
-        for name in [
-            "AWS_SECRET_ACCESS_KEY",
-            "BW_SESSION",
-            "NPM_CONFIG__AUTH",
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            "db_password",
-            "AWS_ACCESS_KEY_ID",
-        ] {
-            assert!(is_secret_env_name(name), "{name} must be stripped");
-        }
-        for name in [
-            "PATH",
-            "HOME",
-            "USER",
-            "TMPDIR",
-            "TERM",
-            "LANG",
-            "LC_ALL",
-            "XDG_CONFIG_HOME",
-            "HOMEBREW_PREFIX",
-            "CI",
-            "NONINTERACTIVE",
-        ] {
-            assert!(!is_secret_env_name(name), "{name} must be preserved");
-        }
-    }
-
-    #[test]
     fn no_recipe_elevates_privileges() {
         let dir = fake_bin_dir(&["brew", "curl", "bash", "sh", "npm", "winget", "node"]);
         let path = path_of(&dir);
@@ -1183,49 +1219,79 @@ mod tests {
                 Os::Windows,
                 &path
             ),
-            Plan::Manual { .. }
+            Plan::Manual(_)
         ));
     }
 
-    #[test]
-    fn secret_env_scrub_list_covers_api_keys() {
-        for name in [
-            "ANTHROPIC_API_KEY",
-            "OPENAI_API_KEY",
-            "GEMINI_API_KEY",
-            "XAI_API_KEY",
-            "GH_TOKEN",
-            "GITHUB_TOKEN",
-            "GOOGLE_API_KEY",
-            "MISTRAL_API_KEY",
-            "SSH_AUTH_SOCK",
-            "SSH_AGENT_PID",
-            "SSH_ASKPASS",
-            "GIT_ASKPASS",
-        ] {
-            assert!(SCRUBBED_ENV_VARS.contains(&name), "{name}");
-            assert!(is_secret_env_name(name));
-        }
-        assert!(is_secret_env_name("custom_service_token"));
-        assert!(!is_secret_env_name("PATH"));
-        assert!(!is_secret_env_name("HOME"));
+    #[cfg(unix)]
+    const UNSHARED_ENV_NAMES: &[&str] = &[
+        "PRIVATE_KEY",
+        "DB_PASSWD",
+        "SESSION_COOKIE",
+        "GROK_AUTH_PATH",
+        "OPENAI_API_KEY",
+        "SSH_AUTH_SOCK",
+        "MARS_UNKNOWN_TEST_SETTING",
+    ];
 
-        let command = build_command(Path::new("true"), &[], OsStr::new("/bin"));
-        let removed: BTreeSet<String> = command
-            .get_envs()
-            .filter(|(_, value)| value.is_none())
-            .map(|(name, _)| name.to_string_lossy().into_owned())
-            .collect();
-        for name in SCRUBBED_ENV_VARS {
-            assert!(removed.contains(*name), "{name} not removed from child");
+    #[cfg(unix)]
+    fn installer_test_helper(name: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().expect("test executable"));
+        command.args([
+            "--exact",
+            &format!("installer::tests::{name}"),
+            "--ignored",
+            "--nocapture",
+        ]);
+        command
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_inherits_only_allowlisted_environment() {
+        // Seed a separate test process instead of mutating the parallel test harness's environment.
+        let result = installer_test_helper("probe_installer_environment")
+            .env_clear()
+            .envs([
+                ("PATH", "/parent/path"),
+                ("HOME", "/fixture/home"),
+                ("TMPDIR", "/fixture/tmp"),
+                ("UV_CACHE_DIR", "/fixture/cache"),
+                ("CI", "false"),
+            ])
+            .envs(UNSHARED_ENV_NAMES.iter().map(|&name| (name, "fixture")))
+            .output()
+            .expect("run environment probe");
+        let output = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success(), "{output}");
+        assert!(output.contains("1 passed"), "{output}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "run by installer_inherits_only_allowlisted_environment"]
+    fn probe_installer_environment() {
+        let mut script = String::new();
+        for name in UNSHARED_ENV_NAMES {
+            assert_eq!(std::env::var(name).as_deref(), Ok("fixture"));
+            script.push_str(&format!(
+                "if [ \"${{{name}+present}}\" ]; then echo {name}; fi\n"
+            ));
         }
-        let set: Vec<_> = command
-            .get_envs()
-            .filter_map(|(name, value)| Some((name.to_str()?, value?.to_str()?)))
-            .collect();
-        assert!(set.contains(&("CI", "true")));
-        assert!(set.contains(&("NONINTERACTIVE", "1")));
-        assert!(set.contains(&("GIT_TERMINAL_PROMPT", "0")));
+        script.push_str(
+            r#"printf '%s\n' "$PATH" "$HOME" "$TMPDIR" "$UV_CACHE_DIR" "$CI" "$NONINTERACTIVE" "$GIT_TERMINAL_PROMPT""#,
+        );
+        let outcome = run_command(
+            Path::new("/bin/sh"),
+            &["-c".to_owned(), script],
+            OsStr::new("/usr/bin:/bin"),
+            Duration::from_secs(10),
+        );
+        assert!(outcome.success, "{outcome:?}");
+        assert_eq!(
+            outcome.output,
+            "/usr/bin:/bin\n/fixture/home\n/fixture/tmp\n/fixture/cache\ntrue\n1\n0"
+        );
     }
 
     #[test]
@@ -1315,11 +1381,11 @@ mod tests {
     #[test]
     fn recipes_are_fixed_and_respect_prerequisites() {
         let empty = fake_bin_dir(&[]);
-        let with_brew = fake_bin_dir(&["brew", "curl", "bash", "sh"]);
+        let with_brew = fake_bin_dir(&["brew"]);
         let node = find_spec(Os::Mac, "node").expect("node");
         assert!(matches!(
             plan_for(node, Os::Mac, &path_of(&empty)),
-            Plan::Manual { .. }
+            Plan::Manual(_)
         ));
         let Plan::Auto(recipe) = plan_for(node, Os::Mac, &path_of(&with_brew)) else {
             panic!("brew should make node auto-installable");
@@ -1331,7 +1397,7 @@ mod tests {
                 Os::Linux,
                 &path_of(&with_brew)
             ),
-            Plan::Manual { .. }
+            Plan::Manual(_)
         ));
 
         let codex = find_spec(Os::Mac, "codex-cli").expect("codex");
@@ -1340,33 +1406,30 @@ mod tests {
         };
         assert_eq!(recipe.display, "npm install -g @openai/codex");
         assert_eq!(recipe.args, ["install", "-g", "@openai/codex"]);
+    }
 
-        let grok = find_spec(Os::Mac, "grok-cli").expect("grok");
-        let Plan::Auto(recipe) = plan_for(grok, Os::Mac, &path_of(&with_brew)) else {
-            panic!("grok script");
-        };
-        assert_eq!(
-            recipe.display,
-            "curl -fsSL https://x.ai/cli/install.sh | sh"
-        );
-        assert_eq!(recipe.program, "sh");
-        assert!(matches!(
-            plan_for(grok, Os::Mac, &path_of(&empty)),
-            Plan::Manual { .. }
-        ));
-        assert!(matches!(
-            plan_for(grok, Os::Windows, &path_of(&with_brew)),
-            Plan::Manual { .. }
-        ));
-        let agy = find_spec(Os::Linux, "antigravity-cli").expect("agy");
-        let Plan::Auto(recipe) = plan_for(agy, Os::Linux, &path_of(&with_brew)) else {
-            panic!("agy script");
-        };
-        assert_eq!(
-            recipe.display,
-            "curl -fsSL https://antigravity.google/cli/install.sh | bash"
-        );
-        assert_eq!(recipe.args[0], "-c");
+    #[test]
+    fn remote_script_providers_are_manual_on_every_platform() {
+        let binaries = fake_bin_dir(&["curl", "sh", "bash", "powershell", "npm"]);
+        let path = path_of(&binaries);
+        for os in [Os::Mac, Os::Windows, Os::Linux] {
+            let automatic = select_specs(os, None, &path).expect("automatic selection");
+            for (id, official_site) in [
+                ("antigravity-cli", "https://antigravity.google/"),
+                ("grok-cli", "https://docs.grok.com/"),
+                ("cursor", "https://prod.cursor.com/"),
+            ] {
+                let spec = find_spec(os, id).expect(id);
+                assert!(matches!(plan_for(spec, os, &path), Plan::Manual(_)));
+                let status = status_for(spec, os, &path, true);
+                assert!(!status.can_auto_install, "{id} on {os:?}");
+                assert_eq!(status.install_command_display, None);
+                assert!(status
+                    .manual_note
+                    .is_some_and(|note| note.contains(official_site)));
+                assert!(!automatic.iter().any(|spec| spec.id == id));
+            }
+        }
     }
 
     #[test]
@@ -1395,7 +1458,7 @@ mod tests {
             assert_eq!(recipe.display, "uv tool install mistral-vibe");
             assert_eq!(recipe.program, "uv");
             assert_eq!(recipe.args, ["tool", "install", "mistral-vibe"]);
-            let Plan::Manual { note, .. } = plan_for(vibe, os, &path_of(&empty)) else {
+            let Plan::Manual(note) = plan_for(vibe, os, &path_of(&empty)) else {
                 panic!("Vibe requires uv");
             };
             assert!(note.contains(&recipe.display));
@@ -1495,7 +1558,129 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn run_command_reports_spawn_failure() {
+    fn installer_group_dies_when_its_rust_parent_is_killed() {
+        assert_parent_death_terminates_group(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_group_stays_guarded_after_installer_exits() {
+        assert_parent_death_terminates_group(true);
+    }
+
+    #[cfg(unix)]
+    fn assert_parent_death_terminates_group(installer_exited: bool) {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut parent = installer_test_helper("supervise_installer_for_parent_death_test")
+            .env(
+                "MARS_INSTALLER_TEST_EXIT_FIRST",
+                installer_exited.to_string(),
+            )
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn installer parent");
+        let stdout = parent.stdout.take().expect("piped parent stdout");
+        let (sender, receiver) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut group = None;
+        let mut ready = false;
+        let mut phase_ready = !installer_exited;
+        while group.is_none() || !ready || !phase_ready {
+            let Ok(line) =
+                receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            else {
+                break;
+            };
+            if let Some(pid) = line.strip_prefix("installer group ") {
+                group = pid.parse::<libc::pid_t>().ok().filter(|pid| *pid > 1);
+            }
+            ready |= line == "installer descendant ready";
+            phase_ready |= line == "installer exit reported";
+        }
+
+        let killed = parent.kill();
+        let status = parent.wait();
+        // The descendant ignores TERM and inherits this pipe. EOF proves that
+        // it stopped even on systems where an orphan can briefly be a zombie.
+        let closed = matches!(
+            receiver.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        if let Some(group) = group.filter(|_| !closed) {
+            // SAFETY: The helper reported the group of its own supervised child.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+        drop(receiver);
+        reader.join().expect("read helper output");
+        assert!(
+            group.is_some() && ready && phase_ready,
+            "installer descendant did not start"
+        );
+        killed.expect("kill installer parent");
+        assert_eq!(
+            status.expect("reap installer parent").signal(),
+            Some(libc::SIGKILL)
+        );
+        assert!(closed, "installer descendant survived parent SIGKILL");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "run as the disposable parent by installer_group_dies_when_its_rust_parent_is_killed"]
+    fn supervise_installer_for_parent_death_test() {
+        use std::io::Write;
+
+        let exit_first = std::env::var("MARS_INSTALLER_TEST_EXIT_FIRST").expect("test mode");
+        let script = r#"
+            /bin/sh -c 'trap "" TERM; echo "installer descendant ready"; exec sleep 30' &
+            if [ "$1" = false ]; then
+                wait "$!"
+            fi
+        "#;
+        let (mut command, mut containment) = supervised_command(
+            Path::new("/bin/sh"),
+            &[
+                "-c".to_owned(),
+                script.to_owned(),
+                "installer-test".to_owned(),
+                exit_first.to_owned(),
+            ],
+            OsStr::new("/usr/bin:/bin:/run/current-system/sw/bin"),
+        )
+        .expect("build supervised installer");
+        let mut child = command
+            .stdout(Stdio::inherit())
+            .spawn()
+            .expect("spawn installer");
+        drop(command);
+        let mut stdout = std::io::stdout();
+        writeln!(stdout, "installer group {}", child.id()).expect("announce group");
+        if exit_first == "true" {
+            let mut status = String::new();
+            containment
+                .status_reader
+                .read_to_string(&mut status)
+                .expect("read installer exit code");
+            assert_eq!(status, "0\n");
+            writeln!(stdout, "installer exit reported").expect("announce exit");
+        }
+        child.wait().expect("wait for installer");
+        drop(containment);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_reports_missing_executable() {
         let outcome = run_command(
             Path::new("/nonexistent/installer"),
             &[],
@@ -1503,8 +1688,7 @@ mod tests {
             Duration::from_secs(1),
         );
         assert!(!outcome.success);
-        assert!(outcome
-            .error
-            .is_some_and(|error| error.starts_with("Failed to start installer")));
+        assert_eq!(outcome.exit_code, Some(127));
+        assert!(outcome.output.contains("/nonexistent/installer"));
     }
 }
