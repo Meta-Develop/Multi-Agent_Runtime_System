@@ -3042,10 +3042,23 @@ fn repopulate_isolated_base_oids_from_closed_loop_state(
                     )
                 })?;
                 for deferred_id in &record.deferred_assignment_ids {
-                    assignment_metadata.insert_isolated_base_oid(deferred_id.clone(), oid);
+                    if !megafile_state
+                        .blocking_targets_by_deferred
+                        .contains_key(deferred_id)
+                    {
+                        assignment_metadata.insert_isolated_base_oid(deferred_id.clone(), oid);
+                    }
                 }
             }
         }
+    }
+    for (deferred_id, oid_str) in &megafile_state.composed_base_oid_by_deferred {
+        let oid = Oid::from_str(oid_str).with_context(|| {
+            format!(
+                "paused megafile state has invalid composed_base_oid '{oid_str}' for '{deferred_id}'"
+            )
+        })?;
+        assignment_metadata.insert_isolated_base_oid(deferred_id.clone(), oid);
     }
     for record in &runtime_breaking_state.records {
         if let Some(oid_str) = record.isolated_base_oid.as_deref() {
@@ -3074,7 +3087,7 @@ fn runtime_breaking_core_patch_artifact_path(proposal_id: &str) -> String {
             slug.push('-');
             prev_dash = true;
         }
-        if slug.len() >= 24 {
+        if slug.len() >= 18 {
             break;
         }
     }
@@ -3084,7 +3097,9 @@ fn runtime_breaking_core_patch_artifact_path(proposal_id: &str) -> String {
     } else {
         trimmed
     };
-    format!("reports/runtime-breaking-{slug}-core.patch")
+    let prop_hash = crate::artifacts::state_auth::sha256_hex(proposal_id.as_bytes());
+    let short_hash = &prop_hash[..8];
+    format!("reports/runtime-breaking-{slug}-{short_hash}-core.patch")
 }
 
 fn persist_breaking_change_core_patches(
@@ -3116,6 +3131,87 @@ fn persist_breaking_change_core_patches(
     Ok(())
 }
 
+fn build_and_verify_runtime_breaking_unified_candidate_patch(
+    repo: &Path,
+    ordered_patches: &[(String, Vec<u8>)],
+) -> Result<Vec<u8>> {
+    if ordered_patches.is_empty() {
+        bail!("runtime breaking-change unified candidate has no verified patches to assemble");
+    }
+    let git_repo = crate::git_repository::open(repo).context(
+        "failed to open repository for runtime breaking-change unified candidate verification",
+    )?;
+    let head_tree = git_repo
+        .head()
+        .context(
+            "repository has no HEAD for runtime breaking-change unified candidate verification",
+        )?
+        .peel_to_commit()
+        .context(
+            "failed to peel HEAD commit for runtime breaking-change unified candidate verification",
+        )?
+        .tree()
+        .context(
+            "failed to read HEAD tree for runtime breaking-change unified candidate verification",
+        )?;
+    let mut current_tree_id = head_tree.id();
+    for (label, patch_bytes) in ordered_patches {
+        let diff = git2::Diff::from_buffer(patch_bytes).with_context(|| {
+            format!("runtime breaking-change patch '{label}' is not a valid git diff")
+        })?;
+        let current_tree = git_repo.find_tree(current_tree_id).with_context(|| {
+            format!("failed to load intermediate candidate tree before applying '{label}'")
+        })?;
+        let mut index = git_repo
+            .apply_to_tree(&current_tree, &diff, None)
+            .with_context(|| {
+                format!(
+                    "runtime breaking-change patch '{label}' does not apply cleanly onto primary HEAD tree"
+                )
+            })?;
+        if index.has_conflicts() {
+            bail!("runtime breaking-change patch '{label}' introduced tree conflicts");
+        }
+        current_tree_id = index
+            .write_tree_to(&git_repo)
+            .with_context(|| format!("failed to write candidate tree after applying '{label}'"))?;
+    }
+    if current_tree_id == head_tree.id() {
+        bail!(
+            "runtime breaking-change unified candidate produced no net tree changes relative to primary HEAD"
+        );
+    }
+    let final_tree = git_repo
+        .find_tree(current_tree_id)
+        .context("failed to load final verified runtime breaking-change candidate tree")?;
+    let composite_diff = git_repo
+        .diff_tree_to_tree(Some(&head_tree), Some(&final_tree), None)
+        .context("failed to render canonical runtime breaking-change unified candidate diff")?;
+    let mut unified_bytes = Vec::new();
+    composite_diff
+        .print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
+            match line.origin() {
+                '+' | '-' | ' ' => unified_bytes.push(line.origin() as u8),
+                _ => {}
+            }
+            unified_bytes.extend_from_slice(line.content());
+            true
+        })
+        .context("failed to serialize canonical runtime breaking-change unified candidate patch")?;
+    let parsed_unified = git2::Diff::from_buffer(&unified_bytes).context(
+        "rendered runtime breaking-change unified candidate patch is not a valid git diff",
+    )?;
+    let verified_index = git_repo
+        .apply_to_tree(&head_tree, &parsed_unified, None)
+        .context(
+            "rendered runtime breaking-change unified candidate patch does not apply cleanly to primary HEAD",
+        )?;
+    if verified_index.has_conflicts() {
+        bail!("rendered runtime breaking-change unified candidate patch introduced tree conflicts");
+    }
+    Ok(unified_bytes)
+}
+
 fn finalize_runtime_breaking_change_outputs_and_validate_bounds(
     repo: &Path,
     plan: &SupervisorPlan,
@@ -3124,66 +3220,9 @@ fn finalize_runtime_breaking_change_outputs_and_validate_bounds(
     artifact_writer: &mut ArtifactRunWriter,
     success: &mut bool,
 ) -> Result<()> {
-    if !runtime_breaking_state.records.is_empty() {
-        // Export a unified breaking-change candidate patch combining all recorded
-        // core patches with any accepted spawned follow-up candidate patches so
-        // the core refactor is preserved in the run's candidate output.
-        let mut unified_bytes = Vec::new();
-        for rec in &runtime_breaking_state.records {
-            if let Some(core_rel) = rec.core_patch_artifact.as_deref() {
-                if let Some(bytes) = artifact_writer
-                    .read_optional_authenticated(Path::new(core_rel), MAX_SUPERVISOR_REPORT_BYTES)?
-                {
-                    if !unified_bytes.is_empty() && !unified_bytes.ends_with(b"\n") {
-                        unified_bytes.push(b'\n');
-                    }
-                    unified_bytes.extend_from_slice(&bytes);
-                }
-            }
-            for spawned_id in &rec.spawned_assignment_ids {
-                let candidate_patch_rel =
-                    Path::new("reports").join(format!("{spawned_id}.candidate.patch"));
-                if let Some(bytes) = artifact_writer.read_optional_authenticated(
-                    &candidate_patch_rel,
-                    MAX_SUPERVISOR_REPORT_BYTES,
-                )? {
-                    if !bytes.is_empty() {
-                        if !unified_bytes.is_empty() && !unified_bytes.ends_with(b"\n") {
-                            unified_bytes.push(b'\n');
-                        }
-                        unified_bytes.extend_from_slice(&bytes);
-                    }
-                }
-            }
-        }
-        if !unified_bytes.is_empty() {
-            let unified_rel = "reports/runtime-breaking-unified-candidate.patch";
-            let written = artifact_writer.write_bytes(
-                unified_rel,
-                &unified_bytes,
-                ArtifactFileDisposition::PrivateEvidence,
-            )?;
-            for rec in &mut runtime_breaking_state.records {
-                rec.unified_candidate_patch_artifact = Some(unified_rel.to_string());
-            }
-            collected.findings.push(Finding {
-                severity: FindingSeverity::Info,
-                message: format!(
-                    "{}runtime_breaking_change] preserved core + follow-up unified candidate patch at '{}' (sha256: {})",
-                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX, unified_rel, written.sha256
-                ),
-                paths: Vec::new(),
-            });
-        }
-        artifact_writer.write_json(
-            super::dynamic_replan::RUNTIME_BREAKING_CHANGES_ARTIFACT_PATH,
-            runtime_breaking_state,
-            ArtifactFileDisposition::PrivateEvidence,
-        )?;
-    }
-
     // Wire approved runtime breaking-change declarations into the real
-    // `follow_up_queue` bounds verifier on the production finalization path.
+    // `follow_up_queue` bounds verifier on the production finalization path
+    // BEFORE deciding whether a unified candidate patch may be published.
     let generated_tasks: Vec<GeneratedFollowUpTaskRecord> = collected
         .orchestrator_reports
         .iter()
@@ -3204,6 +3243,149 @@ fn finalize_runtime_breaking_change_outputs_and_validate_bounds(
             ),
             paths: Vec::new(),
         });
+    }
+
+    if !runtime_breaking_state.records.is_empty() {
+        for rec in &mut runtime_breaking_state.records {
+            rec.unified_candidate_patch_artifact = None;
+        }
+        let reports_by_id: BTreeMap<&str, &OrchestratorReviewReport> = collected
+            .orchestrator_reports
+            .iter()
+            .map(|report| (report.id.as_str(), report))
+            .collect();
+        let mut withhold_reasons = Vec::new();
+        let mut ordered_patches: Vec<(String, Vec<u8>)> = Vec::new();
+
+        for rec in &runtime_breaking_state.records {
+            if let Some(origin_report) = reports_by_id.get(rec.origin_assignment_id.as_str()) {
+                if report_failed(*origin_report) {
+                    withhold_reasons.push(format!(
+                        "origin assignment '{}' for proposal '{}' was not accepted",
+                        rec.origin_assignment_id, rec.proposal_id
+                    ));
+                }
+            }
+            if rec.spawned_assignment_ids.is_empty() {
+                withhold_reasons.push(format!(
+                    "proposal '{}' has no spawned follow-up assignments",
+                    rec.proposal_id
+                ));
+            }
+            match rec.core_patch_artifact.as_deref() {
+                Some(core_rel) => {
+                    match artifact_writer.read_optional_authenticated(
+                        Path::new(core_rel),
+                        MAX_SUPERVISOR_REPORT_BYTES,
+                    )? {
+                        Some(bytes) if !bytes.is_empty() => {
+                            ordered_patches.push((format!("core:{}", rec.proposal_id), bytes));
+                        }
+                        _ => {
+                            withhold_reasons.push(format!(
+                                "core patch artifact '{}' for proposal '{}' is missing or empty",
+                                core_rel, rec.proposal_id
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    withhold_reasons.push(format!(
+                        "proposal '{}' is missing a persisted core patch artifact",
+                        rec.proposal_id
+                    ));
+                }
+            }
+            for spawned_id in &rec.spawned_assignment_ids {
+                match reports_by_id.get(spawned_id.as_str()) {
+                    Some(report) if !report_failed(*report) => {
+                        let candidate_patch_rel =
+                            Path::new("reports").join(format!("{spawned_id}.candidate.patch"));
+                        if let Some(bytes) = artifact_writer.read_optional_authenticated(
+                            &candidate_patch_rel,
+                            MAX_SUPERVISOR_REPORT_BYTES,
+                        )? {
+                            if !bytes.is_empty() {
+                                ordered_patches.push((spawned_id.clone(), bytes));
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        withhold_reasons.push(format!(
+                            "spawned follow-up assignment '{}' for proposal '{}' was rejected or failed",
+                            spawned_id, rec.proposal_id
+                        ));
+                    }
+                    None => {
+                        withhold_reasons.push(format!(
+                            "spawned follow-up assignment '{}' for proposal '{}' has no accepted report",
+                            spawned_id, rec.proposal_id
+                        ));
+                    }
+                }
+            }
+        }
+
+        if !withhold_reasons.is_empty() {
+            *success = false;
+            collected.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message: format!(
+                    "{}runtime_breaking_change] withholding unified candidate patch: {}",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                    withhold_reasons.join("; ")
+                ),
+                paths: Vec::new(),
+            });
+        } else if !*success {
+            collected.findings.push(Finding {
+                severity: FindingSeverity::Warning,
+                message: format!(
+                    "{}runtime_breaking_change] withholding unified candidate patch because the run did not succeed",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX
+                ),
+                paths: Vec::new(),
+            });
+        } else {
+            match build_and_verify_runtime_breaking_unified_candidate_patch(repo, &ordered_patches)
+            {
+                Ok(unified_bytes) => {
+                    let unified_rel = "reports/runtime-breaking-unified-candidate.patch";
+                    let written = artifact_writer.write_bytes(
+                        unified_rel,
+                        &unified_bytes,
+                        ArtifactFileDisposition::PrivateEvidence,
+                    )?;
+                    for rec in &mut runtime_breaking_state.records {
+                        rec.unified_candidate_patch_artifact = Some(unified_rel.to_string());
+                    }
+                    collected.findings.push(Finding {
+                        severity: FindingSeverity::Info,
+                        message: format!(
+                            "{}runtime_breaking_change] verified and preserved core + accepted follow-up unified candidate patch at '{}' (sha256: {})",
+                            CLOSED_LOOP_COORDINATION_FINDING_PREFIX, unified_rel, written.sha256
+                        ),
+                        paths: Vec::new(),
+                    });
+                }
+                Err(err) => {
+                    *success = false;
+                    collected.findings.push(Finding {
+                        severity: FindingSeverity::Error,
+                        message: format!(
+                            "{}runtime_breaking_change] withholding unified candidate patch after apply_to_tree verification failed: {err:#}",
+                            CLOSED_LOOP_COORDINATION_FINDING_PREFIX
+                        ),
+                        paths: Vec::new(),
+                    });
+                }
+            }
+        }
+        artifact_writer.write_json(
+            super::dynamic_replan::RUNTIME_BREAKING_CHANGES_ARTIFACT_PATH,
+            runtime_breaking_state,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
     }
     Ok(())
 }
@@ -3348,12 +3530,15 @@ fn evaluate_megafile_wave_admission(
             let Some(assignment) = plan.assignments.get(idx) else {
                 continue;
             };
-            // Do not block an already-scheduled decomposition wave targeting this file.
+            // Do not block an already-scheduled decomposition wave as an ordinary assignment.
             let target_key = serializable_path(&assessment.path);
             if megafile_state
                 .active_decomposition_by_target
-                .get(&target_key)
-                .is_some_and(|decomp_id| decomp_id == &assignment.id)
+                .values()
+                .any(|decomp_id| decomp_id == &assignment.id)
+                || megafile_state
+                    .active_decomposition_by_target
+                    .contains_key(&target_key)
             {
                 continue;
             }
@@ -3639,6 +3824,13 @@ fn evaluate_megafile_wave_admission(
                 megafile_state
                     .deferred_by_target
                     .insert(target_key.clone(), deferred_ids.clone());
+                for deferred_id in &deferred_ids {
+                    megafile_state
+                        .blocking_targets_by_deferred
+                        .entry(deferred_id.clone())
+                        .or_default()
+                        .insert(target_key.clone());
+                }
                 megafile_state
                     .active_decomposition_by_target
                     .insert(target_key, decomp_id.clone());
@@ -3895,6 +4087,138 @@ fn materialize_verified_megafile_base_commit(
     Ok((decomposed_base_oid, patch_bytes))
 }
 
+fn compose_verified_megafile_base_commits_in_odb(
+    repo: &Path,
+    deferred_id: &str,
+    target_oids: &[(String, Oid)],
+    required_replacements: &[PathBuf],
+) -> Result<Oid> {
+    if target_oids.len() < 2 {
+        bail!(
+            "multi-target megafile base composition for '{deferred_id}' requires at least 2 verified targets"
+        );
+    }
+    let primary_head = current_head_oid(repo)?;
+    let main_repo = crate::git_repository::open(repo)
+        .context("failed to open repository for multi-megafile isolated base composition")?;
+    let primary_commit = main_repo
+        .find_commit(primary_head)
+        .context("failed to load primary HEAD commit for multi-megafile composition")?;
+    let primary_tree = primary_commit
+        .tree()
+        .context("failed to load primary HEAD tree for multi-megafile composition")?;
+
+    let mut current_tree_id = primary_tree.id();
+    for (target_key, target_oid) in target_oids {
+        let target_commit = main_repo.find_commit(*target_oid).with_context(|| {
+            format!(
+                "verified megafile decomposition commit {target_oid} for '{target_key}' is missing from repository ODB"
+            )
+        })?;
+        let target_tree = target_commit.tree().with_context(|| {
+            format!(
+                "failed to load tree for verified megafile decomposition commit {target_oid} ('{target_key}')"
+            )
+        })?;
+        let diff = main_repo
+            .diff_tree_to_tree(Some(&primary_tree), Some(&target_tree), None)
+            .with_context(|| {
+                format!("failed to compute verified megafile decomposition diff for '{target_key}'")
+            })?;
+        let current_tree = main_repo.find_tree(current_tree_id).with_context(|| {
+            format!(
+                "failed to load intermediate composed megafile tree before applying '{target_key}'"
+            )
+        })?;
+        let mut index = main_repo
+            .apply_to_tree(&current_tree, &diff, None)
+            .with_context(|| {
+                format!(
+                    "verified megafile decomposition for '{target_key}' conflicts when composing isolated base commit for '{deferred_id}'"
+                )
+            })?;
+        if index.has_conflicts() {
+            bail!(
+                "verified megafile decomposition for '{target_key}' introduced tree conflicts when composing isolated base commit for '{deferred_id}'"
+            );
+        }
+        current_tree_id = index.write_tree_to(&main_repo).with_context(|| {
+            format!(
+                "failed to write composed megafile tree after applying '{target_key}' for '{deferred_id}'"
+            )
+        })?;
+    }
+    if current_tree_id == primary_tree.id() {
+        bail!(
+            "composed isolated megafile base tree for '{deferred_id}' unexpectedly matched primary HEAD"
+        );
+    }
+    let composed_tree = main_repo
+        .find_tree(current_tree_id)
+        .context("failed to load composed isolated megafile tree")?;
+    for replacement in required_replacements {
+        let normalized = crate::sync::normalize_repo_relative_path(replacement)?;
+        composed_tree.get_path(&normalized).with_context(|| {
+            format!(
+                "verified replacement file '{}' is missing from composed isolated megafile base commit for '{deferred_id}'",
+                normalized.display()
+            )
+        })?;
+    }
+    let sig = git2::Signature::new(
+        "MARS Megafile Decomposition",
+        "mars-megafile-decomp@localhost",
+        &primary_commit.time(),
+    )
+    .context("failed to construct composed megafile decomposition commit signature")?;
+    let target_list: Vec<&str> = target_oids.iter().map(|(key, _)| key.as_str()).collect();
+    let composed_oid = main_repo
+        .commit(
+            None,
+            &sig,
+            &sig,
+            &format!(
+                "Composed verified isolated megafile decompositions [{}] for '{}'",
+                target_list.join(", "),
+                deferred_id
+            ),
+            &composed_tree,
+            &[&primary_commit],
+        )
+        .context("failed to create composed isolated megafile decomposition base commit")?;
+    if composed_oid == primary_head {
+        bail!(
+            "composed isolated megafile base commit for '{deferred_id}' unexpectedly matched primary HEAD"
+        );
+    }
+    Ok(composed_oid)
+}
+
+/// Composes multiple verified isolated megafile decomposition commits
+/// sequentially onto primary HEAD purely in-memory via `apply_to_tree` (NEVER
+/// mutating primary), failing closed on any conflict or missing replacement file.
+fn compose_verified_megafile_base_commits(
+    repo: &Path,
+    deferred_id: &str,
+    target_oids: &[(String, Oid)],
+    required_replacements: &[PathBuf],
+) -> Result<Oid> {
+    let primary_before = crate::merge::primary_state_sha256_for_repo(repo)?;
+    let composed_oid = compose_verified_megafile_base_commits_in_odb(
+        repo,
+        deferred_id,
+        target_oids,
+        required_replacements,
+    )?;
+    let primary_after = crate::merge::primary_state_sha256_for_repo(repo)?;
+    if primary_after != primary_before {
+        bail!(
+            "primary worktree state changed during composed isolated megafile base commit creation; aborting fail-closed"
+        );
+    }
+    Ok(composed_oid)
+}
+
 /// Reconciles completed isolated `megafile_decomposition` waves: verifies
 /// replacement files strictly inside the isolated decomposition worktree
 /// (failing closed if the worktree cannot be listed or resolved), creates a
@@ -3918,7 +4242,20 @@ fn reconcile_completed_megafile_decomposition_wave(
         return Ok(MegafileReconcileOutcome::default());
     }
 
+    // Backfill blocking_targets_by_deferred from deferred_by_target so even
+    // checkpoints or test fixtures lacking the reverse map enforce full gating.
+    for (target_key, deferred_ids) in &megafile_state.deferred_by_target {
+        for deferred_id in deferred_ids {
+            megafile_state
+                .blocking_targets_by_deferred
+                .entry(deferred_id.clone())
+                .or_default()
+                .insert(target_key.clone());
+        }
+    }
+
     let mut reconcile = MegafileReconcileOutcome::default();
+    let mut candidate_deferred_ids: BTreeSet<String> = BTreeSet::new();
     let active_pairs: Vec<(String, String)> = megafile_state
         .active_decomposition_by_target
         .iter()
@@ -4090,24 +4427,15 @@ fn reconcile_completed_megafile_decomposition_wave(
             .active_decomposition_by_target
             .remove(&target_key);
         megafile_state.verified_targets.insert(target_key.clone());
+        megafile_state
+            .verified_base_oid_by_target
+            .insert(target_key.clone(), decomposed_base_oid.to_string());
         let deferred_ids = megafile_state
             .deferred_by_target
             .remove(&target_key)
             .unwrap_or_default();
-        for deferred_id in &deferred_ids {
-            reconcile
-                .resumed_base_oids
-                .insert(deferred_id.clone(), decomposed_base_oid);
-            if let Some(idx) = plan.assignments.iter().position(|a| &a.id == deferred_id) {
-                if progress
-                    .indexed_outcomes
-                    .get(idx)
-                    .is_some_and(Option::is_none)
-                {
-                    reconcile.resumed_indices.insert(idx);
-                }
-            }
-        }
+        candidate_deferred_ids.extend(deferred_ids.iter().cloned());
+
         let wave_number = megafile_state
             .records
             .iter()
@@ -4123,14 +4451,13 @@ fn reconcile_completed_megafile_decomposition_wave(
             candidate_patch_bytes,
         ));
         let message = format!(
-            "{}megafile] verified decomposition wave '{}' for '{}' ({} replacement file(s), isolated base commit {}, candidate '{}') and resumed [{}]",
+            "{}megafile] verified decomposition wave '{}' for '{}' ({} replacement file(s), isolated base commit {}, candidate '{}')",
             CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
             decomp_id,
             target_path.display(),
             completion.replacement_paths.len(),
             decomposed_base_oid,
             patch_artifact_path,
-            deferred_ids.join(", ")
         );
         if let Some(rec) = megafile_state
             .records
@@ -4148,6 +4475,150 @@ fn reconcile_completed_megafile_decomposition_wave(
             severity: FindingSeverity::Info,
             message,
             paths: completion.replacement_paths.clone(),
+        });
+    }
+
+    // Resume each deferred assignment ONLY after ALL of its blocking megafile
+    // targets are verified. When multiple targets blocked one assignment,
+    // compose their verified decompositions sequentially onto primary HEAD into
+    // one verified isolated base commit (failing closed on conflict).
+    for deferred_id in candidate_deferred_ids {
+        let Some(blocking_targets) = megafile_state
+            .blocking_targets_by_deferred
+            .get(&deferred_id)
+            .cloned()
+        else {
+            continue;
+        };
+        let still_unverified: Vec<String> = blocking_targets
+            .iter()
+            .filter(|target| {
+                !megafile_state.verified_targets.contains(*target)
+                    || megafile_state
+                        .deferred_by_target
+                        .get(*target)
+                        .is_some_and(|ids| ids.contains(&deferred_id))
+            })
+            .cloned()
+            .collect();
+        if !still_unverified.is_empty() {
+            reconcile.findings.push(Finding {
+                severity: FindingSeverity::Info,
+                message: format!(
+                    "{}megafile] deferred assignment '{}' remains blocked awaiting verification of remaining megafile target(s): [{}]",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                    deferred_id,
+                    still_unverified.join(", ")
+                ),
+                paths: still_unverified.iter().map(PathBuf::from).collect(),
+            });
+            continue;
+        }
+
+        let mut target_oids: Vec<(String, Oid)> = Vec::with_capacity(blocking_targets.len());
+        let mut required_replacements: Vec<PathBuf> = Vec::new();
+        let mut lookup_error: Option<String> = None;
+        for target_key in &blocking_targets {
+            let oid_str = megafile_state
+                .verified_base_oid_by_target
+                .get(target_key)
+                .cloned()
+                .or_else(|| {
+                    megafile_state
+                        .records
+                        .iter()
+                        .rev()
+                        .find(|r| {
+                            serializable_path(&r.target_path) == *target_key
+                                && r.status
+                                    == super::dynamic_replan::MegafileDecompositionWaveStatus::VerifiedAndResumed
+                        })
+                        .and_then(|r| r.decomposed_base_oid.clone())
+                });
+            match oid_str.as_deref().map(Oid::from_str) {
+                Some(Ok(oid)) => {
+                    target_oids.push((target_key.clone(), oid));
+                    if let Some(rec) = megafile_state.records.iter().rev().find(|r| {
+                        serializable_path(&r.target_path) == *target_key
+                            && r.status
+                                == super::dynamic_replan::MegafileDecompositionWaveStatus::VerifiedAndResumed
+                    }) {
+                        required_replacements.extend(rec.replacement_paths.iter().cloned());
+                    }
+                }
+                _ => {
+                    lookup_error = Some(format!(
+                        "missing or invalid verified decomposed_base_oid for target '{target_key}'"
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some(err_msg) = lookup_error {
+            reconcile.verification_failed = true;
+            reconcile.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message: format!(
+                    "{}megafile] refusing to resume deferred assignment '{}': {err_msg}",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX, deferred_id
+                ),
+                paths: blocking_targets.iter().map(PathBuf::from).collect(),
+            });
+            continue;
+        }
+
+        let final_base_oid = match target_oids.as_slice() {
+            [(_, single_oid)] => *single_oid,
+            _ => match compose_verified_megafile_base_commits(
+                repo,
+                &deferred_id,
+                &target_oids,
+                &required_replacements,
+            ) {
+                Ok(composed_oid) => composed_oid,
+                Err(err) => {
+                    reconcile.verification_failed = true;
+                    reconcile.findings.push(Finding {
+                        severity: FindingSeverity::Error,
+                        message: format!(
+                            "{}megafile] failed to compose verified isolated megafile base commit for '{}': {err:#}",
+                            CLOSED_LOOP_COORDINATION_FINDING_PREFIX, deferred_id
+                        ),
+                        paths: blocking_targets.iter().map(PathBuf::from).collect(),
+                    });
+                    continue;
+                }
+            },
+        };
+
+        megafile_state
+            .blocking_targets_by_deferred
+            .remove(&deferred_id);
+        megafile_state
+            .composed_base_oid_by_deferred
+            .insert(deferred_id.clone(), final_base_oid.to_string());
+        reconcile
+            .resumed_base_oids
+            .insert(deferred_id.clone(), final_base_oid);
+        if let Some(idx) = plan.assignments.iter().position(|a| a.id == deferred_id) {
+            if progress
+                .indexed_outcomes
+                .get(idx)
+                .is_some_and(Option::is_none)
+            {
+                reconcile.resumed_indices.insert(idx);
+            }
+        }
+        reconcile.findings.push(Finding {
+            severity: FindingSeverity::Info,
+            message: format!(
+                "{}megafile] resumed deferred assignment '{}' on verified isolated base commit {} covering {} megafile target(s)",
+                CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                deferred_id,
+                final_base_oid,
+                target_oids.len()
+            ),
+            paths: blocking_targets.iter().map(PathBuf::from).collect(),
         });
     }
 
@@ -29726,6 +30197,7 @@ mod run_scoped_replan_scheduler_tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn closed_loop_megafile_blocking_and_auto_decompose_wave_lifecycle_and_resume() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -30243,6 +30715,9 @@ mod run_scoped_replan_scheduler_tests {
                 decomp_id.clone(),
             )]),
             verified_targets: BTreeSet::new(),
+            blocking_targets_by_deferred: BTreeMap::new(),
+            verified_base_oid_by_target: BTreeMap::new(),
+            composed_base_oid_by_deferred: BTreeMap::new(),
             records: vec![super::dynamic_replan::MegafileDecompositionWaveRecord {
                 wave: 1,
                 target_path: PathBuf::from("src/monolith.rs"),
@@ -30336,6 +30811,7 @@ mod run_scoped_replan_scheduler_tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn closed_loop_runtime_breaking_change_respects_default_off_and_isolated_dispatch() -> Result<()>
     {
@@ -30593,6 +31069,937 @@ mod run_scoped_replan_scheduler_tests {
             std::fs::read_to_string(repo_path.join("src/core/api.rs"))?,
             original_core,
             "primary worktree must never be mutated"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closed_loop_megafile_multi_target_defers_until_all_verified_and_composes_base() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main")?;
+        std::fs::create_dir_all(repo_path.join("src"))?;
+        let original_a = "pub fn mega_a_fn() {}\n".repeat(40);
+        let original_b = "pub fn mega_b_fn() {}\n".repeat(40);
+        std::fs::write(repo_path.join("src/mega_a.rs"), &original_a)?;
+        std::fs::write(repo_path.join("src/mega_b.rs"), &original_b)?;
+        let repo = crate::git_repository::open(&repo_path)?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("src/mega_a.rs"))?;
+        index.add_path(Path::new("src/mega_b.rs"))?;
+        index.write()?;
+        let tree = repo.find_tree(index.write_tree()?)?;
+        let sig = git2::Signature::now("Test", "test@example.com")?;
+        let primary_head = repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+        drop(tree);
+        drop(repo);
+
+        let policy = crate::megafile::MegafileCoordinationPolicy {
+            mode: crate::megafile::MegafilePolicyMode::AutoDecompose,
+            thresholds: crate::megafile::MegafileThresholds {
+                calibration: crate::megafile::MegafileThresholdCalibration::Configured,
+                file_bytes: 200,
+                file_lines: 15,
+                growth_bytes: 100,
+                growth_lines: 10,
+                claim_count: 4,
+                collision_count: 2,
+                activity_window_records: 64,
+            },
+            max_decomposition_waves: 4,
+        };
+        let mut plan = SupervisorPlan {
+            version: SUPERVISOR_SCHEMA_VERSION,
+            task: "Multi-megafile composition test".to_string(),
+            task_file: None,
+            max_depth: 2,
+            max_child_assignments: 6,
+            max_child_retries: 1,
+            max_gate_corrections: 1,
+            child_timeout_seconds: 60,
+            semantic_coordination: SemanticCoordinationMode::Off,
+            role_models: BTreeMap::new(),
+            model_pricing: BTreeMap::new(),
+            review_lenses: Vec::new(),
+            review_lens_correlation: Default::default(),
+            review_aggregation_policy: ReviewAggregationPolicy::AllMustAccept,
+            assignments: vec![OrchestratorAssignment {
+                id: "o1-combo".to_string(),
+                assignment_shape: None,
+                phase: AssignmentPhase::Execution,
+                runtime: None,
+                role: AgentRole::ChildOrchestrator,
+                role_category: Some(RoleCategory::DelegatingCoordinator),
+                selection_source: None,
+                assigned_paths: vec![
+                    PathBuf::from("src/mega_a.rs"),
+                    PathBuf::from("src/mega_b.rs"),
+                ],
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                task: Some("Modify both megafiles".to_string()),
+                worker_assignments: Vec::new(),
+                environment_requirements: Vec::new(),
+                licensed_breakage: None,
+                notes: None,
+                decision_refs: Vec::new(),
+            }],
+        };
+        let mut requested = plan.clone();
+        let mut schedule = vec![AssignmentScheduleEntry {
+            assignment_id: "o1-combo".to_string(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 0,
+        }];
+        let mut progress = SchedulerProgress::new(1, 1);
+        let mut controller = super::dynamic_replan::DynamicO1ExpansionController::new(
+            super::dynamic_replan::DynamicO1ExpansionPolicy {
+                max_replan_rounds: 3,
+                autonomous_within_budget: true,
+            },
+            plan.max_child_assignments,
+            plan.max_depth,
+            &plan.assignments,
+        )?;
+        let mut ledger = super::escalation::RunEscalationLedger::new();
+        let mut state = super::dynamic_replan::MegafileDecompositionWaveState::default();
+
+        let admission = evaluate_megafile_wave_admission(
+            &repo_path,
+            Some(&policy),
+            &BTreeSet::from([0usize]),
+            &mut plan,
+            &mut requested,
+            &mut schedule,
+            &mut progress,
+            Some(&mut controller),
+            &mut ledger,
+            &mut state,
+            DynamicBudgetHeadroom::unbounded(true),
+            true,
+            None,
+        )?;
+        let wave_pending_now = match admission {
+            ClosedLoopMegafileGateOutcome::ScheduledDecompositionWave {
+                wave_pending_now, ..
+            } => wave_pending_now,
+            other => bail!("expected ScheduledDecompositionWave, got {other:?}"),
+        };
+        assert!(!wave_pending_now.contains(&0));
+        assert_eq!(wave_pending_now.len(), 2);
+        assert_eq!(
+            state.blocking_targets_by_deferred.get("o1-combo"),
+            Some(&BTreeSet::from([
+                "src/mega_a.rs".to_string(),
+                "src/mega_b.rs".to_string(),
+            ]))
+        );
+
+        let decomp_a_id = state
+            .active_decomposition_by_target
+            .get("src/mega_a.rs")
+            .cloned()
+            .context("missing decomposition assignment for src/mega_a.rs")?;
+        let decomp_b_id = state
+            .active_decomposition_by_target
+            .get("src/mega_b.rs")
+            .cloned()
+            .context("missing decomposition assignment for src/mega_b.rs")?;
+        let decomp_a_idx = plan
+            .assignments
+            .iter()
+            .position(|a| a.id == decomp_a_id)
+            .context("missing index for decomp_a")?;
+        let decomp_b_idx = plan
+            .assignments
+            .iter()
+            .position(|a| a.id == decomp_b_id)
+            .context("missing index for decomp_b")?;
+
+        let make_decomp_report = |id: String, target: &str, replacements: &[&str]| {
+            let mut files_changed = vec![PathBuf::from(target)];
+            let replacement_paths: Vec<PathBuf> = replacements.iter().map(PathBuf::from).collect();
+            files_changed.extend(replacement_paths.iter().cloned());
+            OrchestratorReviewReport {
+                id,
+                role: AgentRole::ChildOrchestrator,
+                assigned_paths: vec![PathBuf::from("src")],
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                claim_token: None,
+                semantic_intent_token: None,
+                commands_run: Vec::new(),
+                environment_failures: Vec::new(),
+                files_changed,
+                validation_results: Vec::new(),
+                findings: Vec::new(),
+                escalation_proposals: Vec::new(),
+                field_guide_entries: Vec::new(),
+                worker_reports: Vec::new(),
+                audit_reports: Vec::new(),
+                review_lens_aggregate: None,
+                decomposition_completions: vec![DecompositionCompletion {
+                    target_path: PathBuf::from(target),
+                    replacement_paths,
+                    supervisor_candidate_binding: None,
+                }],
+                licensed_breakage_review: None,
+                generated_follow_up_tasks: Vec::new(),
+                gate_denials: Vec::new(),
+                gate_correction_outcomes: Vec::new(),
+                accepted: true,
+                rejected: false,
+                status: ReviewStatus::Succeeded,
+                remaining_risk: String::new(),
+                next_safe_action: String::new(),
+            }
+        };
+
+        // 1. Verify ONLY src/mega_a.rs first: o1-combo MUST stay deferred!
+        let manager = WorktreeManager::new(&repo_path);
+        let cleanliness = manager.acquire_repository_cleanliness()?;
+        let (wt_a, _) = manager.create_with_repository_cleanliness_and_incarnation(
+            WorktreeCreateOptions {
+                agent_id: decomp_a_id.clone(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            },
+            &cleanliness,
+        )?;
+        std::fs::write(
+            wt_a.path.join("src/mega_a.rs"),
+            "pub use crate::mega_a_1::a1;\npub use crate::mega_a_2::a2;\n",
+        )?;
+        std::fs::write(wt_a.path.join("src/mega_a_1.rs"), "pub fn a1() {}\n")?;
+        std::fs::write(wt_a.path.join("src/mega_a_2.rs"), "pub fn a2() {}\n")?;
+
+        progress.indexed_outcomes[decomp_a_idx] = Some(AssignmentExecutionOutcome {
+            report: Some(make_decomp_report(
+                decomp_a_id,
+                "src/mega_a.rs",
+                &["src/mega_a_1.rs", "src/mega_a_2.rs"],
+            )),
+            ..AssignmentExecutionOutcome::default()
+        });
+        let reconcile_1 = reconcile_completed_megafile_decomposition_wave(
+            &repo_path,
+            Some(&policy),
+            &BTreeSet::from([decomp_a_idx]),
+            &plan,
+            &progress,
+            &mut state,
+        )?;
+        assert!(!reconcile_1.verification_failed);
+        assert!(state.verified_targets.contains("src/mega_a.rs"));
+        assert!(!state.verified_targets.contains("src/mega_b.rs"));
+        assert!(
+            reconcile_1.resumed_indices.is_empty(),
+            "o1-combo must stay deferred while src/mega_b.rs is still unverified"
+        );
+        assert!(reconcile_1.resumed_base_oids.is_empty());
+
+        // 2. Verify src/mega_b.rs next: o1-combo now resumes on a single composed base commit containing BOTH!
+        let (wt_b, _) = manager.create_with_repository_cleanliness_and_incarnation(
+            WorktreeCreateOptions {
+                agent_id: decomp_b_id.clone(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            },
+            &cleanliness,
+        )?;
+        std::fs::write(
+            wt_b.path.join("src/mega_b.rs"),
+            "pub use crate::mega_b_1::b1;\npub use crate::mega_b_2::b2;\n",
+        )?;
+        std::fs::write(wt_b.path.join("src/mega_b_1.rs"), "pub fn b1() {}\n")?;
+        std::fs::write(wt_b.path.join("src/mega_b_2.rs"), "pub fn b2() {}\n")?;
+
+        progress.indexed_outcomes[decomp_b_idx] = Some(AssignmentExecutionOutcome {
+            report: Some(make_decomp_report(
+                decomp_b_id,
+                "src/mega_b.rs",
+                &["src/mega_b_1.rs", "src/mega_b_2.rs"],
+            )),
+            ..AssignmentExecutionOutcome::default()
+        });
+        let reconcile_2 = reconcile_completed_megafile_decomposition_wave(
+            &repo_path,
+            Some(&policy),
+            &BTreeSet::from([decomp_b_idx]),
+            &plan,
+            &progress,
+            &mut state,
+        )?;
+        assert!(!reconcile_2.verification_failed);
+        assert!(state.verified_targets.contains("src/mega_b.rs"));
+        assert_eq!(reconcile_2.resumed_indices, BTreeSet::from([0usize]));
+        let composed_oid = *reconcile_2
+            .resumed_base_oids
+            .get("o1-combo")
+            .context("o1-combo must receive composed isolated base OID")?;
+        assert_ne!(composed_oid, primary_head);
+
+        let verify_repo = crate::git_repository::open(&repo_path)?;
+        let composed_tree = verify_repo.find_commit(composed_oid)?.tree()?;
+        for required_path in [
+            "src/mega_a.rs",
+            "src/mega_a_1.rs",
+            "src/mega_a_2.rs",
+            "src/mega_b.rs",
+            "src/mega_b_1.rs",
+            "src/mega_b_2.rs",
+        ] {
+            assert!(
+                composed_tree.get_path(Path::new(required_path)).is_ok(),
+                "composed isolated base commit missing '{required_path}'"
+            );
+        }
+        let read_blob = |path: &str| -> Result<String> {
+            let entry = composed_tree.get_path(Path::new(path))?;
+            let blob = verify_repo.find_blob(entry.id())?;
+            Ok(String::from_utf8_lossy(blob.content()).into_owned())
+        };
+        assert!(read_blob("src/mega_a.rs")?.contains("mega_a_1"));
+        assert!(read_blob("src/mega_b.rs")?.contains("mega_b_1"));
+
+        // Pause/resume metadata restoration preserves the exact composed base OID.
+        let mut restored_meta = AssignmentMetadata::new();
+        repopulate_isolated_base_oids_from_closed_loop_state(
+            &mut restored_meta,
+            &state,
+            &super::dynamic_replan::RuntimeBreakingChangeState::default(),
+        )?;
+        assert_eq!(
+            restored_meta.isolated_base_oid("o1-combo"),
+            Some(composed_oid)
+        );
+
+        // Primary worktree stays completely untouched.
+        assert_eq!(
+            std::fs::read_to_string(repo_path.join("src/mega_a.rs"))?,
+            original_a
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_path.join("src/mega_b.rs"))?,
+            original_b
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closed_loop_runtime_breaking_unified_candidate_requires_accepted_and_apply_to_tree(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main")?;
+        std::fs::create_dir_all(repo_path.join("src/core"))?;
+        std::fs::create_dir_all(repo_path.join("src/app"))?;
+        std::fs::write(
+            repo_path.join("src/core/api.rs"),
+            "pub fn api() -> u32 { 1 }\n",
+        )?;
+        std::fs::write(
+            repo_path.join("src/app/caller.rs"),
+            "pub fn call() -> u32 { crate::core::api::api() }\n",
+        )?;
+        let repo = crate::git_repository::open(&repo_path)?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("src/core/api.rs"))?;
+        index.add_path(Path::new("src/app/caller.rs"))?;
+        index.write()?;
+        let tree = repo.find_tree(index.write_tree()?)?;
+        let sig = git2::Signature::now("Test", "test@example.com")?;
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+        drop(tree);
+        drop(repo);
+
+        let core_patch = concat!(
+            "diff --git a/src/core/api.rs b/src/core/api.rs\n",
+            "--- a/src/core/api.rs\n",
+            "+++ b/src/core/api.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn api() -> u32 { 1 }\n",
+            "+pub fn api(_v: u32) -> u32 { 1 }\n",
+        );
+        let valid_followup_patch = concat!(
+            "diff --git a/src/app/caller.rs b/src/app/caller.rs\n",
+            "--- a/src/app/caller.rs\n",
+            "+++ b/src/app/caller.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn call() -> u32 { crate::core::api::api() }\n",
+            "+pub fn call() -> u32 { crate::core::api::api(1) }\n",
+        );
+        let conflicting_followup_patch = concat!(
+            "diff --git a/src/app/caller.rs b/src/app/caller.rs\n",
+            "--- a/src/app/caller.rs\n",
+            "+++ b/src/app/caller.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn nonexistent_context() {}\n",
+            "+pub fn call() -> u32 { 99 }\n",
+        );
+
+        let plan = SupervisorPlan {
+            version: SUPERVISOR_SCHEMA_VERSION,
+            task: "Unified breaking candidate test".to_string(),
+            task_file: None,
+            max_depth: 2,
+            max_child_assignments: 4,
+            max_child_retries: 0,
+            max_gate_corrections: 0,
+            child_timeout_seconds: 60,
+            semantic_coordination: SemanticCoordinationMode::Off,
+            role_models: BTreeMap::new(),
+            model_pricing: BTreeMap::new(),
+            review_lenses: Vec::new(),
+            review_lens_correlation: Default::default(),
+            review_aggregation_policy: ReviewAggregationPolicy::AllMustAccept,
+            assignments: vec![
+                OrchestratorAssignment {
+                    id: "o1-core".to_string(),
+                    assignment_shape: None,
+                    phase: AssignmentPhase::Execution,
+                    runtime: None,
+                    role: AgentRole::ChildOrchestrator,
+                    role_category: Some(RoleCategory::DelegatingCoordinator),
+                    selection_source: None,
+                    assigned_paths: vec![PathBuf::from("src/core/api.rs")],
+                    semantic_symbols: Vec::new(),
+                    semantic_modules: Vec::new(),
+                    task: Some("Core change".to_string()),
+                    worker_assignments: Vec::new(),
+                    environment_requirements: Vec::new(),
+                    licensed_breakage: None,
+                    notes: None,
+                    decision_refs: Vec::new(),
+                },
+                OrchestratorAssignment {
+                    id: "o1-followup-1".to_string(),
+                    assignment_shape: None,
+                    phase: AssignmentPhase::Execution,
+                    runtime: None,
+                    role: AgentRole::ChildOrchestrator,
+                    role_category: Some(RoleCategory::DelegatingCoordinator),
+                    selection_source: None,
+                    assigned_paths: vec![PathBuf::from("src/app/caller.rs")],
+                    semantic_symbols: Vec::new(),
+                    semantic_modules: Vec::new(),
+                    task: Some("Followup caller".to_string()),
+                    worker_assignments: Vec::new(),
+                    environment_requirements: Vec::new(),
+                    licensed_breakage: None,
+                    notes: None,
+                    decision_refs: Vec::new(),
+                },
+            ],
+        };
+
+        let make_report = |id: &str, accepted: bool| OrchestratorReviewReport {
+            id: id.to_string(),
+            role: AgentRole::ChildOrchestrator,
+            assigned_paths: Vec::new(),
+            semantic_symbols: Vec::new(),
+            semantic_modules: Vec::new(),
+            claim_token: None,
+            semantic_intent_token: None,
+            commands_run: Vec::new(),
+            environment_failures: Vec::new(),
+            files_changed: Vec::new(),
+            validation_results: Vec::new(),
+            findings: Vec::new(),
+            escalation_proposals: Vec::new(),
+            field_guide_entries: Vec::new(),
+            worker_reports: Vec::new(),
+            audit_reports: Vec::new(),
+            review_lens_aggregate: None,
+            decomposition_completions: Vec::new(),
+            licensed_breakage_review: None,
+            generated_follow_up_tasks: Vec::new(),
+            gate_denials: Vec::new(),
+            gate_correction_outcomes: Vec::new(),
+            accepted,
+            rejected: !accepted,
+            status: if accepted {
+                ReviewStatus::Succeeded
+            } else {
+                ReviewStatus::Failed
+            },
+            remaining_risk: String::new(),
+            next_safe_action: String::new(),
+        };
+
+        let make_state = || super::dynamic_replan::RuntimeBreakingChangeState {
+            records: vec![super::dynamic_replan::RuntimeBreakingChangeRecord {
+                proposal_id: "core-breaking-change-1".to_string(),
+                origin_assignment_id: "o1-core".to_string(),
+                migration_rationale: "Add version arg".to_string(),
+                target_files: vec![PathBuf::from("src/core/api.rs")],
+                interface_symbols: vec!["core::api::api".to_string()],
+                isolated_integration_branch: None,
+                isolated_base_oid: None,
+                core_patch_artifact: Some(runtime_breaking_core_patch_artifact_path(
+                    "core-breaking-change-1",
+                )),
+                core_patch_sha256: Some(crate::artifacts::state_auth::sha256_hex(
+                    core_patch.as_bytes(),
+                )),
+                unified_candidate_patch_artifact: None,
+                primary_mutated: false,
+                detected_dependents: vec![super::dynamic_replan::DetectedBreakingDependent {
+                    dependent_id: "dep-caller".to_string(),
+                    paths: vec![PathBuf::from("src/app/caller.rs")],
+                    interfaces: vec!["core::api::api".to_string()],
+                    diagnostic_summary: "E0061".to_string(),
+                }],
+                spawned_assignment_ids: vec!["o1-followup-1".to_string()],
+                declaration_sha256: "abc".to_string(),
+            }],
+            approved_declarations_by_origin: BTreeMap::new(),
+        };
+
+        // Case (a): Rejected follow-up withholds unified candidate publication and fails closed.
+        {
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo_path,
+                RunArtifactFamily::Supervise,
+                RunId::new("brk-unified-rejected")?,
+                "test-rejected",
+            )?;
+            let mut state = make_state();
+            let core_rel = runtime_breaking_core_patch_artifact_path("core-breaking-change-1");
+            writer.write_bytes(
+                &core_rel,
+                core_patch.as_bytes(),
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_bytes(
+                "reports/o1-followup-1.candidate.patch",
+                valid_followup_patch.as_bytes(),
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            let mut collected = CollectedAssignmentOutcomes {
+                orchestrator_reports: vec![
+                    make_report("o1-core", true),
+                    make_report("o1-followup-1", false),
+                ],
+                ..CollectedAssignmentOutcomes::default()
+            };
+            let mut success = true;
+            finalize_runtime_breaking_change_outputs_and_validate_bounds(
+                &repo_path,
+                &plan,
+                &mut state,
+                &mut collected,
+                &mut writer,
+                &mut success,
+            )?;
+            assert!(!success, "rejected follow-up must fail closed");
+            assert!(state.records[0].unified_candidate_patch_artifact.is_none());
+            assert!(writer
+                .read_optional_authenticated(
+                    Path::new("reports/runtime-breaking-unified-candidate.patch"),
+                    MAX_SUPERVISOR_REPORT_BYTES,
+                )?
+                .is_none());
+        }
+
+        // Case (b): Conflicting follow-up patch fails apply_to_tree verification and withholds unified candidate.
+        {
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo_path,
+                RunArtifactFamily::Supervise,
+                RunId::new("brk-unified-conflict")?,
+                "test-conflict",
+            )?;
+            let mut state = make_state();
+            let core_rel = runtime_breaking_core_patch_artifact_path("core-breaking-change-1");
+            writer.write_bytes(
+                &core_rel,
+                core_patch.as_bytes(),
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_bytes(
+                "reports/o1-followup-1.candidate.patch",
+                conflicting_followup_patch.as_bytes(),
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            let mut collected = CollectedAssignmentOutcomes {
+                orchestrator_reports: vec![
+                    make_report("o1-core", true),
+                    make_report("o1-followup-1", true),
+                ],
+                ..CollectedAssignmentOutcomes::default()
+            };
+            let mut success = true;
+            finalize_runtime_breaking_change_outputs_and_validate_bounds(
+                &repo_path,
+                &plan,
+                &mut state,
+                &mut collected,
+                &mut writer,
+                &mut success,
+            )?;
+            assert!(!success, "conflicting patch must fail apply_to_tree");
+            assert!(state.records[0].unified_candidate_patch_artifact.is_none());
+            assert!(writer
+                .read_optional_authenticated(
+                    Path::new("reports/runtime-breaking-unified-candidate.patch"),
+                    MAX_SUPERVISOR_REPORT_BYTES,
+                )?
+                .is_none());
+        }
+
+        // Case (c): Valid core + accepted follow-up pass apply_to_tree and emit the verified unified candidate!
+        {
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo_path,
+                RunArtifactFamily::Supervise,
+                RunId::new("brk-unified-accepted")?,
+                "test-accepted",
+            )?;
+            let mut state = make_state();
+            let core_rel = runtime_breaking_core_patch_artifact_path("core-breaking-change-1");
+            writer.write_bytes(
+                &core_rel,
+                core_patch.as_bytes(),
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_bytes(
+                "reports/o1-followup-1.candidate.patch",
+                valid_followup_patch.as_bytes(),
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            let mut collected = CollectedAssignmentOutcomes {
+                orchestrator_reports: vec![
+                    make_report("o1-core", true),
+                    make_report("o1-followup-1", true),
+                ],
+                ..CollectedAssignmentOutcomes::default()
+            };
+            let mut success = true;
+            finalize_runtime_breaking_change_outputs_and_validate_bounds(
+                &repo_path,
+                &plan,
+                &mut state,
+                &mut collected,
+                &mut writer,
+                &mut success,
+            )?;
+            assert!(success, "accepted valid patches must succeed");
+            assert_eq!(
+                state.records[0].unified_candidate_patch_artifact.as_deref(),
+                Some("reports/runtime-breaking-unified-candidate.patch")
+            );
+            let unified_bytes = writer.read_authenticated(
+                Path::new("reports/runtime-breaking-unified-candidate.patch"),
+                MAX_SUPERVISOR_REPORT_BYTES,
+            )?;
+            let unified_text = String::from_utf8_lossy(&unified_bytes);
+            assert!(unified_text.contains("src/core/api.rs"));
+            assert!(unified_text.contains("src/app/caller.rs"));
+            assert!(unified_text.contains("api(_v: u32)"));
+            assert!(unified_text.contains("api(1)"));
+
+            // Double-check the emitted artifact applies cleanly to primary HEAD.
+            let verify_repo = crate::git_repository::open(&repo_path)?;
+            let head_tree = verify_repo.head()?.peel_to_commit()?.tree()?;
+            let diff = git2::Diff::from_buffer(&unified_bytes)?;
+            let idx = verify_repo.apply_to_tree(&head_tree, &diff, None)?;
+            assert!(!idx.has_conflicts());
+        }
+
+        // Verify core patch artifact path also prevents collisions for shared prefixes.
+        assert_ne!(
+            runtime_breaking_core_patch_artifact_path("core-breaking-change-1"),
+            runtime_breaking_core_patch_artifact_path("core-breaking-change-2"),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn closed_loop_megafile_compose_and_resume_gating_across_two_targets() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main")?;
+        std::fs::create_dir_all(repo_path.join("src"))?;
+        let original_a = "pub fn mega_a_fn() {}\n".repeat(40);
+        let original_b = "pub fn mega_b_fn() {}\n".repeat(40);
+        std::fs::write(repo_path.join("src/mega_a.rs"), &original_a)?;
+        std::fs::write(repo_path.join("src/mega_b.rs"), &original_b)?;
+        let repo = crate::git_repository::open(&repo_path)?;
+        let sig = git2::Signature::now("Test", "test@example.com")?;
+        let primary_tree = {
+            let mut index = repo.index()?;
+            index.add_path(Path::new("src/mega_a.rs"))?;
+            index.add_path(Path::new("src/mega_b.rs"))?;
+            index.write()?;
+            repo.find_tree(index.write_tree()?)?
+        };
+        let primary_head = repo.commit(Some("HEAD"), &sig, &sig, "init", &primary_tree, &[])?;
+        let primary_commit = repo.find_commit(primary_head)?;
+
+        let make_commit_from_edits = |updates: &[(&str, &str)], message: &str| -> Result<Oid> {
+            let mut idx = git2::Index::new()?;
+            idx.read_tree(&primary_tree)?;
+            for (path, content) in updates {
+                let blob_oid = repo.blob(content.as_bytes())?;
+                idx.add(&git2::IndexEntry {
+                    ctime: git2::IndexTime::new(0, 0),
+                    mtime: git2::IndexTime::new(0, 0),
+                    dev: 0,
+                    ino: 0,
+                    mode: 0o100644,
+                    uid: 0,
+                    gid: 0,
+                    file_size: u32::try_from(content.len()).unwrap_or(u32::MAX),
+                    id: blob_oid,
+                    flags: 0,
+                    flags_extended: 0,
+                    path: path.as_bytes().to_vec(),
+                })?;
+            }
+            let tree_id = idx.write_tree_to(&repo)?;
+            let tree = repo.find_tree(tree_id)?;
+            Ok(repo.commit(None, &sig, &sig, message, &tree, &[&primary_commit])?)
+        };
+
+        let oid_a = make_commit_from_edits(
+            &[
+                (
+                    "src/mega_a.rs",
+                    "pub use crate::mega_a_1::a1;\npub use crate::mega_a_2::a2;\n",
+                ),
+                ("src/mega_a_1.rs", "pub fn a1() {}\n"),
+                ("src/mega_a_2.rs", "pub fn a2() {}\n"),
+            ],
+            "decomp a",
+        )?;
+        let oid_b = make_commit_from_edits(
+            &[
+                (
+                    "src/mega_b.rs",
+                    "pub use crate::mega_b_1::b1;\npub use crate::mega_b_2::b2;\n",
+                ),
+                ("src/mega_b_1.rs", "pub fn b1() {}\n"),
+                ("src/mega_b_2.rs", "pub fn b2() {}\n"),
+            ],
+            "decomp b",
+        )?;
+        let oid_conflict = make_commit_from_edits(
+            &[
+                ("src/mega_a.rs", "pub fn conflicting_edit() {}\n"),
+                ("src/mega_a_1.rs", "pub fn conflict() {}\n"),
+            ],
+            "conflicting decomp",
+        )?;
+
+        let composed_oid = compose_verified_megafile_base_commits_in_odb(
+            &repo_path,
+            "o1-combo",
+            &[
+                ("src/mega_a.rs".to_string(), oid_a),
+                ("src/mega_b.rs".to_string(), oid_b),
+            ],
+            &[
+                PathBuf::from("src/mega_a_1.rs"),
+                PathBuf::from("src/mega_a_2.rs"),
+                PathBuf::from("src/mega_b_1.rs"),
+                PathBuf::from("src/mega_b_2.rs"),
+            ],
+        )?;
+        assert_ne!(composed_oid, primary_head);
+        assert_ne!(composed_oid, oid_a);
+        assert_ne!(composed_oid, oid_b);
+
+        let composed_tree = repo.find_commit(composed_oid)?.tree()?;
+        for expected in [
+            "src/mega_a.rs",
+            "src/mega_a_1.rs",
+            "src/mega_a_2.rs",
+            "src/mega_b.rs",
+            "src/mega_b_1.rs",
+            "src/mega_b_2.rs",
+        ] {
+            assert!(
+                composed_tree.get_path(Path::new(expected)).is_ok(),
+                "composed base commit missing '{expected}'"
+            );
+        }
+
+        // Conflicting decompositions fail closed.
+        let err = compose_verified_megafile_base_commits_in_odb(
+            &repo_path,
+            "o1-combo",
+            &[
+                ("src/mega_a.rs".to_string(), oid_a),
+                ("src/mega_conflict.rs".to_string(), oid_conflict),
+            ],
+            &[],
+        )
+        .expect_err("conflicting decompositions must fail closed");
+        assert!(format!("{err:#}").contains("conflicts"));
+
+        // Pause/resume metadata restoration respects pending blocking_targets_by_deferred and composed_base_oid_by_deferred.
+        let mut partial_state = super::dynamic_replan::MegafileDecompositionWaveState {
+            waves_dispatched: 2,
+            deferred_by_target: BTreeMap::from([(
+                "src/mega_b.rs".to_string(),
+                vec!["o1-combo".to_string()],
+            )]),
+            active_decomposition_by_target: BTreeMap::from([(
+                "src/mega_b.rs".to_string(),
+                "decomp-b".to_string(),
+            )]),
+            verified_targets: BTreeSet::from(["src/mega_a.rs".to_string()]),
+            blocking_targets_by_deferred: BTreeMap::from([(
+                "o1-combo".to_string(),
+                BTreeSet::from(["src/mega_a.rs".to_string(), "src/mega_b.rs".to_string()]),
+            )]),
+            verified_base_oid_by_target: BTreeMap::from([(
+                "src/mega_a.rs".to_string(),
+                oid_a.to_string(),
+            )]),
+            composed_base_oid_by_deferred: BTreeMap::new(),
+            records: vec![super::dynamic_replan::MegafileDecompositionWaveRecord {
+                wave: 1,
+                target_path: PathBuf::from("src/mega_a.rs"),
+                decomposition_assignment_id: "decomp-a".to_string(),
+                deferred_assignment_ids: vec!["o1-combo".to_string()],
+                replacement_paths: vec![
+                    PathBuf::from("src/mega_a_1.rs"),
+                    PathBuf::from("src/mega_a_2.rs"),
+                ],
+                decomposed_base_oid: Some(oid_a.to_string()),
+                candidate_patch_artifact: None,
+                status: super::dynamic_replan::MegafileDecompositionWaveStatus::VerifiedAndResumed,
+                reason: "verified a".to_string(),
+            }],
+        };
+        let mut partial_meta = AssignmentMetadata::new();
+        repopulate_isolated_base_oids_from_closed_loop_state(
+            &mut partial_meta,
+            &partial_state,
+            &super::dynamic_replan::RuntimeBreakingChangeState::default(),
+        )?;
+        assert_eq!(
+            partial_meta.isolated_base_oid("o1-combo"),
+            None,
+            "still-blocked multi-target assignment must not receive partial single-target OID"
+        );
+
+        partial_state
+            .blocking_targets_by_deferred
+            .remove("o1-combo");
+        partial_state
+            .composed_base_oid_by_deferred
+            .insert("o1-combo".to_string(), composed_oid.to_string());
+        let mut full_meta = AssignmentMetadata::new();
+        repopulate_isolated_base_oids_from_closed_loop_state(
+            &mut full_meta,
+            &partial_state,
+            &super::dynamic_replan::RuntimeBreakingChangeState::default(),
+        )?;
+        assert_eq!(full_meta.isolated_base_oid("o1-combo"), Some(composed_oid));
+        assert_eq!(
+            std::fs::read_to_string(repo_path.join("src/mega_a.rs"))?,
+            original_a
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_path.join("src/mega_b.rs"))?,
+            original_b
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn closed_loop_runtime_breaking_unified_patch_apply_to_tree_verification() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main")?;
+        std::fs::create_dir_all(repo_path.join("src/core"))?;
+        std::fs::create_dir_all(repo_path.join("src/app"))?;
+        std::fs::write(
+            repo_path.join("src/core/api.rs"),
+            "pub fn api() -> u32 { 1 }\n",
+        )?;
+        std::fs::write(
+            repo_path.join("src/app/caller.rs"),
+            "pub fn call() -> u32 { crate::core::api::api() }\n",
+        )?;
+        let repo = crate::git_repository::open(&repo_path)?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("src/core/api.rs"))?;
+        index.add_path(Path::new("src/app/caller.rs"))?;
+        index.write()?;
+        let tree = repo.find_tree(index.write_tree()?)?;
+        let sig = git2::Signature::now("Test", "test@example.com")?;
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+
+        let core_patch = concat!(
+            "diff --git a/src/core/api.rs b/src/core/api.rs\n",
+            "--- a/src/core/api.rs\n",
+            "+++ b/src/core/api.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn api() -> u32 { 1 }\n",
+            "+pub fn api(_v: u32) -> u32 { 1 }\n",
+        );
+        let valid_followup = concat!(
+            "diff --git a/src/app/caller.rs b/src/app/caller.rs\n",
+            "--- a/src/app/caller.rs\n",
+            "+++ b/src/app/caller.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn call() -> u32 { crate::core::api::api() }\n",
+            "+pub fn call() -> u32 { crate::core::api::api(1) }\n",
+        );
+        let conflicting_followup = concat!(
+            "diff --git a/src/app/caller.rs b/src/app/caller.rs\n",
+            "--- a/src/app/caller.rs\n",
+            "+++ b/src/app/caller.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn wrong_context() {}\n",
+            "+pub fn call() -> u32 { 99 }\n",
+        );
+
+        let unified = build_and_verify_runtime_breaking_unified_candidate_patch(
+            &repo_path,
+            &[
+                ("core:prop-1".to_string(), core_patch.as_bytes().to_vec()),
+                (
+                    "o1-followup-1".to_string(),
+                    valid_followup.as_bytes().to_vec(),
+                ),
+            ],
+        )?;
+        let unified_text = String::from_utf8_lossy(&unified);
+        assert!(unified_text.contains("src/core/api.rs"));
+        assert!(unified_text.contains("src/app/caller.rs"));
+        assert!(unified_text.contains("api(_v: u32)"));
+        assert!(unified_text.contains("api(1)"));
+        let diff = git2::Diff::from_buffer(&unified)?;
+        let idx = repo.apply_to_tree(&tree, &diff, None)?;
+        assert!(!idx.has_conflicts());
+
+        let err = build_and_verify_runtime_breaking_unified_candidate_patch(
+            &repo_path,
+            &[
+                ("core:prop-1".to_string(), core_patch.as_bytes().to_vec()),
+                (
+                    "o1-followup-bad".to_string(),
+                    conflicting_followup.as_bytes().to_vec(),
+                ),
+            ],
+        )
+        .expect_err("conflicting follow-up patch must fail apply_to_tree verification");
+        assert!(format!("{err:#}").contains("does not apply cleanly"));
+
+        assert_ne!(
+            runtime_breaking_core_patch_artifact_path("core-breaking-change-1"),
+            runtime_breaking_core_patch_artifact_path("core-breaking-change-2"),
         );
         Ok(())
     }

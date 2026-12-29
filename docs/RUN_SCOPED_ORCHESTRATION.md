@@ -330,7 +330,10 @@ combine it with an explicit primary-worktree `execution_target` or
     verified decomposition strictly inside that isolated worktree as
     `decomposed_base_oid`, exports `reports/megafile-decomposition-w<N>-candidate.patch`
     and `reports/megafile-decomposition-waves.json`, and resumes deferred
-    assignments directly on `decomposed_base_oid`.
+    assignments directly on `decomposed_base_oid` only once all of their
+    blocking megafile targets are verified (composing multiple verified
+    decompositions sequentially onto primary `HEAD` via `apply_to_tree`,
+    failing closed on conflict).
   - Pause/resume persists wave state in the authenticated
     `pause/closed-loop-state-r<N>.json` checkpoint artifact, fails closed if
     an opted-in closed-loop run is missing that file on resume, and enforces
@@ -387,28 +390,32 @@ combine it with an explicit primary-worktree `execution_target` or
   `max_child_assignments`, `run_budget`, and `max_dependents` (capped by
   `MAX_LICENSED_BREAKAGE_DEPENDENTS`), MARS:
   1. Applies the targeted patch with `git apply --index` strictly inside a
-     run-scoped isolated neutral integration worktree (`brk-integ-<run-slug>-<hash>-<prop>`),
+     run-scoped isolated neutral integration worktree (`brk-integ-<run-slug>-<run-hash>-<prop-slug>-<prop-hash>`),
      inspects `git status --porcelain=v1 --untracked-files=all -z` and
      `git diff --cached --name-only -z` to reject any untracked/protected path
      escape (`.git/`, `.cargo/`, `.github/`, `.agents/`, `.maco/`, undeclared
      `build.rs`, etc.), creates a real isolated base commit (`isolated_base_oid`),
      and verifies the primary worktree state digest is unchanged.
   2. Executes configured offline `diagnostic_commands` strictly under verified
-     Linux `StrictOfflineWorkspace` confinement with a scrubbed environment and
-     writable scratch `CARGO_TARGET_DIR` (failing closed on unconfined hosts,
-     timeouts, truncated output, signal/execution errors, or non-zero exits
-     lacking structured compiler diagnostics) and extracts affected dependent
-     files via a structured compiler diagnostic parser.
+     Linux `StrictOfflineWorkspace` confinement with a scrubbed environment
+     (preserving read-only `RUSTUP_HOME` and `CARGO_HOME` when set while
+     directing `CARGO_TARGET_DIR` to a private writable scratch directory;
+     failing closed on unconfined hosts, timeouts, truncated output,
+     signal/execution errors, or non-zero exits lacking structured compiler
+     diagnostics) and extracts affected dependent files via a structured
+     compiler diagnostic parser.
   3. Cleanly retires the temporary integration worktree while keeping
      `isolated_base_oid` reachable for spawned follow-up workers.
   4. Only after O1 admission succeeds, records `reports/runtime-breaking-changes.json`,
-     persists the core patch (`reports/runtime-breaking-<slug>-core.patch`) and
-     unified candidate (`reports/runtime-breaking-unified-candidate.patch`),
+     persists the core patch (`reports/runtime-breaking-<slug>-<hash>-core.patch`),
      passes `isolated_base_oid` as the worktree base for spawned follow-up
      assignments, validates `approved_declarations_by_origin` via
-     `follow_up_queue` bounds, and dispatches bounded follow-up update O1
+     `follow_up_queue` bounds, dispatches bounded follow-up update O1
      assignments through the single-O2 `DynamicO1ExpansionController` with
-     authenticated `PlanRevisionArtifact` and checkpoint persistence.
+     authenticated `PlanRevisionArtifact` and checkpoint persistence, and
+     emits `reports/runtime-breaking-unified-candidate.patch` only when all
+     required candidates are accepted and the composite patch verifies cleanly
+     against primary `HEAD` via `apply_to_tree`.
 
 ## Recursive Planner-Worker Tree Decomposition and Live Planning
 

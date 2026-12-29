@@ -11,6 +11,11 @@ pub(super) fn capture_candidate(
     if preflight.primary_scope_baseline.is_some() && !report.decomposition_completions.is_empty() {
         bail!("primary-worktree execution does not support megafile decomposition evidence");
     }
+    let expected_source_head = effective_expected_source_head(
+        context.worktree_creation,
+        context.assignment_metadata,
+        &preflight.assignment.id,
+    );
     let inspection = if preflight.primary_scope_baseline.is_none() {
         bind_supervisor_decomposition_candidate(
             context.repo,
@@ -20,7 +25,7 @@ pub(super) fn capture_candidate(
                 .worktree_write_lease
                 .as_ref()
                 .context("review candidate has no write lease")?,
-            context.worktree_creation.expected_source_head(),
+            expected_source_head,
         )?
         .map(Ok)
         .unwrap_or_else(|| inspect_assignment_candidate(context, preflight))?
@@ -45,7 +50,7 @@ pub(super) fn capture_candidate(
             None,
             render_primary_scope_diff(baseline, &current)?.into_bytes(),
         )
-    } else if let Some(base) = context.worktree_creation.expected_source_head() {
+    } else if let Some(base) = expected_source_head {
         let candidate = crate::merge::capture_exact_base_worktree_with_write_lease(
             context.repo,
             &preflight.assignment.id,

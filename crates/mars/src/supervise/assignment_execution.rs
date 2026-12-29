@@ -4076,9 +4076,12 @@ fn prepare_child_attempt_with_purpose<'a>(
     } else {
         attempt_prompt
     };
+    let runtime_breaking_change_enabled =
+        run_enables_runtime_breaking_change_closed_loop(artifacts)?;
     let attempt_prompt = append_core_breaking_change_escalation_prompt_guidance(
         attempt_prompt,
         assignment,
+        runtime_breaking_change_enabled,
         evidence_only_reaudit.is_some(),
         continuation.is_some(),
     );
@@ -5240,7 +5243,7 @@ struct ManagedChildMaterializationGate {
     external_side_effect_absent: bool,
 }
 
-fn effective_expected_source_head(
+pub(super) fn effective_expected_source_head(
     worktree_creation: SupervisorWorktreeCreation<'_>,
     assignment_metadata: &AssignmentMetadata,
     assignment_id: &str,
@@ -5250,13 +5253,43 @@ fn effective_expected_source_head(
         .or_else(|| worktree_creation.expected_source_head())
 }
 
+fn run_enables_runtime_breaking_change_closed_loop(
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+) -> Result<bool> {
+    with_supervisor_artifacts(artifacts, |writer, _| {
+        let Some(bytes) = writer.read_optional_authenticated(
+            Path::new("assignments/supervisor-plan.json"),
+            MAX_SUPERVISOR_REPORT_BYTES,
+        )?
+        else {
+            return Ok(false);
+        };
+        let plan_doc: Value = serde_json::from_slice(&bytes).context(
+            "failed to parse authenticated assignments/supervisor-plan.json while checking closed_loop_coordination",
+        )?;
+        let Some(closed_loop_value) = plan_doc
+            .get("closed_loop_coordination")
+            .filter(|value| !value.is_null())
+        else {
+            return Ok(false);
+        };
+        let policy: super::dynamic_replan::ClosedLoopCoordinationPolicy =
+            serde_json::from_value(closed_loop_value.clone()).context(
+                "authenticated assignments/supervisor-plan.json has invalid closed_loop_coordination policy",
+            )?;
+        Ok(policy.runtime_breaking_change_policy().is_some())
+    })
+}
+
 fn append_core_breaking_change_escalation_prompt_guidance(
     attempt_prompt: String,
     assignment: &OrchestratorAssignment,
+    runtime_breaking_change_enabled: bool,
     is_evidence_only_reaudit: bool,
     has_continuation: bool,
 ) -> String {
-    if is_evidence_only_reaudit
+    if !runtime_breaking_change_enabled
+        || is_evidence_only_reaudit
         || has_continuation
         || assignment.phase != AssignmentPhase::Execution
         || !matches!(
@@ -5266,10 +5299,11 @@ fn append_core_breaking_change_escalation_prompt_guidance(
     {
         return attempt_prompt;
     }
-    format!(
-        "{attempt_prompt}\n\n{}",
-        super::escalation::core_breaking_change_worker_prompt_guidance()
-    )
+    let guidance = super::escalation::core_breaking_change_worker_prompt_guidance().replace(
+        "\"origin_role\": \"worker\"",
+        &format!("\"origin_role\": \"{}\"", assignment.role.as_str()),
+    );
+    format!("{attempt_prompt}\n\n{guidance}")
 }
 
 fn launch_runtime_binds_assignment_messaging(runtime: SupervisorRuntime) -> bool {
@@ -25624,9 +25658,20 @@ fn closed_loop_worker_prompt_documents_core_breaking_change_schema_and_required_
         notes: None,
         decision_refs: Vec::new(),
     };
+    // Disabled by default: returns base prompt untouched.
+    let disabled = append_core_breaking_change_escalation_prompt_guidance(
+        "Base worker prompt.".to_string(),
+        &worker_assignment,
+        false,
+        false,
+        false,
+    );
+    assert_eq!(disabled, "Base worker prompt.");
+
     let rendered = append_core_breaking_change_escalation_prompt_guidance(
         "Base worker prompt.".to_string(),
         &worker_assignment,
+        true,
         false,
         false,
     );
@@ -25639,6 +25684,7 @@ fn closed_loop_worker_prompt_documents_core_breaking_change_schema_and_required_
         "max_dependents",
         "targeted_patch",
         "escalation_proposals",
+        "\"origin_role\": \"worker\"",
     ] {
         assert!(
             rendered.contains(required),
@@ -25646,10 +25692,24 @@ fn closed_loop_worker_prompt_documents_core_breaking_change_schema_and_required_
         );
     }
 
+    // ChildOrchestrator uses its actual role rather than hardcoding "worker".
+    let mut child_orchestrator = worker_assignment.clone();
+    child_orchestrator.role = AgentRole::ChildOrchestrator;
+    let o1_rendered = append_core_breaking_change_escalation_prompt_guidance(
+        "Base O1 prompt.".to_string(),
+        &child_orchestrator,
+        true,
+        false,
+        false,
+    );
+    assert!(o1_rendered.contains("\"origin_role\": \"child_orchestrator\""));
+    assert!(!o1_rendered.contains("\"origin_role\": \"worker\""));
+
     // Evidence-only re-audit and read-only researchers do not receive breaking-change prompt guidance.
     let reaudit = append_core_breaking_change_escalation_prompt_guidance(
         "Base worker prompt.".to_string(),
         &worker_assignment,
+        true,
         true,
         false,
     );
@@ -25660,9 +25720,331 @@ fn closed_loop_worker_prompt_documents_core_breaking_change_schema_and_required_
     let researcher_prompt = append_core_breaking_change_escalation_prompt_guidance(
         "Base researcher prompt.".to_string(),
         &researcher,
+        true,
         false,
         false,
     );
     assert_eq!(researcher_prompt, "Base researcher prompt.");
+    Ok(())
+}
+
+#[test]
+fn closed_loop_effective_expected_source_head_prefers_isolated_base_oid() -> Result<()> {
+    let isolated_oid = Oid::from_str("1111111111111111111111111111111111111111")?;
+    let mut metadata = AssignmentMetadata::new();
+    assert_eq!(
+        effective_expected_source_head(
+            SupervisorWorktreeCreation::TestOnly,
+            &metadata,
+            "followup-1",
+        ),
+        None
+    );
+    metadata.insert_isolated_base_oid("followup-1".to_string(), isolated_oid);
+    assert_eq!(
+        effective_expected_source_head(
+            SupervisorWorktreeCreation::TestOnly,
+            &metadata,
+            "followup-1",
+        ),
+        Some(isolated_oid)
+    );
+    assert_eq!(
+        effective_expected_source_head(SupervisorWorktreeCreation::TestOnly, &metadata, "other-1"),
+        None
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn closed_loop_isolated_base_candidate_capture_uses_effective_expected_source_head() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    WorktreeManager::init_repository(&repo, "main")?;
+    std::fs::create_dir_all(repo.join("src/core"))?;
+    std::fs::create_dir_all(repo.join("src/app"))?;
+    std::fs::write(repo.join("src/core/api.rs"), "pub fn api() -> u32 { 1 }\n")?;
+    std::fs::write(
+        repo.join("src/app/caller.rs"),
+        "pub fn call() -> u32 { crate::core::api::api() }\n",
+    )?;
+    let git_repo = crate::git_repository::open(&repo)?;
+    let sig = git2::Signature::now("test", "test@example.com")?;
+    let primary_tree = {
+        let mut index = git_repo.index()?;
+        index.add_path(Path::new("src/core/api.rs"))?;
+        index.add_path(Path::new("src/app/caller.rs"))?;
+        index.write()?;
+        git_repo.find_tree(index.write_tree()?)?
+    };
+    let primary_head = git_repo.commit(Some("HEAD"), &sig, &sig, "init", &primary_tree, &[])?;
+    let primary_commit = git_repo.find_commit(primary_head)?;
+
+    // Build a real isolated base commit modifying ONLY src/core/api.rs without touching primary HEAD.
+    let isolated_base_oid = {
+        let mut index = git2::Index::new()?;
+        index.read_tree(&primary_tree)?;
+        let new_core_blob = git_repo.blob(b"pub fn api(_v: u32) -> u32 { 1 }\n")?;
+        let mut entry = index
+            .get_path(Path::new("src/core/api.rs"), 0)
+            .context("src/core/api.rs missing from index")?;
+        entry.id = new_core_blob;
+        index.add(&entry)?;
+        let iso_tree_id = index.write_tree_to(&git_repo)?;
+        let iso_tree = git_repo.find_tree(iso_tree_id)?;
+        git_repo.commit(
+            Some("refs/heads/mars/neutral/brk-integ-test"),
+            &sig,
+            &sig,
+            "isolated breaking-change base",
+            &iso_tree,
+            &[&primary_commit],
+        )?
+    };
+    assert_ne!(isolated_base_oid, primary_head);
+    drop(primary_commit);
+    drop(primary_tree);
+    drop(git_repo);
+
+    let sync_store = SyncStore::open(&repo)?;
+    let manager = WorktreeManager::new(&repo);
+    let assignment = OrchestratorAssignment {
+        assignment_shape: None,
+        id: "followup-isolated".to_string(),
+        phase: AssignmentPhase::Execution,
+        runtime: None,
+        role: AgentRole::ChildOrchestrator,
+        role_category: Some(RoleCategory::DelegatingCoordinator),
+        selection_source: None,
+        assigned_paths: vec![PathBuf::from("src/app/caller.rs")],
+        semantic_symbols: Vec::new(),
+        semantic_modules: Vec::new(),
+        task: Some("Update caller against isolated breaking-change base".to_string()),
+        worker_assignments: Vec::new(),
+        environment_requirements: Vec::new(),
+        licensed_breakage: None,
+        notes: None,
+        decision_refs: Vec::new(),
+    };
+    let plan = SupervisorPlan {
+        version: SUPERVISOR_SCHEMA_VERSION,
+        task: "isolated base capture".to_string(),
+        task_file: None,
+        max_depth: 2,
+        max_child_assignments: 2,
+        max_child_retries: 0,
+        max_gate_corrections: 0,
+        child_timeout_seconds: 10,
+        semantic_coordination: SemanticCoordinationMode::Off,
+        role_models: BTreeMap::new(),
+        model_pricing: BTreeMap::new(),
+        review_lenses: default_supervisor_review_lenses(),
+        review_lens_correlation: Default::default(),
+        review_aggregation_policy: ReviewAggregationPolicy::AllMustAccept,
+        assignments: vec![assignment.clone()],
+    };
+    let options = SupervisorRunOptions {
+        repo: repo.clone(),
+        plan_file: temp.path().join("plan.json"),
+        run_id: RunId::new("iso-capture").expect("run id"),
+        parent_node: None,
+        codex_bin: PathBuf::from("unused"),
+        runtime: SupervisorRuntime::Codex,
+        allow_dirty_primary: false,
+        allow_live_run_collision: false,
+        development_codex_network: false,
+        admission_overrides: SupervisorAdmissionConfig::default(),
+        budget_overrides: RunBudgetLimits::default(),
+        budget_max_duration_seconds: None,
+        machine_global_retention: None,
+    };
+    let mut artifact_writer = ArtifactRunWriter::reserve(
+        &repo,
+        RunArtifactFamily::Supervise,
+        options.run_id.clone(),
+        "isolated-base-capture-test",
+    )?;
+    let run_dir = artifact_writer.run_dir().to_path_buf();
+    let dirs = RunDirs::for_writer(&artifact_writer);
+    let semantic_store = SemanticIntentStore::open(&repo)?;
+    let assignment_schedule = vec![AssignmentScheduleEntry {
+        assignment_id: assignment.id.clone(),
+        parent_assignment_id: None,
+        depth: 1,
+        flattened_index: 0,
+    }];
+    let field_guide = SupervisorFieldGuidePrompt::empty()?;
+    let budget_ledger = RunBudgetLedger::new(RunBudgetLimits::default())?;
+    let runtime_model_catalog = RuntimeModelCatalog::LocalDeterministicFake;
+    let run_cancellation = ProcessCancellation::new();
+    let mut journal = initialize_orchestration_event_journal(
+        &repo,
+        &options.run_id,
+        options.parent_node.as_deref(),
+    );
+    let mut autonomy_kpis = AutonomyKpiCollector::default();
+    let artifacts = Mutex::new(SharedSupervisorArtifacts {
+        writer: &mut artifact_writer,
+        journal: &mut journal,
+        autonomy_kpis: &mut autonomy_kpis,
+        checkpoint: None,
+    });
+    // Also verify run_enables_runtime_breaking_change_closed_loop gating against authenticated plan.
+    assert!(!run_enables_runtime_breaking_change_closed_loop(
+        &artifacts
+    )?);
+    with_supervisor_artifacts(&artifacts, |writer, _| {
+        writer.write_json(
+            "assignments/supervisor-plan.json",
+            &json!({
+                "closed_loop_coordination": {
+                    "runtime_breaking_change": {
+                        "enabled": true,
+                        "autonomous_approval": false,
+                        "max_dependents": 4,
+                        "diagnostic_commands": []
+                    }
+                }
+            }),
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        Ok(())
+    })?;
+    assert!(run_enables_runtime_breaking_change_closed_loop(&artifacts)?);
+
+    let mut assignment_metadata = AssignmentMetadata::new();
+    assignment_metadata.insert_isolated_base_oid(assignment.id.clone(), isolated_base_oid);
+    assert_eq!(
+        effective_expected_source_head(
+            SupervisorWorktreeCreation::TestOnly,
+            &assignment_metadata,
+            &assignment.id,
+        ),
+        Some(isolated_base_oid)
+    );
+
+    fn test_unused_external_runner(
+        _command: &ExternalAgentCommand,
+        _cancellation: &ProcessCancellation,
+        _review: Option<ExternalPreActionReviewRuntime<'_>>,
+    ) -> ExternalAgentRun {
+        panic!("isolated base capture test must not invoke external runner")
+    }
+    let runner = test_unused_external_runner;
+    let context = AssignmentExecutionContext {
+        index: 0,
+        concurrent_mode: false,
+        plan: &plan,
+        requested_plan: &plan,
+        execution_target: None,
+        budget_config: &SupervisorBudgetConfig::default(),
+        consultant: &SupervisorConsultantPlan::default(),
+        assignment_metadata: &assignment_metadata,
+        assignment: &assignment,
+        evidence_only_reaudit: None,
+        options: &options,
+        repo: &repo,
+        run_dir: &run_dir,
+        dirs: &dirs,
+        execution_runtime: SupervisorExecutionRuntime::NonpublishableSimulation,
+        worktree_creation: SupervisorWorktreeCreation::TestOnly,
+        manager: &manager,
+        reused: false,
+        sync_store: &sync_store,
+        semantic_store: &semantic_store,
+        prepared_semantic_token: None,
+        prepared_semantic_findings: &[],
+        prepared_semantic_signals: &[],
+        prepared_semantic_failed: false,
+        assignment_schedule: &assignment_schedule,
+        field_guide: &field_guide,
+        serial_semantic_warn_intents: None,
+        semantic_block_order: None,
+        semantic_block_gate: None,
+        artifacts: &artifacts,
+        budget_ledger: &budget_ledger,
+        budget_policy: AssignmentBudgetPolicy::default(),
+        admission_commit: None,
+        runtime_model_catalog: &runtime_model_catalog,
+        cancellation: run_cancellation,
+        external_runner: &runner,
+    };
+    let mut outcome = AssignmentExecutionOutcome::default();
+    let preflight = match prepare_assignment_execution(&context, &mut outcome)? {
+        AssignmentExecutionDisposition::Continue(preflight) => preflight,
+        AssignmentExecutionDisposition::Complete => {
+            bail!("preflight unexpectedly completed: {:?}", outcome.findings);
+        }
+    };
+    assert_eq!(
+        current_head_oid(&preflight.worktree.path)?,
+        isolated_base_oid,
+        "isolated-base worktree must start at isolated_base_oid"
+    );
+    // Simulate follow-up worker editing ONLY src/app/caller.rs on top of isolated_base_oid.
+    std::fs::write(
+        preflight.worktree.path.join("src/app/caller.rs"),
+        "pub fn call() -> u32 { crate::core::api::api(1) }\n",
+    )?;
+    let mut report = OrchestratorReviewReport {
+        id: assignment.id.clone(),
+        role: AgentRole::ChildOrchestrator,
+        assigned_paths: assignment.assigned_paths.clone(),
+        semantic_symbols: Vec::new(),
+        semantic_modules: Vec::new(),
+        claim_token: Some(preflight.claim.token.get()),
+        semantic_intent_token: None,
+        commands_run: Vec::new(),
+        environment_failures: Vec::new(),
+        files_changed: vec![PathBuf::from("src/app/caller.rs")],
+        validation_results: Vec::new(),
+        findings: Vec::new(),
+        escalation_proposals: Vec::new(),
+        field_guide_entries: Vec::new(),
+        worker_reports: Vec::new(),
+        audit_reports: Vec::new(),
+        review_lens_aggregate: None,
+        decomposition_completions: Vec::new(),
+        licensed_breakage_review: None,
+        generated_follow_up_tasks: Vec::new(),
+        gate_denials: Vec::new(),
+        gate_correction_outcomes: Vec::new(),
+        accepted: true,
+        rejected: false,
+        status: ReviewStatus::Succeeded,
+        remaining_risk: String::new(),
+        next_safe_action: String::new(),
+    };
+
+    // Must capture cleanly against isolated_base_oid rather than failing against primary HEAD!
+    let inspection = review_handoff::capture_candidate(&context, &preflight, &mut report, 1)?;
+    assert_eq!(
+        inspection.changed_paths,
+        vec![PathBuf::from("src/app/caller.rs")]
+    );
+    let (manifest_bytes, patch_bytes) = with_supervisor_artifacts(&artifacts, |writer, _| {
+        let manifest = writer.read_authenticated(
+            Path::new("reports/followup-isolated.candidate.json"),
+            MAX_SUPERVISOR_REPORT_BYTES,
+        )?;
+        let patch = writer.read_authenticated(
+            Path::new("reports/followup-isolated.candidate.patch"),
+            MAX_SUPERVISOR_REPORT_BYTES,
+        )?;
+        Ok((manifest, patch))
+    })?;
+    let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
+    assert_eq!(
+        manifest["base_commit"].as_str(),
+        Some(isolated_base_oid.to_string().as_str())
+    );
+    let patch_text = String::from_utf8_lossy(&patch_bytes);
+    assert!(patch_text.contains("src/app/caller.rs"));
+    assert!(patch_text.contains("api(1)"));
+    assert!(
+        !patch_text.contains("src/core/api.rs"),
+        "isolated-base candidate patch must exclude primary->base core diff"
+    );
     Ok(())
 }

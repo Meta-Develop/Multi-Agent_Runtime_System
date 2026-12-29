@@ -248,6 +248,12 @@ pub struct MegafileDecompositionWaveState {
     pub active_decomposition_by_target: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub verified_targets: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blocking_targets_by_deferred: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub verified_base_oid_by_target: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub composed_base_oid_by_deferred: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub records: Vec<MegafileDecompositionWaveRecord>,
 }
@@ -1946,6 +1952,51 @@ pub(super) trait BreakingChangeDiagnosticRunner {
     ) -> Result<BreakingChangeDiagnosticCommandOutput>;
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn build_confined_diagnostic_environment_and_ro_roots(
+    home_dir: &Path,
+    tmp_dir: &Path,
+    target_dir: &Path,
+    inherited_path: Option<String>,
+    inherited_rustup_home: Option<String>,
+    inherited_cargo_home: Option<String>,
+) -> (BTreeMap<String, String>, Vec<PathBuf>) {
+    let mut scrubbed_env = BTreeMap::new();
+    let mut read_only_roots = Vec::new();
+    scrubbed_env.insert(
+        "PATH".to_string(),
+        inherited_path.unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_string()),
+    );
+    scrubbed_env.insert("HOME".to_string(), home_dir.display().to_string());
+    scrubbed_env.insert("TMPDIR".to_string(), tmp_dir.display().to_string());
+    scrubbed_env.insert(
+        "CARGO_TARGET_DIR".to_string(),
+        target_dir.display().to_string(),
+    );
+    if let Some(rustup_home) = inherited_rustup_home.filter(|v| !v.trim().is_empty()) {
+        let path = PathBuf::from(&rustup_home);
+        if path.is_absolute() && path.is_dir() {
+            read_only_roots.push(path);
+        }
+        scrubbed_env.insert("RUSTUP_HOME".to_string(), rustup_home);
+    }
+    if let Some(cargo_home) = inherited_cargo_home.filter(|v| !v.trim().is_empty()) {
+        let path = PathBuf::from(&cargo_home);
+        if path.is_absolute() && path.is_dir() {
+            read_only_roots.push(path);
+        }
+        scrubbed_env.insert("CARGO_HOME".to_string(), cargo_home);
+    }
+    scrubbed_env.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
+    scrubbed_env.insert("CARGO_TERM_COLOR".to_string(), "never".to_string());
+    scrubbed_env.insert("LC_ALL".to_string(), "C".to_string());
+    scrubbed_env.insert("LANG".to_string(), "C".to_string());
+    scrubbed_env.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
+    scrubbed_env.insert("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string());
+    scrubbed_env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    (scrubbed_env, read_only_roots)
+}
+
 struct ConfinedBreakingChangeDiagnosticRunner;
 
 impl BreakingChangeDiagnosticRunner for ConfinedBreakingChangeDiagnosticRunner {
@@ -1988,27 +2039,20 @@ impl BreakingChangeDiagnosticRunner for ConfinedBreakingChangeDiagnosticRunner {
                 )
             })?;
         }
-        let mut scrubbed_env = BTreeMap::new();
-        scrubbed_env.insert(
-            "PATH".to_string(),
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string()),
+        let (scrubbed_env, read_only_roots) = build_confined_diagnostic_environment_and_ro_roots(
+            &home_dir,
+            &tmp_dir,
+            &target_dir,
+            std::env::var("PATH").ok(),
+            std::env::var("RUSTUP_HOME").ok(),
+            std::env::var("CARGO_HOME").ok(),
         );
-        scrubbed_env.insert("HOME".to_string(), home_dir.display().to_string());
-        scrubbed_env.insert("TMPDIR".to_string(), tmp_dir.display().to_string());
-        scrubbed_env.insert(
-            "CARGO_TARGET_DIR".to_string(),
-            target_dir.display().to_string(),
-        );
-        scrubbed_env.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
-        scrubbed_env.insert("CARGO_TERM_COLOR".to_string(), "never".to_string());
-        scrubbed_env.insert("LC_ALL".to_string(), "C".to_string());
-        scrubbed_env.insert("LANG".to_string(), "C".to_string());
-        scrubbed_env.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
-        scrubbed_env.insert("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string());
-        scrubbed_env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
 
-        let profile = StrictOfflineWorkspaceProfile::read_only(worktree_path)
+        let mut profile = StrictOfflineWorkspaceProfile::read_only(worktree_path)
             .with_writable_artifact_root(&environment_root);
+        for ro_root in read_only_roots {
+            profile = profile.with_visible_read_only_root(ro_root);
+        }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let spec = ProcessSpec::direct(
             "isolated breaking-change diagnostics",
@@ -2063,9 +2107,13 @@ pub(super) fn scoped_breaking_integration_worktree_id(
 ) -> Result<String> {
     let run_slug = sanitize_slug(run_id, 10);
     let run_hash = crate::artifacts::state_auth::sha256_hex(run_id.as_bytes());
-    let short_hash = &run_hash[..8];
-    let prop_slug = sanitize_slug(proposal_id, 16);
-    super::util::normalize_agent_id(&format!("brk-integ-{run_slug}-{short_hash}-{prop_slug}"))
+    let short_run_hash = &run_hash[..8];
+    let prop_slug = sanitize_slug(proposal_id, 12);
+    let prop_hash = crate::artifacts::state_auth::sha256_hex(proposal_id.as_bytes());
+    let short_prop_hash = &prop_hash[..8];
+    super::util::normalize_agent_id(&format!(
+        "brk-integ-{run_slug}-{short_run_hash}-{prop_slug}-{short_prop_hash}"
+    ))
 }
 
 fn is_build_script_path(path: &Path) -> bool {
@@ -3639,10 +3687,12 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     struct FakeDiagnosticRunner {
         output: BreakingChangeDiagnosticCommandOutput,
     }
 
+    #[cfg(target_os = "linux")]
     impl BreakingChangeDiagnosticRunner for FakeDiagnosticRunner {
         fn run_diagnostic_command(
             &self,
@@ -3653,6 +3703,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn make_breaking_test_repo() -> Result<(tempfile::TempDir, PathBuf, git2::Oid, String)> {
         let temp = tempfile::tempdir()?;
         let repo_path = temp.path().join("repo");
@@ -3692,6 +3743,7 @@ mod tests {
         Ok((temp, repo_path, head_oid, original_core))
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn isolated_breaking_change_patch_detection_never_mutates_primary() -> Result<()> {
         let (_temp, repo_path, primary_head, original_core) = make_breaking_test_repo()?;
@@ -3826,6 +3878,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn breaking_change_patch_rejects_untracked_and_protected_files_fail_closed() -> Result<()> {
         let (_temp, repo_path, _primary_head, _original_core) = make_breaking_test_repo()?;
@@ -3947,6 +4000,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn breaking_change_diagnostics_fail_closed_on_incomplete_unconfined_and_host_confinement(
     ) -> Result<()> {
@@ -4058,21 +4112,11 @@ mod tests {
             );
         }
 
-        // On non-Linux hosts (e.g. macOS without verified confinement), production runner fails closed.
-        #[cfg(not(target_os = "linux"))]
-        {
-            let err = apply_breaking_change_in_isolated_worktree_and_detect_dependents(
-                &repo_path,
-                "run-unconfined-host",
-                "esc-unconfined",
-                &spec,
-                &policy,
-                None,
-            )
-            .expect_err("production diagnostic execution must fail closed on unconfined host");
-            assert!(format!("{err:#}").contains("verified Linux side-effect confinement"));
-        }
+        Ok(())
+    }
 
+    #[test]
+    fn closed_loop_breaking_integration_worktree_id_and_diagnostic_env() -> Result<()> {
         // Distinct run_ids (even with identical long prefixes) produce distinct neutral worktree names.
         let id_a = scoped_breaking_integration_worktree_id(
             "run-2026-12-30-very-long-shared-prefix-alpha",
@@ -4085,6 +4129,94 @@ mod tests {
         assert_ne!(id_a, id_b);
         assert!(id_a.starts_with("brk-integ-"));
         assert!(id_b.starts_with("brk-integ-"));
+
+        // Distinct proposal_ids sharing >16 prefix chars in the SAME run never collide.
+        let prop_1 = scoped_breaking_integration_worktree_id(
+            "run-same-proposal-check",
+            "core-breaking-change-1",
+        )?;
+        let prop_2 = scoped_breaking_integration_worktree_id(
+            "run-same-proposal-check",
+            "core-breaking-change-2",
+        )?;
+        assert_ne!(prop_1, prop_2);
+        assert!(prop_1.starts_with("brk-integ-"));
+        assert!(prop_2.starts_with("brk-integ-"));
+        assert_eq!(
+            prop_1,
+            scoped_breaking_integration_worktree_id(
+                "run-same-proposal-check",
+                "core-breaking-change-1",
+            )?
+        );
+
+        // Confined diagnostic environment preserves read-only RUSTUP_HOME and CARGO_HOME when set,
+        // while keeping CARGO_TARGET_DIR pointed at the private writable scratch directory.
+        let env_temp = tempfile::tempdir()?;
+        let rustup_dir = env_temp.path().join("rustup");
+        let cargo_dir = env_temp.path().join("cargo");
+        let scratch_home = env_temp.path().join("home");
+        let scratch_tmp = env_temp.path().join("tmp");
+        let scratch_target = env_temp.path().join("target");
+        for dir in [
+            &rustup_dir,
+            &cargo_dir,
+            &scratch_home,
+            &scratch_tmp,
+            &scratch_target,
+        ] {
+            std::fs::create_dir_all(dir)?;
+        }
+        let (scrubbed, ro_roots) = build_confined_diagnostic_environment_and_ro_roots(
+            &scratch_home,
+            &scratch_tmp,
+            &scratch_target,
+            Some("/usr/bin:/bin".to_string()),
+            Some(rustup_dir.display().to_string()),
+            Some(cargo_dir.display().to_string()),
+        );
+        assert_eq!(
+            scrubbed.get("RUSTUP_HOME").map(String::as_str),
+            Some(rustup_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            scrubbed.get("CARGO_HOME").map(String::as_str),
+            Some(cargo_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            scrubbed.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some(scratch_target.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            scrubbed.get("CARGO_NET_OFFLINE").map(String::as_str),
+            Some("true")
+        );
+        assert!(ro_roots.contains(&rustup_dir));
+        assert!(ro_roots.contains(&cargo_dir));
+
+        let (scrubbed_empty, ro_empty) = build_confined_diagnostic_environment_and_ro_roots(
+            &scratch_home,
+            &scratch_tmp,
+            &scratch_target,
+            None,
+            None,
+            Some("   ".to_string()),
+        );
+        assert!(!scrubbed_empty.contains_key("RUSTUP_HOME"));
+        assert!(!scrubbed_empty.contains_key("CARGO_HOME"));
+        assert!(ro_empty.is_empty());
+
+        // On non-Linux hosts, production diagnostic runner fails closed without executing.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let err = ConfinedBreakingChangeDiagnosticRunner
+                .run_diagnostic_command(
+                    env_temp.path(),
+                    &["cargo".to_string(), "check".to_string()],
+                )
+                .expect_err("production diagnostic runner must fail closed on unconfined host");
+            assert!(format!("{err:#}").contains("verified Linux side-effect confinement"));
+        }
         Ok(())
     }
 }
