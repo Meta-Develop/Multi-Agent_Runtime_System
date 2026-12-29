@@ -183,7 +183,9 @@ export function refreshAccountUsage(
   })
 }
 
-export function listResetOverrides(providerId?: string): Promise<ManualResetOverride[]> {
+export function listResetOverrides(
+  providerId?: string,
+): Promise<ManualResetOverride[]> {
   return invoke<ManualResetOverride[]>('list_reset_overrides', {
     providerId: providerId ?? null,
   })
