@@ -69,14 +69,23 @@ pub(super) fn normalize_semantic_symbols(values: &[String]) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn is_exclusively_python_paths(paths: &[PathBuf]) -> bool {
-    !paths.is_empty()
-        && paths.iter().all(|path| {
-            matches!(
-                path.extension().and_then(|extension| extension.to_str()),
-                Some("py" | "pyi")
-            )
-        })
+pub(super) fn is_python_non_rust_paths(paths: &[PathBuf]) -> bool {
+    let has_python = paths.iter().any(|path| {
+        matches!(
+            path.extension().and_then(|extension| extension.to_str()),
+            Some("py" | "pyi")
+        )
+    });
+    let has_rust = paths.iter().any(|path| {
+        matches!(
+            path.extension().and_then(|extension| extension.to_str()),
+            Some("rs")
+        ) || matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("Cargo.toml" | "Cargo.lock")
+        )
+    });
+    has_python && !has_rust
 }
 
 pub(super) fn normalize_semantic_modules(values: &[String]) -> Vec<String> {
@@ -91,15 +100,17 @@ pub(super) fn normalize_semantic_modules(values: &[String]) -> Vec<String> {
 /// Normalize declared `semantic_modules` for an assignment or worker scope.
 /// Preserves explicit Python language tags (`py::...` / `python::...`) and
 /// tags unprefixed Python module paths (such as `math_ops` or `pkg::sub`
-/// emitted by `repo_semantic::python` / `planning`) with `py::` ONLY when
-/// `assigned_paths` consists exclusively of Python files (`.py` / `.pyi`).
-/// All non-Python or mixed scopes keep Rust `crate::` normalization so PyO3
-/// Rust modules named `py` still normalize to `crate::py::...`.
+/// emitted by `repo_semantic::python` / `planning`) with `py::` when
+/// `assigned_paths` is a Python-containing non-Rust scope (at least one
+/// `.py`/`.pyi` file and no `.rs` or Cargo manifest files, allowing companion
+/// config/docs such as `.toml` or `.md`). Pure Rust and Rust+Python mixed
+/// scopes keep Rust `crate::` normalization so PyO3 Rust modules named `py`
+/// still normalize to `crate::py::...`.
 pub(super) fn normalize_semantic_modules_for_paths(
     values: &[String],
     assigned_paths: &[PathBuf],
 ) -> Vec<String> {
-    if !is_exclusively_python_paths(assigned_paths) {
+    if !is_python_non_rust_paths(assigned_paths) {
         return normalize_semantic_modules(values);
     }
     values
@@ -141,9 +152,10 @@ fn canonical_python_semantic_module(value: &str) -> Option<String> {
 /// Canonical collision keys for a normalized semantic module. Always includes
 /// the crate-rooted form (`py::foo` -> `crate::py::foo`) so Python-tagged
 /// modules still collide with Rust PyO3 modules named `py`. Explicit Python
-/// modules (`py::...` / `python::...`) also include their canonical `py::...`
-/// key (with `.` normalized to `::`) so `py::pkg` and `python::pkg::sub`
-/// collide with each other.
+/// modules (`py::...` / `python::...`) also include both their canonical
+/// `py::...` key (with `.` normalized to `::`) and their unprefixed
+/// `crate::...` key (`py::pkg` -> `crate::pkg`) so safe-side collision and
+/// hierarchy detection hold across Python-only, mixed, and Rust scopes.
 pub(super) fn semantic_module_collision_keys(module: &str) -> Vec<String> {
     let mut keys = BTreeSet::new();
     if let Some(crate_key) = canonical_semantic_path(module, true) {
@@ -153,6 +165,7 @@ pub(super) fn semantic_module_collision_keys(module: &str) -> Vec<String> {
         if parsed.language == SemanticModuleLanguage::Python {
             if let Some(python_key) = parsed.python_key() {
                 keys.insert(format!("py::{python_key}"));
+                keys.insert(format!("crate::{python_key}"));
             }
         }
     }
@@ -317,6 +330,55 @@ pub(super) fn semantic_module_matches(
             .is_some_and(|(left, right)| left == right),
         _ => false,
     }
+}
+
+/// Check whether `reported` semantic modules match `declared` either verbatim
+/// (possibly reordered) or via an unambiguous 1-to-1 language-preserving
+/// canonical bijection (for example, Python `math_ops` or `pkg.sub` matching
+/// `py::math_ops` or `py::pkg::sub`, or Rust `alpha` matching `crate::alpha`).
+/// Cross-language matches (`py::`/`python::` vs `crate::`), dot-separated Rust
+/// names, and missing, extra, mismatched, invalid, or ambiguous entries fail
+/// closed.
+pub(super) fn semantic_modules_match_declared(reported: &[String], declared: &[String]) -> bool {
+    if reported == declared {
+        return true;
+    }
+    if reported.len() != declared.len() {
+        return false;
+    }
+    let reported_set = reported.iter().collect::<BTreeSet<_>>();
+    let declared_set = declared.iter().collect::<BTreeSet<_>>();
+    if reported_set == declared_set {
+        return true;
+    }
+    let Some(parsed_declared) = declared
+        .iter()
+        .map(|item| parse_semantic_module(item))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let Some(parsed_reported) = reported
+        .iter()
+        .map(|item| parse_semantic_module(item))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let mut matched_declared = vec![0usize; parsed_declared.len()];
+    for rep in &parsed_reported {
+        let mut matched_index = None;
+        for (index, dec) in parsed_declared.iter().enumerate() {
+            if semantic_module_matches(rep, dec) && matched_index.replace(index).is_some() {
+                return false;
+            }
+        }
+        let Some(index) = matched_index else {
+            return false;
+        };
+        matched_declared[index] += 1;
+    }
+    !matched_declared.into_iter().any(|count| count != 1)
 }
 
 pub(super) fn normalize_spec_fragment_ids(values: Vec<String>) -> Result<Vec<String>> {
@@ -488,4 +550,77 @@ pub fn generated_run_id() -> Result<RunId> {
         .context("system clock is before UNIX epoch")?
         .as_secs();
     RunId::new(format!("o2-{now}"))
+}
+
+#[cfg(test)]
+mod semantic_module_tests {
+    use super::*;
+
+    #[test]
+    fn semantic_module_collision_keys_cover_python_mixed_and_rust_scopes() {
+        assert_eq!(
+            semantic_module_collision_keys("py::pkg"),
+            vec![
+                "crate::pkg".to_string(),
+                "crate::py::pkg".to_string(),
+                "py::pkg".to_string(),
+            ]
+        );
+        assert_eq!(
+            semantic_module_collision_keys("python::pkg::sub"),
+            vec![
+                "crate::pkg::sub".to_string(),
+                "crate::python::pkg::sub".to_string(),
+                "py::pkg::sub".to_string(),
+            ]
+        );
+        assert_eq!(
+            semantic_module_collision_keys("crate::pkg"),
+            vec!["crate::pkg".to_string()]
+        );
+    }
+
+    #[test]
+    fn python_non_rust_scope_normalization_includes_companion_docs_and_config() {
+        let py_with_docs = vec![
+            PathBuf::from("math_ops.py"),
+            PathBuf::from("README.md"),
+            PathBuf::from("pyproject.toml"),
+        ];
+        assert!(is_python_non_rust_paths(&py_with_docs));
+        assert_eq!(
+            normalize_semantic_modules_for_paths(
+                &["math_ops".to_string(), "pkg::sub".to_string()],
+                &py_with_docs,
+            ),
+            vec!["py::math_ops".to_string(), "py::pkg::sub".to_string()]
+        );
+
+        let rust_and_python = vec![PathBuf::from("src/lib.rs"), PathBuf::from("bindings.py")];
+        assert!(!is_python_non_rust_paths(&rust_and_python));
+        assert_eq!(
+            normalize_semantic_modules_for_paths(&["py::bindings".to_string()], &rust_and_python),
+            vec!["crate::py::bindings".to_string()]
+        );
+
+        let cargo_and_python = vec![PathBuf::from("Cargo.toml"), PathBuf::from("bindings.py")];
+        assert!(!is_python_non_rust_paths(&cargo_and_python));
+    }
+
+    #[test]
+    fn semantic_modules_match_declared_handles_canonical_python_and_rejects_mismatches() {
+        let declared = vec!["py::math_ops".to_string(), "py::pkg::sub".to_string()];
+        assert!(semantic_modules_match_declared(
+            &["pkg.sub".to_string(), "math_ops".to_string()],
+            &declared,
+        ));
+        assert!(!semantic_modules_match_declared(
+            &["pkg.other".to_string(), "math_ops".to_string()],
+            &declared,
+        ));
+        assert!(!semantic_modules_match_declared(
+            &["crate::math_ops".to_string(), "py::pkg::sub".to_string()],
+            &declared,
+        ));
+    }
 }

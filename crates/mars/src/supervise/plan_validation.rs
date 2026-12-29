@@ -611,9 +611,74 @@ pub(super) fn validate_supervisor_plan_in_repo(
         .collect();
 
     validate_assignment_decision_refs_for_repo(&plan.assignments, repo)?;
+    validate_plan_dependency_dag(&plan.assignments, &metadata.assignment_schedule, None)?;
     assignment_shape::validate_assignment_shapes(&plan, &metadata)?;
     super::sharded_exploration::validate_plan(&plan, &metadata, repo)?;
     Ok((plan, metadata))
+}
+
+/// Validate explicit `depends_on` edges (from either parsed plan JSON or
+/// authenticated `post_work_verification` planner contracts) against the
+/// flattened assignment order and schedule parentage, rejecting unknown IDs,
+/// self-dependencies, ancestor/descendant edges, out-of-order prerequisites,
+/// and cycles fail-closed.
+pub(super) fn validate_plan_dependency_dag(
+    assignments: &[OrchestratorAssignment],
+    schedule: &[AssignmentScheduleEntry],
+    explicit_dependencies: Option<&BTreeMap<String, Vec<String>>>,
+) -> Result<Vec<Vec<String>>> {
+    let mut combined: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for assignment in assignments {
+        if let Ok(Some(contract)) = post_work_verification::declaration(assignment) {
+            if let Some(planner) = contract.planner() {
+                if !planner.depends_on.is_empty() {
+                    combined.insert(assignment.id.clone(), planner.depends_on.clone());
+                }
+            }
+        }
+    }
+    if let Some(explicit) = explicit_dependencies {
+        for (id, deps) in explicit {
+            if deps.is_empty() {
+                continue;
+            }
+            if let Some(existing) = combined.get(id) {
+                if existing != deps {
+                    bail!(
+                        "assignment '{}' explicit depends_on {:?} differs from planner contract {:?}",
+                        id,
+                        deps,
+                        existing
+                    );
+                }
+            } else {
+                combined.insert(id.clone(), deps.clone());
+            }
+        }
+    }
+    if combined.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ordered_ids = assignments
+        .iter()
+        .map(|assignment| assignment.id.clone())
+        .collect::<Vec<_>>();
+    let parent_by_id = schedule
+        .iter()
+        .map(|entry| {
+            (
+                entry.assignment_id.clone(),
+                entry.parent_assignment_id.clone(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    planning::validate_dependency_dag(
+        &ordered_ids,
+        &parent_by_id,
+        &combined,
+        true,
+        "supervisor plan",
+    )
 }
 
 pub(super) fn plan_has_writable_worker_or_assignment(plan: &SupervisorPlan) -> bool {
@@ -1952,6 +2017,206 @@ mod plan_validation_decision_ref_tests {
             format!("{error:#}").contains("overlap semantic module hierarchy"),
             "{error:#}"
         );
+
+        // Regression B1(a): Python-only scope (`["a.py"]`, `["pkg"]`) collides with
+        // Python+docs scope (`["b.py", "notes.md"]`, `["pkg"]`) and mixed Rust+Python
+        // scope (`["b.py", "src/lib.rs"]`, `["pkg"]`).
+        for right_paths in [vec!["b.py", "notes.md"], vec!["b.py", "src/lib.rs"]] {
+            let collision_json = serde_json::json!({
+                "version": SUPERVISOR_SCHEMA_VERSION,
+                "assignments": [
+                    {
+                        "id": "py-only",
+                        "phase": "execution",
+                        "role": "worker",
+                        "role_category": "non_delegating_terminal_worker",
+                        "assigned_paths": ["a.py"],
+                        "semantic_symbols": [],
+                        "semantic_modules": ["pkg"]
+                    },
+                    {
+                        "id": "mixed-scope",
+                        "phase": "execution",
+                        "role": "worker",
+                        "role_category": "non_delegating_terminal_worker",
+                        "assigned_paths": right_paths,
+                        "semantic_symbols": [],
+                        "semantic_modules": ["pkg"]
+                    }
+                ]
+            })
+            .to_string();
+            let error = plan_api::parse_supervisor_plan_with_consultant(&collision_json)
+                .expect_err("Python-only pkg must collide with mixed scope pkg");
+            assert!(
+                format!("{error:#}").contains("overlap semantic module"),
+                "{error:#}"
+            );
+        }
+
+        // Regression B1(b): Hierarchy overlap between Python-only (`["a.py"]`, `["pkg"]`)
+        // and mixed scope (`["b.py", "notes.md"]` / `["b.py", "src/lib.rs"]`, `["pkg::sub"]`).
+        for right_paths in [vec!["b.py", "notes.md"], vec!["b.py", "src/lib.rs"]] {
+            let hierarchy_json = serde_json::json!({
+                "version": SUPERVISOR_SCHEMA_VERSION,
+                "assignments": [
+                    {
+                        "id": "py-root",
+                        "phase": "execution",
+                        "role": "worker",
+                        "role_category": "non_delegating_terminal_worker",
+                        "assigned_paths": ["a.py"],
+                        "semantic_symbols": [],
+                        "semantic_modules": ["pkg"]
+                    },
+                    {
+                        "id": "mixed-sub",
+                        "phase": "execution",
+                        "role": "worker",
+                        "role_category": "non_delegating_terminal_worker",
+                        "assigned_paths": right_paths,
+                        "semantic_symbols": [],
+                        "semantic_modules": ["pkg::sub"]
+                    }
+                ]
+            })
+            .to_string();
+            let error = plan_api::parse_supervisor_plan_with_consultant(&hierarchy_json)
+                .expect_err(
+                    "Python-only pkg must collide hierarchically with mixed scope pkg::sub",
+                );
+            assert!(
+                format!("{error:#}").contains("overlap semantic module hierarchy"),
+                "{error:#}"
+            );
+        }
+
+        // Regression B1(c): Explicit `py::foo` collides with both `crate::foo` and `crate::py::foo`.
+        for rust_module in ["crate::foo", "crate::py::foo"] {
+            let explicit_collision_json = serde_json::json!({
+                "version": SUPERVISOR_SCHEMA_VERSION,
+                "assignments": [
+                    {
+                        "id": "py-explicit",
+                        "phase": "execution",
+                        "role": "worker",
+                        "role_category": "non_delegating_terminal_worker",
+                        "assigned_paths": ["foo.py"],
+                        "semantic_symbols": [],
+                        "semantic_modules": ["py::foo"]
+                    },
+                    {
+                        "id": "rust-target",
+                        "phase": "execution",
+                        "role": "worker",
+                        "role_category": "non_delegating_terminal_worker",
+                        "assigned_paths": ["src/foo.rs"],
+                        "semantic_symbols": [],
+                        "semantic_modules": [rust_module]
+                    }
+                ]
+            })
+            .to_string();
+            let error = plan_api::parse_supervisor_plan_with_consultant(&explicit_collision_json)
+                .expect_err("explicit py::foo must collide with crate::foo and crate::py::foo");
+            assert!(
+                format!("{error:#}").contains(&format!("overlap semantic module '{rust_module}'")),
+                "{error:#}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_plan_depends_on_validates_dag_and_rejects_cycles_or_unknown_ids() -> Result<()> {
+        let valid_json = serde_json::json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "assignments": [
+                {
+                    "id": "schema",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/schema.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": []
+                },
+                {
+                    "id": "impl",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/impl.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": [],
+                    "depends_on": ["schema"]
+                },
+                {
+                    "id": "tests",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["tests/test_impl.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": [],
+                    "depends_on": ["impl"]
+                }
+            ]
+        })
+        .to_string();
+        let loaded = plan_api::parse_supervisor_plan_with_consultant(&valid_json)?;
+        assert_eq!(loaded.plan.assignments.len(), 3);
+
+        // Unknown dependency ID fails closed.
+        let unknown_json = serde_json::json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "assignments": [{
+                "id": "impl",
+                "phase": "execution",
+                "role": "worker",
+                "role_category": "non_delegating_terminal_worker",
+                "assigned_paths": ["src/impl.py"],
+                "semantic_symbols": [],
+                "semantic_modules": [],
+                "depends_on": ["missing"]
+            }]
+        })
+        .to_string();
+        let error = plan_api::parse_supervisor_plan_with_consultant(&unknown_json)
+            .expect_err("unknown depends_on must fail closed");
+        assert!(
+            format!("{error:#}").contains("unknown assignment 'missing'"),
+            "{error:#}"
+        );
+
+        // Out-of-order / cyclic dependency fails closed.
+        let cyclic_json = serde_json::json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "assignments": [
+                {
+                    "id": "first",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/a.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": [],
+                    "depends_on": ["second"]
+                },
+                {
+                    "id": "second",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/b.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": [],
+                    "depends_on": ["first"]
+                }
+            ]
+        })
+        .to_string();
+        assert!(plan_api::parse_supervisor_plan_with_consultant(&cyclic_json).is_err());
         Ok(())
     }
 }

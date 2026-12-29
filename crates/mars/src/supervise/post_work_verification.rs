@@ -52,6 +52,10 @@ pub(super) struct PlannerBinding {
     /// The subset of `paths` that the Worker creates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub new_files: Vec<String>,
+    /// Validated prerequisite assignment IDs (`depends_on`) that must precede
+    /// this assignment in DAG wave order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
     /// Binds every assignment of the planner's complete plan.
     assignment_set_sha256: String,
     tag: String,
@@ -248,6 +252,7 @@ fn planner_execution<'a>(
     );
     let mut owned = BTreeSet::new();
     let mut execution = None;
+    let mut declared_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for assignment in assignments {
         if assignment.phase != AssignmentPhase::Execution || assignment.role != AgentRole::Worker {
             ensure_valid_planner_internal_node(assignment)?;
@@ -273,6 +278,11 @@ fn planner_execution<'a>(
                 }),
             "post-work verification scope or declaration differs"
         );
+        if let Some(other_planner) = declared.planner.as_ref() {
+            if !other_planner.depends_on.is_empty() {
+                declared_deps.insert(assignment.id.clone(), other_planner.depends_on.clone());
+            }
+        }
         ensure!(
             assignment
                 .assigned_paths
@@ -286,6 +296,19 @@ fn planner_execution<'a>(
                 "post-work verification assignment identity is duplicated"
             );
         }
+    }
+    if !declared_deps.is_empty() {
+        let ordered_ids = assignments
+            .iter()
+            .map(|assignment| assignment.id.clone())
+            .collect::<Vec<_>>();
+        planning::validate_dependency_dag(
+            &ordered_ids,
+            &BTreeMap::new(),
+            &declared_deps,
+            true,
+            "post-work verification planner binding",
+        )?;
     }
     execution.context("post-work verification assignment identity, role or task differs")
 }
@@ -335,6 +358,7 @@ pub(super) fn authenticate(repo: &Path, contract: &Contract) -> Result<()> {
 /// clean tracked file. `assignment_set_sha256` binds every node in the full plan
 /// (both internal `Planning` nodes and `Execution` `Worker` leaves), while
 /// contracts are attached only to `Execution` `Worker` leaves.
+#[cfg(test)]
 pub(super) fn attach_planner(
     repo: &Path,
     authenticator: &RepositoryAuthenticator,
@@ -342,7 +366,40 @@ pub(super) fn attach_planner(
     new_files: &BTreeMap<String, Vec<PathBuf>>,
     assignments: &mut [OrchestratorAssignment],
 ) -> Result<()> {
+    attach_planner_with_dependencies(
+        repo,
+        authenticator,
+        run_id,
+        new_files,
+        &BTreeMap::new(),
+        assignments,
+    )
+}
+
+/// Bind a validated planner scope (flat or recursive) including authenticated
+/// DAG-ordered `depends_on` edges.
+pub(super) fn attach_planner_with_dependencies(
+    repo: &Path,
+    authenticator: &RepositoryAuthenticator,
+    run_id: &str,
+    new_files: &BTreeMap<String, Vec<PathBuf>>,
+    dependencies: &BTreeMap<String, Vec<String>>,
+    assignments: &mut [OrchestratorAssignment],
+) -> Result<()> {
     let repository = Repository::open(repo)?;
+    if !dependencies.is_empty() {
+        let ordered_ids = assignments
+            .iter()
+            .map(|assignment| assignment.id.clone())
+            .collect::<Vec<_>>();
+        planning::validate_dependency_dag(
+            &ordered_ids,
+            &BTreeMap::new(),
+            dependencies,
+            true,
+            "planner attachment",
+        )?;
+    }
     let assignment_set_sha256 = assignment_set_sha256(assignments)?;
     let all_created = new_files
         .values()
@@ -380,6 +437,10 @@ pub(super) fn attach_planner(
                 path.display()
             );
         }
+        let depends_on = dependencies
+            .get(&assignment.id)
+            .cloned()
+            .unwrap_or_default();
         let mut contract = Contract {
             paths: assignment
                 .assigned_paths
@@ -391,6 +452,7 @@ pub(super) fn attach_planner(
             planner: Some(PlannerBinding {
                 run_id: run_id.to_string(),
                 new_files: created.iter().map(utf8).collect::<Result<_>>()?,
+                depends_on,
                 assignment_set_sha256: assignment_set_sha256.clone(),
                 tag: String::new(),
             }),

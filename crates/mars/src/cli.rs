@@ -2715,9 +2715,13 @@ fn run_supervise_command(
                 task_file,
                 from_goal,
                 shard_preview,
+                live_planner,
+                live_planner_runtime,
+                live_planner_max_refinement_rounds,
+                runtime_bin,
                 repo,
                 objective_profile,
-                machine_global_config: _machine_global_config,
+                machine_global_config,
                 machine_global_runtime_root_id,
                 worktree_root,
                 json,
@@ -2725,6 +2729,30 @@ fn run_supervise_command(
             if shard_preview && from_goal.is_none() {
                 bail!("--shard-preview requires --from-goal");
             }
+            let max_refinement_rounds = live_planner_max_refinement_rounds
+                .unwrap_or(supervise::live_planner::DEFAULT_MAX_REFINEMENT_ROUNDS);
+            if max_refinement_rounds > supervise::live_planner::MAX_REFINEMENT_ROUNDS {
+                return emit_supervisor_plan_error(
+                    anyhow::anyhow!(
+                        "--live-planner-max-refinement-rounds {} exceeds maximum {}",
+                        max_refinement_rounds,
+                        supervise::live_planner::MAX_REFINEMENT_ROUNDS
+                    ),
+                    json,
+                );
+            }
+            if let Some(runtime) = live_planner_runtime {
+                if !supervise::live_planner::is_supported_live_planner_runtime(runtime) {
+                    return emit_supervisor_plan_error(
+                        anyhow::anyhow!(
+                            "--live-planner-runtime '{}' is unsupported; use codex, claude-code, gemini-cli, or antigravity",
+                            runtime.as_str()
+                        ),
+                        json,
+                    );
+                }
+            }
+            let mut _live_planner_guard = None;
             let (checked_plan, mut plan) = match (task_file, from_goal) {
                 (Some(task_file), None) => {
                     match supervise::supervisor_plan_and_document_from_task_file(&repo, task_file) {
@@ -2739,6 +2767,52 @@ fn run_supervise_command(
                             Ok(preview) => print_query_report(&preview, json),
                             Err(error) => emit_supervisor_plan_error(error, json),
                         };
+                    }
+                    if live_planner {
+                        let discovered_repo = match artifacts::discover_repo_root(&repo) {
+                            Ok(root) => root,
+                            Err(error) => return emit_supervisor_plan_error(error, json),
+                        };
+                        let plan_run_id = match supervise::live_planner::generated_plan_run_id() {
+                            Ok(id) => id,
+                            Err(error) => return emit_supervisor_plan_error(error, json),
+                        };
+                        let codex_bin = runtime_bin.unwrap_or_else(|| PathBuf::from("codex"));
+                        let retention_config = machine_global_config
+                            .clone()
+                            .unwrap_or_else(|| discovered_repo.join("mars-machine-global.json"));
+                        let retention_root_id = machine_global_runtime_root_id
+                            .clone()
+                            .unwrap_or_else(|| "runtime".to_string());
+                        use supervise::live_planner::LivePlannerOutcome;
+                        match supervise::live_planner::plan_and_bind(
+                            &supervise::live_planner::LivePlannerLaunch {
+                                repo: &discovered_repo,
+                                run_id: &plan_run_id,
+                                goal: &goal_spec,
+                                runtime: live_planner_runtime,
+                                codex_bin: &codex_bin,
+                                budget_overrides: supervise::RunBudgetLimits::default(),
+                                budget_max_duration_seconds: None,
+                                rolling_quota: None,
+                                machine_global_retention: MachineGlobalRetentionBinding {
+                                    config: retention_config,
+                                    root_id: retention_root_id,
+                                    owner: "mars-plan".to_string(),
+                                    correction_correlation_id: plan_run_id.as_str().to_string(),
+                                },
+                                max_refinement_rounds,
+                            },
+                        ) {
+                            Ok(LivePlannerOutcome::Deterministic) => {}
+                            Ok(LivePlannerOutcome::Planned(guard)) => {
+                                _live_planner_guard = Some(guard);
+                            }
+                            Ok(LivePlannerOutcome::NeedsOwner(question)) => {
+                                return report_needs_owner(&plan_run_id, &question, json);
+                            }
+                            Err(error) => return emit_supervisor_plan_error(error, json),
+                        }
                     }
                     match supervise::supervisor_plan_and_document_from_goal_spec(
                         &repo, "", &goal_spec,
@@ -3044,6 +3118,16 @@ fn run_supervise_command(
             {
                 bail!("--additional-runtime-bin requires an explicit --runtime-bin");
             }
+            let live_planner_max_refinement_rounds = args
+                .live_planner_max_refinement_rounds
+                .unwrap_or(supervise::live_planner::DEFAULT_MAX_REFINEMENT_ROUNDS);
+            if live_planner_max_refinement_rounds > supervise::live_planner::MAX_REFINEMENT_ROUNDS {
+                bail!(
+                    "--live-planner-max-refinement-rounds {} exceeds maximum {}",
+                    live_planner_max_refinement_rounds,
+                    supervise::live_planner::MAX_REFINEMENT_ROUNDS
+                );
+            }
             // Both launch routes below lower the goal to this bound plan.
             use supervise::live_planner::LivePlannerOutcome;
             let live_planner = match goal_spec
@@ -3055,7 +3139,7 @@ fn run_supervise_command(
                         repo: &resolved_repo,
                         run_id: &resolved_run_id,
                         goal,
-                        runtime: args.runtime,
+                        runtime: args.live_planner_runtime.or(args.runtime),
                         codex_bin: args.runtime_bin.as_deref().unwrap_or(&args.codex_bin),
                         budget_overrides,
                         budget_max_duration_seconds,
@@ -3066,6 +3150,7 @@ fn run_supervise_command(
                             owner: "mars-supervise".to_string(),
                             correction_correlation_id: resolved_run_id.as_str().to_string(),
                         },
+                        max_refinement_rounds: live_planner_max_refinement_rounds,
                     },
                 )?,
                 None => LivePlannerOutcome::Deterministic,
@@ -3757,6 +3842,22 @@ struct PlanSuperviseArgs {
     /// Preview the bounded Git snapshot manifest for a sharded exploration goal.
     #[arg(long, requires = "from_goal", conflicts_with = "task_file")]
     shard_preview: bool,
+    /// Allow bounded read-only live planning turns when deterministic goal decomposition cannot scope the goal (including greenfield goals).
+    #[arg(long, requires = "from_goal", conflicts_with_all = ["task_file", "shard_preview"])]
+    live_planner: bool,
+    /// Runtime to use for read-only live planning (codex, claude-code, gemini-cli, antigravity). Defaults to codex.
+    #[arg(long = "live-planner-runtime", value_enum, requires = "live_planner")]
+    live_planner_runtime: Option<supervise::SupervisorRuntime>,
+    /// Maximum bounded recursive subtree refinement rounds for live planning (0..=3, default 2).
+    #[arg(
+        long = "live-planner-max-refinement-rounds",
+        value_name = "ROUNDS",
+        requires = "live_planner"
+    )]
+    live_planner_max_refinement_rounds: Option<usize>,
+    /// Optional explicit executable for the live planner runtime.
+    #[arg(long = "runtime-bin", value_name = "PATH", requires = "live_planner")]
+    runtime_bin: Option<PathBuf>,
     /// Repository path.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
@@ -4123,9 +4224,19 @@ struct RunSuperviseArgs {
         conflicts_with_all = ["supervisor_plan", "from_goal"]
     )]
     literal_goal: Option<String>,
-    /// Allow one read-only Codex planning turn, charged to the run budget, when a goal's files cannot be planned deterministically (Linux).
+    /// Allow bounded read-only live planning turns, charged to the run budget, when a goal's files cannot be planned deterministically (Linux).
     #[arg(long, conflicts_with_all = ["supervisor_plan", "lima_cam_run_stdin"])]
     live_planner: bool,
+    /// Runtime to use for read-only live planning (codex, claude-code, gemini-cli, antigravity). Defaults to --runtime or codex.
+    #[arg(long = "live-planner-runtime", value_enum, requires = "live_planner")]
+    live_planner_runtime: Option<supervise::SupervisorRuntime>,
+    /// Maximum bounded recursive subtree refinement rounds for live planning (0..=3, default 2).
+    #[arg(
+        long = "live-planner-max-refinement-rounds",
+        value_name = "ROUNDS",
+        requires = "live_planner"
+    )]
+    live_planner_max_refinement_rounds: Option<usize>,
     /// Repository path.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
@@ -8711,6 +8822,95 @@ mod peer_capacity_cli_tests {
                 Cli::try_parse_from([vec!["mars", "peer", "capacity"], args].concat()).is_err()
             );
         }
+    }
+
+    #[test]
+    fn plan_from_goal_live_planner_flags_parse_and_validate_bounds() -> Result<()> {
+        let parsed = Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--from-goal",
+            "goal.md",
+            "--live-planner",
+            "--live-planner-runtime",
+            "claude-code",
+            "--live-planner-max-refinement-rounds",
+            "2",
+            "--json",
+        ])?;
+        let Command::Plan(args) = parsed.command else {
+            bail!("expected plan command");
+        };
+        assert!(args.live_planner);
+        assert_eq!(
+            args.live_planner_runtime,
+            Some(supervise::SupervisorRuntime::ClaudeCode)
+        );
+        assert_eq!(args.live_planner_max_refinement_rounds, Some(2));
+        assert!(args.json);
+
+        // --live-planner requires --from-goal and conflicts with task_file and --shard-preview.
+        assert!(Cli::try_parse_from(["mars", "plan", "plan.json", "--live-planner"]).is_err());
+        assert!(Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--from-goal",
+            "goal.md",
+            "--shard-preview",
+            "--live-planner"
+        ])
+        .is_err());
+        // --live-planner-runtime requires --live-planner.
+        assert!(Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--from-goal",
+            "goal.md",
+            "--live-planner-runtime",
+            "gemini-cli"
+        ])
+        .is_err());
+
+        // Default deterministic `mars plan --from-goal` (without --live-planner) stays fail-closed
+        // on a greenfield repository with 0 matching files.
+        let temp = tempfile::tempdir()?;
+        git2::Repository::init(temp.path())?;
+        let goal = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            goal.path(),
+            "Create a brand new Python package under src/app.py.",
+        )?;
+        let deterministic = Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--repo",
+            temp.path().to_str().context("utf8 repo path")?,
+            "--from-goal",
+            goal.path().to_str().context("utf8 goal path")?,
+        ])?;
+        let Command::Plan(det_args) = deterministic.command else {
+            bail!("expected plan command");
+        };
+        assert!(!det_args.live_planner);
+        assert!(run_supervise_command(SuperviseSubcommand::Plan(det_args), None, None).is_err());
+
+        // Unsupported live planner runtime fails closed cleanly before launching anything.
+        let bad_runtime = Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--repo",
+            temp.path().to_str().context("utf8 repo path")?,
+            "--from-goal",
+            goal.path().to_str().context("utf8 goal path")?,
+            "--live-planner",
+            "--live-planner-runtime",
+            "grok",
+        ])?;
+        let Command::Plan(bad_args) = bad_runtime.command else {
+            bail!("expected plan command");
+        };
+        assert!(run_supervise_command(SuperviseSubcommand::Plan(bad_args), None, None).is_err());
+        Ok(())
     }
 }
 

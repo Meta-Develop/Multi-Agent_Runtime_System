@@ -1298,6 +1298,7 @@ fn planned_scope(repo: &Path) -> (Vec<OrchestratorAssignment>, Contract) {
         planner: Some(PlannerBinding {
             run_id: "planned-floor".to_string(),
             new_files: words(&["tools/test_report.py"]),
+            depends_on: Vec::new(),
             assignment_set_sha256: assignment_set_sha256(std::slice::from_ref(&execution))
                 .expect("assignment set"),
             tag: String::new(),
@@ -1422,6 +1423,7 @@ fn recursive_planned_scope(repo: &Path) -> (SupervisorPlan, Contract, Contract) 
         planner: Some(PlannerBinding {
             run_id: "recursive-floor".to_string(),
             new_files: words(new_files),
+            depends_on: Vec::new(),
             assignment_set_sha256: set_sha.clone(),
             tag: String::new(),
         }),

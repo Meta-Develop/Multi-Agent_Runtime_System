@@ -1,11 +1,14 @@
 //! Optional live planning for goals that deterministic planning cannot scope.
 //!
-//! One read-only Codex turn proposes the exact files. MARS validates the reply
-//! against the real repository, binds the lowered plan to the run with the
-//! repository key, and archives it with the run artifacts. Later lowering of the
-//! same goal, on either launch route or on resume, reuses that plan. Any failure
-//! ends the launch before a run exists, so no Worker starts. The same holds when
-//! the planner asks the owner one question instead of guessing.
+//! Provider-neutral read-only planning turns (Codex, Claude, Gemini CLI, or
+//! Antigravity) propose exact files, greenfield `new_files`, dependency-ordered
+//! waves (`depends_on`), and optional bounded multi-step recursive subtree
+//! refinement (`needs_refinement`). MARS validates every reply against the real
+//! repository, binds the lowered plan to the run with the repository key, and
+//! archives it with the run artifacts. Later lowering of the same goal, on
+//! either launch route or on resume, reuses that plan. Any failure ends the
+//! launch before a run exists, so no Worker starts. The same holds when the
+//! planner asks the owner one question instead of guessing.
 use super::*;
 use crate::{
     artifacts::{
@@ -19,16 +22,29 @@ use crate::{
     },
     machine_global::MachineGlobalRetentionBinding,
     mutation_taxonomy::{
-        admit_consult_codex_process_intent, AssignmentProcessLaunchKind, CONSULTANT_PROCESS_DUTY,
+        admit_assignment_child_process_intent, admit_consult_codex_process_intent,
+        AssignmentProcessLaunchKind, ASSIGNMENT_CHILD_PROCESS_DUTY, CONSULTANT_PROCESS_DUTY,
     },
     planning::{OwnerQuestion, ProviderInventoryMode, ProviderNeedsOwner, ProviderPlanningConfig},
+    runtime_adapter::RuntimeAdapterConfig,
     safe_state::BoundedRegularReader,
-    selection::routing_policy::{
-        bind_routing_policy, load_routing_policy, validate_selected_launch, FrozenRoutingPolicy,
+    selection::{
+        routing_policy::{
+            bind_routing_policy, current_routing_policy, load_routing_policy,
+            seal_selected_candidate, validate_selected_launch, FrozenRoutingPolicy,
+            RoutingPolicyReceipt, TaskRoutingFeatures,
+        },
+        BudgetSignal, DecisionStatus, DynamicSignals, ObjectiveProfileRef, OperatorConstraints,
+        RuntimePoolState, SelectionInput,
     },
 };
 use anyhow::ensure;
-use std::{cell::RefCell, marker::PhantomData, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    marker::PhantomData,
+    rc::Rc,
+    sync::Arc,
+};
 
 const ARTIFACT: &str = "planner/plan.json";
 const RECORD_SCHEMA_VERSION: u32 = 1;
@@ -44,12 +60,39 @@ const MAX_PLANNING_NODE_PATHS: usize = post_work_verification::MAX_PLANNING_NODE
 const MAX_WORKERS: usize = 32;
 /// Maximum provider tree depth admitted by the live planner (1..=4).
 const MAX_PLANNER_DEPTH: usize = 4;
+/// Strict hard ceiling on multi-step recursive subtree refinement rounds.
+pub(crate) const MAX_REFINEMENT_ROUNDS: usize = 3;
+/// Default bounded refinement rounds when not overridden by CLI.
+pub(crate) const DEFAULT_MAX_REFINEMENT_ROUNDS: usize = 2;
 const MAX_PLANNING_DURATION: Duration = Duration::from_secs(600);
 const RESERVATION_TOKENS: usize = 1_024;
-const PROVIDER_ID: &str = "codex-live-planner";
 /// Request label only. The provider selects the exact model at launch and reports
 /// it in the response.
 const CONFIGURED_MODEL: &str = "configured-default";
+
+/// Supported read-only runtimes for the live planner.
+pub(crate) fn is_supported_live_planner_runtime(runtime: SupervisorRuntime) -> bool {
+    matches!(
+        runtime,
+        SupervisorRuntime::Codex
+            | SupervisorRuntime::ClaudeCode
+            | SupervisorRuntime::GeminiCli
+            | SupervisorRuntime::Antigravity
+    )
+}
+
+fn effective_live_planner_runtime(runtime: Option<SupervisorRuntime>) -> SupervisorRuntime {
+    runtime.unwrap_or(SupervisorRuntime::Codex)
+}
+
+fn provider_id_for_runtime(runtime: SupervisorRuntime) -> String {
+    format!("{}-live-planner", runtime_name(runtime))
+}
+
+/// Generate a fresh run ID for standalone `mars plan --from-goal --live-planner`.
+pub(crate) fn generated_plan_run_id() -> Result<RunId> {
+    super::generated_run_id()
+}
 /// One `0700` subdirectory of the planner scratch per artifact class, matching
 /// `mars consult`: only `incoming/` becomes the child-writable artifact root, so
 /// the read-only prompt and the parent-owned event log stay outside it.
@@ -102,6 +145,7 @@ pub(crate) struct LivePlannerLaunch<'a> {
     pub budget_max_duration_seconds: Option<u64>,
     pub rolling_quota: Option<crate::budget_ledger::RollingBudgetQuota>,
     pub machine_global_retention: MachineGlobalRetentionBinding,
+    pub max_refinement_rounds: usize,
 }
 
 #[derive(Debug)]
@@ -157,15 +201,175 @@ pub(crate) fn plan_and_bind(launch: &LivePlannerLaunch<'_>) -> Result<LivePlanne
     plan_and_bind_with_runner(launch, &select_live_model, &run_external_agent)
 }
 
-/// Exact Researcher model and effort from the live Codex catalog and the
+/// Exact Researcher model and effort from the selected runtime's catalog and the
 /// repository routing policy, which the caller has bound.
 fn select_live_model(
     launch: &LivePlannerLaunch<'_>,
     policy: &FrozenRoutingPolicy,
 ) -> Result<ExecutableResearcherSelection> {
-    let catalog = load_live_planner_codex_catalog(launch.run_id, launch.codex_bin, launch.repo)
-        .map_err(|failure| anyhow!(failure.summary))?;
-    select_executable_researcher_codex(&catalog, policy)
+    let runtime = effective_live_planner_runtime(launch.runtime);
+    match runtime {
+        SupervisorRuntime::Codex => {
+            let catalog =
+                load_live_planner_codex_catalog(launch.run_id, launch.codex_bin, launch.repo)
+                    .map_err(|failure| anyhow!(failure.summary))?;
+            select_executable_researcher_codex(&catalog, policy)
+        }
+        SupervisorRuntime::ClaudeCode
+        | SupervisorRuntime::GeminiCli
+        | SupervisorRuntime::Antigravity => {
+            select_executable_researcher_for_adapter_runtime(runtime, policy)
+        }
+        other => bail!(
+            "live planner runtime '{}' is unsupported; use codex, claude-code, gemini-cli, or antigravity",
+            runtime_name(other)
+        ),
+    }
+}
+
+/// Provider-neutral Researcher model selection for non-Codex read-only runtimes
+/// (`ClaudeCode`, `GeminiCli`, `Antigravity`) under the bound routing policy.
+fn select_executable_researcher_for_adapter_runtime(
+    runtime: SupervisorRuntime,
+    routing_policy: &FrozenRoutingPolicy,
+) -> Result<ExecutableResearcherSelection> {
+    ensure!(
+        current_routing_policy().as_ref() == Some(routing_policy),
+        "{} Researcher selection requires the caller's matching frozen routing policy",
+        runtime_name(runtime)
+    );
+    let role = AgentRole::Researcher;
+    let runtime_id = runtime_name(runtime);
+    let task = task_profile_for_role(role);
+    let priors = selector_priors_with_terminal_worker_economics()?;
+    let runtime_catalog = runtime_catalog_from_priors(
+        runtime_id,
+        &RuntimeModelCatalog::OperatorDeclared,
+        &task,
+        &priors,
+    )?;
+    let catalog_revision = runtime_catalog.revision.clone();
+    let (calibration_name, calibration_version) = priors
+        .objective_profiles
+        .first()
+        .map(|calibration| (calibration.name.clone(), calibration.version))
+        .context("built-in selector data has no objective profile")?;
+    let mut allowed_runtimes = BTreeSet::new();
+    allowed_runtimes.insert(runtime_id.to_string());
+    let mut input = SelectionInput {
+        task,
+        assignment_shape_identity: None,
+        catalogs: vec![runtime_catalog],
+        pools: vec![RuntimePoolState {
+            account_id: None,
+            runtime: runtime_id.to_string(),
+            admission_open: true,
+            pool_reference: None,
+            pool_kind: None,
+            entitlement_bounded: true,
+            entitlement_capacity_units: 1,
+            entitlement_remaining_units: 1,
+            pool_pressure_basis_points: 0,
+            reset_remaining_basis_points: None,
+            expected_burn_before_reset_basis_points: None,
+            observed_consumption_units: 0,
+            marginal_cost_microunits: 0,
+            exhausted: false,
+            exhaustion_behavior: None,
+            authorized_alternatives: Vec::new(),
+            observation_revision: catalog_revision,
+            observation_source: None,
+            admission_provenance:
+                "crate-internal live planner admits one non-delegating read-only researcher"
+                    .to_string(),
+            failover_provenance: None,
+        }],
+        quota_source: None,
+        constraints: OperatorConstraints {
+            allowed_runtimes,
+            allowed_models: BTreeSet::new(),
+            forbidden_runtimes: BTreeSet::new(),
+            forbidden_models: BTreeSet::new(),
+            forbidden_candidates: BTreeSet::new(),
+            allow_debug_override: false,
+        },
+        priors,
+        objective_profile: ObjectiveProfileRef {
+            name: calibration_name,
+            version: calibration_version,
+            expected_digest: None,
+        },
+        resolved_objective_profile: crate::objective_profile::default_resolved_objective_profile()
+            .context("resolve live planner objective profile")?,
+        outcomes: Vec::new(),
+        signals: DynamicSignals {
+            retry_count: 0,
+            budget_signal: BudgetSignal::Continue,
+            previous_choice: None,
+            prior_failed_choices: Vec::new(),
+            previous_catalog_digest: None,
+            environment_rejections: Vec::new(),
+            review_author_runtime: None,
+            accepted_task_cost_context: None,
+            accepted_task_cost_observations: Vec::new(),
+        },
+        debug_override: None,
+        operational_observations: None,
+    };
+    crate::selection::runtime_model_policy::constrain(&mut input);
+    let receipt = RoutingPolicyReceipt {
+        frozen: routing_policy.clone(),
+        role: role.as_str().to_string(),
+        features: TaskRoutingFeatures {
+            scope_paths: 0,
+            scope_modules: 0,
+            complexity: 0,
+            risk: 0,
+            horizon: 0,
+            context_tokens: 0,
+            dependency_edges: 0,
+            independent_groups: 1,
+            evidence: vec![
+                "Read-only live planner turn before execution; dimensions are unassessed lower bounds"
+                    .to_string(),
+            ],
+        },
+    };
+    let provenance =
+        crate::selection::select_with_loaded_routing_policy(&input, &[], Some(&receipt)).map_err(
+            |error| anyhow!("{runtime_id} Researcher selector rejected its input: {error}"),
+        )?;
+    if provenance.status != DecisionStatus::Selected {
+        bail!(
+            "{runtime_id} Researcher selector failed closed: {:?}",
+            provenance.status
+        );
+    }
+    let candidate = &provenance
+        .choice
+        .as_ref()
+        .context("Researcher selector reported selected status without a choice")?
+        .candidate;
+    let model = candidate.model.as_str();
+    ensure!(
+        runtime_from_name(&candidate.runtime)? == runtime,
+        "{runtime_id} Researcher selector returned mismatched runtime '{}'",
+        candidate.runtime
+    );
+    super::model_policy::reject_static_tier_override_of_measured(role, model)
+        .with_context(|| format!("selected model '{model}' cannot receive Researcher authority"))?;
+    let capability = trusted_model_capability(model).with_context(|| {
+        format!("selected Researcher model '{model}' lost its trusted capability evidence")
+    })?;
+    validate_phase_model_binding(role, OrchestrationPhase::Planning, None, capability)
+        .with_context(|| {
+            format!("selected model '{model}' is below the Researcher planning floor")
+        })?;
+    seal_selected_candidate(role.as_str(), &provenance)?;
+    Ok(ExecutableResearcherSelection {
+        model: model.to_string(),
+        effort: selector_effort_as_str(candidate.effort).to_string(),
+    })
 }
 
 fn plan_and_bind_with_runner(
@@ -173,6 +377,12 @@ fn plan_and_bind_with_runner(
     model_selector: &ModelSelector<'_>,
     runner: &dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
 ) -> Result<LivePlannerOutcome> {
+    ensure!(
+        launch.max_refinement_rounds <= MAX_REFINEMENT_ROUNDS,
+        "live planner max_refinement_rounds {} exceeds ceiling {}",
+        launch.max_refinement_rounds,
+        MAX_REFINEMENT_ROUNDS
+    );
     if planning::contract_first_goal_document(launch.goal)?.is_some() {
         plan_api::supervisor_plan_and_consultant_from_goal_spec(
             launch.repo,
@@ -205,14 +415,10 @@ fn plan_and_bind_with_runner(
         launch.budget_max_duration_seconds,
     )
     .context("failed to initialize the live planner budget")?;
-    let mut provider = CodexLivePlanner {
-        launch,
-        policy: &policy,
-        ledger: &ledger,
-        model_selector,
-        runner,
-    };
-    let planned = bind_with_provider(
+    let runtime = effective_live_planner_runtime(launch.runtime);
+    let mut provider =
+        RuntimeLivePlanner::new(runtime, launch, &policy, &ledger, model_selector, runner);
+    let planned = bind_with_provider_and_refinement(
         launch.repo,
         launch.run_id,
         "",
@@ -220,6 +426,7 @@ fn plan_and_bind_with_runner(
         &policy,
         &mut provider,
         &ledger,
+        launch.max_refinement_rounds,
     );
     planner_outcome(planned)
         .with_context(|| format!("live planning failed before any Worker launch ({reason})"))
@@ -283,6 +490,7 @@ pub(crate) fn needs_owner_message(question: &OwnerQuestion) -> String {
     message
 }
 
+#[cfg(test)]
 pub(super) fn bind_with_provider(
     repo: &Path,
     run_id: &RunId,
@@ -292,8 +500,39 @@ pub(super) fn bind_with_provider(
     provider: &mut dyn LlmProvider,
     ledger: &RunBudgetLedger,
 ) -> Result<LivePlannerGuard> {
+    bind_with_provider_and_refinement(
+        repo,
+        run_id,
+        goal,
+        spec,
+        policy,
+        provider,
+        ledger,
+        DEFAULT_MAX_REFINEMENT_ROUNDS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn bind_with_provider_and_refinement(
+    repo: &Path,
+    run_id: &RunId,
+    goal: &str,
+    spec: &str,
+    policy: &FrozenRoutingPolicy,
+    provider: &mut dyn LlmProvider,
+    ledger: &RunBudgetLedger,
+    max_refinement_rounds: usize,
+) -> Result<LivePlannerGuard> {
     let repo = discover_repo_root(repo)?;
-    let loaded = plan_with_provider(&repo, run_id, goal, spec, policy, provider)?;
+    let loaded = plan_with_provider_and_refinement(
+        &repo,
+        run_id,
+        goal,
+        spec,
+        policy,
+        provider,
+        max_refinement_rounds,
+    )?;
     let budget = ledger.report()?;
     ensure!(
         budget.new_dispatch_allowed,
@@ -388,18 +627,22 @@ fn asks_for_new_test(text: &str) -> bool {
 }
 
 fn require_available(runtime: Option<SupervisorRuntime>) -> Result<()> {
+    let effective = effective_live_planner_runtime(runtime);
     ensure!(
-        runtime.is_none_or(|runtime| runtime == SupervisorRuntime::Codex),
-        "the live planner runs on Codex; use --runtime codex or omit --runtime"
+        is_supported_live_planner_runtime(effective),
+        "the live planner supports codex, claude-code, gemini-cli, or antigravity; got '{}'",
+        runtime_name(effective)
     );
     #[cfg(not(target_os = "linux"))]
     bail!("the live planner requires managed Linux containment");
     #[cfg(target_os = "linux")]
     {
-        ensure!(
-            scheduler::vm_cam_catalog_for_selection()?.is_none(),
-            "the attached VM account has no Codex launch authority for the live planner"
-        );
+        if effective == SupervisorRuntime::Codex {
+            ensure!(
+                scheduler::vm_cam_catalog_for_selection()?.is_none(),
+                "the attached VM account has no Codex launch authority for the live planner"
+            );
+        }
         Ok(())
     }
 }
@@ -574,17 +817,32 @@ fn validate_lowered_planner_assignments(
     Ok(())
 }
 
-/// Ask `provider` for a policy-bounded (possibly recursive) plan, lower and
-/// validate every assignment and recursive `new_files` declaration, and return
-/// the lowered plan with its per-assignment `new_files` map.
-fn lower_provider_plan_for_live_planner(
+/// Lowered planner artifacts before cryptographic contract attachment.
+type LoweredPlannerOutput = (
+    LoadedSupervisorPlan,
+    BTreeMap<String, Vec<PathBuf>>,
+    BTreeMap<String, Vec<String>>,
+);
+
+/// Ask `provider` for a policy-bounded (possibly recursive) plan, execute up to
+/// `max_refinement_rounds` (capped at `MAX_REFINEMENT_ROUNDS`) of focused
+/// read-only subtree refinement whenever nodes request `needs_refinement: true`,
+/// validate every assignment, recursive `new_files` declaration, and DAG-ordered
+/// `depends_on` edges, and return the lowered plan alongside `new_files` and
+/// `depends_on`.
+fn lower_provider_plan_for_live_planner_with_refinement(
     repo: &Path,
     run_id: &RunId,
     goal: &str,
     spec: &str,
     policy: &FrozenRoutingPolicy,
     provider: &mut dyn LlmProvider,
-) -> Result<(LoadedSupervisorPlan, BTreeMap<String, Vec<PathBuf>>)> {
+    max_refinement_rounds: usize,
+) -> Result<LoweredPlannerOutput> {
+    ensure!(
+        max_refinement_rounds <= MAX_REFINEMENT_ROUNDS,
+        "live planner max_refinement_rounds {max_refinement_rounds} exceeds ceiling {MAX_REFINEMENT_ROUNDS}"
+    );
     let max_child_assignments = MAX_WORKERS.min(policy.policy.tree.max_workers);
     let max_depth = planner_max_depth(policy);
     let config =
@@ -592,8 +850,32 @@ fn lower_provider_plan_for_live_planner(
             .with_max_child_assignments(max_child_assignments)
             .with_max_depth(max_depth)
             .with_inventory_mode(ProviderInventoryMode::SelfExplore);
-    let session =
+    let mut session =
         planning::propose_task_decomposition_with_provider(repo, goal, spec, provider, &config)?;
+    let mut round = 0usize;
+    while !session.refinement_requested_ids().is_empty() {
+        round = round.saturating_add(1);
+        ensure!(
+            round <= max_refinement_rounds,
+            "live planner subtree refinement exceeded the maximum of {max_refinement_rounds} round(s) with unrefined assignment(s): {:?}",
+            session.refinement_requested_ids()
+        );
+        let targets = session
+            .refinement_requested_ids()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        for target_id in targets {
+            planning::refine_provider_subtree_with_provider(
+                repo,
+                &mut session,
+                &target_id,
+                round,
+                provider,
+                &config,
+            )?;
+        }
+    }
     let mut loaded = plan_api::supervisor_plan_and_consultant_from_provider_session(
         goal,
         spec,
@@ -604,11 +886,19 @@ fn lower_provider_plan_for_live_planner(
     )?;
     let mut new_files = BTreeMap::new();
     collect_provider_tree_new_files(session.provider_assignment_tree(), &mut new_files);
+    let dependencies = session.assignment_dependencies().clone();
     validate_lowered_planner_assignments(
         &loaded.plan,
         &loaded.plan_metadata.assignment_schedule,
         &new_files,
     )?;
+    if !dependencies.is_empty() {
+        plan_validation::validate_plan_dependency_dag(
+            &loaded.plan.assignments,
+            &loaded.plan_metadata.assignment_schedule,
+            Some(&dependencies),
+        )?;
+    }
     for assignment in &mut loaded.plan.assignments {
         if assignment.phase != AssignmentPhase::Execution {
             continue;
@@ -622,11 +912,33 @@ fn lower_provider_plan_for_live_planner(
         }
     }
     post_work_verification::validate_plan(&loaded.plan)?;
+    Ok((loaded, new_files, dependencies))
+}
+
+#[cfg(test)]
+fn lower_provider_plan_for_live_planner(
+    repo: &Path,
+    run_id: &RunId,
+    goal: &str,
+    spec: &str,
+    policy: &FrozenRoutingPolicy,
+    provider: &mut dyn LlmProvider,
+) -> Result<(LoadedSupervisorPlan, BTreeMap<String, Vec<PathBuf>>)> {
+    let (loaded, new_files, _) = lower_provider_plan_for_live_planner_with_refinement(
+        repo,
+        run_id,
+        goal,
+        spec,
+        policy,
+        provider,
+        DEFAULT_MAX_REFINEMENT_ROUNDS,
+    )?;
     Ok((loaded, new_files))
 }
 
 /// Ask `provider` for a policy-bounded (flat or recursive) plan, validate it,
 /// and bind it.
+#[cfg(test)]
 fn plan_with_provider(
     repo: &Path,
     run_id: &RunId,
@@ -635,14 +947,43 @@ fn plan_with_provider(
     policy: &FrozenRoutingPolicy,
     provider: &mut dyn LlmProvider,
 ) -> Result<LoadedSupervisorPlan> {
-    let (mut loaded, new_files) =
-        lower_provider_plan_for_live_planner(repo, run_id, goal, spec, policy, provider)?;
+    plan_with_provider_and_refinement(
+        repo,
+        run_id,
+        goal,
+        spec,
+        policy,
+        provider,
+        DEFAULT_MAX_REFINEMENT_ROUNDS,
+    )
+}
+
+fn plan_with_provider_and_refinement(
+    repo: &Path,
+    run_id: &RunId,
+    goal: &str,
+    spec: &str,
+    policy: &FrozenRoutingPolicy,
+    provider: &mut dyn LlmProvider,
+    max_refinement_rounds: usize,
+) -> Result<LoadedSupervisorPlan> {
+    let (mut loaded, new_files, dependencies) =
+        lower_provider_plan_for_live_planner_with_refinement(
+            repo,
+            run_id,
+            goal,
+            spec,
+            policy,
+            provider,
+            max_refinement_rounds,
+        )?;
     let authenticator = repository_auth_writer(repo)?.into_authenticator()?;
-    post_work_verification::attach_planner(
+    post_work_verification::attach_planner_with_dependencies(
         repo,
         &authenticator,
         run_id.as_str(),
         &new_files,
+        &dependencies,
         &mut loaded.plan.assignments,
     )?;
     post_work_verification::validate_plan(&loaded.plan)?;
@@ -850,18 +1191,45 @@ pub(super) fn archived_plan(
 type ModelSelector<'a> = dyn Fn(&LivePlannerLaunch<'_>, &FrozenRoutingPolicy) -> Result<ExecutableResearcherSelection>
     + 'a;
 
-/// One budgeted, contained, read-only Codex turn per request.
-struct CodexLivePlanner<'a> {
+/// Provider-neutral budgeted, contained, read-only planner turn per request
+/// across MARS's supported read-only runtimes (`Codex`, `ClaudeCode`,
+/// `GeminiCli`, `Antigravity`).
+struct RuntimeLivePlanner<'a> {
+    runtime: SupervisorRuntime,
+    provider_id: String,
     launch: &'a LivePlannerLaunch<'a>,
     policy: &'a FrozenRoutingPolicy,
     ledger: &'a RunBudgetLedger,
     model_selector: &'a ModelSelector<'a>,
     runner: &'a dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
+    attempt: Cell<usize>,
 }
 
-impl LlmProvider for CodexLivePlanner<'_> {
+impl<'a> RuntimeLivePlanner<'a> {
+    fn new(
+        runtime: SupervisorRuntime,
+        launch: &'a LivePlannerLaunch<'a>,
+        policy: &'a FrozenRoutingPolicy,
+        ledger: &'a RunBudgetLedger,
+        model_selector: &'a ModelSelector<'a>,
+        runner: &'a dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
+    ) -> Self {
+        Self {
+            runtime,
+            provider_id: provider_id_for_runtime(runtime),
+            launch,
+            policy,
+            ledger,
+            model_selector,
+            runner,
+            attempt: Cell::new(0),
+        }
+    }
+}
+
+impl LlmProvider for RuntimeLivePlanner<'_> {
     fn provider_id(&self) -> &str {
-        PROVIDER_ID
+        &self.provider_id
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
@@ -881,9 +1249,158 @@ impl LlmProvider for CodexLivePlanner<'_> {
     }
 }
 
-impl CodexLivePlanner<'_> {
+/// Build a runtime-appropriate read-only `ExternalAgentCommand` for one live
+/// planner turn on `Codex`, `ClaudeCode`, `GeminiCli`, or `Antigravity`.
+#[allow(clippy::too_many_arguments)]
+fn build_live_planner_command(
+    runtime: SupervisorRuntime,
+    launch: &LivePlannerLaunch<'_>,
+    selection: &ExecutableResearcherSelection,
+    prompt: &Path,
+    capture_log: PathBuf,
+    output_path: PathBuf,
+    subject: &str,
+    attempt: usize,
+    timeout: Duration,
+) -> Result<ExternalAgentCommand> {
+    ensure!(
+        is_supported_live_planner_runtime(runtime),
+        "live planner runtime '{}' is unsupported",
+        runtime_name(runtime)
+    );
+    let program = match runtime {
+        SupervisorRuntime::Codex => launch.codex_bin.to_path_buf(),
+        SupervisorRuntime::ClaudeCode
+        | SupervisorRuntime::GeminiCli
+        | SupervisorRuntime::Antigravity => {
+            if launch.codex_bin != Path::new("codex") {
+                launch.codex_bin.to_path_buf()
+            } else {
+                configured_runtime_program(runtime, None)?
+            }
+        }
+        other => bail!(
+            "live planner runtime '{}' is unsupported",
+            runtime_name(other)
+        ),
+    };
+    let mut command = match runtime {
+        SupervisorRuntime::Codex => ExternalAgentCommand::codex_read_only_consultant(
+            program,
+            launch.repo,
+            prompt,
+            capture_log,
+            output_path,
+            timeout,
+        )
+        .with_model_selection(
+            Some(selection.model.clone()),
+            Some(selection.effort.clone()),
+        ),
+        SupervisorRuntime::ClaudeCode => {
+            let adapter_config = RuntimeAdapterConfig::try_from_environment(runtime)?
+                .with_claude_read_only_template();
+            ExternalAgentCommand::for_supervised_launch(
+                program,
+                launch.repo,
+                prompt,
+                capture_log,
+                output_path,
+                timeout,
+            )
+            .with_workspace_access(WorkspaceAccess::ReadOnly)
+            .with_runtime_adapter(runtime, adapter_config)
+            .with_model_selection(
+                Some(selection.model.clone()),
+                Some(selection.effort.clone()),
+            )
+        }
+        SupervisorRuntime::GeminiCli => {
+            let adapter_config = RuntimeAdapterConfig::try_from_environment(runtime)?;
+            ExternalAgentCommand::for_supervised_launch(
+                program,
+                launch.repo,
+                prompt,
+                capture_log,
+                output_path,
+                timeout,
+            )
+            .with_workspace_access(WorkspaceAccess::ReadOnly)
+            .with_runtime_adapter(runtime, adapter_config)
+            // Gemini CLI is model-only; effort is used for routing selection only.
+            .with_model_selection(Some(selection.model.clone()), None)
+        }
+        SupervisorRuntime::Antigravity => {
+            let adapter_config = RuntimeAdapterConfig::try_from_environment(runtime)?;
+            ExternalAgentCommand::for_supervised_launch(
+                program,
+                launch.repo,
+                prompt,
+                capture_log,
+                output_path,
+                timeout,
+            )
+            .with_workspace_access(WorkspaceAccess::ReadOnly)
+            .with_runtime_adapter(runtime, adapter_config)
+            .with_model_selection(
+                Some(selection.model.clone()),
+                Some(selection.effort.clone()),
+            )
+        }
+        other => bail!(
+            "live planner runtime '{}' is unsupported",
+            runtime_name(other)
+        ),
+    }
+    .with_machine_global_retention(launch.machine_global_retention.clone())
+    .with_agent_lifecycle(
+        launch.repo,
+        AgentRole::Researcher.as_str(),
+        launch.run_id.as_str(),
+        subject,
+    );
+
+    let (kind, grant) = match runtime {
+        SupervisorRuntime::Codex => (
+            AssignmentProcessLaunchKind::ConsultCodex,
+            admit_consult_codex_process_intent(
+                launch.run_id.as_str(),
+                subject,
+                attempt,
+                Path::new("codex"),
+                command.model.as_deref(),
+                CONSULTANT_PROCESS_DUTY,
+            )
+            .map_err(|error| anyhow!("live planner launch grant refused: {}", error.cause_id()))?,
+        ),
+        SupervisorRuntime::ClaudeCode
+        | SupervisorRuntime::GeminiCli
+        | SupervisorRuntime::Antigravity => (
+            AssignmentProcessLaunchKind::AssignmentChild,
+            admit_assignment_child_process_intent(
+                launch.run_id.as_str(),
+                subject,
+                attempt,
+                Path::new("codex"),
+                command.model.as_deref(),
+                ASSIGNMENT_CHILD_PROCESS_DUTY,
+            )
+            .map_err(|error| anyhow!("live planner launch grant refused: {}", error.cause_id()))?,
+        ),
+        other => bail!(
+            "live planner runtime '{}' is unsupported",
+            runtime_name(other)
+        ),
+    };
+    command = command.with_assignment_process_launch(kind, grant);
+    Ok(command)
+}
+
+impl RuntimeLivePlanner<'_> {
     fn launch(&self, request: &LlmRequest) -> Result<LlmResponse> {
         let launch = self.launch;
+        let attempt = self.attempt.get().saturating_add(1);
+        self.attempt.set(attempt);
         let timeout = launch
             .budget_max_duration_seconds
             .map(Duration::from_secs)
@@ -891,7 +1408,9 @@ impl CodexLivePlanner<'_> {
             .min(MAX_PLANNING_DURATION);
         // Same frozen account as the later Codex roles of this run.
         #[cfg(target_os = "linux")]
-        scheduler::freeze_selected_codex_launch_binding(Some(launch.run_id.as_str()))?;
+        if self.runtime == SupervisorRuntime::Codex {
+            scheduler::freeze_selected_codex_launch_binding(Some(launch.run_id.as_str()))?;
+        }
         // The policy and the sealed selection authorize the launch until the
         // runner returns. Dropping the guard restores the previous state.
         let _policy = bind_routing_policy(Some(self.policy.clone()))?;
@@ -904,36 +1423,17 @@ impl CodexLivePlanner<'_> {
         let prompt = prompt_dir.join("prompt.txt");
         fs::write(&prompt, request.prompt.render())?;
         let subject = format!("{}-planner", launch.run_id.as_str());
-        let mut command = ExternalAgentCommand::codex_read_only_consultant(
-            launch.codex_bin,
-            launch.repo,
+        let mut command = build_live_planner_command(
+            self.runtime,
+            launch,
+            &selection,
             &prompt,
             capture_dir.join("events.jsonl"),
             incoming_dir.join("plan.json"),
-            timeout,
-        )
-        .with_model_selection(
-            Some(selection.model.clone()),
-            Some(selection.effort.clone()),
-        )
-        .with_machine_global_retention(launch.machine_global_retention.clone())
-        .with_agent_lifecycle(
-            launch.repo,
-            AgentRole::Researcher.as_str(),
-            launch.run_id.as_str(),
-            subject.as_str(),
-        );
-        let grant = admit_consult_codex_process_intent(
-            launch.run_id.as_str(),
             &subject,
-            1,
-            Path::new("codex"),
-            command.model.as_deref(),
-            CONSULTANT_PROCESS_DUTY,
-        )
-        .map_err(|error| anyhow!("live planner launch grant refused: {}", error.cause_id()))?;
-        command = command
-            .with_assignment_process_launch(AssignmentProcessLaunchKind::ConsultCodex, grant);
+            attempt,
+            timeout,
+        )?;
 
         // The launch path checks the evidence requirements too, but only after
         // the reservation. A refusal here reserves and charges nothing.
@@ -942,14 +1442,14 @@ impl CodexLivePlanner<'_> {
             .map_err(|error| anyhow!("live planner launch refused: {error}"))?;
         validate_selected_launch(
             AgentRole::Researcher.as_str(),
-            runtime_name(SupervisorRuntime::Codex),
+            runtime_name(self.runtime),
             &selection.model,
             &selection.effort,
         )?;
 
         let mut reservation = self.reserve(&command)?;
         command.bind_live_token_grant(self.ledger.live_token_grant(reservation.reservation.id)?);
-        reservation.mark_invoked_for_runtime(SupervisorRuntime::Codex)?;
+        reservation.mark_invoked_for_runtime(self.runtime)?;
         let run = (self.runner)(&command);
         let settlement = reservation.settle_bound_runtime(&run, &command)?;
         if !run.scratch_quiescence_verified() {
@@ -959,6 +1459,8 @@ impl CodexLivePlanner<'_> {
         }
         planner_reply(
             &run,
+            self.runtime,
+            &self.provider_id,
             request,
             selection.model,
             settlement.observed_usage.unwrap_or_default(),
@@ -977,7 +1479,7 @@ impl CodexLivePlanner<'_> {
             &unpriced,
             &budget,
             self.ledger,
-            (AgentRole::Researcher, SupervisorRuntime::Codex),
+            (AgentRole::Researcher, self.runtime),
             command,
             &ExecutorSelection::Local,
             &ProcessCancellation::default(),
@@ -993,13 +1495,15 @@ impl CodexLivePlanner<'_> {
 /// Accept only the complete last message of a verified, successful run.
 fn planner_reply(
     run: &ExternalAgentRun,
+    runtime: SupervisorRuntime,
+    provider_id: &str,
     request: &LlmRequest,
     model: String,
     usage: Usage,
 ) -> Result<LlmResponse> {
     ensure!(!run.timed_out, "the live planner timed out");
     ensure!(
-        run.succeeded() && external_safety_verified(run, SupervisorRuntime::Codex),
+        run.succeeded() && external_safety_verified(run, runtime),
         "the live planner run failed or was not contained: {}",
         run.error.as_deref().unwrap_or("no verified completion")
     );
@@ -1020,7 +1524,7 @@ fn planner_reply(
     );
     Ok(LlmResponse {
         request_id: request.request_id.clone(),
-        provider_id: PROVIDER_ID.to_string(),
+        provider_id: provider_id.to_string(),
         model,
         proposal: WorkProposal::summary(reply),
         usage,
@@ -1586,6 +2090,253 @@ mod recursive_planning_tests {
             wide_preclaim,
             vec![(true, true), (true, true), (true, true)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_multi_step_refinement_and_dependency_waves_lower_under_single_o2() -> Result<()> {
+        let (_temp, repo) = init_repo(&[], &["src", "tests"]);
+        let policy = policy_with_tree(&repo, 4, 12);
+        let run_id = RunId::new(RUN)?;
+        let goal = "- Define src/schema.py.\n- Implement src/core.py.\n- Add tests/test_core.py.";
+
+        let initial_reply = json!({
+            "assignments": [{
+                "id": "root-build",
+                "task": "Plan greenfield multi-stage build.",
+                "fragment_ids": ["fragment-001", "fragment-002", "fragment-003"],
+                "assigned_paths": [],
+                "new_files": ["src/schema.py", "src/core.py", "tests/test_core.py"],
+                "needs_refinement": true
+            }]
+        });
+        let round1_reply = json!({
+            "assignments": [
+                {
+                    "id": "stage-schema",
+                    "task": "Create src/schema.py.",
+                    "fragment_ids": ["fragment-001"],
+                    "assigned_paths": [],
+                    "new_files": ["src/schema.py"]
+                },
+                {
+                    "id": "stage-work",
+                    "task": "Implement core and tests after schema.",
+                    "fragment_ids": ["fragment-002", "fragment-003"],
+                    "assigned_paths": [],
+                    "new_files": ["src/core.py", "tests/test_core.py"],
+                    "depends_on": ["stage-schema"],
+                    "needs_refinement": true
+                }
+            ]
+        });
+        let round2_reply = json!({
+            "assignments": [
+                {
+                    "id": "leaf-tests",
+                    "task": "Add tests/test_core.py.",
+                    "fragment_ids": ["fragment-003"],
+                    "assigned_paths": [],
+                    "new_files": ["tests/test_core.py"],
+                    "depends_on": ["leaf-core"]
+                },
+                {
+                    "id": "leaf-core",
+                    "task": "Implement src/core.py.",
+                    "fragment_ids": ["fragment-002"],
+                    "assigned_paths": [],
+                    "new_files": ["src/core.py"]
+                }
+            ]
+        });
+
+        let mut provider = FakeProvider::new("scripted", CONFIGURED_MODEL);
+        provider.push_json_response(REQUEST, &initial_reply)?;
+        provider.push_json_response("recursive-run-planner-refine-01-root-build", &round1_reply)?;
+        provider.push_json_response("recursive-run-planner-refine-02-stage-work", &round2_reply)?;
+
+        let (loaded, new_files, dependencies) = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner_with_refinement(
+                &repo,
+                &run_id,
+                "",
+                goal,
+                &policy,
+                &mut provider,
+                2,
+            )
+        })?;
+        assert_eq!(provider.calls().len(), 3);
+        let ids = loaded
+            .plan
+            .assignments
+            .iter()
+            .map(|assignment| assignment.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            vec![
+                "root-build",
+                "stage-schema",
+                "stage-work",
+                "leaf-core",
+                "leaf-tests"
+            ]
+        );
+        assert_eq!(
+            dependencies.get("stage-work"),
+            Some(&vec!["stage-schema".to_string()])
+        );
+        assert_eq!(
+            dependencies.get("leaf-tests"),
+            Some(&vec!["leaf-core".to_string()])
+        );
+        assert_eq!(
+            new_files.get("leaf-core"),
+            Some(&vec![PathBuf::from("src/core.py")])
+        );
+
+        // Exceeding max_refinement_rounds (cap = 1 when 2 rounds are requested) must fail closed.
+        let mut capped_provider = FakeProvider::new("scripted", CONFIGURED_MODEL);
+        capped_provider.push_json_response(REQUEST, &initial_reply)?;
+        capped_provider
+            .push_json_response("recursive-run-planner-refine-01-root-build", &round1_reply)?;
+        let error = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner_with_refinement(
+                &repo,
+                &run_id,
+                "",
+                goal,
+                &policy,
+                &mut capped_provider,
+                1,
+            )
+        })
+        .expect_err("exceeding max_refinement_rounds must fail closed");
+        assert!(
+            format!("{error:#}").contains("exceeded the maximum of 1 round(s)"),
+            "{error:#}"
+        );
+
+        // Configuring max_refinement_rounds > MAX_REFINEMENT_ROUNDS fails closed immediately.
+        let mut unused_provider = FakeProvider::new("scripted", CONFIGURED_MODEL);
+        let error = lower_provider_plan_for_live_planner_with_refinement(
+            &repo,
+            &run_id,
+            "",
+            goal,
+            &policy,
+            &mut unused_provider,
+            MAX_REFINEMENT_ROUNDS + 1,
+        )
+        .expect_err("rounds above hard cap must fail closed");
+        assert!(
+            format!("{error:#}").contains("exceeds ceiling"),
+            "{error:#}"
+        );
+        assert!(unused_provider.calls().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn provider_neutral_live_planner_builds_read_only_commands_for_all_supported_runtimes(
+    ) -> Result<()> {
+        let (_temp, repo) = init_repo(&[("foo.py", "def foo():\n    return 1\n")], &["tests"]);
+        let run_id = RunId::new(RUN)?;
+        let scratch = create_live_planner_scratch()?;
+        let prompt = scratch.path().join("prompt.txt");
+        fs::write(&prompt, "{}")?;
+        let retention = MachineGlobalRetentionBinding {
+            config: repo.join("unused-machine-global.json"),
+            root_id: "runtime".to_string(),
+            owner: "mars-test".to_string(),
+            correction_correlation_id: RUN.to_string(),
+        };
+
+        for (runtime, model, effort, expected_effort) in [
+            (
+                SupervisorRuntime::Codex,
+                "gpt-6.3-astra",
+                "medium",
+                Some("medium"),
+            ),
+            (
+                SupervisorRuntime::ClaudeCode,
+                "claude-sonnet-4-6",
+                "medium",
+                Some("medium"),
+            ),
+            (
+                SupervisorRuntime::GeminiCli,
+                "gemini-2.5-pro",
+                "medium",
+                None,
+            ),
+            (
+                SupervisorRuntime::Antigravity,
+                "gemini-4-carbon-medium",
+                "medium",
+                Some("medium"),
+            ),
+        ] {
+            assert!(is_supported_live_planner_runtime(runtime));
+            let launch = LivePlannerLaunch {
+                repo: &repo,
+                run_id: &run_id,
+                goal: "Fix foo.py",
+                runtime: Some(runtime),
+                codex_bin: Path::new(runtime.default_binary()),
+                budget_overrides: RunBudgetLimits::default(),
+                budget_max_duration_seconds: None,
+                rolling_quota: None,
+                machine_global_retention: retention.clone(),
+                max_refinement_rounds: DEFAULT_MAX_REFINEMENT_ROUNDS,
+            };
+            let selection = ExecutableResearcherSelection {
+                model: model.to_string(),
+                effort: effort.to_string(),
+            };
+            let command = build_live_planner_command(
+                runtime,
+                &launch,
+                &selection,
+                &prompt,
+                scratch
+                    .path()
+                    .join(format!("{}-events.jsonl", runtime_name(runtime))),
+                scratch
+                    .path()
+                    .join(format!("{}-plan.json", runtime_name(runtime))),
+                "recursive-run-planner",
+                1,
+                MAX_PLANNING_DURATION,
+            )?;
+            assert_eq!(
+                command.workspace_access,
+                WorkspaceAccess::ReadOnly,
+                "live planner command for {} must stay read-only",
+                runtime_name(runtime)
+            );
+            assert_eq!(command.model.as_deref(), Some(model));
+            assert_eq!(command.reasoning_effort.as_deref(), expected_effort);
+            if runtime != SupervisorRuntime::Codex {
+                assert!(
+                    command.runtime_adapter.is_some(),
+                    "{} must bind a runtime adapter",
+                    runtime_name(runtime)
+                );
+            }
+        }
+
+        // Unsupported runtimes fail closed.
+        for unsupported in [
+            SupervisorRuntime::Grok,
+            SupervisorRuntime::Fake,
+            SupervisorRuntime::Vibe,
+        ] {
+            assert!(!is_supported_live_planner_runtime(unsupported));
+            assert!(require_available(Some(unsupported)).is_err());
+        }
         Ok(())
     }
 }

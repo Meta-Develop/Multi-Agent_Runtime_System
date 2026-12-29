@@ -661,7 +661,7 @@ fn with_planner<T>(
     limits: RunBudgetLimits,
     model_selector: &ModelSelector<'_>,
     runner: &dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
-    use_planner: impl FnOnce(&mut CodexLivePlanner<'_>, &RunBudgetLedger) -> T,
+    use_planner: impl FnOnce(&mut RuntimeLivePlanner<'_>, &RunBudgetLedger) -> T,
 ) -> (T, RunBudgetReport) {
     let launch = LivePlannerLaunch {
         repo,
@@ -678,17 +678,19 @@ fn with_planner<T>(
             owner: "mars-supervise-test".to_string(),
             correction_correlation_id: run_id.as_str().to_string(),
         },
+        max_refinement_rounds: DEFAULT_MAX_REFINEMENT_ROUNDS,
     };
     let ledger = RunBudgetLedger::new_composed(RunBudgetLimits::default(), limits, None, None)
         .expect("ledger");
     let policy = policy(repo);
-    let mut provider = CodexLivePlanner {
-        launch: &launch,
-        policy: &policy,
-        ledger: &ledger,
+    let mut provider = RuntimeLivePlanner::new(
+        SupervisorRuntime::Codex,
+        &launch,
+        &policy,
+        &ledger,
         model_selector,
         runner,
-    };
+    );
     let result = use_planner(&mut provider, &ledger);
     assert!(current_routing_policy().is_none());
     assert!(captured_selected_authorizations().is_empty());

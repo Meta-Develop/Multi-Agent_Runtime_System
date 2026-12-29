@@ -2814,37 +2814,7 @@ pub(super) fn restore_declared_semantic_modules(
     if restore_declared_order(reported, declared) {
         return true;
     }
-    if reported.len() != declared.len() {
-        return false;
-    }
-    let Some(parsed_declared) = declared
-        .iter()
-        .map(|item| parse_semantic_module(item))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    let Some(parsed_reported) = reported
-        .iter()
-        .map(|item| parse_semantic_module(item))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    let mut matched_declared = vec![0usize; parsed_declared.len()];
-    for rep in &parsed_reported {
-        let mut matched_index = None;
-        for (index, dec) in parsed_declared.iter().enumerate() {
-            if semantic_module_matches(rep, dec) && matched_index.replace(index).is_some() {
-                return false;
-            }
-        }
-        let Some(index) = matched_index else {
-            return false;
-        };
-        matched_declared[index] += 1;
-    }
-    if matched_declared.into_iter().any(|count| count != 1) {
+    if !semantic_modules_match_declared(reported, declared) {
         return false;
     }
     *reported = declared.to_vec();
@@ -4948,6 +4918,72 @@ mod antigravity_research_acceptance_tests {
         assert_eq!(mismatched.status, ReviewStatus::Failed);
         assert!(!mismatched.accepted);
         assert!(mismatched.rejected);
+
+        // Depth-3 Python + docs/config scope normalizes unprefixed modules to `py::...`
+        // and accepts canonical Python module names on both coordinator and worker reports.
+        let py_docs_plan = serde_json::json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "assignments": [{
+                "id": "coord-py-docs",
+                "phase": "execution",
+                "role": "child_orchestrator",
+                "role_category": "delegating_coordinator",
+                "assigned_paths": ["math_ops.py", "pkg/sub.py", "README.md", "pyproject.toml"],
+                "semantic_symbols": [],
+                "semantic_modules": ["math_ops", "pkg::sub"],
+                "worker_assignments": [{
+                    "id": "worker-py-docs",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["math_ops.py", "pkg/sub.py", "README.md"],
+                    "semantic_symbols": [],
+                    "semantic_modules": ["math_ops", "pkg::sub"]
+                }]
+            }]
+        })
+        .to_string();
+        let loaded = plan_api::parse_supervisor_plan_with_consultant(&py_docs_plan)?;
+        let docs_assignment = &loaded.plan.assignments[0];
+        assert_eq!(
+            docs_assignment.semantic_modules,
+            vec!["py::math_ops".to_string(), "py::pkg::sub".to_string()]
+        );
+        assert_eq!(
+            docs_assignment.worker_assignments[0].semantic_modules,
+            vec!["py::math_ops".to_string(), "py::pkg::sub".to_string()]
+        );
+        let mut docs_report = report.clone();
+        docs_report.id = "coord-py-docs".to_string();
+        docs_report.assigned_paths = docs_assignment.assigned_paths.clone();
+        docs_report.semantic_modules = vec!["pkg.sub".to_string(), "math_ops".to_string()];
+        docs_report.worker_reports[0].id = "worker-py-docs".to_string();
+        docs_report.worker_reports[0].assigned_paths =
+            docs_assignment.worker_assignments[0].assigned_paths.clone();
+        docs_report.worker_reports[0].semantic_modules =
+            vec!["pkg.sub".to_string(), "math_ops".to_string()];
+        validate_worker_report_evidence(
+            docs_assignment,
+            &metadata,
+            Path::new("report.json"),
+            &mut docs_report,
+        );
+        validate_assignment_report_plumbing(
+            docs_assignment,
+            &metadata,
+            Path::new("report.json"),
+            &mut docs_report,
+        );
+        assert_eq!(docs_report.status, ReviewStatus::Succeeded);
+        assert!(docs_report.accepted);
+        assert!(!docs_report.rejected);
+        assert_eq!(
+            docs_report.semantic_modules,
+            docs_assignment.semantic_modules
+        );
+        assert_eq!(
+            docs_report.worker_reports[0].semantic_modules,
+            docs_assignment.worker_assignments[0].semantic_modules
+        );
         assert!(mismatched
             .findings
             .iter()

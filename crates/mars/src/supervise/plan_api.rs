@@ -5828,7 +5828,15 @@ fn parse_supervisor_plan_with_effective_transform(
     // must not erase those checks by a Value -> JSON roundtrip.
     plan_metadata.operator_pricing = operator_pricing::load(contents, &mut plan)?;
     plan.assignments = assignments_from_plan_value(&value)?;
+    let raw_depends_on = collect_raw_assignment_dependencies(&value)?;
     let (mut plan, plan_metadata) = validate_supervisor_plan_in_repo(plan, plan_metadata, repo)?;
+    if !raw_depends_on.is_empty() {
+        validate_plan_dependency_dag(
+            &plan.assignments,
+            &plan_metadata.assignment_schedule,
+            Some(&raw_depends_on),
+        )?;
+    }
     bind_assignment_role_categories(&mut plan);
     validate_task_routing_assessment_binding(&plan, &plan_metadata)?;
     let mut assignment_metadata = assignment_metadata_from_plan_value(&value, &plan)?;
@@ -6520,6 +6528,35 @@ pub(super) fn validate_assignment_schedule(
     Ok(supplied)
 }
 
+fn collect_raw_assignment_dependencies(value: &Value) -> Result<BTreeMap<String, Vec<String>>> {
+    fn walk(raw: &[Value], out: &mut BTreeMap<String, Vec<String>>) -> Result<()> {
+        for item in raw {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if let Some(depends_on) = item.get("depends_on") {
+                let deps = serde_json::from_value::<Vec<String>>(depends_on.clone()).with_context(
+                    || format!("assignment '{id}' depends_on must be a string list"),
+                )?;
+                if !deps.is_empty() {
+                    out.insert(id.to_string(), deps);
+                }
+            }
+            if let Some(children) = item.get("child_assignments").and_then(Value::as_array) {
+                walk(children, out)?;
+            }
+        }
+        Ok(())
+    }
+    let mut out = BTreeMap::new();
+    if let Some(raw_assignments) = value.get("assignments").and_then(Value::as_array) {
+        walk(raw_assignments, &mut out)?;
+    }
+    Ok(out)
+}
+
 fn raw_assignment_tree_has_children(assignments: &[Value]) -> bool {
     assignments.iter().any(|assignment| {
         assignment
@@ -6862,7 +6899,22 @@ fn supervisor_plan_value_with_depth_evidence(
         .get_mut("assignments")
         .and_then(Value::as_array_mut)
         .context("normalized supervisor plan assignments did not serialize to an array")?;
+    let mut planner_dependencies: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (assignment_value, assignment) in assignments.iter_mut().zip(&plan.assignments) {
+        if let Ok(Some(contract)) = post_work_verification::declaration(assignment) {
+            if let Some(planner) = contract.planner() {
+                if !planner.depends_on.is_empty() {
+                    planner_dependencies.insert(assignment.id.clone(), planner.depends_on.clone());
+                    assignment_value
+                        .as_object_mut()
+                        .context("normalized assignment is not an object")?
+                        .insert(
+                            "depends_on".to_string(),
+                            serde_json::to_value(&planner.depends_on)?,
+                        );
+                }
+            }
+        }
         assignment_executor::serialize_assignment_executor(
             assignment_value,
             &assignment.id,
@@ -7028,6 +7080,19 @@ fn supervisor_plan_value_with_depth_evidence(
         serde_json::to_value(&plan_metadata.assignment_schedule)
             .context("failed to serialize assignment schedule")?,
     );
+    if !planner_dependencies.is_empty() {
+        let waves = validate_plan_dependency_dag(
+            &plan.assignments,
+            &plan_metadata.assignment_schedule,
+            Some(&planner_dependencies),
+        )?;
+        if !waves.is_empty() {
+            object.insert(
+                "dependency_waves".to_string(),
+                serde_json::to_value(&waves).context("failed to serialize dependency waves")?,
+            );
+        }
+    }
     let topology = coordination_topology_from_plan(plan, &plan_metadata.assignment_schedule);
     let (applied_record, legacy_worker_bound) = if render_applied_depth_evidence {
         (plan_metadata.applied_depth_decision.clone(), None)
