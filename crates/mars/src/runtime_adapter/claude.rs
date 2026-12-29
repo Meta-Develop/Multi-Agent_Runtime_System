@@ -4997,6 +4997,12 @@ mod tests {
     }
 
     pub(super) fn broker_binding() -> ClaudeBrokerBinding {
+        unbound_broker_binding()
+            .with_requested_model(CLAUDE_MANAGED_PRIMARY_MODEL)
+            .unwrap()
+    }
+
+    pub(super) fn unbound_broker_binding() -> ClaudeBrokerBinding {
         ClaudeBrokerBinding::new(
             "parent-nonce-1".to_string(),
             "launch-digest-1".to_string(),
