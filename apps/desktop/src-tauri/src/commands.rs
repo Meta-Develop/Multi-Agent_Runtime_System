@@ -30,6 +30,7 @@ use coding_agent_manager_core::quota_cache;
 
 use crate::account_authority::{LaunchOperationStatus, OperationHandle};
 use crate::authority_client;
+use crate::installer;
 use crate::launch_client::{DesktopLaunch, ManagedLaunchService};
 #[path = "login_commands.rs"]
 mod login_commands;
@@ -89,6 +90,36 @@ pub fn list_providers() -> Vec<ProviderDescriptor> {
         .iter()
         .map(|adapter| adapter.descriptor())
         .collect()
+}
+
+/// Detect installer dependencies without running any installer.
+#[tauri::command]
+pub async fn list_dependencies() -> std::result::Result<Vec<installer::DependencyStatus>, String> {
+    tauri::async_runtime::spawn_blocking(installer::list_dependencies)
+        .await
+        .map_err(|error| format!("Dependency detection worker failed: {error}"))
+}
+
+/// Install one allowlisted dependency.
+#[tauri::command]
+pub async fn install_dependency(
+    target_id: String,
+) -> std::result::Result<installer::InstallItemResult, String> {
+    tauri::async_runtime::spawn_blocking(move || installer::install_dependency(&target_id))
+        .await
+        .map_err(|error| format!("Installer worker failed: {error}"))?
+}
+
+/// Install explicit dependencies, or every missing auto-installable item when omitted.
+#[tauri::command]
+pub async fn install_missing_dependencies(
+    target_ids: Option<Vec<String>>,
+) -> std::result::Result<Vec<installer::InstallItemResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        installer::install_missing_dependencies(target_ids)
+    })
+    .await
+    .map_err(|error| format!("Installer worker failed: {error}"))?
 }
 
 /// Accounts for one provider, or for every provider when `provider_id` is null.
@@ -1552,6 +1583,9 @@ pub fn invoke_handler<R: tauri::Runtime>(
         crate::cli_install::install_bundled_cli_to_path,
         account_authority_state,
         list_providers,
+        list_dependencies,
+        install_dependency,
+        install_missing_dependencies,
         list_accounts,
         add_account,
         activate_account,

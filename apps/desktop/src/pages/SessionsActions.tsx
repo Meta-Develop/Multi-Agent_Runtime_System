@@ -1,5 +1,13 @@
 import { useContext, useEffect, useRef, useState } from 'react'
+import {
+  CircleAlert,
+  GitCompare,
+  MessageSquare,
+  RotateCcw,
+  SquarePen,
+} from 'lucide-react'
 import { OverviewContext } from '@/App'
+import { Alert, AlertDescription, Button } from '@/components/ui'
 import {
   actionSubmitted,
   recordCorrectionReceipt,
@@ -365,10 +373,13 @@ export default function SessionsActions({
         aria-label="Action result"
       >
         {journal.error && (
-          <p className="notice notice-danger">
-            Action recovery storage is unavailable. Restore storage before
-            submitting.
-          </p>
+          <Alert variant="danger">
+            <CircleAlert />
+            <AlertDescription>
+              Action recovery storage is unavailable. Restore storage before
+              submitting.
+            </AlertDescription>
+          </Alert>
         )}
         {journal.action && (
           <p className="break-all text-sm">
@@ -409,13 +420,13 @@ export default function SessionsActions({
               {recovery.request.target.snapshot_generation}. The exact
               correction text is saved locally for recovery; omit secrets.
             </p>
-            <button
-              className="btn"
+            <Button
+              size="sm"
               disabled={!canReconcile}
               onClick={reconcileCorrection}
             >
               Reconcile saved correction
-            </button>
+            </Button>
             {!canReconcile && (
               <p>
                 Reconnect the original route, service and logical run to
@@ -432,14 +443,18 @@ export default function SessionsActions({
           </p>
         )}
       </div>
-      <div>
-        <h4 className="font-semibold">Operator planning questions</h4>
-        <p className="text-sm">
+      <div className="space-y-2 border-t border-border-subtle pt-4">
+        <h4 className="flex items-center gap-2 text-sm font-semibold tracking-tight">
+          <MessageSquare className="size-4 text-ink-muted" aria-hidden />
+          Operator planning questions
+        </h4>
+        <p className="text-xs leading-5 text-ink-muted">
           Preclaim planning clarification is separate from live steering. Native
           agent questions and HITL decisions are unavailable.
         </p>
-        <button
-          className="btn mt-2"
+        <Button
+          size="sm"
+          className="mt-2"
           disabled={actionsDisabled || !capabilities.questions}
           onClick={() => {
             setQuestions(null)
@@ -450,7 +465,7 @@ export default function SessionsActions({
           }}
         >
           Load next planning question
-        </button>
+        </Button>
         {questions && !question && (
           <p className="mt-2 text-sm">
             No eligible planning clarification for this native attempt. This
@@ -496,7 +511,7 @@ export default function SessionsActions({
               }
               className="space-y-3"
             >
-              <label className="block text-sm">
+              <label className="block text-xs font-medium text-ink-muted">
                 Bounded task
                 <textarea
                   className="field mt-1"
@@ -507,7 +522,7 @@ export default function SessionsActions({
                   }}
                 />
               </label>
-              <label className="block text-sm">
+              <label className="block text-xs font-medium text-ink-muted">
                 Tracked file paths (one per line, 1–16)
                 <textarea
                   className="field mt-1"
@@ -518,7 +533,7 @@ export default function SessionsActions({
                   }}
                 />
               </label>
-              <label className="block text-sm">
+              <label className="block text-xs font-medium text-ink-muted">
                 Existing verification target
                 <input
                   className="field mt-1"
@@ -529,7 +544,7 @@ export default function SessionsActions({
                   }}
                 />
               </label>
-              <label className="flex items-start gap-2 text-sm">
+              <label className="flex items-start gap-2 text-sm leading-5">
                 <input
                   type="checkbox"
                   checked={answerConfirmed}
@@ -538,19 +553,22 @@ export default function SessionsActions({
                 Confirm this scope and a new native planning attempt through
                 normal admission. This answer does not override a gate.
               </label>
-              <button
-                className="btn"
+              <Button
+                size="sm"
                 type="submit"
                 disabled={!answerConfirmed || !validAnswer(answer)}
               >
                 Submit scoped answer
-              </button>
+              </Button>
             </fieldset>
           </form>
         )}
       </div>
-      <div>
-        <h4 className="font-semibold">Live correction</h4>
+      <div className="space-y-2 border-t border-border-subtle pt-4">
+        <h4 className="flex items-center gap-2 text-sm font-semibold tracking-tight">
+          <SquarePen className="size-4 text-ink-muted" aria-hidden />
+          Live correction
+        </h4>
         <p className="text-sm">
           {!capabilities.correction
             ? 'The connected service does not support correction.'
@@ -567,7 +585,7 @@ export default function SessionsActions({
               live Worker is registered.
             </p>
           )}
-        <label className="block text-sm mt-2">
+        <label className="mt-2 block text-xs font-medium text-ink-muted">
           Correction assignment
           <select
             className="field mt-1"
@@ -599,7 +617,7 @@ export default function SessionsActions({
             invalidates this selection.
           </p>
         )}
-        <label className="block text-sm mt-2">
+        <label className="mt-2 block text-xs font-medium text-ink-muted">
           Correction text
           <textarea
             className="field mt-1"
@@ -615,7 +633,7 @@ export default function SessionsActions({
           Up to 4096 UTF-8 bytes. The exact request is saved locally before
           submission for recovery; omit secrets.
         </p>
-        <label className="flex items-start gap-2 text-sm mt-2">
+        <label className="mt-2 flex items-start gap-2 text-sm leading-5">
           <input
             type="checkbox"
             disabled={!canCorrect}
@@ -626,8 +644,9 @@ export default function SessionsActions({
           {correctionAssignment || 'the selected assignment'} at the observed
           process and snapshot generation.
         </label>
-        <button
-          className="btn mt-2"
+        <Button
+          size="sm"
+          className="mt-2"
           disabled={!canCorrect || !correctionConfirmed}
           onClick={() => {
             if (canCorrect && correctionConfirmed && correctionTarget)
@@ -645,16 +664,19 @@ export default function SessionsActions({
           }}
         >
           Send correction to selected assignment
-        </button>
+        </Button>
       </div>
-      <div className="space-y-3">
-        <h4 className="font-semibold">Candidate and review</h4>
-        <p className="text-sm">
+      <div className="space-y-3 border-t border-border-subtle pt-4">
+        <h4 className="flex items-center gap-2 text-sm font-semibold tracking-tight">
+          <GitCompare className="size-4 text-ink-muted" aria-hidden />
+          Candidate and review
+        </h4>
+        <p className="text-xs leading-5 text-ink-muted">
           Use an exact source assignment from authenticated progress or operator
           tools. Independent lens decisions below are historical evidence.
           Native review and candidate validation still guard application.
         </p>
-        <label className="block text-sm">
+        <label className="block text-xs font-medium text-ink-muted">
           Source assignment ID
           <input
             className="field mt-1"
@@ -668,8 +690,8 @@ export default function SessionsActions({
           />
         </label>
         <div className="flex flex-wrap gap-2">
-          <button
-            className="btn"
+          <Button
+            size="sm"
             disabled={
               actionsDisabled ||
               !capabilities.preview ||
@@ -690,9 +712,9 @@ export default function SessionsActions({
             }}
           >
             Preview candidate
-          </button>
-          <button
-            className="btn"
+          </Button>
+          <Button
+            size="sm"
             disabled={
               blocked ||
               !capabilities.review ||
@@ -715,21 +737,25 @@ export default function SessionsActions({
             }
           >
             Request evidence-only re-audit
-          </button>
+          </Button>
         </div>
         {preview && (
           <div className="space-y-3" aria-label="Candidate preview">
             <p className="break-all text-sm">
               Exact stored preview fingerprint:{' '}
-              <code>{preview.preview_id}</code>
+              <code className="font-mono text-xs">{preview.preview_id}</code>
             </p>
             <dl className="space-y-1 break-all text-xs">
               {Object.entries(
                 preview.candidate_binding ?? preview.source_binding,
               ).map(([key, value]) => (
                 <div key={key}>
-                  <dt className="inline font-medium">{key}: </dt>
-                  <dd className="inline">{value}</dd>
+                  <dt className="text-xs font-medium text-ink-muted">
+                    {key}:{' '}
+                  </dt>
+                  <dd className="min-w-0 break-words font-mono text-xs">
+                    {value}
+                  </dd>
                 </div>
               ))}
             </dl>
@@ -775,12 +801,12 @@ export default function SessionsActions({
               {preview.diff_truncated && 'Diff incomplete — apply disabled.'}
             </p>
             <pre
-              className="max-h-96 max-w-full overflow-auto whitespace-pre-wrap break-words rounded border border-border-subtle p-3 text-xs"
+              className="max-h-96 max-w-full overflow-auto rounded-control border border-border-subtle bg-surface-sunken p-3 font-mono text-xs leading-5 break-words whitespace-pre-wrap"
               aria-label="Candidate diff"
             >
               {preview.diff || 'No candidate diff.'}
             </pre>
-            <label className="flex items-start gap-2 break-all text-sm">
+            <label className="flex items-start gap-2 break-all text-sm leading-5">
               <input
                 type="checkbox"
                 disabled={blocked || !canApply}
@@ -799,8 +825,9 @@ export default function SessionsActions({
             )}
           </div>
         )}
-        <button
-          className="btn btn-danger"
+        <Button
+          variant="destructive"
+          size="sm"
           disabled={blocked || !preview || !canApply || !confirmed}
           onClick={() => {
             if (preview && canApply && confirmed)
@@ -816,7 +843,7 @@ export default function SessionsActions({
           }}
         >
           Validate and apply confirmed preview
-        </button>
+        </Button>
         {!preview && (
           <p className="text-sm">
             Apply disabled: load the current candidate preview and confirm its
@@ -824,9 +851,9 @@ export default function SessionsActions({
           </p>
         )}
       </div>
-      <div>
-        <button
-          className="btn"
+      <div className="space-y-2 border-t border-border-subtle pt-4">
+        <Button
+          size="sm"
           disabled={blocked || !retryAvailable || submitted('retry')}
           onClick={() =>
             mutate(
@@ -839,9 +866,10 @@ export default function SessionsActions({
             )
           }
         >
+          <RotateCcw />
           Retry safe finalization
-        </button>
-        <p className="mt-2 text-sm">
+        </Button>
+        <p className="text-xs leading-5 text-ink-muted">
           {retryAvailable
             ? 'The service reports a terminal run and a resumable finalization checkpoint. It rechecks admission before resuming; worker reexecution is not allowed.'
             : 'Safe finalization unavailable: requires explicit service support, a terminal run, and an authenticated resumable checkpoint. Never resume an unverifiable checkpoint.'}

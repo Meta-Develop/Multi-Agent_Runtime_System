@@ -3,6 +3,7 @@ import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
+import { THEME_STORAGE_KEY } from '@/lib/theme'
 
 vi.mock('react-dom/client', async (importOriginal) => {
   const original = await importOriginal<typeof import('react-dom/client')>()
@@ -11,6 +12,7 @@ vi.mock('react-dom/client', async (importOriginal) => {
 
 it('boots the real hash-router entry point and keeps Sessions and existing routes reachable', async () => {
   localStorage.clear()
+  localStorage.setItem(THEME_STORAGE_KEY, 'dark')
   window.location.hash = '#/sessions'
   vi.mocked(invoke).mockImplementation(async (command) => {
     switch (command) {
@@ -29,6 +31,7 @@ it('boots the real hash-router entry point and keeps Sessions and existing route
       case 'session_request':
         return { runs: [], capabilities: { start: true, cancel: true } }
       case 'list_providers':
+      case 'list_dependencies':
       case 'list_accounts':
       case 'list_quota':
       case 'list_route_rules':
@@ -80,13 +83,25 @@ it('boots the real hash-router entry point and keeps Sessions and existing route
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('session_routes'))
     const user = userEvent.setup()
     expect(screen.getByText('MARS Desktop')).toBeVisible()
+    expect(document.documentElement).toHaveAttribute('data-theme', 'dark')
     await user.tab()
     expect(screen.getByRole('link', { name: 'Skip to content' })).toHaveFocus()
     await user.keyboard('{Enter}')
     expect(screen.getByRole('main')).toHaveFocus()
     expect(window.location.hash).toBe('#/sessions')
+    const paletteTrigger = screen.getByRole('button', {
+      name: 'Open command palette',
+    })
+    await user.click(paletteTrigger)
+    const liveOrg = screen.getByRole('option', { name: /Live Org/ })
+    expect(
+      within(liveOrg).getByText('Real-time organization & model topology view'),
+    ).toBeVisible()
+    await user.keyboard('{Escape}')
+    expect(paletteTrigger).toHaveFocus()
     for (const [label, path, heading] of [
       ['Live Org', 'organization', 'Organization monitor'],
+      ['Analytics', 'analytics', 'Analytics'],
       ['Accounts', 'accounts', 'Accounts'],
       ['Providers', 'providers', 'Providers'],
       ['Relay', 'relay', 'Relay'],
@@ -119,6 +134,7 @@ it('boots the real hash-router entry point and keeps Sessions and existing route
             'session_request',
             'session_routes',
             'list_providers',
+            'list_dependencies',
             'list_accounts',
             'list_quota',
             'list_account_usage',
@@ -135,5 +151,6 @@ it('boots the real hash-router entry point and keeps Sessions and existing route
     container.remove()
     window.location.hash = ''
     localStorage.clear()
+    document.documentElement.removeAttribute('data-theme')
   }
 }, 60000)

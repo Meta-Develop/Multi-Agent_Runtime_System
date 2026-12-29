@@ -4,10 +4,13 @@ import {
   HOST_SETUP_GUIDES,
   MANUAL_INSTALL_DISCLOSURE,
   detectHostPlatform,
+  findDependency,
   macosGuestCliCommand,
+  missingAutoInstallable,
   providerOnboardingGuide,
   supportsGuiOAuth,
 } from '@/lib/onboarding'
+import type { DependencyStatus } from '@/types'
 
 describe('onboarding helpers', () => {
   it('detects macOS, Windows, and Linux platforms with safe Linux fallback', () => {
@@ -116,13 +119,6 @@ describe('onboarding helpers', () => {
     expect(providerOnboardingGuide('gemini-cli')?.note).toMatch(
       /Personal Google Account OAuth for Gemini CLI is deprecated/i,
     )
-    expect(providerOnboardingGuide('antigravity')).toEqual({
-      providerId: 'antigravity',
-      cliInstallCommand:
-        'curl -fsSL https://antigravity.google/cli/install.sh | bash',
-      cliLoginCommand: 'agy login --no-browser',
-      note: 'Recommended Google CLI for personal Google AI Pro/Ultra and Workspace plans. In-app GUI OAuth is not yet registered for Antigravity.',
-    })
     expect(providerOnboardingGuide('antigravity-cli')).toMatchObject({
       providerId: 'antigravity-cli',
       cliInstallCommand:
@@ -158,6 +154,43 @@ describe('onboarding helpers', () => {
     expect(macosGuestCliCommand('codex login')).toBe(
       'limactl shell --workdir / mars-linux -- codex login',
     )
+  })
+
+  it('finds dependencies by exact catalog ID and preserves install order', () => {
+    const node: DependencyStatus = {
+      id: 'node',
+      displayName: 'Node.js & npm',
+      category: 'hostPrerequisite',
+      installed: false,
+      canAutoInstall: true,
+      installCommandDisplay: 'brew install node',
+      manualNote: null,
+      resolvedPath: null,
+    }
+    const vibe: DependencyStatus = {
+      ...node,
+      id: 'vibe-cli',
+      displayName: 'Mistral Vibe',
+      category: 'providerCli',
+      installCommandDisplay: 'uv tool install mistral-vibe',
+    }
+    const dependencies = [
+      node,
+      {
+        ...node,
+        id: 'mars',
+        canAutoInstall: false,
+        installCommandDisplay: null,
+      },
+      { ...node, id: 'lima', installed: true, resolvedPath: '/bin/limactl' },
+      vibe,
+    ]
+
+    expect(findDependency(dependencies, 'vibe-cli')).toBe(vibe)
+    expect(findDependency(dependencies, 'vibe')).toBeUndefined()
+    expect(findDependency(dependencies, 'gemini-cli')).toBeUndefined()
+    expect(missingAutoInstallable(dependencies)).toEqual([node, vibe])
+    expect(missingAutoInstallable([])).toEqual([])
   })
 
   it('gates GUI OAuth strictly on both add-account capability and oauth authKind', () => {

@@ -1,4 +1,6 @@
+import { ScanSearch } from 'lucide-react'
 import { useId, type ReactNode } from 'react'
+import { Badge, Button, Card } from '@/components/ui'
 import {
   formatElapsed,
   formatUsageSummary,
@@ -58,157 +60,166 @@ export default function TopologyInspector({
       })
     : []
   return (
-    <aside
-      aria-labelledby={titleId}
-      className="min-w-0 space-y-4 self-start rounded-md border border-border-subtle bg-surface-raised p-3"
-    >
-      <h3 id={titleId} className="text-sm font-semibold">
-        Node inspector
-      </h3>
-      {!node ? (
-        <p className="text-sm text-ink-muted">
-          Select a node to inspect its details.
-        </p>
-      ) : (
-        <>
-          <Facts
-            rows={{
-              'Node ID': node.id,
-              'Assignment ID': node.assignment_id,
-              Role: <TopologyRoleBadge role={node.role} />,
-              Status: (
-                <TopologyStatusBadge status={node.status} live={now !== null} />
-              ),
-              Wave: node.wave,
-              Attempt: node.attempt,
-              'PID liveness':
-                node.pid_alive === null
-                  ? 'Unknown'
-                  : node.pid_alive
-                    ? 'Alive'
-                    : 'Not alive',
-            }}
-          />
-          <div className="space-y-1">
-            <h4 className="text-xs font-semibold">Task summary</h4>
-            <p className="text-sm break-words">
-              {node.task_summary ?? 'Unavailable'}
-            </p>
-            {snapshot.projection === 'workbench' && (
-              <p className="text-xs text-ink-muted">
-                Task prose is redacted in the Workbench projection.
-              </p>
-            )}
-          </div>
-          <div className="space-y-1">
-            <h4 className="text-xs font-semibold">Assigned paths</h4>
-            {node.assigned_paths?.length ? (
-              <ul className="space-y-1 text-xs">
-                {node.assigned_paths.map((path) => (
-                  <li key={path} className="fs-path">
-                    {path}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="text-xs text-ink-muted">
-                {node.assigned_paths === null ? 'Unknown or withheld' : 'None'}
-              </p>
-            )}
-          </div>
-          <div className="space-y-2 border-t border-border-subtle pt-3">
-            <h4 className="text-xs font-semibold">Model &amp; execution</h4>
+    <aside aria-labelledby={titleId} className="min-w-0 self-start">
+      <Card>
+        <h3
+          id={titleId}
+          className="flex items-center gap-2 text-[13px] font-semibold"
+        >
+          <ScanSearch aria-hidden="true" className="size-4 text-ink-muted" />
+          Node inspector
+        </h3>
+        {!node ? (
+          <p className="text-[13px] text-ink-muted">
+            Select a node to inspect its details.
+          </p>
+        ) : (
+          <>
             <Facts
               rows={{
-                ...Object.fromEntries(
-                  (Object.keys(executionFields) as SelectionField[]).map(
-                    (key) => [
-                      executionFields[key],
-                      <>
-                        {node.selection[key] ?? 'Unknown'}{' '}
-                        <span className="rounded bg-surface-sunken px-1 py-0.5 text-ink-muted">
-                          {topologyLabel(node.selection.provenance[key])}
-                        </span>
-                      </>,
-                    ],
+                'Node ID': node.id,
+                'Assignment ID': node.assignment_id,
+                Role: <TopologyRoleBadge role={node.role} />,
+                Status: (
+                  <TopologyStatusBadge
+                    status={node.status}
+                    live={now !== null}
+                  />
+                ),
+                Wave: node.wave,
+                Attempt: node.attempt,
+                'PID liveness':
+                  node.pid_alive === null
+                    ? 'Unknown'
+                    : node.pid_alive
+                      ? 'Alive'
+                      : 'Not alive',
+              }}
+            />
+            <div className="space-y-1">
+              <h4 className="text-xs font-semibold">Task summary</h4>
+              <p className="text-[13px] break-words">
+                {node.task_summary ?? 'Unavailable'}
+              </p>
+              {snapshot.projection === 'workbench' && (
+                <p className="text-xs text-ink-muted">
+                  Task prose is redacted in the Workbench projection.
+                </p>
+              )}
+            </div>
+            <div className="space-y-1">
+              <h4 className="text-xs font-semibold">Assigned paths</h4>
+              {node.assigned_paths?.length ? (
+                <ul className="space-y-1 text-xs">
+                  {node.assigned_paths.map((path) => (
+                    <li key={path} className="fs-path">
+                      {path}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-xs text-ink-muted">
+                  {node.assigned_paths === null
+                    ? 'Unknown or withheld'
+                    : 'None'}
+                </p>
+              )}
+            </div>
+            <div className="surface-well space-y-2 p-3">
+              <h4 className="text-xs font-semibold">Model &amp; execution</h4>
+              <Facts
+                rows={{
+                  ...Object.fromEntries(
+                    (Object.keys(executionFields) as SelectionField[]).map(
+                      (key) => [
+                        executionFields[key],
+                        <>
+                          {node.selection[key] ?? 'Unknown'}{' '}
+                          <Badge>
+                            {topologyLabel(node.selection.provenance[key])}
+                          </Badge>
+                        </>,
+                      ],
+                    ),
                   ),
-                ),
-                'Account ID': node.selection.account_id,
-              }}
-            />
-          </div>
-          <div className="space-y-2 border-t border-border-subtle pt-3">
-            <h4 className="text-xs font-semibold">Timing &amp; economics</h4>
-            <Facts
-              rows={{
-                Started: time(node.started_at),
-                Finished: time(node.finished_at),
-                'Last seen': time(node.last_seen_at),
-                Elapsed: formatElapsed(nodeElapsed(node, snapshot, now)),
-                ...formatUsageSummary(node.usage),
-                'Usage completeness': (
-                  <span className="rounded bg-surface-sunken px-1.5 py-0.5">
-                    {node.usage.completeness}
-                  </span>
-                ),
-              }}
-            />
-          </div>
-          {(node.preclaim_disposition || node.error_summary) && (
-            <Facts
-              rows={{
-                ...(node.preclaim_disposition
-                  ? { Preclaim: node.preclaim_disposition }
-                  : {}),
-                ...(node.error_summary ? { Error: node.error_summary } : {}),
-              }}
-            />
-          )}
-          <div className="space-y-2 border-t border-border-subtle pt-3">
-            <h4 className="text-xs font-semibold">Review coverage</h4>
-            {node.review_verdict && (
-              <p className="text-xs">
-                Verdict · {topologyLabel(node.review_verdict)}
-              </p>
+                  'Account ID': node.selection.account_id,
+                }}
+              />
+            </div>
+            <div className="surface-well space-y-2 p-3">
+              <h4 className="text-xs font-semibold">Timing &amp; economics</h4>
+              <Facts
+                rows={{
+                  Started: time(node.started_at),
+                  Finished: time(node.finished_at),
+                  'Last seen': time(node.last_seen_at),
+                  Elapsed: formatElapsed(nodeElapsed(node, snapshot, now)),
+                  ...formatUsageSummary(node.usage),
+                  'Usage completeness': (
+                    <Badge>{node.usage.completeness}</Badge>
+                  ),
+                }}
+              />
+            </div>
+            {(node.preclaim_disposition || node.error_summary) && (
+              <Facts
+                rows={{
+                  ...(node.preclaim_disposition
+                    ? { Preclaim: node.preclaim_disposition }
+                    : {}),
+                  ...(node.error_summary ? { Error: node.error_summary } : {}),
+                }}
+              />
             )}
-            {covered.length ? (
-              <ul className="space-y-2 text-xs">
-                {covered.map(({ review, id, direction }, index) => (
-                  <li
-                    key={`${direction}-${id}-${index}`}
-                    className="break-words"
-                  >
-                    {direction}{' '}
-                    {snapshot.nodes.some((candidate) => candidate.id === id) ? (
-                      <button
-                        type="button"
-                        onClick={() => onSelect(id)}
-                        className="font-medium break-all text-accent underline"
-                      >
-                        {id}
-                      </button>
-                    ) : (
-                      <span>{id} (unavailable)</span>
-                    )}
-                    {' · '}
-                    {topologyLabel(review.execution_status)}
-                    {' · '}
-                    {review.outcome
-                      ? topologyLabel(review.outcome)
-                      : 'Outcome unknown'}
-                    {' · '}
-                    {review.evidence}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="text-xs text-ink-muted">
-                No review links observed.
-              </p>
-            )}
-          </div>
-        </>
-      )}
+            <div className="surface-well space-y-2 p-3">
+              <h4 className="text-xs font-semibold">Review coverage</h4>
+              {node.review_verdict && (
+                <p className="text-xs">
+                  Verdict · {topologyLabel(node.review_verdict)}
+                </p>
+              )}
+              {covered.length ? (
+                <ul className="space-y-2 text-xs">
+                  {covered.map(({ review, id, direction }, index) => (
+                    <li
+                      key={`${direction}-${id}-${index}`}
+                      className="break-words"
+                    >
+                      {direction}{' '}
+                      {snapshot.nodes.some(
+                        (candidate) => candidate.id === id,
+                      ) ? (
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => onSelect(id)}
+                          className="h-auto p-0 break-all whitespace-normal underline underline-offset-2"
+                        >
+                          {id}
+                        </Button>
+                      ) : (
+                        <span>{id} (unavailable)</span>
+                      )}
+                      {' · '}
+                      {topologyLabel(review.execution_status)}
+                      {' · '}
+                      {review.outcome
+                        ? topologyLabel(review.outcome)
+                        : 'Outcome unknown'}
+                      {' · '}
+                      {review.evidence}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-xs text-ink-muted">
+                  No review links observed.
+                </p>
+              )}
+            </div>
+          </>
+        )}
+      </Card>
     </aside>
   )
 }

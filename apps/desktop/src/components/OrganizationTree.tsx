@@ -1,4 +1,11 @@
+import {
+  ChevronDown,
+  ChevronRight,
+  TriangleAlert,
+  Workflow,
+} from 'lucide-react'
 import { useId, useMemo, useState } from 'react'
+import { Alert, AlertDescription, Badge, Button, Card } from '@/components/ui'
 import {
   buildTopologyTree,
   flattenVisibleTopologyRows,
@@ -29,42 +36,27 @@ const waveStatusLabels = {
   finalized: 'Finalized',
 }
 
-const roleColors: Record<TopologyRole, string> = {
-  root: 'bg-ink/10 text-ink',
-  o2: 'bg-accent/10 text-accent',
-  o1: 'bg-provider-claude-code/10 text-provider-claude-code',
-  worker: 'bg-ok/10 text-ok',
-  researcher: 'bg-provider-cursor/10 text-provider-cursor',
-  auditor: 'bg-provider-gemini-cli/10 text-provider-gemini-cli',
-  gate: 'bg-warn/10 text-warn',
-  unknown: 'bg-surface-sunken text-ink-muted',
-}
-
-export const topologyButton =
-  'rounded-md border border-border-subtle px-2.5 py-1.5 text-xs font-medium hover:bg-surface-sunken disabled:opacity-50'
-
 export function TopologyRoleBadge({ role }: { role: TopologyRole }) {
   return (
-    <span
-      className={`rounded-sm px-1.5 py-0.5 text-xs font-semibold ${roleColors[role]}`}
-    >
+    <Badge variant={role === 'root' ? 'default' : 'secondary'}>
       {roleLabels[role]}
-    </span>
+    </Badge>
   )
 }
 
-const statusColors: Partial<Record<string, string>> = {
-  running: 'text-accent',
-  retrying: 'bg-accent/10 text-accent',
-  awaiting_human: 'bg-warn/10 text-warn',
-  succeeded: 'bg-ok/10 text-ok',
-  failed: 'bg-danger/10 text-danger',
-  rejected: 'border border-danger/35 text-danger',
-  cancelled: 'text-danger',
-  admitted: 'text-accent',
-  planned: 'border border-border-subtle text-ink-muted',
-  parked: 'text-warn',
-  stale: 'text-warn',
+const statusVariants: Partial<
+  Record<string, 'default' | 'ok' | 'warn' | 'danger'>
+> = {
+  running: 'default',
+  retrying: 'default',
+  awaiting_human: 'warn',
+  succeeded: 'ok',
+  failed: 'danger',
+  rejected: 'danger',
+  cancelled: 'danger',
+  admitted: 'default',
+  parked: 'warn',
+  stale: 'warn',
 }
 
 export function TopologyStatusBadge({
@@ -75,17 +67,14 @@ export function TopologyStatusBadge({
   live: boolean
 }) {
   const active = isActiveStatus(status)
-  const tone = statusColors[status] ?? 'text-ink-muted'
   return (
-    <span
-      className={`inline-flex items-center gap-1.5 rounded-sm px-1.5 py-0.5 text-xs font-medium ${tone}`}
-    >
+    <Badge variant={statusVariants[status] ?? 'secondary'}>
       <span
         aria-hidden="true"
         className={`size-1.5 rounded-full bg-current ${active && live ? 'motion-safe:animate-pulse' : ''}`}
       />
       {topologyLabel(status)}
-    </span>
+    </Badge>
   )
 }
 
@@ -186,12 +175,12 @@ export default function OrganizationTree({
           />
         )}
         <div
-          className={`flex min-w-0 items-start gap-1 rounded-md border p-1 ${selectedId === node.id ? 'border-accent bg-accent/5' : 'border-border-subtle bg-surface-raised'}`}
+          className={`surface-well-item flex min-w-0 items-start gap-1 p-1 ${selectedId === node.id ? 'ring-1 ring-ink-subtle ring-inset' : ''}`}
         >
           {hasChildren && (
-            <button
-              type="button"
-              className={topologyButton}
+            <Button
+              variant="ghost"
+              size="icon"
               aria-label={`${isOpen ? 'Collapse' : 'Expand'} ${node.id}`}
               aria-expanded={isOpen}
               onClick={() => {
@@ -208,27 +197,29 @@ export default function OrganizationTree({
                 })
               }}
             >
-              {isOpen ? '−' : '+'}
-            </button>
+              {isOpen ? (
+                <ChevronDown aria-hidden="true" />
+              ) : (
+                <ChevronRight aria-hidden="true" />
+              )}
+            </Button>
           )}
           <button
             type="button"
             aria-pressed={selectedId === node.id}
             onClick={() => onSelect(node.id)}
-            className="min-w-0 flex-1 rounded px-2 py-1 text-left hover:bg-ink/5"
+            className="min-w-0 flex-1 rounded-control px-2 py-1 text-left hover:bg-ink/5"
           >
             <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
               <TopologyRoleBadge role={node.role} />{' '}
-              <strong className="min-w-0 text-sm break-all">{node.id}</strong>{' '}
-              {depth > maxIndentDepth && (
-                <span className="rounded bg-surface-sunken px-1.5 py-0.5 text-xs text-ink-muted">
-                  Depth {depth}
-                </span>
-              )}
+              <strong className="min-w-0 text-[13px] break-all">
+                {node.id}
+              </strong>{' '}
+              {depth > maxIndentDepth && <Badge>Depth {depth}</Badge>}
               <TopologyStatusBadge status={node.status} live={now !== null} />
             </span>
             <span
-              className="my-1.5 block truncate text-sm text-ink-muted"
+              className="my-1.5 block truncate text-[13px] text-ink-muted"
               title={node.task_summary ?? undefined}
             >
               {node.task_summary ??
@@ -237,22 +228,22 @@ export default function OrganizationTree({
                   : 'Task summary unavailable')}
             </span>
             <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-muted">
-              <span className="rounded bg-surface-sunken px-1.5 py-0.5 font-medium break-all">
+              <Badge className="max-w-full break-all whitespace-normal">
                 {formatModelBadge(node.selection)}
-              </span>
-              <span className="rounded bg-surface-sunken px-1.5 py-0.5">
+              </Badge>
+              <Badge>
                 Wave {node.wave} · Attempt {node.attempt}
-              </span>
+              </Badge>
               <span className="tabular-nums">
                 {formatElapsed(nodeElapsed(node, snapshot, now))}
               </span>
               {(count > 0 || node.review_verdict) && (
-                <span className="rounded bg-surface-sunken px-1.5 py-0.5">
+                <Badge>
                   {count > 0 &&
                     `${count} ${count === 1 ? 'review' : 'reviews'}`}
                   {count > 0 && node.review_verdict && ' · '}
                   {node.review_verdict && topologyLabel(node.review_verdict)}
-                </span>
+                </Badge>
               )}
             </span>
           </button>
@@ -262,11 +253,15 @@ export default function OrganizationTree({
   }
 
   return (
-    <section aria-labelledby={titleId} className="min-w-0 space-y-3">
-      <h3 id={titleId} className="text-sm font-semibold">
+    <Card role="region" aria-labelledby={titleId}>
+      <h3
+        id={titleId}
+        className="flex items-center gap-2 text-[13px] font-semibold"
+      >
+        <Workflow aria-hidden="true" className="size-4 text-ink-muted" />
         Organization structure
       </h3>
-      <p className="flex flex-wrap gap-x-3 gap-y-1 rounded-md bg-surface-sunken px-3 py-2 text-xs text-ink-muted">
+      <p className="surface-well flex flex-wrap gap-x-3 gap-y-1 px-3 py-2 text-xs text-ink-muted tabular-nums">
         <span>{snapshot.nodes.length} nodes</span>
         <span>
           {snapshot.nodes.filter((node) => isActiveStatus(node.status)).length}{' '}
@@ -283,18 +278,23 @@ export default function OrganizationTree({
           ))}
       </p>
       {(coverage.truncated || coverage.unavailable_sources.length > 0) && (
-        <p className="notice notice-warn text-xs">
-          Partial topology coverage.
-          {coverage.truncated &&
-            ` Omitted ${coverage.omitted_nodes} nodes, ${coverage.omitted_waves} waves, and ${coverage.omitted_reviews} reviews.`}
-          {coverage.unavailable_sources.length > 0 &&
-            ` Unavailable sources: ${coverage.unavailable_sources.map(topologyLabel).join(', ')}.`}
-        </p>
+        <Alert variant="warn">
+          <TriangleAlert aria-hidden="true" />
+          <AlertDescription>
+            <p>
+              Partial topology coverage.
+              {coverage.truncated &&
+                ` Omitted ${coverage.omitted_nodes} nodes, ${coverage.omitted_waves} waves, and ${coverage.omitted_reviews} reviews.`}
+              {coverage.unavailable_sources.length > 0 &&
+                ` Unavailable sources: ${coverage.unavailable_sources.map(topologyLabel).join(', ')}.`}
+            </p>
+          </AlertDescription>
+        </Alert>
       )}
       <div className="flex flex-wrap gap-2">
-        <button
-          type="button"
-          className={topologyButton}
+        <Button
+          variant="secondary"
+          size="xs"
           onClick={() =>
             setExpansion({
               defaultOpen: true,
@@ -304,10 +304,10 @@ export default function OrganizationTree({
           }
         >
           Expand all
-        </button>
-        <button
-          type="button"
-          className={topologyButton}
+        </Button>
+        <Button
+          variant="secondary"
+          size="xs"
           onClick={() =>
             setExpansion({
               defaultOpen: false,
@@ -317,18 +317,19 @@ export default function OrganizationTree({
           }
         >
           Collapse all
-        </button>
+        </Button>
       </div>
       <div className="flex flex-wrap gap-2" role="group" aria-label="Waves">
         {[null, ...waveNumbers].map((revision) => {
           const status =
             revision === null ? undefined : waves.get(revision)?.status
           return (
-            <button
+            <Button
               key={revision ?? 'all'}
-              type="button"
+              variant="ghost"
+              size="xs"
               aria-pressed={(reveal ? null : activeWave) === revision}
-              className={`${topologyButton} rounded-full aria-pressed:border-accent aria-pressed:bg-accent/10 aria-pressed:text-accent`}
+              className="rounded-full aria-pressed:bg-ink/10 aria-pressed:text-ink"
               onClick={() => {
                 setWave(revision)
                 setExpansion({ ...expansion, revealSequence: jump?.sequence })
@@ -337,24 +338,26 @@ export default function OrganizationTree({
               {revision === null
                 ? 'All Waves'
                 : `Wave ${revision}${status ? ` · ${waveStatusLabels[status]}` : ''}`}
-            </button>
+            </Button>
           )
         })}
       </div>
       {rows.length === 0 && (
-        <p className="text-sm text-ink-muted">No nodes observed.</p>
+        <p className="text-[13px] text-ink-muted">No nodes observed.</p>
       )}
       {rootRows.length > 0 && (
-        <ul className="space-y-2">{rootRows.map(renderRow)}</ul>
+        <ul className="surface-well space-y-1 p-2">
+          {rootRows.map(renderRow)}
+        </ul>
       )}
       {orphanRows.length > 0 && (
-        <div className="space-y-1 rounded-md border border-dashed border-border-subtle p-2">
+        <div className="surface-well space-y-1 p-2">
           <h4 className="text-xs font-semibold text-ink-muted">
             Orphaned nodes
           </h4>
-          <ul className="space-y-2">{orphanRows.map(renderRow)}</ul>
+          <ul className="space-y-1">{orphanRows.map(renderRow)}</ul>
         </div>
       )}
-    </section>
+    </Card>
   )
 }
