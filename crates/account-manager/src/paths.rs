@@ -29,3 +29,8 @@ pub fn selection_policy_path(data_dir: &Path) -> PathBuf {
 pub fn usage_ledger_path(data_dir: &Path) -> PathBuf {
     data_dir.join("usage-ledger.json")
 }
+
+/// Secret-free manual quota reset overrides.
+pub fn reset_overrides_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("reset-overrides.json")
+}

@@ -282,6 +282,86 @@ fn burn_down_grows_with_reset_imminence() {
 }
 
 #[test]
+fn manual_reset_and_learned_burn_change_urgency_without_changing_safety_tiers() {
+    let soon = now() + Duration::hours(1);
+    let slow = AccountCandidateUsage {
+        manual_resets_at: Some(soon),
+        learned_burn_rate_per_hour: Some(0.0),
+        burn_rate_samples: 9,
+        ..windowed("slow", 0.4, "5h", Duration::hours(5))
+    };
+    let fast = AccountCandidateUsage {
+        account_id: "fast".to_owned(),
+        learned_burn_rate_per_hour: Some(1.0),
+        ..slow.clone()
+    };
+    let baseline = AccountCandidateUsage {
+        account_id: "no-samples".to_owned(),
+        burn_rate_samples: 0,
+        ..slow.clone()
+    };
+    let fresh = windowed("fresh", 0.05, "5h", Duration::hours(5));
+    let near = AccountCandidateUsage {
+        utilization: Some(0.90),
+        account_id: "near".to_owned(),
+        ..slow.clone()
+    };
+    let exhausted = AccountCandidateUsage {
+        utilization: Some(1.0),
+        account_id: "exhausted".to_owned(),
+        ..slow.clone()
+    };
+    let throttled = AccountCandidateUsage {
+        throttled_until: Some(now() + Duration::hours(2)),
+        account_id: "throttled".to_owned(),
+        ..slow.clone()
+    };
+    let ranked = rank_accounts(
+        &[
+            fast,
+            slow.clone(),
+            baseline,
+            fresh,
+            near,
+            exhausted,
+            throttled,
+        ],
+        now(),
+    );
+    assert_eq!(
+        order(&ranked),
+        [
+            "slow",
+            "no-samples",
+            "fresh",
+            "fast",
+            "near",
+            "exhausted",
+            "throttled"
+        ]
+    );
+    assert_eq!(ranked[0].resets_at, Some(soon));
+    assert_eq!(ranked[0].manual_resets_at, Some(soon));
+    assert!(ranked[0].burn_down_boost > ranked[1].burn_down_boost);
+    assert_eq!(ranked[3].burn_down_boost, 0.0);
+    assert!(ranked[4].near_exhaustion);
+    assert_eq!(ranked[5].eligibility, AccountEligibility::Exhausted);
+    assert_eq!(ranked[6].eligibility, AccountEligibility::Throttled);
+
+    let past_manual = AccountCandidateUsage {
+        manual_resets_at: Some(now()),
+        ..slow.clone()
+    };
+    let past_provider = AccountCandidateUsage {
+        resets_at: Some(now() - Duration::seconds(1)),
+        ..slow
+    };
+    let ranked = rank_accounts(&[past_manual, past_provider], now());
+    assert_eq!(ranked[0].resets_at, Some(soon));
+    assert_eq!(ranked[1].resets_at, Some(now() + Duration::hours(5)));
+}
+
+#[test]
 fn near_exhausted_accounts_are_a_last_resort_and_unknown_is_never_invented() {
     let ranked = rank_accounts(
         &[

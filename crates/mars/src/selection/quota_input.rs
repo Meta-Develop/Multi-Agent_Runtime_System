@@ -88,6 +88,7 @@ pub fn runtime_pool_states(
             entitlement_remaining_units: remaining,
             pool_pressure_basis_points: pool.pool_pressure_basis_points,
             reset_remaining_basis_points: pool.reset_remaining_basis_points,
+            expected_burn_before_reset_basis_points: pool.expected_burn_before_reset_basis_points,
             observed_consumption_units: pool.observed_consumption_units,
             marginal_cost_microunits: pool.marginal_cost_microunits,
             exhausted: pool.exhausted,
@@ -265,6 +266,7 @@ mod tests {
             entitlement_remaining_units: 1,
             pool_pressure_basis_points: 0,
             reset_remaining_basis_points: None,
+            expected_burn_before_reset_basis_points: None,
             observed_consumption_units: 0,
             marginal_cost_microunits: 0,
             exhausted: false,
@@ -348,12 +350,24 @@ mod tests {
 
     #[test]
     fn pressured_included_pool_projects_local_consumption() {
-        let (entitlement, ledger) = snapshot(&included("codex", 100), 80);
+        let entitlement = included("codex", 100);
+        let mut ledger = ConsumptionLedger::new();
+        ledger
+            .insert_snapshot(
+                entitlement.key(),
+                LedgerEntry::local(80, 0, "learned-burn")
+                    .with_expected_burn_before_reset_basis_points(Some(1_500)),
+            )
+            .expect("forecast snapshot");
         let quota = fail_closed_quota_selector_input(&[entitlement], &ledger).expect("quota");
         let pools = runtime_pool_states(&quota).expect("wire");
         assert_eq!(pools[0].observed_consumption_units, 80);
         assert_eq!(pools[0].entitlement_remaining_units, 20);
         assert_eq!(pools[0].pool_pressure_basis_points, 8_000);
+        assert_eq!(
+            pools[0].expected_burn_before_reset_basis_points,
+            Some(1_500)
+        );
         assert_eq!(pools[0].marginal_cost_microunits, 0);
     }
 

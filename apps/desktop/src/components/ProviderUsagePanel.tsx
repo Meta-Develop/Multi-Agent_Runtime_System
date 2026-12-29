@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import InitialMark from '@/components/InitialMark'
+import ManualResetControl from '@/components/ManualResetControl'
 import SelectionPolicyControl from '@/components/SelectionPolicyControl'
 import { partitionFreshSnapshots } from '@/lib/quotaExpiry'
 import {
+  clearResetOverride,
   listAccountUsage,
   refreshAccountUsage,
   setSelectionPolicy,
 } from '@/lib/tauri'
 import type {
   AccountSelectionMode,
+  ManualResetOverride,
   ProviderAccountUsage,
   QuotaSnapshot,
   RankedAccountUsage,
@@ -18,6 +21,9 @@ export type UsageBadge =
   'Eligible' | 'Near limit' | 'Exhausted' | 'Throttled' | 'No signal'
 
 const CLOCK_TICK_MS = 30_000
+const LIVE_POLL_MS = 60_000
+const RESET_GRACE_MS = 1_000
+const MAX_TIMEOUT_MS = 2_147_483_647
 
 /** Verified snapshots that are still fresh at `nowMs`. */
 function freshQuota(
@@ -90,25 +96,113 @@ export function formatCountdown(
   return `${mins}m`
 }
 
-function earliestReset(
-  accounts: readonly RankedAccountUsage[],
-  nowMs: number,
-): number | null {
-  let best: number | null = null
-  for (const account of accounts) {
-    for (const snapshot of freshQuota(account, nowMs)) {
-      if (snapshot.resetsAt === null || snapshot.resetsAt === '') continue
-      const parsed = Date.parse(snapshot.resetsAt)
-      if (
-        Number.isFinite(parsed) &&
-        parsed > nowMs &&
-        (best === null || parsed < best)
-      ) {
-        best = parsed
+function activeOverrides(usage: ProviderAccountUsage): ManualResetOverride[] {
+  if (usage.resetOverrides) return usage.resetOverrides
+  const byScope = new Map<string | null, ManualResetOverride>()
+  const entries = [
+    usage.providerResetOverride,
+    ...usage.accounts.map((account) => account.manualResetOverride),
+  ]
+  for (const entry of entries) {
+    if (entry) byScope.set(entry.accountId, entry)
+  }
+  return [...byScope.values()]
+}
+
+function resetBoundaries(usage: ProviderAccountUsage): Set<number> {
+  const dates = [
+    ...activeOverrides(usage).map((entry) => entry.resetsAt),
+    ...usage.accounts.flatMap((account) =>
+      account.quota.map((snapshot) => snapshot.resetsAt),
+    ),
+  ]
+  return new Set(
+    dates.flatMap((date) => {
+      const time = Date.parse(date ?? '')
+      return Number.isFinite(time) ? [time] : []
+    }),
+  )
+}
+
+type RefreshRequest = { started: boolean; completion: Promise<void> }
+
+function useLiveUsage(
+  usage: ProviderAccountUsage,
+  onRefresh?: (providerId: string) => RefreshRequest,
+) {
+  const lastRefresh = useRef(Date.now())
+  const pending = useRef(new Set<number>())
+  const handled = useRef(new Set<number>())
+
+  useEffect(() => {
+    if (!onRefresh) return
+    const now = Date.now()
+    const reported = resetBoundaries(usage)
+    for (const boundary of reported) {
+      if (boundary >= now && !handled.current.has(boundary)) {
+        pending.current.add(boundary)
       }
     }
-  }
-  return best
+    for (const boundary of pending.current) {
+      // Drop future announcements that were cleared or superseded.
+      if (boundary > now && !reported.has(boundary))
+        pending.current.delete(boundary)
+    }
+    for (const boundary of handled.current) {
+      if (!reported.has(boundary)) handled.current.delete(boundary)
+    }
+    let timer: number | undefined
+    let stopped = false
+    let waiting = false
+    function schedule() {
+      window.clearTimeout(timer)
+      if (stopped || waiting) return
+      const visible = document.visibilityState !== 'hidden'
+      const now = Date.now()
+      const due = [...pending.current].filter(
+        (boundary) => boundary + RESET_GRACE_MS <= now,
+      )
+      if (
+        due.length > 0 ||
+        (visible && now - lastRefresh.current >= LIVE_POLL_MS)
+      ) {
+        const request = onRefresh?.(usage.providerId)
+        if (!request) return
+        if (request.started) {
+          lastRefresh.current = now
+          for (const boundary of due) {
+            pending.current.delete(boundary)
+            handled.current.add(boundary)
+          }
+        }
+        waiting = true
+        void request.completion.then(() => {
+          waiting = false
+          schedule()
+        })
+        return
+      }
+
+      let next = visible ? lastRefresh.current + LIVE_POLL_MS : Infinity
+      for (const boundary of pending.current) {
+        next = Math.min(next, boundary + RESET_GRACE_MS)
+      }
+      if (Number.isFinite(next)) {
+        timer = window.setTimeout(
+          schedule,
+          Math.min(MAX_TIMEOUT_MS, next - now),
+        )
+      }
+    }
+
+    schedule()
+    document.addEventListener('visibilitychange', schedule)
+    return () => {
+      stopped = true
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', schedule)
+    }
+  }, [onRefresh, usage])
 }
 
 function isAuthorityUnavailable(cause: unknown): boolean {
@@ -126,7 +220,7 @@ function useNow(): number {
     const timer = window.setInterval(() => setNow(Date.now()), CLOCK_TICK_MS)
     return () => window.clearInterval(timer)
   }, [])
-  return now
+  return Math.max(now, Date.now())
 }
 
 function percent(value: number): string {
@@ -162,11 +256,21 @@ function AccountUsageRow({
   const fresh = freshQuota(account, nowMs)
   const governing = governingSnapshot(fresh)
   const badge = usageBadge(account, governing !== null)
-  const resetMs =
-    governing?.resetsAt != null && governing.resetsAt !== ''
-      ? Date.parse(governing.resetsAt)
-      : Number.NaN
-  const resetIn = formatCountdown(resetMs, nowMs)
+  const observedAt = governing?.resetsAt
+  const manualAt = account.manualResetOverride?.resetsAt
+  const resetAt = [account.effectiveResetsAt, manualAt, observedAt]
+    .filter((date): date is string => !!date && Date.parse(date) > nowMs)
+    .reduce<string | undefined>(
+      (earliest, date) =>
+        earliest === undefined || Date.parse(date) < Date.parse(earliest)
+          ? date
+          : earliest,
+      undefined,
+    )
+  const manualGoverns =
+    resetAt !== undefined && Date.parse(resetAt) === Date.parse(manualAt ?? '')
+  const resetIn = formatCountdown(Date.parse(resetAt ?? ''), nowMs)
+  const burnRate = account.learnedBurnRatePerHour
   const throttledMs = account.throttledUntil
     ? Date.parse(account.throttledUntil)
     : Number.NaN
@@ -230,6 +334,14 @@ function AccountUsageRow({
             </p>
           </>
         )}
+        {burnRate != null && (account.burnRateSamples ?? 0) > 0 && (
+          <p className="mt-1 text-xs text-ink-muted">
+            Learned burn rate ~{percent(burnRate)}/h
+          </p>
+        )}
+        {(account.burnDownBoost ?? 0) > 0.05 && (
+          <span className="chip chip-accent mt-1">Burn-down priority</span>
+        )}
         {account.refreshFailed && (
           <p className="mt-1 text-xs text-warn" role="status">
             Last refresh failed for this account.
@@ -245,8 +357,10 @@ function AccountUsageRow({
         ) : null}
         {resetIn !== null ? (
           <p>
-            <span className="text-ink-muted">Resets in </span>
-            <time dateTime={governing?.resetsAt ?? undefined}>{resetIn}</time>
+            <span className="text-ink-muted">
+              {manualGoverns ? 'Manual reset in ' : 'Resets in '}
+            </span>
+            <time dateTime={resetAt}>{resetIn}</time>
           </p>
         ) : governing === null ? null : (
           <p className="text-ink-muted">Reset unknown</p>
@@ -267,23 +381,32 @@ export default function ProviderUsagePanel({
   providerName,
   busy,
   onPolicyChange,
+  onResetChange,
+  onRefresh,
 }: {
   usage: ProviderAccountUsage
   providerName: string
   busy: boolean
+  onResetChange?: (change: () => Promise<unknown>) => Promise<void>
+  onRefresh?: (providerId: string) => RefreshRequest
   onPolicyChange: (
     mode: AccountSelectionMode,
     pinnedAccountId?: string,
   ) => void | Promise<void>
 }) {
   const nowMs = useNow()
+  useLiveUsage(usage, onRefresh)
   const headingId = `usage-heading-${usage.providerId}`
   const eligible = usage.accounts.filter(
     (account) => account.eligibility === 'eligible',
   ).length
-  const nextReset = earliestReset(usage.accounts, nowMs)
-  const nextResetIn =
-    nextReset === null ? null : formatCountdown(nextReset, nowMs)
+  const nextReset = Math.min(
+    ...[...resetBoundaries(usage)].filter((time) => time > nowMs),
+  )
+  const nextResetIn = formatCountdown(nextReset, nowMs)
+  const active = activeOverrides(usage).filter(
+    (entry) => Date.parse(entry.resetsAt) > nowMs,
+  )
   const autoSelected = usage.accounts.find((account) => account.isAutoSelected)
 
   return (
@@ -307,6 +430,9 @@ export default function ProviderUsagePanel({
                 ? ` · auto-selected: ${autoSelected.label || autoSelected.accountId}`
                 : ''}
             </p>
+            {onRefresh && (
+              <p className="mt-0.5 text-xs text-ink-muted">Live monitoring</p>
+            )}
           </div>
         </div>
         <SelectionPolicyControl
@@ -316,6 +442,57 @@ export default function ProviderUsagePanel({
           onChange={onPolicyChange}
         />
       </header>
+      {active.length > 0 && (
+        <ul
+          aria-label="Active manual resets"
+          className="mt-3 flex flex-wrap gap-2"
+        >
+          {active.map((entry) => {
+            const account = usage.accounts.find(
+              (row) => row.accountId === entry.accountId,
+            )
+            const scope = account?.label || entry.accountId || 'All accounts'
+            return (
+              <li
+                key={entry.accountId ?? ''}
+                className="flex flex-wrap items-center gap-2"
+              >
+                <span className="chip chip-accent">Manual reset</span>
+                <span className="text-xs">
+                  {scope} ·{' '}
+                  <time dateTime={entry.resetsAt}>
+                    {formatCountdown(Date.parse(entry.resetsAt), nowMs)}
+                  </time>
+                  {entry.note ? ` · ${entry.note}` : ''}
+                </span>
+                {onResetChange && (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={busy}
+                    aria-label={`Clear manual reset for ${scope}`}
+                    onClick={() =>
+                      void onResetChange(() =>
+                        clearResetOverride(usage.providerId, entry.accountId),
+                      )
+                    }
+                  >
+                    Clear
+                  </button>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      )}
+      {onResetChange && (
+        <ManualResetControl
+          usage={usage}
+          busy={busy}
+          active={active}
+          onChange={onResetChange}
+        />
+      )}
       <ul
         className="mt-3 divide-y divide-border-subtle"
         aria-label={`${providerName} accounts by rank`}
@@ -366,38 +543,61 @@ export function MultiAccountUsage({
   const [error, setError] = useState<string | null>(null)
   const [authorityUnavailable, setAuthorityUnavailable] = useState(false)
   const generation = useRef(0)
+  const inFlight = useRef<Promise<void> | null>(null)
+  const usagesRef = useRef<ProviderAccountUsage[]>([])
 
-  const load = useCallback((run: () => Promise<ProviderAccountUsage[]>) => {
-    const mine = ++generation.current
-    setBusy(true)
-    setError(null)
-    setAuthorityUnavailable(false)
-    return Promise.resolve()
-      .then(run)
-      .then((next) => {
-        if (generation.current === mine) {
+  const load = useCallback(
+    (
+      run: () => Promise<ProviderAccountUsage[]>,
+      scopedId?: string,
+    ): Promise<void> => {
+      const mine = ++generation.current
+      setBusy(true)
+      setError(null)
+      setAuthorityUnavailable(false)
+      const request = Promise.resolve()
+        .then(run)
+        .then((next) => {
+          if (generation.current !== mine) return
           const rows = Array.isArray(next) ? next : []
-          setUsages(rows)
-          onUsageChangeRef.current?.(rows)
-        }
-      })
-      .catch((cause: unknown) => {
-        if (generation.current !== mine) return
-        if (isAuthorityUnavailable(cause)) {
-          // Reported once by the account authority notice, not repeated here.
-          setAuthorityUnavailable(true)
-          setUsages([])
-          return
-        }
-        setError(cause instanceof Error ? cause.message : String(cause))
-      })
-      .finally(() => {
-        if (generation.current === mine) {
-          setBusy(false)
-          setLoading(false)
-        }
-      })
-  }, [])
+          const scoped = rows.find((usage) => usage.providerId === scopedId)
+          const combined =
+            scopedId === undefined
+              ? rows
+              : usagesRef.current.flatMap((usage) =>
+                  usage.providerId === scopedId
+                    ? scoped
+                      ? [scoped]
+                      : []
+                    : [usage],
+                )
+          usagesRef.current = combined
+          setUsages(combined)
+          onUsageChangeRef.current?.(combined)
+        })
+        .catch((cause: unknown) => {
+          if (generation.current !== mine) return
+          if (isAuthorityUnavailable(cause)) {
+            // The account authority notice reports this condition.
+            setAuthorityUnavailable(true)
+            usagesRef.current = []
+            setUsages([])
+            return
+          }
+          setError(cause instanceof Error ? cause.message : String(cause))
+        })
+        .finally(() => {
+          if (inFlight.current === request) inFlight.current = null
+          if (generation.current === mine) {
+            setBusy(false)
+            setLoading(false)
+          }
+        })
+      inFlight.current = request
+      return request
+    },
+    [],
+  )
 
   useEffect(() => {
     void load(() => listAccountUsage(providerId))
@@ -406,21 +606,24 @@ export function MultiAccountUsage({
     }
   }, [load, providerId])
 
-  async function changePolicy(
-    id: string,
-    mode: AccountSelectionMode,
-    pinnedAccountId?: string,
-  ) {
-    setBusy(true)
-    setError(null)
-    try {
-      await setSelectionPolicy(id, mode, pinnedAccountId)
-    } catch (cause: unknown) {
-      setError(cause instanceof Error ? cause.message : String(cause))
-      setBusy(false)
-      return
-    }
-    await load(() => listAccountUsage(providerId))
+  const refreshUsage = useCallback(
+    (id?: string): RefreshRequest => {
+      if (inFlight.current)
+        return { started: false, completion: inFlight.current }
+      return {
+        started: true,
+        completion: load(() => refreshAccountUsage(id), id),
+      }
+    },
+    [load],
+  )
+
+  async function changeUsage(change: () => Promise<unknown>) {
+    if (inFlight.current) return
+    await load(async () => {
+      await change()
+      return listAccountUsage(providerId)
+    })
   }
 
   const visible = usages.filter((usage) => usage.accounts.length > 0)
@@ -457,7 +660,7 @@ export function MultiAccountUsage({
           className="btn"
           disabled={busy}
           onClick={() => {
-            void load(() => refreshAccountUsage(providerId))
+            refreshUsage(providerId)
           }}
         >
           Refresh usage
@@ -493,8 +696,12 @@ export function MultiAccountUsage({
             providerName={nameOf(usage.providerId)}
             busy={busy}
             onPolicyChange={(mode, pinned) =>
-              changePolicy(usage.providerId, mode, pinned)
+              changeUsage(() =>
+                setSelectionPolicy(usage.providerId, mode, pinned),
+              )
             }
+            onResetChange={changeUsage}
+            onRefresh={refreshUsage}
           />
         ))}
       </div>

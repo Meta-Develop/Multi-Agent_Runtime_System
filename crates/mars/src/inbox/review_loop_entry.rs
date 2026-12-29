@@ -357,6 +357,7 @@ pub fn select_critical_independent_auditor_with_cli_version(
             entitlement_remaining_units: 1,
             pool_pressure_basis_points: 0,
             reset_remaining_basis_points: None,
+            expected_burn_before_reset_basis_points: None,
             observed_consumption_units: 0,
             marginal_cost_microunits: 0,
             exhausted: false,

@@ -8,6 +8,7 @@ import type {
   LaunchOperationStatus,
   LoginAccountBinding,
   LoginStatus,
+  ManualResetOverride,
   ProviderAccountList,
   ProviderAccountUsage,
   ProviderDescriptor,
@@ -179,6 +180,37 @@ export function refreshAccountUsage(
 ): Promise<ProviderAccountUsage[]> {
   return invoke<ProviderAccountUsage[]>('refresh_account_usage', {
     providerId: providerId ?? null,
+  })
+}
+
+export function listResetOverrides(
+  providerId?: string,
+): Promise<ManualResetOverride[]> {
+  return invoke<ManualResetOverride[]>('list_reset_overrides', {
+    providerId: providerId ?? null,
+  })
+}
+
+export function setResetOverride(input: {
+  providerId: string
+  accountId?: string | null
+  resetsAt: string
+  note?: string | null
+}): Promise<ManualResetOverride> {
+  return invoke<ManualResetOverride>('set_reset_override', {
+    ...input,
+    accountId: input.accountId ?? null,
+    note: input.note ?? null,
+  })
+}
+
+export function clearResetOverride(
+  providerId: string,
+  accountId?: string | null,
+): Promise<boolean> {
+  return invoke<boolean>('clear_reset_override', {
+    providerId,
+    accountId: accountId ?? null,
   })
 }
 

@@ -853,13 +853,33 @@ fn quota_listing_for(
 ) -> ProviderQuotaList {
     // Observations persist in the secret-free usage ledger; live relay
     // observations are merged in first so one cache backs the dashboard.
+    let overrides =
+        match usage_commands::apply_desktop_reset_overrides(time::OffsetDateTime::now_utc()) {
+            Ok(overrides) => overrides,
+            Err(error) => return failed_quota_listing(adapter.id(), quota_list_error(&error)),
+        };
     usage_commands::absorb_relay_for_provider(registry, adapter.id());
-    quota_listing_for_with_cache(
-        adapter,
-        registry,
-        usage_commands::desktop_usage_cache().as_ref(),
-        None,
-    )
+    let cache = usage_commands::desktop_usage_cache();
+    let mut listing = quota_listing_for_with_cache(adapter, registry, &cache, None);
+
+    // The probe may straddle a reset boundary or return an older direct observation.
+    let now = time::OffsetDateTime::now_utc();
+    usage_commands::apply_shared_reset_overrides(&cache, &overrides, now);
+    listing.snapshots.retain(|snapshot| {
+        overrides
+            .latest_passed_reset_at(adapter.id(), &snapshot.account_id, now)
+            .is_none_or(|boundary| {
+                time::OffsetDateTime::parse(
+                    &snapshot.captured_at,
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .is_ok_and(|captured| captured >= boundary)
+            })
+    });
+    if listing.snapshots.is_empty() && listing.outcome == QuotaListOutcome::Available {
+        listing.outcome = QuotaListOutcome::NoSignal;
+    }
+    listing
 }
 
 fn quota_listing_for_with_cache(
@@ -1555,6 +1575,9 @@ pub fn invoke_handler<R: tauri::Runtime>(
         observe_commands::selected_account_binding,
         usage_commands::list_account_usage,
         usage_commands::refresh_account_usage,
+        usage_commands::list_reset_overrides,
+        usage_commands::set_reset_override,
+        usage_commands::clear_reset_override,
         usage_commands::get_selection_policy,
         usage_commands::set_selection_policy,
     ]

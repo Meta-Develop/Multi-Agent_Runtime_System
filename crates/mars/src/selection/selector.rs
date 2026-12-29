@@ -6,7 +6,7 @@ use std::{
 use crate::objective_profile::ObjectiveProfile as RoutingObjectiveProfile;
 use serde::Serialize;
 
-use crate::optimizer::quota_pools::{ConsumptionSource, ExhaustionBehavior, PoolKind};
+use crate::optimizer::quota_pools::{ConsumptionSource, ExhaustionBehavior, PoolKind, ResetWindow};
 
 use super::types::*;
 
@@ -675,6 +675,15 @@ fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
         {
             return invalid(format!(
                 "pool '{}' reset_remaining_basis_points exceeds 10000 basis points",
+                pool.runtime
+            ));
+        }
+        if pool
+            .expected_burn_before_reset_basis_points
+            .is_some_and(|bp| bp > 10_000)
+        {
+            return invalid(format!(
+                "pool '{}' expected_burn_before_reset_basis_points exceeds 10000 basis points",
                 pool.runtime
             ));
         }
@@ -1962,17 +1971,23 @@ fn evaluate_loaded_policy_candidate(
         )?;
         let cross_family_audit_discount_microunits =
             cross_family_audit_discount(profile, &input.task, &candidate, &input.signals);
-        let raw_baseline_score_microunits = checked_sum_costs(
+        let quota_cost_subtotal = checked_sum_costs(
             [
                 cycle_cost,
-                rejection_penalty,
-                effort_penalty,
-                evidence_penalty,
                 pool_pressure_cost_microunits,
                 entitlement_scarcity_cost_microunits,
                 observed_consumption_cost_microunits,
                 pool_opportunity_cost_microunits,
                 pool.marginal_cost_microunits,
+            ],
+            "loaded routing objective quota and monetary costs",
+        )?;
+        let raw_baseline_score_microunits = checked_sum_costs(
+            [
+                quota_cost_subtotal,
+                rejection_penalty,
+                effort_penalty,
+                evidence_penalty,
                 applied_switch_cost,
                 retry_cost_microunits,
                 trait_risk_cost_microunits,
@@ -1983,7 +1998,7 @@ fn evaluate_loaded_policy_candidate(
             raw_baseline_score_microunits.saturating_sub(cross_family_audit_discount_microunits);
         let burndown_bp = expiring_quota_burndown_bp(pool)?;
         let expiring_quota_burndown_discount_microunits = scale_basis_points(
-            after_audit_microunits,
+            quota_cost_subtotal.min(after_audit_microunits),
             burndown_bp,
             "expiring-quota burn-down discount",
         )?;
@@ -2477,7 +2492,7 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
     )?;
     let cross_family_audit_discount_microunits =
         cross_family_audit_discount(profile, task, candidate, signals);
-    let raw_baseline_score_microunits = checked_sum_costs(
+    let quota_cost_subtotal = checked_sum_costs(
         [
             expected_total_cost_per_accepted_task_microunits,
             pool_pressure_cost_microunits,
@@ -2485,6 +2500,12 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
             observed_consumption_cost_microunits,
             pool_opportunity_cost_microunits,
             marginal_cost_microunits,
+        ],
+        "total candidate score quota and monetary costs",
+    )?;
+    let raw_baseline_score_microunits = checked_sum_costs(
+        [
+            quota_cost_subtotal,
             retry_cost_microunits,
             degrade_cost_microunits,
             trait_risk_cost_microunits,
@@ -2496,7 +2517,7 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         raw_baseline_score_microunits.saturating_sub(cross_family_audit_discount_microunits);
     let burndown_bp = expiring_quota_burndown_bp(pool)?;
     let expiring_quota_burndown_discount_microunits = scale_basis_points(
-        after_audit_microunits,
+        quota_cost_subtotal.min(after_audit_microunits),
         burndown_bp,
         "expiring-quota burn-down discount",
     )?;
@@ -2677,9 +2698,8 @@ fn automatic_choice(
         if let Some(candidate) = eligible
             .filter(|candidate| candidate.strong_gate_fallback)
             .max_by(|left, right| {
-                strong_gate_burndown_tier(input, left)
-                    .cmp(&strong_gate_burndown_tier(input, right))
-                    .then_with(|| prior_strength(input, left).cmp(&prior_strength(input, right)))
+                prior_strength(input, left)
+                    .cmp(&prior_strength(input, right))
                     .then_with(|| {
                         billing_pool_preference_rank(input, &right.candidate)
                             .cmp(&billing_pool_preference_rank(input, &left.candidate))
@@ -2913,26 +2933,6 @@ fn prior_strength(input: &SelectionInput, candidate: &CandidateEvaluation) -> u1
         })
         .map(|prior| prior.strength_rank)
         .unwrap_or_default()
-}
-
-/// Minimum prior `strength_rank` for a candidate to be promoted by the
-/// expiring-quota burn-down tier under a frontier/strong gate.
-const FRONTIER_STRONG_GATE_BURNDOWN_MIN_STRENGTH_RANK: u16 = 45;
-
-fn strong_gate_burndown_tier(input: &SelectionInput, candidate: &CandidateEvaluation) -> u8 {
-    if prior_strength(input, candidate) < FRONTIER_STRONG_GATE_BURNDOWN_MIN_STRENGTH_RANK {
-        return 0;
-    }
-    let Some(pool) = pool_for_candidate(input, &candidate.candidate)
-        .ok()
-        .flatten()
-    else {
-        return 0;
-    };
-    match expiring_quota_burndown_bp(pool) {
-        Ok(bp) if bp >= 5_000 => 1,
-        _ => 0,
-    }
 }
 
 /// Whether a recorded outcome counts as evidence for `candidate`. A past outcome
@@ -3573,6 +3573,10 @@ pub(super) fn effective_entitlement_scarcity_bp(
 
 pub(crate) fn expiring_quota_burndown_bp(pool: &RuntimePoolState) -> Result<u16, SelectionError> {
     if !is_windowed_subscription_pool(pool)
+        || pool
+            .pool_reference
+            .as_ref()
+            .is_some_and(|reference| reference.window == ResetWindow::None)
         || pool.exhausted
         || (pool.entitlement_bounded && pool.entitlement_remaining_units == 0)
     {
@@ -3594,15 +3598,23 @@ pub(crate) fn expiring_quota_burndown_bp(pool: &RuntimePoolState) -> Result<u16,
     } else {
         pressure_rem_bp
     };
-    let surplus_bp = remaining_quota_bp.saturating_sub(reset_bp);
+    let expected_burn_bp = pool
+        .expected_burn_before_reset_basis_points
+        .map_or(reset_bp, |bp| bp.min(10_000));
+    let surplus_bp = remaining_quota_bp.saturating_sub(expected_burn_bp);
     if surplus_bp == 0 {
         return Ok(0);
     }
-    let imminence_bp = 10_000u16.saturating_sub(reset_bp);
-    let burn_rate_pressure_bp =
-        ((u128::from(surplus_bp) * 10_000) / u128::from(reset_bp.max(500))).min(10_000);
-    let raw_burndown_bp = ((burn_rate_pressure_bp * u128::from(imminence_bp)) / 10_000).min(10_000);
-    Ok(((raw_burndown_bp * 8_500) / 10_000).min(8_500) as u16)
+
+    const SENSITIVITY: f64 = 2.0;
+    const MAX_DISCOUNT_BP: f64 = 9_950.0;
+    let surplus = f64::from(surplus_bp) / 10_000.0;
+    let remaining_window = f64::from(reset_bp) / 10_000.0;
+    let tau = remaining_window.max(0.005);
+    let imminence = 1.0 - remaining_window;
+    let exponent = -SENSITIVITY * (surplus / tau) * (0.25 + 0.75 * imminence);
+    let discount_bp = -exponent.exp_m1() * 10_000.0;
+    Ok(discount_bp.round().min(MAX_DISCOUNT_BP) as u16)
 }
 
 fn expected_cost_per_accepted(
