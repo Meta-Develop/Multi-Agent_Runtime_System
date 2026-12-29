@@ -35,9 +35,11 @@ use crate::{
     sync_store::{LockedClaimsSnapshot, SyncStore},
 };
 use anyhow::{bail, Context, Result};
+#[cfg(test)]
+use git2::WorktreeAddOptions;
 use git2::{
     Branch, BranchType, ErrorCode, ObjectType, Oid, Repository, RepositoryInitOptions, Status,
-    Transaction, WorktreeAddOptions, WorktreeLockStatus, WorktreePruneOptions,
+    Transaction, WorktreeLockStatus, WorktreePruneOptions,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use std::{
@@ -1079,6 +1081,11 @@ struct ManagedWorktreeCreateLease {
 enum CreateRecoveryAdmission {
     Busy,
     Admitted(Option<Box<ManagedWorktreeCreateLease>>),
+}
+
+enum RemoveRecoveryAdmission {
+    Busy,
+    Admitted(Box<ManagedWorktreeRemovalLease>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2899,14 +2906,11 @@ impl WorktreeManager {
         options: WorktreeCreateOptions,
         cleanliness: &RepositoryCleanlinessCapability,
     ) -> Result<(WorktreeRecord, ManagedWorktreeIncarnationBinding)> {
-        cleanliness.require_clean_for_manager(self)?;
-        let (record, incarnation) = self.create_disabled_legacy_with_incarnation(
+        self.create_disabled_legacy_with_incarnation(
             options,
             CreationCleanliness::Bound(cleanliness),
             WorktreeCreationPolicy::Standard,
-        )?;
-        cleanliness.require_clean_for_manager(self)?;
-        Ok((record, incarnation))
+        )
     }
 
     #[allow(dead_code)]
@@ -2916,7 +2920,6 @@ impl WorktreeManager {
         retention: WorktreeRetentionPolicy,
         cleanliness: &RepositoryCleanlinessCapability,
     ) -> Result<WorktreeRecord> {
-        cleanliness.require_clean_for_manager(self)?;
         let exclude_agent_id = Some(normalize_agent_id(&options.agent_id)?);
         let worktree_root = options.worktree_root.clone();
         let record = self.create_disabled_legacy(
@@ -2924,7 +2927,6 @@ impl WorktreeManager {
             CreationCleanliness::Bound(cleanliness),
             WorktreeCreationPolicy::Standard,
         )?;
-        cleanliness.require_clean_for_manager(self)?;
         if worktree_retention_is_configured(retention) {
             let max_total_bytes = retention
                 .max_total_bytes
@@ -3408,7 +3410,7 @@ impl WorktreeManager {
             bail!("reserved staging root path changed before create preparation");
         }
         staging_root.ensure_direct_child_absent(&name)?;
-        let prepared_save = (|| -> Result<()> {
+        let prepared_save = (|| -> Result<BTreeMap<String, ManagedIncarnation>> {
             let operation = registry
                 .operations
                 .get_mut(&name)
@@ -3418,148 +3420,160 @@ impl WorktreeManager {
             operation.staging_root = Some(staging_root.path().to_path_buf());
             operation.staging_root_identity = Some(staging_root.identity().clone());
             operation.staging_path = Some(staging_path.clone());
-            registry_store.save(&registry_lock, &mut registry)
+            registry_store.save_returning_incarnations(&registry_lock, &mut registry)
         })();
-        if let Err(error) = prepared_save {
-            record_pre_worktree_bypass(
-                &name,
-                "delete_empty_pre_worktree_staging_setup_rollback",
-                staging_reserved.path(),
-            );
-            let staging_reserved_name = staging_reserved
-                .path()
-                .file_name()
-                .context("staging reservation has no final name")?
-                .to_os_string();
-            let staging_reserved_identity = staging_reserved.identity().clone();
-            drop(staging_root);
-            drop(staging_reserved);
-            remove_empty_direct_child_directory_under_lock(
-                &root,
-                &registry_store.state_root,
-                &registry_lock.lock,
-                &staging_reserved_name,
-                &staging_reserved_identity,
-            )?;
-            record_pre_worktree_bypass(
-                &name,
-                "delete_empty_pre_worktree_reservation_setup_rollback",
-                reserved.path(),
-            );
-            let reserved_identity = reserved.identity().clone();
-            drop(reserved);
-            let cleanup = remove_empty_direct_child_directory_under_lock(
-                &root,
-                &registry_store.state_root,
-                &registry_lock.lock,
-                &name,
-                &reserved_identity,
-            );
-            cleanup.context("failed to clean reserved directory after registry save failure")?;
-            return Err(error);
-        }
-
-        let branch_oid = match (|| -> Result<Oid> {
-            let active_incarnation = registry_store.active_incarnation(&registry_lock, &name)?;
-            let unique_reflog_token = format!(
-                "mars-branch-incarnation:{}:{}",
-                active_incarnation.generation, active_incarnation.nonce
-            );
-            let (branch, created_by_mars) = ensure_branch_for_creation(
-                &repo,
-                &branch_name,
-                &commit,
-                creation_policy,
-                Some(&unique_reflog_token),
-            )?;
-            let branch_oid = branch
-                .get()
-                .target()
-                .with_context(|| format!("local branch '{branch_name}' has no direct target"))?;
-            let preexisting_oid = registry
-                .operations
-                .get(&name)
-                .and_then(|operation| operation.branch_preexisting_oid.as_deref())
-                .map(Oid::from_str)
-                .transpose()
-                .context("create operation has malformed pre-existing branch OID")?;
-            match (created_by_mars, preexisting_oid) {
-                (true, None) if branch_oid == commit.id() => {}
-                (true, None) => {
-                    bail!("newly created branch changed before ownership was persisted")
-                }
-                (true, Some(_)) => {
-                    bail!("a pre-existing branch disappeared during worktree creation")
-                }
-                (false, Some(expected)) if branch_oid == expected => {}
-                (false, Some(_)) => {
-                    bail!("pre-existing branch changed before worktree creation")
-                }
-                (false, None) => {
-                    bail!("branch appeared concurrently before worktree creation")
-                }
-            }
-            if created_by_mars {
-                let _branch_guard = lock_branch_reference(&repo, &branch_name)?;
-                let current_oid = local_branch_oid(&repo, &branch_name)?
-                    .with_context(|| format!("newly created branch '{branch_name}' disappeared"))?;
-                if current_oid != branch_oid {
-                    bail!(
-                        "newly created branch '{branch_name}' changed before ownership proof was captured"
-                    );
-                }
-                // Verify the exact unique creation reflog entry written atomically by
-                // `ensure_branch_for_creation` is still the latest entry under the
-                // held branch lock BEFORE accepting the loose-ref filesystem stamp.
-                let (stamp, reflog_entry) = match capture_branch_creation_reflog_entry_for_token(
-                    &repo,
-                    &branch_name,
-                    branch_oid,
-                    &unique_reflog_token,
-                )? {
-                    Some(entry) => (
-                        capture_loose_branch_ref_stamp(&repo, &branch_name)?,
-                        Some(entry),
-                    ),
-                    None => (None, None),
-                };
-                let operation = registry.operations.get_mut(&name).context(
-                    "create operation disappeared before branch ownership was persisted",
-                )?;
-                operation.branch_ownership = ManagedBranchOwnership::CreatedByMars;
-                operation.owned_branch_oid = Some(branch_oid.to_string());
-                operation.created_branch_ref_stamp = stamp;
-                operation.created_branch_reflog_first_line = reflog_entry;
-                registry_store.save(&registry_lock, &mut registry)?;
-            } else {
-                let operation = registry.operations.get_mut(&name).context(
-                    "create operation disappeared before branch ownership was persisted",
-                )?;
-                operation.branch_ownership = ManagedBranchOwnership::Preexisting;
-                operation.owned_branch_oid = None;
-                operation.created_branch_ref_stamp = None;
-                operation.created_branch_reflog_first_line = None;
-                registry_store.save(&registry_lock, &mut registry)?;
-            }
-            drop(branch);
-            Ok(branch_oid)
-        })() {
-            Ok(branch_oid) => branch_oid,
+        let prepared_incarnations = match prepared_save {
+            Ok(incarnations) => incarnations,
             Err(error) => {
+                record_pre_worktree_bypass(
+                    &name,
+                    "delete_empty_pre_worktree_staging_setup_rollback",
+                    staging_reserved.path(),
+                );
+                let staging_reserved_name = staging_reserved
+                    .path()
+                    .file_name()
+                    .context("staging reservation has no final name")?
+                    .to_os_string();
+                let staging_reserved_identity = staging_reserved.identity().clone();
                 drop(staging_root);
                 drop(staging_reserved);
-                drop(reserved);
-                return recover_failed_create(
-                    &repo,
-                    &registry_store,
-                    &registry_lock,
-                    &mut registry,
-                    cleanliness,
-                    error,
+                remove_empty_direct_child_directory_under_lock(
+                    &root,
+                    &registry_store.state_root,
+                    &registry_lock.lock,
+                    &staging_reserved_name,
+                    &staging_reserved_identity,
+                )?;
+                record_pre_worktree_bypass(
+                    &name,
+                    "delete_empty_pre_worktree_reservation_setup_rollback",
+                    reserved.path(),
                 );
+                let reserved_identity = reserved.identity().clone();
+                drop(reserved);
+                let cleanup = remove_empty_direct_child_directory_under_lock(
+                    &root,
+                    &registry_store.state_root,
+                    &registry_lock.lock,
+                    &name,
+                    &reserved_identity,
+                );
+                cleanup
+                    .context("failed to clean reserved directory after registry save failure")?;
+                return Err(error);
             }
         };
-        registry = registry_store.load(&registry_lock)?;
+
+        let (branch_oid, saved_incarnations) =
+            match (|| -> Result<(Oid, BTreeMap<String, ManagedIncarnation>)> {
+                let active_incarnation = prepared_incarnations
+                    .get(&name)
+                    .filter(|incarnation| incarnation.active)
+                    .cloned()
+                    .with_context(|| {
+                        format!("managed worktree '{name}' has no active signed incarnation")
+                    })?;
+                let unique_reflog_token = format!(
+                    "mars-branch-incarnation:{}:{}",
+                    active_incarnation.generation, active_incarnation.nonce
+                );
+                let (branch, created_by_mars) = ensure_branch_for_creation(
+                    &repo,
+                    &branch_name,
+                    &commit,
+                    creation_policy,
+                    Some(&unique_reflog_token),
+                )?;
+                let branch_oid = branch.get().target().with_context(|| {
+                    format!("local branch '{branch_name}' has no direct target")
+                })?;
+                let preexisting_oid = registry
+                    .operations
+                    .get(&name)
+                    .and_then(|operation| operation.branch_preexisting_oid.as_deref())
+                    .map(Oid::from_str)
+                    .transpose()
+                    .context("create operation has malformed pre-existing branch OID")?;
+                match (created_by_mars, preexisting_oid) {
+                    (true, None) if branch_oid == commit.id() => {}
+                    (true, None) => {
+                        bail!("newly created branch changed before ownership was persisted")
+                    }
+                    (true, Some(_)) => {
+                        bail!("a pre-existing branch disappeared during worktree creation")
+                    }
+                    (false, Some(expected)) if branch_oid == expected => {}
+                    (false, Some(_)) => {
+                        bail!("pre-existing branch changed before worktree creation")
+                    }
+                    (false, None) => {
+                        bail!("branch appeared concurrently before worktree creation")
+                    }
+                }
+                let saved_incarnations = if created_by_mars {
+                    let _branch_guard = lock_branch_reference(&repo, &branch_name)?;
+                    let current_oid =
+                        local_branch_oid(&repo, &branch_name)?.with_context(|| {
+                            format!("newly created branch '{branch_name}' disappeared")
+                        })?;
+                    if current_oid != branch_oid {
+                        bail!(
+                        "newly created branch '{branch_name}' changed before ownership proof was captured"
+                    );
+                    }
+                    // Verify the exact unique creation reflog entry written atomically by
+                    // `ensure_branch_for_creation` is still the latest entry under the
+                    // held branch lock BEFORE accepting the loose-ref filesystem stamp.
+                    let (stamp, reflog_entry) =
+                        match capture_branch_creation_reflog_entry_for_token(
+                            &repo,
+                            &branch_name,
+                            branch_oid,
+                            &unique_reflog_token,
+                        )? {
+                            Some(entry) => (
+                                capture_loose_branch_ref_stamp(&repo, &branch_name)?,
+                                Some(entry),
+                            ),
+                            None => (None, None),
+                        };
+                    let operation = registry.operations.get_mut(&name).context(
+                        "create operation disappeared before branch ownership was persisted",
+                    )?;
+                    operation.branch_ownership = ManagedBranchOwnership::CreatedByMars;
+                    operation.owned_branch_oid = Some(branch_oid.to_string());
+                    operation.created_branch_ref_stamp = stamp;
+                    operation.created_branch_reflog_first_line = reflog_entry;
+                    registry_store.save_returning_incarnations(&registry_lock, &mut registry)?
+                } else {
+                    let operation = registry.operations.get_mut(&name).context(
+                        "create operation disappeared before branch ownership was persisted",
+                    )?;
+                    operation.branch_ownership = ManagedBranchOwnership::Preexisting;
+                    operation.owned_branch_oid = None;
+                    operation.created_branch_ref_stamp = None;
+                    operation.created_branch_reflog_first_line = None;
+                    registry_store.save_returning_incarnations(&registry_lock, &mut registry)?
+                };
+                drop(branch);
+                Ok((branch_oid, saved_incarnations))
+            })() {
+                Ok(result) => result,
+                Err(error) => {
+                    drop(staging_root);
+                    drop(staging_reserved);
+                    drop(reserved);
+                    return recover_failed_create(
+                        &repo,
+                        &registry_store,
+                        &registry_lock,
+                        &mut registry,
+                        cleanliness,
+                        error,
+                    );
+                }
+            };
         let prepared_operation = match registry.operations.get(&name).cloned() {
             Some(operation) => operation,
             None => {
@@ -3591,7 +3605,12 @@ impl WorktreeManager {
                 anyhow::anyhow!("prepared create '{name}' left the prepared phase before checkout"),
             );
         }
-        let prepared_incarnation = match registry_store.active_incarnation(&registry_lock, &name) {
+        let prepared_incarnation = match saved_incarnations
+            .get(&name)
+            .filter(|incarnation| incarnation.active)
+            .cloned()
+            .with_context(|| format!("managed worktree '{name}' has no active signed incarnation"))
+        {
             Ok(incarnation) => incarnation,
             Err(error) => {
                 drop(staging_root);
@@ -3607,23 +3626,24 @@ impl WorktreeManager {
                 );
             }
         };
-        let create_lease =
-            match registry_store.try_acquire_worktree_create_lease(&registry_lock, &name) {
-                Ok(lease) => lease,
-                Err(error) => {
-                    drop(staging_root);
-                    drop(staging_reserved);
-                    drop(reserved);
-                    return recover_failed_create(
-                        &repo,
-                        &registry_store,
-                        &registry_lock,
-                        &mut registry,
-                        cleanliness,
-                        error,
-                    );
-                }
-            };
+        let create_lease = match registry_store
+            .try_acquire_worktree_create_lease_for_incarnation(&name, &prepared_incarnation)
+        {
+            Ok(lease) => lease,
+            Err(error) => {
+                drop(staging_root);
+                drop(staging_reserved);
+                drop(reserved);
+                return recover_failed_create(
+                    &repo,
+                    &registry_store,
+                    &registry_lock,
+                    &mut registry,
+                    cleanliness,
+                    error,
+                );
+            }
+        };
         if create_lease.name != name
             || create_lease.incarnation_generation != prepared_incarnation.generation
             || create_lease.incarnation_nonce != prepared_incarnation.nonce
@@ -3656,23 +3676,16 @@ impl WorktreeManager {
                 cleanliness.require_clean_for_repository(&registry_store.repository)?;
                 self.materialize_snapshot_worktree(&staging_path, snapshot, Some(&branch_name))?;
             } else {
-                let branch = repo
-                    .find_branch(&branch_name, BranchType::Local)
-                    .with_context(|| {
-                        format!(
-                            "failed to reopen local branch '{branch_name}' for worktree creation"
-                        )
-                    })?;
-                let reference = branch.into_reference();
-                let mut add_options = WorktreeAddOptions::new();
-                add_options.reference(Some(&reference)).lock(true);
-                repo.worktree(&name, &staging_path, Some(&add_options))
-                    .with_context(|| {
-                        format!(
-                            "failed to create worktree '{name}' at {}",
-                            staging_path.display()
-                        )
-                    })?;
+                let _backend = materialize::materialize_staged_worktree(
+                    &repo,
+                    &root,
+                    &name,
+                    &branch_name,
+                    branch_oid,
+                    &staging_path,
+                    use_relative_paths,
+                    materialize::configured_materialization_mode(),
+                )?;
             }
             ensure_creation_worktree_locked(&repo, &name)?;
             reserved.verify(&root)?;
@@ -4173,9 +4186,17 @@ impl WorktreeManager {
         match registry
             .operations
             .get(&name)
-            .map(|operation| operation.kind)
+            .map(|operation| (operation.kind, operation.phase))
         {
-            Some(ManagedWorktreeOperationKind::Remove) => {
+            Some((ManagedWorktreeOperationKind::Remove, phase)) => {
+                if remove_phase_supports_off_lock_deletion(phase) {
+                    match registry_store.admit_remove_recovery(&registry_lock, &name)? {
+                        RemoveRecoveryAdmission::Busy => bail!(
+                            "managed worktree '{name}' has an in-progress remove operation; refusing concurrent removal"
+                        ),
+                        RemoveRecoveryAdmission::Admitted(lease) => drop(lease),
+                    }
+                }
                 let operation = registry.operations.get_mut(&name).with_context(|| {
                     format!("managed worktree operation '{name}' disappeared before removal update")
                 })?;
@@ -4215,7 +4236,7 @@ impl WorktreeManager {
                 operation.removal_safety = Some(ManagedRemovalSafety::Explicit);
                 registry_store.save(&registry_lock, &mut registry)?;
             }
-            Some(ManagedWorktreeOperationKind::Create) => {
+            Some((ManagedWorktreeOperationKind::Create, _)) => {
                 match registry_store.admit_create_recovery(&registry_lock, &name)? {
                     CreateRecoveryAdmission::Busy => bail!(
                         "managed worktree '{name}' has an in-progress create operation; refusing removal"
@@ -4273,7 +4294,7 @@ impl WorktreeManager {
                 delete_branch,
             )?,
         };
-        let _removal_lease = registry_store
+        let removal_lease = registry_store
             .try_acquire_worktree_removal_lease(&registry_lock, &name)
             .with_context(|| {
                 format!(
@@ -4297,55 +4318,55 @@ impl WorktreeManager {
             &binding.name,
             &binding.metadata_dir_identity,
         );
-        registry.operations.insert(
-            name.clone(),
-            ManagedWorktreeOperation {
-                kind: ManagedWorktreeOperationKind::Remove,
-                relative_paths: false,
-                phase: ManagedWorktreeOperationPhase::RemovePrepared,
-                name: name.clone(),
-                root: binding.root.clone(),
-                root_identity: binding.root_identity.clone(),
-                path: binding.path.clone(),
-                prepared_path_identity: Some(binding.path_identity.clone()),
-                staging_root: None,
-                staging_root_identity: None,
-                staging_path: None,
-                staged_path_identity: None,
-                staged_metadata: None,
-                branch: binding.branch.clone(),
-                base_oid: binding.base_oid.clone(),
-                branch_preexisting_oid: None,
-                branch_ownership: if binding.branch_created_by_mars {
-                    ManagedBranchOwnership::CreatedByMars
-                } else {
-                    ManagedBranchOwnership::Preexisting
-                },
-                owned_branch_oid: binding
-                    .branch_created_by_mars
-                    .then(|| binding.created_branch_oid.clone()),
-                created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
-                created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
-                binding: Some(binding.clone()),
-                delete_branch,
-                force,
-                expected_branch_oid: Some(expected_branch_oid.to_string()),
-                gc_dirtiness_checksum: None,
-                removal_safety: Some(ManagedRemovalSafety::Explicit),
-                worktree_quarantine_path: Some(worktree_quarantine_path),
-                worktree_quarantine_identity: None,
-                metadata_quarantine_path: Some(metadata_quarantine_path),
-                metadata_quarantine_identity: None,
+        let operation = ManagedWorktreeOperation {
+            kind: ManagedWorktreeOperationKind::Remove,
+            relative_paths: false,
+            phase: ManagedWorktreeOperationPhase::RemovePrepared,
+            name: name.clone(),
+            root: binding.root.clone(),
+            root_identity: binding.root_identity.clone(),
+            path: binding.path.clone(),
+            prepared_path_identity: Some(binding.path_identity.clone()),
+            staging_root: None,
+            staging_root_identity: None,
+            staging_path: None,
+            staged_path_identity: None,
+            staged_metadata: None,
+            branch: binding.branch.clone(),
+            base_oid: binding.base_oid.clone(),
+            branch_preexisting_oid: None,
+            branch_ownership: if binding.branch_created_by_mars {
+                ManagedBranchOwnership::CreatedByMars
+            } else {
+                ManagedBranchOwnership::Preexisting
             },
-        );
+            owned_branch_oid: binding
+                .branch_created_by_mars
+                .then(|| binding.created_branch_oid.clone()),
+            created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+            created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
+            binding: Some(binding.clone()),
+            delete_branch,
+            force,
+            expected_branch_oid: Some(expected_branch_oid.to_string()),
+            gc_dirtiness_checksum: None,
+            removal_safety: Some(ManagedRemovalSafety::Explicit),
+            worktree_quarantine_path: Some(worktree_quarantine_path),
+            worktree_quarantine_identity: None,
+            metadata_quarantine_path: Some(metadata_quarantine_path),
+            metadata_quarantine_identity: None,
+        };
+        registry.operations.insert(name.clone(), operation.clone());
         registry_store.save(&registry_lock, &mut registry)?;
-        recover_pending_operations_with_held_removal_lease(
+        execute_owned_explicit_remove(
             &repo,
             &registry_store,
-            &registry_lock,
-            &mut registry,
-            Some(&_removal_lease),
+            registry_lock,
+            registry,
+            operation,
+            &removal_lease,
         )?;
+        drop(removal_lease);
 
         Ok(WorktreeRecord {
             name,
@@ -4394,24 +4415,58 @@ impl WorktreeManager {
     pub fn list_managed_verified(&self) -> Result<Vec<WorktreeRecord>> {
         let repo = self.open_repository()?;
         let registry_store = ManagedWorktreeRegistryStore::open(&repo)?;
-        let registry_lock = registry_store.lock()?;
-        let registry = registry_store.load(&registry_lock)?;
-        let mut records = Vec::with_capacity(registry.records.len());
-        for binding in registry.records.values() {
-            if registry.operations.contains_key(&binding.name) {
-                continue;
+        let candidates = {
+            let registry_lock = registry_store.lock()?;
+            let (registry, incarnations) = registry_store.load_with_incarnations(&registry_lock)?;
+            let mut candidates = Vec::with_capacity(registry.records.len());
+            for binding in registry.records.values() {
+                if registry.operations.contains_key(&binding.name) {
+                    continue;
+                }
+                if binding.creation_lock_pending {
+                    let incarnation = incarnations
+                        .get(&binding.name)
+                        .filter(|incarnation| incarnation.active)
+                        .with_context(|| {
+                            format!(
+                                "managed worktree '{}' has no active signed incarnation",
+                                binding.name
+                            )
+                        })?;
+                    match registry_store
+                        .admit_create_recovery_for_incarnation(&binding.name, incarnation)?
+                    {
+                        CreateRecoveryAdmission::Busy => continue,
+                        CreateRecoveryAdmission::Admitted(lease) => drop(lease),
+                    }
+                }
+                candidates.push(binding.clone());
             }
-            if binding.creation_lock_pending {
-                match registry_store.admit_create_recovery(&registry_lock, &binding.name)? {
-                    CreateRecoveryAdmission::Busy => continue,
-                    CreateRecoveryAdmission::Admitted(lease) => drop(lease),
+            candidates
+        };
+
+        let mut records = Vec::with_capacity(candidates.len());
+        let mut failed = Vec::new();
+        for binding in candidates {
+            match verified_worktree_record(&repo, &registry_store.repository, &binding) {
+                Ok(record) => records.push(record),
+                Err(error) => failed.push((binding, error)),
+            }
+        }
+        if !failed.is_empty() {
+            let registry_lock = registry_store.lock()?;
+            let current = registry_store.load(&registry_lock)?;
+            drop(registry_lock);
+            for (binding, error) in failed {
+                // If the binding is still active and unchanged with no pending
+                // lifecycle operation, fail closed so on-disk tampering or
+                // missing paths are never silently skipped.
+                if current.records.get(&binding.name) == Some(&binding)
+                    && !current.operations.contains_key(&binding.name)
+                {
+                    return Err(error);
                 }
             }
-            records.push(verified_worktree_record(
-                &repo,
-                &registry_store.repository,
-                binding,
-            )?);
         }
         records.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(records)
@@ -6344,6 +6399,11 @@ pub use base_snapshot::{
     detect_primary_snapshot_divergence, ensure_primary_snapshot_undiverged,
     PrimaryBaseSnapshotOptions, PrimaryBaseSnapshotRecord, PrimarySnapshotDivergence,
     SnapshotFileFingerprint,
+};
+pub mod materialize;
+pub use materialize::{
+    worktree_materialization_telemetry_snapshot, WorktreeMaterializationBackend,
+    WorktreeMaterializationMode, WorktreeMaterializationTelemetrySnapshot,
 };
 
 mod relative_links;

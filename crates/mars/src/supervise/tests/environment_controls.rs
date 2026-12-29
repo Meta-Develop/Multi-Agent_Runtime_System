@@ -799,7 +799,7 @@ fn concurrency_policy_auto_is_independent_of_cpu_parallelism() {
     );
     assert_eq!(
         SupervisorConcurrencyPolicy::Auto.resolve(capacity),
-        4,
+        8,
         "network-bound auto admission must not silently equal CPU parallelism"
     );
     assert_eq!(
@@ -814,7 +814,7 @@ fn concurrency_policy_auto_is_independent_of_cpu_parallelism() {
 fn concurrency_policy_auto_uses_conservative_network_default() {
     assert_eq!(
         SupervisorConcurrencyPolicy::Auto.resolve(HostProcessCapacity::measured()),
-        4,
+        8,
         "supervise admission must remain independent of containment CPU slots"
     );
 }

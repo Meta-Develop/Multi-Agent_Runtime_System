@@ -201,15 +201,18 @@ success probes run outside the timed loops. The groups measure:
   together, and an overlapping ownership handoff that completes two successful
   claim/release cycles.
 - `claim_concurrency_disjoint`: successful disjoint claim/release throughput at
-  bounded thread counts of 1, 4, and 8.
+  bounded thread counts of 1, 4, 8, 16, and 32 (1, 4, and 8 in `--test` smoke
+  mode), reporting per-class `KernelStateLock` wait/hold latency telemetry.
 - `repository_queries`: public small-repository inventory scan, semantic scan,
   and semantic risk query over a precomputed map.
 - `worktree_lifecycle_s`: Git-native managed-worktree
   `create` → `list_managed_verified` → `remove(force=true)` on the small (S,
-  four tracked files) fixture at concurrency 1 and 4 with disjoint `agent_id`s.
-  `cargo bench` also attempts concurrency 8; Criterion `--test` /
-  `cargo test --bench` skip that 8-way stampede. Public
-  `WorktreeManager::create` already derives cleanliness on a clean repository.
+  four tracked files) fixture at concurrency 1, 4, 8, 16, and 32 with disjoint
+  `agent_id`s (`cargo bench` measures 1/4/8/16/32; Criterion `--test` /
+  `cargo test --bench` probe 1 and 4 only). Public `WorktreeManager::create`
+  derives cleanliness on a clean repository and reports per-cell
+  `KernelStateLock` wait/hold latency histograms plus worktree materialization
+  backend counters.
 - `merge_preview`: claim plus a committed single-path worktree diff, then
   `preview_merge_apply_with_evidence` with validation off, concurrency 1, on
   S and medium (M, 128 tracked ~1 KiB files) fixtures.
@@ -233,14 +236,82 @@ confidence bound is not an operation-latency percentile and is not used as
 p95/p99. Those host numbers document one local run; they are not universal CI
 timing thresholds. Success and failure counts are printed on stderr for
 envelope cells (including warmup). Optional post-hoc `.git/mars` byte totals
-may be printed after lifecycle probes. Lock wait/hold time is UNAVAILABLE (no
-public `KernelStateLock` hooks). Each run prints OS, architecture,
-`rustc --version`, and a best-effort filesystem identity; keep those host
-results distinct. Linux `ntfs3` profile sweeps, a standalone
-`classify_semantic_conflicts` microbench, and Continuity-scale commits/sec
-remain out of scope.
+may be printed after lifecycle probes. Lock wait/hold latencies are collected
+via lock-free 16-bucket atomic histograms in `KernelStateLock`
+(`kernel_lock_telemetry_snapshot()`), classified by lock family
+(`managed_worktrees`, `claims`, `snapshot_metadata`, `bounded_status`,
+`worktree_lease`, `other`, and `total`) and printed on stderr per cell. Each
+run prints OS, architecture, `rustc --version`, and a best-effort filesystem
+identity; keep those host results distinct. Linux `ntfs3` profile sweeps, a
+standalone `classify_semantic_conflicts` microbench, and Continuity-scale
+commits/sec remain out of scope.
 
-**Measured host baseline (2026-09-22):** `cargo bench --locked --bench coordination`
+#### Managed-worktree concurrency architecture & calibrated envelope (Issue #1282)
+
+To eliminate coarse `managed_worktrees.lock` serialization bottlenecks under
+high-fanout agent workloads while preserving primary-worktree isolation,
+authenticated state integrity, and crash-safe quarantine recovery:
+
+- **Two-phase `create` and `remove` with per-incarnation leases:**
+  - `create` persists `CreateIntent` / `CreatePrepared` and acquires the
+    per-incarnation `ManagedWorktreeCreateLease` under a brief global lock,
+    runs worktree materialization and cleanliness checks off-lock, and
+    re-acquires the global lock only for authenticated state publication.
+    Redundant back-to-back primary cleanliness scans and repeated snapshot
+    re-opens inside Phase 1 are eliminated.
+  - Explicit `remove(force=true)` atomically quarantines the worktree and Git
+    metadata directories (`renameat`) under a brief global lock while holding
+    the per-incarnation `ManagedWorktreeRemovalLease`, releases
+    `managed_worktrees.lock`, performs recursive tree deletion of both
+    quarantined directories and optional transactional branch deletion
+    off-lock, and commits final record/operation retirement in a single brief
+    Phase 2 lock acquisition. Recovery skips busy off-lock removals for
+    unrelated lanes while failing closed on duplicate same-lane removal; a
+    crash during off-lock deletion drops the OS lease and resumes idempotently
+    from `MetadataQuarantined`.
+  - `list_managed_verified` snapshots candidate bindings under a brief global
+    lock and runs per-worktree Git/filesystem verification off-lock, re-checking
+    under a brief lock on any verification error so concurrent peer removals
+    do not spuriously fail while genuine tampering or missing paths still fail
+    closed.
+- **Narrower authenticated-snapshot & `SyncStore` lock paths:**
+  - `AuthenticatedSnapshotStore::try_open_initialized` collapses the prior
+    `initialized()` + `open_instance()` double root-lock pass into one pass,
+    skips redundant post-open root-inventory re-verification when no crash
+    recovery write occurred, and validates historical journal envelope headers
+    without cloning/deserializing full historical state snapshots while still
+    fully validating the active terminal snapshot and HMAC chain.
+  - `KernelStateLock` uses bounded exponential retry backoff (200 us up to
+    10 ms, clipped to the remaining deadline) and lock-free atomic wait/hold
+    latency histograms.
+- **CoW/reflink cached-base worktree materialization with portable fallback:**
+  - Controlled by `MARS_WORKTREE_MATERIALIZATION_MODE` (`auto`, `reflink`, or
+    `portable`; default `auto`). For plain regular-file trees without symlinks,
+    submodules, CRLF conversion, or `.gitattributes`, MARS populates an
+    immutable base cache under `<worktree_root>/.mars-base-cache/<tree_oid>/`
+    exclusively from Git's ODB (never reading or mutating the primary checkout,
+    bounded to 4 cached trees), clones files with strict no-follow semantics
+    (`FICLONE` on Linux btrfs/xfs/bcachefs, `clonefile(CLONE_NOFOLLOW)` on
+    macOS APFS), and builds a stat-populated Git index so `git status`,
+    `git diff`, and patch/commit recapture behave identically to `git worktree`.
+  - Unsupported filesystems (e.g., ext4/tmpfs) fall back transparently to
+    portable libgit2 checkout and cache the non-reflink device ID to avoid
+    re-probing.
+- **Calibrated `auto` concurrency ceiling:**
+  - `SupervisorConcurrencyPolicy::Auto` now defaults to
+    `DEFAULT_AUTO_CONCURRENCY_CEILING = 8` (raised from 4) while remaining
+    independent of raw CPU core count and still composed downstream with
+    `provider_inflight_limit`, measured host RAM/FD/disk guardrails
+    (`HostProcessCapacity::supervisor_resources`), and the swarm-health circuit
+    breaker.
+- **Target & verified concurrency envelope:**
+  - Deterministic concurrency stress tests verify 8, 16, and 32 concurrent
+    disjoint managed-worktree lifecycles (`create` -> `list_managed_verified`
+    -> `remove(force=true, delete_branch=true)`) with zero lock timeouts, plus
+    fault-injection recovery tests for simulated crashes between Phase 1
+    reservation and Phase 2 activation and during off-lock removal.
+
+**Historical pre-#1282 measured host baseline (2026-09-22):** `cargo bench --locked --bench coordination`
 on Linux x86_64, `rustc 1.94.1 (e408947bf 2026-03-25)`, ext4 tempfile fixtures,
 inside a delegated systemd user manager (`systemd-run --user --scope -p
 Delegate=yes`). Native Windows cannot open these production APIs (verified
@@ -299,11 +370,9 @@ small):
 - Linux `ntfs3` filesystem-profile sweeps;
 - a standalone crate-private `classify_semantic_conflicts` microbench;
 - Continuity or any custom VCS;
-- KernelStateLock wait/hold instrumentation;
 - paid-provider benches;
 - brittle universal CI timing thresholds. OS/filesystem identity stays
-  attached to the local Criterion report instead;
-- 8-way managed-worktree lifecycle as a supported cell on this host.
+  attached to the local Criterion report instead.
 
 ### Provisional model-mix evaluation fixtures
 

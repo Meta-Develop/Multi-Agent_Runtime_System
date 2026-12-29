@@ -334,6 +334,73 @@ where
                 );
             }
         };
+        Self::open_with_store_lock(authenticator, store_root, store_lock, logical_id)
+    }
+
+    /// Opens an already-initialized logical store in a single root-lock pass,
+    /// returning `Ok(None)` when the namespace or signed locator does not exist
+    /// yet. This avoids acquiring `ROOT_LOCK_NAME` and verifying the root
+    /// inventory twice on the `initialized()` + `open_instance()` fast path.
+    pub(crate) fn try_open_initialized(
+        authenticator: RepositoryAuthenticator,
+        logical_id: &str,
+    ) -> Result<Option<Self>> {
+        validate_logical_id::<S>(logical_id)?;
+        if !authenticator
+            .state_root()
+            .direct_child_exists(S::ROOT_NAME)?
+        {
+            return Ok(None);
+        }
+        let store_root = AuthenticatedStateJournal::<S>::existing_root(&authenticator)?;
+        let store_lock = BoundStateLock::try_acquire_optional_existing_exclusive(
+            &store_root,
+            &snapshot_lock_name(logical_id),
+        )
+        .context("authenticated snapshot store is active elsewhere or incomplete")?;
+        let Some(store_lock) = store_lock else {
+            let root_lock = BoundStateLock::acquire(&store_root, S::ROOT_LOCK_NAME)?;
+            scavenge_snapshot_metadata_temps::<S>(&store_root, logical_id)?;
+            if store_root.direct_child_exists(snapshot_locator_name(logical_id))? {
+                let _ = read_locator::<S>(&authenticator, &store_root, logical_id)?;
+                bail!(
+                    "initialized authenticated snapshot namespace '{logical_id}' is missing its stable store lock"
+                );
+            }
+            if store_root.direct_child_exists(snapshot_init_name(logical_id))? {
+                let _ = read_init_intent::<S>(&authenticator, &store_root, logical_id)?;
+            }
+            verify_root_inventory::<S>(&authenticator, &store_root, &root_lock)?;
+            root_lock.verify(&store_root)?;
+            return Ok(None);
+        };
+        let root_lock = BoundStateLock::acquire(&store_root, S::ROOT_LOCK_NAME)?;
+        scavenge_snapshot_metadata_temps::<S>(&store_root, logical_id)?;
+        if !store_root.direct_child_exists(snapshot_locator_name(logical_id))? {
+            if store_root.direct_child_exists(snapshot_init_name(logical_id))? {
+                let _ = read_init_intent::<S>(&authenticator, &store_root, logical_id)?;
+            }
+            verify_root_inventory::<S>(&authenticator, &store_root, &root_lock)?;
+            root_lock.verify(&store_root)?;
+            return Ok(None);
+        }
+        root_lock.verify(&store_root)?;
+        let store = Self::open_with_acquired_locks(
+            authenticator,
+            store_root,
+            store_lock,
+            root_lock,
+            logical_id,
+        )?;
+        Ok(Some(store))
+    }
+
+    fn open_with_store_lock(
+        authenticator: RepositoryAuthenticator,
+        store_root: SafeRoot,
+        store_lock: BoundStateLock,
+        logical_id: &str,
+    ) -> Result<Self> {
         let root_lock = BoundStateLock::acquire(&store_root, S::ROOT_LOCK_NAME)?;
         scavenge_snapshot_metadata_temps::<S>(&store_root, logical_id)?;
         if !store_root.direct_child_exists(snapshot_locator_name(logical_id))? {
@@ -342,6 +409,16 @@ where
             );
         }
         root_lock.verify(&store_root)?;
+        Self::open_with_acquired_locks(authenticator, store_root, store_lock, root_lock, logical_id)
+    }
+
+    fn open_with_acquired_locks(
+        authenticator: RepositoryAuthenticator,
+        store_root: SafeRoot,
+        store_lock: BoundStateLock,
+        root_lock: BoundStateLock,
+        logical_id: &str,
+    ) -> Result<Self> {
         let mut locator = read_locator::<S>(&authenticator, &store_root, logical_id)?;
         let authenticator = recover_rollover::<S, T>(
             authenticator,
@@ -362,16 +439,22 @@ where
         let authenticator = verify_retained_instances::<S, T>(authenticator, &locator)?;
         let journal =
             AuthenticatedStateJournal::<S>::open(authenticator, &locator.active_identity)?;
-        let store = Self::from_journal(
+        let (store, recovered_locator) = Self::from_journal(
             journal,
             store_root,
             store_lock,
             logical_id.to_string(),
             &mut locator,
         )?;
-        let root_lock = BoundStateLock::acquire(&store.store_root, S::ROOT_LOCK_NAME)?;
-        scavenge_snapshot_metadata_temps::<S>(&store.store_root, logical_id)?;
-        verify_root_inventory::<S>(store.journal.authenticator(), &store.store_root, &root_lock)?;
+        if recovered_locator {
+            let root_lock = BoundStateLock::acquire(&store.store_root, S::ROOT_LOCK_NAME)?;
+            scavenge_snapshot_metadata_temps::<S>(&store.store_root, logical_id)?;
+            verify_root_inventory::<S>(
+                store.journal.authenticator(),
+                &store.store_root,
+                &root_lock,
+            )?;
+        }
         Ok(store)
     }
 
@@ -453,30 +536,46 @@ where
         store_lock: BoundStateLock,
         logical_id: String,
         locator: &mut SnapshotLocator,
-    ) -> Result<Self> {
+    ) -> Result<(Self, bool)> {
         if journal.identity() != &locator.active_identity {
             bail!("authenticated snapshot locator selected the wrong journal identity");
         }
+        let records = journal.records();
+        let last_index = records.len().checked_sub(1).context(
+            "initialized authenticated snapshot namespace has no durable signed generation",
+        )?;
         let mut previous_token = locator.prior_token;
         let mut current = None;
-        for record in journal.records() {
+        for (index, record) in records.iter().enumerate() {
             if record.phase != S::SNAPSHOT_PHASE || record.subject.is_some() {
                 bail!("authenticated snapshot journal contains a non-snapshot record");
             }
-            let snapshot: AuthenticatedSnapshot<T> = serde_json::from_value(record.payload.clone())
-                .context("authenticated snapshot payload is malformed")?;
             let expected_generation = locator
                 .active_start_generation
                 .checked_add(record.sequence.saturating_sub(1))
                 .context("authenticated snapshot absolute generation overflowed")?;
-            if snapshot.version != S::SNAPSHOT_FORMAT_VERSION
-                || snapshot.generation != expected_generation
-                || snapshot.token <= previous_token
-            {
-                bail!("authenticated snapshot generation or token is non-monotonic");
+            if index < last_index {
+                let (version, generation, token) = parse_snapshot_envelope_header(&record.payload)?;
+                if version != S::SNAPSHOT_FORMAT_VERSION
+                    || generation != expected_generation
+                    || token <= previous_token
+                {
+                    bail!("authenticated snapshot generation or token is non-monotonic");
+                }
+                previous_token = token;
+            } else {
+                let snapshot: AuthenticatedSnapshot<T> =
+                    serde_json::from_value(record.payload.clone())
+                        .context("authenticated snapshot payload is malformed")?;
+                if snapshot.version != S::SNAPSHOT_FORMAT_VERSION
+                    || snapshot.generation != expected_generation
+                    || snapshot.token <= previous_token
+                {
+                    bail!("authenticated snapshot generation or token is non-monotonic");
+                }
+                previous_token = snapshot.token;
+                current = Some(snapshot);
             }
-            previous_token = snapshot.token;
-            current = Some(snapshot);
         }
         let current = current.context(
             "initialized authenticated snapshot namespace has no durable signed generation",
@@ -486,6 +585,7 @@ where
             .last()
             .map(|record| record.mac.clone())
             .context("authenticated snapshot journal has no terminal MAC")?;
+        let mut recovered_locator = false;
         if current.generation == locator.generation {
             if current.token != locator.token || terminal_mac != locator.terminal_mac {
                 bail!("authenticated snapshot locator does not match its journal tail");
@@ -517,18 +617,22 @@ where
                 locator,
             )?;
             verify_root_inventory::<S>(journal.authenticator(), &store_root, &root_lock)?;
+            recovered_locator = true;
         } else {
             bail!("authenticated snapshot locator rollback exceeds the one-record crash window");
         }
-        Ok(Self {
-            journal,
-            store_root,
-            store_lock,
-            logical_id,
-            locator: locator.clone(),
-            current,
-            spec: PhantomData,
-        })
+        Ok((
+            Self {
+                journal,
+                store_root,
+                store_lock,
+                logical_id,
+                locator: locator.clone(),
+                current,
+                spec: PhantomData,
+            },
+            recovered_locator,
+        ))
     }
 
     pub(crate) fn identity(&self) -> &JournalIdentity {
@@ -2031,6 +2135,29 @@ fn decode_locator<S: SnapshotSpec>(
     Ok(locator)
 }
 
+fn parse_snapshot_envelope_header(payload: &Value) -> Result<(u32, u64, u64)> {
+    let object = payload
+        .as_object()
+        .context("authenticated snapshot payload is malformed")?;
+    if object.len() != 4 || !object.contains_key("value") {
+        bail!("authenticated snapshot payload is malformed");
+    }
+    let version = object
+        .get("version")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .context("authenticated snapshot payload is malformed")?;
+    let generation = object
+        .get("generation")
+        .and_then(Value::as_u64)
+        .context("authenticated snapshot payload is malformed")?;
+    let token = object
+        .get("token")
+        .and_then(Value::as_u64)
+        .context("authenticated snapshot payload is malformed")?;
+    Ok((version, generation, token))
+}
+
 fn verify_retained_instances<S, T>(
     mut authenticator: RepositoryAuthenticator,
     locator: &SnapshotLocator,
@@ -2051,25 +2178,37 @@ where
         if u64::try_from(journal.records().len()).unwrap_or(u64::MAX) != expected_len {
             bail!("authenticated snapshot retained journal length does not match its anchor");
         }
+        let records = journal.records();
+        let last_index = records
+            .len()
+            .checked_sub(1)
+            .context("authenticated snapshot retained journal is empty")?;
         let mut terminal_token = None;
-        for record in journal.records() {
+        for (index, record) in records.iter().enumerate() {
             if record.phase != S::SNAPSHOT_PHASE || record.subject.is_some() {
                 bail!("authenticated snapshot retained journal contains a non-snapshot record");
             }
-            let snapshot: AuthenticatedSnapshot<T> = serde_json::from_value(record.payload.clone())
-                .context("authenticated snapshot retained payload is malformed")?;
             let generation = anchor
                 .start_generation
                 .checked_add(record.sequence.saturating_sub(1))
                 .context("authenticated snapshot retained generation overflowed")?;
-            if snapshot.version != S::SNAPSHOT_FORMAT_VERSION
-                || snapshot.generation != generation
-                || snapshot.token <= previous_token
+            let (version, observed_generation, token) = if index < last_index {
+                parse_snapshot_envelope_header(&record.payload)
+                    .context("authenticated snapshot retained payload is malformed")?
+            } else {
+                let snapshot: AuthenticatedSnapshot<T> =
+                    serde_json::from_value(record.payload.clone())
+                        .context("authenticated snapshot retained payload is malformed")?;
+                (snapshot.version, snapshot.generation, snapshot.token)
+            };
+            if version != S::SNAPSHOT_FORMAT_VERSION
+                || observed_generation != generation
+                || token <= previous_token
             {
                 bail!("authenticated snapshot retained generation or token is non-monotonic");
             }
-            previous_token = snapshot.token;
-            terminal_token = Some(snapshot.token);
+            previous_token = token;
+            terminal_token = Some(token);
         }
         let terminal = journal
             .records()
@@ -2111,25 +2250,37 @@ where
         if u64::try_from(journal.records().len()).unwrap_or(u64::MAX) != expected_len {
             bail!("authenticated snapshot retained journal length does not match its anchor");
         }
+        let records = journal.records();
+        let last_index = records
+            .len()
+            .checked_sub(1)
+            .context("authenticated snapshot retained journal is empty")?;
         let mut terminal_token = None;
-        for record in journal.records() {
+        for (index, record) in records.iter().enumerate() {
             if record.phase != S::SNAPSHOT_PHASE || record.subject.is_some() {
                 bail!("authenticated snapshot retained journal contains a non-snapshot record");
             }
-            let snapshot: AuthenticatedSnapshot<T> = serde_json::from_value(record.payload.clone())
-                .context("authenticated snapshot retained payload is malformed")?;
             let generation = anchor
                 .start_generation
                 .checked_add(record.sequence.saturating_sub(1))
                 .context("authenticated snapshot retained generation overflowed")?;
-            if snapshot.version != S::SNAPSHOT_FORMAT_VERSION
-                || snapshot.generation != generation
-                || snapshot.token <= previous_token
+            let (version, observed_generation, token) = if index < last_index {
+                parse_snapshot_envelope_header(&record.payload)
+                    .context("authenticated snapshot retained payload is malformed")?
+            } else {
+                let snapshot: AuthenticatedSnapshot<T> =
+                    serde_json::from_value(record.payload.clone())
+                        .context("authenticated snapshot retained payload is malformed")?;
+                (snapshot.version, snapshot.generation, snapshot.token)
+            };
+            if version != S::SNAPSHOT_FORMAT_VERSION
+                || observed_generation != generation
+                || token <= previous_token
             {
                 bail!("authenticated snapshot retained generation or token is non-monotonic");
             }
-            previous_token = snapshot.token;
-            terminal_token = Some(snapshot.token);
+            previous_token = token;
+            terminal_token = Some(token);
         }
         let terminal = journal
             .records()
@@ -2157,26 +2308,42 @@ where
     if journal.identity() != &locator.active_identity {
         bail!("authenticated snapshot locator selected the wrong journal identity");
     }
+    let records = journal.records();
+    let last_index = records
+        .len()
+        .checked_sub(1)
+        .context("initialized authenticated snapshot namespace has no durable signed generation")?;
     let mut previous_token = locator.prior_token;
     let mut current = None;
-    for record in journal.records() {
+    for (index, record) in records.iter().enumerate() {
         if record.phase != S::SNAPSHOT_PHASE || record.subject.is_some() {
             bail!("authenticated snapshot journal contains a non-snapshot record");
         }
-        let snapshot: AuthenticatedSnapshot<T> = serde_json::from_value(record.payload.clone())
-            .context("authenticated snapshot payload is malformed")?;
         let expected_generation = locator
             .active_start_generation
             .checked_add(record.sequence.saturating_sub(1))
             .context("authenticated snapshot absolute generation overflowed")?;
-        if snapshot.version != S::SNAPSHOT_FORMAT_VERSION
-            || snapshot.generation != expected_generation
-            || snapshot.token <= previous_token
-        {
-            bail!("authenticated snapshot generation or token is non-monotonic");
+        if index < last_index {
+            let (version, generation, token) = parse_snapshot_envelope_header(&record.payload)?;
+            if version != S::SNAPSHOT_FORMAT_VERSION
+                || generation != expected_generation
+                || token <= previous_token
+            {
+                bail!("authenticated snapshot generation or token is non-monotonic");
+            }
+            previous_token = token;
+        } else {
+            let snapshot: AuthenticatedSnapshot<T> = serde_json::from_value(record.payload.clone())
+                .context("authenticated snapshot payload is malformed")?;
+            if snapshot.version != S::SNAPSHOT_FORMAT_VERSION
+                || snapshot.generation != expected_generation
+                || snapshot.token <= previous_token
+            {
+                bail!("authenticated snapshot generation or token is non-monotonic");
+            }
+            previous_token = snapshot.token;
+            current = Some(snapshot);
         }
-        previous_token = snapshot.token;
-        current = Some(snapshot);
     }
     let current = current
         .context("initialized authenticated snapshot namespace has no durable signed generation")?;

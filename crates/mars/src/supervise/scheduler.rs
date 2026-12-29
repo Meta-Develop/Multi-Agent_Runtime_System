@@ -47,11 +47,21 @@ use preclaim::{
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use quarantine_tests::exercise as exercise_quarantined_assignment_schedule;
 
+/// Calibrated default ceiling for `SupervisorConcurrencyPolicy::Auto`.
+///
+/// With narrow two-phase `managed_worktrees.lock` transactions and off-lock
+/// worktree materialization/deletion, the verified managed-worktree envelope
+/// supports >= 8 concurrent lanes without lock timeouts. Downstream admission
+/// preflight still composes this bound with `provider_inflight_limit`,
+/// measured host CPU/RAM/FD/disk guardrails (`HostProcessCapacity::supervisor_resources`),
+/// and the swarm-health circuit breaker.
+pub const DEFAULT_AUTO_CONCURRENCY_CEILING: usize = 8;
+
 /// Admission policy for concurrently runnable supervisor children.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SupervisorConcurrencyPolicy {
-    /// Use the conservative network-bound child default before quota and host-resource inputs
-    /// are composed by admission preflight.
+    /// Use the calibrated network-bound child ceiling (`DEFAULT_AUTO_CONCURRENCY_CEILING`)
+    /// before quota and host-resource inputs are composed by admission preflight.
     ///
     /// The issue #24 swarm-health circuit breaker remains the admission safety backstop: higher
     /// default fan-out never bypasses its pre-dispatch check or active-child drain behavior.
@@ -64,7 +74,14 @@ pub enum SupervisorConcurrencyPolicy {
 impl SupervisorConcurrencyPolicy {
     pub(crate) const fn resolve(self, capacity: HostProcessCapacity) -> usize {
         match self {
-            Self::Auto => capacity.supervisor_children(),
+            Self::Auto => {
+                let floor = capacity.supervisor_children();
+                if floor > DEFAULT_AUTO_CONCURRENCY_CEILING {
+                    floor
+                } else {
+                    DEFAULT_AUTO_CONCURRENCY_CEILING
+                }
+            }
             Self::Fixed(limit) => limit.get(),
         }
     }

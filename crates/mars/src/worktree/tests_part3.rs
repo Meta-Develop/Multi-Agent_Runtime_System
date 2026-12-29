@@ -145,3 +145,408 @@
         )
         .context("commit descendant")
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_registry_admission_handles_8_16_32_concurrent_threads_without_timeouts() {
+        for workers in [8_usize, 16, 32] {
+            let temp = TempDir::new().expect("tempdir");
+            let state_root =
+                SafeRoot::open_or_create(temp.path().join("state")).expect("open state root");
+            let lock_path = state_root
+                .direct_child("managed_worktrees.lock")
+                .expect("lock path");
+            let before = crate::safe_state::kernel_lock_telemetry_snapshot();
+            let barrier = Arc::new(std::sync::Barrier::new(workers));
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let barrier = Arc::clone(&barrier);
+                    let state_root_ref = &state_root;
+                    let lock_path_ref = &lock_path;
+                    handles.push(scope.spawn(move || -> Result<()> {
+                        barrier.wait();
+                        let deadline = Instant::now() + Duration::from_secs(15);
+                        let admission = managed_registry_admission_queue(state_root_ref)?;
+                        let _permit = admission.acquire(deadline, lock_path_ref)?;
+                        let remaining = managed_registry_lock_remaining(deadline)
+                            .context("admission consumed full deadline")?;
+                        let lock = KernelStateLock::acquire_direct_with_timeout(
+                            state_root_ref,
+                            "managed_worktrees.lock",
+                            remaining,
+                        )?;
+                        drop(lock);
+                        Ok(())
+                    }));
+                }
+                for handle in handles {
+                    handle
+                        .join()
+                        .expect("admission concurrency worker panicked")
+                        .unwrap_or_else(|error| {
+                            panic!("admission worker failed at concurrency {workers}: {error:#}")
+                        });
+                }
+            });
+            let delta = crate::safe_state::kernel_lock_telemetry_snapshot().delta_since(&before);
+            assert_eq!(
+                delta.managed_worktrees.timeouts, 0,
+                "zero lock timeouts allowed at concurrency {workers}"
+            );
+            assert!(delta.managed_worktrees.acquisitions >= workers as u64);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_8_16_32_materialize_worktrees_preserve_isolation_and_zero_timeouts() {
+        for workers in [8_usize, 16, 32] {
+            let temp = TempDir::new().expect("tempdir");
+            let repo_path = temp.path().join("repo");
+            let wt_root_path = temp.path().join("worktrees");
+            WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+            let repo = crate::git_repository::open(&repo_path).expect("open repo");
+            let base_oid = commit_readme(&repo).expect("initial commit");
+            let commit = repo.find_commit(base_oid).expect("find commit");
+            for idx in 0..workers {
+                repo.branch(&format!("mars/lane-{idx}"), &commit, false)
+                    .expect("create branch");
+            }
+            drop(commit);
+            drop(repo);
+
+            let wt_root = SafeRoot::open_or_create_managed(&wt_root_path).expect("worktree root");
+            let before_locks = crate::safe_state::kernel_lock_telemetry_snapshot();
+            let barrier = Arc::new(std::sync::Barrier::new(workers));
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for idx in 0..workers {
+                    let barrier = Arc::clone(&barrier);
+                    let repo_path = repo_path.clone();
+                    let wt_root_path = wt_root_path.clone();
+                    let wt_root_ref = &wt_root;
+                    handles.push(scope.spawn(move || -> Result<()> {
+                        let name = format!("lane-{idx}");
+                        let branch = format!("mars/{name}");
+                        let stage_dir = wt_root_path.join(format!("stage-{idx}"));
+                        fs::create_dir_all(&stage_dir)?;
+                        let staging_path = stage_dir.join(&name);
+                        barrier.wait();
+                        let thread_repo = crate::git_repository::open(&repo_path)?;
+                        let _backend = materialize::materialize_staged_worktree(
+                            &thread_repo,
+                            wt_root_ref,
+                            &name,
+                            &branch,
+                            base_oid,
+                            &staging_path,
+                            false,
+                            materialize::WorktreeMaterializationMode::Auto,
+                        )?;
+                        let linked = crate::git_repository::open(&staging_path)?;
+                        let statuses = linked.statuses(None)?;
+                        if !statuses.is_empty() {
+                            bail!("materialized lane '{name}' was not clean");
+                        }
+                        fs::write(
+                            staging_path.join("README.md"),
+                            format!("# Lane {idx} isolated mutation\n"),
+                        )?;
+                        let diff = linked.diff_index_to_workdir(None, None)?;
+                        if diff.deltas().len() != 1 {
+                            bail!("lane '{name}' diff recapture count mismatch");
+                        }
+                        Ok(())
+                    }));
+                }
+                for handle in handles {
+                    handle
+                        .join()
+                        .expect("materialize concurrency worker panicked")
+                        .unwrap_or_else(|error| {
+                            panic!("materialize worker failed at concurrency {workers}: {error:#}")
+                        });
+                }
+            });
+            let lock_delta =
+                crate::safe_state::kernel_lock_telemetry_snapshot().delta_since(&before_locks);
+            assert_eq!(
+                lock_delta.total.timeouts, 0,
+                "zero lock timeouts allowed during {workers}-way materialization"
+            );
+            assert_eq!(
+                fs::read_to_string(repo_path.join("README.md")).expect("primary README"),
+                "# Test\n",
+                "primary worktree must remain untouched after {workers}-way materialization"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_managed_worktree_lifecycle_8_16_32_completes_with_zero_lock_timeouts() {
+        for workers in [8_usize, 16, 32] {
+            let temp = TempDir::new().expect("tempdir");
+            let repo_path = temp.path().join("repo");
+            let worktree_root = temp.path().join("worktrees");
+            WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+            let repo = crate::git_repository::open(&repo_path).expect("open repo");
+            commit_readme(&repo).expect("initial commit");
+            drop(repo);
+
+            let before = crate::safe_state::kernel_lock_telemetry_snapshot();
+            let barrier = Arc::new(std::sync::Barrier::new(workers));
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for index in 0..workers {
+                    let barrier = Arc::clone(&barrier);
+                    let repo_path = repo_path.clone();
+                    let worktree_root = worktree_root.clone();
+                    handles.push(scope.spawn(move || -> Result<()> {
+                        let agent_id = format!("stress-{workers}-{index}");
+                        let manager = WorktreeManager::new(&repo_path);
+                        barrier.wait();
+                        let created = manager.create_for_test(WorktreeCreateOptions {
+                            agent_id: agent_id.clone(),
+                            branch: None,
+                            base: None,
+                            worktree_root: Some(worktree_root),
+                        })?;
+                        let listed = manager.list_managed_verified()?;
+                        if !listed.iter().any(|record| record.name == created.name) {
+                            bail!("created lane '{}' missing from list_managed_verified", created.name);
+                        }
+                        manager.remove(&agent_id, true, true)?;
+                        Ok(())
+                    }));
+                }
+                for handle in handles {
+                    handle
+                        .join()
+                        .expect("lifecycle stress worker panicked")
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "managed worktree lifecycle failed at concurrency {workers}: {error:#}"
+                            )
+                        });
+                }
+            });
+
+            let delta = crate::safe_state::kernel_lock_telemetry_snapshot().delta_since(&before);
+            assert_eq!(
+                delta.managed_worktrees.timeouts, 0,
+                "zero managed_worktrees.lock timeouts allowed at concurrency {workers}"
+            );
+            assert!(
+                delta.managed_worktrees.acquisitions >= (workers as u64) * 3,
+                "expected lock telemetry for {workers}-way lifecycle"
+            );
+            let final_listed = WorktreeManager::new(&repo_path)
+                .list_managed_verified()
+                .expect("final list");
+            assert!(
+                final_listed.is_empty(),
+                "all {workers} stress lanes must be retired cleanly"
+            );
+            let final_pending = WorktreeManager::new(&repo_path)
+                .pending_operations()
+                .expect("final pending ops");
+            assert!(
+                final_pending.is_empty(),
+                "no pending operations may remain after {workers}-way stress"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn simulated_crash_between_phase1_reservation_and_phase2_activation_recovers_cleanly() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+
+        // Abort inside the off-lock checkout gap right after Phase 1 persisted
+        // `CreatePrepared` and dropped `managed_worktrees.lock`, simulating a
+        // crash before Phase 2 activation.
+        let repo_path_crash = repo_path.clone();
+        let worktree_root_crash = worktree_root.clone();
+        let crash_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            set_create_checkout_gap_hook(|| {
+                panic!("simulated crash between phase 1 reservation and phase 2 activation");
+            });
+            let _ = WorktreeManager::new(&repo_path_crash).create_for_test(WorktreeCreateOptions {
+                agent_id: "crashed-phase1".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root_crash),
+            });
+        }));
+        assert!(crash_result.is_err(), "simulated crash must unwind");
+
+        // Verify the Phase 1 reservation survived durably in `CreatePrepared`.
+        let pending = WorktreeManager::new(&repo_path)
+            .pending_operations()
+            .expect("pending ops after crash");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].name, "crashed-phase1");
+        assert_eq!(pending[0].kind, "create");
+        assert_eq!(pending[0].phase, "create_prepared");
+
+        // Subsequent operation must cleanly recover and retire the crashed Phase 1
+        // reservation, staging directory, and MARS-owned branch.
+        let recovered_peer = WorktreeManager::new(&repo_path)
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "post-crash-peer".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("peer create must recover crashed phase 1 reservation");
+        assert_eq!(recovered_peer.name, "post-crash-peer");
+        let pending_after = WorktreeManager::new(&repo_path)
+            .pending_operations()
+            .expect("pending ops after recovery");
+        assert!(pending_after.is_empty());
+        assert!(!worktree_root.join("crashed-phase1").exists());
+        assert!(repo
+            .find_branch("mars/crashed-phase1", BranchType::Local)
+            .is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remove_off_lock_gap_allows_peer_progress_and_recovers_simulated_crash() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+
+        let manager = WorktreeManager::new(&repo_path);
+        manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "remove-owner".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create remove-owner");
+
+        // Part A: While `remove-owner` is in off-lock deletion (holding only its
+        // per-incarnation removal lease), `managed_worktrees.lock` is free and
+        // a peer can create, list, and remove without blocking.
+        let peer_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        set_remove_off_lock_gap_hook({
+            let repo_path = repo_path.clone();
+            let worktree_root = worktree_root.clone();
+            let peer_ran = Arc::clone(&peer_ran);
+            move || {
+                let peer_mgr = WorktreeManager::new(&repo_path);
+                // Concurrent remove of the SAME lane must fail closed.
+                let dup_err = peer_mgr
+                    .remove("remove-owner", true, true)
+                    .expect_err("duplicate remove during off-lock gap must fail closed");
+                assert!(
+                    dup_err.to_string().contains("in-progress remove operation"),
+                    "unexpected duplicate remove error: {dup_err:#}"
+                );
+                // Peer lifecycle on a disjoint lane must succeed immediately.
+                let peer = peer_mgr
+                    .create_for_test(WorktreeCreateOptions {
+                        agent_id: "remove-peer".to_string(),
+                        branch: None,
+                        base: None,
+                        worktree_root: Some(worktree_root),
+                    })
+                    .expect("peer create during remove off-lock gap");
+                let listed = peer_mgr
+                    .list_managed_verified()
+                    .expect("peer list during remove off-lock gap");
+                assert!(listed.iter().any(|record| record.name == peer.name));
+                assert!(listed.iter().all(|record| record.name != "remove-owner"));
+                peer_mgr
+                    .remove("remove-peer", true, true)
+                    .expect("peer remove during remove off-lock gap");
+                peer_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        manager
+            .remove("remove-owner", true, true)
+            .expect("owner remove must finish cleanly");
+        assert!(peer_ran.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Part B: Simulated crash inside the off-lock removal gap leaves
+        // `MetadataQuarantined` durable; the next operation recovers it cleanly.
+        manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "remove-crash".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create remove-crash");
+        let repo_path_crash = repo_path.clone();
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            set_remove_off_lock_gap_hook(|| {
+                panic!("simulated crash during off-lock quarantine tree deletion");
+            });
+            let _ = WorktreeManager::new(&repo_path_crash).remove("remove-crash", true, true);
+        }));
+        assert!(crashed.is_err(), "simulated remove crash must unwind");
+
+        let pending = manager
+            .pending_operations()
+            .expect("pending ops after remove crash");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].name, "remove-crash");
+        assert_eq!(pending[0].phase, "metadata_quarantined");
+
+        // Trigger recovery via a fresh peer create.
+        let survivor = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "remove-crash-survivor".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root),
+            })
+            .expect("peer create must recover crashed off-lock remove");
+        assert_eq!(survivor.name, "remove-crash-survivor");
+        assert!(manager
+            .pending_operations()
+            .expect("pending ops after recovery")
+            .is_empty());
+        assert!(repo
+            .find_branch("mars/remove-crash", BranchType::Local)
+            .is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn list_managed_verified_off_lock_fails_closed_on_tampered_worktree() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+
+        let manager = WorktreeManager::new(&repo_path);
+        let lane = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "tamper-list".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root),
+            })
+            .expect("create lane");
+        fs::remove_dir_all(&lane.path).expect("tamper by deleting worktree path");
+
+        manager
+            .list_managed_verified()
+            .expect_err("off-lock verification must still fail closed on tampering");
+    }

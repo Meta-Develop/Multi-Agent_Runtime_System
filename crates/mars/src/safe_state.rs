@@ -74,7 +74,378 @@ const LEGACY_DELETION_QUARANTINE_V2_PREFIX: &str = ".maco-delete-v2-";
 #[cfg(unix)]
 const DELETION_QUARANTINE_V2_DOMAIN: &[u8] = b"MACO\0deletion-quarantine\0v2\0";
 const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_RETRY_INITIAL_INTERVAL: Duration = Duration::from_micros(200);
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Upper bounds in microseconds for the 15 finite logarithmic buckets of
+/// [`KernelLockLatencyHistogram`]; bucket 15 holds observations `>= 30_000_000` us.
+pub const KERNEL_LOCK_LATENCY_BUCKET_UPPER_BOUNDS_US: [u64; 15] = [
+    100, 250, 500, 1_000, 2_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000,
+    1_000_000, 5_000_000, 30_000_000,
+];
+
+pub const KERNEL_LOCK_LATENCY_BUCKET_COUNT: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KernelLockTelemetryClass {
+    ManagedWorktrees = 0,
+    Claims = 1,
+    SnapshotMetadata = 2,
+    BoundedStatus = 3,
+    WorktreeLease = 4,
+    Other = 5,
+}
+
+impl KernelLockTelemetryClass {
+    const COUNT: usize = 6;
+
+    fn classify(file_name: &OsStr) -> Self {
+        let Some(name) = file_name.to_str() else {
+            return Self::Other;
+        };
+        if name == "managed_worktrees.lock" {
+            Self::ManagedWorktrees
+        } else if name == "claims.lock" {
+            Self::Claims
+        } else if name == "bounded-status.lock" {
+            Self::BoundedStatus
+        } else if name.starts_with(".authenticated-")
+            || name.starts_with(".snapshot-store-")
+            || name == ".managed-snapshot.lock"
+            || name == ".claims-snapshot.lock"
+        {
+            Self::SnapshotMetadata
+        } else if name.contains("worktree-lease") || name.starts_with("lease-") {
+            Self::WorktreeLease
+        } else {
+            Self::Other
+        }
+    }
+}
+
+struct AtomicLatencyHistogram {
+    count: AtomicU64,
+    total_ns: AtomicU64,
+    max_ns: AtomicU64,
+    buckets: [AtomicU64; KERNEL_LOCK_LATENCY_BUCKET_COUNT],
+}
+
+impl AtomicLatencyHistogram {
+    const fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+            total_ns: AtomicU64::new(0),
+            max_ns: AtomicU64::new(0),
+            buckets: [const { AtomicU64::new(0) }; KERNEL_LOCK_LATENCY_BUCKET_COUNT],
+        }
+    }
+
+    fn record(&self, elapsed: Duration) {
+        let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        let micros = nanos / 1_000;
+        let bucket_idx = latency_bucket_index(micros);
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.total_ns.fetch_add(nanos, Ordering::Relaxed);
+        self.max_ns.fetch_max(nanos, Ordering::Relaxed);
+        self.buckets[bucket_idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> KernelLockLatencyHistogram {
+        let mut buckets = [0_u64; KERNEL_LOCK_LATENCY_BUCKET_COUNT];
+        for (slot, counter) in buckets.iter_mut().zip(&self.buckets) {
+            *slot = counter.load(Ordering::Relaxed);
+        }
+        KernelLockLatencyHistogram {
+            count: self.count.load(Ordering::Relaxed),
+            total_ns: self.total_ns.load(Ordering::Relaxed),
+            max_ns: self.max_ns.load(Ordering::Relaxed),
+            buckets,
+        }
+    }
+}
+
+struct AtomicKernelLockClassMetrics {
+    acquisitions: AtomicU64,
+    contentions: AtomicU64,
+    timeouts: AtomicU64,
+    wait: AtomicLatencyHistogram,
+    hold: AtomicLatencyHistogram,
+}
+
+impl AtomicKernelLockClassMetrics {
+    const fn new() -> Self {
+        Self {
+            acquisitions: AtomicU64::new(0),
+            contentions: AtomicU64::new(0),
+            timeouts: AtomicU64::new(0),
+            wait: AtomicLatencyHistogram::new(),
+            hold: AtomicLatencyHistogram::new(),
+        }
+    }
+
+    fn record_acquisition(&self, wait_elapsed: Duration, contended: bool) {
+        self.acquisitions.fetch_add(1, Ordering::Relaxed);
+        if contended {
+            self.contentions.fetch_add(1, Ordering::Relaxed);
+        }
+        self.wait.record(wait_elapsed);
+    }
+
+    fn record_timeout(&self, wait_elapsed: Duration) {
+        self.timeouts.fetch_add(1, Ordering::Relaxed);
+        self.contentions.fetch_add(1, Ordering::Relaxed);
+        self.wait.record(wait_elapsed);
+    }
+
+    fn record_hold(&self, hold_elapsed: Duration) {
+        self.hold.record(hold_elapsed);
+    }
+
+    fn snapshot(&self) -> KernelLockClassMetrics {
+        KernelLockClassMetrics {
+            acquisitions: self.acquisitions.load(Ordering::Relaxed),
+            contentions: self.contentions.load(Ordering::Relaxed),
+            timeouts: self.timeouts.load(Ordering::Relaxed),
+            wait: self.wait.snapshot(),
+            hold: self.hold.snapshot(),
+        }
+    }
+}
+
+struct KernelLockTelemetryRegistry {
+    classes: [AtomicKernelLockClassMetrics; KernelLockTelemetryClass::COUNT],
+}
+
+impl KernelLockTelemetryRegistry {
+    const fn new() -> Self {
+        Self {
+            classes: [const { AtomicKernelLockClassMetrics::new() };
+                KernelLockTelemetryClass::COUNT],
+        }
+    }
+
+    fn metrics(&self, class: KernelLockTelemetryClass) -> &AtomicKernelLockClassMetrics {
+        &self.classes[class as usize]
+    }
+}
+
+static KERNEL_LOCK_TELEMETRY: KernelLockTelemetryRegistry = KernelLockTelemetryRegistry::new();
+
+fn latency_bucket_index(micros: u64) -> usize {
+    for (index, &upper_us) in KERNEL_LOCK_LATENCY_BUCKET_UPPER_BOUNDS_US
+        .iter()
+        .enumerate()
+    {
+        if micros < upper_us {
+            return index;
+        }
+    }
+    KERNEL_LOCK_LATENCY_BUCKET_COUNT - 1
+}
+
+/// Snapshot of a fixed-bucket latency histogram for [`KernelStateLock`] wait or hold durations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct KernelLockLatencyHistogram {
+    pub count: u64,
+    pub total_ns: u64,
+    pub max_ns: u64,
+    pub buckets: [u64; KERNEL_LOCK_LATENCY_BUCKET_COUNT],
+}
+
+impl KernelLockLatencyHistogram {
+    pub fn delta_since(&self, baseline: &Self) -> Self {
+        let mut buckets = [0_u64; KERNEL_LOCK_LATENCY_BUCKET_COUNT];
+        for (index, slot) in buckets.iter_mut().enumerate() {
+            *slot = self.buckets[index].saturating_sub(baseline.buckets[index]);
+        }
+        let count = self.count.saturating_sub(baseline.count);
+        let max_ns = if count == 0 {
+            0
+        } else if self.max_ns > baseline.max_ns {
+            self.max_ns
+        } else {
+            // When the peak did not increase since baseline, upper-bound the
+            // delta max from the highest non-empty delta bucket.
+            buckets
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, &bucket_count)| bucket_count > 0)
+                .map(|(idx, _)| {
+                    KERNEL_LOCK_LATENCY_BUCKET_UPPER_BOUNDS_US
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(30_000_000)
+                        .saturating_mul(1_000)
+                })
+                .unwrap_or(0)
+        };
+        Self {
+            count,
+            total_ns: self.total_ns.saturating_sub(baseline.total_ns),
+            max_ns,
+            buckets,
+        }
+    }
+
+    pub fn mean_us(&self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            (self.total_ns as f64) / (self.count as f64) / 1_000.0
+        }
+    }
+
+    /// Returns the upper-bound microsecond bucket for the requested nearest-rank
+    /// percentile (`1..=100`), or `None` when empty or out of range.
+    pub fn approx_percentile_us(&self, percentile: u8) -> Option<u64> {
+        if self.count == 0 || percentile == 0 || percentile > 100 {
+            return None;
+        }
+        let target = self
+            .count
+            .saturating_mul(u64::from(percentile))
+            .saturating_add(99)
+            / 100;
+        let mut cumulative = 0_u64;
+        for (index, &bucket_count) in self.buckets.iter().enumerate() {
+            cumulative = cumulative.saturating_add(bucket_count);
+            if cumulative >= target {
+                return Some(
+                    KERNEL_LOCK_LATENCY_BUCKET_UPPER_BOUNDS_US
+                        .get(index)
+                        .copied()
+                        .unwrap_or(self.max_ns / 1_000),
+                );
+            }
+        }
+        Some(self.max_ns / 1_000)
+    }
+
+    fn merge(&self, other: &Self) -> Self {
+        let mut buckets = [0_u64; KERNEL_LOCK_LATENCY_BUCKET_COUNT];
+        for (index, slot) in buckets.iter_mut().enumerate() {
+            *slot = self.buckets[index].saturating_add(other.buckets[index]);
+        }
+        Self {
+            count: self.count.saturating_add(other.count),
+            total_ns: self.total_ns.saturating_add(other.total_ns),
+            max_ns: self.max_ns.max(other.max_ns),
+            buckets,
+        }
+    }
+}
+
+/// Wait, hold, contention, and timeout metrics for one [`KernelStateLock`] class.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct KernelLockClassMetrics {
+    pub acquisitions: u64,
+    pub contentions: u64,
+    pub timeouts: u64,
+    pub wait: KernelLockLatencyHistogram,
+    pub hold: KernelLockLatencyHistogram,
+}
+
+impl KernelLockClassMetrics {
+    pub fn delta_since(&self, baseline: &Self) -> Self {
+        Self {
+            acquisitions: self.acquisitions.saturating_sub(baseline.acquisitions),
+            contentions: self.contentions.saturating_sub(baseline.contentions),
+            timeouts: self.timeouts.saturating_sub(baseline.timeouts),
+            wait: self.wait.delta_since(&baseline.wait),
+            hold: self.hold.delta_since(&baseline.hold),
+        }
+    }
+
+    fn merge(&self, other: &Self) -> Self {
+        Self {
+            acquisitions: self.acquisitions.saturating_add(other.acquisitions),
+            contentions: self.contentions.saturating_add(other.contentions),
+            timeouts: self.timeouts.saturating_add(other.timeouts),
+            wait: self.wait.merge(&other.wait),
+            hold: self.hold.merge(&other.hold),
+        }
+    }
+}
+
+/// Process-wide snapshot of [`KernelStateLock`] wait and hold telemetry across lock classes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct KernelLockTelemetrySnapshot {
+    pub total: KernelLockClassMetrics,
+    pub managed_worktrees: KernelLockClassMetrics,
+    pub claims: KernelLockClassMetrics,
+    pub snapshot_metadata: KernelLockClassMetrics,
+    pub bounded_status: KernelLockClassMetrics,
+    pub worktree_lease: KernelLockClassMetrics,
+    pub other: KernelLockClassMetrics,
+}
+
+impl KernelLockTelemetrySnapshot {
+    pub fn delta_since(&self, baseline: &Self) -> Self {
+        let managed_worktrees = self
+            .managed_worktrees
+            .delta_since(&baseline.managed_worktrees);
+        let claims = self.claims.delta_since(&baseline.claims);
+        let snapshot_metadata = self
+            .snapshot_metadata
+            .delta_since(&baseline.snapshot_metadata);
+        let bounded_status = self.bounded_status.delta_since(&baseline.bounded_status);
+        let worktree_lease = self.worktree_lease.delta_since(&baseline.worktree_lease);
+        let other = self.other.delta_since(&baseline.other);
+        let total = managed_worktrees
+            .merge(&claims)
+            .merge(&snapshot_metadata)
+            .merge(&bounded_status)
+            .merge(&worktree_lease)
+            .merge(&other);
+        Self {
+            total,
+            managed_worktrees,
+            claims,
+            snapshot_metadata,
+            bounded_status,
+            worktree_lease,
+            other,
+        }
+    }
+}
+
+/// Captures a lock-free snapshot of process-wide [`KernelStateLock`] wait and hold metrics.
+pub fn kernel_lock_telemetry_snapshot() -> KernelLockTelemetrySnapshot {
+    let managed_worktrees = KERNEL_LOCK_TELEMETRY
+        .metrics(KernelLockTelemetryClass::ManagedWorktrees)
+        .snapshot();
+    let claims = KERNEL_LOCK_TELEMETRY
+        .metrics(KernelLockTelemetryClass::Claims)
+        .snapshot();
+    let snapshot_metadata = KERNEL_LOCK_TELEMETRY
+        .metrics(KernelLockTelemetryClass::SnapshotMetadata)
+        .snapshot();
+    let bounded_status = KERNEL_LOCK_TELEMETRY
+        .metrics(KernelLockTelemetryClass::BoundedStatus)
+        .snapshot();
+    let worktree_lease = KERNEL_LOCK_TELEMETRY
+        .metrics(KernelLockTelemetryClass::WorktreeLease)
+        .snapshot();
+    let other = KERNEL_LOCK_TELEMETRY
+        .metrics(KernelLockTelemetryClass::Other)
+        .snapshot();
+    let total = managed_worktrees
+        .merge(&claims)
+        .merge(&snapshot_metadata)
+        .merge(&bounded_status)
+        .merge(&worktree_lease)
+        .merge(&other);
+    KernelLockTelemetrySnapshot {
+        total,
+        managed_worktrees,
+        claims,
+        snapshot_metadata,
+        bounded_status,
+        worktree_lease,
+        other,
+    }
+}
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -3538,6 +3909,8 @@ pub struct KernelStateLock {
     root_identity: FileIdentity,
     policy: LockFilePolicy,
     exclusive: bool,
+    acquired_at: Instant,
+    telemetry_class: KernelLockTelemetryClass,
 }
 
 pub(crate) enum ExistingExclusiveLock {
@@ -3609,7 +3982,26 @@ impl KernelStateLock {
         let path = root.direct_child(file_name)?;
         let file = open_stable_private_file_at(root, file_name, policy)?;
         let identity = verify_open_lock_binding(root, file_name, &file, None, &path, policy)?;
-        lock_file(&file, &path, timeout)?;
+        let telemetry_class = KernelLockTelemetryClass::classify(file_name);
+        let wait_started = Instant::now();
+        let contended = match lock_file(&file, &path, timeout) {
+            Ok(contended) => contended,
+            Err(error) => {
+                if error.to_string().contains("timed out") {
+                    KERNEL_LOCK_TELEMETRY
+                        .metrics(telemetry_class)
+                        .record_timeout(wait_started.elapsed());
+                }
+                return Err(error);
+            }
+        };
+        let acquired_at = Instant::now();
+        KERNEL_LOCK_TELEMETRY
+            .metrics(telemetry_class)
+            .record_acquisition(
+                acquired_at.saturating_duration_since(wait_started),
+                contended,
+            );
         run_kernel_lock_after_flock_hook(&path);
         let lock = Self {
             file,
@@ -3619,6 +4011,8 @@ impl KernelStateLock {
             root_identity: root.identity().clone(),
             policy,
             exclusive: true,
+            acquired_at,
+            telemetry_class,
         };
         lock.verify_direct_binding(root)?;
         Ok(lock)
@@ -3645,7 +4039,26 @@ impl KernelStateLock {
             &path,
             LockFilePolicy::OwnerPrivate,
         )?;
-        lock_file(&file, &path, LOCK_ACQUIRE_TIMEOUT)?;
+        let telemetry_class = KernelLockTelemetryClass::classify(file_name);
+        let wait_started = Instant::now();
+        let contended = match lock_file(&file, &path, LOCK_ACQUIRE_TIMEOUT) {
+            Ok(contended) => contended,
+            Err(error) => {
+                if error.to_string().contains("timed out") {
+                    KERNEL_LOCK_TELEMETRY
+                        .metrics(telemetry_class)
+                        .record_timeout(wait_started.elapsed());
+                }
+                return Err(error);
+            }
+        };
+        let acquired_at = Instant::now();
+        KERNEL_LOCK_TELEMETRY
+            .metrics(telemetry_class)
+            .record_acquisition(
+                acquired_at.saturating_duration_since(wait_started),
+                contended,
+            );
         run_kernel_lock_after_flock_hook(&path);
         let lock = Self {
             file,
@@ -3655,6 +4068,8 @@ impl KernelStateLock {
             root_identity: root.identity().clone(),
             policy: LockFilePolicy::OwnerPrivate,
             exclusive: true,
+            acquired_at,
+            telemetry_class,
         };
         lock.verify_direct_binding(root)?;
         Ok(lock)
@@ -3681,9 +4096,15 @@ impl KernelStateLock {
             &path,
             LockFilePolicy::OwnerPrivate,
         )?;
+        let telemetry_class = KernelLockTelemetryClass::classify(file_name);
+        let wait_started = Instant::now();
         if !try_lock_file_if_idle(&file, &path)? {
             return Ok(ExistingExclusiveLock::Busy);
         }
+        let acquired_at = Instant::now();
+        KERNEL_LOCK_TELEMETRY
+            .metrics(telemetry_class)
+            .record_acquisition(acquired_at.saturating_duration_since(wait_started), false);
         run_kernel_lock_after_flock_hook(&path);
         let lock = Self {
             file,
@@ -3693,6 +4114,8 @@ impl KernelStateLock {
             root_identity: root.identity().clone(),
             policy: LockFilePolicy::OwnerPrivate,
             exclusive: true,
+            acquired_at,
+            telemetry_class,
         };
         lock.verify_direct_binding(root)?;
         Ok(ExistingExclusiveLock::Acquired(lock))
@@ -3737,7 +4160,13 @@ impl KernelStateLock {
             &path,
             LockFilePolicy::OwnerPrivate,
         )?;
+        let telemetry_class = KernelLockTelemetryClass::classify(file_name);
+        let wait_started = Instant::now();
         try_lock_file(&file, &path, operation)?;
+        let acquired_at = Instant::now();
+        KERNEL_LOCK_TELEMETRY
+            .metrics(telemetry_class)
+            .record_acquisition(acquired_at.saturating_duration_since(wait_started), false);
         run_kernel_lock_after_flock_hook(&path);
         let lock = Self {
             file,
@@ -3747,6 +4176,8 @@ impl KernelStateLock {
             root_identity: root.identity().clone(),
             policy: LockFilePolicy::OwnerPrivate,
             exclusive: matches!(operation, KernelLockOperation::Exclusive),
+            acquired_at,
+            telemetry_class,
         };
         lock.verify_direct_binding(root)?;
         Ok(lock)
@@ -3960,7 +4391,11 @@ fn run_kernel_lock_after_flock_hook(_path: &Path) {}
 
 impl Drop for KernelStateLock {
     fn drop(&mut self) {
+        let hold_elapsed = self.acquired_at.elapsed();
         let _ = unlock_file(&self.file);
+        KERNEL_LOCK_TELEMETRY
+            .metrics(self.telemetry_class)
+            .record_hold(hold_elapsed);
     }
 }
 
@@ -6938,5 +7373,80 @@ fn pinned_rename_rollback_preserves_substituted_target() -> Result<()> {
         identity_from_metadata(&fs::metadata(saved)?),
         *child.identity()
     );
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn kernel_lock_telemetry_tracks_wait_hold_contention_and_timeout() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = SafeRoot::open_or_create(temp.path().join("lock-telemetry-root"))?;
+    let before = kernel_lock_telemetry_snapshot();
+
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let barrier = Arc::clone(&barrier);
+            let root_ref = &root;
+            handles.push(scope.spawn(move || -> Result<()> {
+                barrier.wait();
+                let lock = KernelStateLock::acquire_direct_with_timeout(
+                    root_ref,
+                    "managed_worktrees.lock",
+                    Duration::from_secs(5),
+                )?;
+                thread::sleep(Duration::from_millis(2));
+                drop(lock);
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("telemetry worker thread panicked")?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    // Trigger one deterministic bounded timeout while holding the lock.
+    let held = KernelStateLock::acquire_direct(&root, "managed_worktrees.lock")?;
+    let timeout_error = KernelStateLock::acquire_direct_with_timeout(
+        &root,
+        "managed_worktrees.lock",
+        Duration::from_millis(30),
+    )
+    .expect_err("held lock must time out");
+    assert!(timeout_error.to_string().contains("timed out"));
+    drop(held);
+
+    let delta = kernel_lock_telemetry_snapshot().delta_since(&before);
+    assert!(
+        delta.managed_worktrees.acquisitions >= 9,
+        "expected >= 9 managed_worktrees acquisitions, got {}",
+        delta.managed_worktrees.acquisitions
+    );
+    assert!(
+        delta.managed_worktrees.contentions >= 1,
+        "expected contention to be recorded"
+    );
+    assert!(
+        delta.managed_worktrees.timeouts >= 1,
+        "expected bounded timeout to be recorded"
+    );
+    assert!(
+        delta.managed_worktrees.hold.count >= 9,
+        "expected >= 9 hold samples, got {}",
+        delta.managed_worktrees.hold.count
+    );
+    assert!(delta
+        .managed_worktrees
+        .wait
+        .approx_percentile_us(50)
+        .is_some());
+    assert!(delta
+        .managed_worktrees
+        .hold
+        .approx_percentile_us(95)
+        .is_some());
+    assert!(delta.total.acquisitions >= delta.managed_worktrees.acquisitions);
     Ok(())
 }
