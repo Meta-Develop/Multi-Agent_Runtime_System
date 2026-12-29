@@ -71,6 +71,8 @@ pub struct ExecutedExperimentResults {
     pub observation_pareto_frontier: Vec<super::executed_summary::ExecutedParetoPoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality_proxy_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub economics_kpis: Option<super::benchmark_suite::EmpiricalEconomicsKpis>,
     pub notice: String,
 }
 
@@ -935,6 +937,8 @@ pub(super) fn apply_executed_summary(
     notice: String,
     summary: ExecutedExperimentSummary,
 ) -> ExecutedExperimentResults {
+    let economics_kpis =
+        super::benchmark_suite::compute_empirical_economics_kpis(manifest, &runs, &[], None).ok();
     ExecutedExperimentResults {
         version: 3,
         schema: "evaluation_experiment_observations_v3".into(),
@@ -957,6 +961,7 @@ pub(super) fn apply_executed_summary(
         observation_pareto_conclusion: Some(summary.pareto_conclusion),
         observation_pareto_frontier: summary.pareto_frontier,
         quality_proxy_label: summary.quality_proxy_label,
+        economics_kpis,
         notice,
     }
 }

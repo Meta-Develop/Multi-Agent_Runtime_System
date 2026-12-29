@@ -8287,6 +8287,9 @@ impl EvaluationCommand {
             EvaluationSubcommand::Experiment(args) => {
                 run_evaluation_experiment_command(args, state_dir)
             }
+            EvaluationSubcommand::BenchmarkFixture(args) => {
+                run_evaluation_benchmark_fixture_command(args)
+            }
         }
     }
 }
@@ -8299,6 +8302,21 @@ enum EvaluationSubcommand {
     Rescore(RescoreEvaluationArgs),
     /// Run the same goal/spec under multiple profiles through isolated Fake supervise.
     Experiment(RunExperimentArgs),
+    /// Generate a reproducible medium-scale multi-module, multi-wave Phase B benchmark fixture and manifest.
+    BenchmarkFixture(BenchmarkFixtureArgs),
+}
+
+#[derive(Debug, Args)]
+struct BenchmarkFixtureArgs {
+    /// Target directory where the initialized multi-module Git fixture and manifest.json are written.
+    #[arg(long, value_name = "DIR")]
+    out_dir: PathBuf,
+    /// Optional explicit upper bound on total benchmark cost in USD.
+    #[arg(long, value_name = "USD")]
+    max_budget_usd: Option<f64>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -8425,6 +8443,12 @@ struct RunExperimentArgs {
     /// --source-repo.
     #[arg(long)]
     machine_global_runtime_root_id: Option<String>,
+    /// Optional strict upper bound on total experiment spend in USD; enforces manifest budget before execution.
+    #[arg(long, value_name = "USD")]
+    max_budget_usd: Option<f64>,
+    /// Optional per-dispatch upper-bound cost estimate in USD paired with --max-budget-usd.
+    #[arg(long, value_name = "USD")]
+    estimated_cost_per_dispatch_usd: Option<f64>,
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
@@ -8533,6 +8557,39 @@ fn run_evaluation_experiment_command(
             )
         })?
     };
+    if let Some(max_total_cost_usd) = args.max_budget_usd {
+        let total_cells = manifest
+            .profiles
+            .len()
+            .checked_mul(manifest.repetitions as usize)
+            .context("experiment cell count overflowed")?;
+        let total_cells_u64 =
+            u64::try_from(total_cells).context("experiment cell count overflowed")?;
+        let total_cells_u32 =
+            u32::try_from(total_cells).context("experiment cell count overflowed")?;
+        let budget = crate::evaluation::BenchmarkBudget {
+            max_total_cost_usd,
+            max_wall_time_seconds: manifest
+                .limits
+                .wall_time_seconds
+                .saturating_mul(total_cells_u64)
+                .max(1),
+            max_total_dispatches: manifest
+                .limits
+                .max_dispatches
+                .saturating_mul(total_cells_u32)
+                .max(1),
+            max_amplification_ratio: None,
+            require_explicit_real_provider_opt_in: true,
+        };
+        crate::evaluation::enforce_benchmark_manifest_budget(
+            &manifest,
+            &budget,
+            args.execution,
+            args.allow_real_provider,
+            args.estimated_cost_per_dispatch_usd,
+        )?;
+    }
     if let Some(request) = real_provider {
         let source_repo = request.source.source_repo.clone();
         let machine_global_config = request.machine_global_retention.config.clone();
@@ -8580,6 +8637,28 @@ fn run_evaluation_experiment_command(
         },
     )?;
     print_query_report(&results, args.json)
+}
+
+fn run_evaluation_benchmark_fixture_command(args: BenchmarkFixtureArgs) -> Result<()> {
+    let mut spec = crate::evaluation::default_multi_workstream_benchmark_spec();
+    if let Some(max_budget_usd) = args.max_budget_usd {
+        spec.budget.max_total_cost_usd = max_budget_usd;
+    }
+    let repo_dir = args.out_dir.join("repo");
+    let fixture = crate::evaluation::generate_multi_workstream_fixture_repo(&repo_dir, &spec)?;
+    let _languages = crate::evaluation::verify_fixture_language_coverage(&fixture, &spec)?;
+    let manifest_path = args.out_dir.join("manifest.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&fixture.manifest)?,
+    )
+    .with_context(|| {
+        format!(
+            "failed to write generated benchmark manifest {}",
+            manifest_path.display()
+        )
+    })?;
+    print_query_report(&fixture, args.json)
 }
 
 fn resolve_held_out_real_provider_cli(

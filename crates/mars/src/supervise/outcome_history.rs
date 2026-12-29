@@ -8,26 +8,98 @@ use super::environment_observation::{
 use super::*;
 use crate::external_agent::{CodexParentEvidence, CodexParentResolutionStatus, ExternalAgentRun};
 use crate::llm::provider::ModelPricing;
+use crate::optimizer::switch_cost::TransitionClass;
 use crate::runtime_adapter::grok::{
     GrokAcpNativeCostEquivalent, GrokAcpParentEvidence, GrokAcpParentResolvedField,
 };
 use crate::runtime_adapter::IdentityBasis;
 use crate::selection::{
-    CandidateKey, FailureClass, OutcomeRecord, OutcomeResult, ReasoningEffort, RuntimeCatalog,
-    TaskProfile,
+    ApiTokenPricing, CandidateKey, FailureClass, ModelPrior, OutcomeRecord, OutcomeResult,
+    PlannerAmplificationTelemetry, ReasoningEffort, RuntimeCatalog, TaskProfile,
+    MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES,
 };
 use crate::supervise_budget::BudgetReservationId;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 pub(super) const ATTEMPT_EVIDENCE_VERSION: u32 = 1;
+pub(super) const ATTEMPT_AMPLIFICATION_VERSION: u32 = 1;
 pub(super) const ATTEMPT_EVIDENCE_DIR: &str = "selection-attempts";
+pub(super) const ATTEMPT_AMPLIFICATION_INFIX: &str = ".amplification-";
 const PARENT_AUTHORIZED_RETRY_CAUSE: &str = "parent_authorized_retry";
 const PARENT_CAPACITY_RETRY_CAUSE: &str = "transient_provider_capacity:bounded_delay_then_reselect";
 const PARENT_AUDITOR_AUTHORIZED_RETRY_CAUSE: &str = "parent_auditor_authorized_retry";
 const FINAL_PARENT_ASSIGNMENT_REVIEW_CAUSE: &str = "final_parent_assignment_review";
 const DATED_PLAN_COST_MICROUNITS_PER_USD: f64 = 100_000.0;
 const DATED_PLAN_TOKENS_PER_MILLION: f64 = 1_000_000.0;
+
+/// Companion authenticated downstream amplification record stored under
+/// `selection-attempts/<assignment>.amplification-<attempt>.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AttemptAmplificationEvidence {
+    pub version: u32,
+    pub run_id: String,
+    pub assignment_id: String,
+    pub attempt: usize,
+    pub telemetry: PlannerAmplificationTelemetry,
+}
+
+/// Authenticated transition observation fitted from consecutive verified attempts.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AuthenticatedTransitionSample {
+    pub class: TransitionClass,
+    pub from_candidate: CandidateKey,
+    pub to_candidate: CandidateKey,
+    pub observed_cost_microunits: u64,
+}
+
+/// Measured transition-cost fitting and oscillation telemetry derived from
+/// authenticated `selection-attempts/` history.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AuthenticatedOscillationTelemetry {
+    pub calibration_threshold: u32,
+    pub observed_attempts: u32,
+    pub transition_count: u32,
+    pub switch_count: u32,
+    pub oscillation_count: u32,
+    pub model_change_samples: u32,
+    pub runtime_change_samples: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitted_model_change_microunits: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitted_runtime_change_microunits: Option<u64>,
+}
+
+impl Default for AuthenticatedOscillationTelemetry {
+    fn default() -> Self {
+        Self {
+            calibration_threshold: MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES,
+            observed_attempts: 0,
+            transition_count: 0,
+            switch_count: 0,
+            oscillation_count: 0,
+            model_change_samples: 0,
+            runtime_change_samples: 0,
+            fitted_model_change_microunits: None,
+            fitted_runtime_change_microunits: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct AuthenticatedTransitionCalibration {
+    pub samples: Vec<AuthenticatedTransitionSample>,
+    pub telemetry: AuthenticatedOscillationTelemetry,
+}
+
+impl AuthenticatedTransitionCalibration {
+    pub(super) fn has_measured_samples(&self) -> bool {
+        self.telemetry.model_change_samples > 0 || self.telemetry.runtime_change_samples > 0
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -259,18 +331,23 @@ pub(super) fn build_child_attempt_outcome_evidence(
 ) -> Result<AttemptOutcomeEvidence> {
     let selection =
         selection_binding_for_attempt(role, assignment_id, attempt, events, initial_events);
+    let selection_event =
+        selection_event_for_attempt(role, assignment_id, attempt, events, initial_events);
     let frozen_catalogs =
-        selection_event_for_attempt(role, assignment_id, attempt, events, initial_events)
-            .map(|event| event.provenance.normalized_input.catalogs.as_slice());
-    let (observed_candidate, mut worker_observed_microunits) = parent_attempt_observation(
-        external_run,
-        role,
-        requested_runtime,
-        requested_model,
-        requested_effort,
-        frozen_catalogs,
-        dated_plan_pricing,
-    );
+        selection_event.map(|event| event.provenance.normalized_input.catalogs.as_slice());
+    let frozen_priors =
+        selection_event.map(|event| event.provenance.normalized_input.priors.models.as_slice());
+    let (observed_candidate, mut worker_observed_microunits) =
+        parent_attempt_observation_with_priors(
+            external_run,
+            role,
+            requested_runtime,
+            requested_model,
+            requested_effort,
+            frozen_catalogs,
+            frozen_priors,
+            dated_plan_pricing,
+        );
     let (model_basis, effort_basis) = parent_attempt_identity_basis(
         external_run,
         requested_model,
@@ -379,6 +456,17 @@ pub(super) fn record_child_attempt_outcome_with_account_observe(
         settlement,
     )?;
     write_attempt_evidence(artifacts, &evidence)?;
+    if let Some(telemetry) =
+        observe_attempt_amplification_from_run(external_run, attempt, retried, &evidence)
+    {
+        record_attempt_amplification_telemetry(
+            artifacts,
+            run_id,
+            assignment_id,
+            attempt,
+            telemetry,
+        )?;
+    }
     if worker_attempt_proven_no_environment_native_spend(
         execution_runtime,
         requested_runtime,
@@ -388,6 +476,48 @@ pub(super) fn record_child_attempt_outcome_with_account_observe(
         persist_proven_no_environment_attributable_cost(artifacts, &mut evidence)?;
     }
     Ok(evidence)
+}
+
+fn observe_attempt_amplification_from_run(
+    external_run: Option<&ExternalAgentRun>,
+    attempt: usize,
+    retried: bool,
+    evidence: &AttemptOutcomeEvidence,
+) -> Option<PlannerAmplificationTelemetry> {
+    if !evidence.verified_execution || attempt == 0 {
+        return None;
+    }
+    let external_run = external_run?;
+    let usage = external_run.authenticated_codex_usage()?;
+    let input_tokens = u64::try_from(usage.input_tokens).ok()?;
+    let output_tokens = u64::try_from(usage.output_tokens).ok()?;
+    let total_tokens = input_tokens.checked_add(output_tokens)?;
+    if total_tokens == 0 {
+        return None;
+    }
+    let attempt_cost = evidence
+        .costs
+        .execution_cost_microunits
+        .filter(|cost| *cost > 0)
+        .or_else(|| {
+            evidence
+                .costs
+                .rework_cost_microunits
+                .filter(|cost| *cost > 0)
+        })
+        .or(evidence.costs.execution_cost_microunits)
+        .or(evidence.costs.rework_cost_microunits)?;
+    let retry_count = u32::try_from(attempt.saturating_sub(1)).unwrap_or(u32::MAX);
+    let churn_count = u32::from(retried);
+    PlannerAmplificationTelemetry::from_observed(
+        total_tokens,
+        total_tokens,
+        attempt_cost,
+        retry_count,
+        churn_count,
+        0,
+        evidence.parent_result,
+    )
 }
 
 pub(super) fn settled_outcome_charge(
@@ -525,13 +655,37 @@ fn parent_attempt_identity_basis(
     (None, None)
 }
 
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn parent_attempt_observation(
+    external_run: Option<&ExternalAgentRun>,
+    role: AgentRole,
+    requested_runtime: &str,
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
+    frozen_catalogs: Option<&[RuntimeCatalog]>,
+    dated_plan_pricing: &BTreeMap<String, ModelPricing>,
+) -> (Option<CandidateKey>, Option<u64>) {
+    parent_attempt_observation_with_priors(
+        external_run,
+        role,
+        requested_runtime,
+        requested_model,
+        requested_effort,
+        frozen_catalogs,
+        None,
+        dated_plan_pricing,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn parent_attempt_observation_with_priors(
     external_run: Option<&ExternalAgentRun>,
     role: AgentRole,
     requested_runtime: &str,
     requested_model: Option<&str>,
     _requested_effort: Option<&str>,
     frozen_catalogs: Option<&[RuntimeCatalog]>,
+    frozen_priors: Option<&[ModelPrior]>,
     dated_plan_pricing: &BTreeMap<String, ModelPricing>,
 ) -> (Option<CandidateKey>, Option<u64>) {
     let Some(external_run) = external_run else {
@@ -565,7 +719,11 @@ pub(super) fn parent_attempt_observation(
                     })
                 });
             let execution_cost_microunits =
-                attributable_codex_execution_cost_microunits(external_run, dated_plan_pricing);
+                attributable_codex_execution_cost_microunits_with_priors(
+                    external_run,
+                    dated_plan_pricing,
+                    frozen_priors,
+                );
             (observed_candidate, execution_cost_microunits)
         }
         (None, None) if requested_runtime == "antigravity" => observe_antigravity_parent_attempt(
@@ -573,6 +731,7 @@ pub(super) fn parent_attempt_observation(
             role,
             requested_model,
             dated_plan_pricing,
+            frozen_priors,
         ),
         (None, None) => (None, None),
     }
@@ -583,6 +742,7 @@ fn observe_antigravity_parent_attempt(
     role: AgentRole,
     requested_model: Option<&str>,
     dated_plan_pricing: &BTreeMap<String, ModelPricing>,
+    frozen_priors: Option<&[ModelPrior]>,
 ) -> (Option<CandidateKey>, Option<u64>) {
     if external_run.exit_code != Some(0)
         || external_run.timed_out
@@ -621,11 +781,23 @@ fn observe_antigravity_parent_attempt(
     // `init.model` does not attest backend served-model provenance, so do not
     // synthesize an observed calibration candidate from requested inputs.
     let execution_cost_microunits = parsed.usage.and_then(|usage| {
-        let pricing = dated_plan_pricing.get(&parsed.model).copied()?;
-        if !pricing.is_valid() {
-            return None;
-        }
-        dated_plan_token_cost_microunits(pricing, usage.input_tokens, usage.output_tokens)
+        dated_plan_pricing
+            .get(&parsed.model)
+            .copied()
+            .filter(|pricing| pricing.is_valid())
+            .and_then(|pricing| {
+                dated_plan_token_cost_microunits(pricing, usage.input_tokens, usage.output_tokens)
+            })
+            .or_else(|| {
+                attributable_catalog_prior_token_cost_microunits(
+                    "antigravity",
+                    &parsed.model,
+                    usage.input_tokens,
+                    0,
+                    usage.output_tokens,
+                    frozen_priors,
+                )
+            })
     });
     (None, execution_cost_microunits)
 }
@@ -709,21 +881,86 @@ pub(super) fn native_outcome_cost_microunits(run: &ExternalAgentRun) -> Option<u
     attributable_execution_cost_microunits(run.grok_acp_parent_evidence.as_ref()?)
 }
 
+#[cfg(test)]
 fn attributable_codex_execution_cost_microunits(
     external_run: &ExternalAgentRun,
     dated_plan_pricing: &BTreeMap<String, ModelPricing>,
 ) -> Option<u64> {
+    attributable_codex_execution_cost_microunits_with_priors(external_run, dated_plan_pricing, None)
+}
+
+fn attributable_codex_execution_cost_microunits_with_priors(
+    external_run: &ExternalAgentRun,
+    dated_plan_pricing: &BTreeMap<String, ModelPricing>,
+    frozen_priors: Option<&[ModelPrior]>,
+) -> Option<u64> {
     let (model, _) = complete_codex_session(external_run.authenticated_codex_evidence()?)?;
     let usage = external_run.authenticated_codex_usage()?;
-    let pricing = dated_plan_pricing.get(model).copied()?;
-    if !pricing.is_valid() {
+    let input_tokens = u64::try_from(usage.input_tokens).ok()?;
+    let output_tokens = u64::try_from(usage.output_tokens).ok()?;
+    if let Some(pricing) = dated_plan_pricing
+        .get(model)
+        .copied()
+        .filter(|pricing| pricing.is_valid())
+    {
+        return dated_plan_token_cost_microunits(pricing, input_tokens, output_tokens);
+    }
+    attributable_catalog_prior_token_cost_microunits(
+        "codex",
+        model,
+        input_tokens,
+        0,
+        output_tokens,
+        frozen_priors,
+    )
+}
+
+fn attributable_catalog_prior_token_cost_microunits(
+    runtime: &str,
+    model: &str,
+    uncached_input_tokens: u64,
+    cached_input_tokens: u64,
+    output_tokens: u64,
+    frozen_priors: Option<&[ModelPrior]>,
+) -> Option<u64> {
+    let pricing = frozen_priors?
+        .iter()
+        .find(|prior| prior.runtime == runtime && prior.model == model)
+        .and_then(|prior| prior.api_pricing)?;
+    api_token_pricing_cost_microunits(
+        pricing,
+        uncached_input_tokens,
+        cached_input_tokens,
+        output_tokens,
+    )
+}
+
+/// Convert observed token counts and catalog/operator `ApiTokenPricing`
+/// (micro-USD per 1M tokens) into attributable outcome cost microunits
+/// (1 USD = 100,000 microunits = 10 micro-USD per microunit).
+pub(super) fn api_token_pricing_cost_microunits(
+    pricing: ApiTokenPricing,
+    uncached_input_tokens: u64,
+    cached_input_tokens: u64,
+    output_tokens: u64,
+) -> Option<u64> {
+    if pricing.input_microusd_per_mtok == 0
+        && pricing.cached_input_microusd_per_mtok == 0
+        && pricing.output_microusd_per_mtok == 0
+    {
         return None;
     }
-    dated_plan_token_cost_microunits(
-        pricing,
-        u64::try_from(usage.input_tokens).ok()?,
-        u64::try_from(usage.output_tokens).ok()?,
-    )
+    let total_pico_usd = u128::from(uncached_input_tokens)
+        .checked_mul(u128::from(pricing.input_microusd_per_mtok))?
+        .checked_add(
+            u128::from(cached_input_tokens)
+                .checked_mul(u128::from(pricing.cached_input_microusd_per_mtok))?,
+        )?
+        .checked_add(
+            u128::from(output_tokens).checked_mul(u128::from(pricing.output_microusd_per_mtok))?,
+        )?;
+    let rounded = total_pico_usd.checked_add(5_000_000)? / 10_000_000;
+    u64::try_from(rounded).ok()
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1094,6 +1331,9 @@ pub(super) fn authenticated_prior_dispatched_review_cycle_proof(
             .with_context(|| {
                 format!("attempt evidence path '{}' is invalid", file.path.display())
             })?;
+        if attempt_amplification_name_parts(name).is_some() {
+            continue;
+        }
         let (assignment, attempt_label) = name
             .strip_suffix(".json")
             .and_then(|name| name.rsplit_once(".attempt-"))
@@ -1241,6 +1481,219 @@ fn write_attempt_evidence(
     })
 }
 
+fn attempt_amplification_relative_path(assignment_id: &str, attempt: usize) -> PathBuf {
+    PathBuf::from(ATTEMPT_EVIDENCE_DIR).join(format!(
+        "{assignment_id}{ATTEMPT_AMPLIFICATION_INFIX}{attempt}.json"
+    ))
+}
+
+fn attempt_amplification_name_parts(name: &str) -> Option<(&str, &str)> {
+    name.strip_suffix(".json")
+        .and_then(|stem| stem.rsplit_once(ATTEMPT_AMPLIFICATION_INFIX))
+}
+
+/// Bind authenticated downstream planner-to-worker amplification telemetry onto
+/// `selection-attempts/<assignment>.amplification-<attempt>.json`.
+pub(super) fn record_attempt_amplification_telemetry(
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    run_id: &RunId,
+    assignment_id: &str,
+    attempt: usize,
+    telemetry: PlannerAmplificationTelemetry,
+) -> Result<AttemptAmplificationEvidence> {
+    if attempt == 0 {
+        bail!("attempt amplification telemetry requires attempt >= 1");
+    }
+    telemetry
+        .validate()
+        .map_err(|reason| anyhow!("invalid attempt amplification telemetry: {reason}"))?;
+    let evidence = AttemptAmplificationEvidence {
+        version: ATTEMPT_AMPLIFICATION_VERSION,
+        run_id: run_id.as_str().to_string(),
+        assignment_id: assignment_id.to_string(),
+        attempt,
+        telemetry,
+    };
+    let relative = attempt_amplification_relative_path(assignment_id, attempt);
+    with_supervisor_artifacts(artifacts, |writer, _| {
+        writer.write_json(
+            &relative,
+            &evidence,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        Ok(())
+    })?;
+    Ok(evidence)
+}
+
+/// Fit measured transition-cost samples and oscillation telemetry from a set of
+/// authenticated `AttemptOutcomeEvidence` rows.
+///
+/// Unverified attempts, attempts whose observed identity disagrees with the
+/// requested candidate, and attempts with incomplete five-bucket costs are
+/// excluded fail-closed. Fitted class costs are emitted only once the class
+/// sample count reaches `MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES`.
+pub(super) fn fit_transition_calibration_from_attempts(
+    attempts: &[AttemptOutcomeEvidence],
+) -> AuthenticatedTransitionCalibration {
+    let mut verified_by_lane: BTreeMap<(String, AgentRole), Vec<(&AttemptOutcomeEvidence, u64)>> =
+        BTreeMap::new();
+    let mut baseline_costs: BTreeMap<(String, AgentRole, CandidateKey), Vec<u64>> = BTreeMap::new();
+    let mut observed_attempts = 0u32;
+
+    for row in attempts {
+        if !row.verified_execution || row.attempt == 0 {
+            continue;
+        }
+        let Some(binding) = row.selection.as_ref() else {
+            continue;
+        };
+        let Some(observed) = row.observed_candidate.as_ref() else {
+            continue;
+        };
+        if observed != &binding.requested_candidate {
+            continue;
+        }
+        let Some([execution, review, rework, rereview, environment]) = row.costs.complete() else {
+            continue;
+        };
+        let Some(total_cost) = execution
+            .checked_add(review)
+            .and_then(|v| v.checked_add(rework))
+            .and_then(|v| v.checked_add(rereview))
+            .and_then(|v| v.checked_add(environment))
+        else {
+            continue;
+        };
+        observed_attempts = observed_attempts.saturating_add(1);
+        verified_by_lane
+            .entry((row.run_id.clone(), binding.role))
+            .or_default()
+            .push((row, total_cost));
+        baseline_costs
+            .entry((row.run_id.clone(), binding.role, observed.clone()))
+            .or_default()
+            .push(total_cost);
+    }
+
+    let mut samples = Vec::new();
+    let mut transition_count = 0u32;
+    let mut switch_count = 0u32;
+    let mut oscillation_count = 0u32;
+    let mut model_change_costs: Vec<u64> = Vec::new();
+    let mut runtime_change_costs: Vec<u64> = Vec::new();
+
+    for ((run_id, role), mut sequence) in verified_by_lane {
+        sequence.sort_by(|(left, _), (right, _)| {
+            (&left.assignment_id, left.attempt).cmp(&(&right.assignment_id, right.attempt))
+        });
+        let mut trajectory: Vec<(&CandidateKey, u64, &AttemptOutcomeEvidence)> = Vec::new();
+        for (row, total_cost) in sequence {
+            let Some(observed) = row.observed_candidate.as_ref() else {
+                continue;
+            };
+            if let Some((prev_candidate, prev_cost, _)) = trajectory.last() {
+                transition_count = transition_count.saturating_add(1);
+                let class = if prev_candidate.runtime != observed.runtime {
+                    TransitionClass::RuntimeAdapterChange
+                } else if prev_candidate.model != observed.model {
+                    TransitionClass::ModelChangeSameRuntime
+                } else {
+                    TransitionClass::Continue
+                };
+                if class.is_switch() {
+                    switch_count = switch_count.saturating_add(1);
+                    if trajectory.len() >= 2 {
+                        let two_back = trajectory[trajectory.len() - 2].0;
+                        if two_back.runtime == observed.runtime
+                            && two_back.model == observed.model
+                            && (prev_candidate.runtime != observed.runtime
+                                || prev_candidate.model != observed.model)
+                        {
+                            oscillation_count = oscillation_count.saturating_add(1);
+                        }
+                    }
+                    // Measured transition overhead: maximum of explicit
+                    // rework/rereview overhead on the switch attempt and the
+                    // positive total-cost delta over the destination candidate's
+                    // minimum observed baseline cost (or previous attempt cost
+                    // if no same-candidate baseline exists), avoiding double-
+                    // counting rework that is already included in `total_cost`.
+                    let baseline = baseline_costs
+                        .get(&(run_id.clone(), role, observed.clone()))
+                        .and_then(|costs| costs.iter().copied().min())
+                        .unwrap_or(*prev_cost);
+                    let rework_overhead = row
+                        .costs
+                        .rework_cost_microunits
+                        .unwrap_or(0)
+                        .saturating_add(row.costs.rereview_cost_microunits.unwrap_or(0));
+                    let delta_overhead = total_cost.saturating_sub(baseline);
+                    let observed_cost_microunits = rework_overhead.max(delta_overhead);
+                    match class {
+                        TransitionClass::ModelChangeSameRuntime => {
+                            model_change_costs.push(observed_cost_microunits);
+                        }
+                        TransitionClass::RuntimeAdapterChange => {
+                            runtime_change_costs.push(observed_cost_microunits);
+                        }
+                        TransitionClass::Continue | TransitionClass::FreshSessionOrWorktree => {}
+                    }
+                    samples.push(AuthenticatedTransitionSample {
+                        class,
+                        from_candidate: (*prev_candidate).clone(),
+                        to_candidate: observed.clone(),
+                        observed_cost_microunits,
+                    });
+                }
+            }
+            trajectory.push((observed, total_cost, row));
+        }
+    }
+
+    let model_change_samples = u32::try_from(model_change_costs.len()).unwrap_or(u32::MAX);
+    let runtime_change_samples = u32::try_from(runtime_change_costs.len()).unwrap_or(u32::MAX);
+    let fitted_model_change_microunits =
+        if model_change_samples >= MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES {
+            mean_u64(&model_change_costs)
+        } else {
+            None
+        };
+    let fitted_runtime_change_microunits =
+        if runtime_change_samples >= MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES {
+            mean_u64(&runtime_change_costs)
+        } else {
+            None
+        };
+
+    AuthenticatedTransitionCalibration {
+        samples,
+        telemetry: AuthenticatedOscillationTelemetry {
+            calibration_threshold: MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES,
+            observed_attempts,
+            transition_count,
+            switch_count,
+            oscillation_count,
+            model_change_samples,
+            runtime_change_samples,
+            fitted_model_change_microunits,
+            fitted_runtime_change_microunits,
+        },
+    }
+}
+
+fn mean_u64(values: &[u64]) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    let sum = values
+        .iter()
+        .try_fold(0u128, |acc, value| acc.checked_add(u128::from(*value)))?;
+    let count = u128::try_from(values.len()).ok()?;
+    let rounded = sum.checked_add(count / 2)?.checked_div(count)?;
+    u64::try_from(rounded).ok()
+}
+
 pub(super) fn record_parent_auditor_retry(
     artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
     original: &AttemptOutcomeEvidence,
@@ -1306,7 +1759,53 @@ pub(super) fn record_parent_terminal_assignment_result(
         quality_failure_mode,
     )?;
     write_attempt_evidence(artifacts, &stamped)?;
+    sync_attempt_amplification_review_outcome(artifacts, &stamped, result)?;
     Ok(stamped)
+}
+
+fn sync_attempt_amplification_review_outcome(
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    evidence: &AttemptOutcomeEvidence,
+    result: OutcomeResult,
+) -> Result<()> {
+    let relative = attempt_amplification_relative_path(&evidence.assignment_id, evidence.attempt);
+    with_supervisor_artifacts(artifacts, |writer, _| {
+        let full_path = writer.run_dir().join(&relative);
+        if !full_path.exists() {
+            return Ok(());
+        }
+        let bytes =
+            read_bounded_regular_file_nofollow(&full_path, THIS_RUN_ATTEMPT_EVIDENCE_MAX_BYTES)
+                .with_context(|| {
+                    format!(
+                "attempt amplification evidence '{}' failed bounded read during terminal stamp",
+                relative.display()
+            )
+                })?;
+        let mut amp =
+            serde_json::from_slice::<AttemptAmplificationEvidence>(&bytes).with_context(|| {
+                format!(
+                    "attempt amplification evidence '{}' is invalid JSON",
+                    relative.display()
+                )
+            })?;
+        if amp.version != ATTEMPT_AMPLIFICATION_VERSION
+            || amp.run_id != evidence.run_id
+            || amp.assignment_id != evidence.assignment_id
+            || amp.attempt != evidence.attempt
+        {
+            bail!(
+                "attempt amplification evidence '{}' binding mismatch during terminal stamp",
+                relative.display()
+            );
+        }
+        amp.telemetry.parent_review_outcome = Some(result);
+        amp.telemetry.validate().map_err(|reason| {
+            anyhow!("invalid amplification telemetry on terminal stamp: {reason}")
+        })?;
+        writer.write_json(&relative, &amp, ArtifactFileDisposition::PrivateEvidence)?;
+        Ok(())
+    })
 }
 
 fn parent_result_is_live_authenticated_stamp(row: &AttemptOutcomeEvidence) -> bool {
@@ -1330,6 +1829,7 @@ fn parent_result_is_live_authenticated_stamp(row: &AttemptOutcomeEvidence) -> bo
 pub(super) struct FrozenOutcomeHistory {
     pub provenance: crate::selection::AuthenticatedOutcomeHistoryProvenance,
     rows: Vec<OutcomeRecord>,
+    transition_calibration: AuthenticatedTransitionCalibration,
 }
 
 impl FrozenOutcomeHistory {
@@ -1348,6 +1848,10 @@ impl FrozenOutcomeHistory {
             .cloned()
             .collect()
     }
+
+    pub(super) fn transition_calibration(&self) -> &AuthenticatedTransitionCalibration {
+        &self.transition_calibration
+    }
 }
 
 pub(super) fn load_frozen_outcome_history(
@@ -1358,6 +1862,7 @@ pub(super) fn load_frozen_outcome_history(
     let mut exclusions = Vec::new();
     let mut candidates: BTreeMap<(String, String, usize), Vec<Option<OutcomeRecord>>> =
         BTreeMap::new();
+    let mut authenticated_attempts: Vec<AttemptOutcomeEvidence> = Vec::new();
     for summary in crate::artifacts::list_runs(repo, RunArtifactFamily::Supervise)?.runs {
         if summary.run_id == current_run.as_str() {
             continue;
@@ -1396,6 +1901,8 @@ pub(super) fn load_frozen_outcome_history(
         let final_sha = crate::artifacts::state_auth::sha256_hex(&final_bytes);
         let mut last_attempt_by_assignment = BTreeMap::<String, usize>::new();
         let mut manifest_attempt_counts = BTreeMap::<(String, String, usize), usize>::new();
+        let mut amplification_by_attempt =
+            BTreeMap::<(String, String, usize), Option<PlannerAmplificationTelemetry>>::new();
         for file in &reader.finalization().files {
             if !file.path.starts_with(ATTEMPT_EVIDENCE_DIR)
                 || file
@@ -1404,6 +1911,53 @@ pub(super) fn load_frozen_outcome_history(
                     .and_then(|extension| extension.to_str())
                     != Some("json")
             {
+                continue;
+            }
+            let Some(name) = file.path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if let Some((assignment, ordinal)) = attempt_amplification_name_parts(name) {
+                let source = format!(
+                    "{}:{}:{}:{}",
+                    run_id.as_str(),
+                    file.path.display(),
+                    final_sha,
+                    file.sha256
+                );
+                let Ok(ordinal) = ordinal.parse::<usize>() else {
+                    exclusions.push(format!("{source}:invalid_amplification_binding"));
+                    continue;
+                };
+                let Ok(bytes) = reader.read(&file.path) else {
+                    exclusions.push(format!("{source}:unreadable_amplification"));
+                    continue;
+                };
+                let Ok(amp) = serde_json::from_slice::<AttemptAmplificationEvidence>(&bytes) else {
+                    exclusions.push(format!("{source}:invalid_amplification"));
+                    continue;
+                };
+                let expected_path = attempt_amplification_relative_path(assignment, ordinal);
+                if amp.version != ATTEMPT_AMPLIFICATION_VERSION
+                    || amp.run_id != run_id.as_str()
+                    || amp.assignment_id != assignment
+                    || amp.attempt == 0
+                    || amp.attempt != ordinal
+                    || file.path != expected_path
+                    || amp.telemetry.validate().is_err()
+                {
+                    exclusions.push(format!("{source}:invalid_amplification_binding"));
+                    continue;
+                }
+                let key = (amp.run_id, amp.assignment_id, amp.attempt);
+                match amplification_by_attempt.get_mut(&key) {
+                    Some(slot) => {
+                        *slot = None;
+                        exclusions.push(format!("{source}:duplicate_amplification"));
+                    }
+                    None => {
+                        amplification_by_attempt.insert(key, Some(amp.telemetry));
+                    }
+                }
                 continue;
             }
             if let Ok(bytes) = reader.read(&file.path) {
@@ -1415,9 +1969,6 @@ pub(super) fn load_frozen_outcome_history(
                     }
                 }
             }
-            let Some(name) = file.path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
             let Some((assignment, ordinal)) = name
                 .strip_suffix(".json")
                 .and_then(|name| name.rsplit_once(".attempt-"))
@@ -1434,6 +1985,14 @@ pub(super) fn load_frozen_outcome_history(
         for file in &reader.finalization().files {
             if !file.path.starts_with(ATTEMPT_EVIDENCE_DIR)
                 || file.path.extension().and_then(|s| s.to_str()) != Some("json")
+            {
+                continue;
+            }
+            if file
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| attempt_amplification_name_parts(name).is_some())
             {
                 continue;
             }
@@ -1555,9 +2114,14 @@ pub(super) fn load_frozen_outcome_history(
             }
             sources.push(source.clone());
             let key = (row.run_id.clone(), row.assignment_id.clone(), row.attempt);
-            let projected = project_numeric_row(&row);
+            let amplification = amplification_by_attempt
+                .get(&key)
+                .and_then(|value| value.clone());
+            let projected = project_numeric_row_with_amplification(&row, amplification);
             if projected.is_none() {
                 exclusions.push(format!("{}:unknown_or_ineligible_numeric_evidence", source));
+            } else {
+                authenticated_attempts.push(row);
             }
             candidates.entry(key).or_default().push(projected);
         }
@@ -1575,6 +2139,7 @@ pub(super) fn load_frozen_outcome_history(
     rows.sort_by(|a, b| a.attempt_id.cmp(&b.attempt_id));
     sources.sort();
     exclusions.sort();
+    let transition_calibration = fit_transition_calibration_from_attempts(&authenticated_attempts);
     let snapshot_bytes =
         serde_json::to_vec(&(sources.as_slice(), exclusions.as_slice(), rows.as_slice()))?;
     Ok(FrozenOutcomeHistory {
@@ -1585,10 +2150,19 @@ pub(super) fn load_frozen_outcome_history(
             projected_attempt_count: rows.len(),
         },
         rows,
+        transition_calibration,
     })
 }
 
+#[cfg(test)]
 fn project_numeric_row(row: &AttemptOutcomeEvidence) -> Option<OutcomeRecord> {
+    project_numeric_row_with_amplification(row, None)
+}
+
+fn project_numeric_row_with_amplification(
+    row: &AttemptOutcomeEvidence,
+    amplification: Option<PlannerAmplificationTelemetry>,
+) -> Option<OutcomeRecord> {
     let binding = row.selection.as_ref()?;
     let observed = row.observed_candidate.as_ref()?;
     if observed != &binding.requested_candidate {
@@ -1618,6 +2192,14 @@ fn project_numeric_row(row: &AttemptOutcomeEvidence) -> Option<OutcomeRecord> {
     }
     let result = row.parent_result?;
     let [execution, review, rework, rereview, environment] = row.costs.complete()?;
+    if let Some(telemetry) = amplification.as_ref() {
+        telemetry.validate().ok()?;
+        if let Some(review_outcome) = telemetry.parent_review_outcome {
+            if review_outcome != result {
+                return None;
+            }
+        }
+    }
     let attempt_id = format!("{}:{}:{}", row.run_id, row.assignment_id, row.attempt);
     Some(OutcomeRecord {
         pricing: row.pricing.clone(),
@@ -1641,12 +2223,14 @@ fn project_numeric_row(row: &AttemptOutcomeEvidence) -> Option<OutcomeRecord> {
         environment_cost_microunits: environment,
         environment_failures: Vec::new(),
         fixed_cause_relaunch: None,
+        amplification,
     })
 }
 
 /// Convert this-run attempt evidence into a selector outcome only when the
 /// parent already recorded a terminal accepted or rejected result. Cost-only
 /// rows and attempts without `parent_result` do not invent quality.
+#[cfg(test)]
 pub(super) fn outcome_record_from_this_run_attempt(
     evidence: &AttemptOutcomeEvidence,
 ) -> Option<OutcomeRecord> {
@@ -1656,6 +2240,7 @@ pub(super) fn outcome_record_from_this_run_attempt(
     }
 }
 
+#[cfg(test)]
 pub(super) fn this_run_outcome_records<'a>(
     evidence: impl IntoIterator<Item = &'a AttemptOutcomeEvidence>,
 ) -> Vec<OutcomeRecord> {
@@ -1754,10 +2339,83 @@ pub(super) fn load_this_run_attempt_evidence(run_dir: &Path) -> Result<ThisRunAt
 
 pub(super) fn load_this_run_outcome_records(run_dir: &Path) -> Result<ThisRunOutcomeLoad> {
     let load = load_this_run_attempt_evidence(run_dir)?;
+    let (amplification, amp_exclusions) = load_this_run_amplification_evidence(run_dir)?;
+    let mut records = load
+        .evidence
+        .iter()
+        .filter_map(|row| match row.parent_result {
+            Some(OutcomeResult::Accepted | OutcomeResult::Rejected) => {
+                let key = (row.run_id.clone(), row.assignment_id.clone(), row.attempt);
+                project_numeric_row_with_amplification(row, amplification.get(&key).cloned())
+            }
+            Some(OutcomeResult::Blocked) | None => None,
+        })
+        .collect::<Vec<_>>();
+    records.sort_by(|left, right| left.attempt_id.cmp(&right.attempt_id));
+    let mut exclusions = load.exclusions;
+    exclusions.extend(amp_exclusions);
+    exclusions.sort();
     Ok(ThisRunOutcomeLoad {
-        records: this_run_outcome_records(&load.evidence),
-        exclusions: load.exclusions,
+        records,
+        exclusions,
     })
+}
+
+type AttemptAmplificationKey = (String, String, usize);
+type ThisRunAmplificationLoad = (
+    BTreeMap<AttemptAmplificationKey, PlannerAmplificationTelemetry>,
+    Vec<String>,
+);
+
+fn load_this_run_amplification_evidence(run_dir: &Path) -> Result<ThisRunAmplificationLoad> {
+    let attempts_dir = run_dir.join(ATTEMPT_EVIDENCE_DIR);
+    let entries = match std::fs::read_dir(&attempts_dir) {
+        Ok(entries) => entries,
+        Err(_) => return Ok((BTreeMap::new(), Vec::new())),
+    };
+    let mut telemetry_map = BTreeMap::new();
+    let mut exclusions = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some((assignment, ordinal)) = attempt_amplification_name_parts(name) else {
+            continue;
+        };
+        let Ok(ordinal) = ordinal.parse::<usize>() else {
+            exclusions.push(this_run_exclusion(name, "invalid_amplification_name"));
+            continue;
+        };
+        let bytes = read_bounded_regular_file_nofollow(&path, THIS_RUN_ATTEMPT_EVIDENCE_MAX_BYTES)
+            .with_context(|| {
+                format!(
+                    "this-run amplification evidence '{name}' failed authenticated bounded read"
+                )
+            })?;
+        let Ok(evidence) = serde_json::from_slice::<AttemptAmplificationEvidence>(&bytes) else {
+            exclusions.push(this_run_exclusion(name, "invalid_amplification"));
+            continue;
+        };
+        if evidence.version != ATTEMPT_AMPLIFICATION_VERSION
+            || evidence.attempt == 0
+            || evidence.attempt != ordinal
+            || evidence.assignment_id != assignment
+            || evidence.telemetry.validate().is_err()
+        {
+            exclusions.push(this_run_exclusion(name, "invalid_amplification_binding"));
+            continue;
+        }
+        telemetry_map.insert(
+            (evidence.run_id, evidence.assignment_id, evidence.attempt),
+            evidence.telemetry,
+        );
+    }
+    exclusions.sort();
+    Ok((telemetry_map, exclusions))
 }
 
 #[cfg(test)]
@@ -2223,6 +2881,7 @@ mod tests {
             AgentRole::Worker,
             Some("gemini-4-carbon-medium"),
             &pricing,
+            None,
         );
         assert!(observed_candidate.is_none());
         assert_eq!(cost, Some(6_750));
@@ -2312,6 +2971,7 @@ mod tests {
                 projected_attempt_count: 1,
             },
             rows: vec![row],
+            transition_calibration: AuthenticatedTransitionCalibration::default(),
         };
         assert_eq!(
             frozen
@@ -3560,6 +4220,7 @@ mod tests {
                 projected_attempt_count: 1,
             },
             rows: vec![row.clone()],
+            transition_calibration: AuthenticatedTransitionCalibration::default(),
         };
         assert_eq!(snapshot.outcomes_for(&row.task), vec![row]);
         let mut other = snapshot.rows[0].task.clone();
@@ -5767,5 +6428,204 @@ mod tests {
         assert_eq!(recorded.costs.rereview_cost_microunits, Some(5_000_000));
         assert!(recorded.costs.environment_cost_microunits.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn api_token_pricing_computes_attributable_cost_and_fails_closed_when_zero() -> Result<()> {
+        let pricing = ApiTokenPricing {
+            input_microusd_per_mtok: 2_000_000,
+            cached_input_microusd_per_mtok: 500_000,
+            output_microusd_per_mtok: 8_000_000,
+        };
+        // 1M uncached input ($2) + 1M output ($8) = $10 -> 1_000_000 microunits (100_000 / USD)
+        let cost = api_token_pricing_cost_microunits(pricing, 1_000_000, 0, 1_000_000);
+        assert_eq!(cost, Some(1_000_000));
+
+        let zero_pricing = ApiTokenPricing {
+            input_microusd_per_mtok: 0,
+            cached_input_microusd_per_mtok: 0,
+            output_microusd_per_mtok: 0,
+        };
+        assert_eq!(
+            api_token_pricing_cost_microunits(zero_pricing, 1_000_000, 0, 1_000_000),
+            None
+        );
+
+        // Verify catalog/prior ApiTokenPricing fallback works in parent_attempt_observation_with_priors
+        // when dated_plan_pricing does not list the model.
+        let (temp, repo) = super::super::tests::injected_repository();
+        let external_run = parent_run_with_codex_evidence(
+            &temp,
+            &repo,
+            trusted_codex_parent_evidence(TrustedCodexParentEvidenceInput {
+                requested_model: Some("gpt-5.6-sol"),
+                requested_effort: Some("high"),
+                rollout_model: "gpt-5.6-sol",
+                rollout_effort: "high",
+                observed_model: "gpt-5.6-sol",
+                observed_effort: "high",
+                server_rerouted: None,
+                usage: known_codex_usage(500_000, 250_000),
+                resolution_status: "complete",
+            }),
+        );
+        let mut priors = crate::selection::built_in_prior_dataset()?.models;
+        for prior in &mut priors {
+            if prior.runtime == "codex" && prior.model == "gpt-5.6-sol" {
+                prior.api_pricing = Some(pricing);
+            }
+        }
+        let empty_plan_pricing = BTreeMap::new();
+        let (_, observed_cost) = parent_attempt_observation_with_priors(
+            Some(&external_run),
+            AgentRole::Worker,
+            "codex",
+            Some("gpt-5.6-sol"),
+            Some("high"),
+            None,
+            Some(&priors),
+            &empty_plan_pricing,
+        );
+        // 0.5M * $2 ($1) + 0.25M * $8 ($2) = $3 -> 300_000 microunits
+        assert_eq!(observed_cost, Some(300_000));
+        Ok(())
+    }
+
+    #[test]
+    fn amplification_telemetry_round_trips_through_this_run_loader_and_fails_closed() -> Result<()>
+    {
+        let (_temp, repo) = super::super::tests::injected_repository();
+        let run_id = RunId::new("amp-roundtrip-run")?;
+        let mut writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "mars-supervise",
+        )?;
+        let run_dir = writer.run_dir().to_path_buf();
+        let mut journal = None;
+        let mut kpis = AutonomyKpiCollector::default();
+        let artifacts = Mutex::new(SharedSupervisorArtifacts {
+            writer: &mut writer,
+            journal: &mut journal,
+            autonomy_kpis: &mut kpis,
+            checkpoint: None,
+        });
+
+        let mut row = fixture();
+        row.run_id = run_id.as_str().to_string();
+        row.parent_result = None;
+        row.parent_cause = None;
+        write_attempt_evidence(&artifacts, &row)?;
+
+        let telemetry =
+            PlannerAmplificationTelemetry::from_observed(1_000, 4_500, 75_000, 1, 1, 1, None)
+                .expect("valid telemetry");
+        record_attempt_amplification_telemetry(
+            &artifacts,
+            &run_id,
+            &row.assignment_id,
+            row.attempt,
+            telemetry,
+        )?;
+
+        // Terminal parent stamp propagates parent_review_outcome onto the amplification file.
+        let stamped = record_parent_terminal_assignment_result(
+            &artifacts,
+            &row,
+            OutcomeResult::Accepted,
+            None,
+            None,
+        )?;
+        assert_eq!(stamped.parent_result, Some(OutcomeResult::Accepted));
+
+        let loaded = load_this_run_outcome_records(&run_dir)?;
+        assert_eq!(loaded.records.len(), 1);
+        let amp = loaded.records[0]
+            .amplification
+            .as_ref()
+            .expect("projected amplification telemetry");
+        assert_eq!(amp.amplification_ratio_bp, 45_000);
+        assert_eq!(amp.downstream_worker_cost_microunits, 75_000);
+        assert_eq!(amp.conflict_count, 1);
+        assert_eq!(amp.parent_review_outcome, Some(OutcomeResult::Accepted));
+
+        // Corrupt amplification ratio must be excluded fail-closed without poisoning valid rows.
+        std::fs::write(
+            run_dir.join("selection-attempts/other.amplification-1.json"),
+            r#"{"version":1,"run_id":"amp-roundtrip-run","assignment_id":"other","attempt":1,"telemetry":{"planner_tokens":100,"downstream_worker_tokens":500,"downstream_worker_cost_microunits":10,"retry_count":0,"churn_count":0,"conflict_count":0,"amplification_ratio_bp":999}}"#,
+        )?;
+        let loaded_with_bad = load_this_run_outcome_records(&run_dir)?;
+        assert!(loaded_with_bad
+            .exclusions
+            .iter()
+            .any(|e| e.contains("invalid_amplification_binding")));
+        Ok(())
+    }
+
+    #[test]
+    fn transition_calibration_fits_at_threshold_detects_oscillation_and_falls_back_below() {
+        let make_attempt = |assignment: &str,
+                            attempt: usize,
+                            runtime: &str,
+                            model: &str,
+                            exec: u64,
+                            rework: u64| {
+            let mut row = fixture();
+            let candidate = CandidateKey {
+                account_id: None,
+                runtime: runtime.to_string(),
+                model: model.to_string(),
+                effort: ReasoningEffort::High,
+            };
+            row.assignment_id = assignment.to_string();
+            row.attempt = attempt;
+            row.requested_runtime = runtime.to_string();
+            row.requested_model = Some(model.to_string());
+            row.observed_candidate = Some(candidate.clone());
+            row.selection.as_mut().unwrap().requested_candidate = candidate;
+            row.costs = AttemptAttributableCosts {
+                execution_cost_microunits: Some(exec),
+                review_cost_microunits: Some(1_000),
+                rework_cost_microunits: Some(rework),
+                rereview_cost_microunits: Some(0),
+                environment_cost_microunits: Some(0),
+            };
+            row
+        };
+
+        // 2 model switches (< threshold 3) -> fitted_model_change_microunits stays None.
+        let below = vec![
+            make_attempt("a-1", 1, "codex", "model-a", 10_000, 0),
+            make_attempt("a-2", 1, "codex", "model-b", 12_000, 3_000),
+            make_attempt("a-3", 1, "codex", "model-a", 12_000, 4_000),
+        ];
+        let cal_below = fit_transition_calibration_from_attempts(&below);
+        assert_eq!(cal_below.telemetry.model_change_samples, 2);
+        assert_eq!(cal_below.telemetry.oscillation_count, 1);
+        assert!(cal_below.telemetry.fitted_model_change_microunits.is_none());
+
+        // 3 model switches (>= threshold 3) with A -> B -> A -> B oscillation -> fitted cost emitted.
+        let mut calibrated = below;
+        calibrated.push(make_attempt("a-4", 1, "codex", "model-b", 12_000, 5_000));
+        let cal = fit_transition_calibration_from_attempts(&calibrated);
+        assert_eq!(cal.telemetry.model_change_samples, 3);
+        assert_eq!(cal.telemetry.switch_count, 3);
+        assert_eq!(cal.telemetry.oscillation_count, 2);
+        // Observed switch costs:
+        // - a-1 -> a-2 (model-b, baseline 16_000, total 16_000, rework 3_000): max(3_000, 0) = 3_000
+        // - a-2 -> a-3 (model-a, baseline 11_000, total 17_000, rework 4_000): max(4_000, 6_000) = 6_000
+        // - a-3 -> a-4 (model-b, baseline 16_000, total 18_000, rework 5_000): max(5_000, 2_000) = 5_000
+        // Rounded mean: (3_000 + 6_000 + 5_000) / 3 = 4_667.
+        assert_eq!(cal.telemetry.fitted_model_change_microunits, Some(4_667));
+        assert!(cal.telemetry.fitted_runtime_change_microunits.is_none());
+
+        // Unverified or incomplete-cost attempts are ignored fail-closed.
+        let mut unverified = make_attempt("a-5", 1, "grok", "grok-1", 10_000, 9_000);
+        unverified.verified_execution = false;
+        let mut with_unverified = calibrated;
+        with_unverified.push(unverified);
+        let cal_clean = fit_transition_calibration_from_attempts(&with_unverified);
+        assert_eq!(cal_clean.telemetry.runtime_change_samples, 0);
     }
 }

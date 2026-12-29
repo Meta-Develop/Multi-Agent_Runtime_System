@@ -3747,6 +3747,7 @@ impl fmt::Display for EvaluationEvidenceKind {
     }
 }
 
+mod benchmark_suite;
 mod coordination_tokens;
 mod executed_experiment;
 mod executed_measurements;
@@ -3757,6 +3758,14 @@ mod runtime_binding;
 pub use crate::merge::held_out::{CommandObservation, CommandObservationStatus};
 pub use crate::supervise::held_out::{
     HeldOutCandidateEvidence, HeldOutCommandEvidence, HeldOutRunBinding,
+};
+pub use benchmark_suite::{
+    build_phase_b_experiment_manifest, compute_empirical_economics_kpis,
+    default_multi_workstream_benchmark_spec, enforce_benchmark_manifest_budget,
+    generate_multi_workstream_fixture_repo, verify_fixture_language_coverage, BenchmarkBudget,
+    BenchmarkRunGovernanceTelemetry, BenchmarkWaveSpec, EmpiricalEconomicsKpis,
+    GeneratedBenchmarkFixture, MultiWorkstreamBenchmarkSpec, ProfileEconomicsKpis,
+    BENCHMARK_SUITE_SCHEMA_VERSION,
 };
 pub use coordination_tokens::{
     coordination_token_observation, summarize_coordination_observations, CoordinationRoleTokens,

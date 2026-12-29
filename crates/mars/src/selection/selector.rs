@@ -988,6 +988,18 @@ fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
                 &relaunch.same_cause_fix_verification,
             )?;
         }
+        if let Some(amplification) = &outcome.amplification {
+            amplification.validate().map_err(|reason| {
+                SelectionError::InvalidInput(format!("outcome.amplification: {reason}"))
+            })?;
+            if let Some(review_outcome) = amplification.parent_review_outcome {
+                if review_outcome != outcome.result {
+                    return invalid(
+                        "outcome.amplification.parent_review_outcome must match outcome.result",
+                    );
+                }
+            }
+        }
     }
     if duplicate_by(&input.outcomes, |outcome| outcome.attempt_id.as_str()) {
         return invalid("outcome ledger contains a duplicate attempt_id");
@@ -1556,6 +1568,7 @@ fn evaluate_candidate(
                 candidate: &candidate,
                 signals: &input.signals,
                 outcomes: &input.outcomes,
+                ledger: &ledger,
                 posterior_quality_basis_points: posterior_quality,
                 authority_quality_basis_points: authority_quality,
                 expected_total_cost_per_accepted_task_microunits: expected_cost,
@@ -1828,9 +1841,13 @@ fn evaluate_loaded_policy_candidate(
     let score = if reasons.is_empty() {
         let switch = resolve_switch_cost(input, &candidate, switch_evidence)?;
         let configured_switch_cost = switch.configured_profile_prior_microunits;
-        let applied_switch_cost = u64::try_from(switch.estimate.total_cost_micros)
-            .map_err(|_| SelectionError::InvalidInput("negative routing switch cost".into()))?
-            .max(configured_switch_cost);
+        let evidence_derived_switch_cost = u64::try_from(switch.estimate.total_cost_micros)
+            .map_err(|_| SelectionError::InvalidInput("negative routing switch cost".into()))?;
+        let applied_switch_cost = applied_switch_cost_microunits(
+            &switch,
+            evidence_derived_switch_cost,
+            configured_switch_cost,
+        );
         let pool = pool.ok_or_else(|| {
             SelectionError::InvalidInput("selected policy candidate lost pool".into())
         })?;
@@ -2020,6 +2037,8 @@ fn evaluate_loaded_policy_candidate(
             &input.outcomes,
             quality_for_pressure,
         )?;
+        let downstream_amplification_cost_microunits =
+            downstream_amplification_cost_microunits(profile, &ledger, quality_for_pressure)?;
         let cross_family_audit_discount_microunits =
             cross_family_audit_discount(profile, &input.task, &candidate, &input.signals);
         let quota_cost_subtotal = checked_sum_costs(
@@ -2042,6 +2061,7 @@ fn evaluate_loaded_policy_candidate(
                 applied_switch_cost,
                 retry_cost_microunits,
                 trait_risk_cost_microunits,
+                downstream_amplification_cost_microunits,
             ],
             "loaded routing objective",
         )?;
@@ -2076,6 +2096,7 @@ fn evaluate_loaded_policy_candidate(
             retry_cost_microunits,
             degrade_cost_microunits: effort_penalty,
             trait_risk_cost_microunits,
+            downstream_amplification_cost_microunits,
             cross_family_audit_discount_microunits,
             expiring_quota_burndown_discount_microunits,
             switch_transition: switch.estimate.class,
@@ -2364,6 +2385,7 @@ struct CandidateScoringInput<'a> {
     candidate: &'a CandidateKey,
     signals: &'a DynamicSignals,
     outcomes: &'a [OutcomeRecord],
+    ledger: &'a LedgerSummary,
     posterior_quality_basis_points: u16,
     authority_quality_basis_points: Option<u16>,
     expected_total_cost_per_accepted_task_microunits: u64,
@@ -2438,6 +2460,67 @@ fn resolve_switch_cost(
     })
 }
 
+fn is_calibrated_measured_switch_cost(switch: &ResolvedSwitchCost) -> bool {
+    switch.origin == SwitchCostEvidenceOrigin::OptimizerEstimate
+        && switch.estimate.status == crate::optimizer::switch_cost::SwitchEvidenceStatus::Measured
+        && switch.estimate.sample_count >= MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES
+}
+
+fn applied_switch_cost_microunits(
+    switch: &ResolvedSwitchCost,
+    evidence_derived_microunits: u64,
+    configured_fallback_microunits: u64,
+) -> u64 {
+    if !switch.estimate.class.is_switch() {
+        return 0;
+    }
+    if is_calibrated_measured_switch_cost(switch) {
+        evidence_derived_microunits
+    } else {
+        evidence_derived_microunits.max(configured_fallback_microunits)
+    }
+}
+
+fn downstream_amplification_cost_microunits(
+    profile: &SelectorCalibration,
+    ledger: &LedgerSummary,
+    posterior_quality_basis_points: u16,
+) -> Result<u64, SelectionError> {
+    if ledger.amplification_samples == 0 {
+        return Ok(0);
+    }
+    let samples = u128::from(ledger.amplification_samples);
+    let mean_downstream_cost = u128::from(ledger.downstream_worker_cost_microunits) / samples;
+    let friction_events = u128::from(ledger.downstream_retry_count)
+        .checked_add(u128::from(ledger.downstream_churn_count))
+        .and_then(|sum| sum.checked_add(u128::from(ledger.downstream_conflict_count)))
+        .ok_or_else(|| {
+            SelectionError::InvalidInput("downstream amplification friction overflowed".to_string())
+        })?;
+    let mean_friction_penalty = friction_events
+        .checked_mul(u128::from(profile.retry_penalty_microunits))
+        .ok_or_else(|| {
+            SelectionError::InvalidInput("downstream amplification penalty overflowed".to_string())
+        })?
+        / samples;
+    let raw_amplification_cost = u128_to_u64(
+        mean_downstream_cost
+            .checked_add(mean_friction_penalty)
+            .ok_or_else(|| {
+                SelectionError::InvalidInput("downstream amplification cost overflowed".to_string())
+            })?,
+        "downstream amplification cost",
+    )?;
+    if raw_amplification_cost == 0 {
+        return Ok(0);
+    }
+    normalize_cost_per_accepted(
+        raw_amplification_cost,
+        posterior_quality_basis_points,
+        "downstream amplification cost per accepted task",
+    )
+}
+
 fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, SelectionError> {
     let CandidateScoringInput {
         selection_input,
@@ -2451,6 +2534,7 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         candidate,
         signals,
         outcomes,
+        ledger,
         posterior_quality_basis_points,
         authority_quality_basis_points,
         expected_total_cost_per_accepted_task_microunits,
@@ -2530,11 +2614,11 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         switch.estimate.applied_objective_term_micros(true),
         "evidence-derived canonical context-switch estimate",
     )?;
-    let applied_switch_cost_microunits = if switch_transition.is_switch() {
-        evidence_derived_switch_cost_microunits.max(configured_switch_cost_microunits)
-    } else {
-        0
-    };
+    let applied_switch_cost_microunits = applied_switch_cost_microunits(
+        &switch,
+        evidence_derived_switch_cost_microunits,
+        configured_switch_cost_microunits,
+    );
     let switch_cost_microunits = normalize_cost_per_accepted(
         applied_switch_cost_microunits,
         posterior_quality_basis_points,
@@ -2549,6 +2633,8 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         outcomes,
         posterior_quality_basis_points,
     )?;
+    let downstream_amplification_cost_microunits =
+        downstream_amplification_cost_microunits(profile, ledger, posterior_quality_basis_points)?;
     let cross_family_audit_discount_microunits =
         cross_family_audit_discount(profile, task, candidate, signals);
     let quota_cost_subtotal = checked_sum_costs(
@@ -2568,6 +2654,7 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
             retry_cost_microunits,
             degrade_cost_microunits,
             trait_risk_cost_microunits,
+            downstream_amplification_cost_microunits,
             switch_cost_microunits,
         ],
         "total candidate score",
@@ -2629,6 +2716,7 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         retry_cost_microunits,
         degrade_cost_microunits,
         trait_risk_cost_microunits,
+        downstream_amplification_cost_microunits,
         cross_family_audit_discount_microunits,
         expiring_quota_burndown_discount_microunits,
         switch_transition,
@@ -3075,6 +3163,68 @@ pub(super) fn ledger_summary(
     let rework = sum_cost(&matching, |record| record.rework_cost_microunits)?;
     let rereview = sum_cost(&matching, |record| record.rereview_cost_microunits)?;
     let environment = sum_cost(&matching, |record| record.environment_cost_microunits)?;
+    let mut amplification_samples = 0u32;
+    let mut downstream_worker_cost_microunits = 0u64;
+    let mut downstream_retry_count = 0u32;
+    let mut downstream_churn_count = 0u32;
+    let mut downstream_conflict_count = 0u32;
+    let mut planner_tokens_sum = 0u128;
+    let mut downstream_tokens_sum = 0u128;
+    for record in &matching {
+        if let Some(amplification) = &record.amplification {
+            amplification_samples = amplification_samples.checked_add(1).ok_or_else(|| {
+                SelectionError::InvalidInput("amplification sample count overflowed".to_string())
+            })?;
+            downstream_worker_cost_microunits = downstream_worker_cost_microunits
+                .checked_add(amplification.downstream_worker_cost_microunits)
+                .ok_or_else(|| {
+                    SelectionError::InvalidInput(
+                        "downstream worker cost sum overflowed".to_string(),
+                    )
+                })?;
+            downstream_retry_count = downstream_retry_count
+                .checked_add(amplification.retry_count)
+                .ok_or_else(|| {
+                    SelectionError::InvalidInput("downstream retry count overflowed".to_string())
+                })?;
+            downstream_churn_count = downstream_churn_count
+                .checked_add(amplification.churn_count)
+                .ok_or_else(|| {
+                    SelectionError::InvalidInput("downstream churn count overflowed".to_string())
+                })?;
+            downstream_conflict_count = downstream_conflict_count
+                .checked_add(amplification.conflict_count)
+                .ok_or_else(|| {
+                    SelectionError::InvalidInput("downstream conflict count overflowed".to_string())
+                })?;
+            planner_tokens_sum = planner_tokens_sum
+                .checked_add(u128::from(amplification.planner_tokens))
+                .ok_or_else(|| {
+                    SelectionError::InvalidInput("planner token sum overflowed".to_string())
+                })?;
+            downstream_tokens_sum = downstream_tokens_sum
+                .checked_add(u128::from(amplification.downstream_worker_tokens))
+                .ok_or_else(|| {
+                    SelectionError::InvalidInput(
+                        "downstream worker token sum overflowed".to_string(),
+                    )
+                })?;
+        }
+    }
+    let mean_amplification_ratio_bp = if amplification_samples == 0 {
+        None
+    } else if planner_tokens_sum == 0 {
+        (downstream_tokens_sum == 0).then_some(0)
+    } else {
+        let scaled = downstream_tokens_sum
+            .checked_mul(10_000)
+            .and_then(|v| v.checked_add(planner_tokens_sum / 2))
+            .ok_or_else(|| {
+                SelectionError::InvalidInput("mean amplification ratio overflowed".to_string())
+            })?;
+        let ratio = scaled / planner_tokens_sum;
+        Some(u32::try_from(ratio.min(u128::from(u32::MAX))).unwrap_or(u32::MAX))
+    };
     Ok(LedgerSummary {
         matching_attempts: usize_to_u32(matching.len(), "matching attempt count")?,
         accepted: usize_to_u32(accepted, "accepted attempt count")?,
@@ -3094,6 +3244,12 @@ pub(super) fn ledger_summary(
             [execution, review, rework, rereview, environment],
             "outcome ledger total cycle cost",
         )?,
+        amplification_samples,
+        downstream_worker_cost_microunits,
+        downstream_retry_count,
+        downstream_churn_count,
+        downstream_conflict_count,
+        mean_amplification_ratio_bp,
     })
 }
 

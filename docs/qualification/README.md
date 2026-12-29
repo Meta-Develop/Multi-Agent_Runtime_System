@@ -43,6 +43,17 @@ an accepted Linux contained qualification; the other fixtures record no passed
 live run. The [manual-distribution comparison](mars-vs-manual.md) is the
 production gate against hand-dispatched leaves. It is not a live fixture and
 records no passed comparison.
+For multi-module, multi-wave Phase B benchmark qualification beyond small smoke
+repositories, `mars evaluation benchmark-fixture --out-dir <DIR>` generates a
+reproducible polyglot fixture (Rust, TypeScript, and Go across 3 waves) and
+bound manifest, and `mars evaluation experiment --execute-held-out --max-budget-usd <USD>`
+enforces manifest budgets and emits empirical economics KPIs (`cost_per_accepted_task_usd`,
+`held_out_pass_rate`, `planner_to_worker_amplification_ratio`, `churn_retry_rate`,
+`conflict_rate`, and `human_interventions_per_accepted_change`). Deterministic
+harness verification exercises fixture generation, budget enforcement, KPI
+accounting, and synthetic dry-runs only; live provider benchmark runs still
+require explicit operator opt-in (`--execution real-provider --allow-real-provider`)
+and an operator-approved spend budget.
 Plan validation is offline and does not assert account access, selector
 eligibility, containment, provider identity, usage, or successful acceptance.
 

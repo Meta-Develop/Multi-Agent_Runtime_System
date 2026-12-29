@@ -893,17 +893,39 @@ fn semantic_import_only(
 
 fn meaningful_line(line: &str) -> bool {
     let line = line.trim();
-    !line.is_empty() && !line.starts_with("//")
+    !line.is_empty() && !line.starts_with("//") && !line.starts_with('#')
 }
 
 fn import_line(line: &str) -> bool {
     let line = line.trim_start();
+    // Rust
     line.starts_with("use ")
         || line.starts_with("pub use ")
         || line.starts_with("pub(crate) use ")
         || line.starts_with("pub(super) use ")
         || line.starts_with("pub(self) use ")
         || line.starts_with("extern crate ")
+        // TypeScript / JavaScript / Go / Python
+        || line.starts_with("import ")
+        || line.starts_with("import(")
+        || line.starts_with("import \"")
+        || line.starts_with("import '")
+        || line.starts_with("from ")
+        || (line.starts_with("export ") && line.contains(" from "))
+        // Quoted Go import spec inside `import ( ... )`
+        || (line.starts_with('"') && line.trim_end().ends_with('"'))
+        || (line.ends_with('"')
+            && line
+                .split_once('"')
+                .is_some_and(|(prefix, _)| {
+                    let prefix = prefix.trim();
+                    !prefix.is_empty()
+                        && (prefix == "."
+                            || prefix == "_"
+                            || prefix
+                                .chars()
+                                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+                }))
 }
 
 fn line_in_range(line: usize, start: usize, end: usize) -> bool {
@@ -925,16 +947,40 @@ fn signature_changed(symbol: &SemanticSymbol, changes: &FilePatchChanges) -> boo
 
 fn line_mentions_signature(line: &str, symbol: &SemanticSymbol) -> bool {
     let line = line.trim_start();
+    let name = &symbol.name;
     match symbol.kind {
         SemanticSymbolKind::Function | SemanticSymbolKind::Method => {
-            line.contains(&format!("fn {}", symbol.name))
+            line.contains(&format!("fn {name}"))
+                || line.contains(&format!("function {name}"))
+                || line.contains(&format!("def {name}"))
+                || (line.starts_with("func ") && line.contains(&format!("{name}(")))
+                || line.contains(&format!("{name}("))
+                || line.contains(&format!("const {name}"))
         }
-        SemanticSymbolKind::Struct => line.contains(&format!("struct {}", symbol.name)),
-        SemanticSymbolKind::Enum => line.contains(&format!("enum {}", symbol.name)),
-        SemanticSymbolKind::Trait => line.contains(&format!("trait {}", symbol.name)),
-        SemanticSymbolKind::Module => line.contains(&format!("mod {}", symbol.name)),
-        SemanticSymbolKind::Const => line.contains(&format!("const {}", symbol.name)),
-        SemanticSymbolKind::TypeAlias => line.contains(&format!("type {}", symbol.name)),
+        SemanticSymbolKind::Struct => {
+            line.contains(&format!("struct {name}"))
+                || line.contains(&format!("class {name}"))
+                || (line.contains(&format!("type {name}")) && line.contains("struct"))
+        }
+        SemanticSymbolKind::Enum => line.contains(&format!("enum {name}")),
+        SemanticSymbolKind::Trait => {
+            line.contains(&format!("trait {name}"))
+                || line.contains(&format!("interface {name}"))
+                || (line.contains(&format!("type {name}")) && line.contains("interface"))
+        }
+        SemanticSymbolKind::Module => {
+            line.contains(&format!("mod {name}"))
+                || line.contains(&format!("namespace {name}"))
+                || line.contains(&format!("package {name}"))
+        }
+        SemanticSymbolKind::Const => {
+            line.contains(&format!("const {name}"))
+                || line.contains(&format!("let {name}"))
+                || line.contains(&format!("var {name}"))
+                || line.starts_with(&format!("{name} "))
+                || line.starts_with(&format!("{name}="))
+        }
+        SemanticSymbolKind::TypeAlias => line.contains(&format!("type {name}")),
         SemanticSymbolKind::Impl => line.starts_with("impl "),
     }
 }
@@ -1364,5 +1410,158 @@ mod tests {
             ..FilePatchChanges::default()
         };
         assert!(signature_changed(&symbol, &removed_signature));
+    }
+
+    #[test]
+    fn typescript_and_go_conflicts_classify_at_symbol_signature_and_import_levels() {
+        let ts_path = PathBuf::from("web/src/service.ts");
+        let ts_primary_src = concat!(
+            "import { Alpha } from \"./alpha\";\n",
+            "export function compute(x: number): number {\n",
+            "  return x + 1;\n",
+            "}\n",
+        );
+        let ts_candidate_src = concat!(
+            "import { Alpha } from \"./alpha\";\n",
+            "export function compute(x: number): number {\n",
+            "  return x + 2;\n",
+            "}\n",
+        );
+        let primary_map = repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            ts_path.clone(),
+            ts_primary_src.to_string(),
+        )]));
+        let candidate_map = repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            ts_path.clone(),
+            ts_candidate_src.to_string(),
+        )]));
+
+        let mut primary_changes = PatchChangeSet::default();
+        primary_changes.paths.insert(
+            ts_path.clone(),
+            FilePatchChanges {
+                current_lines: BTreeSet::from([3]),
+                base_lines: BTreeSet::from([3]),
+                added_text: vec![line(3, "  return x + 1;\n")],
+                removed_text: vec![line(3, "  return x;\n")],
+                ..FilePatchChanges::default()
+            },
+        );
+        let mut candidate_changes = PatchChangeSet::default();
+        candidate_changes.paths.insert(
+            ts_path.clone(),
+            FilePatchChanges {
+                current_lines: BTreeSet::from([3]),
+                base_lines: BTreeSet::from([3]),
+                added_text: vec![line(3, "  return x + 2;\n")],
+                removed_text: vec![line(3, "  return x;\n")],
+                ..FilePatchChanges::default()
+            },
+        );
+        let ts_class = classify_semantic_pair(
+            vec![ts_path.clone()],
+            Some(&primary_map),
+            Some(&candidate_map),
+            &primary_changes,
+            &candidate_changes,
+            None,
+            None,
+            Vec::new(),
+            "primary",
+            "candidate",
+        );
+        assert_eq!(
+            ts_class.status,
+            SemanticConflictClassificationStatus::Classified
+        );
+        assert_eq!(ts_class.overlaps.len(), 1);
+        assert_eq!(
+            ts_class.overlaps[0].kind,
+            SemanticConflictOverlapKind::SymbolLevel
+        );
+        assert!(ts_class.overlaps[0]
+            .common_symbols
+            .iter()
+            .any(|s| s.name == "compute"));
+
+        // Go signature-level conflict on receiver method
+        let go_path = PathBuf::from("services/worker/pool.go");
+        let go_primary_src = concat!(
+            "package worker\n",
+            "type Pool struct{ limit int }\n",
+            "func (p *Pool) Dispatch(n int) int {\n",
+            "\treturn n + p.limit\n",
+            "}\n",
+        );
+        let go_candidate_src = concat!(
+            "package worker\n",
+            "type Pool struct{ limit int }\n",
+            "func (p *Pool) Dispatch(n int, retry bool) int {\n",
+            "\treturn n + p.limit\n",
+            "}\n",
+        );
+        let go_primary_map = repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            go_path.clone(),
+            go_primary_src.to_string(),
+        )]));
+        let go_candidate_map = repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            go_path.clone(),
+            go_candidate_src.to_string(),
+        )]));
+        let mut go_p_changes = PatchChangeSet::default();
+        go_p_changes.paths.insert(
+            go_path.clone(),
+            FilePatchChanges {
+                current_lines: BTreeSet::from([3]),
+                base_lines: BTreeSet::from([3]),
+                added_text: vec![line(3, "func (p *Pool) Dispatch(n int) int {\n")],
+                removed_text: vec![line(3, "func (p *Pool) Dispatch() int {\n")],
+                ..FilePatchChanges::default()
+            },
+        );
+        let mut go_c_changes = PatchChangeSet::default();
+        go_c_changes.paths.insert(
+            go_path.clone(),
+            FilePatchChanges {
+                current_lines: BTreeSet::from([3]),
+                base_lines: BTreeSet::from([3]),
+                added_text: vec![line(
+                    3,
+                    "func (p *Pool) Dispatch(n int, retry bool) int {\n",
+                )],
+                removed_text: vec![line(3, "func (p *Pool) Dispatch() int {\n")],
+                ..FilePatchChanges::default()
+            },
+        );
+        let go_class = classify_semantic_pair(
+            vec![go_path],
+            Some(&go_primary_map),
+            Some(&go_candidate_map),
+            &go_p_changes,
+            &go_c_changes,
+            None,
+            None,
+            Vec::new(),
+            "primary",
+            "candidate",
+        );
+        assert_eq!(
+            go_class.status,
+            SemanticConflictClassificationStatus::Classified
+        );
+        assert_eq!(
+            go_class.overlaps[0].kind,
+            SemanticConflictOverlapKind::SignatureLevel
+        );
+        assert!(go_class.overlaps[0]
+            .common_symbols
+            .iter()
+            .any(|s| s.name == "Dispatch" && s.impl_target.as_deref() == Some("Pool")));
+
+        // Import-only recognition for TS and Go
+        assert!(import_line("import { Foo } from \"./foo\";"));
+        assert!(import_line("export * from \"./types\";"));
+        assert!(import_line("\t\"fmt\""));
+        assert!(import_line("\tt \"example.com/app/services/types\""));
     }
 }

@@ -1,0 +1,1219 @@
+//! Multi-module, multi-wave Phase B benchmark qualification harness and empirical
+//! Pareto / economics KPI computation.
+//!
+//! Expands MARS benchmark qualification beyond 2-4 file smoke repositories into a
+//! deterministic, reproducible multi-module repository spanning Rust, TypeScript,
+//! and Go with strict manifest budget enforcement and explicit operator opt-in for
+//! real-provider runs.
+
+use super::{
+    coordination_tokens::coordination_token_observation,
+    executed_experiment::ObservedExperimentRun, experiment::ExperimentManifest,
+    EvaluationExecution, EvaluationLimits, EvaluationProfile, HeldOutValidation,
+};
+use crate::{
+    artifacts::state_auth::sha256_hex,
+    supervise::{AgentRole, RoleModelSelection, UnavailableModelFallback},
+};
+use anyhow::{bail, Context, Result};
+use git2::{Repository, Signature};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
+
+pub const BENCHMARK_SUITE_SCHEMA_VERSION: u32 = 1;
+
+/// Strict manifest budget envelope enforced before any Phase B benchmark cells run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BenchmarkBudget {
+    pub max_total_cost_usd: f64,
+    pub max_wall_time_seconds: u64,
+    pub max_total_dispatches: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_amplification_ratio: Option<f64>,
+    #[serde(default = "default_true")]
+    pub require_explicit_real_provider_opt_in: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl BenchmarkBudget {
+    pub fn validate(&self) -> Result<()> {
+        if !self.max_total_cost_usd.is_finite() || self.max_total_cost_usd <= 0.0 {
+            bail!("benchmark budget max_total_cost_usd must be finite and positive");
+        }
+        if self.max_wall_time_seconds == 0 {
+            bail!("benchmark budget max_wall_time_seconds must be greater than zero");
+        }
+        if self.max_total_dispatches == 0 {
+            bail!("benchmark budget max_total_dispatches must be greater than zero");
+        }
+        if let Some(ratio) = self.max_amplification_ratio {
+            if !ratio.is_finite() || ratio <= 0.0 {
+                bail!("benchmark budget max_amplification_ratio must be finite and positive");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One coordinated wave inside a multi-workstream benchmark suite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BenchmarkWaveSpec {
+    pub wave_id: String,
+    pub description: String,
+    pub target_paths: Vec<PathBuf>,
+    pub expected_languages: Vec<String>,
+    pub conflict_prone: bool,
+}
+
+/// Declarative specification for generating a multi-module, multi-wave held-out
+/// benchmark fixture and bound `ExperimentManifest`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultiWorkstreamBenchmarkSpec {
+    pub version: u32,
+    pub suite_id: String,
+    pub description: String,
+    pub waves: Vec<BenchmarkWaveSpec>,
+    pub limits: EvaluationLimits,
+    pub budget: BenchmarkBudget,
+    pub repetitions: u32,
+    pub profiles: Vec<EvaluationProfile>,
+}
+
+/// Reproducible generated multi-module benchmark repository + bound manifest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratedBenchmarkFixture {
+    pub suite_id: String,
+    pub repo_dir: PathBuf,
+    pub base_commit: String,
+    pub tracked_files: Vec<PathBuf>,
+    pub wave_count: usize,
+    pub manifest_sha256: String,
+    pub manifest: ExperimentManifest,
+    pub budget: BenchmarkBudget,
+}
+
+/// Optional per-run wave / conflict / human-intervention telemetry supplied
+/// alongside `ObservedExperimentRun` when computing full benchmark KPIs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BenchmarkRunGovernanceTelemetry {
+    pub profile_id: String,
+    pub repetition: u32,
+    pub retry_events: u32,
+    pub conflict_events: u32,
+    pub total_waves: u32,
+    pub human_interventions: u32,
+}
+
+/// Empirical Pareto & economics KPIs for one evaluated profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileEconomicsKpis {
+    pub profile_id: String,
+    pub total_runs: u32,
+    pub accepted_tasks: u32,
+    pub held_out_passed_runs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_accepted_task_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_out_pass_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner_to_worker_amplification_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub churn_retry_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_interventions_per_accepted_change: Option<f64>,
+    pub total_dispatches: u32,
+    pub total_wall_time_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_reported_cost_usd: Option<f64>,
+}
+
+/// Experiment-wide empirical Pareto & economics KPI report with budget audit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmpiricalEconomicsKpis {
+    pub version: u32,
+    pub profiles: Vec<ProfileEconomicsKpis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_cost_per_accepted_task_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_held_out_pass_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_planner_to_worker_amplification_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_churn_retry_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_conflict_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_human_interventions_per_accepted_change: Option<f64>,
+    pub budget_compliant: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub budget_violations: Vec<String>,
+}
+
+/// Built-in reproducible medium-scale multi-module, 3-wave benchmark specification.
+///
+/// Spans 18 tracked files across Rust, TypeScript, and Go modules with cross-module
+/// imports, interfaces, and wave dependencies. Uses conservative local fake profiles
+/// by default; live provider comparisons require explicit operator opt-in and budget.
+pub fn default_multi_workstream_benchmark_spec() -> MultiWorkstreamBenchmarkSpec {
+    let mut baseline_roles = BTreeMap::new();
+    baseline_roles.insert(
+        AgentRole::Supervisor,
+        RoleModelSelection {
+            model: Some("benchmark-supervisor-v1".to_string()),
+            reasoning_effort: Some("medium".to_string()),
+            unavailable_model_fallback: UnavailableModelFallback::LocalDeterministicFake,
+        },
+    );
+    baseline_roles.insert(
+        AgentRole::ChildOrchestrator,
+        RoleModelSelection {
+            model: Some("benchmark-planner-balanced-v1".to_string()),
+            reasoning_effort: Some("medium".to_string()),
+            unavailable_model_fallback: UnavailableModelFallback::LocalDeterministicFake,
+        },
+    );
+    baseline_roles.insert(
+        AgentRole::Worker,
+        RoleModelSelection {
+            model: Some("benchmark-worker-fast-v1".to_string()),
+            reasoning_effort: Some("low".to_string()),
+            unavailable_model_fallback: UnavailableModelFallback::LocalDeterministicFake,
+        },
+    );
+    baseline_roles.insert(
+        AgentRole::Auditor,
+        RoleModelSelection {
+            model: Some("benchmark-auditor-v1".to_string()),
+            reasoning_effort: Some("high".to_string()),
+            unavailable_model_fallback: UnavailableModelFallback::LocalDeterministicFake,
+        },
+    );
+
+    let mut high_planner_roles = baseline_roles.clone();
+    if let Some(planner) = high_planner_roles.get_mut(&AgentRole::ChildOrchestrator) {
+        planner.model = Some("benchmark-planner-strong-v1".to_string());
+        planner.reasoning_effort = Some("high".to_string());
+    }
+    if let Some(worker) = high_planner_roles.get_mut(&AgentRole::Worker) {
+        worker.model = Some("benchmark-worker-balanced-v1".to_string());
+        worker.reasoning_effort = Some("medium".to_string());
+    }
+
+    MultiWorkstreamBenchmarkSpec {
+        version: BENCHMARK_SUITE_SCHEMA_VERSION,
+        suite_id: "multi-workstream-medium-v1".to_string(),
+        description: "Multi-module, 3-wave held-out qualification fixture across Rust, TypeScript, and Go".to_string(),
+        waves: vec![
+            BenchmarkWaveSpec {
+                wave_id: "wave-1-core-schema".to_string(),
+                description: "Update shared Rust pricing/ledger types and TypeScript API contracts".to_string(),
+                target_paths: vec![
+                    PathBuf::from("crates/core/src/model.rs"),
+                    PathBuf::from("crates/core/src/pricing.rs"),
+                    PathBuf::from("web/src/types.ts"),
+                ],
+                expected_languages: vec!["rust".to_string(), "typescript".to_string()],
+                conflict_prone: false,
+            },
+            BenchmarkWaveSpec {
+                wave_id: "wave-2-router-and-coordinator".to_string(),
+                description: "Extend Rust routing selector and Go coordinator worker pool telemetry".to_string(),
+                target_paths: vec![
+                    PathBuf::from("crates/router/src/selector.rs"),
+                    PathBuf::from("crates/router/src/switch_cost.rs"),
+                    PathBuf::from("services/coordinator/planner.go"),
+                    PathBuf::from("services/coordinator/worker_pool.go"),
+                ],
+                expected_languages: vec!["rust".to_string(), "go".to_string()],
+                conflict_prone: true,
+            },
+            BenchmarkWaveSpec {
+                wave_id: "wave-3-cross-module-integration".to_string(),
+                description: "Wire TypeScript telemetry view and Go metrics exporter against shared contracts".to_string(),
+                target_paths: vec![
+                    PathBuf::from("web/src/telemetry.ts"),
+                    PathBuf::from("web/src/conflict_view.ts"),
+                    PathBuf::from("services/coordinator/metrics.go"),
+                    PathBuf::from("crates/core/src/ledger.rs"),
+                ],
+                expected_languages: vec![
+                    "rust".to_string(),
+                    "typescript".to_string(),
+                    "go".to_string(),
+                ],
+                conflict_prone: true,
+            },
+        ],
+        limits: EvaluationLimits {
+            wall_time_seconds: 120,
+            max_dispatches: 12,
+        },
+        budget: BenchmarkBudget {
+            max_total_cost_usd: 5.0,
+            max_wall_time_seconds: 1_200,
+            max_total_dispatches: 96,
+            max_amplification_ratio: Some(8.0),
+            require_explicit_real_provider_opt_in: true,
+        },
+        repetitions: 1,
+        profiles: vec![
+            EvaluationProfile {
+                id: "balanced-low-worker".to_string(),
+                role_models: baseline_roles,
+                worker_runtime: None,
+            },
+            EvaluationProfile {
+                id: "high-planner-medium-worker".to_string(),
+                role_models: high_planner_roles,
+                worker_runtime: None,
+            },
+        ],
+    }
+}
+
+/// Strictly enforce manifest budget and explicit real-provider opt-in before execution.
+pub fn enforce_benchmark_manifest_budget(
+    manifest: &ExperimentManifest,
+    budget: &BenchmarkBudget,
+    execution: EvaluationExecution,
+    allow_real_provider: bool,
+    estimated_cost_per_dispatch_usd: Option<f64>,
+) -> Result<()> {
+    budget.validate()?;
+    if execution == EvaluationExecution::RealProvider
+        && budget.require_explicit_real_provider_opt_in
+        && !allow_real_provider
+    {
+        bail!(
+            "real-provider benchmark execution requires explicit operator opt-in (--allow-real-provider)"
+        );
+    }
+    let total_cells = manifest
+        .profiles
+        .len()
+        .checked_mul(manifest.repetitions as usize)
+        .context("benchmark cell count overflowed")?;
+    let total_cells_u64 = u64::try_from(total_cells).context("benchmark cell count overflowed")?;
+    let total_cells_u32 = u32::try_from(total_cells).context("benchmark cell count overflowed")?;
+
+    let worst_case_wall = manifest
+        .limits
+        .wall_time_seconds
+        .checked_mul(total_cells_u64)
+        .context("benchmark worst-case wall time overflowed")?;
+    if worst_case_wall > budget.max_wall_time_seconds {
+        bail!(
+            "manifest worst-case wall time ({worst_case_wall}s across {total_cells} cells) exceeds benchmark budget ({}s)",
+            budget.max_wall_time_seconds
+        );
+    }
+
+    let worst_case_dispatches = manifest
+        .limits
+        .max_dispatches
+        .checked_mul(total_cells_u32)
+        .context("benchmark worst-case dispatch count overflowed")?;
+    if worst_case_dispatches > budget.max_total_dispatches {
+        bail!(
+            "manifest worst-case dispatches ({worst_case_dispatches} across {total_cells} cells) exceeds benchmark budget ({})",
+            budget.max_total_dispatches
+        );
+    }
+
+    if let Some(per_dispatch_usd) = estimated_cost_per_dispatch_usd {
+        if !per_dispatch_usd.is_finite() || per_dispatch_usd < 0.0 {
+            bail!("estimated_cost_per_dispatch_usd must be finite and non-negative");
+        }
+        let worst_case_cost = per_dispatch_usd * f64::from(worst_case_dispatches);
+        if !worst_case_cost.is_finite() || worst_case_cost > budget.max_total_cost_usd {
+            bail!(
+                "estimated worst-case cost (${worst_case_cost:.4} for {worst_case_dispatches} dispatches) exceeds benchmark budget (${:.4})",
+                budget.max_total_cost_usd
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Build a validated `ExperimentManifest` from a `MultiWorkstreamBenchmarkSpec`.
+pub fn build_phase_b_experiment_manifest(
+    spec: &MultiWorkstreamBenchmarkSpec,
+) -> Result<ExperimentManifest> {
+    if spec.version != BENCHMARK_SUITE_SCHEMA_VERSION {
+        bail!(
+            "unsupported benchmark suite version {}; expected {BENCHMARK_SUITE_SCHEMA_VERSION}",
+            spec.version
+        );
+    }
+    if spec.waves.len() < 2 {
+        bail!("multi-workstream benchmark spec requires at least two waves");
+    }
+    spec.budget.validate()?;
+    let wave_summary = spec
+        .waves
+        .iter()
+        .map(|wave| {
+            format!(
+                "- {} ({}): targets={:?}",
+                wave.wave_id, wave.description, wave.target_paths
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let manifest = ExperimentManifest {
+        version: super::EXPERIMENT_MANIFEST_SCHEMA_VERSION,
+        experiment_id: spec.suite_id.clone(),
+        goal: format!(
+            "Execute multi-workstream benchmark suite '{}': {}",
+            spec.suite_id, spec.description
+        ),
+        spec: format!("Multi-wave benchmark workstreams:\n{wave_summary}\n"),
+        limits: spec.limits,
+        held_out_validation: vec![
+            HeldOutValidation {
+                id: "verify-multi-module-layout".to_string(),
+                command: vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "test -f crates/core/src/pricing.rs && test -f web/src/telemetry.ts && test -f services/coordinator/worker_pool.go".to_string(),
+                ],
+            },
+            HeldOutValidation {
+                id: "verify-benchmark-contract".to_string(),
+                command: vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "grep -q 'amplification_ratio' crates/core/src/ledger.rs && grep -q 'computeTelemetry' web/src/telemetry.ts && grep -q 'WorkerPool' services/coordinator/worker_pool.go".to_string(),
+                ],
+            },
+        ],
+        repetitions: spec.repetitions,
+        profiles: spec.profiles.clone(),
+        objective_profile: None,
+    };
+    manifest
+        .validate()
+        .map_err(|error| anyhow::anyhow!("generated benchmark manifest is invalid: {error}"))?;
+    enforce_benchmark_manifest_budget(
+        &manifest,
+        &spec.budget,
+        EvaluationExecution::DeterministicFake,
+        false,
+        None,
+    )?;
+    Ok(manifest)
+}
+
+/// Generate a reproducible medium-scale multi-module Git fixture repository
+/// (18 tracked files across Rust, TypeScript, and Go) and a bound Phase B manifest.
+pub fn generate_multi_workstream_fixture_repo(
+    target_dir: &Path,
+    spec: &MultiWorkstreamBenchmarkSpec,
+) -> Result<GeneratedBenchmarkFixture> {
+    let manifest = build_phase_b_experiment_manifest(spec)?;
+    fs::create_dir_all(target_dir).with_context(|| {
+        format!(
+            "failed to create benchmark fixture directory {}",
+            target_dir.display()
+        )
+    })?;
+    let repo = Repository::init(target_dir).with_context(|| {
+        format!(
+            "failed to initialize benchmark fixture repository {}",
+            target_dir.display()
+        )
+    })?;
+
+    let files = fixture_source_files();
+    let mut tracked_files = Vec::with_capacity(files.len());
+    let mut index = repo.index()?;
+    for (relative, contents) in files {
+        let full = target_dir.join(&relative);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&full, contents)?;
+        index.add_path(&relative)?;
+        tracked_files.push(relative);
+    }
+    tracked_files.sort();
+    index.write()?;
+    let tree_oid = index.write_tree()?;
+    let tree = repo.find_tree(tree_oid)?;
+    let sig = Signature::new(
+        "MARS Benchmark Fixture",
+        "benchmark@mars.invalid",
+        &git2::Time::new(1_700_000_000, 0),
+    )?;
+    let commit_oid = repo.commit(
+        Some("HEAD"),
+        &sig,
+        &sig,
+        "Initialize reproducible multi-module benchmark fixture",
+        &tree,
+        &[],
+    )?;
+    let manifest_sha256 = sha256_hex(&serde_json::to_vec(&manifest)?);
+    Ok(GeneratedBenchmarkFixture {
+        suite_id: spec.suite_id.clone(),
+        repo_dir: target_dir.to_path_buf(),
+        base_commit: commit_oid.to_string(),
+        tracked_files,
+        wave_count: spec.waves.len(),
+        manifest_sha256,
+        manifest,
+        budget: spec.budget.clone(),
+    })
+}
+
+/// Compute empirical Pareto & economics KPIs across executed Phase B runs,
+/// enforcing fail-closed `None` semantics whenever cost or acceptance evidence is
+/// incomplete and auditing budget compliance when a `BenchmarkBudget` is provided.
+pub fn compute_empirical_economics_kpis(
+    manifest: &ExperimentManifest,
+    runs: &[ObservedExperimentRun],
+    governance: &[BenchmarkRunGovernanceTelemetry],
+    budget: Option<&BenchmarkBudget>,
+) -> Result<EmpiricalEconomicsKpis> {
+    if let Some(budget) = budget {
+        budget.validate()?;
+    }
+    let mut gov_by_cell: BTreeMap<(&str, u32), &BenchmarkRunGovernanceTelemetry> = BTreeMap::new();
+    for entry in governance {
+        gov_by_cell.insert((entry.profile_id.as_str(), entry.repetition), entry);
+    }
+
+    let mut profiles = Vec::with_capacity(manifest.profiles.len());
+    let mut overall_runs = 0u32;
+    let mut overall_accepted = 0u32;
+    let mut overall_passed = 0u32;
+    let mut overall_cost_complete = !runs.is_empty();
+    let mut overall_cost_usd = 0.0f64;
+    let mut overall_planner_tokens = 0u128;
+    let mut overall_worker_tokens = 0u128;
+    let mut overall_amp_complete = !runs.is_empty();
+    let mut overall_retries = 0u64;
+    let mut overall_attempts = 0u64;
+    let mut overall_conflicts = 0u64;
+    let mut overall_waves = 0u64;
+    let mut overall_interventions = 0u64;
+    let mut overall_dispatches = 0u32;
+    let mut overall_wall_ms = 0u64;
+
+    for profile in &manifest.profiles {
+        let profile_runs: Vec<&ObservedExperimentRun> = runs
+            .iter()
+            .filter(|run| run.held_out.run.profile_id == profile.id)
+            .collect();
+        let total_runs = u32::try_from(profile_runs.len()).unwrap_or(u32::MAX);
+        let mut accepted_tasks = 0u32;
+        let mut held_out_passed_runs = 0u32;
+        let mut cost_complete = !profile_runs.is_empty();
+        let mut reported_cost_usd = 0.0f64;
+        let mut planner_tokens = 0u128;
+        let mut worker_tokens = 0u128;
+        let mut amp_complete = !profile_runs.is_empty();
+        let mut retry_events = 0u64;
+        let mut attempt_events = 0u64;
+        let mut conflict_events = 0u64;
+        let mut wave_events = 0u64;
+        let mut human_interventions = 0u64;
+        let mut total_dispatches = 0u32;
+        let mut total_wall_time_ms = 0u64;
+
+        for run in &profile_runs {
+            total_dispatches = total_dispatches.saturating_add(run.admitted_dispatches);
+            total_wall_time_ms = total_wall_time_ms.saturating_add(run.wall_time_ms);
+            if run.required_validation_passed {
+                held_out_passed_runs = held_out_passed_runs.saturating_add(1);
+            }
+            let accepted = run.required_validation_passed
+                && run.supervisor_succeeded
+                && run
+                    .measurements
+                    .as_ref()
+                    .and_then(|m| m.supervisor_final_accepted)
+                    == Some(true)
+                && run
+                    .measurements
+                    .as_ref()
+                    .and_then(|m| m.supervisor_final_rejected)
+                    != Some(true);
+            if accepted {
+                accepted_tasks = accepted_tasks.saturating_add(1);
+            }
+
+            match run
+                .measurements
+                .as_ref()
+                .and_then(|m| m.total_cost_usd)
+                .filter(|cost| cost.is_finite() && *cost >= 0.0)
+            {
+                Some(cost) => reported_cost_usd += cost,
+                None => cost_complete = false,
+            }
+
+            if let Some(measurements) = run.measurements.as_ref() {
+                let coord = coordination_token_observation(
+                    &measurements.role_usage,
+                    measurements.supervisor_own_usage.as_ref(),
+                );
+                let worker_usage = measurements
+                    .role_usage
+                    .get(&AgentRole::Worker)
+                    .and_then(|report| report.usage);
+                match (coord.total, worker_usage) {
+                    (Some(coord_usage), Some(worker)) => {
+                        let p_tok = (coord_usage.input_tokens as u128)
+                            .saturating_add(coord_usage.output_tokens as u128);
+                        let w_tok = (worker.input_tokens as u128)
+                            .saturating_add(worker.output_tokens as u128);
+                        planner_tokens = planner_tokens.saturating_add(p_tok);
+                        worker_tokens = worker_tokens.saturating_add(w_tok);
+                    }
+                    _ => amp_complete = false,
+                }
+            } else {
+                amp_complete = false;
+            }
+
+            let cell_gov = gov_by_cell.get(&(profile.id.as_str(), run.held_out.run.repetition));
+            match cell_gov {
+                Some(gov) => {
+                    retry_events = retry_events.saturating_add(u64::from(gov.retry_events));
+                    attempt_events = attempt_events
+                        .saturating_add(u64::from(gov.retry_events).saturating_add(1));
+                    conflict_events =
+                        conflict_events.saturating_add(u64::from(gov.conflict_events));
+                    wave_events = wave_events.saturating_add(u64::from(gov.total_waves.max(1)));
+                    human_interventions =
+                        human_interventions.saturating_add(u64::from(gov.human_interventions));
+                }
+                None => {
+                    let inferred_retries = run.admitted_dispatches.saturating_sub(1);
+                    retry_events = retry_events.saturating_add(u64::from(inferred_retries));
+                    attempt_events =
+                        attempt_events.saturating_add(u64::from(run.admitted_dispatches.max(1)));
+                    wave_events = wave_events.saturating_add(1);
+                }
+            }
+        }
+
+        let total_reported_cost_usd = cost_complete.then_some(reported_cost_usd);
+        let cost_per_accepted_task_usd = if cost_complete && accepted_tasks > 0 {
+            Some(reported_cost_usd / f64::from(accepted_tasks))
+        } else {
+            None
+        };
+        let held_out_pass_rate =
+            (total_runs > 0).then(|| f64::from(held_out_passed_runs) / f64::from(total_runs));
+        let planner_to_worker_amplification_ratio = if amp_complete && planner_tokens > 0 {
+            Some(worker_tokens as f64 / planner_tokens as f64)
+        } else {
+            None
+        };
+        let churn_retry_rate =
+            (attempt_events > 0).then(|| retry_events as f64 / attempt_events as f64);
+        let conflict_rate = (wave_events > 0).then(|| conflict_events as f64 / wave_events as f64);
+        let human_interventions_per_accepted_change =
+            (accepted_tasks > 0).then(|| human_interventions as f64 / f64::from(accepted_tasks));
+
+        overall_runs = overall_runs.saturating_add(total_runs);
+        overall_accepted = overall_accepted.saturating_add(accepted_tasks);
+        overall_passed = overall_passed.saturating_add(held_out_passed_runs);
+        overall_cost_complete &= cost_complete;
+        overall_cost_usd += reported_cost_usd;
+        overall_amp_complete &= amp_complete;
+        overall_planner_tokens = overall_planner_tokens.saturating_add(planner_tokens);
+        overall_worker_tokens = overall_worker_tokens.saturating_add(worker_tokens);
+        overall_retries = overall_retries.saturating_add(retry_events);
+        overall_attempts = overall_attempts.saturating_add(attempt_events);
+        overall_conflicts = overall_conflicts.saturating_add(conflict_events);
+        overall_waves = overall_waves.saturating_add(wave_events);
+        overall_interventions = overall_interventions.saturating_add(human_interventions);
+        overall_dispatches = overall_dispatches.saturating_add(total_dispatches);
+        overall_wall_ms = overall_wall_ms.saturating_add(total_wall_time_ms);
+
+        profiles.push(ProfileEconomicsKpis {
+            profile_id: profile.id.clone(),
+            total_runs,
+            accepted_tasks,
+            held_out_passed_runs,
+            cost_per_accepted_task_usd,
+            held_out_pass_rate,
+            planner_to_worker_amplification_ratio,
+            churn_retry_rate,
+            conflict_rate,
+            human_interventions_per_accepted_change,
+            total_dispatches,
+            total_wall_time_ms,
+            total_reported_cost_usd,
+        });
+    }
+
+    let overall_cost_per_accepted_task_usd = if overall_cost_complete && overall_accepted > 0 {
+        Some(overall_cost_usd / f64::from(overall_accepted))
+    } else {
+        None
+    };
+    let overall_held_out_pass_rate =
+        (overall_runs > 0).then(|| f64::from(overall_passed) / f64::from(overall_runs));
+    let overall_planner_to_worker_amplification_ratio =
+        if overall_amp_complete && overall_planner_tokens > 0 {
+            Some(overall_worker_tokens as f64 / overall_planner_tokens as f64)
+        } else {
+            None
+        };
+    let overall_churn_retry_rate =
+        (overall_attempts > 0).then(|| overall_retries as f64 / overall_attempts as f64);
+    let overall_conflict_rate =
+        (overall_waves > 0).then(|| overall_conflicts as f64 / overall_waves as f64);
+    let overall_human_interventions_per_accepted_change =
+        (overall_accepted > 0).then(|| overall_interventions as f64 / f64::from(overall_accepted));
+
+    let mut budget_violations = Vec::new();
+    if let Some(budget) = budget {
+        if overall_cost_complete && overall_cost_usd > budget.max_total_cost_usd {
+            budget_violations.push(format!(
+                "observed total cost (${overall_cost_usd:.4}) exceeded budget (${:.4})",
+                budget.max_total_cost_usd
+            ));
+        }
+        if overall_dispatches > budget.max_total_dispatches {
+            budget_violations.push(format!(
+                "observed dispatches ({overall_dispatches}) exceeded budget ({})",
+                budget.max_total_dispatches
+            ));
+        }
+        let max_wall_ms = budget.max_wall_time_seconds.saturating_mul(1_000);
+        if overall_wall_ms > max_wall_ms {
+            budget_violations.push(format!(
+                "observed wall time ({overall_wall_ms}ms) exceeded budget ({max_wall_ms}ms)"
+            ));
+        }
+        if let (Some(limit), Some(observed)) = (
+            budget.max_amplification_ratio,
+            overall_planner_to_worker_amplification_ratio,
+        ) {
+            if observed > limit {
+                budget_violations.push(format!(
+                    "observed planner-to-worker amplification ({observed:.2}x) exceeded budget ({limit:.2}x)"
+                ));
+            }
+        }
+    }
+
+    Ok(EmpiricalEconomicsKpis {
+        version: BENCHMARK_SUITE_SCHEMA_VERSION,
+        profiles,
+        overall_cost_per_accepted_task_usd,
+        overall_held_out_pass_rate,
+        overall_planner_to_worker_amplification_ratio,
+        overall_churn_retry_rate,
+        overall_conflict_rate,
+        overall_human_interventions_per_accepted_change,
+        budget_compliant: budget_violations.is_empty(),
+        budget_violations,
+    })
+}
+
+/// Verify that a generated fixture covers all expected languages in `spec.waves`.
+pub fn verify_fixture_language_coverage(
+    fixture: &GeneratedBenchmarkFixture,
+    spec: &MultiWorkstreamBenchmarkSpec,
+) -> Result<BTreeSet<String>> {
+    let mut covered = BTreeSet::new();
+    for path in &fixture.tracked_files {
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("rs") => {
+                covered.insert("rust".to_string());
+            }
+            Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs") => {
+                covered.insert("typescript".to_string());
+            }
+            Some("go") => {
+                covered.insert("go".to_string());
+            }
+            _ => {}
+        }
+    }
+    for wave in &spec.waves {
+        for lang in &wave.expected_languages {
+            if !covered.contains(lang) {
+                bail!(
+                    "benchmark fixture for wave '{}' is missing required language '{lang}'",
+                    wave.wave_id
+                );
+            }
+        }
+    }
+    Ok(covered)
+}
+
+fn fixture_source_files() -> Vec<(PathBuf, &'static str)> {
+    vec![
+        (
+            PathBuf::from("README.md"),
+            "# Multi-Workstream Benchmark Fixture\n\nReproducible medium-scale multi-module workspace spanning Rust, TypeScript, and Go.\n",
+        ),
+        (
+            PathBuf::from("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/core\", \"crates/router\"]\nresolver = \"2\"\n",
+        ),
+        (
+            PathBuf::from("crates/core/Cargo.toml"),
+            "[package]\nname = \"bench-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            PathBuf::from("crates/core/src/lib.rs"),
+            "pub mod ledger;\npub mod model;\npub mod pricing;\n\npub use ledger::LedgerEntry;\npub use model::TaskSpec;\npub use pricing::TokenRate;\n",
+        ),
+        (
+            PathBuf::from("crates/core/src/model.rs"),
+            "#[derive(Debug, Clone, PartialEq, Eq)]\npub struct TaskSpec {\n    pub id: String,\n    pub wave: u32,\n    pub priority: u16,\n}\n\npub trait Scorable {\n    fn score(&self) -> u64;\n}\n",
+        ),
+        (
+            PathBuf::from("crates/core/src/pricing.rs"),
+            "use crate::model::TaskSpec;\n\n#[derive(Debug, Clone, Copy, PartialEq, Eq)]\npub struct TokenRate {\n    pub input_microusd_per_mtok: u64,\n    pub output_microusd_per_mtok: u64,\n}\n\npub fn estimate_cost_microunits(rate: TokenRate, input: u64, output: u64) -> u64 {\n    let pico = u128::from(input) * u128::from(rate.input_microusd_per_mtok)\n        + u128::from(output) * u128::from(rate.output_microusd_per_mtok);\n    (pico / 10_000_000) as u64\n}\n\npub fn task_weight(spec: &TaskSpec) -> u64 {\n    u64::from(spec.priority).saturating_mul(100)\n}\n",
+        ),
+        (
+            PathBuf::from("crates/core/src/ledger.rs"),
+            "use crate::pricing::TokenRate;\n\n#[derive(Debug, Clone, PartialEq, Eq)]\npub struct LedgerEntry {\n    pub attempt_id: String,\n    pub planner_tokens: u64,\n    pub worker_tokens: u64,\n    pub cost_microunits: u64,\n}\n\npub fn amplification_ratio(entry: &LedgerEntry) -> Option<f64> {\n    if entry.planner_tokens == 0 {\n        return None;\n    }\n    Some(entry.worker_tokens as f64 / entry.planner_tokens as f64)\n}\n\npub fn default_rate() -> TokenRate {\n    TokenRate { input_microusd_per_mtok: 1_500_000, output_microusd_per_mtok: 6_000_000 }\n}\n",
+        ),
+        (
+            PathBuf::from("crates/router/Cargo.toml"),
+            "[package]\nname = \"bench-router\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nbench-core = { path = \"../core\" }\n",
+        ),
+        (
+            PathBuf::from("crates/router/src/lib.rs"),
+            "pub mod selector;\npub mod switch_cost;\n",
+        ),
+        (
+            PathBuf::from("crates/router/src/switch_cost.rs"),
+            "pub const DEFAULT_MODEL_SWITCH_MICROUNITS: u64 = 10_000;\npub const DEFAULT_RUNTIME_SWITCH_MICROUNITS: u64 = 25_000;\n\npub fn calibrated_cost(samples: &[u64], fallback: u64) -> u64 {\n    if samples.len() < 3 {\n        return fallback;\n    }\n    let sum: u64 = samples.iter().copied().sum();\n    sum / (samples.len() as u64)\n}\n",
+        ),
+        (
+            PathBuf::from("crates/router/src/selector.rs"),
+            "use crate::switch_cost::{calibrated_cost, DEFAULT_MODEL_SWITCH_MICROUNITS};\n\npub struct RouteDecision {\n    pub candidate: String,\n    pub switch_cost_microunits: u64,\n}\n\npub fn select_candidate(samples: &[u64]) -> RouteDecision {\n    RouteDecision {\n        candidate: \"balanced\".to_string(),\n        switch_cost_microunits: calibrated_cost(samples, DEFAULT_MODEL_SWITCH_MICROUNITS),\n    }\n}\n",
+        ),
+        (
+            PathBuf::from("web/src/types.ts"),
+            "export interface WaveTelemetry {\n  waveId: string;\n  plannerTokens: number;\n  workerTokens: number;\n  retries: number;\n  conflicts: number;\n}\n\nexport type VerdictStatus = \"accepted\" | \"rejected\" | \"pending\";\n\nexport enum RiskTier {\n  Low = \"low\",\n  Medium = \"medium\",\n  High = \"high\",\n}\n",
+        ),
+        (
+            PathBuf::from("web/src/api.ts"),
+            "import { WaveTelemetry, VerdictStatus } from \"./types\";\n\nexport const API_VERSION = \"v1\";\n\nexport interface TelemetryEnvelope {\n  status: VerdictStatus;\n  waves: WaveTelemetry[];\n}\n\nexport function summarizeWaves(waves: WaveTelemetry[]): number {\n  return waves.reduce((acc, item) => acc + item.workerTokens, 0);\n}\n",
+        ),
+        (
+            PathBuf::from("web/src/telemetry.ts"),
+            "import { WaveTelemetry } from \"./types\";\nimport { summarizeWaves } from \"./api\";\n\nexport class TelemetryAggregator {\n  private readonly waves: WaveTelemetry[];\n\n  constructor(waves: WaveTelemetry[]) {\n    this.waves = waves;\n  }\n\n  computeTelemetry(): number {\n    return summarizeWaves(this.waves);\n  }\n}\n",
+        ),
+        (
+            PathBuf::from("web/src/conflict_view.ts"),
+            "import { RiskTier, WaveTelemetry } from \"./types\";\n\nexport function classifyWaveRisk(wave: WaveTelemetry): RiskTier {\n  if (wave.conflicts > 1) {\n    return RiskTier.High;\n  }\n  if (wave.retries > 0) {\n    return RiskTier.Medium;\n  }\n  return RiskTier.Low;\n}\n",
+        ),
+        (
+            PathBuf::from("web/src/index.ts"),
+            "export * from \"./types\";\nexport { summarizeWaves } from \"./api\";\nexport { TelemetryAggregator } from \"./telemetry\";\nexport { classifyWaveRisk } from \"./conflict_view\";\n",
+        ),
+        (
+            PathBuf::from("services/coordinator/go.mod"),
+            "module example.com/mars-bench/services/coordinator\n\ngo 1.22\n",
+        ),
+        (
+            PathBuf::from("services/coordinator/planner.go"),
+            "package coordinator\n\ntype PlanWave struct {\n\tID      string\n\tTargets []string\n}\n\ntype Planner interface {\n\tSchedule(waves []PlanWave) int\n}\n\nfunc CountTargets(waves []PlanWave) int {\n\ttotal := 0\n\tfor _, w := range waves {\n\t\ttotal += len(w.Targets)\n\t}\n\treturn total\n}\n",
+        ),
+        (
+            PathBuf::from("services/coordinator/worker_pool.go"),
+            "package coordinator\n\nconst DefaultMaxConcurrency = 4\n\ntype WorkerPool struct {\n\tLimit   int\n\tRetries int\n}\n\nfunc (p *WorkerPool) DispatchCount(tasks int) int {\n\tif tasks <= 0 {\n\t\treturn 0\n\t}\n\treturn tasks + p.Retries\n}\n",
+        ),
+        (
+            PathBuf::from("services/coordinator/metrics.go"),
+            "package coordinator\n\nimport (\n\t\"fmt\"\n)\n\nfunc FormatAmplification(plannerTokens int, workerTokens int) string {\n\tif plannerTokens <= 0 {\n\t\treturn \"unknown\"\n\t}\n\treturn fmt.Sprintf(\"%.2fx\", float64(workerTokens)/float64(plannerTokens))\n}\n",
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evaluation::{
+        ObservedCandidateFootprint, ObservedRunMeasurements, ParentReviewCaptureObservation,
+        RealProviderExecutionObservation,
+    };
+    use crate::llm::provider::Usage;
+    use crate::supervise::{
+        held_out::{HeldOutCandidateEvidence, HeldOutRunBinding},
+        RoleUsageObservation, RoleUsageReport, SupervisorOwnUsage,
+    };
+
+    struct SampleObservedRunSpec<'a> {
+        profile_id: &'a str,
+        repetition: u32,
+        passed: bool,
+        accepted: bool,
+        cost_usd: Option<f64>,
+        planner_tokens: usize,
+        worker_tokens: usize,
+        dispatches: u32,
+    }
+
+    fn sample_observed_run(spec: SampleObservedRunSpec<'_>) -> ObservedExperimentRun {
+        let SampleObservedRunSpec {
+            profile_id,
+            repetition,
+            passed,
+            accepted,
+            cost_usd,
+            planner_tokens,
+            worker_tokens,
+            dispatches,
+        } = spec;
+        let mut role_usage = BTreeMap::new();
+        role_usage.insert(
+            AgentRole::ChildOrchestrator,
+            RoleUsageReport {
+                models: vec!["planner-model".to_string()],
+                observation: RoleUsageObservation::ProcessObserved,
+                usage: Some(Usage {
+                    input_tokens: planner_tokens,
+                    output_tokens: 0,
+                    total_tokens: planner_tokens,
+                }),
+                cost_usd: None,
+                unavailable_reason: None,
+            },
+        );
+        role_usage.insert(
+            AgentRole::Worker,
+            RoleUsageReport {
+                models: vec!["worker-model".to_string()],
+                observation: RoleUsageObservation::ProcessObserved,
+                usage: Some(Usage {
+                    input_tokens: worker_tokens,
+                    output_tokens: 0,
+                    total_tokens: worker_tokens,
+                }),
+                cost_usd: None,
+                unavailable_reason: None,
+            },
+        );
+        ObservedExperimentRun {
+            profile_binding: None,
+            held_out: HeldOutCandidateEvidence {
+                version: 1,
+                run: HeldOutRunBinding {
+                    manifest_sha256: "a".repeat(64),
+                    profile_sha256: "b".repeat(64),
+                    profile_id: profile_id.to_string(),
+                    repetition,
+                    experiment_run_id: "exp-1".to_string(),
+                    supervisor_run_id: format!("sup-{profile_id}-{repetition}"),
+                    assignment_id: "child-a".to_string(),
+                    baseline_head: "1".repeat(40),
+                    baseline_tree: "2".repeat(40),
+                },
+                candidate: None,
+                candidate_revalidated: passed,
+                commands: Vec::new(),
+            },
+            admitted_dispatches: dispatches,
+            wall_time_ms: 1_500,
+            supervisor_succeeded: accepted,
+            required_validation_passed: passed,
+            supervisor_evidence: None,
+            failure: (!accepted).then(|| "rejected".to_string()),
+            real_provider_execution: RealProviderExecutionObservation::NotRequested,
+            measurements: Some(ObservedRunMeasurements {
+                version: 1,
+                manifest_sha256: "a".repeat(64),
+                profile_sha256: "b".repeat(64),
+                profile_id: profile_id.to_string(),
+                repetition,
+                baseline_head: "1".repeat(40),
+                baseline_tree: "2".repeat(40),
+                retained_supervisor_report_sha256: Some("c".repeat(64)),
+                retained_supervisor_report_unavailable_reason: None,
+                total_usage: Some(Usage {
+                    input_tokens: planner_tokens + worker_tokens,
+                    output_tokens: 0,
+                    total_tokens: planner_tokens + worker_tokens,
+                }),
+                total_cost_usd: cost_usd,
+                pricing: None,
+                cost_notice: "test".to_string(),
+                role_usage,
+                supervisor_own_usage: Some(
+                    SupervisorOwnUsage::process_observed_no_provider_client(),
+                ),
+                usage_complete: Some(true),
+                findings: Vec::new(),
+                observed_dispatch: None,
+                execution_unavailable_reason: None,
+                candidate_footprint: ObservedCandidateFootprint {
+                    files_touched: Some(3),
+                    lines_added: Some(40),
+                    lines_deleted: Some(5),
+                    bytes_added: Some(1200),
+                    bytes_deleted: Some(150),
+                    unavailable_reason: None,
+                },
+                review_lens_aggregate: None,
+                review_evidence_unavailable_reason: None,
+                supervisor_final_accepted: Some(accepted),
+                supervisor_final_rejected: Some(!accepted),
+                parent_auditor_accepted: Some(accepted),
+                parent_auditor_id: Some("auditor-1".to_string()),
+                parent_review_capture: ParentReviewCaptureObservation::UnprovenAfterDeserialize,
+                parent_review_capture_unavailable_reason: None,
+                parent_review_capture_proof: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn multi_workstream_fixture_generates_polyglot_repo_and_scans_cleanly() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let spec = default_multi_workstream_benchmark_spec();
+        let fixture = generate_multi_workstream_fixture_repo(&temp.path().join("repo"), &spec)?;
+        assert!(
+            fixture.tracked_files.len() >= 18,
+            "fixture must exceed 2-4 file smoke repos"
+        );
+        assert_eq!(fixture.wave_count, 3);
+        assert_eq!(fixture.base_commit.len(), 40);
+        let languages = verify_fixture_language_coverage(&fixture, &spec)?;
+        assert!(languages.contains("rust"));
+        assert!(languages.contains("typescript"));
+        assert!(languages.contains("go"));
+
+        let semantic = crate::repo_semantic::scan_repository(&fixture.repo_dir)?;
+        assert!(
+            semantic.errors.is_empty(),
+            "generated multi-module fixture must parse cleanly across Rust/TS/Go: {:?}",
+            semantic.errors
+        );
+        assert!(semantic
+            .symbols
+            .iter()
+            .any(|s| s.name == "TelemetryAggregator"));
+        assert!(semantic.symbols.iter().any(|s| s.name == "WorkerPool"));
+        assert!(semantic.symbols.iter().any(|s| s.name == "calibrated_cost"));
+        Ok(())
+    }
+
+    #[test]
+    fn benchmark_manifest_budget_enforces_limits_and_real_provider_opt_in() -> Result<()> {
+        let spec = default_multi_workstream_benchmark_spec();
+        let manifest = build_phase_b_experiment_manifest(&spec)?;
+
+        // Valid deterministic-fake budget passes.
+        enforce_benchmark_manifest_budget(
+            &manifest,
+            &spec.budget,
+            EvaluationExecution::DeterministicFake,
+            false,
+            Some(0.05),
+        )?;
+
+        // Real-provider without explicit operator opt-in must fail closed.
+        let err = enforce_benchmark_manifest_budget(
+            &manifest,
+            &spec.budget,
+            EvaluationExecution::RealProvider,
+            false,
+            Some(0.05),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("explicit operator opt-in"));
+
+        // Real-provider with explicit opt-in within budget succeeds.
+        enforce_benchmark_manifest_budget(
+            &manifest,
+            &spec.budget,
+            EvaluationExecution::RealProvider,
+            true,
+            Some(0.05),
+        )?;
+
+        // Exceeding cost ceiling fails closed.
+        let cost_err = enforce_benchmark_manifest_budget(
+            &manifest,
+            &spec.budget,
+            EvaluationExecution::RealProvider,
+            true,
+            Some(1.0),
+        )
+        .unwrap_err();
+        assert!(cost_err.to_string().contains("exceeds benchmark budget"));
+
+        // Exceeding dispatch budget fails closed.
+        let mut tight_budget = spec.budget.clone();
+        tight_budget.max_total_dispatches = 10;
+        let dispatch_err = enforce_benchmark_manifest_budget(
+            &manifest,
+            &tight_budget,
+            EvaluationExecution::DeterministicFake,
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(dispatch_err.to_string().contains("worst-case dispatches"));
+        Ok(())
+    }
+
+    #[test]
+    fn empirical_economics_kpis_compute_all_axes_and_fail_closed_on_missing_cost() -> Result<()> {
+        let spec = default_multi_workstream_benchmark_spec();
+        let manifest = build_phase_b_experiment_manifest(&spec)?;
+        let runs = vec![
+            sample_observed_run(SampleObservedRunSpec {
+                profile_id: "balanced-low-worker",
+                repetition: 0,
+                passed: true,
+                accepted: true,
+                cost_usd: Some(0.40),
+                planner_tokens: 1_000,
+                worker_tokens: 4_000,
+                dispatches: 2,
+            }),
+            sample_observed_run(SampleObservedRunSpec {
+                profile_id: "high-planner-medium-worker",
+                repetition: 0,
+                passed: true,
+                accepted: true,
+                cost_usd: Some(0.80),
+                planner_tokens: 2_000,
+                worker_tokens: 4_000,
+                dispatches: 1,
+            }),
+        ];
+        let governance = vec![
+            BenchmarkRunGovernanceTelemetry {
+                profile_id: "balanced-low-worker".to_string(),
+                repetition: 0,
+                retry_events: 1,
+                conflict_events: 1,
+                total_waves: 3,
+                human_interventions: 1,
+            },
+            BenchmarkRunGovernanceTelemetry {
+                profile_id: "high-planner-medium-worker".to_string(),
+                repetition: 0,
+                retry_events: 0,
+                conflict_events: 0,
+                total_waves: 3,
+                human_interventions: 0,
+            },
+        ];
+
+        let kpis =
+            compute_empirical_economics_kpis(&manifest, &runs, &governance, Some(&spec.budget))?;
+        assert!(kpis.budget_compliant);
+        assert_eq!(kpis.overall_held_out_pass_rate, Some(1.0));
+        assert!((kpis.overall_cost_per_accepted_task_usd.unwrap() - 0.60).abs() < 1e-9);
+        // (4000 + 4000) / (1000 + 2000) = 8000 / 3000 = 2.666...
+        assert!(
+            (kpis.overall_planner_to_worker_amplification_ratio.unwrap() - (8.0 / 3.0)).abs()
+                < 1e-9
+        );
+        // 1 retry out of 3 attempts ((1+1) + (0+1))
+        assert!((kpis.overall_churn_retry_rate.unwrap() - (1.0 / 3.0)).abs() < 1e-9);
+        // 1 conflict across 6 waves
+        assert!((kpis.overall_conflict_rate.unwrap() - (1.0 / 6.0)).abs() < 1e-9);
+        // 1 human intervention across 2 accepted changes
+        assert!(
+            (kpis
+                .overall_human_interventions_per_accepted_change
+                .unwrap()
+                - 0.5)
+                .abs()
+                < 1e-9
+        );
+
+        // Missing cost on any cell must fail closed (`None`) rather than inventing $0.
+        let mut incomplete_runs = runs.clone();
+        incomplete_runs[1]
+            .measurements
+            .as_mut()
+            .unwrap()
+            .total_cost_usd = None;
+        let incomplete_kpis =
+            compute_empirical_economics_kpis(&manifest, &incomplete_runs, &governance, None)?;
+        assert!(incomplete_kpis.overall_cost_per_accepted_task_usd.is_none());
+
+        // Tight amplification budget flags violation.
+        let mut tight_budget = spec.budget.clone();
+        tight_budget.max_amplification_ratio = Some(2.0);
+        let audited =
+            compute_empirical_economics_kpis(&manifest, &runs, &governance, Some(&tight_budget))?;
+        assert!(!audited.budget_compliant);
+        assert!(audited
+            .budget_violations
+            .iter()
+            .any(|v| v.contains("amplification")));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn phase_b_synthetic_dry_run_over_multi_module_fixture_reports_kpis() -> Result<()> {
+        use crate::evaluation::{
+            run_experiment_with_held_out_and_source, ExperimentRunRequest,
+            HeldOutExplicitSourceBaseline,
+        };
+        let fixture_dir = tempfile::tempdir()?;
+        let artifact_dir = tempfile::tempdir()?;
+        let artifact_repo = Repository::init(artifact_dir.path())?;
+        fs::write(artifact_dir.path().join("README.md"), "# artifacts\n")?;
+        let mut index = artifact_repo.index()?;
+        index.add_path(Path::new("README.md"))?;
+        index.write()?;
+        let tree = artifact_repo.find_tree(index.write_tree()?)?;
+        let sig = Signature::now("MARS Test", "test@mars.invalid")?;
+        artifact_repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+
+        let spec = default_multi_workstream_benchmark_spec();
+        let fixture =
+            generate_multi_workstream_fixture_repo(&fixture_dir.path().join("repo"), &spec)?;
+        let results = run_experiment_with_held_out_and_source(
+            &fixture.manifest,
+            ExperimentRunRequest {
+                execution: EvaluationExecution::DeterministicFake,
+                allow_real_provider: false,
+            },
+            artifact_dir.path(),
+            Some(&HeldOutExplicitSourceBaseline {
+                source_repo: fixture.repo_dir.clone(),
+                base_commit: fixture.base_commit.clone(),
+            }),
+        )?;
+        assert_eq!(results.runs.len(), 2);
+        let kpis = results
+            .economics_kpis
+            .as_ref()
+            .expect("economics KPIs populated");
+        assert_eq!(kpis.profiles.len(), 2);
+        assert_eq!(kpis.overall_held_out_pass_rate, Some(1.0));
+        // Deterministic fake runs have no real provider spend -> cost_per_accepted_task_usd stays None.
+        assert!(kpis.overall_cost_per_accepted_task_usd.is_none());
+        Ok(())
+    }
+}
