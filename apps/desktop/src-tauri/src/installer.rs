@@ -422,6 +422,8 @@ fn resolve_installed(spec: &Spec, path: &OsStr) -> Option<PathBuf> {
 // Plans
 // ---------------------------------------------------------------------------
 
+const NPM_PREREQUISITE_NOTE: &str = "Requires Node.js & npm. Install Node.js 22+ first.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Recipe {
     program: &'static str,
@@ -484,28 +486,17 @@ fn plan_for(spec: &Spec, os: Os, path: &OsStr) -> Plan {
     }
 }
 
-fn status_for(spec: &Spec, os: Os, path: &OsStr, node_installable: bool) -> DependencyStatus {
+fn status_for(spec: &Spec, os: Os, path: &OsStr) -> DependencyStatus {
     let resolved = resolve_installed(spec, path);
     let installed = resolved.is_some();
-    let plan = plan_for(spec, os, path);
-    let (can_auto_install, install_command_display, manual_note) = match &plan {
-        Plan::Auto(recipe) => {
-            let can = if recipe.needs_npm {
-                find_binary("npm", path).is_some() || node_installable
-            } else {
-                true
-            };
-            if can {
-                (true, Some(recipe.display.clone()), None)
-            } else {
-                (
-                    false,
-                    Some(recipe.display.clone()),
-                    Some("Requires Node.js & npm. Install Node.js 22+ first.".to_string()),
-                )
-            }
-        }
-        Plan::Manual(note) => (false, None, Some(note.clone())),
+    let (can_auto_install, install_command_display, manual_note) = match plan_for(spec, os, path) {
+        Plan::Auto(recipe) if recipe.needs_npm && find_binary("npm", path).is_none() => (
+            false,
+            Some(recipe.display),
+            Some(NPM_PREREQUISITE_NOTE.to_string()),
+        ),
+        Plan::Auto(recipe) => (true, Some(recipe.display), None),
+        Plan::Manual(note) => (false, None, Some(note)),
     };
     DependencyStatus {
         id: spec.id.to_string(),
@@ -514,18 +505,13 @@ fn status_for(spec: &Spec, os: Os, path: &OsStr, node_installable: bool) -> Depe
         installed,
         can_auto_install,
         install_command_display,
-        manual_note: if can_auto_install { None } else { manual_note },
+        manual_note,
         resolved_path: resolved.map(|found| found.to_string_lossy().into_owned()),
     }
 }
 
 fn statuses(os: Os, path: &OsStr) -> Vec<DependencyStatus> {
-    let node_installable = find_spec(os, "node").is_some_and(|node| {
-        resolve_installed(node, path).is_none() && matches!(plan_for(node, os, path), Plan::Auto(_))
-    });
-    catalog(os)
-        .map(|spec| status_for(spec, os, path, node_installable))
-        .collect()
+    catalog(os).map(|spec| status_for(spec, os, path)).collect()
 }
 
 /// Live detection of every dependency in catalog (dependency) order.
@@ -537,6 +523,54 @@ pub fn list_dependencies() -> Vec<DependencyStatus> {
 // Execution
 // ---------------------------------------------------------------------------
 
+fn is_unauthenticated_proxy(value: &OsStr) -> bool {
+    let Some(value) = value.to_str() else {
+        return false;
+    };
+    let Some((scheme, endpoint)) = value.split_once("://") else {
+        return false;
+    };
+    if !["http", "https", "socks5", "socks5h"]
+        .iter()
+        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+    {
+        return false;
+    }
+    // Accept only a host and optional port, with an optional trailing slash.
+    // This excludes raw and percent-encoded userinfo and ambiguous separators.
+    let authority = endpoint.strip_suffix('/').unwrap_or(endpoint);
+    let port = if let Some(ipv6) = authority.strip_prefix('[') {
+        let Some((address, suffix)) = ipv6.split_once(']') else {
+            return false;
+        };
+        if address.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        suffix
+    } else {
+        let (host, _) = authority.split_once(':').unwrap_or((authority, ""));
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        {
+            return false;
+        }
+        &authority[host.len()..]
+    };
+    port.is_empty()
+        || port.strip_prefix(':').is_some_and(|digits| {
+            digits.bytes().all(|byte| byte.is_ascii_digit()) && digits.parse::<u16>().is_ok()
+        })
+}
+
+fn should_forward_install_env(name: &str, value: &OsStr) -> bool {
+    !matches!(
+        name,
+        "HTTP_PROXY" | "HTTPS_PROXY" | "http_proxy" | "https_proxy"
+    ) || is_unauthenticated_proxy(value)
+}
+
 fn build_command(program: &Path, args: &[String], path: &OsStr) -> Command {
     let mut command = Command::new(program);
     let allowed = INSTALL_ENV_VARS.iter();
@@ -545,7 +579,10 @@ fn build_command(program: &Path, args: &[String], path: &OsStr) -> Command {
     command
         .args(args)
         .env_clear()
-        .envs(allowed.filter_map(|&name| std::env::var_os(name).map(|value| (name, value))))
+        .envs(allowed.filter_map(|&name| {
+            let value = std::env::var_os(name)?;
+            should_forward_install_env(name, &value).then_some((name, value))
+        }))
         .env("PATH", path)
         .env("CI", "true")
         .env("NONINTERACTIVE", "1")
@@ -1043,11 +1080,7 @@ fn install_one(spec: &Spec, os: Os) -> InstallItemResult {
     let program = match find_binary(recipe.program, &path) {
         Some(program) => program,
         None if recipe.needs_npm => {
-            return failure(
-                spec,
-                display,
-                "npm was not found. Install Node.js & npm first.".to_string(),
-            );
+            return failure(spec, display, NPM_PREREQUISITE_NOTE.to_string());
         }
         None => {
             return failure(
@@ -1258,6 +1291,10 @@ mod tests {
                 ("TMPDIR", "/fixture/tmp"),
                 ("UV_CACHE_DIR", "/fixture/cache"),
                 ("CI", "false"),
+                ("HTTP_PROXY", "http://user:pass@proxy.example:8080"),
+                ("HTTPS_PROXY", "https://token@proxy.example:8443"),
+                ("http_proxy", "http://127.0.0.1:1055"),
+                ("https_proxy", "http://user%3Apass%40proxy.example:8080"),
             ])
             .envs(UNSHARED_ENV_NAMES.iter().map(|&name| (name, "fixture")))
             .output()
@@ -1274,12 +1311,19 @@ mod tests {
         let mut script = String::new();
         for name in UNSHARED_ENV_NAMES {
             assert_eq!(std::env::var(name).as_deref(), Ok("fixture"));
+        }
+        for name in
+            UNSHARED_ENV_NAMES
+                .iter()
+                .copied()
+                .chain(["HTTP_PROXY", "HTTPS_PROXY", "https_proxy"])
+        {
             script.push_str(&format!(
                 "if [ \"${{{name}+present}}\" ]; then echo {name}; fi\n"
             ));
         }
         script.push_str(
-            r#"printf '%s\n' "$PATH" "$HOME" "$TMPDIR" "$UV_CACHE_DIR" "$CI" "$NONINTERACTIVE" "$GIT_TERMINAL_PROMPT""#,
+            r#"printf '%s\n' "$PATH" "$HOME" "$TMPDIR" "$UV_CACHE_DIR" "$CI" "$NONINTERACTIVE" "$GIT_TERMINAL_PROMPT" "$http_proxy""#,
         );
         let outcome = run_command(
             Path::new("/bin/sh"),
@@ -1290,8 +1334,36 @@ mod tests {
         assert!(outcome.success, "{outcome:?}");
         assert_eq!(
             outcome.output,
-            "/usr/bin:/bin\n/fixture/home\n/fixture/tmp\n/fixture/cache\ntrue\n1\n0"
+            "/usr/bin:/bin\n/fixture/home\n/fixture/tmp\n/fixture/cache\ntrue\n1\n0\nhttp://127.0.0.1:1055"
         );
+    }
+
+    #[test]
+    fn proxy_environment_requires_an_unauthenticated_endpoint_for_every_alias() {
+        for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            for rejected in [
+                "http://user:pass@proxy.example:8080",
+                "https://token@proxy.example:8443",
+                "http://user%3Apass%40proxy.example:8080",
+                "http://user%3Apass@proxy.example:8080",
+                "http://user\t@proxy.example:8080",
+                "http://proxy.example:8080\n",
+                "http://proxy .example:8080",
+                "http://proxy.example\\@other.example:8080",
+                "http:///proxy.example:8080",
+                "ftp://proxy.example:8080",
+            ] {
+                assert!(!should_forward_install_env(name, OsStr::new(rejected)));
+            }
+            for accepted in [
+                "http://127.0.0.1:1055",
+                "socks5h://127.0.0.1:1080",
+                "SOCKS5://[::1]:1080",
+                "https://proxy.lan/",
+            ] {
+                assert!(should_forward_install_env(name, OsStr::new(accepted)));
+            }
+        }
     }
 
     #[test]
@@ -1421,7 +1493,7 @@ mod tests {
             ] {
                 let spec = find_spec(os, id).expect(id);
                 assert!(matches!(plan_for(spec, os, &path), Plan::Manual(_)));
-                let status = status_for(spec, os, &path, true);
+                let status = status_for(spec, os, &path);
                 assert!(!status.can_auto_install, "{id} on {os:?}");
                 assert_eq!(status.install_command_display, None);
                 assert!(status
@@ -1487,16 +1559,26 @@ mod tests {
     }
 
     #[test]
-    fn npm_recipes_become_installable_when_node_is() {
+    fn npm_recipes_require_npm_even_when_homebrew_can_install_node() {
         let with_brew = fake_bin_dir(&["brew"]);
         let all = statuses(Os::Mac, &path_of(&with_brew));
-        let codex = all.iter().find(|s| s.id == "codex-cli").expect("codex");
-        assert!(codex.can_auto_install && !codex.installed);
-        let linux = fake_bin_dir(&[]);
-        let all = statuses(Os::Linux, &path_of(&linux));
-        let codex = all.iter().find(|s| s.id == "codex-cli").expect("codex");
-        assert!(!codex.can_auto_install);
-        assert!(codex.manual_note.is_some());
+        let node = all.iter().find(|s| s.id == "node").expect("node");
+        assert!(node.can_auto_install && !node.installed);
+        assert_eq!(
+            node.install_command_display.as_deref(),
+            Some("brew install node")
+        );
+
+        let with_npm = fake_bin_dir(&["brew", "node", "npm"]);
+        for spec in catalog(Os::Mac).filter(|spec| matches!(spec.kind, InstallKind::NpmGlobal(_))) {
+            let status = all.iter().find(|s| s.id == spec.id).expect(spec.id);
+            assert!(!status.can_auto_install, "{}", spec.id);
+            assert_eq!(status.manual_note.as_deref(), Some(NPM_PREREQUISITE_NOTE));
+            let refreshed = status_for(spec, Os::Mac, &path_of(&with_npm));
+            assert!(refreshed.can_auto_install, "{}", spec.id);
+            assert!(refreshed.manual_note.is_none());
+        }
+
         let mars = all.iter().find(|s| s.id == "mars").expect("mars");
         assert!(!mars.can_auto_install && mars.manual_note.is_some());
     }
