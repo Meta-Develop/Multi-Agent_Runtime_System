@@ -758,6 +758,18 @@ fn normal_intake_qualifies_antigravity_and_vibe_and_fails_closed_on_unsafe_paths
     Ok(())
 }
 
+fn set_account_id(obs: &mut AccountObserveResult, account_id: &str) {
+    obs.binding.account_id = account_id.to_string();
+    if let Some(provenance) = obs
+        .models
+        .as_mut()
+        .and_then(|models| models.content.as_mut())
+        .and_then(|content| content.provenance.as_mut())
+    {
+        provenance.principal_binding = Some(obs.binding.clone());
+    }
+}
+
 #[test]
 fn normal_intake_selects_antigravity_when_codex_exhausted_and_claude_unobserved() -> Result<()> {
     use coding_agent_manager_lib::account_authority::{CategoryObservation, QuotaObservation};
@@ -771,7 +783,16 @@ fn normal_intake_selects_antigravity_when_codex_exhausted_and_claude_unobserved(
 
     // Codex account is 100% exhausted (utilization 1.0, future reset).
     let mut codex_obs = qualified_codex_judgment_fixture();
-    codex_obs.binding.account_id = "codex-primary".to_string();
+    set_account_id(&mut codex_obs, "codex-primary");
+    assert_eq!(
+        codex_obs
+            .models
+            .as_ref()
+            .and_then(|models| models.content.as_ref())
+            .and_then(|content| content.provenance.as_ref())
+            .and_then(|provenance| provenance.principal_binding.as_ref()),
+        Some(&codex_obs.binding)
+    );
     codex_obs.quota = Some(CategoryObservation::observed(QuotaObservation {
         snapshots: vec![QuotaSnapshot {
             account_id: "codex-primary".to_string(),
@@ -788,7 +809,7 @@ fn normal_intake_selects_antigravity_when_codex_exhausted_and_claude_unobserved(
 
     // Claude account (`claude-melt`) has unobserved catalog and unknown quota.
     let mut claude_obs = qualified_account_fixture("claude-code", "claude-opus-5-6", "high");
-    claude_obs.binding.account_id = "claude-melt".to_string();
+    set_account_id(&mut claude_obs, "claude-melt");
     claude_obs.models = Some(CategoryObservation::unknown());
     claude_obs.quota = Some(CategoryObservation::unknown());
 
@@ -796,7 +817,16 @@ fn normal_intake_selects_antigravity_when_codex_exhausted_and_claude_unobserved(
     // and an exhausted third-party group ("Claude and GPT models" at 1.0) which must NOT
     // poison Antigravity's Gemini pool.
     let mut agy_obs = qualified_account_fixture("antigravity-cli", "gemini-4-neon-high", "high");
-    agy_obs.binding.account_id = "agy-primary".to_string();
+    set_account_id(&mut agy_obs, "agy-primary");
+    assert_eq!(
+        agy_obs
+            .models
+            .as_ref()
+            .and_then(|models| models.content.as_ref())
+            .and_then(|content| content.provenance.as_ref())
+            .and_then(|provenance| provenance.principal_binding.as_ref()),
+        Some(&agy_obs.binding)
+    );
     agy_obs
         .models
         .as_mut()
@@ -863,5 +893,72 @@ fn normal_intake_selects_antigravity_when_codex_exhausted_and_claude_unobserved(
             .is_some_and(|pool| pool.admission_open && pool.pool_pressure_basis_points < 10_000),
         "Antigravity Gemini pool must remain open despite exhausted third-party group"
     );
+    Ok(())
+}
+
+#[test]
+fn normal_intake_keeps_paid_overage_sibling_pool_open_when_regular_sibling_exhausted() -> Result<()>
+{
+    use coding_agent_manager_lib::account_authority::{CategoryObservation, QuotaObservation};
+    use coding_agent_manager_lib::model::{QuotaSnapshot, QuotaSource};
+
+    let now_rfc3339 =
+        crate::orchestration_event::format_rfc3339_utc(std::time::SystemTime::now())?;
+    let future_reset = crate::orchestration_event::format_rfc3339_utc(
+        std::time::SystemTime::now() + std::time::Duration::from_secs(7_200),
+    )?;
+
+    let mut capped = qualified_codex_judgment_fixture();
+    set_account_id(&mut capped, "codex-capped");
+    capped.quota = Some(CategoryObservation::observed(QuotaObservation {
+        snapshots: vec![QuotaSnapshot {
+            account_id: "codex-capped".to_string(),
+            model: None,
+            utilization: 1.0,
+            window_label: Some("5h".to_string()),
+            resets_at: Some(future_reset.clone()),
+            captured_at: now_rfc3339.clone(),
+            source: QuotaSource::Api,
+            account_incarnation: Some(capped.binding.account_incarnation.clone()),
+        }],
+        plan_label: Some("pro".to_string()),
+    }));
+
+    let mut overage = qualified_codex_judgment_fixture();
+    set_account_id(&mut overage, "codex-overage");
+    overage.quota = Some(CategoryObservation::observed(QuotaObservation {
+        snapshots: vec![QuotaSnapshot {
+            account_id: "codex-overage".to_string(),
+            model: None,
+            utilization: 1.0,
+            window_label: Some("5h".to_string()),
+            resets_at: Some(future_reset),
+            captured_at: now_rfc3339,
+            source: QuotaSource::Api,
+            account_incarnation: Some(overage.binding.account_incarnation.clone()),
+        }],
+        plan_label: Some("pro (extra usage)".to_string()),
+    }));
+
+    let observations = vec![
+        (SupervisorRuntime::Codex, capped),
+        (SupervisorRuntime::Codex, overage),
+    ];
+    let (selected, decision) = select(&observations)?;
+    let selected = selected.context("paid-overage sibling must stay open and win intake")?;
+    assert_eq!(selected.candidate().runtime, "codex");
+    assert_eq!(selected.account_binding().account_id, "codex-overage");
+    assert!(decision
+        .normalized_input
+        .pools
+        .iter()
+        .find(|pool| pool.account_id.as_deref() == Some("codex-capped"))
+        .is_some_and(|pool| !pool.admission_open));
+    assert!(decision
+        .normalized_input
+        .pools
+        .iter()
+        .find(|pool| pool.account_id.as_deref() == Some("codex-overage"))
+        .is_some_and(|pool| pool.admission_open));
     Ok(())
 }

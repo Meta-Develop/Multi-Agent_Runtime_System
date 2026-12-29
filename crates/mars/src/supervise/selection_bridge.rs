@@ -5727,7 +5727,7 @@ fn build_account_intake_selection_input(
             }
             combined.constraints.forbidden_candidates.extend(forbidden);
         }
-        close_exhausted_account_pools(&mut combined.pools);
+        close_exhausted_account_pools_for_observations(&mut combined.pools, observations);
     }
     combined.context(
         "normal intake requires a selected account with observed supported model/effort metadata",
@@ -6215,7 +6215,7 @@ fn selection_input_for_role_with_assessment_and_accounts(
         }
         input.constraints.forbidden_candidates.extend(forbidden);
     }
-    close_exhausted_account_pools(&mut input.pools);
+    close_exhausted_account_pools_for_observations(&mut input.pools, &accounts);
     let account_catalog_count = input.catalogs.len();
     append_deepseek_research_catalog(&mut input.catalogs, args.role, &input.task, &input.priors)?;
     append_advertised_antigravity_catalog(
@@ -8527,13 +8527,43 @@ fn scope_observations_to_configured_accounts(
 
 /// An exhausted named account is skipped while a sibling remains; it is never
 /// merely ranked low. Unnamed (legacy single-account) pools are untouched.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) fn close_exhausted_account_pools(pools: &mut [RuntimePoolState]) {
     for pool in pools {
         if pool.account_id.is_some() && pool.pool_pressure_basis_points >= 10_000 {
             pool.admission_open = false;
         }
     }
+}
+
+/// Close exhausted named account pools except those flagged with paid overage
+/// (`(extra usage)` / `(PAYG)`), keeping multi-account admission consistent
+/// with [`account_observation_primary_pool`].
+fn close_exhausted_account_pools_with_paid_overage(
+    pools: &mut [RuntimePoolState],
+    mut has_paid_overage: impl FnMut(&RuntimePoolState) -> bool,
+) {
+    for pool in pools {
+        if has_paid_overage(pool) {
+            continue;
+        }
+        close_exhausted_account_pools(std::slice::from_mut(pool));
+    }
+}
+
+fn close_exhausted_account_pools_for_observations(
+    pools: &mut [RuntimePoolState],
+    observations: &[(SupervisorRuntime, AccountObserveResult)],
+) {
+    let paid_overage_accounts: BTreeSet<(&str, String)> = observations
+        .iter()
+        .filter(|(_, observation)| observation_has_paid_overage(observation))
+        .map(|(runtime, observation)| (runtime_name(*runtime), account_identity(observation)))
+        .collect();
+    close_exhausted_account_pools_with_paid_overage(pools, |pool| {
+        pool.account_id.as_deref().is_some_and(|account_id| {
+            paid_overage_accounts.contains(&(pool.runtime.as_str(), account_id.to_string()))
+        })
+    });
 }
 
 /// Candidate-aware account lookup. A named candidate selects its exact
@@ -8612,12 +8642,21 @@ fn account_observation_has_paid_overage(plan_label: Option<&str>) -> bool {
     plan_label.is_some_and(|label| label.contains("(extra usage)") || label.contains("(PAYG)"))
 }
 
-#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
-fn antigravity_snapshot_is_gemini(snapshot: &QuotaSnapshot) -> bool {
-    snapshot
-        .model
-        .as_deref()
-        .is_some_and(|model| model.to_ascii_lowercase().contains("gemini"))
+#[cfg(target_os = "linux")]
+fn observation_has_paid_overage(observation: &AccountObserveResult) -> bool {
+    account_observation_has_paid_overage(
+        observation
+            .quota
+            .as_ref()
+            .filter(|category| matches!(category.outcome, ObservationOutcome::Observed))
+            .and_then(|category| category.content.as_ref())
+            .and_then(|quota| quota.plan_label.as_deref()),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn observation_has_paid_overage(observation: &AccountObserveResult) -> bool {
+    match *observation {}
 }
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
@@ -8635,18 +8674,19 @@ fn antigravity_snapshot_is_third_party(snapshot: &QuotaSnapshot) -> bool {
 
 /// Filter snapshots used to project an account's pool pressure and utilization.
 /// Antigravity reports separate quota groups (`Gemini Models` vs `Claude and
-/// GPT models`): an exhausted third-party group must never falsely mark
-/// Antigravity's primary Gemini pool as exhausted (third-party models are
-/// filtered out of the catalog separately).
+/// GPT models`): drop only third-party groups so an exhausted third-party group
+/// never falsely marks Antigravity's primary Gemini pool as exhausted
+/// (third-party models are filtered out of the catalog separately), while
+/// preserving any non-third-party shared overall limit.
 #[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
 fn quota_snapshots_for_account_pool(
     provider_id: &str,
     snapshots: &[QuotaSnapshot],
 ) -> Vec<QuotaSnapshot> {
-    if provider_id == "antigravity-cli" && snapshots.iter().any(antigravity_snapshot_is_gemini) {
+    if provider_id == "antigravity-cli" {
         return snapshots
             .iter()
-            .filter(|snapshot| antigravity_snapshot_is_gemini(snapshot))
+            .filter(|snapshot| !antigravity_snapshot_is_third_party(snapshot))
             .cloned()
             .collect();
     }
@@ -8747,13 +8787,7 @@ fn account_observation_primary_pool(
         gate,
         Ok(crate::account_usage_sink::AccountLimitGate::Open { soft_reached: true })
     );
-    let has_paid_overage = account_observation_has_paid_overage(
-        observation
-            .quota
-            .as_ref()
-            .and_then(|category| category.content.as_ref())
-            .and_then(|quota| quota.plan_label.as_deref()),
-    );
+    let has_paid_overage = observation_has_paid_overage(observation);
     let quota_exhausted = observed_quota
         .as_ref()
         .is_some_and(|quota| quota.pressure_bp >= 10_000)
@@ -8783,6 +8817,8 @@ fn account_observation_primary_pool(
             format!("{provenance}; admission is closed by an operator account limit")
         } else if quota_exhausted {
             format!("{provenance}; admission is closed because observed account quota is exhausted")
+        } else if has_paid_overage && quota.pressure_bp >= 10_000 {
+            format!("{provenance}; admission remains open via paid overage")
         } else {
             provenance.to_string()
         },
@@ -28273,6 +28309,34 @@ pub(super) mod tests {
             "exhausted Claude/GPT bucket must not exhaust Gemini pool"
         );
 
+        // Non-third-party shared overall limits must be preserved alongside Gemini snapshots.
+        let mut with_shared_limit = snapshots.clone();
+        with_shared_limit.push(QuotaSnapshot {
+            account_id: "agy-primary".to_string(),
+            model: None,
+            utilization: 0.90,
+            window_label: Some("weekly".to_string()),
+            resets_at: snapshots[0].resets_at.clone(),
+            captured_at: snapshots[0].captured_at.clone(),
+            source: QuotaSource::Api,
+            account_incarnation: Some("inc-1".to_string()),
+        });
+        let filtered_with_shared =
+            quota_snapshots_for_account_pool("antigravity-cli", &with_shared_limit);
+        assert_eq!(filtered_with_shared.len(), 2);
+        assert!(filtered_with_shared
+            .iter()
+            .any(|snapshot| snapshot.model.is_none()));
+        let projected_shared = project_persisted_quota(
+            &filtered_with_shared,
+            "antigravity-cli",
+            "agy-primary",
+            None,
+            now,
+        )
+        .context("projected shared Antigravity limit")?;
+        assert_eq!(projected_shared.pressure_bp, 9_000);
+
         let now_secs = now
             .duration_since(UNIX_EPOCH)
             .map_or(0, |dur| dur.as_secs() as i64);
@@ -28286,6 +28350,42 @@ pub(super) mod tests {
         assert!(account_observation_has_paid_overage(Some("Pro (PAYG)")));
         assert!(!account_observation_has_paid_overage(Some("pro")));
         assert!(!account_observation_has_paid_overage(None));
+
+        // Multi-account pool closure keeps paid-overage pools open while closing exhausted siblings.
+        let mut pools = managed_pools(&[
+            managed_usage("capped", 10_000, None, false),
+            managed_usage("extra", 10_000, None, false),
+            managed_usage("payg", 10_000, None, false),
+        ])?;
+        close_exhausted_account_pools_with_paid_overage(&mut pools, |pool| {
+            let plan = match pool.account_id.as_deref() {
+                Some("extra") => Some("pro (extra usage)"),
+                Some("payg") => Some("Pro (PAYG)"),
+                _ => Some("pro"),
+            };
+            account_observation_has_paid_overage(plan)
+        });
+        assert!(
+            !pools
+                .iter()
+                .find(|pool| pool.account_id.as_deref() == Some("capped"))
+                .context("capped pool")?
+                .admission_open
+        );
+        assert!(
+            pools
+                .iter()
+                .find(|pool| pool.account_id.as_deref() == Some("extra"))
+                .context("extra pool")?
+                .admission_open
+        );
+        assert!(
+            pools
+                .iter()
+                .find(|pool| pool.account_id.as_deref() == Some("payg"))
+                .context("payg pool")?
+                .admission_open
+        );
         Ok(())
     }
 

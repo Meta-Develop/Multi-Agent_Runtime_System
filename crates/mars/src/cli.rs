@@ -3088,14 +3088,13 @@ fn run_supervise_command(
                     supervise::SupervisorRuntime::Codex
                 }
                 None if goal_spec.is_some() && !resume_existing => {
-                    let (plan, mut document) =
-                        supervise::supervisor_plan_and_document_from_goal_spec(
-                            &resolved_repo,
-                            "",
-                            goal_spec
-                                .as_deref()
-                                .context("normal intake goal disappeared")?,
-                        )?;
+                    let (plan, document) = supervise::supervisor_plan_and_document_from_goal_spec(
+                        &resolved_repo,
+                        "",
+                        goal_spec
+                            .as_deref()
+                            .context("normal intake goal disappeared")?,
+                    )?;
                     inspect_storage(supervise::supervisor_plan_has_writable_roles(&plan))?;
                     let frozen: crate::selection::routing_policy::FrozenRoutingPolicy =
                         serde_json::from_value(
@@ -3107,7 +3106,7 @@ fn run_supervise_command(
                         .context("normal intake routing policy receipt is invalid")?;
                     let task_routing_assessment =
                         supervise::task_routing_assessment_from_plan_document(&plan, &document)?;
-                    match supervise::select_normal_intake(
+                    let selection = supervise::select_normal_intake(
                         &resolved_repo,
                         &resolved_run_id,
                         &plan,
@@ -3124,37 +3123,11 @@ fn run_supervise_command(
                             explicit_additional_runtime_bins: (!additional_runtime_bins.is_empty())
                                 .then_some(additional_runtime_bins.as_slice()),
                         },
-                    )? {
-                        supervise::NormalIntakeSelection::AccountBound {
-                            runtime,
-                            selected,
-                            decision,
-                        } => {
-                            let decision_sha256 = crate::artifacts::state_auth::sha256_hex(
-                                &serde_json::to_vec(&decision)?,
-                            );
-                            let object = document
-                                .as_object_mut()
-                                .context("normal intake plan is not an object")?;
-                            object.insert(
-                                "normal_intake_selection".to_string(),
-                                serde_json::to_value(selected)?,
-                            );
-                            object.insert(
-                                "normal_intake_decision".to_string(),
-                                serde_json::to_value(decision)?,
-                            );
-                            object.insert(
-                                "normal_intake_decision_sha256".to_string(),
-                                serde_json::Value::String(decision_sha256),
-                            );
-                            normal_document = Some(document);
-                            runtime
-                        }
-                        supervise::NormalIntakeSelection::AmbientLocalAuth { runtime, .. } => {
-                            runtime
-                        }
-                    }
+                    )?;
+                    let (runtime, document) =
+                        apply_normal_intake_selection_to_document(selection, &frozen, document)?;
+                    normal_document = Some(document);
+                    runtime
                 }
                 None if prepared_plan.is_some() => prepared_plan
                     .as_ref()
@@ -4818,6 +4791,76 @@ impl AskConsultArgs {
                 bail!("--model and --token-budget on consult ask require --runtime gemini");
             }
             Ok(None)
+        }
+    }
+}
+
+/// Apply an automatic normal-intake selection to the lowered plan document.
+/// Account-bound intake records its signed account binding and selection
+/// provenance directly on the document. Ambient local-auth intake validates
+/// its selected decision and frozen policy receipt, then preserves the exact
+/// frozen document so downstream `run_supervisor_normal_document_cascade` and
+/// `selection_bridge` re-run quota-aware per-role selection on the winning
+/// ambient runtime without re-lowering the goal or leaking `--runtime-bin`.
+fn apply_normal_intake_selection_to_document(
+    selection: supervise::NormalIntakeSelection,
+    frozen: &crate::selection::routing_policy::FrozenRoutingPolicy,
+    mut document: supervise::SupervisorPlanDocument,
+) -> Result<(
+    supervise::SupervisorRuntime,
+    supervise::SupervisorPlanDocument,
+)> {
+    match selection {
+        supervise::NormalIntakeSelection::AccountBound {
+            runtime,
+            selected,
+            decision,
+        } => {
+            let decision_sha256 =
+                crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&decision)?);
+            let object = document
+                .as_object_mut()
+                .context("normal intake plan is not an object")?;
+            object.insert(
+                "normal_intake_selection".to_string(),
+                serde_json::to_value(selected)?,
+            );
+            object.insert(
+                "normal_intake_decision".to_string(),
+                serde_json::to_value(decision)?,
+            );
+            object.insert(
+                "normal_intake_decision_sha256".to_string(),
+                serde_json::Value::String(decision_sha256),
+            );
+            Ok((runtime, document))
+        }
+        supervise::NormalIntakeSelection::AmbientLocalAuth { runtime, decision } => {
+            if decision.schema_version != 4
+                || decision.status != crate::selection::DecisionStatus::Selected
+            {
+                bail!("ambient normal intake decision must be a supported selected decision");
+            }
+            let choice = decision
+                .choice
+                .as_ref()
+                .context("ambient normal intake decision has no selected choice")?;
+            if choice.candidate.runtime != runtime.as_str()
+                || choice.candidate.model.trim().is_empty()
+            {
+                bail!(
+                    "ambient normal intake decision candidate differs from selected runtime '{}'",
+                    runtime.as_str()
+                );
+            }
+            let receipt = decision
+                .routing_policy
+                .as_ref()
+                .context("ambient normal intake decision requires its routing policy receipt")?;
+            if &receipt.frozen != frozen {
+                bail!("ambient normal intake decision routing policy differs from frozen policy");
+            }
+            Ok((runtime, document))
         }
     }
 }
@@ -12626,6 +12669,122 @@ mod cli_integration_tests {
             },
             other => panic!("expected Supervise, got {other:?}"),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ambient_normal_intake_selection_preserves_frozen_document_and_validates_decision(
+    ) -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        git2::Repository::init(repo.path())?;
+        let frozen = crate::selection::routing_policy::load_routing_policy(repo.path())?;
+        let plan_bytes = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "task": "Create marker.txt with one line: ready",
+            "assignments": [{
+                "id": "first-task",
+                "phase": "execution",
+                "role": "worker",
+                "role_category": "non_delegating_terminal_worker",
+                "assigned_paths": ["marker.txt"]
+            }],
+            "resolved_routing_policy": frozen,
+        }))?;
+        let fresh_doc = || {
+            supervise::SupervisorPlanDocument::from_authored_autopilot_bytes(
+                repo.path(),
+                &plan_bytes,
+            )
+        };
+        let document = fresh_doc()?;
+        let original_policy = document.get("resolved_routing_policy").cloned();
+        let original_task = document.get("task").cloned();
+
+        let input = crate::selection::selection_test_base_input();
+        let receipt = crate::selection::routing_policy::RoutingPolicyReceipt {
+            frozen: frozen.clone(),
+            role: "worker".to_string(),
+            features: crate::selection::routing_policy::TaskRoutingFeatures {
+                complexity: 2,
+                risk: 1,
+                horizon: 1,
+                context_tokens: 1_000,
+                scope_paths: 1,
+                scope_modules: 1,
+                dependency_edges: 0,
+                independent_groups: 1,
+                evidence: Vec::new(),
+            },
+        };
+        let mut base_decision =
+            crate::selection::select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+        base_decision.choice.as_mut().unwrap().candidate.runtime = "antigravity".to_string();
+        base_decision.choice.as_mut().unwrap().candidate.model = "gemini-4-neon-high".to_string();
+
+        let (runtime, preserved) = apply_normal_intake_selection_to_document(
+            supervise::NormalIntakeSelection::AmbientLocalAuth {
+                runtime: supervise::SupervisorRuntime::Antigravity,
+                decision: Box::new(base_decision.clone()),
+            },
+            &frozen,
+            document,
+        )?;
+        assert_eq!(runtime, supervise::SupervisorRuntime::Antigravity);
+        assert_eq!(
+            preserved.get("resolved_routing_policy"),
+            original_policy.as_ref()
+        );
+        assert_eq!(preserved.get("task"), original_task.as_ref());
+        assert_eq!(
+            effective_primary_runtime_bin_override(
+                None,
+                runtime,
+                true,
+                Some(Path::new("/opt/bin/codex")),
+            ),
+            None
+        );
+
+        // Mismatched candidate runtime fails closed.
+        let mut wrong_runtime = base_decision.clone();
+        wrong_runtime.choice.as_mut().unwrap().candidate.runtime = "vibe".to_string();
+        assert!(apply_normal_intake_selection_to_document(
+            supervise::NormalIntakeSelection::AmbientLocalAuth {
+                runtime: supervise::SupervisorRuntime::Antigravity,
+                decision: Box::new(wrong_runtime),
+            },
+            &frozen,
+            fresh_doc()?,
+        )
+        .is_err());
+
+        // Non-selected decision status fails closed.
+        let mut failed_status = base_decision.clone();
+        failed_status.status = crate::selection::DecisionStatus::FailClosed;
+        assert!(apply_normal_intake_selection_to_document(
+            supervise::NormalIntakeSelection::AmbientLocalAuth {
+                runtime: supervise::SupervisorRuntime::Antigravity,
+                decision: Box::new(failed_status),
+            },
+            &frozen,
+            fresh_doc()?,
+        )
+        .is_err());
+
+        // Mismatched frozen routing policy receipt fails closed.
+        let mut wrong_policy = base_decision;
+        wrong_policy.routing_policy.as_mut().unwrap().frozen.sha256 =
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_string();
+        assert!(apply_normal_intake_selection_to_document(
+            supervise::NormalIntakeSelection::AmbientLocalAuth {
+                runtime: supervise::SupervisorRuntime::Antigravity,
+                decision: Box::new(wrong_policy),
+            },
+            &frozen,
+            fresh_doc()?,
+        )
+        .is_err());
+
         Ok(())
     }
 }

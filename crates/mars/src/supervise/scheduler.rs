@@ -11555,7 +11555,6 @@ pub(crate) enum NormalIntakeSelection {
     /// accounts or pinned policies.
     AmbientLocalAuth {
         runtime: SupervisorRuntime,
-        #[allow(dead_code)]
         decision: Box<crate::selection::SelectionProvenance>,
     },
 }
@@ -11592,6 +11591,17 @@ fn cam_provider_allows_ambient_local_auth_in_data_dir(
     Ok(accounts.is_empty())
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn cam_provider_allows_ambient_local_auth_in_optional_data_dir(
+    data_dir: Option<&Path>,
+    provider_id: &str,
+) -> Result<bool> {
+    let Some(data_dir) = data_dir else {
+        return Ok(false);
+    };
+    cam_provider_allows_ambient_local_auth_in_data_dir(data_dir, provider_id)
+}
+
 #[cfg(target_os = "linux")]
 fn cam_provider_allows_ambient_local_auth(run_id: &str, provider_id: &str) -> Result<bool> {
     #[cfg(test)]
@@ -11610,10 +11620,8 @@ fn cam_provider_allows_ambient_local_auth(run_id: &str, provider_id: &str) -> Re
             return Ok(false);
         }
     }
-    let Some(data_dir) = project_dirs().map(|dirs| dirs.data_dir().to_path_buf()) else {
-        return Ok(true);
-    };
-    cam_provider_allows_ambient_local_auth_in_data_dir(&data_dir, provider_id)
+    let data_dir = project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
+    cam_provider_allows_ambient_local_auth_in_optional_data_dir(data_dir.as_deref(), provider_id)
 }
 
 #[cfg(target_os = "linux")]
@@ -32304,8 +32312,12 @@ mod run_scoped_replan_scheduler_tests {
         use coding_agent_manager_lib::paths::stored_accounts_path;
 
         let data_dir = tempfile::tempdir()?;
-        assert!(cam_provider_allows_ambient_local_auth_in_data_dir(
-            data_dir.path(),
+        assert!(
+            !cam_provider_allows_ambient_local_auth_in_optional_data_dir(None, "antigravity-cli")?
+        );
+        assert!(!cam_provider_allows_ambient_local_auth_in_optional_data_dir(None, "vibe-cli")?);
+        assert!(cam_provider_allows_ambient_local_auth_in_optional_data_dir(
+            Some(data_dir.path()),
             "antigravity-cli"
         )?);
 
