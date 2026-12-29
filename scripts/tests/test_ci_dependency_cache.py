@@ -15,7 +15,7 @@ class CiDependencyCacheTests(unittest.TestCase):
             r"      - name: Cache Rust dependencies\n(.*?)(?=\n      - name:)",
             source, re.DOTALL,
         )
-        self.assertEqual(len(caches), 3)
+        self.assertEqual(len(caches), 4)
         for cache in caches:
             self.assertRegex(cache, r"uses: Swatinem/rust-cache@[0-9a-f]{40} ")
             self.assertIn('cache-workspace-crates: "false"', cache)
@@ -42,12 +42,23 @@ class CiDependencyCacheTests(unittest.TestCase):
 
     def test_cache_metadata_cannot_silently_repair_a_lockfile(self):
         source = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertEqual(source.count("run: git diff --no-ext-diff --no-textconv --exit-code HEAD -- ."), 3)
+        self.assertEqual(source.count("run: git diff --no-ext-diff --no-textconv --exit-code HEAD -- ."), 4)
         portable = source.split("  portable-build:\n", 1)[1].split("  required-rust-gate:\n", 1)[0]
         self.assertLess(portable.index("Cache Rust dependencies"),
                         portable.index("Require cache to preserve checked-out source"))
         self.assertLess(portable.index("Require cache to preserve checked-out source"),
                         portable.index("Check all targets against Cargo.lock"))
+
+    def test_fast_rust_cache_is_restore_only_and_checked_before_cargo(self):
+        source = (ROOT / ".github/workflows/ci.yml").read_text()
+        fast = source.split("  pr-rust-fast:\n", 1)[1].split("  linux-library:\n", 1)[0]
+        self.assertIn("Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0", fast)
+        self.assertIn('save-if: "false"', fast)
+        check = fast.index("run: git diff --no-ext-diff --no-textconv --exit-code HEAD -- .")
+        self.assertLess(fast.index("Cache Rust dependencies"), check)
+        self.assertLess(check, fast.index("cargo fmt --all -- --check"))
+        self.assertLess(check, fast.index("cargo check --locked --all-targets"))
+        self.assertLess(check, fast.index("cargo clippy --locked --all-targets -- -D warnings"))
 
     def test_package_parallelism_retains_single_sandboxed_build(self):
         source = (ROOT / ".github/workflows/nix-package.yml").read_text()

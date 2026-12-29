@@ -2,11 +2,10 @@ name: Minimum supported Rust version
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
     tags: ['**']
-    paths-ignore:
-      - maco-coordination.json
   workflow_dispatch:
 
 permissions:
@@ -30,15 +29,22 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
 
+      - name: Classify changed paths
+        id: scope
+        run: python3 -I -B .github/scripts/ci_change_scope.py
+
       - name: Install Linux native build dependencies for headless CAM
+        if: steps.scope.outputs.run_msrv != 'false'
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libdbus-1-dev
 
       - name: Resolve declared MSRV
         id: msrv
+        if: steps.scope.outputs.run_msrv != 'false'
         shell: bash
         run: |
           msrv="$(python3 - <<'PY'
@@ -61,6 +67,7 @@ jobs:
           echo "version=${msrv}" >> "${GITHUB_OUTPUT}"
 
       - name: Check all targets at the declared MSRV
+        if: steps.scope.outputs.run_msrv != 'false'
         shell: bash
         env:
           MSRV: ${{ steps.msrv.outputs.version }}

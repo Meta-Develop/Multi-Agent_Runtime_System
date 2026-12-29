@@ -2,6 +2,7 @@ name: Rust CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
     tags: ['**']
@@ -21,7 +22,26 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  changes:
+    name: Classify Rust CI changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      full_mode: ${{ steps.scope.outputs.full_mode }}
+      run_rust_fast: ${{ steps.scope.outputs.run_rust_fast }}
+    steps:
+      - name: Check out repository with the PR merge parent
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Classify changed paths
+        id: scope
+        run: python3 -I -B .github/scripts/ci_change_scope.py
+
   nix-package:
+    needs: changes
+    if: needs.changes.outputs.full_mode != 'false'
     uses: ./.github/workflows/nix-package.yml
     permissions:
       contents: read
@@ -78,6 +98,64 @@ jobs:
 
       - name: Verify embedded Scope UI matches sources
         run: npm --prefix apps/scope-ui run check:embedded
+
+  pr-rust-fast:
+    name: Pull request Rust fmt, check, and clippy
+    needs: changes
+    if: needs.changes.outputs.full_mode == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUN_RUST_FAST: ${{ needs.changes.outputs.run_rust_fast }}
+    steps:
+      - name: Report non-Rust changes
+        if: env.RUN_RUST_FAST == 'false'
+        run: echo 'No Rust, Cargo, toolchain, or Rust CI inputs changed.'
+
+      - name: Check out repository
+        if: env.RUN_RUST_FAST != 'false'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux native build dependencies for headless CAM
+        if: env.RUN_RUST_FAST != 'false'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdbus-1-dev
+
+      - name: Install repository Rust toolchain
+        if: env.RUN_RUST_FAST != 'false'
+        run: |
+          rustup toolchain install
+          rustc --version --verbose
+          cargo --version --verbose
+          cargo clippy --version
+
+      - name: Cache Rust dependencies
+        if: env.RUN_RUST_FAST != 'false'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-workspace-crates: "false"
+          cache-bin: "false"
+          shared-key: linux-ci
+          save-if: "false"
+
+      - name: Require cache to preserve checked-out source
+        if: env.RUN_RUST_FAST != 'false'
+        run: git diff --no-ext-diff --no-textconv --exit-code HEAD -- .
+
+      - name: Check formatting
+        if: env.RUN_RUST_FAST != 'false'
+        run: cargo fmt --all -- --check
+
+      - name: Check all targets against Cargo.lock
+        if: env.RUN_RUST_FAST != 'false'
+        run: cargo check --locked --all-targets
+
+      - name: Lint all targets
+        if: env.RUN_RUST_FAST != 'false'
+        run: cargo clippy --locked --all-targets -- -D warnings
 
   linux-library:
     name: Linux library tests (${{ matrix.shard }})
@@ -596,10 +674,11 @@ jobs:
     name: Linux fmt, check, clippy, and test
     runs-on: ubuntu-latest
     needs:
+      - changes
       - nix-package
       - linux-library
       - linux-integration
-    if: always()
+    if: always() && needs.changes.result == 'success' && needs.changes.outputs.full_mode != 'false'
     timeout-minutes: 5
     steps:
       - name: Require partitioned Linux test jobs
@@ -619,7 +698,8 @@ jobs:
 
   portable-build:
     name: ${{ matrix.os }} compile and test build
-    needs: repository-portability
+    needs: [changes, repository-portability]
+    if: needs.changes.outputs.full_mode != 'false'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -710,27 +790,46 @@ jobs:
     name: Required Rust CI gate
     runs-on: ubuntu-latest
     needs:
+      - changes
       - nix-package
       - repository-portability
       - linux-gate
       - portable-build
       - scope-ui
+      - pr-rust-fast
     if: always()
     timeout-minutes: 5
     steps:
-      - name: Require portability, Linux tests, portable builds, and Scope UI
+      - name: Require all selected Rust CI jobs
+        shell: bash
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          FULL_MODE: ${{ needs.changes.outputs.full_mode }}
           PACKAGE_RESULT: ${{ needs.nix-package.result }}
           PORTABILITY_RESULT: ${{ needs.repository-portability.result }}
           LINUX_RESULT: ${{ needs.linux-gate.result }}
           PORTABLE_RESULT: ${{ needs.portable-build.result }}
           SCOPE_UI_RESULT: ${{ needs.scope-ui.result }}
+          FAST_RESULT: ${{ needs.pr-rust-fast.result }}
         run: |
-          if [[ "${PACKAGE_RESULT}" != "success" || "${PORTABILITY_RESULT}" != "success" || "${LINUX_RESULT}" != "success" || "${PORTABLE_RESULT}" != "success" || "${SCOPE_UI_RESULT}" != "success" ]]; then
-            echo "nix-package result: ${PACKAGE_RESULT}"
-            echo "repository-portability result: ${PORTABILITY_RESULT}"
-            echo "linux-gate result: ${LINUX_RESULT}"
-            echo "portable-build result: ${PORTABLE_RESULT}"
-            echo "scope-ui result: ${SCOPE_UI_RESULT}"
+          printf 'changes=%s full_mode=%s portability=%s scope-ui=%s\n' \
+            "$CHANGES_RESULT" "$FULL_MODE" "$PORTABILITY_RESULT" "$SCOPE_UI_RESULT"
+          if [[ "$CHANGES_RESULT" != success || "$PORTABILITY_RESULT" != success || "$SCOPE_UI_RESULT" != success ]]; then
             exit 1
           fi
+
+          case "$FULL_MODE" in
+            true)
+              printf 'nix-package=%s linux-gate=%s portable-build=%s\n' \
+                "$PACKAGE_RESULT" "$LINUX_RESULT" "$PORTABLE_RESULT"
+              [[ "$PACKAGE_RESULT" == success && "$LINUX_RESULT" == success && "$PORTABLE_RESULT" == success ]]
+              ;;
+            false)
+              printf 'pr-rust-fast=%s\n' "$FAST_RESULT"
+              [[ "$FAST_RESULT" == success ]]
+              ;;
+            *)
+              echo 'Missing or invalid full_mode from changes job.' >&2
+              exit 1
+              ;;
+          esac
