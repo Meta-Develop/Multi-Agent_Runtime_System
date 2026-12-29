@@ -480,7 +480,8 @@ fn tokenize(source: &str, is_jsx: bool) -> Result<Vec<Token>, (usize, String)> {
         }
         // Braces with template-literal and JSX-expression resumption
         if byte == b'{' {
-            let enters_type_body = type_body_root_brace_depth.is_none()
+            let enters_type_body = is_jsx
+                && type_body_root_brace_depth.is_none()
                 && matches!(mode_stack.last(), Some(LexMode::Code))
                 && is_ts_type_body_open_brace(source, &tokens, index);
             brace_depth = brace_depth.saturating_add(1);
@@ -833,6 +834,9 @@ fn is_preceded_by_type_alias_eq(source: &str, tokens: &[Token], target_start: us
         i -= 1;
         let tok = &tokens[i];
         if tok.is_punct('}') {
+            if angle_depth == 0 && brace_depth == 0 {
+                return false;
+            }
             brace_depth += 1;
             continue;
         }
@@ -1102,6 +1106,9 @@ fn is_preceded_by_interface_header(tokens: &[Token]) -> bool {
         i -= 1;
         let tok = &tokens[i];
         if tok.is_punct('}') {
+            if angle_depth == 0 && brace_depth == 0 {
+                return false;
+            }
             brace_depth += 1;
             continue;
         }
@@ -3121,6 +3128,12 @@ mod tests {
             "  const obj = { a: 1, view: <p>(note): a &amp; don't; ok</p> };\n",
             "  return cond ? fn(1) : <p>(note): a &amp; don't; ok</p>;\n",
             "}\n",
+            "interface Props { name: string }\n",
+            "export class Greeting extends React.Component<Props> {\n",
+            "  render() {\n",
+            "    return <p>Don't stop</p>;\n",
+            "  }\n",
+            "}\n",
         );
         let tsx_map = crate::repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
             PathBuf::from("web/src/GenericAnnotationsRegression.tsx"),
@@ -3143,6 +3156,8 @@ mod tests {
             "AmpersandAndSemicolonJsx",
             "UrlAndSemicolonJsx",
             "ObjectAndTernaryJsx",
+            "Props",
+            "Greeting",
         ] {
             assert!(
                 tsx_map.symbols.iter().any(|s| s.name == expected),
