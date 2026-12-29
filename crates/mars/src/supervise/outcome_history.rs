@@ -1714,7 +1714,46 @@ fn compute_linked_planner_amplification_with_parents(
     schedule_parents: &BTreeMap<String, String>,
     conflict_counts_by_assignment: &BTreeMap<String, u32>,
 ) -> LinkedPlannerAmplification {
+    compute_linked_planner_amplification_with_exclusions(
+        attempts,
+        lineage_by_attempt,
+        schedule_parents,
+        conflict_counts_by_assignment,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    )
+}
+
+fn compute_linked_planner_amplification_with_exclusions(
+    attempts: &[AttemptOutcomeEvidence],
+    lineage_by_attempt: &BTreeMap<AttemptAmplificationKey, AttemptLineageEvidence>,
+    schedule_parents: &BTreeMap<String, String>,
+    conflict_counts_by_assignment: &BTreeMap<String, u32>,
+    tainted_assignments: &BTreeSet<String>,
+    non_worker_assignments: &BTreeSet<String>,
+) -> LinkedPlannerAmplification {
+    let mut run_ids = BTreeSet::<&str>::new();
+    for row in attempts {
+        run_ids.insert(row.run_id.as_str());
+    }
+    for (run_id, _, _) in lineage_by_attempt.keys() {
+        run_ids.insert(run_id.as_str());
+    }
+
     let mut parent_by_run_assignment: BTreeMap<(String, String), String> = BTreeMap::new();
+    for run_id in &run_ids {
+        for (child, parent) in schedule_parents {
+            parent_by_run_assignment
+                .entry(((*run_id).to_string(), child.clone()))
+                .or_insert_with(|| parent.clone());
+        }
+    }
+    for ((l_run_id, l_assignment_id, _), lineage) in lineage_by_attempt {
+        if let Some(parent) = lineage.parent_assignment_id.as_ref() {
+            parent_by_run_assignment
+                .insert((l_run_id.clone(), l_assignment_id.clone()), parent.clone());
+        }
+    }
     for row in attempts {
         if let Some(parent) = schedule_parents.get(&row.assignment_id) {
             parent_by_run_assignment
@@ -1732,20 +1771,20 @@ fn compute_linked_planner_amplification_with_parents(
             );
         }
     }
-    for (child, parent) in schedule_parents {
-        for row in attempts {
-            parent_by_run_assignment
-                .entry((row.run_id.clone(), child.clone()))
-                .or_insert_with(|| parent.clone());
-        }
-    }
 
-    // Track the latest verified attempt per (run_id, assignment_id) so linked
-    // downstream children attach once to the parent's latest verified attempt
-    // rather than being double-counted onto superseded parent retries.
+    // Track verified attempt keys and the latest verified attempt per
+    // (run_id, assignment_id) so linked downstream children attach once to the
+    // parent's latest verified attempt rather than being double-counted onto
+    // superseded parent retries.
+    let mut verified_attempt_keys: BTreeSet<AttemptAmplificationKey> = BTreeSet::new();
     let mut latest_verified_attempt: BTreeMap<(String, String), usize> = BTreeMap::new();
     for row in attempts {
         if row.verified_execution && row.attempt > 0 {
+            verified_attempt_keys.insert((
+                row.run_id.clone(),
+                row.assignment_id.clone(),
+                row.attempt,
+            ));
             latest_verified_attempt
                 .entry((row.run_id.clone(), row.assignment_id.clone()))
                 .and_modify(|max_attempt| *max_attempt = (*max_attempt).max(row.attempt))
@@ -1771,10 +1810,10 @@ fn compute_linked_planner_amplification_with_parents(
                     && candidate.attempt > 0
                     && candidate.run_id == parent.run_id
                     && candidate.assignment_id != parent.assignment_id
-                    && candidate
-                        .selection
-                        .as_ref()
-                        .is_none_or(|binding| binding.role == AgentRole::Worker)
+                    && candidate.selection.as_ref().map_or(
+                        !non_worker_assignments.contains(&candidate.assignment_id),
+                        |binding| binding.role == AgentRole::Worker,
+                    )
                     && is_descendant_of(
                         &parent.run_id,
                         &candidate.assignment_id,
@@ -1783,10 +1822,32 @@ fn compute_linked_planner_amplification_with_parents(
                     )
             })
             .collect();
-        if linked_children.is_empty() {
+        let has_tainted_descendant = tainted_assignments.iter().any(|tainted_id| {
+            tainted_id != &parent.assignment_id
+                && is_descendant_of(
+                    &parent.run_id,
+                    tainted_id,
+                    &parent.assignment_id,
+                    &parent_by_run_assignment,
+                )
+        }) || lineage_by_attempt.keys().any(|key| {
+            key.0 == parent.run_id
+                && key.1 != parent.assignment_id
+                && !verified_attempt_keys.contains(key)
+                && is_descendant_of(
+                    &parent.run_id,
+                    &key.1,
+                    &parent.assignment_id,
+                    &parent_by_run_assignment,
+                )
+        });
+        if linked_children.is_empty() && !has_tainted_descendant {
             continue;
         }
         linked_parents.insert(parent_key.clone());
+        if has_tainted_descendant {
+            continue;
+        }
 
         if latest_verified_attempt
             .get(&(parent.run_id.clone(), parent.assignment_id.clone()))
@@ -2374,6 +2435,8 @@ pub(super) fn load_frozen_outcome_history(
             BTreeMap::<(String, String, usize), Option<PlannerAmplificationTelemetry>>::new();
         let mut lineage_by_attempt =
             BTreeMap::<(String, String, usize), AttemptLineageEvidence>::new();
+        let mut tainted_assignments = BTreeSet::<String>::new();
+        let mut rejected_lineage_parents = BTreeMap::<String, String>::new();
         for file in &reader.finalization().files {
             if !file.path.starts_with(ATTEMPT_EVIDENCE_DIR)
                 || file
@@ -2432,13 +2495,46 @@ pub(super) fn load_frozen_outcome_history(
                 continue;
             }
             if let Some((assignment, ordinal)) = attempt_lineage_name_parts(name) {
-                let Ok(ordinal) = ordinal.parse::<usize>() else {
-                    continue;
+                let bytes = reader.read(&file.path).ok();
+                let raw_json = bytes
+                    .as_deref()
+                    .and_then(|slice| serde_json::from_slice::<serde_json::Value>(slice).ok());
+                let raw_assignment_id = raw_json
+                    .as_ref()
+                    .and_then(|raw| raw.get("assignment_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
+                let raw_parent_id = raw_json
+                    .as_ref()
+                    .and_then(|raw| raw.get("parent_assignment_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
+                let mut taint_rejected_lineage = || {
+                    if !assignment.is_empty() {
+                        tainted_assignments.insert(assignment.to_string());
+                        if let Some(parent) = raw_parent_id.as_ref() {
+                            rejected_lineage_parents
+                                .entry(assignment.to_string())
+                                .or_insert_with(|| parent.clone());
+                        }
+                    }
+                    if let Some(raw_id) = raw_assignment_id.as_ref() {
+                        tainted_assignments.insert(raw_id.clone());
+                        if let Some(parent) = raw_parent_id.as_ref() {
+                            rejected_lineage_parents
+                                .entry(raw_id.clone())
+                                .or_insert_with(|| parent.clone());
+                        }
+                    }
                 };
-                let Ok(bytes) = reader.read(&file.path) else {
+                let (Ok(ordinal), Some(bytes)) = (ordinal.parse::<usize>(), bytes) else {
+                    taint_rejected_lineage();
                     continue;
                 };
                 let Ok(lineage) = serde_json::from_slice::<AttemptLineageEvidence>(&bytes) else {
+                    taint_rejected_lineage();
                     continue;
                 };
                 let expected_path = attempt_lineage_relative_path(assignment, ordinal);
@@ -2454,7 +2550,11 @@ pub(super) fn load_frozen_outcome_history(
                         lineage.assignment_id.clone(),
                         lineage.attempt,
                     );
-                    lineage_by_attempt.insert(key, lineage);
+                    if lineage_by_attempt.insert(key, lineage).is_some() {
+                        taint_rejected_lineage();
+                    }
+                } else {
+                    taint_rejected_lineage();
                 }
                 continue;
             }
@@ -2480,7 +2580,75 @@ pub(super) fn load_frozen_outcome_history(
                     .or_insert(ordinal);
             }
         }
+        let mut report_non_worker_assignments = BTreeSet::<String>::new();
+        let mut trusted_worker_assignments = BTreeSet::<String>::new();
+        for item in &report.orchestrator_reports {
+            if item.role == AgentRole::Worker {
+                trusted_worker_assignments.insert(item.id.clone());
+            } else {
+                report_non_worker_assignments.insert(item.id.clone());
+            }
+        }
+        for id in &report_non_worker_assignments {
+            trusted_worker_assignments.remove(id);
+        }
+        for item in &report.orchestrator_reports {
+            for worker in &item.worker_reports {
+                if worker.role == AgentRole::Worker
+                    && (item.role == AgentRole::Worker || worker.id != item.id)
+                    && !report_non_worker_assignments.contains(&worker.id)
+                {
+                    trusted_worker_assignments.insert(worker.id.clone());
+                }
+            }
+        }
+        let mut selection_non_worker_assignments = BTreeSet::<String>::new();
+        let mut selection_worker_assignments = BTreeSet::<String>::new();
+        let mut selection_attempt_positive_workers = BTreeSet::<String>::new();
+        if let Some(decisions) = report
+            .role_economics_profile
+            .as_ref()
+            .and_then(|profile| profile.execution.as_ref())
+            .map(|execution| &execution.selection_decisions)
+        {
+            for event in decisions {
+                let Some(assignment_id) = &event.assignment_id else {
+                    continue;
+                };
+                match event.role {
+                    AgentRole::Worker => {
+                        selection_worker_assignments.insert(assignment_id.clone());
+                        if event.attempt > 0 {
+                            selection_attempt_positive_workers.insert(assignment_id.clone());
+                        }
+                    }
+                    // Secondary review/gate selection decisions share the evaluated
+                    // assignment's id and never classify a worker assignment as non-worker.
+                    AgentRole::Auditor | AgentRole::GateClassifier => {}
+                    AgentRole::Supervisor
+                    | AgentRole::ChildOrchestrator
+                    | AgentRole::Researcher => {
+                        selection_non_worker_assignments.insert(assignment_id.clone());
+                    }
+                }
+            }
+        }
+        for id in selection_worker_assignments {
+            if !report_non_worker_assignments.contains(&id)
+                && (!selection_non_worker_assignments.contains(&id)
+                    || selection_attempt_positive_workers.contains(&id))
+            {
+                trusted_worker_assignments.insert(id);
+            }
+        }
+        let mut non_worker_assignments = report_non_worker_assignments;
+        for id in selection_non_worker_assignments {
+            if !trusted_worker_assignments.contains(&id) {
+                non_worker_assignments.insert(id);
+            }
+        }
         let mut run_validated_rows: Vec<(String, AttemptOutcomeEvidence)> = Vec::new();
+        let mut run_amplification_attempts: Vec<AttemptOutcomeEvidence> = Vec::new();
         for file in &reader.finalization().files {
             if !file.path.starts_with(ATTEMPT_EVIDENCE_DIR)
                 || file.path.extension().and_then(|s| s.to_str()) != Some("json")
@@ -2498,6 +2666,12 @@ pub(super) fn load_frozen_outcome_history(
             {
                 continue;
             }
+            let filename_assignment = file
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(this_run_attempt_name_parts)
+                .map(|(assignment, _)| assignment.to_string());
             let source = format!(
                 "{}:{}:{}:{}",
                 run_id.as_str(),
@@ -2507,10 +2681,28 @@ pub(super) fn load_frozen_outcome_history(
             );
             let Ok(bytes) = reader.read(&file.path) else {
                 exclusions.push(format!("{}:unreadable_attempt", source));
+                if let Some(assignment) = filename_assignment {
+                    tainted_assignments.insert(assignment);
+                }
                 continue;
             };
             let Ok(mut row) = serde_json::from_slice::<AttemptOutcomeEvidence>(&bytes) else {
                 exclusions.push(format!("{}:invalid_attempt", source));
+                if let Some(assignment) = filename_assignment {
+                    tainted_assignments.insert(assignment);
+                }
+                if let Some(assignment) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|raw| {
+                        raw.get("assignment_id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    })
+                {
+                    if !assignment.is_empty() {
+                        tainted_assignments.insert(assignment);
+                    }
+                }
                 continue;
             };
             if row.version != ATTEMPT_EVIDENCE_VERSION
@@ -2518,6 +2710,12 @@ pub(super) fn load_frozen_outcome_history(
                 || row.attempt == 0
             {
                 exclusions.push(format!("{}:invalid_attempt_binding", source));
+                if let Some(assignment) = filename_assignment {
+                    tainted_assignments.insert(assignment);
+                }
+                if !row.assignment_id.is_empty() {
+                    tainted_assignments.insert(row.assignment_id);
+                }
                 continue;
             }
             if manifest_attempt_counts
@@ -2527,10 +2725,20 @@ pub(super) fn load_frozen_outcome_history(
                 != 1
             {
                 exclusions.push(format!("{}:duplicate_attempt", source));
+                if let Some(assignment) = filename_assignment {
+                    tainted_assignments.insert(assignment);
+                }
+                tainted_assignments.insert(row.assignment_id);
                 continue;
             }
             if !row.verified_execution {
                 exclusions.push(format!("{}:synthetic_execution", source));
+                if let Some(assignment) = filename_assignment {
+                    tainted_assignments.insert(assignment);
+                }
+                if !row.assignment_id.is_empty() {
+                    tainted_assignments.insert(row.assignment_id);
+                }
                 continue;
             }
             let expected_path = PathBuf::from(ATTEMPT_EVIDENCE_DIR).join(format!(
@@ -2539,10 +2747,52 @@ pub(super) fn load_frozen_outcome_history(
             ));
             if file.path != expected_path {
                 exclusions.push(format!("{}:path_binding_mismatch", source));
+                if let Some(assignment) = filename_assignment {
+                    tainted_assignments.insert(assignment);
+                }
+                tainted_assignments.insert(row.assignment_id);
                 continue;
             }
+            let final_assignments = report
+                .orchestrator_reports
+                .iter()
+                .filter(|item| item.id == row.assignment_id)
+                .collect::<Vec<_>>();
+            let has_ambiguous_final_result = final_assignments.len() > 1
+                || row.selection.as_ref().is_some_and(|binding| {
+                    final_assignments
+                        .first()
+                        .is_some_and(|item| item.role != binding.role)
+                })
+                || (row.parent_result.is_some()
+                    && !parent_result_is_live_authenticated_stamp(&row));
+            let infer_terminal_parent_result = |candidate: &mut AttemptOutcomeEvidence| {
+                if candidate.parent_result.is_none()
+                    && last_attempt_by_assignment.get(&candidate.assignment_id)
+                        == Some(&candidate.attempt)
+                {
+                    candidate.parent_result = final_assignments.first().and_then(|item| {
+                        if item.accepted && !item.rejected {
+                            Some(OutcomeResult::Accepted)
+                        } else if item.rejected && !item.accepted {
+                            Some(OutcomeResult::Rejected)
+                        } else {
+                            None
+                        }
+                    });
+                    candidate.parent_cause = candidate
+                        .parent_result
+                        .map(|_| FINAL_PARENT_ASSIGNMENT_REVIEW_CAUSE.to_string());
+                }
+            };
             let Some(binding) = row.selection.as_ref() else {
                 exclusions.push(format!("{}:missing_selection", source));
+                if has_ambiguous_final_result {
+                    tainted_assignments.insert(row.assignment_id);
+                } else {
+                    infer_terminal_parent_result(&mut row);
+                    run_amplification_attempts.push(row);
+                }
                 continue;
             };
             let matching_event_count = report
@@ -2580,45 +2830,34 @@ pub(super) fn load_frozen_outcome_history(
                             == Some(row.assignment_id.as_str()))
             {
                 exclusions.push(format!("{}:selection_binding_mismatch", source));
+                if has_ambiguous_final_result {
+                    tainted_assignments.insert(row.assignment_id);
+                } else {
+                    row.selection = None;
+                    infer_terminal_parent_result(&mut row);
+                    run_amplification_attempts.push(row);
+                }
                 continue;
             }
-            let final_assignments = report
-                .orchestrator_reports
-                .iter()
-                .filter(|item| item.id == row.assignment_id)
-                .collect::<Vec<_>>();
-            if final_assignments.len() > 1
-                || final_assignments
-                    .first()
-                    .is_some_and(|item| item.role != binding.role)
-                || (row.parent_result.is_some() && !parent_result_is_live_authenticated_stamp(&row))
-            {
+            if has_ambiguous_final_result {
                 exclusions.push(format!("{}:ambiguous_or_unreviewed_result", source));
+                tainted_assignments.insert(row.assignment_id);
                 continue;
             }
             if row.parent_result.is_none() {
                 if last_attempt_by_assignment.get(&row.assignment_id) != Some(&row.attempt) {
                     exclusions.push(format!("{}:superseded_attempt", source));
+                    run_amplification_attempts.push(row);
                     continue;
                 }
-                row.parent_result = final_assignments.first().and_then(|item| {
-                    if item.accepted && !item.rejected {
-                        Some(OutcomeResult::Accepted)
-                    } else if item.rejected && !item.accepted {
-                        Some(OutcomeResult::Rejected)
-                    } else {
-                        None
-                    }
-                });
-                row.parent_cause = row
-                    .parent_result
-                    .map(|_| FINAL_PARENT_ASSIGNMENT_REVIEW_CAUSE.to_string());
+                infer_terminal_parent_result(&mut row);
             }
             sources.push(source.clone());
+            run_amplification_attempts.push(row.clone());
             run_validated_rows.push((source, row));
         }
 
-        let mut schedule_parents = BTreeMap::<String, String>::new();
+        let mut schedule_parents = rejected_lineage_parents;
         for trace in &report.assignment_traceability {
             if let Some(parent) = &trace.parent_assignment_id {
                 schedule_parents.insert(trace.assignment_id.clone(), parent.clone());
@@ -2640,16 +2879,23 @@ pub(super) fn load_frozen_outcome_history(
                 }
             }
         }
+        for orchestrator in &report.orchestrator_reports {
+            for worker in &orchestrator.worker_reports {
+                if worker.id != orchestrator.id {
+                    schedule_parents
+                        .entry(worker.id.clone())
+                        .or_insert_with(|| orchestrator.id.clone());
+                }
+            }
+        }
         let conflict_counts_by_assignment = observed_conflict_counts_from_final_report(&report);
-        let run_attempts_slice: Vec<AttemptOutcomeEvidence> = run_validated_rows
-            .iter()
-            .map(|(_, row)| row.clone())
-            .collect();
-        let linked = compute_linked_planner_amplification_with_parents(
-            &run_attempts_slice,
+        let linked = compute_linked_planner_amplification_with_exclusions(
+            &run_amplification_attempts,
             &lineage_by_attempt,
             &schedule_parents,
             &conflict_counts_by_assignment,
+            &tainted_assignments,
+            &non_worker_assignments,
         );
 
         for (source, row) in run_validated_rows {
@@ -8128,5 +8374,1493 @@ mod tests {
         with_unverified.push(unverified);
         let cal_clean = fit_transition_calibration_from_attempts(&with_unverified);
         assert_eq!(cal_clean.telemetry.runtime_change_samples, 0);
+    }
+
+    #[test]
+    fn frozen_loader_preserves_excluded_child_amplification_and_refuses_stale_all_excluded_fallback(
+    ) -> Result<()> {
+        let make_selection_event =
+            |assignment_id: &str, parent_id: Option<&str>, attempt: usize, role: AgentRole| {
+                let mut event = codex_worker_selection_event();
+                event.assignment_id = Some(assignment_id.to_string());
+                event.parent_assignment_id = parent_id.map(str::to_string);
+                event.attempt = attempt;
+                event.role = role;
+                event
+            };
+        let make_bound_row = |run_id: &RunId,
+                              assignment_id: &str,
+                              attempt: usize,
+                              role: AgentRole,
+                              events: &[SupervisorSelectionEvent],
+                              exec_cost: u64,
+                              rework_cost: u64,
+                              parent_result: Option<OutcomeResult>|
+         -> Result<AttemptOutcomeEvidence> {
+            let binding = selection_binding_for_attempt(role, assignment_id, attempt, events, &[])
+                .context("expected selection binding for test row")?;
+            let candidate = binding.requested_candidate.clone();
+            Ok(AttemptOutcomeEvidence {
+                pricing: Vec::new(),
+                version: ATTEMPT_EVIDENCE_VERSION,
+                run_id: run_id.as_str().to_string(),
+                assignment_id: assignment_id.to_string(),
+                attempt,
+                verified_execution: true,
+                selection: Some(binding),
+                requested_runtime: candidate.runtime.clone(),
+                requested_model: Some(candidate.model.clone()),
+                requested_effort: Some(selector_effort_as_str(candidate.effort).to_string()),
+                observed_candidate: Some(candidate),
+                model_basis: None,
+                effort_basis: None,
+                parent_result,
+                parent_cause: parent_result
+                    .map(|_| FINAL_PARENT_ASSIGNMENT_REVIEW_CAUSE.to_string()),
+                failure_class: None,
+                quality_failure_mode: None,
+                costs: AttemptAttributableCosts {
+                    execution_cost_microunits: Some(exec_cost),
+                    review_cost_microunits: Some(0),
+                    rework_cost_microunits: Some(rework_cost),
+                    rereview_cost_microunits: Some(0),
+                    environment_cost_microunits: Some(0),
+                },
+                parent_phase_continuation: None,
+            })
+        };
+        let make_child_report = |id: &str, role: AgentRole| -> Result<OrchestratorReviewReport> {
+            let mut item: OrchestratorReviewReport =
+                serde_json::from_str(&super::super::tests::sample_child_report_json(id))?;
+            item.role = role;
+            item.accepted = true;
+            item.rejected = false;
+            item.status = ReviewStatus::Succeeded;
+            Ok(item)
+        };
+        let stale_amplification =
+            |run_id: &RunId, assignment_id: &str| -> Result<AttemptAmplificationEvidence> {
+                let telemetry = PlannerAmplificationTelemetry::from_observed(
+                    1_000,
+                    2_000,
+                    20_000,
+                    0,
+                    0,
+                    0,
+                    Some(OutcomeResult::Accepted),
+                )
+                .context("valid stale amplification fixture")?;
+                Ok(AttemptAmplificationEvidence {
+                    version: ATTEMPT_AMPLIFICATION_VERSION,
+                    run_id: run_id.as_str().to_string(),
+                    assignment_id: assignment_id.to_string(),
+                    attempt: 1,
+                    telemetry,
+                })
+            };
+
+        // Case 1: worker-1 attempt 1 is excluded as `superseded_attempt` (parent_result=None while
+        // attempt 2 succeeded). Frozen reload must still include attempt 1's tokens, cost, and
+        // conflicts in coord-1's amplification totals rather than silently omitting attempt 1.
+        {
+            let (_temp, repo) = super::super::tests::injected_repository();
+            let run_id = RunId::new("frozen-superseded-child-amp")?;
+            let events = vec![
+                make_selection_event("coord-1", None, 1, AgentRole::ChildOrchestrator),
+                make_selection_event("worker-1", Some("coord-1"), 1, AgentRole::Worker),
+                make_selection_event("worker-1", Some("coord-1"), 2, AgentRole::Worker),
+            ];
+            let coord_row = make_bound_row(
+                &run_id,
+                "coord-1",
+                1,
+                AgentRole::ChildOrchestrator,
+                &events,
+                10_000,
+                0,
+                Some(OutcomeResult::Accepted),
+            )?;
+            let worker_a1 = make_bound_row(
+                &run_id,
+                "worker-1",
+                1,
+                AgentRole::Worker,
+                &events,
+                15_000,
+                0,
+                None,
+            )?;
+            let worker_a2 = make_bound_row(
+                &run_id,
+                "worker-1",
+                2,
+                AgentRole::Worker,
+                &events,
+                0,
+                25_000,
+                None,
+            )?;
+
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo,
+                RunArtifactFamily::Supervise,
+                run_id.clone(),
+                "mars-supervise",
+            )?;
+            for row in [&coord_row, &worker_a1, &worker_a2] {
+                writer.write_json(
+                    Path::new(&format!(
+                        "selection-attempts/{}.attempt-{}.json",
+                        row.assignment_id, row.attempt
+                    )),
+                    row,
+                    ArtifactFileDisposition::PrivateEvidence,
+                )?;
+            }
+            for (assignment_id, attempt, parent_id, tokens, conflicts) in [
+                ("coord-1", 1usize, None, 1_000u64, None),
+                ("worker-1", 1usize, Some("coord-1"), 3_000u64, Some(1u32)),
+                ("worker-1", 2usize, Some("coord-1"), 5_000u64, Some(0u32)),
+            ] {
+                writer.write_json(
+                    attempt_lineage_relative_path(assignment_id, attempt),
+                    &AttemptLineageEvidence {
+                        version: ATTEMPT_LINEAGE_VERSION,
+                        run_id: run_id.as_str().to_string(),
+                        assignment_id: assignment_id.to_string(),
+                        attempt,
+                        parent_assignment_id: parent_id.map(str::to_string),
+                        observed_tokens: Some(tokens),
+                        observed_conflicts: conflicts,
+                    },
+                    ArtifactFileDisposition::PrivateEvidence,
+                )?;
+            }
+            writer.write_json(
+                attempt_amplification_relative_path("coord-1", 1),
+                &stale_amplification(&run_id, "coord-1")?,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+
+            let mut profile: RoleEconomicsProfile = serde_json::from_str(include_str!(
+                "../../tests/fixtures/supervise/supervisor-final-economics-v4.json"
+            ))?;
+            profile
+                .execution
+                .as_mut()
+                .context("fixture execution")?
+                .selection_decisions = events;
+            let mut report = super::super::tests::artifact_test_final_report(&run_id);
+            report.runtime = SupervisorRuntime::Codex;
+            report.publishable = true;
+            report.success = true;
+            report.accepted = true;
+            report.rejected = false;
+            report.status = ReviewStatus::Succeeded;
+            report.role_economics_profile = Some(profile);
+            report.orchestrator_reports = vec![
+                make_child_report("coord-1", AgentRole::ChildOrchestrator)?,
+                make_child_report("worker-1", AgentRole::Worker)?,
+            ];
+            let final_relative = RunArtifactFamily::Supervise.final_report_relative_path();
+            writer.write_json(
+                &final_relative,
+                &report,
+                ArtifactFileDisposition::Publishable,
+            )?;
+            writer.finalize(&final_relative, false)?;
+
+            let frozen = load_frozen_outcome_history(&repo, &RunId::new("next-run")?)?;
+            assert!(
+                frozen
+                    .provenance
+                    .exclusions
+                    .iter()
+                    .any(|entry| entry.contains("worker-1.attempt-1.json")
+                        && entry.ends_with(":superseded_attempt")),
+                "expected worker-1 attempt 1 to be excluded as superseded_attempt, got {:?}",
+                frozen.provenance.exclusions
+            );
+            assert!(frozen
+                .rows
+                .iter()
+                .all(|row| row.attempt_id != "frozen-superseded-child-amp:worker-1:1"));
+
+            let coord_record = frozen
+                .rows
+                .iter()
+                .find(|row| row.attempt_id == "frozen-superseded-child-amp:coord-1:1")
+                .context("coord-1 projected outcome record")?;
+            let coord_amp = coord_record
+                .amplification
+                .as_ref()
+                .context("coord-1 recomputed amplification telemetry")?;
+            assert_eq!(coord_amp.planner_tokens, 1_000);
+            assert_eq!(coord_amp.downstream_worker_tokens, 8_000);
+            assert_eq!(coord_amp.downstream_worker_cost_microunits, 40_000);
+            assert_eq!(coord_amp.amplification_ratio_bp, 80_000);
+            assert_eq!(coord_amp.retry_count, 1);
+            assert_eq!(coord_amp.conflict_count, 1);
+            assert_eq!(
+                coord_amp.parent_review_outcome,
+                Some(OutcomeResult::Accepted)
+            );
+        }
+
+        // Case 2: an all-excluded child set (e.g. synthetic/unverified child attempt or superseded
+        // attempt + missing-tokens excluded retry) must NEVER fall back to a stale saved
+        // amplification record on disk.
+        for (run_name, use_synthetic_single_child) in [
+            ("frozen-all-excluded-synthetic", true),
+            ("frozen-all-excluded-incomplete", false),
+        ] {
+            let (_temp, repo) = super::super::tests::injected_repository();
+            let run_id = RunId::new(run_name)?;
+            let events = vec![
+                make_selection_event("coord-1", None, 1, AgentRole::ChildOrchestrator),
+                make_selection_event("worker-1", Some("coord-1"), 1, AgentRole::Worker),
+            ];
+            let coord_row = make_bound_row(
+                &run_id,
+                "coord-1",
+                1,
+                AgentRole::ChildOrchestrator,
+                &events,
+                10_000,
+                0,
+                Some(OutcomeResult::Accepted),
+            )?;
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo,
+                RunArtifactFamily::Supervise,
+                run_id.clone(),
+                "mars-supervise",
+            )?;
+            writer.write_json(
+                Path::new("selection-attempts/coord-1.attempt-1.json"),
+                &coord_row,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_lineage_relative_path("coord-1", 1),
+                &AttemptLineageEvidence {
+                    version: ATTEMPT_LINEAGE_VERSION,
+                    run_id: run_id.as_str().to_string(),
+                    assignment_id: "coord-1".to_string(),
+                    attempt: 1,
+                    parent_assignment_id: None,
+                    observed_tokens: Some(1_000),
+                    observed_conflicts: None,
+                },
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+
+            if use_synthetic_single_child {
+                let mut synthetic_child = make_bound_row(
+                    &run_id,
+                    "worker-1",
+                    1,
+                    AgentRole::Worker,
+                    &events,
+                    15_000,
+                    0,
+                    Some(OutcomeResult::Accepted),
+                )?;
+                synthetic_child.verified_execution = false;
+                writer.write_json(
+                    Path::new("selection-attempts/worker-1.attempt-1.json"),
+                    &synthetic_child,
+                    ArtifactFileDisposition::PrivateEvidence,
+                )?;
+                writer.write_json(
+                    attempt_lineage_relative_path("worker-1", 1),
+                    &AttemptLineageEvidence {
+                        version: ATTEMPT_LINEAGE_VERSION,
+                        run_id: run_id.as_str().to_string(),
+                        assignment_id: "worker-1".to_string(),
+                        attempt: 1,
+                        parent_assignment_id: Some("coord-1".to_string()),
+                        observed_tokens: Some(4_000),
+                        observed_conflicts: None,
+                    },
+                    ArtifactFileDisposition::PrivateEvidence,
+                )?;
+            } else {
+                let superseded_a1 = make_bound_row(
+                    &run_id,
+                    "worker-1",
+                    1,
+                    AgentRole::Worker,
+                    &events,
+                    15_000,
+                    0,
+                    None,
+                )?;
+                let mut missing_sel_a2 = make_bound_row(
+                    &run_id,
+                    "worker-1",
+                    1,
+                    AgentRole::Worker,
+                    &events,
+                    0,
+                    20_000,
+                    Some(OutcomeResult::Accepted),
+                )?;
+                missing_sel_a2.attempt = 2;
+                missing_sel_a2.selection = None;
+                writer.write_json(
+                    Path::new("selection-attempts/worker-1.attempt-1.json"),
+                    &superseded_a1,
+                    ArtifactFileDisposition::PrivateEvidence,
+                )?;
+                writer.write_json(
+                    Path::new("selection-attempts/worker-1.attempt-2.json"),
+                    &missing_sel_a2,
+                    ArtifactFileDisposition::PrivateEvidence,
+                )?;
+                writer.write_json(
+                    attempt_lineage_relative_path("worker-1", 1),
+                    &AttemptLineageEvidence {
+                        version: ATTEMPT_LINEAGE_VERSION,
+                        run_id: run_id.as_str().to_string(),
+                        assignment_id: "worker-1".to_string(),
+                        attempt: 1,
+                        parent_assignment_id: Some("coord-1".to_string()),
+                        observed_tokens: Some(3_000),
+                        observed_conflicts: None,
+                    },
+                    ArtifactFileDisposition::PrivateEvidence,
+                )?;
+                writer.write_json(
+                    attempt_lineage_relative_path("worker-1", 2),
+                    &AttemptLineageEvidence {
+                        version: ATTEMPT_LINEAGE_VERSION,
+                        run_id: run_id.as_str().to_string(),
+                        assignment_id: "worker-1".to_string(),
+                        attempt: 2,
+                        parent_assignment_id: Some("coord-1".to_string()),
+                        observed_tokens: None,
+                        observed_conflicts: None,
+                    },
+                    ArtifactFileDisposition::PrivateEvidence,
+                )?;
+            }
+
+            // Persist a valid-looking stale interim amplification record for coord-1.
+            writer.write_json(
+                attempt_amplification_relative_path("coord-1", 1),
+                &stale_amplification(&run_id, "coord-1")?,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+
+            let mut profile: RoleEconomicsProfile = serde_json::from_str(include_str!(
+                "../../tests/fixtures/supervise/supervisor-final-economics-v4.json"
+            ))?;
+            profile
+                .execution
+                .as_mut()
+                .context("fixture execution")?
+                .selection_decisions = events;
+            let mut report = super::super::tests::artifact_test_final_report(&run_id);
+            report.runtime = SupervisorRuntime::Codex;
+            report.publishable = true;
+            report.success = true;
+            report.accepted = true;
+            report.rejected = false;
+            report.status = ReviewStatus::Succeeded;
+            report.role_economics_profile = Some(profile);
+            report.orchestrator_reports = vec![
+                make_child_report("coord-1", AgentRole::ChildOrchestrator)?,
+                make_child_report("worker-1", AgentRole::Worker)?,
+            ];
+            let final_relative = RunArtifactFamily::Supervise.final_report_relative_path();
+            writer.write_json(
+                &final_relative,
+                &report,
+                ArtifactFileDisposition::Publishable,
+            )?;
+            writer.finalize(&final_relative, false)?;
+
+            let frozen = load_frozen_outcome_history(&repo, &RunId::new("next-run")?)?;
+            assert_eq!(frozen.rows.len(), 1);
+            assert_eq!(frozen.rows[0].attempt_id, format!("{run_name}:coord-1:1"));
+            assert!(
+                frozen.rows[0].amplification.is_none(),
+                "all-excluded child set in {run_name} must not fall back to stale saved amplification"
+            );
+        }
+
+        // Case 3: an all-excluded child set where the verified child was excluded only from
+        // selector projection (`missing_selection`) recomputes fresh amplification totals and
+        // final-report conflict counts rather than falling back to the stale saved record.
+        {
+            let (_temp, repo) = super::super::tests::injected_repository();
+            let run_id = RunId::new("frozen-all-excluded-recomputed")?;
+            let events = vec![make_selection_event(
+                "coord-1",
+                None,
+                1,
+                AgentRole::ChildOrchestrator,
+            )];
+            let coord_row = make_bound_row(
+                &run_id,
+                "coord-1",
+                1,
+                AgentRole::ChildOrchestrator,
+                &events,
+                10_000,
+                0,
+                Some(OutcomeResult::Accepted),
+            )?;
+            let mut missing_sel_worker = coord_row.clone();
+            missing_sel_worker.assignment_id = "worker-1".to_string();
+            missing_sel_worker.selection = None;
+            missing_sel_worker.costs.execution_cost_microunits = Some(60_000);
+
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo,
+                RunArtifactFamily::Supervise,
+                run_id.clone(),
+                "mars-supervise",
+            )?;
+            writer.write_json(
+                Path::new("selection-attempts/coord-1.attempt-1.json"),
+                &coord_row,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                Path::new("selection-attempts/worker-1.attempt-1.json"),
+                &missing_sel_worker,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_lineage_relative_path("coord-1", 1),
+                &AttemptLineageEvidence {
+                    version: ATTEMPT_LINEAGE_VERSION,
+                    run_id: run_id.as_str().to_string(),
+                    assignment_id: "coord-1".to_string(),
+                    attempt: 1,
+                    parent_assignment_id: None,
+                    observed_tokens: Some(1_000),
+                    observed_conflicts: None,
+                },
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_lineage_relative_path("worker-1", 1),
+                &AttemptLineageEvidence {
+                    version: ATTEMPT_LINEAGE_VERSION,
+                    run_id: run_id.as_str().to_string(),
+                    assignment_id: "worker-1".to_string(),
+                    attempt: 1,
+                    parent_assignment_id: Some("coord-1".to_string()),
+                    observed_tokens: Some(6_000),
+                    observed_conflicts: None,
+                },
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_amplification_relative_path("coord-1", 1),
+                &stale_amplification(&run_id, "coord-1")?,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+
+            let mut profile: RoleEconomicsProfile = serde_json::from_str(include_str!(
+                "../../tests/fixtures/supervise/supervisor-final-economics-v4.json"
+            ))?;
+            profile
+                .execution
+                .as_mut()
+                .context("fixture execution")?
+                .selection_decisions = events;
+            let mut worker_report = make_child_report("worker-1", AgentRole::Worker)?;
+            worker_report
+                .gate_denials
+                .push(crate::gate_denial::GateDenial::from_claim_conflict(
+                    "corr-claim-missing-sel",
+                    "worker-1",
+                    ["src/lib.rs"],
+                )?);
+            let mut report = super::super::tests::artifact_test_final_report(&run_id);
+            report.runtime = SupervisorRuntime::Codex;
+            report.publishable = true;
+            report.success = true;
+            report.accepted = true;
+            report.rejected = false;
+            report.status = ReviewStatus::Succeeded;
+            report.role_economics_profile = Some(profile);
+            report.orchestrator_reports = vec![
+                make_child_report("coord-1", AgentRole::ChildOrchestrator)?,
+                worker_report,
+            ];
+            let final_relative = RunArtifactFamily::Supervise.final_report_relative_path();
+            writer.write_json(
+                &final_relative,
+                &report,
+                ArtifactFileDisposition::Publishable,
+            )?;
+            writer.finalize(&final_relative, false)?;
+
+            let frozen = load_frozen_outcome_history(&repo, &RunId::new("next-run")?)?;
+            assert_eq!(frozen.rows.len(), 1);
+            assert!(frozen
+                .provenance
+                .exclusions
+                .iter()
+                .any(|entry| entry.contains("worker-1.attempt-1.json")
+                    && entry.ends_with(":missing_selection")));
+            let coord_amp = frozen.rows[0]
+                .amplification
+                .as_ref()
+                .context("coord-1 recomputed amplification from excluded verified child")?;
+            assert_eq!(coord_amp.downstream_worker_tokens, 6_000);
+            assert_eq!(coord_amp.downstream_worker_cost_microunits, 60_000);
+            assert_eq!(coord_amp.amplification_ratio_bp, 60_000);
+            assert_eq!(coord_amp.conflict_count, 1);
+        }
+
+        // Case 4: a nested worker present only in `orchestrator.worker_reports` whose attempt row
+        // fails `selection_binding_mismatch` with an unauthenticated non-worker `binding.role`
+        // must have `row.selection` cleared so it is still accounted as a worker child rather than
+        // silently omitted or falling back to a stale saved amplification record.
+        {
+            let (_temp, repo) = super::super::tests::injected_repository();
+            let run_id = RunId::new("frozen-nested-mismatch-worker")?;
+            let events = vec![make_selection_event(
+                "coord-1",
+                None,
+                1,
+                AgentRole::ChildOrchestrator,
+            )];
+            let coord_row = make_bound_row(
+                &run_id,
+                "coord-1",
+                1,
+                AgentRole::ChildOrchestrator,
+                &events,
+                10_000,
+                0,
+                Some(OutcomeResult::Accepted),
+            )?;
+            let mut nested_worker = coord_row.clone();
+            nested_worker.assignment_id = "nested-worker-1".to_string();
+            nested_worker.costs.execution_cost_microunits = Some(70_000);
+            if let Some(binding) = nested_worker.selection.as_mut() {
+                binding.role = AgentRole::ChildOrchestrator;
+                binding.event_assignment_id = Some("nested-worker-1".to_string());
+                binding.event_attempt = 1;
+            }
+
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo,
+                RunArtifactFamily::Supervise,
+                run_id.clone(),
+                "mars-supervise",
+            )?;
+            writer.write_json(
+                Path::new("selection-attempts/coord-1.attempt-1.json"),
+                &coord_row,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                Path::new("selection-attempts/nested-worker-1.attempt-1.json"),
+                &nested_worker,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_lineage_relative_path("coord-1", 1),
+                &AttemptLineageEvidence {
+                    version: ATTEMPT_LINEAGE_VERSION,
+                    run_id: run_id.as_str().to_string(),
+                    assignment_id: "coord-1".to_string(),
+                    attempt: 1,
+                    parent_assignment_id: None,
+                    observed_tokens: Some(1_000),
+                    observed_conflicts: None,
+                },
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_lineage_relative_path("nested-worker-1", 1),
+                &AttemptLineageEvidence {
+                    version: ATTEMPT_LINEAGE_VERSION,
+                    run_id: run_id.as_str().to_string(),
+                    assignment_id: "nested-worker-1".to_string(),
+                    attempt: 1,
+                    parent_assignment_id: Some("coord-1".to_string()),
+                    observed_tokens: Some(7_000),
+                    observed_conflicts: None,
+                },
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_amplification_relative_path("coord-1", 1),
+                &stale_amplification(&run_id, "coord-1")?,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+
+            let mut profile: RoleEconomicsProfile = serde_json::from_str(include_str!(
+                "../../tests/fixtures/supervise/supervisor-final-economics-v4.json"
+            ))?;
+            profile
+                .execution
+                .as_mut()
+                .context("fixture execution")?
+                .selection_decisions = events;
+            let mut coord_report = make_child_report("coord-1", AgentRole::ChildOrchestrator)?;
+            let nested_worker_report: WorkerReport = serde_json::from_value(json!({
+                "id": "nested-worker-1",
+                "role": "worker",
+                "assignment_kind": "ordinary",
+                "target_path": null,
+                "assigned_paths": ["src/lib.rs"],
+                "semantic_symbols": [],
+                "semantic_modules": [],
+                "commands_run": [],
+                "environment_failures": [],
+                "files_changed": ["src/lib.rs"],
+                "validation_results": [],
+                "findings": [],
+                "field_guide_entries": [],
+                "bloated_file_flags": [],
+                "decomposition_completion": null,
+                "no_further_delegation": true,
+                "accepted": true,
+                "rejected": false,
+                "status": "succeeded",
+                "remaining_risk": "none",
+                "next_safe_action": "none"
+            }))?;
+            coord_report.worker_reports = vec![nested_worker_report];
+
+            let mut report = super::super::tests::artifact_test_final_report(&run_id);
+            report.runtime = SupervisorRuntime::Codex;
+            report.publishable = true;
+            report.success = true;
+            report.accepted = true;
+            report.rejected = false;
+            report.status = ReviewStatus::Succeeded;
+            report.role_economics_profile = Some(profile);
+            report.orchestrator_reports = vec![coord_report];
+            let final_relative = RunArtifactFamily::Supervise.final_report_relative_path();
+            writer.write_json(
+                &final_relative,
+                &report,
+                ArtifactFileDisposition::Publishable,
+            )?;
+            writer.finalize(&final_relative, false)?;
+
+            let frozen = load_frozen_outcome_history(&repo, &RunId::new("next-run")?)?;
+            assert_eq!(frozen.rows.len(), 1);
+            assert!(frozen
+                .provenance
+                .exclusions
+                .iter()
+                .any(|entry| entry.contains("nested-worker-1.attempt-1.json")
+                    && entry.ends_with(":selection_binding_mismatch")));
+            let coord_amp = frozen.rows[0]
+                .amplification
+                .as_ref()
+                .context("coord-1 recomputed amplification from nested mismatched worker")?;
+            assert_eq!(coord_amp.downstream_worker_tokens, 7_000);
+            assert_eq!(coord_amp.downstream_worker_cost_microunits, 70_000);
+            assert_eq!(coord_amp.amplification_ratio_bp, 70_000);
+        }
+
+        // Case 5: a malformed lineage file whose filename stem differs from its raw JSON
+        // `assignment_id` and fails `AttemptLineageEvidence` deserialization must taint both IDs
+        // and link both to `parent_assignment_id` so the parent drops stale amplification.
+        {
+            let (_temp, repo) = super::super::tests::injected_repository();
+            let run_id = RunId::new("frozen-malformed-mismatched-lineage")?;
+            let events = vec![make_selection_event(
+                "coord-1",
+                None,
+                1,
+                AgentRole::ChildOrchestrator,
+            )];
+            let coord_row = make_bound_row(
+                &run_id,
+                "coord-1",
+                1,
+                AgentRole::ChildOrchestrator,
+                &events,
+                10_000,
+                0,
+                Some(OutcomeResult::Accepted),
+            )?;
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo,
+                RunArtifactFamily::Supervise,
+                run_id.clone(),
+                "mars-supervise",
+            )?;
+            writer.write_json(
+                Path::new("selection-attempts/coord-1.attempt-1.json"),
+                &coord_row,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_lineage_relative_path("coord-1", 1),
+                &AttemptLineageEvidence {
+                    version: ATTEMPT_LINEAGE_VERSION,
+                    run_id: run_id.as_str().to_string(),
+                    assignment_id: "coord-1".to_string(),
+                    attempt: 1,
+                    parent_assignment_id: None,
+                    observed_tokens: Some(1_000),
+                    observed_conflicts: None,
+                },
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_lineage_relative_path("stem-worker", 1),
+                &json!({
+                    "version": ATTEMPT_LINEAGE_VERSION,
+                    "run_id": run_id.as_str(),
+                    "assignment_id": "raw-worker",
+                    "attempt": 1,
+                    "parent_assignment_id": "coord-1",
+                    "observed_tokens": 5_000,
+                    "unexpected_field": true
+                }),
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_amplification_relative_path("coord-1", 1),
+                &stale_amplification(&run_id, "coord-1")?,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+
+            let mut profile: RoleEconomicsProfile = serde_json::from_str(include_str!(
+                "../../tests/fixtures/supervise/supervisor-final-economics-v4.json"
+            ))?;
+            profile
+                .execution
+                .as_mut()
+                .context("fixture execution")?
+                .selection_decisions = events;
+            let mut report = super::super::tests::artifact_test_final_report(&run_id);
+            report.runtime = SupervisorRuntime::Codex;
+            report.publishable = true;
+            report.success = true;
+            report.accepted = true;
+            report.rejected = false;
+            report.status = ReviewStatus::Succeeded;
+            report.role_economics_profile = Some(profile);
+            report.orchestrator_reports =
+                vec![make_child_report("coord-1", AgentRole::ChildOrchestrator)?];
+            let final_relative = RunArtifactFamily::Supervise.final_report_relative_path();
+            writer.write_json(
+                &final_relative,
+                &report,
+                ArtifactFileDisposition::Publishable,
+            )?;
+            writer.finalize(&final_relative, false)?;
+
+            let frozen = load_frozen_outcome_history(&repo, &RunId::new("next-run")?)?;
+            assert_eq!(frozen.rows.len(), 1);
+            assert!(
+                frozen.rows[0].amplification.is_none(),
+                "malformed mismatched lineage must taint parent amplification rather than falling back to stale saved record"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_loader_preserves_worker_amplification_with_auditor_and_secondary_selection_events(
+    ) -> Result<()> {
+        let make_selection_event =
+            |assignment_id: &str, parent_id: Option<&str>, attempt: usize, role: AgentRole| {
+                let mut event = codex_worker_selection_event();
+                event.assignment_id = Some(assignment_id.to_string());
+                event.parent_assignment_id = parent_id.map(str::to_string);
+                event.attempt = attempt;
+                event.role = role;
+                event
+            };
+        let make_bound_row = |run_id: &RunId,
+                              assignment_id: &str,
+                              attempt: usize,
+                              role: AgentRole,
+                              events: &[SupervisorSelectionEvent],
+                              exec_cost: u64,
+                              rework_cost: u64,
+                              parent_result: Option<OutcomeResult>|
+         -> Result<AttemptOutcomeEvidence> {
+            let binding = selection_binding_for_attempt(role, assignment_id, attempt, events, &[])
+                .context("expected selection binding for test row")?;
+            let candidate = binding.requested_candidate.clone();
+            Ok(AttemptOutcomeEvidence {
+                pricing: Vec::new(),
+                version: ATTEMPT_EVIDENCE_VERSION,
+                run_id: run_id.as_str().to_string(),
+                assignment_id: assignment_id.to_string(),
+                attempt,
+                verified_execution: true,
+                selection: Some(binding),
+                requested_runtime: candidate.runtime.clone(),
+                requested_model: Some(candidate.model.clone()),
+                requested_effort: Some(selector_effort_as_str(candidate.effort).to_string()),
+                observed_candidate: Some(candidate),
+                model_basis: None,
+                effort_basis: None,
+                parent_result,
+                parent_cause: parent_result
+                    .map(|_| FINAL_PARENT_ASSIGNMENT_REVIEW_CAUSE.to_string()),
+                failure_class: None,
+                quality_failure_mode: None,
+                costs: AttemptAttributableCosts {
+                    execution_cost_microunits: Some(exec_cost),
+                    review_cost_microunits: Some(0),
+                    rework_cost_microunits: Some(rework_cost),
+                    rereview_cost_microunits: Some(0),
+                    environment_cost_microunits: Some(0),
+                },
+                parent_phase_continuation: None,
+            })
+        };
+        let make_child_report = |id: &str, role: AgentRole| -> Result<OrchestratorReviewReport> {
+            let mut item: OrchestratorReviewReport =
+                serde_json::from_str(&super::super::tests::sample_child_report_json(id))?;
+            item.role = role;
+            item.accepted = true;
+            item.rejected = false;
+            item.status = ReviewStatus::Succeeded;
+            Ok(item)
+        };
+        let stale_amplification =
+            |run_id: &RunId, assignment_id: &str| -> Result<AttemptAmplificationEvidence> {
+                let telemetry = PlannerAmplificationTelemetry::from_observed(
+                    1_000,
+                    2_000,
+                    20_000,
+                    0,
+                    0,
+                    0,
+                    Some(OutcomeResult::Accepted),
+                )
+                .context("valid stale amplification fixture")?;
+                Ok(AttemptAmplificationEvidence {
+                    version: ATTEMPT_AMPLIFICATION_VERSION,
+                    run_id: run_id.as_str().to_string(),
+                    assignment_id: assignment_id.to_string(),
+                    attempt: 1,
+                    telemetry,
+                })
+            };
+
+        // Case A: authenticated Worker attempts (including a superseded attempt 1 and accepted
+        // attempt 2) that share `assignment_id` with `Auditor` and `GateClassifier` selection
+        // decisions must not be dropped from `linked_children` or fall back to stale amplification.
+        {
+            let (_temp, repo) = super::super::tests::injected_repository();
+            let run_id = RunId::new("frozen-worker-auditor-events")?;
+            let events = vec![
+                make_selection_event("coord-1", None, 1, AgentRole::ChildOrchestrator),
+                make_selection_event("worker-1", Some("coord-1"), 1, AgentRole::Worker),
+                make_selection_event("worker-1", Some("coord-1"), 1, AgentRole::Auditor),
+                make_selection_event("worker-1", Some("coord-1"), 1, AgentRole::GateClassifier),
+                make_selection_event("worker-1", Some("coord-1"), 2, AgentRole::Worker),
+                make_selection_event("worker-1", Some("coord-1"), 2, AgentRole::Auditor),
+            ];
+            let coord_row = make_bound_row(
+                &run_id,
+                "coord-1",
+                1,
+                AgentRole::ChildOrchestrator,
+                &events,
+                10_000,
+                0,
+                Some(OutcomeResult::Accepted),
+            )?;
+            let worker_a1 = make_bound_row(
+                &run_id,
+                "worker-1",
+                1,
+                AgentRole::Worker,
+                &events,
+                15_000,
+                0,
+                None,
+            )?;
+            let worker_a2 = make_bound_row(
+                &run_id,
+                "worker-1",
+                2,
+                AgentRole::Worker,
+                &events,
+                0,
+                25_000,
+                None,
+            )?;
+
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo,
+                RunArtifactFamily::Supervise,
+                run_id.clone(),
+                "mars-supervise",
+            )?;
+            for row in [&coord_row, &worker_a1, &worker_a2] {
+                writer.write_json(
+                    Path::new(&format!(
+                        "selection-attempts/{}.attempt-{}.json",
+                        row.assignment_id, row.attempt
+                    )),
+                    row,
+                    ArtifactFileDisposition::PrivateEvidence,
+                )?;
+            }
+            for (assignment_id, attempt, parent_id, tokens, conflicts) in [
+                ("coord-1", 1usize, None, 1_000u64, None),
+                ("worker-1", 1usize, Some("coord-1"), 3_000u64, Some(1u32)),
+                ("worker-1", 2usize, Some("coord-1"), 5_000u64, Some(0u32)),
+            ] {
+                writer.write_json(
+                    attempt_lineage_relative_path(assignment_id, attempt),
+                    &AttemptLineageEvidence {
+                        version: ATTEMPT_LINEAGE_VERSION,
+                        run_id: run_id.as_str().to_string(),
+                        assignment_id: assignment_id.to_string(),
+                        attempt,
+                        parent_assignment_id: parent_id.map(str::to_string),
+                        observed_tokens: Some(tokens),
+                        observed_conflicts: conflicts,
+                    },
+                    ArtifactFileDisposition::PrivateEvidence,
+                )?;
+            }
+            writer.write_json(
+                attempt_amplification_relative_path("coord-1", 1),
+                &stale_amplification(&run_id, "coord-1")?,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+
+            let mut profile: RoleEconomicsProfile = serde_json::from_str(include_str!(
+                "../../tests/fixtures/supervise/supervisor-final-economics-v4.json"
+            ))?;
+            profile
+                .execution
+                .as_mut()
+                .context("fixture execution")?
+                .selection_decisions = events;
+            let mut report = super::super::tests::artifact_test_final_report(&run_id);
+            report.runtime = SupervisorRuntime::Codex;
+            report.publishable = true;
+            report.success = true;
+            report.accepted = true;
+            report.rejected = false;
+            report.status = ReviewStatus::Succeeded;
+            report.role_economics_profile = Some(profile);
+            report.orchestrator_reports = vec![
+                make_child_report("coord-1", AgentRole::ChildOrchestrator)?,
+                make_child_report("worker-1", AgentRole::Worker)?,
+            ];
+            let final_relative = RunArtifactFamily::Supervise.final_report_relative_path();
+            writer.write_json(
+                &final_relative,
+                &report,
+                ArtifactFileDisposition::Publishable,
+            )?;
+            writer.finalize(&final_relative, false)?;
+
+            let frozen = load_frozen_outcome_history(&repo, &RunId::new("next-run")?)?;
+            assert!(frozen
+                .rows
+                .iter()
+                .any(|row| row.attempt_id == "frozen-worker-auditor-events:worker-1:2"));
+            let coord_record = frozen
+                .rows
+                .iter()
+                .find(|row| row.attempt_id == "frozen-worker-auditor-events:coord-1:1")
+                .context("coord-1 projected outcome record")?;
+            let coord_amp = coord_record
+                .amplification
+                .as_ref()
+                .context("coord-1 recomputed amplification with auditor selection events")?;
+            assert_eq!(coord_amp.downstream_worker_tokens, 8_000);
+            assert_eq!(coord_amp.downstream_worker_cost_microunits, 40_000);
+            assert_eq!(coord_amp.amplification_ratio_bp, 80_000);
+            assert_eq!(coord_amp.retry_count, 1);
+            assert_eq!(coord_amp.conflict_count, 1);
+        }
+
+        // Case B: selection-less excluded Worker attempts (`missing_selection` and
+        // `selection_binding_mismatch`) that also have Auditor / GateClassifier / secondary
+        // selection events (or trusted Worker report/selection evidence alongside a non-worker
+        // selection event) must still be accounted as linked Worker children, and incomplete
+        // selection-less Worker children with Auditor events must refuse stale saved amplification.
+        {
+            // B1: missing_selection Worker with only Auditor + GateClassifier events for worker-1.
+            let (_temp, repo) = super::super::tests::injected_repository();
+            let run_id = RunId::new("frozen-selectionless-auditor")?;
+            let events = vec![
+                make_selection_event("coord-1", None, 1, AgentRole::ChildOrchestrator),
+                make_selection_event("worker-1", Some("coord-1"), 1, AgentRole::Auditor),
+                make_selection_event("worker-1", Some("coord-1"), 1, AgentRole::GateClassifier),
+            ];
+            let coord_row = make_bound_row(
+                &run_id,
+                "coord-1",
+                1,
+                AgentRole::ChildOrchestrator,
+                &events,
+                10_000,
+                0,
+                Some(OutcomeResult::Accepted),
+            )?;
+            let mut missing_sel_worker = coord_row.clone();
+            missing_sel_worker.assignment_id = "worker-1".to_string();
+            missing_sel_worker.selection = None;
+            missing_sel_worker.costs.execution_cost_microunits = Some(60_000);
+
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo,
+                RunArtifactFamily::Supervise,
+                run_id.clone(),
+                "mars-supervise",
+            )?;
+            writer.write_json(
+                Path::new("selection-attempts/coord-1.attempt-1.json"),
+                &coord_row,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                Path::new("selection-attempts/worker-1.attempt-1.json"),
+                &missing_sel_worker,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_lineage_relative_path("coord-1", 1),
+                &AttemptLineageEvidence {
+                    version: ATTEMPT_LINEAGE_VERSION,
+                    run_id: run_id.as_str().to_string(),
+                    assignment_id: "coord-1".to_string(),
+                    attempt: 1,
+                    parent_assignment_id: None,
+                    observed_tokens: Some(1_000),
+                    observed_conflicts: None,
+                },
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_lineage_relative_path("worker-1", 1),
+                &AttemptLineageEvidence {
+                    version: ATTEMPT_LINEAGE_VERSION,
+                    run_id: run_id.as_str().to_string(),
+                    assignment_id: "worker-1".to_string(),
+                    attempt: 1,
+                    parent_assignment_id: Some("coord-1".to_string()),
+                    observed_tokens: Some(6_000),
+                    observed_conflicts: None,
+                },
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_amplification_relative_path("coord-1", 1),
+                &stale_amplification(&run_id, "coord-1")?,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+
+            let mut profile: RoleEconomicsProfile = serde_json::from_str(include_str!(
+                "../../tests/fixtures/supervise/supervisor-final-economics-v4.json"
+            ))?;
+            profile
+                .execution
+                .as_mut()
+                .context("fixture execution")?
+                .selection_decisions = events;
+            let mut report = super::super::tests::artifact_test_final_report(&run_id);
+            report.runtime = SupervisorRuntime::Codex;
+            report.publishable = true;
+            report.success = true;
+            report.accepted = true;
+            report.rejected = false;
+            report.status = ReviewStatus::Succeeded;
+            report.role_economics_profile = Some(profile);
+            report.orchestrator_reports =
+                vec![make_child_report("coord-1", AgentRole::ChildOrchestrator)?];
+            let final_relative = RunArtifactFamily::Supervise.final_report_relative_path();
+            writer.write_json(
+                &final_relative,
+                &report,
+                ArtifactFileDisposition::Publishable,
+            )?;
+            writer.finalize(&final_relative, false)?;
+
+            let frozen = load_frozen_outcome_history(&repo, &RunId::new("next-run")?)?;
+            assert_eq!(frozen.rows.len(), 1);
+            let coord_amp = frozen.rows[0]
+                .amplification
+                .as_ref()
+                .context("coord-1 recomputed amplification with auditor-only selection events")?;
+            assert_eq!(coord_amp.downstream_worker_tokens, 6_000);
+            assert_eq!(coord_amp.downstream_worker_cost_microunits, 60_000);
+        }
+
+        {
+            // B2: nested Worker identified by trusted `orchestrator.worker_reports` (and/or Worker
+            // selection decision) whose attempt had `selection_binding_mismatch` and also shares
+            // its assignment_id with non-worker selection decisions must not be marked non-worker.
+            let (_temp, repo) = super::super::tests::injected_repository();
+            let run_id = RunId::new("frozen-trusted-worker-override")?;
+            let events = vec![
+                make_selection_event("coord-1", None, 1, AgentRole::ChildOrchestrator),
+                make_selection_event("nested-worker-1", Some("coord-1"), 1, AgentRole::Auditor),
+                make_selection_event("nested-worker-1", Some("coord-1"), 1, AgentRole::Researcher),
+            ];
+            let coord_row = make_bound_row(
+                &run_id,
+                "coord-1",
+                1,
+                AgentRole::ChildOrchestrator,
+                &events,
+                10_000,
+                0,
+                Some(OutcomeResult::Accepted),
+            )?;
+            let mut nested_worker = coord_row.clone();
+            nested_worker.assignment_id = "nested-worker-1".to_string();
+            nested_worker.costs.execution_cost_microunits = Some(75_000);
+            if let Some(binding) = nested_worker.selection.as_mut() {
+                binding.role = AgentRole::Worker;
+                binding.event_assignment_id = Some("nested-worker-1".to_string());
+                binding.event_attempt = 1;
+            }
+
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo,
+                RunArtifactFamily::Supervise,
+                run_id.clone(),
+                "mars-supervise",
+            )?;
+            writer.write_json(
+                Path::new("selection-attempts/coord-1.attempt-1.json"),
+                &coord_row,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                Path::new("selection-attempts/nested-worker-1.attempt-1.json"),
+                &nested_worker,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_lineage_relative_path("coord-1", 1),
+                &AttemptLineageEvidence {
+                    version: ATTEMPT_LINEAGE_VERSION,
+                    run_id: run_id.as_str().to_string(),
+                    assignment_id: "coord-1".to_string(),
+                    attempt: 1,
+                    parent_assignment_id: None,
+                    observed_tokens: Some(1_000),
+                    observed_conflicts: None,
+                },
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_lineage_relative_path("nested-worker-1", 1),
+                &AttemptLineageEvidence {
+                    version: ATTEMPT_LINEAGE_VERSION,
+                    run_id: run_id.as_str().to_string(),
+                    assignment_id: "nested-worker-1".to_string(),
+                    attempt: 1,
+                    parent_assignment_id: Some("coord-1".to_string()),
+                    observed_tokens: Some(7_500),
+                    observed_conflicts: None,
+                },
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_amplification_relative_path("coord-1", 1),
+                &stale_amplification(&run_id, "coord-1")?,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+
+            let mut profile: RoleEconomicsProfile = serde_json::from_str(include_str!(
+                "../../tests/fixtures/supervise/supervisor-final-economics-v4.json"
+            ))?;
+            profile
+                .execution
+                .as_mut()
+                .context("fixture execution")?
+                .selection_decisions = events;
+            let mut coord_report = make_child_report("coord-1", AgentRole::ChildOrchestrator)?;
+            let nested_worker_report: WorkerReport = serde_json::from_value(json!({
+                "id": "nested-worker-1",
+                "role": "worker",
+                "assignment_kind": "ordinary",
+                "target_path": null,
+                "assigned_paths": ["src/lib.rs"],
+                "semantic_symbols": [],
+                "semantic_modules": [],
+                "commands_run": [],
+                "environment_failures": [],
+                "files_changed": ["src/lib.rs"],
+                "validation_results": [],
+                "findings": [],
+                "field_guide_entries": [],
+                "bloated_file_flags": [],
+                "decomposition_completion": null,
+                "no_further_delegation": true,
+                "accepted": true,
+                "rejected": false,
+                "status": "succeeded",
+                "remaining_risk": "none",
+                "next_safe_action": "none"
+            }))?;
+            coord_report.worker_reports = vec![nested_worker_report];
+
+            let mut report = super::super::tests::artifact_test_final_report(&run_id);
+            report.runtime = SupervisorRuntime::Codex;
+            report.publishable = true;
+            report.success = true;
+            report.accepted = true;
+            report.rejected = false;
+            report.status = ReviewStatus::Succeeded;
+            report.role_economics_profile = Some(profile);
+            report.orchestrator_reports = vec![coord_report];
+            let final_relative = RunArtifactFamily::Supervise.final_report_relative_path();
+            writer.write_json(
+                &final_relative,
+                &report,
+                ArtifactFileDisposition::Publishable,
+            )?;
+            writer.finalize(&final_relative, false)?;
+
+            let frozen = load_frozen_outcome_history(&repo, &RunId::new("next-run")?)?;
+            assert_eq!(frozen.rows.len(), 1);
+            let coord_amp = frozen.rows[0]
+                .amplification
+                .as_ref()
+                .context("coord-1 recomputed amplification from trusted nested worker")?;
+            assert_eq!(coord_amp.downstream_worker_tokens, 7_500);
+            assert_eq!(coord_amp.downstream_worker_cost_microunits, 75_000);
+        }
+
+        {
+            // B3: incomplete selection-less Worker child with an Auditor selection event must keep
+            // coord-1 in `linked_parents` and return `None` rather than falling back to stale saved
+            // amplification.
+            let (_temp, repo) = super::super::tests::injected_repository();
+            let run_id = RunId::new("frozen-auditor-incomplete-child")?;
+            let events = vec![
+                make_selection_event("coord-1", None, 1, AgentRole::ChildOrchestrator),
+                make_selection_event("worker-1", Some("coord-1"), 1, AgentRole::Auditor),
+            ];
+            let coord_row = make_bound_row(
+                &run_id,
+                "coord-1",
+                1,
+                AgentRole::ChildOrchestrator,
+                &events,
+                10_000,
+                0,
+                Some(OutcomeResult::Accepted),
+            )?;
+            let mut incomplete_worker = coord_row.clone();
+            incomplete_worker.assignment_id = "worker-1".to_string();
+            incomplete_worker.selection = None;
+
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo,
+                RunArtifactFamily::Supervise,
+                run_id.clone(),
+                "mars-supervise",
+            )?;
+            writer.write_json(
+                Path::new("selection-attempts/coord-1.attempt-1.json"),
+                &coord_row,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                Path::new("selection-attempts/worker-1.attempt-1.json"),
+                &incomplete_worker,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_lineage_relative_path("coord-1", 1),
+                &AttemptLineageEvidence {
+                    version: ATTEMPT_LINEAGE_VERSION,
+                    run_id: run_id.as_str().to_string(),
+                    assignment_id: "coord-1".to_string(),
+                    attempt: 1,
+                    parent_assignment_id: None,
+                    observed_tokens: Some(1_000),
+                    observed_conflicts: None,
+                },
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_lineage_relative_path("worker-1", 1),
+                &AttemptLineageEvidence {
+                    version: ATTEMPT_LINEAGE_VERSION,
+                    run_id: run_id.as_str().to_string(),
+                    assignment_id: "worker-1".to_string(),
+                    attempt: 1,
+                    parent_assignment_id: Some("coord-1".to_string()),
+                    observed_tokens: None,
+                    observed_conflicts: None,
+                },
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_json(
+                attempt_amplification_relative_path("coord-1", 1),
+                &stale_amplification(&run_id, "coord-1")?,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+
+            let mut profile: RoleEconomicsProfile = serde_json::from_str(include_str!(
+                "../../tests/fixtures/supervise/supervisor-final-economics-v4.json"
+            ))?;
+            profile
+                .execution
+                .as_mut()
+                .context("fixture execution")?
+                .selection_decisions = events;
+            let mut report = super::super::tests::artifact_test_final_report(&run_id);
+            report.runtime = SupervisorRuntime::Codex;
+            report.publishable = true;
+            report.success = true;
+            report.accepted = true;
+            report.rejected = false;
+            report.status = ReviewStatus::Succeeded;
+            report.role_economics_profile = Some(profile);
+            report.orchestrator_reports = vec![
+                make_child_report("coord-1", AgentRole::ChildOrchestrator)?,
+                make_child_report("worker-1", AgentRole::Worker)?,
+            ];
+            let final_relative = RunArtifactFamily::Supervise.final_report_relative_path();
+            writer.write_json(
+                &final_relative,
+                &report,
+                ArtifactFileDisposition::Publishable,
+            )?;
+            writer.finalize(&final_relative, false)?;
+
+            let frozen = load_frozen_outcome_history(&repo, &RunId::new("next-run")?)?;
+            assert_eq!(frozen.rows.len(), 1);
+            assert!(
+                frozen.rows[0].amplification.is_none(),
+                "incomplete worker with auditor selection event must not fall back to stale saved amplification"
+            );
+        }
+
+        // Case C: a genuine selection-less non-worker descendant (`Researcher`) remains excluded
+        // from `linked_children`, while the sibling Worker (with an Auditor event) is counted.
+        {
+            let (_temp, repo) = super::super::tests::injected_repository();
+            let run_id = RunId::new("frozen-nonworker-still-excluded")?;
+            let events = vec![
+                make_selection_event("coord-1", None, 1, AgentRole::ChildOrchestrator),
+                make_selection_event("researcher-1", Some("coord-1"), 1, AgentRole::Researcher),
+                make_selection_event("worker-1", Some("coord-1"), 1, AgentRole::Worker),
+                make_selection_event("worker-1", Some("coord-1"), 1, AgentRole::Auditor),
+            ];
+            let coord_row = make_bound_row(
+                &run_id,
+                "coord-1",
+                1,
+                AgentRole::ChildOrchestrator,
+                &events,
+                10_000,
+                0,
+                Some(OutcomeResult::Accepted),
+            )?;
+            let mut selectionless_researcher = coord_row.clone();
+            selectionless_researcher.assignment_id = "researcher-1".to_string();
+            selectionless_researcher.selection = None;
+            selectionless_researcher.costs.execution_cost_microunits = Some(40_000);
+            let worker_row = make_bound_row(
+                &run_id,
+                "worker-1",
+                1,
+                AgentRole::Worker,
+                &events,
+                50_000,
+                0,
+                Some(OutcomeResult::Accepted),
+            )?;
+
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo,
+                RunArtifactFamily::Supervise,
+                run_id.clone(),
+                "mars-supervise",
+            )?;
+            for row in [&coord_row, &selectionless_researcher, &worker_row] {
+                writer.write_json(
+                    Path::new(&format!(
+                        "selection-attempts/{}.attempt-{}.json",
+                        row.assignment_id, row.attempt
+                    )),
+                    row,
+                    ArtifactFileDisposition::PrivateEvidence,
+                )?;
+            }
+            for (assignment_id, parent_id, tokens) in [
+                ("coord-1", None, 1_000u64),
+                ("researcher-1", Some("coord-1"), 4_000u64),
+                ("worker-1", Some("coord-1"), 5_000u64),
+            ] {
+                writer.write_json(
+                    attempt_lineage_relative_path(assignment_id, 1),
+                    &AttemptLineageEvidence {
+                        version: ATTEMPT_LINEAGE_VERSION,
+                        run_id: run_id.as_str().to_string(),
+                        assignment_id: assignment_id.to_string(),
+                        attempt: 1,
+                        parent_assignment_id: parent_id.map(str::to_string),
+                        observed_tokens: Some(tokens),
+                        observed_conflicts: None,
+                    },
+                    ArtifactFileDisposition::PrivateEvidence,
+                )?;
+            }
+
+            let mut profile: RoleEconomicsProfile = serde_json::from_str(include_str!(
+                "../../tests/fixtures/supervise/supervisor-final-economics-v4.json"
+            ))?;
+            profile
+                .execution
+                .as_mut()
+                .context("fixture execution")?
+                .selection_decisions = events;
+            let mut report = super::super::tests::artifact_test_final_report(&run_id);
+            report.runtime = SupervisorRuntime::Codex;
+            report.publishable = true;
+            report.success = true;
+            report.accepted = true;
+            report.rejected = false;
+            report.status = ReviewStatus::Succeeded;
+            report.role_economics_profile = Some(profile);
+            report.orchestrator_reports = vec![
+                make_child_report("coord-1", AgentRole::ChildOrchestrator)?,
+                make_child_report("researcher-1", AgentRole::Researcher)?,
+                make_child_report("worker-1", AgentRole::Worker)?,
+            ];
+            let final_relative = RunArtifactFamily::Supervise.final_report_relative_path();
+            writer.write_json(
+                &final_relative,
+                &report,
+                ArtifactFileDisposition::Publishable,
+            )?;
+            writer.finalize(&final_relative, false)?;
+
+            let frozen = load_frozen_outcome_history(&repo, &RunId::new("next-run")?)?;
+            let coord_record = frozen
+                .rows
+                .iter()
+                .find(|row| row.attempt_id == "frozen-nonworker-still-excluded:coord-1:1")
+                .context("coord-1 projected outcome record")?;
+            let coord_amp = coord_record
+                .amplification
+                .as_ref()
+                .context("coord-1 amplification excluding selection-less researcher")?;
+            assert_eq!(coord_amp.downstream_worker_tokens, 5_000);
+            assert_eq!(coord_amp.downstream_worker_cost_microunits, 50_000);
+            assert_eq!(coord_amp.amplification_ratio_bp, 50_000);
+        }
+        Ok(())
     }
 }
