@@ -455,7 +455,10 @@ pub(super) fn validate_supervisor_plan_in_repo(
         // Empty assigned_paths is a pre-claim Invalid park, not a loader refusal.
         // normalize_paths still rejects malformed, empty-segment, absolute, and escaping paths.
         assignment.semantic_symbols = normalize_semantic_symbols(&assignment.semantic_symbols);
-        assignment.semantic_modules = normalize_semantic_modules(&assignment.semantic_modules);
+        assignment.semantic_modules = normalize_semantic_modules_for_paths(
+            &assignment.semantic_modules,
+            &assignment.assigned_paths,
+        );
         validate_environment_requirements(&assignment.environment_requirements).with_context(
             || {
                 format!(
@@ -1256,9 +1259,10 @@ fn validate_cross_assignment_semantic_collisions(
                     symbol
                 );
             }
-            if let Some(module) =
-                first_shared_string(left_scope.semantic_modules, right_scope.semantic_modules)
-            {
+            if let Some(module) = first_shared_semantic_module(
+                left_scope.semantic_modules,
+                right_scope.semantic_modules,
+            ) {
                 bail!(
                     "{} and {} overlap semantic module '{}' after normalization",
                     left_scope.label,
@@ -1332,15 +1336,33 @@ fn first_shared_string<'a>(left: &'a [String], right: &[String]) -> Option<&'a s
         .map(String::as_str)
 }
 
+fn first_shared_semantic_module(left: &[String], right: &[String]) -> Option<String> {
+    let right_keys = right
+        .iter()
+        .flat_map(|module| semantic_module_collision_keys(module))
+        .collect::<BTreeSet<_>>();
+    left.iter().find_map(|left_module| {
+        semantic_module_collision_keys(left_module)
+            .into_iter()
+            .find(|key| right_keys.contains(key))
+    })
+}
+
 fn first_semantic_module_hierarchy_overlap<'a>(
     left: &'a [String],
     right: &'a [String],
 ) -> Option<(&'a str, &'a str)> {
     left.iter().find_map(|left_module| {
+        let left_keys = semantic_module_collision_keys(left_module);
         right
             .iter()
             .find(|right_module| {
-                left_module != *right_module && semantic_path_is_ancestor(left_module, right_module)
+                let right_keys = semantic_module_collision_keys(right_module);
+                left_keys.iter().any(|left_key| {
+                    right_keys.iter().any(|right_key| {
+                        left_key != right_key && semantic_path_is_ancestor(left_key, right_key)
+                    })
+                })
             })
             .map(|right_module| (left_module.as_str(), right_module.as_str()))
     })
@@ -1351,9 +1373,14 @@ fn first_semantic_module_symbol_overlap<'a>(
     symbols: &'a [String],
 ) -> Option<(&'a str, &'a str)> {
     modules.iter().find_map(|module| {
+        let prefixes = semantic_module_symbol_collision_prefixes(module);
         symbols
             .iter()
-            .find(|symbol| semantic_path_contains(module, symbol))
+            .find(|symbol| {
+                prefixes
+                    .iter()
+                    .any(|prefix| semantic_path_contains(prefix, symbol))
+            })
             .map(|symbol| (module.as_str(), symbol.as_str()))
     })
 }
@@ -1470,7 +1497,8 @@ fn validate_worker_assignments(assignment: &mut OrchestratorAssignment) -> Resul
             path,
         }));
         worker.semantic_symbols = normalize_semantic_symbols(&worker.semantic_symbols);
-        worker.semantic_modules = normalize_semantic_modules(&worker.semantic_modules);
+        worker.semantic_modules =
+            normalize_semantic_modules_for_paths(&worker.semantic_modules, &worker.assigned_paths);
         validate_environment_requirements(&worker.environment_requirements).with_context(|| {
             format!(
                 "worker '{}' under assignment '{}' has invalid environment requirements",
@@ -1496,7 +1524,7 @@ fn validate_worker_assignments(assignment: &mut OrchestratorAssignment) -> Resul
                 );
             }
             if let Some(module) =
-                first_shared_string(&left.semantic_modules, &right.semantic_modules)
+                first_shared_semantic_module(&left.semantic_modules, &right.semantic_modules)
             {
                 bail!(
                     "workers '{}' and '{}' under assignment '{}' overlap semantic module '{}' after normalization",
@@ -1791,5 +1819,139 @@ mod plan_validation_decision_ref_tests {
 
         validate_assignment_decision_refs(&[assignment], &registry)
             .expect("record without a live claim remains a resolved target");
+    }
+
+    #[test]
+    fn python_semantic_modules_preserve_language_tag_and_keep_pyo3_rust_collisions() -> Result<()> {
+        let py_plan_json = serde_json::json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "assignments": [
+                {
+                    "id": "py-explicit",
+                    "phase": "execution",
+                    "role": "child_orchestrator",
+                    "role_category": "delegating_coordinator",
+                    "assigned_paths": ["math_ops.py", "pkg/sub.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": ["py::math_ops", "py::pkg::sub", "python::helper"],
+                    "worker_assignments": [{
+                        "id": "worker-py-1",
+                        "role": "worker",
+                        "role_category": "non_delegating_terminal_worker",
+                        "assigned_paths": ["math_ops.py", "pkg/sub.py"],
+                        "semantic_symbols": [],
+                        "semantic_modules": ["py::math_ops", "py::pkg::sub"]
+                    }]
+                },
+                {
+                    "id": "py-repo-semantic",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["stats/calc.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": ["stats::calc"]
+                },
+                {
+                    "id": "mixed-scope",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/bindings.rs", "bindings.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": ["py::bindings"]
+                }
+            ]
+        })
+        .to_string();
+        let loaded = plan_api::parse_supervisor_plan_with_consultant(&py_plan_json)?;
+        assert_eq!(
+            loaded.plan.assignments[0].semantic_modules,
+            vec![
+                "py::math_ops".to_string(),
+                "py::pkg::sub".to_string(),
+                "python::helper".to_string(),
+            ]
+        );
+        assert_eq!(
+            loaded.plan.assignments[0].worker_assignments[0].semantic_modules,
+            vec!["py::math_ops".to_string(), "py::pkg::sub".to_string()]
+        );
+        // Real repo_semantic/planning unprefixed Python module paths get tagged `py::`.
+        assert_eq!(
+            loaded.plan.assignments[1].semantic_modules,
+            vec!["py::stats::calc".to_string()]
+        );
+        // Mixed/non-Python scopes still normalize `py::...` to `crate::py::...`.
+        assert_eq!(
+            loaded.plan.assignments[2].semantic_modules,
+            vec!["crate::py::bindings".to_string()]
+        );
+
+        // PyO3 collision: Python `py::foo` (in `.py`) and Rust `crate::py::foo` (in `.rs`)
+        // MUST collide on the shared collision key `crate::py::foo`.
+        let pyo3_collision_json = serde_json::json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "assignments": [
+                {
+                    "id": "py-mod",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["foo.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": ["py::foo"]
+                },
+                {
+                    "id": "rust-pyo3-mod",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/py.rs"],
+                    "semantic_symbols": [],
+                    "semantic_modules": ["crate::py::foo"]
+                }
+            ]
+        })
+        .to_string();
+        let error = plan_api::parse_supervisor_plan_with_consultant(&pyo3_collision_json)
+            .expect_err("Python py::foo and Rust crate::py::foo must collide");
+        assert!(
+            format!("{error:#}").contains("overlap semantic module 'crate::py::foo'"),
+            "{error:#}"
+        );
+
+        // Hierarchy collision across `py::` and `python::` prefixes also fails closed.
+        let py_hierarchy_collision_json = serde_json::json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "assignments": [
+                {
+                    "id": "py-parent",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["pkg/__init__.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": ["py::pkg"]
+                },
+                {
+                    "id": "py-child",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["pkg/sub.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": ["python::pkg::sub"]
+                }
+            ]
+        })
+        .to_string();
+        let error = plan_api::parse_supervisor_plan_with_consultant(&py_hierarchy_collision_json)
+            .expect_err("py::pkg and python::pkg::sub must collide in hierarchy check");
+        assert!(
+            format!("{error:#}").contains("overlap semantic module hierarchy"),
+            "{error:#}"
+        );
+        Ok(())
     }
 }

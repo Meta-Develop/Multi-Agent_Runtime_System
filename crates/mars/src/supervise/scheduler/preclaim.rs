@@ -21,6 +21,7 @@ const PRECLAIM_RESERVED_NAMESPACE: &str = "mars-preclaim";
 const LEGACY_PRECLAIM_RESERVED_NAMESPACE: &str = "maco-preclaim";
 const PRECLAIM_DIRECTIVE_PREFIX: &str = "mars-preclaim-v1:";
 const MAX_DETERMINISTIC_SCOPE_PATHS: usize = 16;
+const MAX_PLANNING_NODE_PATHS: usize = post_work_verification::MAX_PLANNING_NODE_PATHS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -561,8 +562,9 @@ impl PreclaimAssessmentProvider for DeterministicPreclaimProvider<'_> {
             finding_name(autonomously_completable),
         );
         if limited_scope == ViabilityFinding::No {
+            let max_paths = max_deterministic_scope_paths(assignment);
             reason.push_str(&format!(
-                ". Name up to {MAX_DETERMINISTIC_SCOPE_PATHS} specific repository-relative files for this assignment and regenerate the plan"
+                ". Name up to {max_paths} specific repository-relative files for this assignment and regenerate the plan"
             ));
         }
         if clear_verification_path == ViabilityFinding::Unknown
@@ -597,12 +599,23 @@ fn finding_name(finding: ViabilityFinding) -> &'static str {
     }
 }
 
+fn max_deterministic_scope_paths(assignment: &OrchestratorAssignment) -> usize {
+    if assignment.phase == AssignmentPhase::Planning
+        && assignment.role == AgentRole::ChildOrchestrator
+    {
+        MAX_PLANNING_NODE_PATHS
+    } else {
+        MAX_DETERMINISTIC_SCOPE_PATHS
+    }
+}
+
 fn deterministic_limited_scope(
     assignment: &OrchestratorAssignment,
     repo_map: Option<&RepoMap>,
 ) -> ViabilityFinding {
+    let max_paths = max_deterministic_scope_paths(assignment);
     if assignment.assigned_paths.is_empty()
-        || assignment.assigned_paths.len() > MAX_DETERMINISTIC_SCOPE_PATHS
+        || assignment.assigned_paths.len() > max_paths
         || assignment
             .assigned_paths
             .iter()
@@ -691,7 +704,12 @@ fn deterministic_verification_path(
     authored_check_admission: Option<&super::authored_check_admission::AuthoredCheckAdmission<'_>>,
 ) -> ViabilityFinding {
     let deferred = match post_work_verification::declaration(assignment) {
-        Ok(None) => false,
+        Ok(None) => requested_planner_planning_post_work_contract(
+            assignment,
+            requested_assignments,
+            repo_map,
+            risk_report,
+        ),
         Ok(Some(_))
             if requested_post_work_contract(
                 assignment,
@@ -714,6 +732,91 @@ fn deterministic_verification_path(
         ViabilityFinding::Unknown if deferred => ViabilityFinding::Deferred,
         finding => finding,
     }
+}
+
+/// Authenticate an internal `Planning` `ChildOrchestrator` node belonging to a
+/// validated recursive live-planner plan. The node itself carries no
+/// post-work verification notes contract; instead, every execution leaf in
+/// `requested_assignments` must carry a repository-key-authenticated planner
+/// contract whose `assignment_set_sha256` binds the full plan (including this
+/// planning node), every non-leaf node must satisfy
+/// `ensure_valid_planner_internal_node`, and every path of this planning node
+/// must belong to those verified execution leaves.
+fn requested_planner_planning_post_work_contract(
+    assignment: &OrchestratorAssignment,
+    requested_assignments: &[OrchestratorAssignment],
+    repo_map: Option<&RepoMap>,
+    risk_report: Option<&SemanticRiskReport>,
+) -> bool {
+    let Some((repo_map, risk_report)) = repo_map.zip(risk_report) else {
+        return false;
+    };
+    let unique_assigned_paths = assignment
+        .assigned_paths
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .len()
+        == assignment.assigned_paths.len();
+    if unique_requested_assignment(requested_assignments, &assignment.id) != Some(assignment)
+        || !unique_assigned_paths
+        || post_work_verification::ensure_valid_planner_internal_node(assignment).is_err()
+        || !risk_report.errors.is_empty()
+        || !risk_is_bound_to_assignment(risk_report, &assignment.assigned_paths)
+    {
+        return false;
+    }
+    let mut leaf_paths = BTreeSet::new();
+    let mut verified_leaves = 0usize;
+    for candidate in requested_assignments {
+        if candidate.phase != AssignmentPhase::Execution || candidate.role != AgentRole::Worker {
+            if post_work_verification::ensure_valid_planner_internal_node(candidate).is_err() {
+                return false;
+            }
+            continue;
+        }
+        let Some(RequestedPreclaimVerificationContract::PostWorkVerification { contract }) =
+            requested_verification_contract(candidate.notes.as_deref())
+        else {
+            return false;
+        };
+        if contract.planner().is_none()
+            || !post_work_verification::bound_execution(requested_assignments, &contract)
+                .is_ok_and(|execution| execution.id == candidate.id)
+            || post_work_verification::authenticate(&repo_map.root, &contract).is_err()
+        {
+            return false;
+        }
+        let Some(targets) = contract
+            .paths
+            .iter()
+            .map(|path| {
+                if contract.creates(path) {
+                    safe_requested_contract_path(path)
+                } else {
+                    safe_existing_requested_contract_path(path)
+                }
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        if !contract.paths.iter().zip(&targets).all(|(path, target)| {
+            if contract.creates(path) {
+                absent_new_file_target(repo_map, target)
+            } else {
+                mapped_git_visible_readable_regular_file(repo_map, target)
+            }
+        }) {
+            return false;
+        }
+        leaf_paths.extend(targets);
+        verified_leaves += 1;
+    }
+    verified_leaves > 0
+        && assignment
+            .assigned_paths
+            .iter()
+            .all(|path| leaf_paths.contains(path))
 }
 
 /// Re-derive the complete post-work contract from the requested plan and the
@@ -1998,7 +2101,13 @@ fn evaluate_with_provider(
     let mut assessment = provider.assess(assignment, requested_assignments, repo_map, risk_report);
     // No assessment provider may assert a deferred path by itself.
     let deferred_is_authenticated = execution_runtime == SupervisorExecutionRuntime::Verified
-        && requested_post_work_contract(assignment, requested_assignments, repo_map, risk_report);
+        && (requested_post_work_contract(assignment, requested_assignments, repo_map, risk_report)
+            || requested_planner_planning_post_work_contract(
+                assignment,
+                requested_assignments,
+                repo_map,
+                risk_report,
+            ));
     if assessment.dimensions.clear_verification_path == ViabilityFinding::Deferred
         && !deferred_is_authenticated
     {
@@ -5879,5 +5988,286 @@ mod tests {
         let decoded: PreclaimDecision =
             serde_json::from_str(&encoded).expect("deserialize decision");
         assert_eq!(decoded, decision);
+    }
+
+    #[test]
+    fn phase_aware_scope_limit_allows_20_file_planning_root_and_refuses_17_file_execution_leaf() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let repo = git2::Repository::init(&repo_path).expect("init repo");
+        let mut files: Vec<String> = (0..19).map(|i| format!("pkg/m{i:02}.py")).collect();
+        files.push("tests/test_pkg.py".to_string());
+        let mut index = repo.index().expect("index");
+        for file in &files {
+            let full = repo_path.join(file);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).expect("create parent");
+            }
+            fs::write(&full, "VALUE = 1\n").expect("write python file");
+            index.add_path(Path::new(file)).expect("stage file");
+        }
+        index.write().expect("write index");
+        let tree = repo
+            .find_tree(index.write_tree().expect("write tree"))
+            .expect("find tree");
+        let sig = git2::Signature::now("mars test", "mars-test@example.invalid").expect("sig");
+        repo.commit(Some("HEAD"), &sig, &sig, "baseline", &tree, &[])
+            .expect("commit");
+        let repo_root = fs::canonicalize(&repo_path).expect("canonical repo");
+
+        let entries = files
+            .iter()
+            .map(|path| crate::repo_map::RepoMapEntry {
+                size_bytes: Some(10),
+                path: PathBuf::from(path),
+                kind: RepoEntryKind::File,
+                category: "fixture".to_string(),
+                git_status: RepoGitStatus::Clean,
+            })
+            .collect();
+        let repo_map = RepoMap {
+            root: repo_root.clone(),
+            entries,
+        };
+        let semantic_map = crate::repo_semantic::scan_repository(&repo_root).expect("scan repo");
+
+        let make_leaf = |id: &str, slice: &[String]| -> OrchestratorAssignment {
+            let mut leaf = assignment();
+            leaf.id = id.to_string();
+            leaf.phase = AssignmentPhase::Execution;
+            leaf.role = AgentRole::Worker;
+            leaf.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+            leaf.assigned_paths = slice.iter().map(PathBuf::from).collect();
+            leaf.task = Some(format!("Update {id} files."));
+            leaf
+        };
+
+        // 20-file aggregated Planning ChildOrchestrator passes preclaim's
+        // phase-aware scope cap (<= 32) and claims when verified by an existing test file.
+        let mut root_with_test = assignment();
+        root_with_test.id = "wide-root-with-test".to_string();
+        root_with_test.phase = AssignmentPhase::Planning;
+        root_with_test.role = AgentRole::ChildOrchestrator;
+        root_with_test.role_category = Some(RoleCategory::DelegatingCoordinator);
+        root_with_test.assigned_paths = files.iter().map(PathBuf::from).collect();
+        root_with_test.task = Some("Coordinate 20 files across two 10-file leaves.".to_string());
+        let root_with_test_risk =
+            risk_report_for_paths(&semantic_map, &root_with_test.assigned_paths);
+        let root_with_test_decision = evaluate_preclaim_viability(
+            &root_with_test,
+            std::slice::from_ref(&root_with_test),
+            Some(&repo_map),
+            Some(&root_with_test_risk),
+            Some(SupervisorRuntime::Codex),
+            SupervisorExecutionRuntime::Verified,
+        );
+        assert_eq!(
+            root_with_test_decision.disposition,
+            PreclaimDisposition::Claim
+        );
+        assert_eq!(
+            root_with_test_decision.dimensions.limited_scope,
+            ViabilityFinding::Yes
+        );
+        assert_eq!(
+            root_with_test_decision.dimensions.clear_verification_path,
+            ViabilityFinding::Yes
+        );
+
+        // Without signed planner contracts or existing tests, an uncontracted
+        // 19-file Planning ChildOrchestrator has limited_scope=yes but parks as
+        // Unknown, and even a provider asserting Deferred must fail closed.
+        let mut uncontracted_root = root_with_test.clone();
+        uncontracted_root.id = "wide-root-uncontracted".to_string();
+        uncontracted_root.assigned_paths = files[..19].iter().map(PathBuf::from).collect();
+        let uncontracted_risk =
+            risk_report_for_paths(&semantic_map, &uncontracted_root.assigned_paths);
+        let uncontracted_decision = evaluate_preclaim_viability(
+            &uncontracted_root,
+            std::slice::from_ref(&uncontracted_root),
+            Some(&repo_map),
+            Some(&uncontracted_risk),
+            Some(SupervisorRuntime::Codex),
+            SupervisorExecutionRuntime::Verified,
+        );
+        assert_eq!(uncontracted_decision.disposition, PreclaimDisposition::Park);
+        assert_eq!(
+            uncontracted_decision.dimensions.limited_scope,
+            ViabilityFinding::Yes
+        );
+        assert_eq!(
+            uncontracted_decision.dimensions.clear_verification_path,
+            ViabilityFinding::Unknown
+        );
+
+        struct ForceDeferredProvider;
+        impl PreclaimAssessmentProvider for ForceDeferredProvider {
+            fn assess(
+                &self,
+                _: &OrchestratorAssignment,
+                _: &[OrchestratorAssignment],
+                _: Option<&RepoMap>,
+                _: Option<&SemanticRiskReport>,
+            ) -> PreclaimAssessment {
+                PreclaimAssessment {
+                    dimensions: PreclaimViabilityDimensions {
+                        limited_scope: ViabilityFinding::Yes,
+                        clear_verification_path: ViabilityFinding::Deferred,
+                        autonomously_completable: ViabilityFinding::Yes,
+                    },
+                    rejection_bucket: None,
+                    confidence: PreclaimConfidence::High,
+                    authority: PreclaimDecisionAuthority::DeterministicPolicy,
+                    reason: "forced deferred".to_string(),
+                }
+            }
+        }
+        let forged_deferred = evaluate_with_provider(
+            &uncontracted_root,
+            std::slice::from_ref(&uncontracted_root),
+            Some(&repo_map),
+            Some(&uncontracted_risk),
+            Some(SupervisorRuntime::Codex),
+            SupervisorExecutionRuntime::Verified,
+            &ForceDeferredProvider,
+        );
+        assert_eq!(forged_deferred.disposition, PreclaimDisposition::Park);
+        assert_eq!(
+            forged_deferred.dimensions.clear_verification_path,
+            ViabilityFinding::Unknown
+        );
+
+        // A 17-file execution leaf is STILL refused with limited_scope=no / OutOfScope
+        // even when it includes an existing test target.
+        let oversized_leaf_paths = [files[..16].to_vec(), vec![files[19].clone()]].concat();
+        let oversized_leaf = make_leaf("oversized-leaf", &oversized_leaf_paths);
+        let leaf_risk = risk_report_for_paths(&semantic_map, &oversized_leaf.assigned_paths);
+        let leaf_decision = evaluate_preclaim_viability(
+            &oversized_leaf,
+            std::slice::from_ref(&oversized_leaf),
+            Some(&repo_map),
+            Some(&leaf_risk),
+            Some(SupervisorRuntime::Codex),
+            SupervisorExecutionRuntime::Verified,
+        );
+        assert_eq!(leaf_decision.disposition, PreclaimDisposition::Park);
+        assert_eq!(leaf_decision.dimensions.limited_scope, ViabilityFinding::No);
+        assert_eq!(
+            leaf_decision.rejection_bucket,
+            Some(PreclaimRejectionBucket::OutOfScope)
+        );
+
+        // A 17-file Execution ChildOrchestrator also stays capped at 16 paths.
+        let mut oversized_exec_coord = root_with_test.clone();
+        oversized_exec_coord.id = "oversized-exec-coord".to_string();
+        oversized_exec_coord.phase = AssignmentPhase::Execution;
+        oversized_exec_coord.assigned_paths =
+            oversized_leaf_paths.iter().map(PathBuf::from).collect();
+        let exec_coord_decision = evaluate_preclaim_viability(
+            &oversized_exec_coord,
+            std::slice::from_ref(&oversized_exec_coord),
+            Some(&repo_map),
+            Some(&leaf_risk),
+            Some(SupervisorRuntime::Codex),
+            SupervisorExecutionRuntime::Verified,
+        );
+        assert_eq!(exec_coord_decision.disposition, PreclaimDisposition::Park);
+        assert_eq!(
+            exec_coord_decision.dimensions.limited_scope,
+            ViabilityFinding::No
+        );
+        assert_eq!(
+            exec_coord_decision.rejection_bucket,
+            Some(PreclaimRejectionBucket::OutOfScope)
+        );
+
+        // A 33-file Planning ChildOrchestrator exceeds MAX_PLANNING_NODE_PATHS and is refused.
+        let mut oversized_planning = root_with_test;
+        oversized_planning.assigned_paths = (0..=MAX_PLANNING_NODE_PATHS)
+            .map(|i| PathBuf::from(format!("pkg/p{i:02}.py")))
+            .collect();
+        assert_deterministic_bucket(
+            &oversized_planning,
+            &present_map(),
+            PreclaimRejectionBucket::OutOfScope,
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "creating the repository key needs Linux"
+    )]
+    fn recursive_20_file_planner_plan_claims_planning_root_with_deferred_verification() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let repo = git2::Repository::init(&repo_path).expect("init repo");
+        let files: Vec<String> = (0..20).map(|i| format!("pkg/m{i:02}.py")).collect();
+        let mut index = repo.index().expect("index");
+        for file in &files {
+            let full = repo_path.join(file);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).expect("create parent");
+            }
+            fs::write(&full, "VALUE = 1\n").expect("write python file");
+            index.add_path(Path::new(file)).expect("stage file");
+        }
+        index.write().expect("write index");
+        let tree = repo
+            .find_tree(index.write_tree().expect("write tree"))
+            .expect("find tree");
+        let sig = git2::Signature::now("mars test", "mars-test@example.invalid").expect("sig");
+        repo.commit(Some("HEAD"), &sig, &sig, "baseline", &tree, &[])
+            .expect("commit");
+        let repo_root = fs::canonicalize(&repo_path).expect("canonical repo");
+
+        let make_leaf = |id: &str, slice: &[String]| -> OrchestratorAssignment {
+            let mut leaf = assignment();
+            leaf.id = id.to_string();
+            leaf.phase = AssignmentPhase::Execution;
+            leaf.role = AgentRole::Worker;
+            leaf.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+            leaf.assigned_paths = slice.iter().map(PathBuf::from).collect();
+            leaf.task = Some(format!("Update {id} files."));
+            leaf
+        };
+
+        let mut root = assignment();
+        root.id = "wide-root".to_string();
+        root.phase = AssignmentPhase::Planning;
+        root.role = AgentRole::ChildOrchestrator;
+        root.role_category = Some(RoleCategory::DelegatingCoordinator);
+        root.assigned_paths = files.iter().map(PathBuf::from).collect();
+        root.task = Some("Coordinate 20 files across two 10-file leaves.".to_string());
+
+        let leaf_a = make_leaf("leaf-a", &files[..10]);
+        let leaf_b = make_leaf("leaf-b", &files[10..20]);
+        let mut recursive_assignments = vec![root, leaf_a, leaf_b];
+
+        let authenticator = crate::artifacts::repository_auth_writer(&repo_root)
+            .expect("auth writer")
+            .into_authenticator()
+            .expect("authenticator");
+        post_work_verification::attach_planner(
+            &repo_root,
+            &authenticator,
+            "wide-preclaim-run",
+            &BTreeMap::new(),
+            &mut recursive_assignments,
+        )
+        .expect("attach planner contracts");
+        let admitted = preclaim_committed_repository_for_test(&repo_root, &recursive_assignments)
+            .expect("admitted recursive preclaim");
+        assert_eq!(admitted, vec![(true, true), (true, true), (true, true)]);
+
+        // Tampering with the Planning root revokes Deferred admission for all 3 nodes.
+        let mut tampered = recursive_assignments.clone();
+        tampered[0].task = Some("Tampered planning task.".to_string());
+        let tampered_result =
+            preclaim_committed_repository_for_test(&repo_root, &tampered).expect("tampered");
+        assert_eq!(
+            tampered_result,
+            vec![(false, false), (false, false), (false, false)]
+        );
     }
 }

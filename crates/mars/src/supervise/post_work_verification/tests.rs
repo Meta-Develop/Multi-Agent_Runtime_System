@@ -1375,3 +1375,235 @@ fn a_planned_new_file_must_exist_as_a_regular_file() {
         );
     }
 }
+
+/// Build an unsigned recursive planner plan (one internal `Planning`
+/// `ChildOrchestrator` root + two `Execution` `Worker` leaves) whose
+/// `assignment_set_sha256` binds all three nodes.
+fn recursive_planned_scope(repo: &Path) -> (SupervisorPlan, Contract, Contract) {
+    let mut plan = lower(repo, "tools/report.py", "Fix tools/report.py.");
+    let template = plan
+        .assignments
+        .into_iter()
+        .find(|assignment| assignment.phase == AssignmentPhase::Execution)
+        .expect("execution Worker");
+
+    let mut root = template.clone();
+    root.id = "root-plan".to_string();
+    root.phase = AssignmentPhase::Planning;
+    root.role = AgentRole::ChildOrchestrator;
+    root.role_category = Some(RoleCategory::DelegatingCoordinator);
+    root.assigned_paths = paths(&["tools/report.py", "tools/test_report.py", SCRIPT]);
+    root.task = Some("Coordinate report and deploy fixes.".to_string());
+    root.notes = None;
+
+    let mut leaf_report = template.clone();
+    leaf_report.id = "leaf-report".to_string();
+    leaf_report.assigned_paths = paths(&["tools/report.py", "tools/test_report.py"]);
+    leaf_report.task = Some("Fix tools/report.py and add its test.".to_string());
+    leaf_report.notes = None;
+
+    let mut leaf_deploy = template;
+    leaf_deploy.id = "leaf-deploy".to_string();
+    leaf_deploy.assigned_paths = paths(&[SCRIPT]);
+    leaf_deploy.task = Some("Fix scripts/deploy.sh.".to_string());
+    leaf_deploy.notes = None;
+
+    let mut assignments = vec![root, leaf_report, leaf_deploy];
+    let set_sha = assignment_set_sha256(&assignments).expect("full assignment set sha256");
+
+    let make_contract = |assignment: &OrchestratorAssignment, new_files: &[&str]| Contract {
+        paths: assignment
+            .assigned_paths
+            .iter()
+            .map(|p| p.to_str().expect("utf-8").to_string())
+            .collect(),
+        execution_assignment: AssignmentBinding::from_assignment(assignment).expect("binding"),
+        planning_assignment: None,
+        planner: Some(PlannerBinding {
+            run_id: "recursive-floor".to_string(),
+            new_files: words(new_files),
+            assignment_set_sha256: set_sha.clone(),
+            tag: String::new(),
+        }),
+    };
+
+    let report_contract = make_contract(&assignments[1], &["tools/test_report.py"]);
+    let deploy_contract = make_contract(&assignments[2], &[]);
+    assignments[1].notes = Some(format!(
+        "{PREFIX}{}",
+        json!({"verification_contract": {"kind": KIND, "contract": report_contract}})
+    ));
+    assignments[2].notes = Some(format!(
+        "{PREFIX}{}",
+        json!({"verification_contract": {"kind": KIND, "contract": deploy_contract}})
+    ));
+
+    plan.assignments = assignments;
+    (plan, report_contract, deploy_contract)
+}
+
+#[test]
+fn recursive_planner_plan_binds_planning_nodes_and_fails_closed_on_invalid_non_workers() {
+    let fixture = fixture();
+    let (plan, report_contract, deploy_contract) = recursive_planned_scope(&fixture.repo);
+
+    validate_plan(&plan).expect("recursive plan validates");
+    assert_eq!(
+        bound_execution(&plan.assignments, &report_contract)
+            .expect("leaf-report bound")
+            .id,
+        "leaf-report"
+    );
+    assert_eq!(
+        bound_execution(&plan.assignments, &deploy_contract)
+            .expect("leaf-deploy bound")
+            .id,
+        "leaf-deploy"
+    );
+
+    // Tampering with the internal Planning node changes assignment_set_sha256 and fails closed.
+    let mut tampered_task = plan.assignments.clone();
+    tampered_task[0].task = Some("Altered planning task.".to_string());
+    assert!(bound_execution(&tampered_task, &report_contract).is_err());
+
+    let mut tampered_paths = plan.assignments.clone();
+    tampered_paths[0]
+        .assigned_paths
+        .push(PathBuf::from("README.md"));
+    assert!(bound_execution(&tampered_paths, &report_contract).is_err());
+
+    // Any non-worker node violating the Planning ChildOrchestrator invariants must fail closed,
+    // even if assignment_set_sha256 is recomputed over the malformed plan.
+    let rebind_and_check = |mutate: fn(&mut OrchestratorAssignment)| -> Result<()> {
+        let mut mutated = plan.assignments.clone();
+        mutate(&mut mutated[0]);
+        let new_sha = assignment_set_sha256(&mutated)?;
+        let mut updated_contracts = Vec::new();
+        for assignment in &mut mutated[1..] {
+            let mut contract = declaration(assignment)?.expect("leaf contract");
+            if let Some(planner) = &mut contract.planner {
+                planner.assignment_set_sha256 = new_sha.clone();
+            }
+            assignment.notes = Some(format!(
+                "{PREFIX}{}",
+                json!({"verification_contract": {"kind": KIND, "contract": contract}})
+            ));
+            updated_contracts.push(contract);
+        }
+        bound_execution(&mutated, &updated_contracts[0]).map(|_| ())
+    };
+
+    type NodeMutation = (&'static str, fn(&mut OrchestratorAssignment));
+    let cases: [NodeMutation; 7] = [
+        ("execution child orchestrator", |node| {
+            node.phase = AssignmentPhase::Execution;
+        }),
+        ("planning worker", |node| {
+            node.role = AgentRole::Worker;
+            node.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+        }),
+        ("wrong role category", |node| {
+            node.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+        }),
+        ("non-empty worker_assignments", |node| {
+            node.worker_assignments.push(WorkerAssignment {
+                id: "w1".to_string(),
+                role: AgentRole::Worker,
+                role_category: Some(RoleCategory::NonDelegatingTerminalWorker),
+                selection_source: None,
+                assigned_paths: paths(&[SCRIPT]),
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                task: Some("nested".to_string()),
+                environment_requirements: Vec::new(),
+                report_path: None,
+            });
+        }),
+        ("non-empty environment_requirements", |node| {
+            node.environment_requirements.push(
+                serde_json::from_value(json!({
+                    "kind": "network",
+                    "access": "disabled"
+                }))
+                .expect("environment requirement"),
+            );
+        }),
+        ("licensed_breakage present", |node| {
+            node.licensed_breakage = Some(LicensedBreakageDeclaration {
+                migration_rationale: "temporary".to_string(),
+                dependents: vec![LicensedBreakageDependentScope {
+                    dependent_id: "consumer".to_string(),
+                    paths: paths(&[SCRIPT]),
+                    interfaces: vec!["deploy".to_string()],
+                }],
+            });
+        }),
+        ("notes starting with PREFIX", |node| {
+            node.notes = Some(format!("{PREFIX}{{\"operator_override\":{{\"disposition\":\"claim\",\"rationale\":\"x\"}}}}"));
+        }),
+    ];
+    for (label, mutate) in cases {
+        assert!(
+            rebind_and_check(mutate).is_err(),
+            "non-worker node mutation '{label}' must fail closed"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn recursive_planner_plan_passes_attach_validate_bound_execution_and_preclaim() {
+    let fixture = fixture();
+    let (mut plan, _, _) = recursive_planned_scope(&fixture.repo);
+    for assignment in &mut plan.assignments {
+        assignment.notes = None;
+    }
+    let authenticator = crate::artifacts::repository_auth_writer(&fixture.repo)
+        .expect("auth writer")
+        .into_authenticator()
+        .expect("authenticator");
+    let new_files = BTreeMap::from([
+        (
+            "root-plan".to_string(),
+            vec![PathBuf::from("tools/test_report.py")],
+        ),
+        (
+            "leaf-report".to_string(),
+            vec![PathBuf::from("tools/test_report.py")],
+        ),
+    ]);
+    attach_planner(
+        &fixture.repo,
+        &authenticator,
+        "recursive-floor",
+        &new_files,
+        &mut plan.assignments,
+    )
+    .expect("attach planner contracts to full recursive plan");
+    validate_plan(&plan).expect("validate recursive plan");
+
+    assert!(declaration(&plan.assignments[0])
+        .expect("planning notes")
+        .is_none());
+    for leaf in &plan.assignments[1..] {
+        let contract = declaration(leaf)
+            .expect("leaf declaration")
+            .expect("leaf has contract");
+        authenticate(&fixture.repo, &contract).expect("authentic leaf contract");
+        assert_eq!(
+            bound_execution(&plan.assignments, &contract)
+                .expect("leaf bound in full plan")
+                .id,
+            leaf.id
+        );
+    }
+    let preclaim =
+        scheduler::preclaim_committed_repository_for_test(&fixture.repo, &plan.assignments)
+            .expect("preclaim recursive plan");
+    assert_eq!(preclaim[0], (true, true));
+    assert_eq!(preclaim[1], (true, true));
+    assert_eq!(preclaim[2], (true, true));
+}

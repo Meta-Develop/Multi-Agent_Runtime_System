@@ -35,9 +35,15 @@ const RECORD_SCHEMA_VERSION: u32 = 1;
 const MAX_RECORD_BYTES: u64 = 16 * 1024 * 1024;
 const RECORD_TAG_DOMAIN: AuthenticationDomain =
     AuthenticationDomain::new(b"MACO\0live-planner-record\0v1\0");
-/// Same bound as the pre-claim scope limit.
+/// Same bound as the deterministic preclaim scope limit (`post_work_verification::MAX_PATHS`).
 const MAX_ASSIGNMENT_PATHS: usize = 16;
-const MAX_WORKERS: usize = 8;
+/// Path ceiling for aggregated internal `Planning` nodes whose paths cover
+/// their children's scopes.
+const MAX_PLANNING_NODE_PATHS: usize = post_work_verification::MAX_PLANNING_NODE_PATHS;
+/// Policy-bounded ceiling for planner assignments/workers.
+const MAX_WORKERS: usize = 32;
+/// Maximum provider tree depth admitted by the live planner (1..=4).
+const MAX_PLANNER_DEPTH: usize = 4;
 const MAX_PLANNING_DURATION: Duration = Duration::from_secs(600);
 const RESERVATION_TOKENS: usize = 1_024;
 const PROVIDER_ID: &str = "codex-live-planner";
@@ -398,19 +404,193 @@ fn require_available(runtime: Option<SupervisorRuntime>) -> Result<()> {
     }
 }
 
-/// Ask `provider` for a flat plan of terminal Workers, validate it, and bind it.
-fn plan_with_provider(
+/// Derive the live planner's provider tree max depth from the frozen routing
+/// policy, clamped safely to `1..=MAX_PLANNER_DEPTH`. Provider roots lower to
+/// `MIN_SUPERVISOR_DEPTH` (depth 2), so subtracting `MIN_SUPERVISOR_DEPTH - 1`
+/// keeps lowered supervisor depth aligned with `policy.policy.tree.max_depth`.
+fn planner_max_depth(policy: &FrozenRoutingPolicy) -> usize {
+    policy
+        .policy
+        .tree
+        .max_depth
+        .saturating_sub(usize::from(MIN_SUPERVISOR_DEPTH).saturating_sub(1))
+        .clamp(1, MAX_PLANNER_DEPTH)
+}
+
+/// Recursively collect `new_files` across every node in the validated provider
+/// assignment tree (roots and nested descendants).
+fn collect_provider_tree_new_files(
+    nodes: &[planning::ProviderTaskAssignmentTree],
+    new_files: &mut BTreeMap<String, Vec<PathBuf>>,
+) {
+    for node in nodes {
+        new_files.insert(node.id.clone(), node.new_files.clone());
+        collect_provider_tree_new_files(&node.child_assignments, new_files);
+    }
+}
+
+fn schedule_is_ancestor<'a>(
+    parents: &BTreeMap<&str, Option<&'a str>>,
+    ancestor: &str,
+    mut descendant: &'a str,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    while let Some(Some(parent)) = parents.get(descendant) {
+        if *parent == ancestor {
+            return true;
+        }
+        if !visited.insert(*parent) {
+            break;
+        }
+        descendant = parent;
+    }
+    false
+}
+
+/// Verify every lowered planner assignment (including nested assignments) obeys
+/// the path ceiling (`MAX_ASSIGNMENT_PATHS` for execution leaves,
+/// `MAX_PLANNING_NODE_PATHS` for aggregated internal `Planning` nodes),
+/// canonical repo-relative path rules, parent-covers-child containment, and
+/// sibling scope disjointness.
+fn validate_lowered_planner_assignments(
+    plan: &SupervisorPlan,
+    schedule: &[AssignmentScheduleEntry],
+    new_files: &BTreeMap<String, Vec<PathBuf>>,
+) -> Result<()> {
+    for assignment in &plan.assignments {
+        ensure!(
+            !assignment.assigned_paths.is_empty(),
+            "planner assignment '{}' has no assigned files",
+            assignment.id
+        );
+        let max_paths = if assignment.phase == AssignmentPhase::Planning {
+            MAX_PLANNING_NODE_PATHS
+        } else {
+            MAX_ASSIGNMENT_PATHS
+        };
+        ensure!(
+            assignment.assigned_paths.len() <= max_paths,
+            "planner assignment '{}' has more than {max_paths} files",
+            assignment.id
+        );
+        for path in &assignment.assigned_paths {
+            let normalized = normalize_repo_relative_path(path).with_context(|| {
+                format!(
+                    "planner assignment '{}' has non-canonical path '{}'",
+                    assignment.id,
+                    path.display()
+                )
+            })?;
+            ensure!(
+                !normalized.as_os_str().is_empty() && normalized == *path,
+                "planner assignment '{}' path '{}' is not canonical repo-relative",
+                assignment.id,
+                path.display()
+            );
+        }
+    }
+    let parents = schedule
+        .iter()
+        .map(|entry| {
+            (
+                entry.assignment_id.as_str(),
+                entry.parent_assignment_id.as_deref(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let assignments_by_id = plan
+        .assignments
+        .iter()
+        .map(|assignment| (assignment.id.as_str(), assignment))
+        .collect::<BTreeMap<_, _>>();
+    for assignment in &plan.assignments {
+        if let Some(Some(parent_id)) = parents.get(assignment.id.as_str()) {
+            let parent = assignments_by_id.get(parent_id).with_context(|| {
+                format!(
+                    "planner assignment '{}' references unknown parent '{parent_id}'",
+                    assignment.id
+                )
+            })?;
+            for child_path in &assignment.assigned_paths {
+                ensure!(
+                    parent
+                        .assigned_paths
+                        .iter()
+                        .any(|parent_path| path_is_covered_by_claim(child_path, parent_path)),
+                    "planner child assignment '{}' owns path '{}' outside parent '{}' scope",
+                    assignment.id,
+                    child_path.display(),
+                    parent.id
+                );
+            }
+        }
+    }
+    let leaf_new_files = plan
+        .assignments
+        .iter()
+        .filter(|assignment| assignment.phase == AssignmentPhase::Execution)
+        .filter_map(|assignment| new_files.get(&assignment.id))
+        .flatten()
+        .collect::<BTreeSet<_>>();
+    for assignment in &plan.assignments {
+        if assignment.phase != AssignmentPhase::Planning {
+            continue;
+        }
+        if let Some(planned_new_files) = new_files.get(&assignment.id) {
+            if let Some(orphan) = planned_new_files
+                .iter()
+                .find(|path| !leaf_new_files.contains(*path))
+            {
+                bail!(
+                    "planner internal assignment '{}' declares new_file '{}' that no execution leaf creates",
+                    assignment.id,
+                    orphan.display()
+                );
+            }
+        }
+    }
+    for (left_index, left) in plan.assignments.iter().enumerate() {
+        for right in &plan.assignments[left_index + 1..] {
+            if schedule_is_ancestor(&parents, &left.id, &right.id)
+                || schedule_is_ancestor(&parents, &right.id, &left.id)
+            {
+                continue;
+            }
+            for left_path in &left.assigned_paths {
+                for right_path in &right.assigned_paths {
+                    ensure!(
+                        !path_is_covered_by_claim(left_path, right_path)
+                            && !path_is_covered_by_claim(right_path, left_path),
+                        "planner sibling assignments '{}' and '{}' overlap on '{}' and '{}'",
+                        left.id,
+                        right.id,
+                        left_path.display(),
+                        right_path.display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ask `provider` for a policy-bounded (possibly recursive) plan, lower and
+/// validate every assignment and recursive `new_files` declaration, and return
+/// the lowered plan with its per-assignment `new_files` map.
+fn lower_provider_plan_for_live_planner(
     repo: &Path,
     run_id: &RunId,
     goal: &str,
     spec: &str,
     policy: &FrozenRoutingPolicy,
     provider: &mut dyn LlmProvider,
-) -> Result<LoadedSupervisorPlan> {
+) -> Result<(LoadedSupervisorPlan, BTreeMap<String, Vec<PathBuf>>)> {
+    let max_child_assignments = MAX_WORKERS.min(policy.policy.tree.max_workers);
+    let max_depth = planner_max_depth(policy);
     let config =
         ProviderPlanningConfig::new(format!("{}-planner", run_id.as_str()), CONFIGURED_MODEL)
-            .with_max_child_assignments(MAX_WORKERS.min(policy.policy.tree.max_workers))
-            .with_max_depth(1)
+            .with_max_child_assignments(max_child_assignments)
+            .with_max_depth(max_depth)
             .with_inventory_mode(ProviderInventoryMode::SelfExplore);
     let session =
         planning::propose_task_decomposition_with_provider(repo, goal, spec, provider, &config)?;
@@ -422,17 +602,17 @@ fn plan_with_provider(
         Some(repo),
         Some(policy.clone()),
     )?;
-    let new_files = session
-        .provider_assignment_tree()
-        .iter()
-        .map(|assignment| (assignment.id.clone(), assignment.new_files.clone()))
-        .collect::<BTreeMap<_, _>>();
+    let mut new_files = BTreeMap::new();
+    collect_provider_tree_new_files(session.provider_assignment_tree(), &mut new_files);
+    validate_lowered_planner_assignments(
+        &loaded.plan,
+        &loaded.plan_metadata.assignment_schedule,
+        &new_files,
+    )?;
     for assignment in &mut loaded.plan.assignments {
-        ensure!(
-            assignment.assigned_paths.len() <= MAX_ASSIGNMENT_PATHS,
-            "planner assignment '{}' has more than {MAX_ASSIGNMENT_PATHS} files",
-            assignment.id
-        );
+        if assignment.phase != AssignmentPhase::Execution {
+            continue;
+        }
         let created = new_files.get(&assignment.id).filter(|new| !new.is_empty());
         if let (Some(created), Some(task)) = (created, &mut assignment.task) {
             task.push_str("\n\nCreate these new files:");
@@ -441,6 +621,22 @@ fn plan_with_provider(
             }
         }
     }
+    post_work_verification::validate_plan(&loaded.plan)?;
+    Ok((loaded, new_files))
+}
+
+/// Ask `provider` for a policy-bounded (flat or recursive) plan, validate it,
+/// and bind it.
+fn plan_with_provider(
+    repo: &Path,
+    run_id: &RunId,
+    goal: &str,
+    spec: &str,
+    policy: &FrozenRoutingPolicy,
+    provider: &mut dyn LlmProvider,
+) -> Result<LoadedSupervisorPlan> {
+    let (mut loaded, new_files) =
+        lower_provider_plan_for_live_planner(repo, run_id, goal, spec, policy, provider)?;
     let authenticator = repository_auth_writer(repo)?.into_authenticator()?;
     post_work_verification::attach_planner(
         repo,
@@ -471,18 +667,31 @@ fn load_plan(repo: &Path, run_id: &str, plan: &str) -> Result<LoadedSupervisorPl
         !loaded.plan.assignments.is_empty(),
         "the live planner plan has no assignment"
     );
+    post_work_verification::validate_plan(&loaded.plan)?;
+    let mut execution_workers = 0usize;
     for assignment in &loaded.plan.assignments {
-        let contract = post_work_verification::declaration(assignment)?
-            .context("a live planner assignment lost its verification contract")?;
-        ensure!(
-            contract
-                .planner()
-                .is_some_and(|planner| planner.run_id == run_id),
-            "the live planner plan belongs to another run"
-        );
-        post_work_verification::authenticate(repo, &contract)?;
-        post_work_verification::bound_execution(&loaded.plan.assignments, &contract)?;
+        if assignment.phase == AssignmentPhase::Execution && assignment.role == AgentRole::Worker {
+            let contract = post_work_verification::declaration(assignment)?
+                .context("a live planner assignment lost its verification contract")?;
+            ensure!(
+                contract
+                    .planner()
+                    .is_some_and(|planner| planner.run_id == run_id),
+                "the live planner plan belongs to another run"
+            );
+            post_work_verification::authenticate(repo, &contract)?;
+            post_work_verification::bound_execution(&loaded.plan.assignments, &contract)?;
+            execution_workers += 1;
+        } else {
+            post_work_verification::ensure_valid_planner_internal_node(assignment).context(
+                "a live planner non-worker node is not an uncontracted Planning ChildOrchestrator",
+            )?;
+        }
     }
+    ensure!(
+        execution_workers > 0,
+        "the live planner plan has no execution Worker assignment"
+    );
     Ok(loaded)
 }
 
@@ -836,6 +1045,547 @@ mod scratch_mode_tests {
             let sub = create_planner_scratch_subdir(scratch.path(), name)?;
             assert_eq!(mode(&sub)?, 0o700);
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recursive_planning_tests {
+    use super::*;
+    use crate::llm::FakeProvider;
+    use crate::planning::with_index_inventory_for_test;
+
+    const RUN: &str = "recursive-run";
+    const REQUEST: &str = "recursive-run-planner-proposal";
+
+    fn init_repo(files: &[(&str, &str)], dirs: &[&str]) -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        let repository = Repository::init(&repo).expect("init repo");
+        for dir in dirs {
+            fs::create_dir_all(repo.join(dir)).expect("create dir");
+        }
+        let mut index = repository.index().expect("index");
+        for (path, contents) in files {
+            let full = repo.join(path);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).expect("create parent");
+            }
+            fs::write(&full, contents).expect("write file");
+            index.add_path(Path::new(path)).expect("stage file");
+        }
+        index.write().expect("write index");
+        if !files.is_empty() {
+            let tree = repository
+                .find_tree(index.write_tree().expect("write tree"))
+                .expect("find tree");
+            let sig =
+                git2::Signature::now("mars test", "mars-test@example.invalid").expect("signature");
+            repository
+                .commit(Some("HEAD"), &sig, &sig, "baseline", &tree, &[])
+                .expect("commit baseline");
+        }
+        let repo = fs::canonicalize(repo).expect("canonical repo");
+        (temp, repo)
+    }
+
+    fn policy_with_tree(repo: &Path, max_depth: usize, max_workers: usize) -> FrozenRoutingPolicy {
+        let mut frozen = load_routing_policy(repo).expect("routing policy");
+        frozen.policy.tree.max_depth = max_depth;
+        frozen.policy.tree.max_workers = max_workers;
+        frozen.policy.tree.max_workers_per_coordinator = None;
+        frozen.sha256 = sha256_hex(&serde_json::to_vec(&frozen.policy).expect("encode policy"));
+        frozen
+    }
+
+    fn scripted(reply: &Value) -> FakeProvider {
+        let mut provider = FakeProvider::new("scripted", CONFIGURED_MODEL);
+        provider
+            .push_json_response(REQUEST, reply)
+            .expect("script reply");
+        provider
+    }
+
+    #[test]
+    fn planner_max_depth_clamps_policy_depth_safely() {
+        let (_temp, repo) = init_repo(&[("README.md", "# empty\n")], &[]);
+        assert_eq!(planner_max_depth(&policy_with_tree(&repo, 1, 8)), 1);
+        assert_eq!(planner_max_depth(&policy_with_tree(&repo, 2, 8)), 1);
+        assert_eq!(planner_max_depth(&policy_with_tree(&repo, 3, 8)), 2);
+        assert_eq!(planner_max_depth(&policy_with_tree(&repo, 4, 8)), 3);
+        assert_eq!(planner_max_depth(&policy_with_tree(&repo, 5, 8)), 4);
+        assert_eq!(planner_max_depth(&policy_with_tree(&repo, 12, 8)), 4);
+    }
+
+    #[test]
+    fn recursive_multi_depth_plan_lowers_with_nested_new_files_and_validates() -> Result<()> {
+        let (_temp, repo) = init_repo(
+            &[
+                ("foo.py", "def foo():\n    return 1\n"),
+                ("bar.py", "def bar():\n    return 2\n"),
+            ],
+            &["tests"],
+        );
+        let policy = policy_with_tree(&repo, 4, 12);
+        let run_id = RunId::new(RUN)?;
+        let goal =
+            "- Fix foo.py and add tests/test_foo.py.\n- Fix bar.py and add tests/test_bar.py.";
+
+        let recursive_reply = json!({
+            "assignments": [{
+                "id": "root-plan",
+                "task": "Coordinate foo and bar workstreams.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": ["foo.py", "bar.py"],
+                "new_files": ["tests/test_foo.py", "tests/test_bar.py"],
+                "child_assignments": [
+                    {
+                        "id": "sub-plan-foo",
+                        "task": "Plan foo implementation and regression test.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": ["foo.py"],
+                        "new_files": ["tests/test_foo.py"],
+                        "child_assignments": [{
+                            "id": "leaf-foo",
+                            "task": "Fix foo.py and create its regression test.",
+                            "fragment_ids": ["fragment-001"],
+                            "assigned_paths": ["foo.py"],
+                            "new_files": ["tests/test_foo.py"]
+                        }]
+                    },
+                    {
+                        "id": "leaf-bar",
+                        "task": "Fix bar.py and create its regression test.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": ["bar.py"],
+                        "new_files": ["tests/test_bar.py"]
+                    }
+                ]
+            }]
+        });
+
+        let mut provider = scripted(&recursive_reply);
+        let (loaded, new_files) = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner(&repo, &run_id, "", goal, &policy, &mut provider)
+        })?;
+        let loaded = plan_api::bind_generated_assignment_shapes(loaded)?;
+        post_work_verification::validate_plan(&loaded.plan)?;
+
+        assert_eq!(loaded.plan.max_depth, 4);
+        assert_eq!(loaded.plan.assignments.len(), 4);
+        assert_eq!(loaded.plan.assignments[0].id, "root-plan");
+        assert_eq!(loaded.plan.assignments[0].phase, AssignmentPhase::Planning);
+        assert_eq!(loaded.plan.assignments[1].id, "sub-plan-foo");
+        assert_eq!(loaded.plan.assignments[1].phase, AssignmentPhase::Planning);
+        assert_eq!(loaded.plan.assignments[2].id, "leaf-foo");
+        assert_eq!(loaded.plan.assignments[2].phase, AssignmentPhase::Execution);
+        assert_eq!(loaded.plan.assignments[2].role, AgentRole::Worker);
+        assert_eq!(loaded.plan.assignments[3].id, "leaf-bar");
+        assert_eq!(loaded.plan.assignments[3].phase, AssignmentPhase::Execution);
+        assert_eq!(loaded.plan.assignments[3].role, AgentRole::Worker);
+
+        // Nested leaf new_files must be collected recursively and attached to leaf tasks.
+        assert_eq!(
+            new_files.get("leaf-foo"),
+            Some(&vec![PathBuf::from("tests/test_foo.py")])
+        );
+        assert_eq!(
+            new_files.get("leaf-bar"),
+            Some(&vec![PathBuf::from("tests/test_bar.py")])
+        );
+        assert!(loaded.plan.assignments[2]
+            .task
+            .as_deref()
+            .is_some_and(|task| task.contains("Create these new files:\n- tests/test_foo.py")));
+        assert!(loaded.plan.assignments[3]
+            .task
+            .as_deref()
+            .is_some_and(|task| task.contains("Create these new files:\n- tests/test_bar.py")));
+        // Read-only internal planning nodes must not receive file creation instructions.
+        assert!(loaded.plan.assignments[0]
+            .task
+            .as_deref()
+            .is_none_or(|task| !task.contains("Create these new files:")));
+
+        // Exceeding policy depth (depth 3 tree when policy allows only flat depth 1) fails closed.
+        let shallow_policy = policy_with_tree(&repo, 2, 12);
+        let mut provider = scripted(&recursive_reply);
+        assert!(with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner(
+                &repo,
+                &run_id,
+                "",
+                goal,
+                &shallow_policy,
+                &mut provider,
+            )
+        })
+        .is_err());
+
+        // Overlapping sibling new_files under a recursive root must fail closed.
+        let overlapping_reply = json!({
+            "assignments": [{
+                "id": "root-plan",
+                "task": "Coordinate overlapping leaves.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": ["foo.py", "bar.py"],
+                "new_files": ["tests/shared.py"],
+                "child_assignments": [
+                    {
+                        "id": "leaf-foo",
+                        "task": "Update foo.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": ["foo.py"],
+                        "new_files": ["tests/shared.py"]
+                    },
+                    {
+                        "id": "leaf-bar",
+                        "task": "Update bar.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": ["bar.py"],
+                        "new_files": ["tests/shared.py"]
+                    }
+                ]
+            }]
+        });
+        let mut provider = scripted(&overlapping_reply);
+        assert!(with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner(&repo, &run_id, "", goal, &policy, &mut provider)
+        })
+        .is_err());
+
+        // Exceeding MAX_ASSIGNMENT_PATHS (16) on an execution leaf fails closed.
+        let extra_files = (0..=MAX_PLANNING_NODE_PATHS)
+            .map(|index| format!("src/f{index:02}.py"))
+            .collect::<Vec<_>>();
+        let owned_pairs = extra_files
+            .iter()
+            .map(|path| (path.as_str(), "X = 1\n"))
+            .collect::<Vec<_>>();
+        let (_wide_temp, wide_repo) = init_repo(&owned_pairs, &[]);
+        let wide_policy = policy_with_tree(&wide_repo, 4, 12);
+        let oversized_leaf_reply = json!({
+            "assignments": [{
+                "id": "too-many-files",
+                "task": "Touch too many files.",
+                "fragment_ids": ["fragment-001"],
+                "assigned_paths": &extra_files[..=MAX_ASSIGNMENT_PATHS],
+                "new_files": []
+            }]
+        });
+        let mut provider = scripted(&oversized_leaf_reply);
+        let error = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner(
+                &wide_repo,
+                &run_id,
+                "",
+                "Update all files.",
+                &wide_policy,
+                &mut provider,
+            )
+        })
+        .expect_err("oversized execution leaf must fail closed");
+        assert!(
+            format!("{error:#}").contains(&format!("more than {MAX_ASSIGNMENT_PATHS} files")),
+            "{error:#}"
+        );
+
+        // An internal Planning node aggregating 20 paths (<= MAX_PLANNING_NODE_PATHS)
+        // across two 10-file leaves is admitted, while > MAX_PLANNING_NODE_PATHS fails closed.
+        let aggregated_reply = json!({
+            "assignments": [{
+                "id": "wide-root",
+                "task": "Coordinate two 10-file branches.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": &extra_files[..20],
+                "new_files": [],
+                "child_assignments": [
+                    {
+                        "id": "branch-a",
+                        "task": "Update first 10 files.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": &extra_files[..10],
+                        "new_files": []
+                    },
+                    {
+                        "id": "branch-b",
+                        "task": "Update next 10 files.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": &extra_files[10..20],
+                        "new_files": []
+                    }
+                ]
+            }]
+        });
+        let mut provider = scripted(&aggregated_reply);
+        let (aggregated, _) = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner(
+                &wide_repo,
+                &run_id,
+                "",
+                "- Update first batch.\n- Update second batch.",
+                &wide_policy,
+                &mut provider,
+            )
+        })?;
+        assert_eq!(aggregated.plan.assignments[0].assigned_paths.len(), 20);
+
+        let oversized_planning_reply = json!({
+            "assignments": [{
+                "id": "too-wide-root",
+                "task": "Coordinate too many aggregated files.",
+                "fragment_ids": ["fragment-001", "fragment-002", "fragment-003"],
+                "assigned_paths": &extra_files[..=MAX_PLANNING_NODE_PATHS],
+                "new_files": [],
+                "child_assignments": [
+                    {
+                        "id": "part-1",
+                        "task": "Update batch 1.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": &extra_files[..11],
+                        "new_files": []
+                    },
+                    {
+                        "id": "part-2",
+                        "task": "Update batch 2.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": &extra_files[11..22],
+                        "new_files": []
+                    },
+                    {
+                        "id": "part-3",
+                        "task": "Update batch 3.",
+                        "fragment_ids": ["fragment-003"],
+                        "assigned_paths": &extra_files[22..=MAX_PLANNING_NODE_PATHS],
+                        "new_files": []
+                    }
+                ]
+            }]
+        });
+        let mut provider = scripted(&oversized_planning_reply);
+        let error = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner(
+                &wide_repo,
+                &run_id,
+                "",
+                "- Update batch 1.\n- Update batch 2.\n- Update batch 3.",
+                &wide_policy,
+                &mut provider,
+            )
+        })
+        .expect_err("oversized planning node must fail closed");
+        assert!(
+            format!("{error:#}").contains(&format!("more than {MAX_PLANNING_NODE_PATHS} files")),
+            "{error:#}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn greenfield_empty_repo_lowers_new_files_only_plan_via_live_planner() -> Result<()> {
+        let (_temp, repo) = init_repo(&[], &["src", "tests"]);
+        let policy = policy_with_tree(&repo, 4, 8);
+        let run_id = RunId::new(RUN)?;
+        let goal = "- Create src/app.py.\n- Create tests/test_app.py.";
+        let greenfield_reply = json!({
+            "assignments": [{
+                "id": "greenfield-root",
+                "task": "Plan greenfield Python module and tests.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": [],
+                "new_files": ["src/app.py", "tests/test_app.py"],
+                "child_assignments": [
+                    {
+                        "id": "create-app",
+                        "task": "Create src/app.py.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": [],
+                        "new_files": ["src/app.py"]
+                    },
+                    {
+                        "id": "create-tests",
+                        "task": "Create tests/test_app.py.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": [],
+                        "new_files": ["tests/test_app.py"]
+                    }
+                ]
+            }]
+        });
+        let mut provider = scripted(&greenfield_reply);
+        let (loaded, new_files) = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner(&repo, &run_id, "", goal, &policy, &mut provider)
+        })?;
+        post_work_verification::validate_plan(&loaded.plan)?;
+        assert_eq!(loaded.plan.assignments.len(), 3);
+        assert_eq!(
+            loaded.plan.assignments[1].assigned_paths,
+            vec![PathBuf::from("src/app.py")]
+        );
+        assert_eq!(
+            loaded.plan.assignments[2].assigned_paths,
+            vec![PathBuf::from("tests/test_app.py")]
+        );
+        assert_eq!(
+            new_files.get("create-app"),
+            Some(&vec![PathBuf::from("src/app.py")])
+        );
+        assert_eq!(
+            new_files.get("create-tests"),
+            Some(&vec![PathBuf::from("tests/test_app.py")])
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "creating the repository key needs Linux"
+    )]
+    fn recursive_plan_with_provider_attaches_leaf_contracts_and_roundtrips_load_plan() -> Result<()>
+    {
+        let (_temp, repo) = init_repo(
+            &[
+                ("foo.py", "def foo():\n    return 1\n"),
+                ("bar.py", "def bar():\n    return 2\n"),
+            ],
+            &["tests"],
+        );
+        let policy = policy_with_tree(&repo, 4, 8);
+        let run_id = RunId::new(RUN)?;
+        let goal =
+            "- Fix foo.py and add tests/test_foo.py.\n- Fix bar.py and add tests/test_bar.py.";
+        let reply = json!({
+            "assignments": [{
+                "id": "root-plan",
+                "task": "Coordinate foo and bar.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": ["foo.py", "bar.py"],
+                "new_files": ["tests/test_foo.py", "tests/test_bar.py"],
+                "child_assignments": [
+                    {
+                        "id": "leaf-foo",
+                        "task": "Fix foo.py.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": ["foo.py"],
+                        "new_files": ["tests/test_foo.py"]
+                    },
+                    {
+                        "id": "leaf-bar",
+                        "task": "Fix bar.py.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": ["bar.py"],
+                        "new_files": ["tests/test_bar.py"]
+                    }
+                ]
+            }]
+        });
+        let mut provider = scripted(&reply);
+        let loaded = with_index_inventory_for_test(|| {
+            plan_with_provider(&repo, &run_id, "", goal, &policy, &mut provider)
+        })?;
+        post_work_verification::validate_plan(&loaded.plan)?;
+        let serialized = plan_text(&loaded)?;
+        let reloaded = load_plan(&repo, run_id.as_str(), &serialized)?;
+        assert_eq!(reloaded.plan.assignments.len(), 3);
+        assert!(post_work_verification::declaration(&reloaded.plan.assignments[0])?.is_none());
+        let leaf_foo_contract = post_work_verification::declaration(&reloaded.plan.assignments[1])?
+            .expect("leaf-foo contract");
+        let leaf_bar_contract = post_work_verification::declaration(&reloaded.plan.assignments[2])?
+            .expect("leaf-bar contract");
+        assert_eq!(
+            post_work_verification::bound_execution(
+                &reloaded.plan.assignments,
+                &leaf_foo_contract
+            )?
+            .id,
+            "leaf-foo"
+        );
+        assert_eq!(
+            post_work_verification::bound_execution(
+                &reloaded.plan.assignments,
+                &leaf_bar_contract
+            )?
+            .id,
+            "leaf-bar"
+        );
+        let preclaim =
+            scheduler::preclaim_committed_repository_for_test(&repo, &reloaded.plan.assignments)?;
+        assert_eq!(preclaim[0], (true, true));
+        assert_eq!(preclaim[1], (true, true));
+        assert_eq!(preclaim[2], (true, true));
+
+        // Tampering with the internal Planning node invalidates the cryptographically
+        // bound assignment_set_sha256 for the Planning root and both Execution leaves.
+        let mut tampered = reloaded.plan.clone();
+        tampered.assignments[0].task = Some("Tampered planning task.".to_string());
+        assert!(
+            post_work_verification::bound_execution(&tampered.assignments, &leaf_foo_contract)
+                .is_err()
+        );
+        let tampered_preclaim =
+            scheduler::preclaim_committed_repository_for_test(&repo, &tampered.assignments)?;
+        assert_eq!(tampered_preclaim[0], (false, false));
+        assert_eq!(tampered_preclaim[1], (false, false));
+        assert_eq!(tampered_preclaim[2], (false, false));
+
+        // A 20-file aggregated Planning root across two 10-file execution leaves
+        // passes plan_with_provider, load_plan, and preclaim (including preclaim[0]).
+        let wide_files = (0..20)
+            .map(|index| format!("src/w{index:02}.py"))
+            .collect::<Vec<_>>();
+        let wide_pairs = wide_files
+            .iter()
+            .map(|path| (path.as_str(), "X = 1\n"))
+            .collect::<Vec<_>>();
+        let (_wide_temp, wide_repo) = init_repo(&wide_pairs, &[]);
+        let wide_policy = policy_with_tree(&wide_repo, 4, 8);
+        let wide_reply = json!({
+            "assignments": [{
+                "id": "wide-root",
+                "task": "Coordinate two 10-file branches.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": &wide_files,
+                "new_files": [],
+                "child_assignments": [
+                    {
+                        "id": "wide-a",
+                        "task": "Update first 10 files.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": &wide_files[..10],
+                        "new_files": []
+                    },
+                    {
+                        "id": "wide-b",
+                        "task": "Update next 10 files.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": &wide_files[10..20],
+                        "new_files": []
+                    }
+                ]
+            }]
+        });
+        let mut wide_provider = scripted(&wide_reply);
+        let wide_loaded = with_index_inventory_for_test(|| {
+            plan_with_provider(
+                &wide_repo,
+                &run_id,
+                "",
+                "- Update first batch.\n- Update second batch.",
+                &wide_policy,
+                &mut wide_provider,
+            )
+        })?;
+        let wide_reloaded = load_plan(&wide_repo, run_id.as_str(), &plan_text(&wide_loaded)?)?;
+        let wide_preclaim = scheduler::preclaim_committed_repository_for_test(
+            &wide_repo,
+            &wide_reloaded.plan.assignments,
+        )?;
+        assert_eq!(
+            wide_preclaim,
+            vec![(true, true), (true, true), (true, true)]
+        );
         Ok(())
     }
 }

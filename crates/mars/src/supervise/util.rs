@@ -69,6 +69,16 @@ pub(super) fn normalize_semantic_symbols(values: &[String]) -> Vec<String> {
         .collect()
 }
 
+pub(super) fn is_exclusively_python_paths(paths: &[PathBuf]) -> bool {
+    !paths.is_empty()
+        && paths.iter().all(|path| {
+            matches!(
+                path.extension().and_then(|extension| extension.to_str()),
+                Some("py" | "pyi")
+            )
+        })
+}
+
 pub(super) fn normalize_semantic_modules(values: &[String]) -> Vec<String> {
     values
         .iter()
@@ -76,6 +86,94 @@ pub(super) fn normalize_semantic_modules(values: &[String]) -> Vec<String> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+/// Normalize declared `semantic_modules` for an assignment or worker scope.
+/// Preserves explicit Python language tags (`py::...` / `python::...`) and
+/// tags unprefixed Python module paths (such as `math_ops` or `pkg::sub`
+/// emitted by `repo_semantic::python` / `planning`) with `py::` ONLY when
+/// `assigned_paths` consists exclusively of Python files (`.py` / `.pyi`).
+/// All non-Python or mixed scopes keep Rust `crate::` normalization so PyO3
+/// Rust modules named `py` still normalize to `crate::py::...`.
+pub(super) fn normalize_semantic_modules_for_paths(
+    values: &[String],
+    assigned_paths: &[PathBuf],
+) -> Vec<String> {
+    if !is_exclusively_python_paths(assigned_paths) {
+        return normalize_semantic_modules(values);
+    }
+    values
+        .iter()
+        .filter_map(|value| canonical_python_semantic_module(value))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn canonical_python_semantic_module(value: &str) -> Option<String> {
+    let parts = value
+        .trim()
+        .split("::")
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        return None;
+    }
+    if parts[0] == "crate" {
+        return Some(parts.join("::"));
+    }
+    if parts.len() > 1 && matches!(parts[0], "py" | "python") {
+        return Some(parts.join("::"));
+    }
+    let segments = parts
+        .iter()
+        .flat_map(|part| part.split('.'))
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    if segments.is_empty() {
+        return None;
+    }
+    Some(format!("py::{}", segments.join("::")))
+}
+
+/// Canonical collision keys for a normalized semantic module. Always includes
+/// the crate-rooted form (`py::foo` -> `crate::py::foo`) so Python-tagged
+/// modules still collide with Rust PyO3 modules named `py`. Explicit Python
+/// modules (`py::...` / `python::...`) also include their canonical `py::...`
+/// key (with `.` normalized to `::`) so `py::pkg` and `python::pkg::sub`
+/// collide with each other.
+pub(super) fn semantic_module_collision_keys(module: &str) -> Vec<String> {
+    let mut keys = BTreeSet::new();
+    if let Some(crate_key) = canonical_semantic_path(module, true) {
+        keys.insert(crate_key);
+    }
+    if let Some(parsed) = parse_semantic_module(module) {
+        if parsed.language == SemanticModuleLanguage::Python {
+            if let Some(python_key) = parsed.python_key() {
+                keys.insert(format!("py::{python_key}"));
+            }
+        }
+    }
+    keys.into_iter().collect()
+}
+
+/// Canonical prefixes for module-vs-symbol overlap checks. Includes all
+/// collision keys plus the unprefixed Python module path so `py::pkg`
+/// collides with Python symbols like `pkg::helper`.
+pub(super) fn semantic_module_symbol_collision_prefixes(module: &str) -> Vec<String> {
+    let mut keys = semantic_module_collision_keys(module)
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    if let Some(parsed) = parse_semantic_module(module) {
+        if parsed.language == SemanticModuleLanguage::Python {
+            if let Some(python_key) = parsed.python_key() {
+                keys.insert(python_key);
+            }
+        }
+    }
+    keys.into_iter().collect()
 }
 
 fn canonical_semantic_path(value: &str, require_crate_root: bool) -> Option<String> {
@@ -93,6 +191,132 @@ fn canonical_semantic_path(value: &str, require_crate_root: bool) -> Option<Stri
         parts.insert(0, "crate".to_string());
     }
     Some(parts.join("::"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SemanticModuleLanguage {
+    Rust,
+    Python,
+    Unprefixed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ParsedSemanticModule {
+    language: SemanticModuleLanguage,
+    raw_segments: Vec<String>,
+}
+
+impl ParsedSemanticModule {
+    /// Rust module key (`::`-separated, never splitting on `.`). Only valid for
+    /// explicit `crate::` or unprefixed modules without `.` in any segment.
+    fn rust_key(&self) -> Option<String> {
+        if self.language == SemanticModuleLanguage::Python {
+            return None;
+        }
+        if self
+            .raw_segments
+            .iter()
+            .any(|segment| segment.contains('.'))
+        {
+            return None;
+        }
+        Some(self.raw_segments.join("::"))
+    }
+
+    /// Python module key (normalizing `.` and `::` separators to `::`). Only
+    /// valid for explicit `py::`/`python::` or unprefixed modules.
+    fn python_key(&self) -> Option<String> {
+        if self.language == SemanticModuleLanguage::Rust {
+            return None;
+        }
+        let mut segments = Vec::new();
+        for part in &self.raw_segments {
+            for segment in part.split('.') {
+                if segment.is_empty()
+                    || segment
+                        .chars()
+                        .any(|ch| ch.is_whitespace() || ch.is_control())
+                {
+                    return None;
+                }
+                segments.push(segment);
+            }
+        }
+        if segments.is_empty() {
+            return None;
+        }
+        Some(segments.join("::"))
+    }
+}
+
+/// Parse a declared or reported semantic module while preserving explicit
+/// language tags (`crate::` vs `py::`/`python::`). Rejects empty inputs, empty
+/// segments, whitespace inside segments, or control characters.
+pub(super) fn parse_semantic_module(value: &str) -> Option<ParsedSemanticModule> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut colon_parts = trimmed.split("::").map(str::trim).collect::<Vec<_>>();
+    if colon_parts.is_empty() || colon_parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    let language = if colon_parts.len() > 1 {
+        match colon_parts[0] {
+            "crate" => {
+                colon_parts.remove(0);
+                SemanticModuleLanguage::Rust
+            }
+            "py" | "python" => {
+                colon_parts.remove(0);
+                SemanticModuleLanguage::Python
+            }
+            _ => SemanticModuleLanguage::Unprefixed,
+        }
+    } else {
+        SemanticModuleLanguage::Unprefixed
+    };
+    let mut raw_segments = Vec::with_capacity(colon_parts.len());
+    for part in colon_parts {
+        if part.is_empty() || part.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return None;
+        }
+        raw_segments.push(part.to_string());
+    }
+    if raw_segments.is_empty() {
+        return None;
+    }
+    Some(ParsedSemanticModule {
+        language,
+        raw_segments,
+    })
+}
+
+/// Check whether a reported semantic module matches a declared semantic module
+/// without ever crossing explicit language tags (`py::`/`python::` vs `crate::`)
+/// and without splitting Rust module names on `.`.
+pub(super) fn semantic_module_matches(
+    reported: &ParsedSemanticModule,
+    declared: &ParsedSemanticModule,
+) -> bool {
+    match (reported.language, declared.language) {
+        (
+            SemanticModuleLanguage::Python | SemanticModuleLanguage::Unprefixed,
+            SemanticModuleLanguage::Python,
+        ) => reported
+            .python_key()
+            .zip(declared.python_key())
+            .is_some_and(|(left, right)| left == right),
+        (
+            SemanticModuleLanguage::Rust | SemanticModuleLanguage::Unprefixed,
+            SemanticModuleLanguage::Rust,
+        )
+        | (SemanticModuleLanguage::Unprefixed, SemanticModuleLanguage::Unprefixed) => reported
+            .rust_key()
+            .zip(declared.rust_key())
+            .is_some_and(|(left, right)| left == right),
+        _ => false,
+    }
 }
 
 pub(super) fn normalize_spec_fragment_ids(values: Vec<String>) -> Result<Vec<String>> {

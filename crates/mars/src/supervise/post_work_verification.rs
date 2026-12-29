@@ -16,6 +16,9 @@ pub(super) const PREFIX: &str = "mars-preclaim-v1:";
 const KIND: &str = "post_work_verification";
 /// Same bound as the deterministic preclaim scope limit.
 const MAX_PATHS: usize = 16;
+/// Path ceiling for aggregated internal `Planning` `ChildOrchestrator` nodes
+/// whose paths cover their descendant execution leaves.
+pub(super) const MAX_PLANNING_NODE_PATHS: usize = 32;
 const MAX_COMMAND_NESTING: usize = 4;
 
 /// Worker instructions, rendered only for an assignment under this contract.
@@ -193,6 +196,30 @@ pub(super) fn bound_execution<'a>(
     Ok(execution)
 }
 
+/// Verify a non-worker node in a planner-backed plan is an uncontracted
+/// internal `Planning` `ChildOrchestrator`.
+pub(super) fn ensure_valid_planner_internal_node(
+    assignment: &OrchestratorAssignment,
+) -> Result<()> {
+    ensure!(
+        assignment.phase == AssignmentPhase::Planning
+            && assignment.role == AgentRole::ChildOrchestrator
+            && assignment.role_category == Some(RoleCategory::DelegatingCoordinator)
+            && !assignment.assigned_paths.is_empty()
+            && assignment.assigned_paths.len() <= MAX_PLANNING_NODE_PATHS
+            && assignment.worker_assignments.is_empty()
+            && assignment.environment_requirements.is_empty()
+            && assignment.licensed_breakage.is_none()
+            && assignment
+                .notes
+                .as_deref()
+                .is_none_or(|notes| !notes.trim().starts_with(PREFIX))
+            && declaration(assignment)?.is_none(),
+        "post-work verification scope or declaration differs"
+    );
+    Ok(())
+}
+
 /// Match one Worker of a planner's plan against the complete requested plan.
 /// This proves consistency only; `authenticate` proves where the plan is from.
 fn planner_execution<'a>(
@@ -222,15 +249,21 @@ fn planner_execution<'a>(
     let mut owned = BTreeSet::new();
     let mut execution = None;
     for assignment in assignments {
+        if assignment.phase != AssignmentPhase::Execution || assignment.role != AgentRole::Worker {
+            ensure_valid_planner_internal_node(assignment)?;
+            continue;
+        }
         let declared = declaration(assignment)?
             .context("a planner assignment has no post-work verification contract")?;
         ensure!(
-            assignment.phase == AssignmentPhase::Execution
-                && assignment.role == AgentRole::Worker
-                && assignment.role_category == Some(RoleCategory::NonDelegatingTerminalWorker)
+            assignment.role_category == Some(RoleCategory::NonDelegatingTerminalWorker)
                 && assignment.worker_assignments.is_empty()
                 && assignment.environment_requirements.is_empty()
                 && assignment.licensed_breakage.is_none()
+                && declared.planning_assignment.is_none()
+                && !declared.paths.is_empty()
+                && declared.paths.len() <= MAX_PATHS
+                && distinct(&declared.paths)
                 && AssignmentBinding::from_assignment(assignment)? == declared.execution_assignment
                 && assignment.assigned_paths
                     == declared.paths.iter().map(PathBuf::from).collect::<Vec<_>>()
@@ -297,8 +330,11 @@ pub(super) fn authenticate(repo: &Path, contract: &Contract) -> Result<()> {
         .context("post-work verification planner binding is not authentic")
 }
 
-/// Bind a validated planner scope. `new_files` maps an assignment id to the
-/// files it creates; every other assigned path must be a clean tracked file.
+/// Bind a validated planner scope (flat or recursive). `new_files` maps an
+/// assignment id to the files it creates; every other assigned path must be a
+/// clean tracked file. `assignment_set_sha256` binds every node in the full plan
+/// (both internal `Planning` nodes and `Execution` `Worker` leaves), while
+/// contracts are attached only to `Execution` `Worker` leaves.
 pub(super) fn attach_planner(
     repo: &Path,
     authenticator: &RepositoryAuthenticator,
@@ -308,6 +344,11 @@ pub(super) fn attach_planner(
 ) -> Result<()> {
     let repository = Repository::open(repo)?;
     let assignment_set_sha256 = assignment_set_sha256(assignments)?;
+    let all_created = new_files
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>();
     let utf8 = |path: &PathBuf| {
         path.to_str()
             .map(str::to_string)
@@ -315,6 +356,18 @@ pub(super) fn attach_planner(
     };
     let mut contracts = Vec::with_capacity(assignments.len());
     for assignment in assignments.iter_mut() {
+        if assignment.phase != AssignmentPhase::Execution || assignment.role != AgentRole::Worker {
+            ensure_valid_planner_internal_node(assignment)?;
+            if let Some(path) = assignment.assigned_paths.iter().find(|path| {
+                !all_created.contains(*path) && !clean_tracked_regular_file(&repository, repo, path)
+            }) {
+                bail!(
+                    "planner scope file '{}' is not a clean tracked regular file",
+                    path.display()
+                );
+            }
+            continue;
+        }
         let created = new_files
             .get(&assignment.id)
             .map(Vec::as_slice)
@@ -352,6 +405,10 @@ pub(super) fn attach_planner(
         ));
         contracts.push(contract);
     }
+    ensure!(
+        !contracts.is_empty(),
+        "planner plan has no terminal execution Worker"
+    );
     for contract in &contracts {
         bound_execution(assignments, contract)?;
     }

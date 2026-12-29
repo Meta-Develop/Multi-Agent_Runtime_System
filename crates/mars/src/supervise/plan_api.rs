@@ -4965,6 +4965,12 @@ fn lower_provider_assignment_tree(
         AgentRole::ChildOrchestrator
     };
 
+    let owned_paths = node.owned_paths();
+    ensure!(
+        !owned_paths.is_empty(),
+        "provider assignment '{}' must own at least one repository file",
+        node.id
+    );
     let flattened_index = assignments.len();
     assignments.push(OrchestratorAssignment {
         assignment_shape: None,
@@ -4978,7 +4984,7 @@ fn lower_provider_assignment_tree(
         role,
         role_category: Some(role.authority_category()),
         selection_source: None,
-        assigned_paths: node.owned_paths(),
+        assigned_paths: owned_paths,
         semantic_symbols: node.semantic_symbols.clone(),
         semantic_modules: node.semantic_modules.clone(),
         task: Some(node.task.clone()),

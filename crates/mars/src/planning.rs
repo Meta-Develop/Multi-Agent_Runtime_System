@@ -168,8 +168,11 @@ pub struct ProviderTaskAssignmentTree {
     pub id: String,
     pub task: String,
     pub fragment_ids: Vec<String>,
+    #[serde(default)]
     pub assigned_paths: Vec<PathBuf>,
+    #[serde(default)]
     pub semantic_symbols: Vec<String>,
+    #[serde(default)]
     pub semantic_modules: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decision_dependencies: Vec<String>,
@@ -1912,6 +1915,30 @@ fn self_explore_payload(
         .len()
         .saturating_sub(SELF_EXPLORE_MAX_TOP_LEVEL_ENTRIES);
     largest.truncate(SELF_EXPLORE_MAX_TOP_LEVEL_ENTRIES);
+    let child_schema = if config.max_depth > 1 {
+        serde_json::json!(["recursive assignment objects with this same schema"])
+    } else {
+        serde_json::json!([])
+    };
+    let mut requirements = vec![
+        "Read the repository in the working directory to find the files each fragment really needs. Do not edit anything.",
+        "Reply with only the JSON object: no prose and no code fence.",
+        "Reply in response_schema, or in needs_owner_response_schema when the goal has materially different interpretations or needs a choice that only the owner can make. Never guess such a choice and never combine the two forms.",
+        "Read the repository before you ask. Do not ask about anything that the repository, the goal or a reasonable default answers.",
+        "needs_owner has exactly one single-line question of at most 512 bytes, an optional single-line reason of at most 512 bytes, and at most 5 different options of at most 256 bytes each.",
+        "Use only supplied fragment ids. Leave semantic_symbols and semantic_modules empty.",
+        "assigned_paths lists existing files to edit (and may be empty for greenfield work covered solely by new_files). new_files lists files to create; each must not exist yet and its parent directory must exist.",
+        "Every assignment must own at least one file (via assigned_paths or new_files). List exact files, never directories or patterns, and no file that needs no change.",
+        "When a fragment asks for a test, include the test file in assigned_paths or new_files of the same assignment.",
+        "Executable leaves must cover every supplied fragment exactly once.",
+        "Concurrent branches must not share any file; only strict ancestor/descendant nodes may share scope. Prefer one assignment unless the work is independent.",
+        "Cite every spec design-decision question key on each dependent assignment via decision_dependencies.",
+    ];
+    if config.max_depth > 1 {
+        requirements.push(
+            "Internal planning nodes may delegate to recursive child_assignments up to max_depth; internal fragment_ids must equal the union of descendant leaf fragment_ids.",
+        );
+    }
     serde_json::json!({
         "operation": "propose",
         "response_schema": {
@@ -1924,7 +1951,7 @@ fn self_explore_payload(
                 "semantic_symbols": [],
                 "semantic_modules": [],
                 "decision_dependencies": ["question.key"],
-                "child_assignments": []
+                "child_assignments": child_schema
             }]
         },
         "needs_owner_response_schema": {
@@ -1939,20 +1966,7 @@ fn self_explore_payload(
             "max_depth": config.max_depth,
             "depth_semantics": "root assignments are depth 1; direct children are depth 2"
         },
-        "requirements": [
-            "Read the repository in the working directory to find the files each fragment really needs. Do not edit anything.",
-            "Reply with only the JSON object: no prose and no code fence.",
-            "Reply in response_schema, or in needs_owner_response_schema when the goal has materially different interpretations or needs a choice that only the owner can make. Never guess such a choice and never combine the two forms.",
-            "Read the repository before you ask. Do not ask about anything that the repository, the goal or a reasonable default answers.",
-            "needs_owner has exactly one single-line question of at most 512 bytes, an optional single-line reason of at most 512 bytes, and at most 5 different options of at most 256 bytes each.",
-            "Use only supplied fragment ids. Leave semantic_symbols and semantic_modules empty.",
-            "assigned_paths lists existing files to edit. new_files lists files to create; each must not exist yet and its parent directory must exist.",
-            "Every assignment must own at least one file. List exact files, never directories or patterns, and no file that needs no change.",
-            "When a fragment asks for a test, include the test file in assigned_paths or new_files of the same assignment.",
-            "Executable leaves must cover every supplied fragment exactly once.",
-            "Concurrent assignments must not share any file. Prefer one assignment unless the work is independent.",
-            "Cite every spec design-decision question key on each dependent assignment via decision_dependencies."
-        ],
+        "requirements": requirements,
         "fragments": fragments,
         "design_decisions": design_decisions,
         "repository_summary": {
@@ -2440,15 +2454,15 @@ impl ProviderTreeValidationState {
     }
 }
 
-/// Whether a provider's new-file path has no control or glob character and no
-/// component with surrounding whitespace.
+/// Whether a provider's new-file path has no control or glob character, no
+/// component with surrounding whitespace, and no hidden dot-prefixed component.
 fn is_plain_new_file_name(target: &str) -> bool {
     !target
         .chars()
         .any(|ch| ch.is_control() || matches!(ch, '*' | '?' | '[' | ']'))
         && target
             .split('/')
-            .all(|component| component.trim() == component)
+            .all(|component| component.trim() == component && !component.starts_with('.'))
 }
 
 /// A comparison key that is equal for paths that differ only in letter case or
@@ -2521,7 +2535,7 @@ fn validated_provider_proposal(
     let mut state = ProviderTreeValidationState::new();
     let mut normalized_roots = Vec::with_capacity(provider_plan.assignments.len());
     for (root_index, root) in provider_plan.assignments.into_iter().enumerate() {
-        let (normalized, _) = normalize_provider_assignment_tree(
+        let (normalized, _, _) = normalize_provider_assignment_tree(
             root,
             1,
             vec![root_index],
@@ -2579,7 +2593,11 @@ fn normalize_provider_assignment_tree(
     config: &ProviderPlanningConfig,
     operation: &str,
     state: &mut ProviderTreeValidationState,
-) -> Result<(ProviderTaskAssignmentTree, BTreeSet<String>)> {
+) -> Result<(
+    ProviderTaskAssignmentTree,
+    BTreeSet<String>,
+    BTreeSet<PathBuf>,
+)> {
     if depth > config.max_depth {
         anyhow::bail!(
             "{operation} assignment tree reaches depth {depth} but max_depth is {} (roots are depth 1)",
@@ -2669,11 +2687,10 @@ fn normalize_provider_assignment_tree(
                 )
             })
             .and_then(|target| Some((portable_path_key(&target)?, target)))
-            // A planner never adds private agent context.
+            // A planner never adds hidden config, secret, workflow, or private agent files.
             .filter(|(key, _)| {
-                !key.split('/').any(|component| {
-                    matches!(component, ".agent" | ".agents" | ".git" | ".mars" | ".maco")
-                })
+                !key.split('/')
+                    .any(|component| component.starts_with('.'))
             })
             .with_context(|| {
                 format!(
@@ -2764,7 +2781,7 @@ fn normalize_provider_assignment_tree(
 
     let is_leaf = node.child_assignments.is_empty();
     let mut normalized_children = Vec::with_capacity(node.child_assignments.len());
-    let descendant_fragment_ids = if is_leaf {
+    let (descendant_fragment_ids, descendant_leaf_new_files) = if is_leaf {
         for fragment_id in &fragment_ids {
             if !state.leaf_fragment_ids.insert(fragment_id.clone()) {
                 anyhow::bail!(
@@ -2773,25 +2790,40 @@ fn normalize_provider_assignment_tree(
             }
         }
         state.leaf_assignments.push(assignment.clone());
-        fragment_ids.clone()
+        (fragment_ids.clone(), new_files.clone())
     } else {
         let mut descendants = BTreeSet::new();
+        let mut leaf_new_files = BTreeSet::new();
         for (child_index, child) in node.child_assignments.into_iter().enumerate() {
             let mut child_lineage = lineage.clone();
             child_lineage.push(child_index);
-            let (normalized_child, child_fragments) = normalize_provider_assignment_tree(
-                child,
-                depth.saturating_add(1),
-                child_lineage,
-                allowed_fragment_ids,
-                new_file_scope,
-                file_set,
-                semantic_inventory,
-                config,
-                operation,
-                state,
-            )?;
+            let (normalized_child, child_fragments, child_leaf_new_files) =
+                normalize_provider_assignment_tree(
+                    child,
+                    depth.saturating_add(1),
+                    child_lineage,
+                    allowed_fragment_ids,
+                    new_file_scope,
+                    file_set,
+                    semantic_inventory,
+                    config,
+                    operation,
+                    state,
+                )?;
+            for child_path in normalized_child.owned_paths() {
+                if !assignment.assigned_paths.iter().any(|parent_path| {
+                    child_path == *parent_path || child_path.starts_with(parent_path)
+                }) {
+                    anyhow::bail!(
+                        "{operation} child assignment '{}' owns path '{}' outside parent '{}' scope",
+                        normalized_child.id,
+                        child_path.display(),
+                        id
+                    );
+                }
+            }
             descendants.extend(child_fragments);
+            leaf_new_files.extend(child_leaf_new_files);
             normalized_children.push(normalized_child);
         }
         if fragment_ids != descendants {
@@ -2799,7 +2831,16 @@ fn normalize_provider_assignment_tree(
                 "{operation} internal assignment '{id}' fragment_ids must exactly match its descendant executable leaves"
             );
         }
-        descendants
+        if let Some(orphan) = new_files
+            .iter()
+            .find(|path| !leaf_new_files.contains(*path))
+        {
+            anyhow::bail!(
+                "{operation} internal assignment '{id}' declares new_file '{}' that no descendant executable leaf creates",
+                orphan.display()
+            );
+        }
+        (descendants, leaf_new_files)
     };
 
     Ok((
@@ -2815,6 +2856,7 @@ fn normalize_provider_assignment_tree(
             child_assignments: normalized_children,
         },
         descendant_fragment_ids,
+        descendant_leaf_new_files,
     ))
 }
 
@@ -10665,5 +10707,253 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
         assert!(proposal.assignments.iter().any(|assignment| assignment
             .assigned_paths
             .contains(&PathBuf::from("src/helpers.rs"))));
+    }
+
+    #[test]
+    fn greenfield_self_explore_lowers_new_files_only_leaves_and_rejects_unsafe_or_overlapping_targets(
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+        git2::Repository::init(repo).expect("init empty repo");
+        fs::create_dir_all(repo.join("src")).expect("create src");
+        fs::create_dir_all(repo.join("tests")).expect("create tests");
+        fs::create_dir_all(repo.join(".agents")).expect("create .agents");
+        fs::create_dir_all(repo.join(".github/workflows")).expect("create .github/workflows");
+        fs::create_dir_all(repo.join(".claude")).expect("create .claude");
+
+        let config = ProviderPlanningConfig::new("greenfield", "planner-model")
+            .with_max_child_assignments(8)
+            .with_max_depth(2)
+            .with_inventory_mode(ProviderInventoryMode::SelfExplore);
+        let spec =
+            "- Build core calculator in src/calc.py.\n- Add unit tests in tests/test_calc.py.";
+
+        // Valid greenfield plan on an empty repo: zero pre-existing assigned_paths,
+        // both explicit empty assigned_paths and omitted assigned_paths work cleanly.
+        let valid_reply = serde_json::json!({
+            "assignments": [{
+                "id": "root-greenfield",
+                "task": "Coordinate greenfield calculator and tests.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": [],
+                "new_files": ["src/calc.py", "tests/test_calc.py"],
+                "child_assignments": [
+                    {
+                        "id": "leaf-calc",
+                        "task": "Implement src/calc.py.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": [],
+                        "new_files": ["src/calc.py"]
+                    },
+                    {
+                        "id": "leaf-tests",
+                        "task": "Add tests/test_calc.py.",
+                        "fragment_ids": ["fragment-002"],
+                        "new_files": ["tests/test_calc.py"]
+                    }
+                ]
+            }]
+        });
+        let mut provider = FakeProvider::new("fake-planner", "planner-model");
+        provider
+            .push_json_response("greenfield-proposal", &valid_reply)
+            .expect("script valid greenfield reply");
+        let session = with_index_inventory_for_test(|| {
+            propose_task_decomposition_with_provider(repo, "", spec, &mut provider, &config)
+        })
+        .expect("greenfield new_files-only plan should succeed");
+        assert_eq!(session.proposal().assignments.len(), 2);
+        assert_eq!(
+            session.proposal().assignments[0].assigned_paths,
+            vec![PathBuf::from("src/calc.py")]
+        );
+        assert_eq!(
+            session.proposal().assignments[1].assigned_paths,
+            vec![PathBuf::from("tests/test_calc.py")]
+        );
+        assert_eq!(session.provider_assignment_tree().len(), 1);
+        assert_eq!(
+            session.provider_assignment_tree()[0].child_assignments[0].new_files,
+            vec![PathBuf::from("src/calc.py")]
+        );
+        assert_eq!(
+            session.provider_assignment_tree()[0].child_assignments[1].new_files,
+            vec![PathBuf::from("tests/test_calc.py")]
+        );
+
+        // Zero-file assignment (neither assigned_paths nor new_files) must fail closed.
+        let zero_file_reply = serde_json::json!({
+            "assignments": [{
+                "id": "empty-leaf",
+                "task": "Do nothing.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": [],
+                "new_files": []
+            }]
+        });
+        let mut provider = FakeProvider::new("fake-planner", "planner-model");
+        provider
+            .push_json_response("greenfield-proposal", &zero_file_reply)
+            .expect("script zero-file reply");
+        assert!(with_index_inventory_for_test(|| {
+            propose_task_decomposition_with_provider(repo, "", spec, &mut provider, &config)
+        })
+        .is_err());
+
+        // Traversal, hidden dot-prefixed components (.env, .github/workflows/ci.yml,
+        // .claude/settings.json, .git/.mars/.agents), and empty paths must fail closed.
+        for bad_target in [
+            "../escape.py",
+            "src/../escape.py",
+            ".env",
+            "src/.env",
+            ".github/workflows/ci.yml",
+            ".claude/settings.json",
+            ".git/hooks/pre-commit",
+            ".mars/state.json",
+            ".agents/secret.md",
+            "",
+        ] {
+            let bad_reply = serde_json::json!({
+                "assignments": [{
+                    "id": "bad-leaf",
+                    "task": "Write unsafe target.",
+                    "fragment_ids": ["fragment-001", "fragment-002"],
+                    "assigned_paths": [],
+                    "new_files": [bad_target]
+                }]
+            });
+            let mut provider = FakeProvider::new("fake-planner", "planner-model");
+            provider
+                .push_json_response("greenfield-proposal", &bad_reply)
+                .expect("script bad target");
+            assert!(
+                with_index_inventory_for_test(|| {
+                    propose_task_decomposition_with_provider(repo, "", spec, &mut provider, &config)
+                })
+                .is_err(),
+                "unexpectedly accepted unsafe greenfield new_file '{bad_target}'"
+            );
+        }
+
+        // Overlapping sibling new_files (exact and case-folded) must fail closed.
+        for (left_file, right_file) in [
+            ("src/shared.py", "src/shared.py"),
+            ("src/shared.py", "src/SHARED.py"),
+        ] {
+            let overlap_reply = serde_json::json!({
+                "assignments": [
+                    {
+                        "id": "left",
+                        "task": "Create left file.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": [],
+                        "new_files": [left_file]
+                    },
+                    {
+                        "id": "right",
+                        "task": "Create overlapping right file.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": [],
+                        "new_files": [right_file]
+                    }
+                ]
+            });
+            let mut provider = FakeProvider::new("fake-planner", "planner-model");
+            provider
+                .push_json_response("greenfield-proposal", &overlap_reply)
+                .expect("script overlapping siblings");
+            assert!(
+                with_index_inventory_for_test(|| {
+                    propose_task_decomposition_with_provider(
+                        repo,
+                        "",
+                        spec,
+                        &mut provider,
+                        &config,
+                    )
+                })
+                .is_err(),
+                "unexpectedly accepted overlapping sibling new_files '{left_file}' and '{right_file}'"
+            );
+        }
+
+        // Child path outside parent's declared paths must fail closed.
+        let child_outside_parent = serde_json::json!({
+            "assignments": [{
+                "id": "root-greenfield",
+                "task": "Coordinate calculator and tests.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": [],
+                "new_files": ["src/calc.py"],
+                "child_assignments": [
+                    {
+                        "id": "leaf-calc",
+                        "task": "Implement src/calc.py.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": [],
+                        "new_files": ["src/calc.py"]
+                    },
+                    {
+                        "id": "leaf-tests",
+                        "task": "Add tests/test_calc.py.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": [],
+                        "new_files": ["tests/test_calc.py"]
+                    }
+                ]
+            }]
+        });
+        let mut provider = FakeProvider::new("fake-planner", "planner-model");
+        provider
+            .push_json_response("greenfield-proposal", &child_outside_parent)
+            .expect("script child outside parent");
+        let error = with_index_inventory_for_test(|| {
+            propose_task_decomposition_with_provider(repo, "", spec, &mut provider, &config)
+        })
+        .expect_err("child path outside parent scope must fail closed");
+        assert!(
+            format!("{error:#}").contains("outside parent 'root-greenfield' scope"),
+            "{error:#}"
+        );
+
+        // Orphaned parent new_file not owned by any descendant leaf must fail closed.
+        let orphan_parent_new_file = serde_json::json!({
+            "assignments": [{
+                "id": "root-greenfield",
+                "task": "Coordinate calculator and tests.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": [],
+                "new_files": ["src/calc.py", "tests/test_calc.py", "src/orphan.py"],
+                "child_assignments": [
+                    {
+                        "id": "leaf-calc",
+                        "task": "Implement src/calc.py.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": [],
+                        "new_files": ["src/calc.py"]
+                    },
+                    {
+                        "id": "leaf-tests",
+                        "task": "Add tests/test_calc.py.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": [],
+                        "new_files": ["tests/test_calc.py"]
+                    }
+                ]
+            }]
+        });
+        let mut provider = FakeProvider::new("fake-planner", "planner-model");
+        provider
+            .push_json_response("greenfield-proposal", &orphan_parent_new_file)
+            .expect("script orphaned parent new_file");
+        let error = with_index_inventory_for_test(|| {
+            propose_task_decomposition_with_provider(repo, "", spec, &mut provider, &config)
+        })
+        .expect_err("orphaned parent new_file must fail closed");
+        assert!(
+            format!("{error:#}").contains("no descendant executable leaf creates"),
+            "{error:#}"
+        );
     }
 }
