@@ -719,12 +719,6 @@ const GROK_ALWAYS_APPROVE_ARG: &str = "--always-approve";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TypedRuntime {
-    /// Retained wire identity; live admission uses the protocol descriptor.
-    #[serde(rename = "grok-4.6-xhigh")]
-    Grok46Xhigh,
-    /// Retained wire identity; live admission uses the protocol descriptor.
-    #[serde(rename = "grok-4.7-xhigh")]
-    Grok47Xhigh,
     GrokHeadlessStreamingJson,
     GrokAcpStdio,
 }
@@ -732,10 +726,7 @@ pub enum TypedRuntime {
 impl TypedRuntime {
     pub const fn adapter_id(self) -> AdapterId {
         match self {
-            Self::Grok46Xhigh
-            | Self::Grok47Xhigh
-            | Self::GrokHeadlessStreamingJson
-            | Self::GrokAcpStdio => AdapterId::Grok,
+            Self::GrokHeadlessStreamingJson | Self::GrokAcpStdio => AdapterId::Grok,
         }
     }
 
@@ -1368,9 +1359,7 @@ impl RuntimeAdapterConfig {
                     }
                 }
             }
-            TypedRuntime::Grok46Xhigh | TypedRuntime::Grok47Xhigh | TypedRuntime::GrokAcpStdio => {
-                None
-            }
+            TypedRuntime::GrokAcpStdio => None,
         }
     }
 
@@ -1935,15 +1924,17 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn grok_protocol_identity_preserves_legacy_wire_values_without_live_preference_gates(
+    fn grok_protocol_identity_has_no_version_pinned_wire_values_or_live_preference_gates(
     ) -> Result<()> {
-        for (wire, legacy) in [
-            ("grok-4.6-xhigh", TypedRuntime::Grok46Xhigh),
-            ("grok-4.7-xhigh", TypedRuntime::Grok47Xhigh),
+        for retired in ["grok-4.6-xhigh", "grok-4.7-xhigh"] {
+            assert!(serde_json::from_str::<TypedRuntime>(&format!("\"{retired}\"")).is_err());
+        }
+        for runtime in [
+            TypedRuntime::GrokHeadlessStreamingJson,
+            TypedRuntime::GrokAcpStdio,
         ] {
-            let encoded = serde_json::to_string(&legacy)?;
-            assert_eq!(encoded, format!("\"{wire}\""));
-            assert_eq!(serde_json::from_str::<TypedRuntime>(&encoded)?, legacy);
+            let encoded = serde_json::to_string(&runtime)?;
+            assert_eq!(serde_json::from_str::<TypedRuntime>(&encoded)?, runtime);
         }
         for (model, effort) in [
             ("grok-4.7", "high"),

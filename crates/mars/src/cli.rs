@@ -3212,9 +3212,9 @@ fn run_supervise_command(
                 args.runtime_bin.as_deref(),
             )
             .map(Path::to_path_buf);
-            let _grok_acp_qualification = if args.qualify_grok47_acp {
+            let _grok_acp_qualification = if args.qualify_grok_acp {
                 if resume_existing || goal_spec.is_some() || normal_document.is_some() {
-                    bail!("--qualify-grok47-acp requires a fresh explicit supervisor plan");
+                    bail!("--qualify-grok-acp requires a fresh explicit supervisor plan");
                 }
                 if crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(
                     supervise::SupervisorRuntime::Grok,
@@ -3222,7 +3222,7 @@ fn run_supervise_command(
                 .grok_interaction_protocol()
                     != crate::runtime_adapter::GrokInteractionProtocol::AcpStdio
                 {
-                    bail!("--qualify-grok47-acp requires MARS_GROK_INTERACTION_PROTOCOL=acp_stdio");
+                    bail!("--qualify-grok-acp requires MARS_GROK_INTERACTION_PROTOCOL=acp_stdio");
                 }
                 Some(supervise::grok_acp_qualification::bind_operator_run(
                     &resolved_repo,
@@ -4090,15 +4090,15 @@ struct RunSuperviseArgs {
     /// Explicit operator trust file for candidate-only supervised SSH (Linux).
     #[arg(long)]
     ssh_trust: Option<PathBuf>,
-    /// Qualification only: permit one bounded grok-4.7/xhigh ACP Worker under Codex control.
+    /// Qualification only: permit one bounded Grok ACP Worker with explicit model and effort under Codex control.
     /// Recorded in run evidence; does not bypass account, prior, containment or publication gates.
     #[arg(long, requires_all = ["runtime", "run_id"], conflicts_with_all = ["from_goal", "literal_goal", "allow_primary_worktree"])]
-    qualify_grok47_acp: bool,
+    qualify_grok_acp: bool,
     /// Enable one bounded DeepSeek terminal Worker qualification candidate.
     /// Requires archived intent, managed confinement, journals and settled usage.
     /// Target release requires composed-profile and invocation-wide usage proof.
     /// This candidate never promotes `production_qualified`.
-    #[arg(long, requires_all = ["runtime", "run_id"], conflicts_with_all = ["from_goal", "literal_goal", "allow_primary_worktree", "parent_node", "qualify_grok47_acp"])]
+    #[arg(long, requires_all = ["runtime", "run_id"], conflicts_with_all = ["from_goal", "literal_goal", "allow_primary_worktree", "parent_node", "qualify_grok_acp"])]
     qualify_deepseek_headless: bool,
     /// JSON supervisor plan file to run.
     #[arg(
@@ -9741,7 +9741,7 @@ mod cli_integration_tests {
     }
 
     #[test]
-    fn supervise_grok47_acp_qualification_is_explicit_cli_only() {
+    fn supervise_grok_acp_qualification_is_explicit_cli_only() {
         let mut argv = vec![
             "mars",
             "supervise",
@@ -9753,9 +9753,9 @@ mod cli_integration_tests {
             "qualification-01",
         ];
         argv.extend(LAUNCH_RETENTION);
-        assert!(!supervise_run_args(&argv).qualify_grok47_acp);
-        argv.push("--qualify-grok47-acp");
-        assert!(supervise_run_args(&argv).qualify_grok47_acp);
+        assert!(!supervise_run_args(&argv).qualify_grok_acp);
+        argv.push("--qualify-grok-acp");
+        assert!(supervise_run_args(&argv).qualify_grok_acp);
         assert!(!supervise_run_args(&argv).qualify_deepseek_headless);
         argv.push("--qualify-deepseek-headless");
         assert!(Cli::try_parse_from(&argv).is_err());
@@ -9792,7 +9792,7 @@ mod cli_integration_tests {
         for forbidden in [
             vec!["--parent-node", "parent"],
             vec!["--allow-primary-worktree"],
-            vec!["--qualify-grok47-acp"],
+            vec!["--qualify-grok-acp"],
         ] {
             let mut invalid = argv.clone();
             invalid.extend(forbidden);

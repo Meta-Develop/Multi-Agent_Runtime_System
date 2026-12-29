@@ -1002,10 +1002,10 @@ Prerequisites:
 - Unset `MARS_GROK_INTERACTION_PROTOCOL`. Unset, the protocol is
   headless streaming JSON. The only other accepted value is `acp_stdio`.
   Grok 4.7 ACP writable launches are refused with
-  `writable_grok47_acp_qualification_required` until qualified. The operator-only
-  `run --qualify-grok47-acp` exception is restricted to a fresh
+  `writable_grok_acp_qualification_required` until qualified. The operator-only
+  `run --qualify-grok-acp` exception is restricted to a fresh
   Codex-supervised, bounded single-Worker qualification and is recorded in
-  `qualification/grok47-acp.json` under that run's authenticated artifacts.
+  `qualification/grok-acp.json` under that run's authenticated artifacts.
   It grants no account, prior, schema, identity or publication exemption.
   4.6 ACP behavior is unchanged. Follow the
   [4.7 ACP qualification command](qualification/grok47-acp.md) for this exception.
@@ -1678,8 +1678,9 @@ published sources, version/help receipts and candidate selection qualify neither
 ## Troubleshooting
 
 Managed headless Grok writable publication checks exact `end.modelUsage` keys
-against the admitted model using the explicit receipt-backed mappings
-`grok-4.6` / `grok-4.6-build` and `grok-4.7` / `grok-4.7-build`.
+against the admitted model. A key matches when it equals the admitted slug or
+differs from it by exactly one trailing `-build` suffix (for example `<model>` /
+`<model>-build`); no model generation is pinned.
 Missing, ambiguous, malformed or mismatched model identity refuses publication.
 CLI 1.0.60 supplies no served effort. Under the owner's 2026-11-02 policy,
 supported effort rendered into the exact launch uses `effort_basis: requested`;

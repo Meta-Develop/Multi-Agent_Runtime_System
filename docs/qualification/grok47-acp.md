@@ -74,7 +74,7 @@ if timeout --signal=TERM --kill-after=30s 3600 systemd-run --user --scope --quie
   --working-directory="$repo" -- env MARS_GROK_BIN="$MARS_GROK_BIN" \
   MARS_GROK_INTERACTION_PROTOCOL=acp_stdio \
   "$mars" run "$fixture" --runtime codex --repo "$repo" \
-  --run-id "$run_id" --codex-bin codex --qualify-grok47-acp --prior-data "$prior47" \
+  --run-id "$run_id" --codex-bin codex --qualify-grok-acp --prior-data "$prior47" \
   --max-concurrent-children 1 --provider-inflight-limit 1 \
   --machine-global-config "$config" --machine-global-runtime-root-id runtime --json \
   > "$OUT/run.json" 2> "$OUT/run.stderr"; then rc=0; else rc=$?; fi
@@ -86,11 +86,11 @@ printf '%s\n' "$rc" > "$OUT/collect.exit"
 
 The flag is a qualification-only exception, not capability promotion. Without
 it, selecting `acp_stdio` for writable 4.7 yields the typed refusal
-`writable_grok47_acp_qualification_required`. It requires an explicit fresh
+`writable_grok_acp_qualification_required`. It requires an explicit fresh
 plan/run ID and Codex runtime. There is no environment or plan field granting
 the exception, no inherited authority in a Worker process, and no resumption
 of this authority. Before it becomes usable, the parent validates the bounded
-shape and archives `qualification/grok47-acp.json` in the authenticated run
+shape and archives `qualification/grok-acp.json` in the authenticated run
 manifest. Retain that receipt with the frozen plan, prior, selection and
 account evidence. A failed evidence write cannot admit the Worker. Every
 existing gate still applies; 4.6 ACP and 4.7 headless behavior are unchanged.

@@ -526,12 +526,12 @@ and benchmark/snapshot date. An xhigh score cannot stand in for a low score.
 Grok 4.7 ACP writable admission
 stays off pending Linux credential-confined, account-bound managed acceptance
 in Issue #616, returning
-`writable_grok47_acp_qualification_required`. The sole exception is an explicit
-operator `run --qualify-grok47-acp` on a fresh Codex-supervised run:
-one 4.7/xhigh terminal Worker, at most 160,000 hard tokens, a 1,200-second child
+`writable_grok_acp_qualification_required`. The sole exception is an explicit
+operator `run --qualify-grok-acp` on a fresh Codex-supervised run:
+one terminal Worker with an explicit model and canonical effort from the plan, at most 160,000 hard tokens, a 1,200-second child
 timeout, and zero retries or gate corrections. The exception is process-local,
 bound to the repository/run/assignment, and becomes usable only after writing
-`qualification/grok47-acp.json` into authenticated run evidence. Plans, Worker
+`qualification/grok-acp.json` into authenticated run evidence. Plans, Worker
 text and environment variables cannot grant it; resumption cannot restore it.
 All existing selection, account, identity, schema, confinement and publication
 gates still apply. This does not change 4.6 ACP admission or qualify production
