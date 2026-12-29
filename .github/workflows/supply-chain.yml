@@ -2,6 +2,7 @@ name: Supply-chain policy
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
     tags: ['**']
@@ -31,14 +32,21 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
 
+      - name: Classify changed paths
+        id: scope
+        run: python3 -I -B .github/scripts/ci_change_scope.py
+
       - name: Install Linux native build dependencies for headless CAM
+        if: steps.scope.outputs.run_supply_chain != 'false'
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libdbus-1-dev
 
       - name: Install repository Rust toolchain
+        if: steps.scope.outputs.run_supply_chain != 'false'
         run: |
           rustup toolchain install
           rustc --version --verbose
@@ -46,18 +54,23 @@ jobs:
           cargo clippy --version
 
       - name: Verify Cargo.lock is current
+        if: steps.scope.outputs.run_supply_chain != 'false'
         run: cargo metadata --locked --format-version 1 > /dev/null
 
       - name: Require encrypted keyring sessions and no global advisory exceptions
+        if: steps.scope.outputs.run_supply_chain != 'false'
         run: python3 scripts/ci/check_keyring_crypto.py
 
       - name: Validate version-exact desktop advisory exceptions
+        if: steps.scope.outputs.run_supply_chain != 'false'
         run: python3 scripts/ci/check_desktop_supply_chain.py --check-only
 
       - name: Verify the locked release package
+        if: steps.scope.outputs.run_supply_chain != 'false'
         run: cargo package --locked --workspace --no-default-features
 
       - name: Install pinned supply-chain tools
+        if: steps.scope.outputs.run_supply_chain != 'false'
         run: |
           eval "$(
             python3 - <<'PY'
@@ -90,10 +103,13 @@ jobs:
           cargo deny --version
 
       - name: Check RustSec advisories
+        if: steps.scope.outputs.run_supply_chain != 'false'
         run: cargo audit --deny warnings
 
       - name: Enforce dependency policy
+        if: steps.scope.outputs.run_supply_chain != 'false'
         run: cargo deny --locked check -D warnings advisories bans licenses sources
 
       - name: Audit desktop lockfile and enforce desktop dependency policy
+        if: steps.scope.outputs.run_supply_chain != 'false'
         run: python3 scripts/ci/check_desktop_supply_chain.py

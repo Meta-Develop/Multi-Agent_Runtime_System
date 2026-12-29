@@ -8,6 +8,7 @@ from dataclasses import dataclass
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MANIFEST = ROOT / "crates" / "mars" / "Cargo.toml"
 WORKFLOW = ROOT / ".github" / "workflows" / "issue-118-msrv.yml"
+MSRV_CONDITION = "steps.scope.outputs.run_msrv != 'false'"
 
 
 class ContractError(AssertionError):
@@ -67,6 +68,12 @@ def reject_mapping_entry(
 ) -> None:
     if mapping_matches(lines, key, indent):
         raise ContractError(f"{scope} must not have an active {key!r} field")
+
+
+def require_msrv_condition(step: list[ActiveLine], description: str) -> None:
+    condition, _ = mapping_entry(step, "if", 8)
+    if condition != MSRV_CONDITION:
+        raise ContractError(f"{description} must run unless the scope explicitly opts out")
 
 
 def step_blocks(lines: list[ActiveLine], indent: int) -> list[list[ActiveLine]]:
@@ -181,7 +188,7 @@ def validate_msrv_workflow(source: str, manifest_version: str) -> None:
             resolver_steps.append(step)
     if len(resolver_steps) != 1:
         raise ContractError("the active msrv job must contain one id: msrv step")
-    reject_mapping_entry(resolver_steps[0], "if", 8, "the resolver step")
+    require_msrv_condition(resolver_steps[0], "the resolver step")
     reject_mapping_entry(
         resolver_steps[0],
         "continue-on-error",
@@ -211,7 +218,7 @@ def validate_msrv_workflow(source: str, manifest_version: str) -> None:
         raise ContractError(
             "the active msrv job must bind one check step to the resolver output"
         )
-    reject_mapping_entry(check_steps[0], "if", 8, "the MSRV check step")
+    require_msrv_condition(check_steps[0], "the MSRV check step")
     reject_mapping_entry(
         check_steps[0],
         "continue-on-error",
@@ -330,12 +337,12 @@ jobs:
     def test_masked_critical_steps_are_rejected(self) -> None:
         source = WORKFLOW.read_text(encoding="utf-8")
         disabled_resolver = source.replace(
-            "        id: msrv\n",
+            f"        id: msrv\n        if: {MSRV_CONDITION}\n",
             "        id: msrv\n        if: ${{ false }}\n",
             1,
         )
         self.assertNotEqual(disabled_resolver, source)
-        with self.assertRaisesRegex(ContractError, "resolver step.*'if'"):
+        with self.assertRaisesRegex(ContractError, "resolver step must run"):
             validate_msrv_workflow(disabled_resolver, "1.89")
 
         tolerated_failure = source.replace(

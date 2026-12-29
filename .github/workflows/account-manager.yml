@@ -2,6 +2,7 @@ name: Account Manager CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
     tags: ['**']
@@ -20,7 +21,7 @@ permissions:
 
 concurrency:
   group: account-manager-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -33,8 +34,29 @@ defaults:
     working-directory: apps/desktop
 
 jobs:
+  changes:
+    name: Classify Account Manager CI changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_account_manager_frontend: ${{ steps.scope.outputs.run_account_manager_frontend }}
+      run_account_manager_rust: ${{ steps.scope.outputs.run_account_manager_rust }}
+      account_manager_full_mode: ${{ steps.scope.outputs.full_mode }}
+    steps:
+      - name: Check out repository with the PR merge parent
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Classify changed paths
+        id: scope
+        working-directory: .
+        run: python3 -I -B .github/scripts/ci_change_scope.py
+
   desktop-lock:
     name: Desktop lockfile
+    needs: changes
+    if: needs.changes.outputs.run_account_manager_rust != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -57,6 +79,8 @@ jobs:
 
   frontend:
     name: Account manager frontend
+    needs: changes
+    if: needs.changes.outputs.run_account_manager_frontend != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -80,12 +104,15 @@ jobs:
 
   rust:
     name: Account manager ${{ matrix.mode }} (${{ matrix.os }})
-    needs: desktop-lock
+    needs: [changes, desktop-lock]
+    if: needs.changes.outputs.run_account_manager_rust != 'false'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: >-
+          ${{ fromJSON(needs.changes.outputs.account_manager_full_mode == 'false' &&
+          '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]') }}
         mode: [desktop, headless]
     defaults:
       run:
@@ -677,22 +704,39 @@ jobs:
     name: Required account manager CI gate
     runs-on: ubuntu-latest
     needs:
+      - changes
       - desktop-lock
       - frontend
       - rust
     if: always()
     timeout-minutes: 5
     steps:
-      - name: Require lockfile, frontend, and all core and desktop matrix jobs
+      - name: Require all selected Account Manager CI jobs
+        shell: bash
         working-directory: .
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          ACCOUNT_MANAGER_FULL_MODE: ${{ needs.changes.outputs.account_manager_full_mode }}
+          RUN_ACCOUNT_MANAGER_FRONTEND: ${{ needs.changes.outputs.run_account_manager_frontend }}
+          RUN_ACCOUNT_MANAGER_RUST: ${{ needs.changes.outputs.run_account_manager_rust }}
           LOCK_RESULT: ${{ needs.desktop-lock.result }}
           FRONTEND_RESULT: ${{ needs.frontend.result }}
           RUST_RESULT: ${{ needs.rust.result }}
         run: |
-          if [[ "${LOCK_RESULT}" != "success" || "${FRONTEND_RESULT}" != "success" || "${RUST_RESULT}" != "success" ]]; then
-            echo "desktop-lock result: ${LOCK_RESULT}"
-            echo "frontend result: ${FRONTEND_RESULT}"
-            echo "account-manager rust matrix result: ${RUST_RESULT}"
+          printf 'changes=%s account_manager_full_mode=%s\n' "$CHANGES_RESULT" "$ACCOUNT_MANAGER_FULL_MODE"
+          if [[ "$CHANGES_RESULT" != success ||
+                ( "$ACCOUNT_MANAGER_FULL_MODE" != true && "$ACCOUNT_MANAGER_FULL_MODE" != false ) ]]; then
             exit 1
           fi
+
+          printf 'run_account_manager_frontend=%s frontend=%s\n' "$RUN_ACCOUNT_MANAGER_FRONTEND" "$FRONTEND_RESULT"
+          case "$RUN_ACCOUNT_MANAGER_FRONTEND:$FRONTEND_RESULT" in
+            true:success|false:skipped) ;;
+            *) exit 1 ;;
+          esac
+
+          printf 'run_account_manager_rust=%s desktop-lock=%s rust=%s\n' "$RUN_ACCOUNT_MANAGER_RUST" "$LOCK_RESULT" "$RUST_RESULT"
+          case "$RUN_ACCOUNT_MANAGER_RUST:$LOCK_RESULT:$RUST_RESULT" in
+            true:success:success|false:skipped:skipped) ;;
+            *) exit 1 ;;
+          esac
