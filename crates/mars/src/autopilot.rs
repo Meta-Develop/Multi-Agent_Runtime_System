@@ -2095,7 +2095,7 @@ fn run_autopilot_with_profile_retention_and_dispatch(
         None => (PathBuf::from("codex-not-executed"), SupervisorRuntime::Fake),
     };
     debug_assert_eq!(runtime, selected_supervisor_runtime);
-    let mut attempt = AutopilotAttemptSummary {
+    let attempt = AutopilotAttemptSummary {
         attempt: 1,
         supervisor_run_id: supervisor_run_id.as_str().to_string(),
         agent_id,
@@ -2283,150 +2283,221 @@ fn run_autopilot_with_profile_retention_and_dispatch(
     if let Some(refusal) = follow_up_profile_refusal.take() {
         profile_binding = refusal;
     }
-    let cascade = match supervisor_result {
-        Ok(cascade) => cascade,
-        Err(error) => {
-            let cancellation_was_observed = cancellation_observed.load(Ordering::SeqCst);
-            let source_dispatch_started = source_dispatch_started.load(Ordering::SeqCst);
-            let cancellation_cleanup_completed = if cancellation_was_observed
-                && !source_dispatch_started
-            {
-                cancelled_pre_dispatch_cleanup_completed(&repo, command_primary_worktree_untouched)
-                    .unwrap_or_default()
-            } else {
-                false
-            };
-            let profile_refused_before_source_dispatch =
-                !source_dispatch_started && !profile_binding.permits_dispatch();
-            let admission_refused_before_source_dispatch = !source_dispatch_started
-                && before_dispatch_denial.as_ref().is_some_and(|denial| {
-                    matches!(denial.reason, GateDenialReason::BudgetAdmission { .. })
-                });
-            let taxonomy_refused_before_source_dispatch =
-                !source_dispatch_started && taxonomy_gate_id.is_some();
-            let source_base_refused_before_source_dispatch = !source_dispatch_started
-                && before_dispatch_denial
-                    .as_ref()
-                    .is_some_and(source_head_execution_base_denial);
-            let taxonomy_refusal_next_action = taxonomy_gate_id.as_deref().map(|gate_id| {
-                format!(
-                    "the mutation taxonomy requires gate `{gate_id}`; the named gate, including taxonomy review for `taxonomy-review-required`, is required before retrying; no supervisor or generated follow-up dispatch occurred"
-                )
-            });
-            let generated_follow_up_dispatch_performed = if !source_dispatch_started {
-                false
-            } else {
-                let evidence =
-                    match supervise::generated_follow_up_dispatch_evidence_after_cascade_error(
-                        &repo,
-                        &error_evidence_source_plan_sha256,
-                        &error_evidence_source_run_id,
-                        &options.run_id,
-                    ) {
-                        Ok(evidence) => evidence,
-                        Err(evidence_error) => {
-                            return Err(error.context(format!(
-                            "generated follow-up dispatch is not_process_observable after the cascade error ({evidence_error:#}); refusing to finalize a false execution claim"
-                        )));
-                        }
-                    };
-                match evidence {
-                    supervise::GeneratedFollowUpDispatchEvidence::NoDurableDispatchStart => false,
-                    supervise::GeneratedFollowUpDispatchEvidence::DurableDispatchStart {
-                        observation: RoleUsageObservation::SupervisorAggregate,
-                    } => true,
-                    supervise::GeneratedFollowUpDispatchEvidence::DurableDispatchStart {
-                        observation: RoleUsageObservation::NotProcessObservable,
-                    } => {
-                        return Err(error.context(
-                            "generated follow-up dispatch is not_process_observable after a durable dispatch marker; refusing to finalize a false execution claim",
-                        ));
-                    }
-                    supervise::GeneratedFollowUpDispatchEvidence::DurableDispatchStart {
-                        observation,
-                    } => {
-                        return Err(error.context(format!(
-                            "generated follow-up dispatch has {observation:?} evidence after a durable dispatch marker; refusing to finalize a false execution claim"
-                        )));
-                    }
-                }
-            };
-            profile_binding.mark_execution_incomparable(
-                "not_process_observable: supervisor dispatch returned no final report, so its resolved model selections cannot be verified",
-            );
-            attempt.supervisor_status = "failed".to_string();
-            write_failed_report(
-                &mut artifact_writer,
-                "supervisor-report.json",
-                "supervisor_entry_failed",
-                &sanitize_text(&repo, &format!("{error:#}")),
-            )?;
-            write_skipped_report(
-                &mut artifact_writer,
-                "pr-report.json",
-                "manual_integration_only",
-            )?;
-            write_skipped_report(
-                &mut artifact_writer,
-                "review-report.json",
-                "manual_integration_only",
-            )?;
-            let report = final_report(FinalReportInput {
-                run_id: &options.run_id,
-                status: if cancellation_cleanup_completed {
-                    AutopilotRunStatus::Cancelled
-                } else if taxonomy_refused_before_source_dispatch
-                    || admission_refused_before_source_dispatch
-                    || source_base_refused_before_source_dispatch
-                {
-                    AutopilotRunStatus::Refused
-                } else {
-                    AutopilotRunStatus::Failed
-                },
-                attempt_count: usize::from(source_dispatch_started),
-                max_repair_attempts: plan.max_repair_attempts,
-                artifacts,
-                plan: plan_summary(&plan),
-                profile_binding: profile_binding.clone(),
-                safety: pre_dispatch_safety,
-                authority_plan: Some(authority_plan.clone()),
-                validation: skipped_autopilot_validation(),
-                pr: None,
-                review: None,
-                attempts: if source_dispatch_started {
-                    vec![attempt]
-                } else {
-                    Vec::new()
-                },
-                supervisor: None,
-                gate_denials: before_dispatch_denial.clone().into_iter().collect(),
-                primary_worktree_untouched: command_primary_worktree_untouched,
-                next_action: if cancellation_was_observed && source_dispatch_started {
-                    "caller cancellation was requested after supervisor dispatch, but terminal cleanup or finalization returned an error; inspect the supervisor checkpoint, claims, worktrees, and process evidence before retrying"
-                } else if cancellation_cleanup_completed {
-                    "caller cancellation was observed before supervisor dispatch; start a new run only if the work is still required"
-                } else if cancellation_was_observed {
-                    "caller cancellation was observed before supervisor dispatch, but pending-worktree or primary-integrity cleanup evidence is incomplete; reconcile durable worktree operations before retrying"
-                } else if let Some(next_action) = taxonomy_refusal_next_action.as_deref() {
-                    next_action
-                } else if admission_refused_before_source_dispatch {
-                    "review the configured child-dispatch maximum and start a new run with an adequate bound; no supervisor dispatch was attempted"
-                } else if source_base_refused_before_source_dispatch {
-                    "source_head_not_execution_base: the authenticated PR head was unavailable as the supervised execution base; no model dispatch or publication was attempted"
-                } else if profile_refused_before_source_dispatch {
-                    "correct the requested/effective profile mismatch; no supervisor, publication, merge, or follow-up dispatch was attempted"
-                } else if generated_follow_up_dispatch_performed {
-                    "inspect the authenticated generated follow-up queue and subordinate checkpoint: a generated child dispatch started before the cascade failure; no publication or merge was performed"
-                } else {
-                    "inspect the supervisor entry failure; no publication, merge, or follow-up dispatch was attempted"
-                },
-                auto_merge_requested: plan.auto_merge,
-                generated_follow_up_dispatch_performed,
-            });
-            finalize_autopilot_run_artifacts(artifact_writer, &report, false)?;
-            return Ok(report);
+    match supervisor_result {
+        Err(error) => finalize_autopilot_cascade_error(
+            error,
+            &repo,
+            &options.run_id,
+            &plan,
+            artifacts,
+            artifact_writer,
+            profile_binding,
+            pre_dispatch_safety,
+            authority_plan,
+            attempt,
+            before_dispatch_denial,
+            taxonomy_gate_id,
+            cancellation_observed.load(Ordering::SeqCst),
+            source_dispatch_started.load(Ordering::SeqCst),
+            command_primary_worktree_untouched,
+            &error_evidence_source_plan_sha256,
+            &error_evidence_source_run_id,
+        ),
+        Ok(cascade) => finalize_autopilot_cascade_success(
+            Box::new(cascade),
+            &repo,
+            &options.run_id,
+            runtime,
+            &plan,
+            artifacts,
+            artifact_writer,
+            profile_binding,
+            pre_dispatch_safety,
+            authority_plan,
+            attempt,
+            before_dispatch_denial,
+            taxonomy_gate_id,
+            cancellation_observed.load(Ordering::SeqCst),
+            command_primary_worktree_untouched,
+        ),
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finalize_autopilot_cascade_error(
+    error: anyhow::Error,
+    repo: &Path,
+    run_id: &RunId,
+    plan: &AutopilotPlan,
+    artifacts: AutopilotArtifactPaths,
+    mut artifact_writer: ArtifactRunWriter,
+    mut profile_binding: AutopilotProfileBindingReport,
+    pre_dispatch_safety: AutopilotSafetyReport,
+    authority_plan: AutopilotAuthorityPlan,
+    mut attempt: AutopilotAttemptSummary,
+    before_dispatch_denial: Option<GateDenial>,
+    taxonomy_gate_id: Option<String>,
+    cancellation_was_observed: bool,
+    source_dispatch_started: bool,
+    command_primary_worktree_untouched: bool,
+    error_evidence_source_plan_sha256: &str,
+    error_evidence_source_run_id: &RunId,
+) -> Result<AutopilotFinalReport> {
+    let cancellation_cleanup_completed = if cancellation_was_observed && !source_dispatch_started {
+        cancelled_pre_dispatch_cleanup_completed(repo, command_primary_worktree_untouched)
+            .unwrap_or_default()
+    } else {
+        false
+    };
+    let profile_refused_before_source_dispatch =
+        !source_dispatch_started && !profile_binding.permits_dispatch();
+    let admission_refused_before_source_dispatch = !source_dispatch_started
+        && before_dispatch_denial.as_ref().is_some_and(|denial| {
+            matches!(denial.reason, GateDenialReason::BudgetAdmission { .. })
+        });
+    let taxonomy_refused_before_source_dispatch =
+        !source_dispatch_started && taxonomy_gate_id.is_some();
+    let source_base_refused_before_source_dispatch = !source_dispatch_started
+        && before_dispatch_denial
+            .as_ref()
+            .is_some_and(source_head_execution_base_denial);
+    let taxonomy_refusal_next_action = taxonomy_gate_id.as_deref().map(|gate_id| {
+        format!(
+            "the mutation taxonomy requires gate `{gate_id}`; the named gate, including taxonomy review for `taxonomy-review-required`, is required before retrying; no supervisor or generated follow-up dispatch occurred"
+        )
+    });
+    let generated_follow_up_dispatch_performed = if !source_dispatch_started {
+        false
+    } else {
+        let evidence = match supervise::generated_follow_up_dispatch_evidence_after_cascade_error(
+            repo,
+            error_evidence_source_plan_sha256,
+            error_evidence_source_run_id,
+            run_id,
+        ) {
+            Ok(evidence) => evidence,
+            Err(evidence_error) => {
+                return Err(error.context(format!(
+                    "generated follow-up dispatch is not_process_observable after the cascade error ({evidence_error:#}); refusing to finalize a false execution claim"
+                )));
+            }
+        };
+        match evidence {
+            supervise::GeneratedFollowUpDispatchEvidence::NoDurableDispatchStart => false,
+            supervise::GeneratedFollowUpDispatchEvidence::DurableDispatchStart {
+                observation: RoleUsageObservation::SupervisorAggregate,
+            } => true,
+            supervise::GeneratedFollowUpDispatchEvidence::DurableDispatchStart {
+                observation: RoleUsageObservation::NotProcessObservable,
+            } => {
+                return Err(error.context(
+                    "generated follow-up dispatch is not_process_observable after a durable dispatch marker; refusing to finalize a false execution claim",
+                ));
+            }
+            supervise::GeneratedFollowUpDispatchEvidence::DurableDispatchStart { observation } => {
+                return Err(error.context(format!(
+                    "generated follow-up dispatch has {observation:?} evidence after a durable dispatch marker; refusing to finalize a false execution claim"
+                )));
+            }
         }
     };
+    profile_binding.mark_execution_incomparable(
+        "not_process_observable: supervisor dispatch returned no final report, so its resolved model selections cannot be verified",
+    );
+    attempt.supervisor_status = "failed".to_string();
+    write_failed_report(
+        &mut artifact_writer,
+        "supervisor-report.json",
+        "supervisor_entry_failed",
+        &sanitize_text(repo, &format!("{error:#}")),
+    )?;
+    write_skipped_report(
+        &mut artifact_writer,
+        "pr-report.json",
+        "manual_integration_only",
+    )?;
+    write_skipped_report(
+        &mut artifact_writer,
+        "review-report.json",
+        "manual_integration_only",
+    )?;
+    let report = final_report(FinalReportInput {
+        run_id,
+        status: if cancellation_cleanup_completed {
+            AutopilotRunStatus::Cancelled
+        } else if taxonomy_refused_before_source_dispatch
+            || admission_refused_before_source_dispatch
+            || source_base_refused_before_source_dispatch
+        {
+            AutopilotRunStatus::Refused
+        } else {
+            AutopilotRunStatus::Failed
+        },
+        attempt_count: usize::from(source_dispatch_started),
+        max_repair_attempts: plan.max_repair_attempts,
+        artifacts,
+        plan: plan_summary(plan),
+        profile_binding,
+        safety: pre_dispatch_safety,
+        authority_plan: Some(authority_plan),
+        validation: skipped_autopilot_validation(),
+        pr: None,
+        review: None,
+        attempts: if source_dispatch_started {
+            vec![attempt]
+        } else {
+            Vec::new()
+        },
+        supervisor: None,
+        gate_denials: before_dispatch_denial.into_iter().collect(),
+        primary_worktree_untouched: command_primary_worktree_untouched,
+        next_action: if cancellation_was_observed && source_dispatch_started {
+            "caller cancellation was requested after supervisor dispatch, but terminal cleanup or finalization returned an error; inspect the supervisor checkpoint, claims, worktrees, and process evidence before retrying"
+        } else if cancellation_cleanup_completed {
+            "caller cancellation was observed before supervisor dispatch; start a new run only if the work is still required"
+        } else if cancellation_was_observed {
+            "caller cancellation was observed before supervisor dispatch, but pending-worktree or primary-integrity cleanup evidence is incomplete; reconcile durable worktree operations before retrying"
+        } else if let Some(next_action) = taxonomy_refusal_next_action.as_deref() {
+            next_action
+        } else if admission_refused_before_source_dispatch {
+            "review the configured child-dispatch maximum and start a new run with an adequate bound; no supervisor dispatch was attempted"
+        } else if source_base_refused_before_source_dispatch {
+            "source_head_not_execution_base: the authenticated PR head was unavailable as the supervised execution base; no model dispatch or publication was attempted"
+        } else if profile_refused_before_source_dispatch {
+            "correct the requested/effective profile mismatch; no supervisor, publication, merge, or follow-up dispatch was attempted"
+        } else if generated_follow_up_dispatch_performed {
+            "inspect the authenticated generated follow-up queue and subordinate checkpoint: a generated child dispatch started before the cascade failure; no publication or merge was performed"
+        } else {
+            "inspect the supervisor entry failure; no publication, merge, or follow-up dispatch was attempted"
+        },
+        auto_merge_requested: plan.auto_merge,
+        generated_follow_up_dispatch_performed,
+    });
+    finalize_autopilot_run_artifacts(artifact_writer, &report, false)?;
+    Ok(report)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finalize_autopilot_cascade_success(
+    cascade: Box<supervise::SupervisorCascadeOutcome>,
+    repo: &Path,
+    run_id: &RunId,
+    runtime: SupervisorRuntime,
+    plan: &AutopilotPlan,
+    artifacts: AutopilotArtifactPaths,
+    mut artifact_writer: ArtifactRunWriter,
+    mut profile_binding: AutopilotProfileBindingReport,
+    pre_dispatch_safety: AutopilotSafetyReport,
+    authority_plan: AutopilotAuthorityPlan,
+    mut attempt: AutopilotAttemptSummary,
+    before_dispatch_denial: Option<GateDenial>,
+    taxonomy_gate_id: Option<String>,
+    cancellation_was_observed: bool,
+    command_primary_worktree_untouched: bool,
+) -> Result<AutopilotFinalReport> {
+    let cascade = *cascade;
     let dispatched_subordinate_denials = cascade
         .follow_up_reports
         .iter()
@@ -2439,9 +2510,8 @@ fn run_autopilot_with_profile_retention_and_dispatch(
     let generated_follow_up_dispatch_performed = cascade.generated_follow_up_dispatch_performed();
     let follow_up_cascade_success = cascade.follow_up_cascade_success;
     let follow_up_gate_denials = cascade.follow_up_gate_denials.clone();
-    let cancellation_was_observed = cancellation_observed.load(Ordering::SeqCst);
     let cancellation_cleanup_completed = if cancellation_was_observed {
-        cancelled_cascade_cleanup_completed(&repo, &cascade, command_primary_worktree_untouched)
+        cancelled_cascade_cleanup_completed(repo, &cascade, command_primary_worktree_untouched)
             .unwrap_or_default()
     } else {
         false
@@ -2533,12 +2603,12 @@ fn run_autopilot_with_profile_retention_and_dispatch(
         "inspect the typed supervisor denials and environment failures; autopilot performed no publication, merge, or follow-up dispatch"
     };
     let report = final_report(FinalReportInput {
-        run_id: &options.run_id,
+        run_id,
         status,
         attempt_count: 1,
         max_repair_attempts: plan.max_repair_attempts,
         artifacts,
-        plan: plan_summary(&plan),
+        plan: plan_summary(plan),
         profile_binding,
         safety: pre_dispatch_safety,
         authority_plan: Some(authority_plan),

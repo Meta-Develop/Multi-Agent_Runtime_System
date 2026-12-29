@@ -259,6 +259,8 @@ impl JournalSpec for ManagedSnapshotSpec {
     const MAX_INSTANCE_ID_BYTES: usize = 128;
 }
 
+const MANAGED_SNAPSHOT_MAX_RECORDS: u64 = ManagedSnapshotSpec::MAX_RECORDS as u64;
+
 impl SnapshotSpec for ManagedSnapshotSpec {
     const SNAPSHOT_FORMAT_VERSION: u32 = 1;
     const LOCATOR_DOMAIN: AuthenticationDomain =
@@ -1786,6 +1788,16 @@ struct ManagedWorktreeRegistryStore {
     context: Option<std::sync::Arc<crate::repository_state::RepositoryStateContext>>,
 }
 
+/// Authenticated snapshot state verified during the current exclusive
+/// `managed_worktrees.lock` hold. Holding only in-memory state (never inner
+/// snapshot/journal file locks) preserves out-of-band lock-rebind semantics
+/// while avoiding repeated full-journal disk replays within a single lock hold.
+#[derive(Debug, Clone)]
+struct VerifiedManagedSnapshotCache {
+    registry: ManagedWorktreeRegistry,
+    incarnations: BTreeMap<String, ManagedIncarnation>,
+}
+
 /// Kernel registry lock plus the same-process FIFO admission permit.
 ///
 /// Declaration order is drop order. Kernel unlock/drop of `lock` precedes
@@ -1795,6 +1807,7 @@ struct ManagedWorktreeRegistryLock {
     lock: BoundStateLock,
     root_identity: FileIdentity,
     _admission: ManagedRegistryAdmissionPermit,
+    verified_cache: std::sync::Mutex<Option<VerifiedManagedSnapshotCache>>,
 }
 
 #[cfg(unix)]

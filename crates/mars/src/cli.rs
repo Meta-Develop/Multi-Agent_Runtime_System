@@ -7034,6 +7034,11 @@ impl AgentsCommand {
     fn run(self) -> Result<()> {
         match self.command {
             AgentsSubcommand::List(args) => {
+                let _prior_data_guard = args
+                    .prior_data
+                    .as_deref()
+                    .map(|path| supervise::bind_operator_prior_data(&args.repo, path))
+                    .transpose()?;
                 let processes = AgentRegistry::query_list(
                     args.repo,
                     &AgentListFilter {
@@ -7043,6 +7048,11 @@ impl AgentsCommand {
                 print_agent_processes(&processes, args.json)
             }
             AgentsSubcommand::Stop(args) => {
+                let _prior_data_guard = args
+                    .prior_data
+                    .as_deref()
+                    .map(|path| supervise::bind_operator_prior_data(&args.repo, path))
+                    .transpose()?;
                 let registry = AgentRegistry::open(args.repo)?;
                 let wait = Duration::from_secs(args.wait_seconds);
                 let report = if args.all {
@@ -7084,6 +7094,10 @@ struct ListAgentsArgs {
     /// Include only processes belonging to this run id.
     #[arg(long)]
     run_id: Option<String>,
+    /// Repository-relative strict versioned operator prior/capability snapshot used to validate
+    /// historical launch authority bindings.
+    #[arg(long, value_name = "REPO_RELATIVE_FILE")]
+    prior_data: Option<PathBuf>,
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
@@ -7102,6 +7116,10 @@ struct StopAgentsArgs {
     /// Repository whose agent registries should be inspected.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
+    /// Repository-relative strict versioned operator prior/capability snapshot used to validate
+    /// historical launch authority bindings.
+    #[arg(long, value_name = "REPO_RELATIVE_FILE")]
+    prior_data: Option<PathBuf>,
     /// Seconds to wait after SIGTERM before escalating to SIGKILL.
     #[arg(long, default_value_t = 3)]
     wait_seconds: u64,

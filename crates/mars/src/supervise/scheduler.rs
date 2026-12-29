@@ -3967,7 +3967,7 @@ fn materialize_verified_megafile_base_commit(
     decomp_id: &str,
 ) -> Result<(Oid, Vec<u8>)> {
     let primary_head = current_head_oid(repo)?;
-    let primary_before = crate::merge::primary_state_sha256_for_repo(repo)?;
+    let primary_before = super::dynamic_replan::closed_loop_primary_snapshot_sha256(repo)?;
 
     let wt_repo = crate::git_repository::open(worktree_path).with_context(|| {
         format!(
@@ -4102,7 +4102,7 @@ fn materialize_verified_megafile_base_commit(
     })
     .context("failed to serialize decomposition candidate patch bytes")?;
 
-    let primary_after = crate::merge::primary_state_sha256_for_repo(repo)?;
+    let primary_after = super::dynamic_replan::closed_loop_primary_snapshot_sha256(repo)?;
     if primary_after != primary_before {
         bail!(
             "primary worktree state changed during isolated megafile base commit creation; aborting fail-closed"
@@ -4228,14 +4228,14 @@ fn compose_verified_megafile_base_commits(
     target_oids: &[(String, Oid)],
     required_replacements: &[PathBuf],
 ) -> Result<Oid> {
-    let primary_before = crate::merge::primary_state_sha256_for_repo(repo)?;
+    let primary_before = super::dynamic_replan::closed_loop_primary_snapshot_sha256(repo)?;
     let composed_oid = compose_verified_megafile_base_commits_in_odb(
         repo,
         deferred_id,
         target_oids,
         required_replacements,
     )?;
-    let primary_after = crate::merge::primary_state_sha256_for_repo(repo)?;
+    let primary_after = super::dynamic_replan::closed_loop_primary_snapshot_sha256(repo)?;
     if primary_after != primary_before {
         bail!(
             "primary worktree state changed during composed isolated megafile base commit creation; aborting fail-closed"

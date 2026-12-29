@@ -3513,6 +3513,237 @@ mod antigravity_capture_tests {
         );
         Ok(())
     }
+
+    fn read_only_antigravity_stream(
+        model: &str,
+        workspace: &Path,
+        read_paths: &[&Path],
+        response: &str,
+    ) -> Vec<u8> {
+        let mut lines = Vec::with_capacity(read_paths.len().saturating_add(2));
+        lines.push(
+            serde_json::json!({
+                "event": "init",
+                "conversation_id": "conv-ro",
+                "init": { "model": model, "cwd": workspace }
+            })
+            .to_string(),
+        );
+        for read_path in read_paths {
+            lines.push(
+                serde_json::json!({
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": "conv-ro",
+                        "step_type": "tool",
+                        "tool_name": "read_file",
+                        "state": "DONE",
+                        "tool_info": {
+                            "name": "read_file",
+                            "parameters": { "Path": read_path.to_string_lossy() },
+                            "output": "file contents"
+                        }
+                    }
+                })
+                .to_string(),
+            );
+        }
+        lines.push(
+            serde_json::json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-ro",
+                    "status": "SUCCESS",
+                    "response": response
+                }
+            })
+            .to_string(),
+        );
+        lines.join("\n").into_bytes()
+    }
+
+    struct ReadOnlyAntigravityFixture {
+        _temp: tempfile::TempDir,
+        spec: ExternalAgentCommand,
+        workspace_file: PathBuf,
+        schema_path: PathBuf,
+        read_only_input: PathBuf,
+        sibling_file: PathBuf,
+    }
+
+    fn read_only_antigravity_fixture() -> Result<ReadOnlyAntigravityFixture> {
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace)?;
+        let workspace = workspace.canonicalize()?;
+        let workspace_file = workspace.join("lib.rs");
+        fs::write(&workspace_file, b"pub fn answer() -> u32 { 42 }\n")?;
+        let outside_dir = temp.path().join("mars-run");
+        fs::create_dir(&outside_dir)?;
+        let outside_dir = outside_dir.canonicalize()?;
+        let schema_path = outside_dir.join("output_schema.json");
+        fs::write(&schema_path, b"{\"type\":\"object\"}\n")?;
+        let read_only_input = outside_dir.join("context.md");
+        fs::write(&read_only_input, b"read-only input\n")?;
+        let sibling_file = outside_dir.join("sibling.txt");
+        fs::write(&sibling_file, b"unauthorized sibling\n")?;
+
+        let mut spec = ExternalAgentCommand::codex(
+            "/usr/local/bin/agy",
+            &workspace,
+            outside_dir.join("prompt.md"),
+            outside_dir.join("events.jsonl"),
+            outside_dir.join("report.json"),
+            Duration::from_secs(30),
+        )
+        .with_workspace_access(WorkspaceAccess::ReadOnly)
+        .with_runtime_adapter(
+            RuntimeId::Antigravity,
+            RuntimeAdapterConfig::defaults(RuntimeId::Antigravity),
+        )
+        .with_model_selection(Some("gemini-4-carbon-medium".into()), None)
+        .with_read_only_input_file(&read_only_input);
+        spec.output_schema = Some(schema_path.clone());
+
+        Ok(ReadOnlyAntigravityFixture {
+            _temp: temp,
+            spec,
+            workspace_file: workspace_file.canonicalize()?,
+            schema_path,
+            read_only_input,
+            sibling_file,
+        })
+    }
+
+    #[test]
+    fn antigravity_research_paths_allows_exact_schema_and_read_only_inputs_without_reporting_them(
+    ) -> Result<()> {
+        let fixture = read_only_antigravity_fixture()?;
+        let model = fixture.spec.model.as_deref().unwrap_or_default();
+        let response = "{\"status\":\"ok\"}";
+
+        let mixed_stream = read_only_antigravity_stream(
+            model,
+            &fixture.spec.cwd,
+            &[
+                &fixture.schema_path,
+                &fixture.read_only_input,
+                &fixture.workspace_file,
+            ],
+            response,
+        );
+        let mixed_run = ExternalAgentRun::from_synthetic_capture(
+            fixture.spec.cwd.clone(),
+            mixed_stream,
+            response.as_bytes().to_vec(),
+        );
+        mixed_run.verify_antigravity_read_only_evidence(&fixture.spec)?;
+        assert_eq!(
+            mixed_run.antigravity_research_paths(&fixture.spec)?,
+            vec![fixture.workspace_file]
+        );
+
+        let inputs_only_stream = read_only_antigravity_stream(
+            model,
+            &fixture.spec.cwd,
+            &[&fixture.schema_path, &fixture.read_only_input],
+            response,
+        );
+        let inputs_only_run = ExternalAgentRun::from_synthetic_capture(
+            fixture.spec.cwd.clone(),
+            inputs_only_stream,
+            response.as_bytes().to_vec(),
+        );
+        inputs_only_run.verify_antigravity_read_only_evidence(&fixture.spec)?;
+        assert!(inputs_only_run
+            .antigravity_research_paths(&fixture.spec)?
+            .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_research_paths_reports_in_workspace_read_only_input_as_workspace_coverage(
+    ) -> Result<()> {
+        let mut fixture = read_only_antigravity_fixture()?;
+        let workspace_source_input = fixture.spec.cwd.join("assigned_input.rs");
+        fs::write(&workspace_source_input, b"pub const ASSIGNED: u32 = 7;\n")?;
+        let workspace_source_input = workspace_source_input.canonicalize()?;
+        fixture.spec = fixture
+            .spec
+            .with_read_only_input_file(&workspace_source_input);
+        let model = fixture.spec.model.as_deref().unwrap_or_default();
+        let response = "{\"status\":\"ok\"}";
+
+        let stream = read_only_antigravity_stream(
+            model,
+            &fixture.spec.cwd,
+            &[
+                &fixture.schema_path,
+                &fixture.read_only_input,
+                &workspace_source_input,
+            ],
+            response,
+        );
+        let run = ExternalAgentRun::from_synthetic_capture(
+            fixture.spec.cwd.clone(),
+            stream,
+            response.as_bytes().to_vec(),
+        );
+        run.verify_antigravity_read_only_evidence(&fixture.spec)?;
+        assert_eq!(
+            run.antigravity_research_paths(&fixture.spec)?,
+            vec![workspace_source_input]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_research_paths_rejects_sibling_in_output_schema_directory() -> Result<()> {
+        let fixture = read_only_antigravity_fixture()?;
+        let model = fixture.spec.model.as_deref().unwrap_or_default();
+        let response = "{\"status\":\"ok\"}";
+
+        let stream = read_only_antigravity_stream(
+            model,
+            &fixture.spec.cwd,
+            &[&fixture.schema_path, &fixture.sibling_file],
+            response,
+        );
+        let run = ExternalAgentRun::from_synthetic_capture(
+            fixture.spec.cwd.clone(),
+            stream,
+            response.as_bytes().to_vec(),
+        );
+        assert!(run.antigravity_research_paths(&fixture.spec).is_err());
+        assert!(run
+            .verify_antigravity_read_only_evidence(&fixture.spec)
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_research_paths_rejects_parent_traversal_to_output_schema() -> Result<()> {
+        let fixture = read_only_antigravity_fixture()?;
+        let model = fixture.spec.model.as_deref().unwrap_or_default();
+        let response = "{\"status\":\"ok\"}";
+        let relative_traversal = PathBuf::from("../mars-run/output_schema.json");
+        let absolute_traversal = fixture.spec.cwd.join("../mars-run/output_schema.json");
+
+        for traversal_path in [&relative_traversal, &absolute_traversal] {
+            let stream =
+                read_only_antigravity_stream(model, &fixture.spec.cwd, &[traversal_path], response);
+            let run = ExternalAgentRun::from_synthetic_capture(
+                fixture.spec.cwd.clone(),
+                stream,
+                response.as_bytes().to_vec(),
+            );
+            assert!(run.antigravity_research_paths(&fixture.spec).is_err());
+            assert!(run
+                .verify_antigravity_read_only_evidence(&fixture.spec)
+                .is_err());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -7426,16 +7657,37 @@ impl ExternalAgentRun {
         {
             bail!("Antigravity completed report or workspace differs from its held stream");
         }
-        parsed
-            .successful_reads
+        let authorized_read_only_inputs: BTreeSet<PathBuf> = spec
+            .output_schema
             .iter()
-            .map(|path| {
-                crate::runtime_adapter::antigravity::verify_contained_source_path(
-                    path,
-                    &canonical_spec_cwd,
-                )
+            .chain(spec.read_only_input_files.iter())
+            .filter_map(|path| {
+                let canonical = std::fs::canonicalize(path).ok()?;
+                canonical.is_file().then_some(canonical)
             })
-            .collect()
+            .collect();
+        let mut research_paths = Vec::new();
+        for path in &parsed.successful_reads {
+            let lexical = crate::runtime_adapter::antigravity::normalized_source_path(
+                path,
+                &canonical_spec_cwd,
+            )?;
+            match crate::runtime_adapter::antigravity::verify_contained_source_path(
+                path,
+                &canonical_spec_cwd,
+            ) {
+                Ok(contained) => research_paths.push(contained),
+                Err(err) => {
+                    if std::fs::canonicalize(&lexical)
+                        .is_ok_and(|canonical| authorized_read_only_inputs.contains(&canonical))
+                    {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(research_paths)
     }
 
     pub(crate) fn antigravity_writable_mutation_paths(

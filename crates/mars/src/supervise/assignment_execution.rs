@@ -3651,6 +3651,207 @@ pub(super) fn resolve_attempt_field_guide<'a>(
     Ok(std::borrow::Cow::Borrowed(base))
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn build_initial_child_attempt_command(
+    context: &AssignmentExecutionContext<'_, '_>,
+    preflight: &AssignmentExecutionPreflight<'_>,
+    assignment: &OrchestratorAssignment,
+    budget_plan: &SupervisorPlan,
+    attempt_artifacts: &ChildAttemptArtifacts,
+    launch_runtime: SupervisorRuntime,
+    launch_catalog: &RuntimeModelCatalog,
+    mechanical_duty: Option<MechanicalTerminalDuty>,
+    purpose: &ChildAttemptPurpose<'_, '_>,
+    continuation_schema: Option<&Path>,
+    schema_path: &Path,
+    worker_schema_path: &Path,
+    auditor_schema_path: &Path,
+    journal_parent_id: &str,
+    sharded: bool,
+    managed_parent: bool,
+    has_continuation: bool,
+    weekly_continuation_fallback: bool,
+) -> Result<(Box<ExternalAgentCommand>, CompletedLaunchModelProvenance)> {
+    let fallback_launch_error = |error: anyhow::Error| {
+        if weekly_continuation_fallback {
+            error.context(WeeklyContinuationBlocked)
+        } else {
+            error
+        }
+    };
+    let options = context.options;
+    let worktree = &preflight.worktree;
+    let mut command = ExternalAgentCommand::for_supervised_launch(
+        &options.codex_bin,
+        &worktree.path,
+        &attempt_artifacts.prompt_path,
+        &attempt_artifacts.log_path,
+        &attempt_artifacts.report_path,
+        Duration::from_secs(budget_plan.child_timeout_seconds),
+    );
+    let bound_launch = bind_selected_runtime_launch(
+        command,
+        assignment,
+        budget_plan,
+        options,
+        launch_runtime,
+        launch_catalog,
+        context.assignment_metadata.effort_was_requested(
+            context.requested_plan,
+            assignment.role,
+            &assignment.id,
+        ),
+        mechanical_duty,
+        purpose,
+    )
+    .map_err(fallback_launch_error)?;
+    command = bound_launch.command;
+    let model_provenance = bound_launch.model_provenance;
+    let direct_report_schema_path = match continuation_schema {
+        Some(path) => path.to_path_buf(),
+        None => direct_assignment_report_schema_path(
+            assignment_attempt_report_role(
+                assignment.role,
+                context.evidence_only_reaudit.is_some(),
+            ),
+            sharded,
+            schema_path,
+            worker_schema_path,
+        )?,
+    };
+    command = bind_runtime_output_schema(command, launch_runtime, &direct_report_schema_path)
+        .map_err(fallback_launch_error)?;
+    let mut read_only_schemas = if managed_parent {
+        vec![direct_report_schema_path.as_path()]
+    } else {
+        vec![schema_path, worker_schema_path, auditor_schema_path]
+    };
+    if !has_continuation && matches!(assignment.role, AgentRole::Researcher | AgentRole::Auditor) {
+        read_only_schemas.push(&direct_report_schema_path);
+    }
+    command = bind_runtime_read_only_schema_files(command, launch_runtime, &read_only_schemas);
+    // Agent lifecycle records and binds repository metadata. Child-visible Git paths are
+    // derived separately from `command.cwd` as an exact linked-worktree allowlist; the
+    // owning primary/common checkout is not made visible.
+    command = command.with_agent_lifecycle(
+        context.repo,
+        assignment.role.as_str(),
+        options.run_id.as_str(),
+        &assignment.id,
+    );
+    // The selector authorizes an account together with runtime/model/effort;
+    // the credential binding the command just took from the run is checked
+    // against that account by the shared dispatch boundary
+    // (`validate_policy_bound_launch_account`) before any reservation or spawn.
+    command = command.with_agent_parent(journal_parent_id);
+    Ok((Box::new(command), model_provenance))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn configure_child_attempt_command_boundary(
+    command: Box<ExternalAgentCommand>,
+    context: &AssignmentExecutionContext<'_, '_>,
+    preflight: &AssignmentExecutionPreflight<'_>,
+    assignment: &OrchestratorAssignment,
+    launch_runtime: SupervisorRuntime,
+    assignment_phase: AssignmentPhase,
+    source_inputs: Vec<crate::external_agent::researcher_inputs::ResearcherSourceInput>,
+    managed_parent: bool,
+) -> Result<Box<ExternalAgentCommand>> {
+    let mut command = *command;
+    let worktree = &preflight.worktree;
+    command = bind_supervisor_machine_global_staging_cleanup(command, context.options)?;
+    command =
+        apply_canonical_environment_requirements(command, &preflight.environment_requirements);
+    command = if assignment.role == AgentRole::Researcher {
+        configure_researcher_command(command, launch_runtime)?
+    } else if assignment.role == AgentRole::Auditor
+        || context.evidence_only_reaudit.is_some()
+        || managed_parent
+        || (matches!(
+            launch_runtime,
+            SupervisorRuntime::GeminiCli
+                | SupervisorRuntime::Antigravity
+                | SupervisorRuntime::ClaudeCode
+                | SupervisorRuntime::Vibe
+        ) && assignment.role == AgentRole::GateClassifier)
+    {
+        configure_read_only_auditor_command(command)?
+    } else {
+        configure_assignment_phase_command(command, assignment_phase, &assignment.assigned_paths)?
+    };
+    for input in &source_inputs {
+        command = command.with_read_only_input_file(worktree.path.join(&input.path));
+    }
+    command.researcher_source_inputs = source_inputs;
+    Ok(Box::new(command))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finalize_initial_child_attempt_command_workspace(
+    command: Box<ExternalAgentCommand>,
+    context: &AssignmentExecutionContext<'_, '_>,
+    preflight: &AssignmentExecutionPreflight<'_>,
+    assignment: &OrchestratorAssignment,
+    launch_runtime: SupervisorRuntime,
+    assignment_phase: AssignmentPhase,
+    purpose: &ChildAttemptPurpose<'_, '_>,
+    managed_parent: bool,
+    weekly_continuation_fallback: bool,
+) -> Result<Box<ExternalAgentCommand>> {
+    let fallback_launch_error = |error: anyhow::Error| {
+        if weekly_continuation_fallback {
+            error.context(WeeklyContinuationBlocked)
+        } else {
+            error
+        }
+    };
+    let mut command = *command;
+    let worktree = &preflight.worktree;
+    // Direct terminal Workers use the same observed app-server route as nested
+    // Workers. Bind native-off intent before admission, independently of CAM.
+    command = bind_codex_assignment_native_delegation(
+        command,
+        launch_runtime,
+        assignment.role,
+        managed_parent,
+    );
+    if launch_runtime == SupervisorRuntime::Codex
+        && assignment.role == AgentRole::ChildOrchestrator
+        && assignment_phase == AssignmentPhase::Planning
+        && context.budget_ledger.has_depth_budget()?
+    {
+        command = command.with_codex_native_delegation_disabled();
+    }
+    if managed_parent && launch_runtime == SupervisorRuntime::Codex {
+        command = if matches!(purpose, ChildAttemptPurpose::ManagedParentInitial) {
+            command.with_codex_managed_worker_requests()
+        } else {
+            command.with_codex_managed_readonly_continuation()
+        };
+    } else if managed_parent && !matches!(purpose, ChildAttemptPurpose::ManagedParentInitial) {
+        command = command.with_captured_envelope_continuation();
+    }
+    command = command.with_writable_launch_target(match context.execution_target {
+        Some(SupervisorExecutionTarget::PrimaryWorktree { .. }) => {
+            crate::runtime_adapter::WritableLaunchTarget::PrimaryWorktree
+        }
+        None => crate::runtime_adapter::WritableLaunchTarget::ManagedChildWorktree,
+    });
+    command = bind_selected_native_execution_workspace(
+        command,
+        assignment,
+        launch_runtime,
+        &worktree.path,
+        context.evidence_only_reaudit.is_none(),
+    )
+    .map_err(fallback_launch_error)?;
+    Ok(Box::new(command))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_child_attempt_with_purpose<'a>(
     context: &AssignmentExecutionContext<'a, '_>,
@@ -4122,130 +4323,49 @@ fn prepare_child_attempt_with_purpose<'a>(
         )
     })?;
 
-    let mut command = ExternalAgentCommand::for_supervised_launch(
-        &options.codex_bin,
-        &worktree.path,
-        &attempt_artifacts.prompt_path,
-        &attempt_artifacts.log_path,
-        &attempt_artifacts.report_path,
-        Duration::from_secs(budget_plan.child_timeout_seconds),
-    );
     let mechanical_duty = direct_worker_mechanical_duty(assignment, assignment_metadata);
-    let bound_launch = bind_selected_runtime_launch(
-        command,
+    let (command_box, model_provenance) = build_initial_child_attempt_command(
+        context,
+        preflight,
         assignment,
         &budget_plan,
-        options,
+        &attempt_artifacts,
         launch_runtime,
         &launch_catalog,
-        assignment_metadata.effort_was_requested(
-            context.requested_plan,
-            assignment.role,
-            &assignment.id,
-        ),
         mechanical_duty,
         &purpose,
-    )
-    .map_err(fallback_launch_error)?;
-    command = bound_launch.command;
-    let direct_report_schema_path = match continuation_schema.as_deref() {
-        Some(path) => path.to_path_buf(),
-        None => direct_assignment_report_schema_path(
-            assignment_attempt_report_role(assignment.role, evidence_only_reaudit.is_some()),
-            sharded,
-            schema_path,
-            worker_schema_path,
-        )?,
-    };
-    command = bind_runtime_output_schema(command, launch_runtime, &direct_report_schema_path)
-        .map_err(fallback_launch_error)?;
-    let mut read_only_schemas = if managed_parent {
-        vec![direct_report_schema_path.as_path()]
-    } else {
-        vec![schema_path, worker_schema_path, auditor_schema_path]
-    };
-    if continuation.is_none()
-        && matches!(assignment.role, AgentRole::Researcher | AgentRole::Auditor)
-    {
-        read_only_schemas.push(&direct_report_schema_path);
-    }
-    command = bind_runtime_read_only_schema_files(command, launch_runtime, &read_only_schemas);
-    // Agent lifecycle records and binds repository metadata. Child-visible Git paths are
-    // derived separately from `command.cwd` as an exact linked-worktree allowlist; the
-    // owning primary/common checkout is not made visible.
-    command = command.with_agent_lifecycle(
-        repo,
-        assignment.role.as_str(),
-        options.run_id.as_str(),
-        &assignment.id,
-    );
-    // The selector authorizes an account together with runtime/model/effort;
-    // the credential binding the command just took from the run is checked
-    // against that account by the shared dispatch boundary
-    // (`validate_policy_bound_launch_account`) before any reservation or spawn.
-    command = command.with_agent_parent(journal_parent_id);
-    command = bind_supervisor_machine_global_staging_cleanup(command, options)?;
-    command =
-        apply_canonical_environment_requirements(command, &preflight.environment_requirements);
-    command = if assignment.role == AgentRole::Researcher {
-        configure_researcher_command(command, launch_runtime)?
-    } else if assignment.role == AgentRole::Auditor
-        || evidence_only_reaudit.is_some()
-        || managed_parent
-        || (matches!(
-            launch_runtime,
-            SupervisorRuntime::GeminiCli
-                | SupervisorRuntime::Antigravity
-                | SupervisorRuntime::ClaudeCode
-                | SupervisorRuntime::Vibe
-        ) && assignment.role == AgentRole::GateClassifier)
-    {
-        configure_read_only_auditor_command(command)?
-    } else {
-        configure_assignment_phase_command(command, assignment_phase, &assignment.assigned_paths)?
-    };
-    for input in &source_inputs {
-        command = command.with_read_only_input_file(worktree.path.join(&input.path));
-    }
-    command.researcher_source_inputs = source_inputs;
-    // Direct terminal Workers use the same observed app-server route as nested
-    // Workers. Bind native-off intent before admission, independently of CAM.
-    command = bind_codex_assignment_native_delegation(
-        command,
-        launch_runtime,
-        assignment.role,
+        continuation_schema.as_deref(),
+        schema_path,
+        worker_schema_path,
+        auditor_schema_path,
+        journal_parent_id,
+        sharded,
         managed_parent,
-    );
-    if launch_runtime == SupervisorRuntime::Codex
-        && assignment.role == AgentRole::ChildOrchestrator
-        && assignment_phase == AssignmentPhase::Planning
-        && budget_ledger.has_depth_budget()?
-    {
-        command = command.with_codex_native_delegation_disabled();
-    }
-    if managed_parent && launch_runtime == SupervisorRuntime::Codex {
-        command = if matches!(purpose, ChildAttemptPurpose::ManagedParentInitial) {
-            command.with_codex_managed_worker_requests()
-        } else {
-            command.with_codex_managed_readonly_continuation()
-        };
-    } else if managed_parent && !matches!(purpose, ChildAttemptPurpose::ManagedParentInitial) {
-        command = command.with_captured_envelope_continuation();
-    }
-    command = command.with_writable_launch_target(match execution_target {
-        Some(SupervisorExecutionTarget::PrimaryWorktree { .. }) => {
-            crate::runtime_adapter::WritableLaunchTarget::PrimaryWorktree
-        }
-        None => crate::runtime_adapter::WritableLaunchTarget::ManagedChildWorktree,
-    });
-    command = bind_selected_native_execution_workspace(
-        command,
+        continuation.is_some(),
+        weekly_continuation_fallback,
+    )?;
+    let command_box = configure_child_attempt_command_boundary(
+        command_box,
+        context,
+        preflight,
         assignment,
         launch_runtime,
-        &worktree.path,
-        evidence_only_reaudit.is_none(),
-    )
-    .map_err(fallback_launch_error)?;
+        assignment_phase,
+        source_inputs,
+        managed_parent,
+    )?;
+    let command_box = finalize_initial_child_attempt_command_workspace(
+        command_box,
+        context,
+        preflight,
+        assignment,
+        launch_runtime,
+        assignment_phase,
+        &purpose,
+        managed_parent,
+        weekly_continuation_fallback,
+    )?;
+    let mut command = *command_box;
 
     let primary_before = primary_worktree_snapshot(repo, *execution_runtime)?;
     if let Some(error) = primary_before.inspection_problem() {
@@ -4582,7 +4702,7 @@ fn prepare_child_attempt_with_purpose<'a>(
             command,
             command_admission,
             worktree_writable_admission,
-            model_provenance: bound_launch.model_provenance,
+            model_provenance,
             primary_before,
             primary_scope_before,
             incoming_scratch,
@@ -8823,7 +8943,7 @@ fn decide_child_attempt(
 
 #[allow(clippy::large_enum_variant)]
 enum ParentAuditorPreparation<'a> {
-    Ready(PreparedParentAuditor<'a>),
+    Ready(Box<PreparedParentAuditor<'a>>),
     AssignmentComplete,
     GateComplete { verdict: ReviewLensVerdict },
 }
@@ -9123,6 +9243,102 @@ fn resolve_review_lens_launch_runtime(
     Ok(default_auditor_runtime)
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn build_parent_auditor_command(
+    context: &AssignmentExecutionContext<'_, '_>,
+    preflight: &AssignmentExecutionPreflight<'_>,
+    lens: &ReviewLensConfig,
+    assignment_reasoning_effort: Option<ReasoningEffort>,
+    launch_runtime: SupervisorRuntime,
+    auditor_launch_catalog: &RuntimeModelCatalog,
+    auditor_id: &str,
+    scope_workspace: &Path,
+    auditor_prompt_path: &Path,
+    auditor_log_path: &Path,
+    auditor_report_path: &Path,
+    auditor_schema_input: &Path,
+) -> Result<Box<ExternalAgentCommand>> {
+    let options = context.options;
+    let plan = context.plan;
+    let repo = context.repo;
+    let assignment = &preflight.assignment;
+    let worktree = &preflight.worktree;
+    let mut auditor_command = ExternalAgentCommand::for_supervised_launch(
+        &options.codex_bin,
+        scope_workspace,
+        auditor_prompt_path,
+        auditor_log_path,
+        auditor_report_path,
+        Duration::from_secs(plan.child_timeout_seconds),
+    );
+    if launch_runtime == SupervisorRuntime::Codex {
+        auditor_command =
+            auditor_command.with_development_codex_network(options.development_codex_network);
+    }
+    if launch_runtime.is_adapter_subprocess()
+        || (launch_runtime == SupervisorRuntime::Codex
+            && options.runtime != SupervisorRuntime::Codex)
+        || super::runtime_executables::captured_binding().is_some()
+    {
+        auditor_command.program = selected_runtime_program(launch_runtime, options)?;
+    }
+    if launch_runtime.is_adapter_subprocess() {
+        let mut adapter_config =
+            crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?;
+        if launch_runtime == SupervisorRuntime::ClaudeCode {
+            adapter_config = adapter_config.with_claude_read_only_template();
+        } else if launch_runtime == SupervisorRuntime::Vibe {
+            adapter_config = adapter_config.with_vibe_read_only_template();
+        }
+        auditor_command = auditor_command.with_runtime_adapter(launch_runtime, adapter_config);
+    }
+    // `lens` already comes from the active budget-policy plan. Keep its per-lens model and
+    // effort authoritative even when the selector overrides the auditor runtime: heterogeneous
+    // custom lenses are not aliases for the global Auditor role selection.
+    auditor_command = bind_active_review_lens_command(
+        auditor_command,
+        lens,
+        assignment_reasoning_effort,
+        launch_runtime,
+        auditor_launch_catalog,
+        context
+            .requested_plan
+            .role_models
+            .get(&AgentRole::Auditor)
+            .is_some_and(|selection| selection.reasoning_effort.is_some())
+            || context
+                .requested_plan
+                .review_lenses
+                .iter()
+                .any(|requested| {
+                    requested.id == lens.id && requested.backend.reasoning_effort().is_some()
+                }),
+    )?;
+    auditor_command =
+        bind_runtime_output_schema(auditor_command, launch_runtime, auditor_schema_input)?;
+    auditor_command = bind_runtime_read_only_schema_files(
+        auditor_command,
+        launch_runtime,
+        &[auditor_schema_input],
+    );
+    auditor_command =
+        configure_review_lens_execution_boundary(auditor_command, repo, &worktree.path)?
+            .with_agent_lifecycle(
+                repo,
+                AgentRole::Auditor.as_str(),
+                options.run_id.as_str(),
+                auditor_id,
+            )
+            .with_agent_parent(&assignment.id);
+    auditor_command = bind_supervisor_machine_global_staging_cleanup(auditor_command, options)?;
+    auditor_command = apply_canonical_environment_requirements(
+        auditor_command,
+        &preflight.environment_requirements,
+    );
+    Ok(Box::new(auditor_command))
+}
+
 fn prepare_parent_auditor<'a>(
     context: &AssignmentExecutionContext<'a, '_>,
     outcome: &mut AssignmentExecutionOutcome,
@@ -9154,7 +9370,6 @@ fn prepare_parent_auditor<'a>(
         ..
     } = context;
     let assignment = &preflight.assignment;
-    let worktree = &preflight.worktree;
     let default_auditor_launch_runtime = budget_policy
         .selected_runtime_for(AgentRole::Auditor)
         .unwrap_or(options.runtime);
@@ -9342,78 +9557,20 @@ fn prepare_parent_auditor<'a>(
         scope_workspace.path(),
         launch_runtime,
     )?;
-    let mut auditor_command = ExternalAgentCommand::for_supervised_launch(
-        &options.codex_bin,
-        scope_workspace.path(),
-        &auditor_prompt_path,
-        &auditor_log_path,
-        &auditor_report_path,
-        Duration::from_secs(plan.child_timeout_seconds),
-    );
-    if launch_runtime == SupervisorRuntime::Codex {
-        auditor_command =
-            auditor_command.with_development_codex_network(options.development_codex_network);
-    }
-    if launch_runtime.is_adapter_subprocess()
-        || (launch_runtime == SupervisorRuntime::Codex
-            && options.runtime != SupervisorRuntime::Codex)
-        || super::runtime_executables::captured_binding().is_some()
-    {
-        auditor_command.program = selected_runtime_program(launch_runtime, options)?;
-    }
-    if launch_runtime.is_adapter_subprocess() {
-        let mut adapter_config =
-            crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?;
-        if launch_runtime == SupervisorRuntime::ClaudeCode {
-            adapter_config = adapter_config.with_claude_read_only_template();
-        } else if launch_runtime == SupervisorRuntime::Vibe {
-            adapter_config = adapter_config.with_vibe_read_only_template();
-        }
-        auditor_command = auditor_command.with_runtime_adapter(launch_runtime, adapter_config);
-    }
-    // `lens` already comes from the active budget-policy plan. Keep its per-lens model and
-    // effort authoritative even when the selector overrides the auditor runtime: heterogeneous
-    // custom lenses are not aliases for the global Auditor role selection.
-    auditor_command = bind_active_review_lens_command(
-        auditor_command,
+    let mut auditor_command = *build_parent_auditor_command(
+        context,
+        preflight,
         lens,
         assignment_reasoning_effort,
         launch_runtime,
         &auditor_launch_catalog,
-        context
-            .requested_plan
-            .role_models
-            .get(&AgentRole::Auditor)
-            .is_some_and(|selection| selection.reasoning_effort.is_some())
-            || context
-                .requested_plan
-                .review_lenses
-                .iter()
-                .any(|requested| {
-                    requested.id == lens.id && requested.backend.reasoning_effort().is_some()
-                }),
+        &auditor_id,
+        scope_workspace.path(),
+        &auditor_prompt_path,
+        &auditor_log_path,
+        &auditor_report_path,
+        &auditor_schema_input,
     )?;
-    auditor_command =
-        bind_runtime_output_schema(auditor_command, launch_runtime, &auditor_schema_input)?;
-    auditor_command = bind_runtime_read_only_schema_files(
-        auditor_command,
-        launch_runtime,
-        &[&auditor_schema_input],
-    );
-    auditor_command =
-        configure_review_lens_execution_boundary(auditor_command, repo, &worktree.path)?
-            .with_agent_lifecycle(
-                repo,
-                AgentRole::Auditor.as_str(),
-                options.run_id.as_str(),
-                &auditor_id,
-            )
-            .with_agent_parent(&assignment.id);
-    auditor_command = bind_supervisor_machine_global_staging_cleanup(auditor_command, options)?;
-    auditor_command = apply_canonical_environment_requirements(
-        auditor_command,
-        &preflight.environment_requirements,
-    );
 
     let primary_before_auditor = primary_worktree_snapshot(repo, *execution_runtime)?;
     if let Some(error) = primary_before_auditor.inspection_problem() {
@@ -9553,22 +9710,24 @@ fn prepare_parent_auditor<'a>(
         .with_assignment_process_launch(AssignmentProcessLaunchKind::ParentAuditor, grant);
     auditor_command =
         pin_cam_authority_socket_for_nested_mars_launch(auditor_command, launch_runtime);
-    Ok(ParentAuditorPreparation::Ready(PreparedParentAuditor {
-        selection_guard,
-        lens: lens.clone(),
-        expected_request: expected_request.clone(),
-        auditor_id,
-        auditor_artifacts,
-        auditor_command,
-        primary_before_auditor,
-        auditor_incoming_scratch,
-        auditor_capture_scratch,
-        auditor_incoming_root,
-        auditor_capture_root,
-        auditor_budget_reservation,
-        launch_runtime,
-        scope_workspace,
-    }))
+    Ok(ParentAuditorPreparation::Ready(Box::new(
+        PreparedParentAuditor {
+            selection_guard,
+            lens: lens.clone(),
+            expected_request: expected_request.clone(),
+            auditor_id,
+            auditor_artifacts,
+            auditor_command,
+            primary_before_auditor,
+            auditor_incoming_scratch,
+            auditor_capture_scratch,
+            auditor_incoming_root,
+            auditor_capture_root,
+            auditor_budget_reservation,
+            launch_runtime,
+            scope_workspace,
+        },
+    )))
 }
 
 struct ParentAuditorCollection {
@@ -9678,9 +9837,10 @@ fn dispatch_and_collect_parent_auditor(
     outcome: &mut AssignmentExecutionOutcome,
     preflight: &AssignmentExecutionPreflight<'_>,
     child_report: &mut OrchestratorReviewReport,
-    prepared: PreparedParentAuditor<'_>,
+    prepared: Box<PreparedParentAuditor<'_>>,
     frame: &mut ParentAuditorDispatchFrame<'_>,
 ) -> Result<ParentAuditorCollection> {
+    let prepared = *prepared;
     let journal_parent_id = frame.journal_parent_id;
     let auditor_attempt = frame.auditor_attempt;
     let review_cost_binding = &mut frame.review_cost_binding;
@@ -16611,7 +16771,7 @@ mod decomposition_tests {
                     required_coverage: &coverage,
                 },
             )? {
-                ParentAuditorPreparation::Ready(prepared) => prepared,
+                ParentAuditorPreparation::Ready(prepared) => *prepared,
                 _ => bail!("secondary Codex Auditor did not prepare"),
             };
             assert_eq!(auditor.launch_runtime, SupervisorRuntime::Codex);
@@ -16879,7 +17039,7 @@ mod decomposition_tests {
         )
         .expect("issuer auditor preparation")
         {
-            ParentAuditorPreparation::Ready(prepared) => prepared,
+            ParentAuditorPreparation::Ready(prepared) => *prepared,
             ParentAuditorPreparation::AssignmentComplete => {
                 panic!("auditor preparation unexpectedly completed assignment")
             }

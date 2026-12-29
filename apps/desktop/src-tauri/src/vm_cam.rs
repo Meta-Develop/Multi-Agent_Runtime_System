@@ -435,15 +435,47 @@ mod tests {
         let no_store = || -> Result<StoredAccountRegistry, SessionError> {
             panic!("guest-login providers never open the host store")
         };
-        let codex = readiness("codex-cli", None, &state, no_store, |_| {
-            panic!("no guest probe")
-        });
-        assert_eq!(codex.state, VmExecutionState::GuestLoginRequired);
-        assert!(!codex.broker_route_ready && codex.route_reason.is_none());
-        let other = readiness("github-copilot", None, &state, no_store, |_| {
+        for provider in [
+            "codex-cli",
+            "gemini-cli",
+            "grok-cli",
+            "cursor",
+            "antigravity-cli",
+            "vibe-cli",
+            "github-copilot",
+        ] {
+            let view = readiness(provider, None, &state, no_store, |_| {
+                panic!("no guest probe")
+            });
+            assert_eq!(
+                view.state,
+                VmExecutionState::GuestLoginRequired,
+                "{provider}"
+            );
+            assert_eq!(
+                view.execution_support,
+                VmCamExecutionSupport::GuestLoginRequired,
+                "{provider}"
+            );
+            assert!(
+                !view.broker_route_ready && view.route_reason.is_none(),
+                "{provider}"
+            );
+            assert!(
+                view.reason
+                    .contains("separately authenticated, CAM-managed guest account"),
+                "{provider}: {}",
+                view.reason
+            );
+        }
+        let other = readiness("future-runtime", None, &state, no_store, |_| {
             panic!("no guest probe")
         });
         assert_eq!(other.state, VmExecutionState::Unsupported);
+        assert_eq!(
+            other.execution_support,
+            VmCamExecutionSupport::UnsupportedProvider
+        );
     }
 
     #[test]
