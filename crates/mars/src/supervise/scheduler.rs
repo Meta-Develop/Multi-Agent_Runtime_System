@@ -11562,7 +11562,7 @@ pub(crate) enum NormalIntakeSelection {
 /// Whether a local CAM data directory leaves `provider_id` completely unmanaged
 /// (zero stored accounts in any state and not `Pinned`), permitting ambient
 /// on-disk auth fallback only when CAM intake has no selectable primary.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
 fn cam_provider_allows_ambient_local_auth_in_data_dir(
     data_dir: &Path,
     provider_id: &str,
@@ -11591,7 +11591,7 @@ fn cam_provider_allows_ambient_local_auth_in_data_dir(
     Ok(accounts.is_empty())
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
 fn cam_provider_allows_ambient_local_auth_in_optional_data_dir(
     data_dir: Option<&Path>,
     provider_id: &str,
@@ -32304,6 +32304,7 @@ mod run_scoped_replan_scheduler_tests {
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn ambient_fallback_is_refused_whenever_cam_account_is_registered_or_pinned() -> Result<()> {
         use coding_agent_manager_lib::account_authority::StoredAccountRegistry;

@@ -817,6 +817,7 @@ pub struct SelectedLaunchRequest {
 }
 
 /// Canonical CAM provider ID -> MARS runtime protocol string mapping.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn runtime_protocol_for_account_provider(provider_id: &str) -> Option<&'static str> {
     match provider_id {
         "codex-cli" => Some("codex"),

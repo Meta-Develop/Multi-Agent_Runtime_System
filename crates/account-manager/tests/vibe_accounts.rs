@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use coding_agent_manager_lib::account_authority::{
     ModelAccessOutcome, ModelCatalogSourceKind, ObservationOutcome, ObserveCategory,
 };
@@ -22,6 +23,7 @@ use coding_agent_manager_lib::model::{
     StoredAccountState,
 };
 use coding_agent_manager_lib::paths::stored_accounts_path;
+#[cfg(unix)]
 use coding_agent_manager_lib::providers::observe::observe_account_with_deadline;
 use coding_agent_manager_lib::providers::vibe_cli::{
     parse_vibe_billing_budget, validate_api_base, BillingBodies, BillingProbe, VibeCliAdapter,

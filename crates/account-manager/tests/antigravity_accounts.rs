@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use coding_agent_manager_lib::account_authority::{
     ModelAccessOutcome, ModelCatalogSourceKind, ObservationOutcome, ObserveCategory,
 };
@@ -23,6 +24,7 @@ use coding_agent_manager_lib::paths::stored_accounts_path;
 use coding_agent_manager_lib::providers::antigravity_cli::{
     parse_antigravity_models_observation, parse_antigravity_usage_snapshots, AntigravityCliAdapter,
 };
+#[cfg(unix)]
 use coding_agent_manager_lib::providers::observe::observe_account_with_deadline;
 #[cfg(unix)]
 use coding_agent_manager_lib::providers::spawn_launch;
