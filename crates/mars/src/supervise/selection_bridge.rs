@@ -1003,6 +1003,8 @@ pub(super) struct SupervisorAutomaticSelectionState {
     accepted_task_cost_observations: Vec<selection::AcceptedTaskCostObservation>,
     this_run_outcomes: Vec<OutcomeRecord>,
     this_run_exclusions: Vec<String>,
+    primary_runtime: Option<SupervisorRuntime>,
+    automatic_default_review_lenses: bool,
 }
 
 impl PartialEq for SupervisorAutomaticSelectionState {
@@ -1022,6 +1024,8 @@ impl PartialEq for SupervisorAutomaticSelectionState {
             && self.accepted_task_cost_observations == other.accepted_task_cost_observations
             && self.this_run_outcomes == other.this_run_outcomes
             && self.this_run_exclusions == other.this_run_exclusions
+            && self.primary_runtime == other.primary_runtime
+            && self.automatic_default_review_lenses == other.automatic_default_review_lenses
     }
 }
 
@@ -1668,6 +1672,7 @@ fn initialize_supervisor_selection_with_task_binding(
     } = quota;
 
     let automatic = plan.role_models.is_empty();
+    let explicit_auditor_override = plan.role_models.contains_key(&AgentRole::Auditor);
     // Resolve reachable execution roles and mandatory control gates. An unused
     // role preference cannot veto a bounded direct Worker assignment.
     let contract_revision = assignment_shapes.contract_revision;
@@ -2008,16 +2013,26 @@ fn initialize_supervisor_selection_with_task_binding(
         )?;
     }
 
+    let auditor_provenance = decisions
+        .iter()
+        .find(|event| event.role == AgentRole::Auditor)
+        .map(|event| &event.provenance);
+    let launchable_runtimes = review_launchable_runtimes(runtime, &account_observations);
+    let default_lenses_selected = plan.review_lenses == default_supervisor_review_lenses();
+    let auditor_provenance_for_lenses = if automatic && !explicit_auditor_override {
+        auditor_provenance.filter(|provenance| provenance.normalized_input.debug_override.is_none())
+    } else {
+        None
+    };
     plan.role_models = resolved;
-    if automatic {
-        if plan.review_lenses == default_supervisor_review_lenses() {
-            bind_automatic_review_lenses_to_auditor_selection(plan)?;
-        } else {
-            validate_custom_review_lens_contracts(plan)?;
-        }
-    } else if plan.review_lenses == default_supervisor_review_lenses() {
-        if plan.role_models.contains_key(&AgentRole::Auditor) {
-            bind_automatic_review_lenses_to_auditor_selection(plan)?;
+    if default_lenses_selected {
+        if automatic || plan.role_models.contains_key(&AgentRole::Auditor) {
+            bind_automatic_review_lenses_to_auditor_selection(
+                plan,
+                auditor_provenance_for_lenses,
+                runtime,
+                &launchable_runtimes,
+            )?;
         }
     } else {
         validate_custom_review_lens_contracts(plan)?;
@@ -2045,6 +2060,9 @@ fn initialize_supervisor_selection_with_task_binding(
         state.unmanaged_child_orchestrator_assignments = unmanaged_child_orchestrator_assignments;
         state.assignment_shapes = assignment_shapes.clone();
         state.history = history.cloned();
+        state.primary_runtime = Some(runtime);
+        state.automatic_default_review_lenses =
+            default_lenses_selected && !explicit_auditor_override;
     }
     Ok(SupervisorSelectionResolution {
         mode: if automatic {
@@ -2114,7 +2132,23 @@ impl SupervisorAutomaticSelectionState {
             accepted_task_cost_observations: Vec::new(),
             this_run_outcomes: Vec::new(),
             this_run_exclusions: Vec::new(),
+            primary_runtime: None,
+            automatic_default_review_lenses: false,
         })
+    }
+
+    pub(super) fn uses_automatic_default_review_lenses(&self) -> bool {
+        self.automatic_default_review_lenses
+    }
+
+    pub(super) fn review_launchable_runtimes(
+        &self,
+        fallback_primary: SupervisorRuntime,
+    ) -> BTreeSet<&'static str> {
+        review_launchable_runtimes(
+            self.primary_runtime.unwrap_or(fallback_primary),
+            &self.account_observations,
+        )
     }
 
     pub(super) fn validate_current_assignment(
@@ -3157,25 +3191,178 @@ fn all_selector_roles() -> &'static [AgentRole] {
     ]
 }
 
-fn bind_automatic_review_lenses_to_auditor_selection(plan: &mut SupervisorPlan) -> Result<()> {
+struct EligibleReviewLensCandidate<'a> {
+    runtime: SupervisorRuntime,
+    candidate: &'a CandidateKey,
+    total_score: u64,
+}
+
+impl EligibleReviewLensCandidate<'_> {
+    fn sort_key(&self) -> (u64, &str, &str, &str) {
+        (
+            self.total_score,
+            self.candidate.runtime.as_str(),
+            self.candidate.model.as_str(),
+            self.candidate.effort.as_str(),
+        )
+    }
+}
+
+pub(super) fn review_launchable_runtimes(
+    primary_runtime: SupervisorRuntime,
+    account_observations: &[(SupervisorRuntime, AccountObserveResult)],
+) -> BTreeSet<&'static str> {
+    if primary_runtime == SupervisorRuntime::Fake {
+        return BTreeSet::from([runtime_name(SupervisorRuntime::Fake)]);
+    }
+    let mut launchable = BTreeSet::new();
+    if primary_runtime != SupervisorRuntime::DeepSeek {
+        launchable.insert(runtime_name(primary_runtime));
+    }
+    for (observed_runtime, _) in account_observations {
+        if !matches!(
+            observed_runtime,
+            SupervisorRuntime::DeepSeek | SupervisorRuntime::Fake
+        ) && (*observed_runtime != SupervisorRuntime::Codex
+            || primary_runtime == SupervisorRuntime::Codex)
+        {
+            launchable.insert(runtime_name(*observed_runtime));
+        }
+    }
+    for local_runtime in [SupervisorRuntime::Antigravity, SupervisorRuntime::Vibe] {
+        if super::runtime_executables::bound_catalog_program(local_runtime).is_some_and(|program| {
+            super::runtime_executables::validate_executable(&program).is_ok()
+        }) {
+            launchable.insert(runtime_name(local_runtime));
+        }
+    }
+    launchable
+}
+
+pub(super) fn bind_automatic_review_lenses_to_auditor_selection(
+    plan: &mut SupervisorPlan,
+    auditor_provenance: Option<&SelectionProvenance>,
+    primary_runtime: SupervisorRuntime,
+    review_launchable_runtimes: &BTreeSet<&'static str>,
+) -> Result<()> {
     let selection = plan
         .role_models
         .get(&AgentRole::Auditor)
         .context("automatic selector did not resolve an auditor model")?;
-    let model = selection
+    let primary_model = selection
         .model
         .as_ref()
         .context("automatic selector returned a runtime-default auditor model")?;
-    for lens in &mut plan.review_lenses {
-        if let ReviewLensBackendConfig::Model {
+    let primary_effort = selection.reasoning_effort.clone();
+    // Respect explicit Auditor overrides by keeping all default lenses bound
+    // homogeneously to the user-authored Auditor choice.
+    let auditor_provenance = auditor_provenance
+        .filter(|provenance| provenance.normalized_input.debug_override.is_none());
+    let winning_auditor_runtime = auditor_provenance
+        .and_then(|provenance| provenance.choice.as_ref())
+        .and_then(|choice| runtime_from_name(&choice.candidate.runtime).ok())
+        .unwrap_or(primary_runtime);
+
+    let eligible_candidates: Vec<EligibleReviewLensCandidate<'_>> = auditor_provenance
+        .map(|provenance| {
+            let allowed_runtimes: BTreeSet<&'static str> = provenance
+                .normalized_input
+                .constraints
+                .allowed_runtimes
+                .iter()
+                .filter_map(|name| runtime_from_name(name).ok().map(runtime_name))
+                .collect();
+            provenance
+                .candidate_set
+                .iter()
+                .filter(|entry| entry.eligible)
+                .filter_map(|entry| {
+                    let runtime = runtime_from_name(&entry.candidate.runtime).ok()?;
+                    if !allowed_runtimes.contains(runtime_name(runtime)) {
+                        return None;
+                    }
+                    if !review_launchable_runtimes.contains(runtime_name(runtime)) {
+                        return None;
+                    }
+                    if runtime == SupervisorRuntime::DeepSeek {
+                        return None;
+                    }
+                    if runtime == SupervisorRuntime::Fake
+                        && winning_auditor_runtime != SupervisorRuntime::Fake
+                    {
+                        return None;
+                    }
+                    let total_score = entry
+                        .score
+                        .as_ref()
+                        .map_or(u64::MAX, |score| score.total_score_microunits);
+                    Some(EligibleReviewLensCandidate {
+                        runtime,
+                        candidate: &entry.candidate,
+                        total_score,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let has_distinct_candidate = eligible_candidates.iter().any(|entry| {
+        entry.runtime != winning_auditor_runtime || entry.candidate.model != *primary_model
+    });
+
+    let mut assigned_runtimes = BTreeSet::from([runtime_name(winning_auditor_runtime)]);
+    let mut assigned_models = BTreeSet::from([primary_model.clone()]);
+
+    for (index, lens) in plan.review_lenses.iter_mut().enumerate() {
+        let ReviewLensBackendConfig::Model {
+            backend_id,
             model: lens_model,
             reasoning_effort,
             ..
         } = &mut lens.backend
-        {
-            // Bind the authorized triple. Scope never invents an effort preference.
-            *lens_model = model.clone();
-            *reasoning_effort = selection.reasoning_effort.clone();
+        else {
+            continue;
+        };
+        if index == 0 || !has_distinct_candidate {
+            // Bind the authorized primary Auditor triple. Scope never invents an effort preference.
+            *backend_id = "automatic".to_string();
+            *lens_model = primary_model.clone();
+            *reasoning_effort = primary_effort.clone();
+            continue;
+        }
+
+        let selected = eligible_candidates
+            .iter()
+            .filter(|entry| !assigned_runtimes.contains(runtime_name(entry.runtime)))
+            .min_by(|a, b| a.sort_key().cmp(&b.sort_key()))
+            .or_else(|| {
+                eligible_candidates
+                    .iter()
+                    .filter(|entry| !assigned_models.contains(&entry.candidate.model))
+                    .min_by(|a, b| a.sort_key().cmp(&b.sort_key()))
+            })
+            .or_else(|| {
+                eligible_candidates
+                    .iter()
+                    .min_by(|a, b| a.sort_key().cmp(&b.sort_key()))
+            });
+
+        if let Some(chosen) = selected {
+            *lens_model = chosen.candidate.model.clone();
+            *reasoning_effort = Some(selector_effort_as_str(chosen.candidate.effort).to_string());
+            if chosen.runtime != winning_auditor_runtime {
+                *backend_id = backend_id_for_runtime_name(runtime_name(chosen.runtime))?
+                    .as_str()
+                    .to_string();
+            } else {
+                *backend_id = "automatic".to_string();
+            }
+            assigned_runtimes.insert(runtime_name(chosen.runtime));
+            assigned_models.insert(chosen.candidate.model.clone());
+        } else {
+            *backend_id = "automatic".to_string();
+            *lens_model = primary_model.clone();
+            *reasoning_effort = primary_effort.clone();
         }
     }
     Ok(())
@@ -9576,6 +9763,17 @@ pub(super) fn runtime_from_name(runtime: &str) -> Result<SupervisorRuntime> {
     }
 }
 
+pub(super) fn runtime_from_backend_id(backend_id: &str) -> Option<SupervisorRuntime> {
+    match backend_id {
+        "automatic" => None,
+        BackendId::CODEX_CLI | BackendId::CODEX_APP_SERVER => Some(SupervisorRuntime::Codex),
+        BackendId::CURSOR_AGENT => Some(SupervisorRuntime::Cursor),
+        BackendId::GROK_BUILD_CLI => Some(SupervisorRuntime::Grok),
+        BackendId::FAKE_PROVIDER => Some(SupervisorRuntime::Fake),
+        other => runtime_from_name(other).ok(),
+    }
+}
+
 fn selector_effort_from_str(value: &str) -> Option<SelectorEffort> {
     match value {
         "none" => Some(SelectorEffort::None),
@@ -10314,7 +10512,7 @@ pub(super) mod tests {
         )
     }
 
-    fn initialize_supervisor_selection(
+    pub(in crate::supervise) fn initialize_supervisor_selection(
         plan: &mut SupervisorPlan,
         runtime: SupervisorRuntime,
         catalog: &RuntimeModelCatalog,
@@ -11153,7 +11351,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    fn test_admission() -> SupervisorAdmissionPolicyInput {
+    pub(in crate::supervise) fn test_admission() -> SupervisorAdmissionPolicyInput {
         SupervisorAdmissionPolicyInput {
             entrypoint_bound: 1,
             plan: SupervisorAdmissionConfig::default(),
@@ -11369,13 +11567,65 @@ pub(super) mod tests {
             .model
             .as_deref()
             .context("selected Auditor model")?;
-        for lens in &plan.review_lenses {
-            assert_eq!(lens.backend.model(), auditor_model);
-            assert_eq!(
-                lens.backend.reasoning_effort(),
-                plan.role_models[&AgentRole::Auditor]
-                    .reasoning_effort
-                    .as_deref()
+        let auditor_effort = plan.role_models[&AgentRole::Auditor]
+            .reasoning_effort
+            .as_deref();
+        let auditor_decision = resolution
+            .decisions
+            .iter()
+            .find(|decision| decision.role == AgentRole::Auditor)
+            .context("Auditor decision")?;
+        assert!(!plan.review_lenses.is_empty());
+        assert_eq!(plan.review_lenses[0].backend.backend_id(), "automatic");
+        assert_eq!(plan.review_lenses[0].backend.model(), auditor_model);
+        assert_eq!(
+            plan.review_lenses[0].backend.reasoning_effort(),
+            auditor_effort
+        );
+        for lens in &plan.review_lenses[1..] {
+            assert_eq!(lens.backend.backend_id(), "automatic");
+            assert!(
+                auditor_decision
+                    .provenance
+                    .candidate_set
+                    .iter()
+                    .any(|entry| {
+                        entry.eligible
+                            && entry.candidate.runtime == "codex"
+                            && entry.candidate.model == lens.backend.model()
+                            && Some(selector_effort_as_str(entry.candidate.effort))
+                                == lens.backend.reasoning_effort()
+                    }),
+                "secondary lens '{}' must bind an eligible Auditor candidate",
+                lens.id
+            );
+        }
+        let eligible_distinct_codex_models: BTreeSet<&str> = auditor_decision
+            .provenance
+            .candidate_set
+            .iter()
+            .filter(|entry| entry.eligible && entry.candidate.runtime == "codex")
+            .map(|entry| entry.candidate.model.as_str())
+            .collect();
+        let assigned_lens_models: BTreeSet<&str> = plan
+            .review_lenses
+            .iter()
+            .map(|lens| lens.backend.model())
+            .collect();
+        let expected_distinct = eligible_distinct_codex_models
+            .len()
+            .min(plan.review_lenses.len());
+        assert_eq!(
+            assigned_lens_models.len(),
+            expected_distinct,
+            "secondary lenses must select distinct eligible Auditor models when available (eligible={eligible_distinct_codex_models:?}, assigned={assigned_lens_models:?})"
+        );
+        if eligible_distinct_codex_models.len() > 1 {
+            assert!(
+                plan.review_lenses[1..]
+                    .iter()
+                    .any(|lens| lens.backend.model() != auditor_model),
+                "at least one secondary lens must diverge from primary Auditor model '{auditor_model}' when distinct eligible models exist"
             );
         }
         assert!(resolution.decisions.iter().all(|decision| {
@@ -23828,6 +24078,507 @@ pub(super) mod tests {
         ]);
         assert_eq!(tight_short.map(|(raw_bp, _)| raw_bp), Some(8_900));
         assert_eq!(burndown(tight_short)?, 0);
+        Ok(())
+    }
+
+    fn base_auditor_provenance_fixture() -> Result<(SupervisorPlan, SelectionProvenance)> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let catalog = codex_catalog()?;
+        let mut plan = test_plan();
+        let admission = test_admission();
+        let resolution = initialize_supervisor_selection(
+            &mut plan,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &admission,
+            &AdvertisedCatalogSet::empty(),
+        )?;
+        let provenance = resolution
+            .decisions
+            .into_iter()
+            .find(|event| event.role == AgentRole::Auditor)
+            .context("fixture Auditor decision")?
+            .provenance;
+        plan.review_lenses = default_supervisor_review_lenses();
+        Ok((plan, provenance))
+    }
+
+    fn synthetic_auditor_candidate(
+        template: &selection::CandidateEvaluation,
+        runtime: &str,
+        model: &str,
+        effort: SelectorEffort,
+        eligible: bool,
+        total_score_microunits: u64,
+    ) -> selection::CandidateEvaluation {
+        let mut entry = template.clone();
+        entry.candidate.runtime = runtime.to_string();
+        entry.candidate.model = model.to_string();
+        entry.candidate.effort = effort;
+        entry.eligible = eligible;
+        if let Some(score) = entry.score.as_mut() {
+            score.total_score_microunits = total_score_microunits;
+        }
+        entry
+    }
+
+    #[test]
+    fn automatic_review_lenses_preserve_homogeneous_binding_for_single_runtime_single_model_candidates(
+    ) -> Result<()> {
+        let (mut plan, mut provenance) = base_auditor_provenance_fixture()?;
+        let winner = provenance
+            .candidate_set
+            .iter()
+            .find(|entry| entry.eligible)
+            .cloned()
+            .context("eligible winner candidate")?;
+        provenance.candidate_set = vec![winner.clone()];
+        provenance.normalized_input.constraints.allowed_runtimes =
+            BTreeSet::from(["codex".to_string()]);
+
+        bind_automatic_review_lenses_to_auditor_selection(
+            &mut plan,
+            Some(&provenance),
+            SupervisorRuntime::Codex,
+            &BTreeSet::from([runtime_name(SupervisorRuntime::Codex)]),
+        )?;
+
+        assert_eq!(plan.review_lenses.len(), 3);
+        for lens in &plan.review_lenses {
+            assert_eq!(lens.backend.backend_id(), "automatic");
+            assert_eq!(lens.backend.model(), winner.candidate.model);
+            assert_eq!(
+                lens.backend.reasoning_effort(),
+                Some(selector_effort_as_str(winner.candidate.effort))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_review_lenses_assign_distinct_lowest_score_models_on_single_runtime() -> Result<()>
+    {
+        let (mut plan, mut provenance) = base_auditor_provenance_fixture()?;
+        let template = provenance
+            .candidate_set
+            .iter()
+            .find(|entry| entry.eligible && entry.score.is_some())
+            .cloned()
+            .context("scored eligible Auditor candidate")?;
+        let primary_model = plan.role_models[&AgentRole::Auditor]
+            .model
+            .clone()
+            .context("primary Auditor model")?;
+        let primary_effort = plan.role_models[&AgentRole::Auditor]
+            .reasoning_effort
+            .clone()
+            .context("primary Auditor effort")?;
+
+        provenance.normalized_input.constraints.allowed_runtimes =
+            BTreeSet::from(["codex".to_string()]);
+        provenance.candidate_set = vec![
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                &primary_model,
+                selector_effort_from_str(&primary_effort).unwrap(),
+                true,
+                2_000,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                "auditor-model-expensive",
+                SelectorEffort::High,
+                true,
+                1_800,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                "auditor-model-budget",
+                SelectorEffort::High,
+                true,
+                900,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                "auditor-model-mid",
+                SelectorEffort::Xhigh,
+                true,
+                1_200,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                "auditor-model-ineligible-cheap",
+                SelectorEffort::High,
+                false,
+                100,
+            ),
+        ];
+
+        bind_automatic_review_lenses_to_auditor_selection(
+            &mut plan,
+            Some(&provenance),
+            SupervisorRuntime::Codex,
+            &BTreeSet::from([runtime_name(SupervisorRuntime::Codex)]),
+        )?;
+
+        assert_eq!(plan.review_lenses[0].id, "parent-acceptance");
+        assert_eq!(plan.review_lenses[0].backend.backend_id(), "automatic");
+        assert_eq!(plan.review_lenses[0].backend.model(), primary_model);
+        assert_eq!(
+            plan.review_lenses[0].backend.reasoning_effort(),
+            Some(primary_effort.as_str())
+        );
+
+        assert_eq!(plan.review_lenses[1].id, "output-only");
+        assert_eq!(plan.review_lenses[1].backend.backend_id(), "automatic");
+        assert_eq!(
+            plan.review_lenses[1].backend.model(),
+            "auditor-model-budget"
+        );
+        assert_eq!(
+            plan.review_lenses[1].backend.reasoning_effort(),
+            Some("high")
+        );
+
+        assert_eq!(plan.review_lenses[2].id, "diff-only");
+        assert_eq!(plan.review_lenses[2].backend.backend_id(), "automatic");
+        assert_eq!(plan.review_lenses[2].backend.model(), "auditor-model-mid");
+        assert_eq!(
+            plan.review_lenses[2].backend.reasoning_effort(),
+            Some("xhigh")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_review_lenses_assign_cross_runtime_backend_ids_respecting_allowed_runtimes_and_eligibility(
+    ) -> Result<()> {
+        let (mut plan, mut provenance) = base_auditor_provenance_fixture()?;
+        let template = provenance
+            .candidate_set
+            .iter()
+            .find(|entry| entry.eligible && entry.score.is_some())
+            .cloned()
+            .context("scored eligible Auditor candidate")?;
+        let primary_model = plan.role_models[&AgentRole::Auditor]
+            .model
+            .clone()
+            .context("primary Auditor model")?;
+        let primary_effort = plan.role_models[&AgentRole::Auditor]
+            .reasoning_effort
+            .clone()
+            .context("primary Auditor effort")?;
+
+        // Admit codex, claude-code, and cursor; intentionally omit grok from allowed_runtimes.
+        provenance.normalized_input.constraints.allowed_runtimes = BTreeSet::from([
+            "codex".to_string(),
+            "claude-code".to_string(),
+            "cursor".to_string(),
+        ]);
+        provenance.candidate_set = vec![
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                &primary_model,
+                selector_effort_from_str(&primary_effort).unwrap(),
+                true,
+                2_000,
+            ),
+            // Disallowed runtime despite lowest score: must never be chosen.
+            synthetic_auditor_candidate(
+                &template,
+                "grok",
+                "grok-4-disallowed",
+                SelectorEffort::High,
+                true,
+                100,
+            ),
+            // Ineligible candidate on allowed runtime: must never be chosen.
+            synthetic_auditor_candidate(
+                &template,
+                "claude-code",
+                "claude-ineligible-cheap",
+                SelectorEffort::High,
+                false,
+                200,
+            ),
+            // Eligible cross-runtime candidates.
+            synthetic_auditor_candidate(
+                &template,
+                "claude-code",
+                "claude-opus-4-6",
+                SelectorEffort::High,
+                true,
+                800,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "cursor",
+                "cursor-auditor-model",
+                SelectorEffort::Xhigh,
+                true,
+                1_100,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                "codex-secondary-model",
+                SelectorEffort::High,
+                true,
+                700,
+            ),
+        ];
+
+        bind_automatic_review_lenses_to_auditor_selection(
+            &mut plan,
+            Some(&provenance),
+            SupervisorRuntime::Codex,
+            &BTreeSet::from([
+                runtime_name(SupervisorRuntime::Codex),
+                runtime_name(SupervisorRuntime::ClaudeCode),
+                runtime_name(SupervisorRuntime::Cursor),
+            ]),
+        )?;
+
+        assert_eq!(plan.review_lenses[0].id, "parent-acceptance");
+        assert_eq!(plan.review_lenses[0].backend.backend_id(), "automatic");
+        assert_eq!(plan.review_lenses[0].backend.model(), primary_model);
+
+        // Lens 1 prefers cross-runtime decorrelation over cheaper same-runtime model.
+        assert_eq!(plan.review_lenses[1].id, "output-only");
+        assert_eq!(plan.review_lenses[1].backend.backend_id(), "claude-code");
+        assert_eq!(plan.review_lenses[1].backend.model(), "claude-opus-4-6");
+        assert_eq!(
+            plan.review_lenses[1].backend.reasoning_effort(),
+            Some("high")
+        );
+        assert_eq!(
+            runtime_from_backend_id(plan.review_lenses[1].backend.backend_id()),
+            Some(SupervisorRuntime::ClaudeCode)
+        );
+
+        // Lens 2 prefers a third distinct allowed runtime (cursor -> cursor_agent),
+        // skipping disallowed grok and ineligible claude candidates.
+        assert_eq!(plan.review_lenses[2].id, "diff-only");
+        assert_eq!(
+            plan.review_lenses[2].backend.backend_id(),
+            BackendId::CURSOR_AGENT
+        );
+        assert_eq!(
+            plan.review_lenses[2].backend.model(),
+            "cursor-auditor-model"
+        );
+        assert_eq!(
+            plan.review_lenses[2].backend.reasoning_effort(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            runtime_from_backend_id(plan.review_lenses[2].backend.backend_id()),
+            Some(SupervisorRuntime::Cursor)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_review_lenses_refuse_unlaunchable_runtimes_on_local_auth_mixed_catalog(
+    ) -> Result<()> {
+        let (mut plan, mut provenance) = base_auditor_provenance_fixture()?;
+        let template = provenance
+            .candidate_set
+            .iter()
+            .find(|entry| entry.eligible && entry.score.is_some())
+            .cloned()
+            .context("scored eligible Auditor candidate")?;
+        let primary_model = plan.role_models[&AgentRole::Auditor]
+            .model
+            .clone()
+            .context("primary Auditor model")?;
+        let primary_effort = plan.role_models[&AgentRole::Auditor]
+            .reasoning_effort
+            .clone()
+            .context("primary Auditor effort")?;
+
+        // Simulate a mixed-catalog LocalAuth Codex run where Claude, Cursor, Grok,
+        // and DeepSeek appear in allowed_runtimes and candidate_set, but have NO
+        // frozen CAM account observations for this run.
+        provenance.normalized_input.constraints.allowed_runtimes = BTreeSet::from([
+            "codex".to_string(),
+            "claude-code".to_string(),
+            "cursor".to_string(),
+            "grok".to_string(),
+            "deepseek".to_string(),
+        ]);
+        provenance.candidate_set = vec![
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                &primary_model,
+                selector_effort_from_str(&primary_effort).unwrap(),
+                true,
+                2_000,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "claude-code",
+                "claude-opus-4-6",
+                SelectorEffort::High,
+                true,
+                100,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "grok",
+                "grok-4",
+                SelectorEffort::High,
+                true,
+                150,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "deepseek",
+                "deepseek-reasoner",
+                SelectorEffort::High,
+                true,
+                50,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "cursor",
+                "cursor-auditor",
+                SelectorEffort::High,
+                true,
+                200,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                "codex-secondary-auditor",
+                SelectorEffort::High,
+                true,
+                900,
+            ),
+        ];
+
+        // With empty account_observations and no bound LocalAuth executables,
+        // only primary Codex is review-launchable.
+        let launchable = review_launchable_runtimes(SupervisorRuntime::Codex, &[]);
+        assert_eq!(
+            launchable,
+            BTreeSet::from([runtime_name(SupervisorRuntime::Codex)])
+        );
+
+        bind_automatic_review_lenses_to_auditor_selection(
+            &mut plan,
+            Some(&provenance),
+            SupervisorRuntime::Codex,
+            &launchable,
+        )?;
+
+        for lens in &plan.review_lenses {
+            assert_eq!(
+                lens.backend.backend_id(),
+                "automatic",
+                "unlaunchable runtimes without frozen account bindings must never be selected for lens '{}'",
+                lens.id
+            );
+            assert!(
+                lens.backend.model() == primary_model
+                    || lens.backend.model() == "codex-secondary-auditor",
+                "unexpected model '{}' on lens '{}'",
+                lens.backend.model(),
+                lens.id
+            );
+        }
+        assert_eq!(plan.review_lenses[0].backend.model(), primary_model);
+        assert_eq!(
+            plan.review_lenses[1].backend.model(),
+            "codex-secondary-auditor"
+        );
+
+        // Even if DeepSeek were passed directly in the launchable set and no
+        // distinct Codex model exists, binder must still reject DeepSeek and
+        // fall back cleanly to the primary Auditor triple.
+        provenance.candidate_set.retain(|entry| {
+            entry.candidate.runtime != "codex" || entry.candidate.model == primary_model
+        });
+        plan.review_lenses = default_supervisor_review_lenses();
+        bind_automatic_review_lenses_to_auditor_selection(
+            &mut plan,
+            Some(&provenance),
+            SupervisorRuntime::Codex,
+            &BTreeSet::from([
+                runtime_name(SupervisorRuntime::Codex),
+                runtime_name(SupervisorRuntime::DeepSeek),
+            ]),
+        )?;
+        for lens in &plan.review_lenses {
+            assert_eq!(lens.backend.backend_id(), "automatic");
+            assert_eq!(lens.backend.model(), primary_model);
+            assert_eq!(
+                lens.backend.reasoning_effort(),
+                Some(primary_effort.as_str())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_auditor_override_keeps_default_review_lenses_homogeneous() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let catalog = codex_catalog()?;
+        let admission = test_admission();
+
+        // First discover an eligible Auditor model from the catalog.
+        let mut discovery_plan = test_plan();
+        let _ = initialize_supervisor_selection(
+            &mut discovery_plan,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &admission,
+            &AdvertisedCatalogSet::empty(),
+        )?;
+        let explicit_auditor = discovery_plan.role_models[&AgentRole::Auditor].clone();
+        let explicit_model = explicit_auditor
+            .model
+            .clone()
+            .context("eligible Auditor model")?;
+        let explicit_effort = explicit_auditor
+            .reasoning_effort
+            .clone()
+            .context("eligible Auditor effort")?;
+
+        let mut plan = test_plan();
+        plan.role_models
+            .insert(AgentRole::Auditor, explicit_auditor);
+        plan.review_lenses = default_supervisor_review_lenses();
+
+        let resolution = initialize_supervisor_selection(
+            &mut plan,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &admission,
+            &AdvertisedCatalogSet::empty(),
+        )?;
+        assert!(resolution.selection_preflight_failure.is_none());
+        assert_eq!(plan.review_lenses.len(), 3);
+        for lens in &plan.review_lenses {
+            assert_eq!(lens.backend.backend_id(), "automatic");
+            assert_eq!(
+                lens.backend.model(),
+                explicit_model,
+                "explicit Auditor override must keep default lens '{}' homogeneous",
+                lens.id
+            );
+            assert_eq!(
+                lens.backend.reasoning_effort(),
+                Some(explicit_effort.as_str())
+            );
+        }
         Ok(())
     }
 }
