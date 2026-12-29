@@ -799,7 +799,7 @@ fn concurrency_policy_auto_is_independent_of_cpu_parallelism() {
     );
     assert_eq!(
         SupervisorConcurrencyPolicy::Auto.resolve(capacity),
-        4,
+        8,
         "network-bound auto admission must not silently equal CPU parallelism"
     );
     assert_eq!(
@@ -814,8 +814,75 @@ fn concurrency_policy_auto_is_independent_of_cpu_parallelism() {
 fn concurrency_policy_auto_uses_conservative_network_default() {
     assert_eq!(
         SupervisorConcurrencyPolicy::Auto.resolve(HostProcessCapacity::measured()),
-        4,
+        DEFAULT_AUTO_CONCURRENCY_CEILING,
         "supervise admission must remain independent of containment CPU slots"
+    );
+}
+
+#[test]
+fn concurrency_policy_auto_respects_host_ram_fd_disk_and_provider_guardrails() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let entrypoint = SupervisorConcurrencyPolicy::Auto.resolve(HostProcessCapacity::measured());
+    assert_eq!(entrypoint, DEFAULT_AUTO_CONCURRENCY_CEILING);
+
+    // 1. Without an elevated provider_inflight_limit, admission stays bounded
+    //    by the conservative provider default (4), never forcing 8.
+    let generous_host = SupervisorAdmissionConfig {
+        host_memory_available_mib: Some(32_768),
+        host_fd_available: Some(4_096),
+        host_disk_available_mib: Some(65_536),
+        ..SupervisorAdmissionConfig::default()
+    };
+    let default_provider = SupervisorAdmissionPolicyInput::resolve_with_quota(
+        temp.path(),
+        entrypoint,
+        generous_host,
+        SupervisorAdmissionConfig::default(),
+        None,
+    )
+    .expect("resolve with conservative provider default");
+    assert_eq!(
+        default_provider.resolved_bound, DEFAULT_PROVIDER_INFLIGHT_LIMIT,
+        "auto ceiling must not override the conservative provider default"
+    );
+
+    // 2. With elevated provider_inflight_limit but tight RAM, host RAM guardrail
+    //    clamps effective concurrency downward below 8.
+    let ram_constrained = SupervisorAdmissionPolicyInput::resolve_with_quota(
+        temp.path(),
+        entrypoint,
+        SupervisorAdmissionConfig {
+            provider_inflight_limit: Some(16),
+            host_memory_available_mib: Some(2 * DEFAULT_HOST_MEMORY_PER_CHILD_MIB),
+            host_fd_available: Some(4_096),
+            host_disk_available_mib: Some(65_536),
+            ..SupervisorAdmissionConfig::default()
+        },
+        SupervisorAdmissionConfig::default(),
+        None,
+    )
+    .expect("resolve with constrained host RAM");
+    assert_eq!(
+        ram_constrained.resolved_bound, 2,
+        "auto ceiling must respect constrained host RAM rather than acting as a floor of 8"
+    );
+
+    // 3. When both provider limit and host RAM/FD/disk exceed the ceiling,
+    //    effective concurrency caps cleanly at DEFAULT_AUTO_CONCURRENCY_CEILING (8).
+    let elevated = SupervisorAdmissionPolicyInput::resolve_with_quota(
+        temp.path(),
+        entrypoint,
+        SupervisorAdmissionConfig {
+            provider_inflight_limit: Some(16),
+            ..generous_host
+        },
+        SupervisorAdmissionConfig::default(),
+        None,
+    )
+    .expect("resolve with elevated provider and generous host");
+    assert_eq!(
+        elevated.resolved_bound, DEFAULT_AUTO_CONCURRENCY_CEILING,
+        "auto ceiling must cap effective concurrency at DEFAULT_AUTO_CONCURRENCY_CEILING"
     );
 }
 

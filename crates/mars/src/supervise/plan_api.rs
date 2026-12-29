@@ -1381,6 +1381,7 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
         path_proposal: proposal.diagnostics.clone(),
         router: SupervisorRouterConfig::default(),
         dynamic_o1_expansion: None,
+        closed_loop_coordination: None,
         resolved_routing_policy,
         applied_depth_decision,
         applied_fanout_decision,
@@ -4900,6 +4901,7 @@ pub(super) fn supervisor_plan_and_consultant_from_provider_session(
         path_proposal: session.proposal().diagnostics.clone(),
         router: SupervisorRouterConfig::default(),
         dynamic_o1_expansion: None,
+        closed_loop_coordination: None,
         resolved_routing_policy,
         applied_depth_decision: None,
         applied_fanout_decision: None,
@@ -6129,6 +6131,20 @@ fn supervisor_plan_metadata_from_value(
             Ok(policy)
         })
         .transpose()?;
+    let closed_loop_coordination = value
+        .get("closed_loop_coordination")
+        .map(|policy| -> Result<ClosedLoopCoordinationPolicy> {
+            let policy = serde_json::from_value::<ClosedLoopCoordinationPolicy>(policy.clone())
+                .context("closed_loop_coordination is invalid")?;
+            policy.validate()?;
+            if policy.any_enabled() && max_depth > MAX_RUN_SCOPED_HIERARCHY_DEPTH {
+                bail!(
+                    "closed_loop_coordination requires fixed 3-tier hierarchy (max_depth <= {MAX_RUN_SCOPED_HIERARCHY_DEPTH}, got {max_depth})"
+                );
+            }
+            Ok(policy)
+        })
+        .transpose()?;
     let raw_assignments = value
         .get("assignments")
         .and_then(Value::as_array)
@@ -6156,6 +6172,7 @@ fn supervisor_plan_metadata_from_value(
         path_proposal,
         router,
         dynamic_o1_expansion,
+        closed_loop_coordination,
         resolved_routing_policy,
         task_routing_assessment,
         normal_intake_selection,
@@ -7230,6 +7247,13 @@ fn supervisor_plan_value_with_depth_evidence(
             "dynamic_o1_expansion".to_string(),
             serde_json::to_value(dynamic_o1_expansion)
                 .context("failed to serialize dynamic_o1_expansion plan field")?,
+        );
+    }
+    if let Some(closed_loop_coordination) = &plan_metadata.closed_loop_coordination {
+        object.insert(
+            "closed_loop_coordination".to_string(),
+            serde_json::to_value(closed_loop_coordination)
+                .context("failed to serialize closed_loop_coordination plan field")?,
         );
     }
     if let Some(execution_target) = &plan_metadata.execution_target {
@@ -8849,6 +8873,7 @@ pub(super) fn project_evidence_only_reaudit_plan(
         path_proposal: source_loaded.plan_metadata.path_proposal.clone(),
         router: source_loaded.plan_metadata.router.clone(),
         dynamic_o1_expansion: None,
+        closed_loop_coordination: None,
         resolved_routing_policy: source_loaded.plan_metadata.resolved_routing_policy.clone(),
         applied_depth_decision: None,
         applied_fanout_decision: None,

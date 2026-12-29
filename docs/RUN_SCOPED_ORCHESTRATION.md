@@ -256,6 +256,167 @@ manifest shard, including assignments that never ran. Reduced findings are
 available once every shard is accepted. Coverage measures observed reads and
 accepted reports, while the quality of the analysis remains subject to review.
 
+## Opt-In Run-Scoped Closed-Loop Coordination
+
+Three coordination loops connect MARS's existing megafile telemetry, neutral
+merge arbitration, and licensed breaking-change follow-up primitives into
+automated, run-scoped closed loops inside `mars run`. Every loop is
+**default-off** (opt-in via the top-level `closed_loop_coordination` plan
+section), shares the run's single-O2 authority (`max_depth <= 2`), enforces
+strict budget, retry, and swarm-health circuit-breaker ceilings, and
+**never mutates the primary worktree** (final human review and `mars merge
+apply` remain mandatory). Plans declaring `closed_loop_coordination` cannot
+combine it with an explicit primary-worktree `execution_target` or
+`evidence_only_reaudit`.
+
+```json
+{
+  "closed_loop_coordination": {
+    "megafile": {
+      "mode": "auto_decompose",
+      "max_decomposition_waves": 2,
+      "thresholds": {
+        "calibration": "configured",
+        "file_bytes": 16384,
+        "file_lines": 400,
+        "growth_bytes": 4096,
+        "growth_lines": 100,
+        "claim_count": 4,
+        "collision_count": 2,
+        "activity_window_records": 512
+      }
+    },
+    "merge_arbitration": {
+      "enabled": true,
+      "max_attempts_per_pair": 2,
+      "max_pairs_per_run": 8,
+      "validation_commands": ["cargo check"],
+      "auto_approve_verified_candidate": false
+    },
+    "runtime_breaking_change": {
+      "enabled": true,
+      "autonomous_approval": false,
+      "max_dependents": 8,
+      "diagnostic_commands": [["cargo", "check", "--message-format=json"]]
+    }
+  }
+}
+```
+
+### 1. Calibrated Megafile Blocking and Automated Decomposition Waves
+
+- **Default-off preservation**: Without `closed_loop_coordination.megafile`
+  (or with `mode: "warn_only"`), MARS retains its existing
+  `bootstrap_provisional` warn-only behavior and never blocks admissions or
+  dispatches decomposition waves.
+- **Calibrated threshold requirement**: Enabling `mode: "calibrated_blocking"`
+  or `mode: "auto_decompose"` fails closed unless
+  `thresholds.calibration` is explicitly `"configured"` (provisional bootstrap
+  thresholds cannot trigger blocking or automated decomposition).
+- **Blocking and decomposition wave lifecycle**:
+  - Under `calibrated_blocking`, pending assignments overlapping a flagged
+    megafile fail closed before dispatch with typed `GateDenial` records and
+    a `megafile_admission_blocked` journal event, while unrelated
+    non-overlapping pending assignments remain runnable.
+  - Under `auto_decompose`, MARS defers overlapping admissions on the flagged
+    target, enforces `max_decomposition_waves` (ceiling `16`),
+    `max_replan_rounds`, `max_child_assignments`, remaining `run_budget`, and
+    the swarm-health circuit breaker, and schedules an isolated
+    `kind: "megafile_decomposition"` worker wave inside the run.
+  - After the decomposition wave completes, MARS verifies replacement files
+    strictly inside the isolated decomposition worktree (failing closed if the
+    worktree cannot be listed or resolved, or if any replacement is missing,
+    symlinked, aliases the target, or exceeds thresholds), commits the
+    verified decomposition strictly inside that isolated worktree as
+    `decomposed_base_oid`, exports `reports/megafile-decomposition-w<N>-candidate.patch`
+    and `reports/megafile-decomposition-waves.json`, and resumes deferred
+    assignments directly on `decomposed_base_oid` only once all of their
+    blocking megafile targets are verified (composing multiple verified
+    decompositions sequentially onto primary `HEAD` via `apply_to_tree`,
+    failing closed on conflict).
+  - Pause/resume persists wave state in the authenticated
+    `pause/closed-loop-state-r<N>.json` checkpoint artifact, fails closed if
+    an opted-in closed-loop run is missing that file on resume, and enforces
+    the calibrated megafile gate on resumed waves too.
+
+### 2. In-Run Isolated Neutral Merge Arbitration Queue
+
+- **Default-off preservation**: Disabled unless
+  `closed_loop_coordination.merge_arbitration.enabled: true` is declared with
+  explicit bounded `validation_commands`.
+- **Isolated neutral worktree boundary**: After sibling assignments complete
+  inside a multi-wave or multi-workstream run, MARS detects overlapping
+  sibling pairs up to `max_pairs_per_run` (ceiling `32`) and queues each pair
+  into MARS's existing neutral `arbitrate_merge` boundary (`crates/mars/src/merge.rs`)
+  using run-scoped isolated neutral worktrees (`arbiter-<run-slug>-<hash>-p<N>-a<M>`)
+  that are retired cleanly upon completion. Overlapping pairs within a conflict
+  group fold sequentially, while disjoint conflict groups emit per-group
+  candidate patches (`reports/arbitration-group-<N>-candidate.patch`) and
+  combine into **one verified composite unified candidate patch** written to
+  `reports/unified-arbitration-candidate.patch` (ONLY when the queue succeeds
+  cleanly) alongside `reports/merge-arbitration-queue.json` and a structured
+  `merge_arbitration` orchestration event.
+- **Human-approval vs. fail-closed statuses**: When
+  `auto_approve_verified_candidate: false` yields preserved and validated
+  candidates, the queue completes cleanly with non-failing status
+  `verified_awaiting_human_approval` (preserving the unified candidate patch
+  for human review and `mars merge apply` without emitting a failure gate
+  denial). Primary repository cleanliness and state digests are verified
+  before the queue begins and after every arbitration attempt; any primary
+  worktree drift, open swarm-health circuit breaker, exhausted `run_budget`,
+  cap overflow (`max_pairs_per_run`, `max_attempts_per_pair` ceiling `8`),
+  validation failure, or unarbitrable conflict fails closed (`status: "failed"`)
+  with typed `GateDenial` records, withholds `unified-arbitration-candidate.patch`,
+  and never mutates the primary checkout.
+
+### 3. Runtime-Discovered Breaking-Change Escalation and Bounded Follow-Up Loop
+
+- **Structured `EscalationProposal` extension**: Beyond immutable upfront
+  `licensed_breakage` declarations, a worker discovering a necessary core
+  interface change may emit a typed `EscalationProposal` with
+  `kind: "core_breaking_change"` and an explicit structured `breaking_change`
+  sub-object carrying `migration_rationale`, bounded `target_files`,
+  qualified `interface_symbols`, optional `max_dependents`, and optional
+  `targeted_patch` (with backward compatibility for encoded evidence strings).
+  Worker prompts and the report JSON schema explicitly document this contract.
+- **O2 approval and default-off controls**: When
+  `closed_loop_coordination.runtime_breaking_change` is omitted or disabled,
+  or when `autonomous_approval: false` (default), `core_breaking_change`
+  proposals pause in `AwaitingHuman` until an authenticated
+  `OperatorEscalationDecision` approves them via `mars supervise
+  resolve-escalation` and `mars supervise resume --continue-approved`.
+- **Isolated patch application, confined diagnostic detection, and bounded
+  follow-ups**: Once approved by O2 within `max_replan_rounds`,
+  `max_child_assignments`, `run_budget`, and `max_dependents` (capped by
+  `MAX_LICENSED_BREAKAGE_DEPENDENTS`), MARS:
+  1. Applies the targeted patch with `git apply --index` strictly inside a
+     run-scoped isolated neutral integration worktree (`brk-integ-<run-slug>-<run-hash>-<prop-slug>-<prop-hash>`),
+     inspects `git status --porcelain=v1 --untracked-files=all -z` and
+     `git diff --cached --name-only -z` to reject any untracked/protected path
+     escape (`.git/`, `.cargo/`, `.github/`, `.agents/`, `.maco/`, undeclared
+     `build.rs`, etc.), creates a real isolated base commit (`isolated_base_oid`),
+     and verifies the primary worktree state digest is unchanged.
+  2. Executes configured offline `diagnostic_commands` strictly under verified
+     Linux `StrictOfflineWorkspace` confinement with a scrubbed environment
+     (preserving read-only `RUSTUP_HOME` and `CARGO_HOME` when set while
+     directing `CARGO_TARGET_DIR` to a private writable scratch directory;
+     failing closed on unconfined hosts, timeouts, truncated output,
+     signal/execution errors, or non-zero exits lacking structured compiler
+     diagnostics) and extracts affected dependent files via a structured
+     compiler diagnostic parser.
+  3. Cleanly retires the temporary integration worktree while keeping
+     `isolated_base_oid` reachable for spawned follow-up workers.
+  4. Only after O1 admission succeeds, records `reports/runtime-breaking-changes.json`,
+     persists the core patch (`reports/runtime-breaking-<slug>-<hash>-core.patch`),
+     passes `isolated_base_oid` as the worktree base for spawned follow-up
+     assignments, validates `approved_declarations_by_origin` via
+     `follow_up_queue` bounds, dispatches bounded follow-up update O1
+     assignments through the single-O2 `DynamicO1ExpansionController` with
+     authenticated `PlanRevisionArtifact` and checkpoint persistence, and
+     emits `reports/runtime-breaking-unified-candidate.patch` only when all
+     required candidates are accepted and the composite patch verifies cleanly
+     against primary `HEAD` via `apply_to_tree`.
+
 ## Recursive Planner-Worker Tree Decomposition and Live Planning
 
 When deterministic file matching cannot scope a goal—for example, greenfield

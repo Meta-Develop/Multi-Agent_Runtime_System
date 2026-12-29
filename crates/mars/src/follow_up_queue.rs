@@ -27,8 +27,8 @@ use crate::{
     state_journal::{AuthenticatedStateJournal, JournalRecord, JournalSpec, MigratedJournalRecord},
     supervise::{
         validate_generated_follow_up_plan_document_in_repo, AuthenticatedGeneratedFollowUpTerminal,
-        GeneratedFollowUpDispatchStatus, GeneratedFollowUpTaskRecord, SupervisorPlan,
-        LICENSED_BREAKAGE_CASCADE_DEPTH, MAX_LICENSED_BREAKAGE_DEPENDENTS,
+        GeneratedFollowUpDispatchStatus, GeneratedFollowUpTaskRecord, LicensedBreakageDeclaration,
+        SupervisorPlan, LICENSED_BREAKAGE_CASCADE_DEPTH, MAX_LICENSED_BREAKAGE_DEPENDENTS,
     },
 };
 use anyhow::{bail, Context, Result};
@@ -594,6 +594,28 @@ impl GeneratedFollowUpQueueBounds {
         tasks: &[GeneratedFollowUpTaskRecord],
         repo: Option<&Path>,
     ) -> Result<Self> {
+        Self::from_validated_source_plan_and_runtime_declarations_in_repo(
+            source_plan,
+            &BTreeMap::new(),
+            tasks,
+            repo,
+        )
+    }
+
+    /// Derives bounded follow-up queue storage capacity from upfront plan
+    /// `licensed_breakage` declarations combined with O2-approved runtime
+    /// breaking-change declarations discovered during the source run.
+    ///
+    /// Runtime declarations are subject to the exact same per-assignment
+    /// `MAX_LICENSED_BREAKAGE_DEPENDENTS` cap, non-duplicate assignment ID
+    /// checks, exact dependent scope matching, and `MAX_STORED_QUEUE_ITEMS`
+    /// storage ceiling as upfront plan declarations.
+    pub(crate) fn from_validated_source_plan_and_runtime_declarations_in_repo(
+        source_plan: &SupervisorPlan,
+        runtime_declarations: &BTreeMap<String, LicensedBreakageDeclaration>,
+        tasks: &[GeneratedFollowUpTaskRecord],
+        repo: Option<&Path>,
+    ) -> Result<Self> {
         if tasks.is_empty() {
             bail!("generated follow-up queue requires at least one validated task");
         }
@@ -615,6 +637,32 @@ impl GeneratedFollowUpQueueBounds {
                 .is_some()
             {
                 bail!("generated follow-up source plan repeats an assignment id");
+            }
+        }
+        for (assignment_id, declaration) in runtime_declarations {
+            if !source_plan
+                .assignments
+                .iter()
+                .any(|assignment| assignment.id == *assignment_id)
+            {
+                bail!(
+                    "runtime-approved licensed breakage declaration names unknown assignment '{assignment_id}'"
+                );
+            }
+            if declaration.dependents.is_empty()
+                || declaration.dependents.len() > MAX_LICENSED_BREAKAGE_DEPENDENTS
+            {
+                bail!(
+                    "runtime-approved licensed breakage assignment '{assignment_id}' exceeds the established licensed-dependent bound"
+                );
+            }
+            if declared_by_assignment
+                .insert(assignment_id.clone(), declaration.dependents.clone())
+                .is_some()
+            {
+                bail!(
+                    "runtime-approved licensed breakage duplicates declaration for assignment '{assignment_id}'"
+                );
             }
         }
         if declared_by_assignment.is_empty() {
@@ -8574,5 +8622,67 @@ mod tests {
                 cited_resolutions: vec!["http_v1".to_string()],
             });
         assert!(decision_invalidation_follow_up_candidates(&report).is_err());
+    }
+
+    #[test]
+    fn runtime_approved_breaking_change_declarations_derive_bounded_queue_capacity() {
+        let mut source_plan = licensed_source_plan(1);
+        let runtime_declaration = source_plan.assignments[0]
+            .licensed_breakage
+            .take()
+            .expect("declaration");
+        let tasks = vec![generated_task("01")];
+
+        // Without upfront or runtime declarations, bounds derivation fails closed.
+        assert!(
+            GeneratedFollowUpQueueBounds::from_validated_source_plan_and_tasks(
+                &source_plan,
+                &tasks
+            )
+            .is_err()
+        );
+
+        // With an O2-approved runtime declaration for child-a, bounds derive cleanly.
+        let mut runtime_declarations = BTreeMap::new();
+        runtime_declarations.insert("child-a".to_string(), runtime_declaration.clone());
+        let derived =
+            GeneratedFollowUpQueueBounds::from_validated_source_plan_and_runtime_declarations_in_repo(
+                &source_plan,
+                &runtime_declarations,
+                &tasks,
+                None,
+            )
+            .expect("runtime breaking-change declaration should derive bounded capacity");
+        assert_eq!(derived.declared_dependents(), 1);
+        assert_eq!(derived.validated_dependents(), 1);
+        assert_eq!(derived.capacity(), 1);
+
+        // Unknown assignment ID in runtime declarations fails closed.
+        let mut unknown = BTreeMap::new();
+        unknown.insert(
+            "unknown-assignment".to_string(),
+            runtime_declaration.clone(),
+        );
+        assert!(
+            GeneratedFollowUpQueueBounds::from_validated_source_plan_and_runtime_declarations_in_repo(
+                &source_plan,
+                &unknown,
+                &tasks,
+                None,
+            )
+            .is_err()
+        );
+
+        // Duplicate declaration (both upfront and runtime) fails closed.
+        let upfront_plan = licensed_source_plan(1);
+        assert!(
+            GeneratedFollowUpQueueBounds::from_validated_source_plan_and_runtime_declarations_in_repo(
+                &upfront_plan,
+                &runtime_declarations,
+                &tasks,
+                None,
+            )
+            .is_err()
+        );
     }
 }

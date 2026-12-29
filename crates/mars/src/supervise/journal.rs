@@ -612,6 +612,49 @@ pub(super) fn record_gate_correction_event_strict(
     Ok(())
 }
 
+pub(super) fn record_closed_loop_coordination_event(
+    journal: &mut Option<OrchestrationEventJournal>,
+    writer: &mut ArtifactRunWriter,
+    node: &str,
+    kind: OrchestrationEventKind,
+    loop_name: &str,
+    status: &str,
+    details: Value,
+) {
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "closed_loop".to_string(),
+        Value::String(loop_name.to_string()),
+    );
+    payload.insert("status".to_string(), Value::String(status.to_string()));
+    payload.insert("details".to_string(), details);
+    record_orchestration_event(
+        journal,
+        writer,
+        node,
+        None,
+        OrchestrationRole::Supervisor,
+        kind,
+        Value::Object(payload),
+    );
+}
+
+pub(super) fn record_shared_closed_loop_coordination_event(
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    node: &str,
+    kind: OrchestrationEventKind,
+    loop_name: &str,
+    status: &str,
+    details: Value,
+) -> Result<()> {
+    with_supervisor_artifacts(artifacts, |writer, journal| {
+        record_closed_loop_coordination_event(
+            journal, writer, node, kind, loop_name, status, details,
+        );
+        Ok(())
+    })
+}
+
 pub(super) fn record_pre_action_event_strict(
     journal: &mut Option<OrchestrationEventJournal>,
     writer: &mut ArtifactRunWriter,
